@@ -24,6 +24,7 @@ def reshape_and_cache_shuffle_5d(
     value_stride_token,
     num_heads,
     head_size,
+    value_head_size,
     block_size,
     X: tl.constexpr,
     HEAD_BLOCK: tl.constexpr,
@@ -33,12 +34,12 @@ def reshape_and_cache_shuffle_5d(
     K_SCALE_IS_PTR: tl.constexpr,
     V_SCALE_IS_PTR: tl.constexpr,
 ):
-    """Scatter per-token (num_tokens, num_heads, head_size) K/V into the
+    """Scatter token-major K/V with independent head widths into the
     SHUFFLE 5D "vectorized" KV cache layout used by aiter CK
     `mha_batch_prefill_func` and aiter `pa_decode_gluon`.
 
     K cache shape: (num_blocks, num_heads, head_size // X, block_size, X)
-    V cache shape: (num_blocks, num_heads, block_size // X, head_size, X)
+    V cache shape: (num_blocks, num_heads, block_size // X, value_head_size, X)
     where X = 16 // element_size (=8 for bf16/fp16, =16 for fp8).
     block_size must be divisible by X, and head_size must be divisible by X.
 
@@ -58,7 +59,7 @@ def reshape_and_cache_shuffle_5d(
     if slot_idx < 0:
         return
 
-    block_idx = slot_idx // block_size
+    block_idx = (slot_idx // block_size).to(tl.int64)
     slot_in_page = slot_idx % block_size
     page_outer = slot_in_page // X
     page_inner = slot_in_page % X
@@ -74,9 +75,12 @@ def reshape_and_cache_shuffle_5d(
     src_mask = head_mask[:, None] & d_mask[None, :]
     k = tl.load(key_ptr + src_off, mask=src_mask)
     src_off_v = (
-        token_idx * value_stride_token + head_idx[:, None] * head_size + d[None, :]
+        token_idx * value_stride_token
+        + head_idx[:, None] * value_head_size
+        + d[None, :]
     )
-    v = tl.load(value_ptr + src_off_v, mask=src_mask)
+    v_mask = head_mask[:, None] & (d[None, :] < value_head_size)
+    v = tl.load(value_ptr + src_off_v, mask=v_mask)
     if QUANT:
         if K_SCALE_IS_PTR:
             k_scale = tl.load(k_scale_ptr).to(tl.float32)
@@ -87,26 +91,18 @@ def reshape_and_cache_shuffle_5d(
     k = k.to(key_cache_ptr.dtype.element_ty)
     v = v.to(value_cache_ptr.dtype.element_ty)
 
-    layer_stride = num_heads * head_size * block_size
-    head_stride = head_size * block_size
+    head_base = (block_idx * num_heads + head_idx[:, None]) * block_size
 
     k_tgt = (
-        block_idx * layer_stride
-        + head_idx[:, None] * head_stride
+        head_base * head_size
         + d_outer[None, :] * block_size * X
         + slot_in_page * X
         + d_inner[None, :]
     )
     tl.store(key_cache_ptr + k_tgt, k, mask=src_mask)
 
-    v_tgt = (
-        block_idx * layer_stride
-        + head_idx[:, None] * head_stride
-        + page_outer * head_size * X
-        + d[None, :] * X
-        + page_inner
-    )
-    tl.store(value_cache_ptr + v_tgt, v, mask=src_mask)
+    v_tgt = (head_base + page_outer * X) * value_head_size + d[None, :] * X + page_inner
+    tl.store(value_cache_ptr + v_tgt, v, mask=v_mask)
 
 
 def _scale_arg(
@@ -134,30 +130,32 @@ def launch_reshape_and_cache_shuffle_5d(
     """Launcher for reshape_and_cache_shuffle_5d.
 
     Args:
-        key/value: (num_tokens, num_heads, head_size) source tensors
+        key/value: (num_tokens, num_heads, D_k or D_v) source tensors
         key_cache: (num_blocks, num_heads, head_size//X, block_size, X)
-        value_cache: (num_blocks, num_heads, block_size//X, head_size, X)
+        value_cache: (num_blocks, num_heads, block_size//X, D_v, X)
         slot_mapping: per-token destination slot in [0, num_blocks*block_size)
         k_scale/v_scale: per-tensor scales, used when the caches are fp8 and
             key/value are not: key / k_scale and value / v_scale are written,
             saturated to the fp8 range. A float, a one-element tensor or None (1.0).
     """
     num_tokens, num_heads, head_size = key.shape
-    assert value.shape == key.shape, "K/V must share token-major shape"
+    assert value.ndim == 3 and value.shape[:2] == key.shape[:2]
+    value_head_size = value.shape[-1]
     assert key_cache.dim() == 5 and value_cache.dim() == 5
     num_blocks, kc_H, kc_D_over_X, block_size, X = key_cache.shape
     assert kc_H == num_heads and kc_D_over_X * X == head_size
     vb_blocks, vc_H, vc_page_over_X, vc_D, vc_X = value_cache.shape
     assert (
-        vc_H == num_heads
+        vb_blocks == num_blocks
+        and vc_H == num_heads
         and vc_page_over_X * X == block_size
-        and vc_D == head_size
+        and vc_D == value_head_size
         and vc_X == X
     )
     assert block_size % X == 0 and head_size % X == 0
 
     HEAD_BLOCK = min(4, triton.next_power_of_2(num_heads))
-    BLOCK_D = triton.next_power_of_2(head_size)
+    BLOCK_D = triton.next_power_of_2(max(head_size, value_head_size))
     grid = (num_tokens, triton.cdiv(num_heads, HEAD_BLOCK))
     quant = key_cache.dtype in _FP8_DTYPES and key.dtype not in _FP8_DTYPES
     k_scale_ptr, k_scale_value, k_scale_is_ptr = _scale_arg(k_scale, slot_mapping)
@@ -180,6 +178,7 @@ def launch_reshape_and_cache_shuffle_5d(
         value.stride(0),
         num_heads,
         head_size,
+        value_head_size,
         block_size,
         X=X,
         HEAD_BLOCK=HEAD_BLOCK,
@@ -196,12 +195,13 @@ def gather_shuffle_5d_to_linear(
     key_cache_ptr,
     value_cache_ptr,
     key_out_ptr,  # (T, num_heads, head_size), store dtype
-    value_out_ptr,  # (T, num_heads, head_size), store dtype
+    value_out_ptr,  # (T, num_heads, value_head_size), store dtype
     slot_mapping_ptr,  # (T,) absolute pool slot id per token
     key_out_stride_token,
     value_out_stride_token,
     num_heads,
     head_size,
+    value_head_size,
     block_size,
     X: tl.constexpr,
     HEAD_BLOCK: tl.constexpr,
@@ -219,7 +219,7 @@ def gather_shuffle_5d_to_linear(
 
     slot_idx = tl.load(slot_mapping_ptr + token_idx)
 
-    block_idx = slot_idx // block_size
+    block_idx = (slot_idx // block_size).to(tl.int64)
     slot_in_page = slot_idx % block_size
     page_outer = slot_in_page // X
     page_inner = slot_in_page % X
@@ -231,35 +231,30 @@ def gather_shuffle_5d_to_linear(
     d_outer = d // X
     d_inner = d % X
 
-    layer_stride = num_heads * head_size * block_size
-    head_stride = head_size * block_size
+    head_base = (block_idx * num_heads + head_idx[:, None]) * block_size
 
     src_mask = head_mask[:, None] & d_mask[None, :]
     k_src = (
-        block_idx * layer_stride
-        + head_idx[:, None] * head_stride
+        head_base * head_size
         + d_outer[None, :] * block_size * X
         + slot_in_page * X
         + d_inner[None, :]
     )
     k = tl.load(key_cache_ptr + k_src, mask=src_mask)
-    v_src = (
-        block_idx * layer_stride
-        + head_idx[:, None] * head_stride
-        + page_outer * head_size * X
-        + d[None, :] * X
-        + page_inner
-    )
-    v = tl.load(value_cache_ptr + v_src, mask=src_mask)
+    v_src = (head_base + page_outer * X) * value_head_size + d[None, :] * X + page_inner
+    v_mask = head_mask[:, None] & (d[None, :] < value_head_size)
+    v = tl.load(value_cache_ptr + v_src, mask=v_mask)
 
     dst_k = (
         token_idx * key_out_stride_token + head_idx[:, None] * head_size + d[None, :]
     )
     tl.store(key_out_ptr + dst_k, k, mask=src_mask)
     dst_v = (
-        token_idx * value_out_stride_token + head_idx[:, None] * head_size + d[None, :]
+        token_idx * value_out_stride_token
+        + head_idx[:, None] * value_head_size
+        + d[None, :]
     )
-    tl.store(value_out_ptr + dst_v, v, mask=src_mask)
+    tl.store(value_out_ptr + dst_v, v, mask=v_mask)
 
 
 def launch_gather_shuffle_5d_to_linear(
@@ -270,13 +265,13 @@ def launch_gather_shuffle_5d_to_linear(
     """Inverse of :func:`launch_reshape_and_cache_shuffle_5d`.
 
     Returns ``(key_out, value_out)`` each shaped
-    ``(T, num_heads, head_size)`` in ``key_cache.dtype`` /
+    ``(T, num_heads, D_k or D_v)`` in ``key_cache.dtype`` /
     ``value_cache.dtype``. The caller is responsible for passing the
     right per-tensor descales downstream when ``store_dtype`` is fp8.
 
     Args:
         key_cache:   (num_blocks, num_heads, head_size // X, block_size, X)
-        value_cache: (num_blocks, num_heads, block_size // X, head_size, X)
+        value_cache: (num_blocks, num_heads, block_size // X, D_v, X)
         slot_mapping: (T,) per-token absolute slot id in
             ``[0, num_blocks * block_size)``
     """
@@ -286,7 +281,6 @@ def launch_gather_shuffle_5d_to_linear(
     assert vc_blocks == num_blocks and vc_H == num_heads
     assert vc_page_over_X * X == block_size and vc_X == X
     head_size = kc_D_over_X * X
-    assert vc_D == head_size
 
     num_tokens = slot_mapping.numel()
     key_out = torch.empty(
@@ -295,13 +289,13 @@ def launch_gather_shuffle_5d_to_linear(
         device=key_cache.device,
     )
     value_out = torch.empty(
-        (num_tokens, num_heads, head_size),
+        (num_tokens, num_heads, vc_D),
         dtype=value_cache.dtype,
         device=value_cache.device,
     )
 
     HEAD_BLOCK = min(4, triton.next_power_of_2(num_heads))
-    BLOCK_D = triton.next_power_of_2(head_size)
+    BLOCK_D = triton.next_power_of_2(max(head_size, vc_D))
     grid = (num_tokens, triton.cdiv(num_heads, HEAD_BLOCK))
 
     gather_shuffle_5d_to_linear[grid](
@@ -314,6 +308,7 @@ def launch_gather_shuffle_5d_to_linear(
         value_out.stride(0),
         num_heads,
         head_size,
+        vc_D,
         block_size,
         X=X,
         HEAD_BLOCK=HEAD_BLOCK,

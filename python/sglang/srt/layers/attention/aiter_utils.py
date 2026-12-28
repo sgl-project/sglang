@@ -23,12 +23,13 @@ try:
     # `aiter/__init__.py` (`from .ops.mha import *`). Note: a bare
     # `from aiter.mha import ...` does NOT work — that module path only
     # exists as `aiter.ops.mha`.
-    from aiter import mha_batch_prefill_func
+    from aiter import flash_attn_varlen_func, mha_batch_prefill_func
     from aiter.ops.triton.gluon.pa_decode_gluon import (
         get_recommended_splits,
         pa_decode_gluon,
     )
 except ImportError:  # pragma: no cover - import-time guard mirrors aiter_backend
+    flash_attn_varlen_func = None
     mha_batch_prefill_func = None
     pa_decode_gluon = None
     get_recommended_splits = None
@@ -44,81 +45,23 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
-def forward_extend_vectorized_5d(
-    backend: AiterAttnBackend,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    layer: RadixAttention,
-    forward_batch: ForwardBatch,
-    bs0: int,
-    window_size,
-    sinks,
-) -> torch.Tensor:
-    """``forward_extend`` specialization for the SHUFFLE 5D KV pool.
-
-    Two sub-paths, both routing through aiter's 3D LINEAR-mode
-    ``mha_batch_prefill_func`` (page_size=1):
-
-    1. Fresh-prompt shortcut: when every request in the batch has zero
-       ``extend_prefix_lens`` (first chunk of a fresh prompt, or any
-       path bypassing prefix reuse) the fresh ``(k, v)`` inputs ARE the
-       full KV stream — skip pool reads entirely and run on bf16
-       ``(k, v)`` directly. No descales needed since no data is read
-       from the (possibly fp8) cache.
-
-    2. Gather-and-linearize: otherwise gather the per-token K/V from the
-       SHUFFLE 5D pool via ``launch_gather_shuffle_5d_to_linear``
-       (triton inverse of the SHUFFLE writer) into a contiguous
-       ``(T, H, D)`` buffer in the cache's ``store_dtype``, then run the
-       same LINEAR prefill. fp8-store layers are forwarded to aiter as
-       raw fp8 with the per-tensor descales — aiter's LINEAR-mode kernel
-       supports fp8 K/V/Q natively, so no host-side dequant is needed.
-
-    The fallback exists because aiter's paged ``mha_batch_prefill_func``
-    lacks a compiled kernel for our
-    ``(page_size=64, bf16/fp8, SHUFFLE 5D)`` configuration; calling it
-    from the 5D pool aborts with ``"no matching kernel found"``.
-
-    Returns the ``(T, H_q * D_v)`` attention output, ready to be
-    returned from ``AiterAttnBackend.forward_extend``.
-    """
-    # Path 1: fresh-prompt shortcut.
-    extend_no_prefix = forward_batch.extend_prefix_lens_cpu is not None and not any(
-        forward_batch.extend_prefix_lens_cpu
+def is_mimo_5d_layer(backend: AiterAttnBackend, layer: RadixAttention) -> bool:
+    return (
+        backend.use_mimo_5d
+        and layer.tp_q_head_num == 16
+        and layer.tp_k_head_num == layer.tp_v_head_num == 1
+        and layer.qk_head_dim == 192
+        and layer.v_head_dim == 128
+        and not layer.is_cross_attention
+        and backend.logits_soft_cap == 0.0
     )
-    if extend_no_prefix:
-        k_lin = k.contiguous().view(-1, layer.tp_k_head_num, layer.qk_head_dim)
-        v_lin = v.contiguous().view(-1, layer.tp_v_head_num, layer.v_head_dim)
-        total_tokens = k_lin.shape[0]
-        kv_indices_lin = torch.arange(
-            total_tokens, dtype=torch.int32, device=k_lin.device
-        )
-        kv_indptr_lin = backend.forward_metadata.qo_indptr[:bs0]
-        max_q = int(backend.forward_metadata.max_q_len)
-        o = mha_batch_prefill_func(
-            q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-            k_lin,
-            v_lin,
-            backend.forward_metadata.qo_indptr[:bs0],
-            kv_indptr_lin,
-            kv_indices_lin,
-            max_q,
-            max_q,
-            softmax_scale=layer.scaling,
-            causal=True,
-            logits_soft_cap=backend.logits_soft_cap,
-            alibi_slopes=None,
-            return_lse=False,
-            return_attn_probs=False,
-            window_size=window_size,
-            sink_ptr=sinks,
-        )
-        if o.dtype != backend.input_dtype:
-            o = o.to(backend.input_dtype)
-        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
-    # Path 2: gather-and-linearize.
+
+def _gather_linear_kv(
+    backend: AiterAttnBackend,
+    layer: RadixAttention,
+    total_kv: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
     # SWA layers gather from the SWA sub-pool via swa_page_table;
     # full-attn layers gather from the full sub-pool via kv_indices.
     # Both are per-TOKEN slot id lists populated by
@@ -132,7 +75,6 @@ def forward_extend_vectorized_5d(
         and layer.sliding_window_size > -1
         and backend.forward_metadata.swa_page_table is not None
     )
-    total_kv = int(forward_batch.seq_lens_sum)
     if is_swa_layer:
         slot_ids = backend.forward_metadata.swa_page_table[:total_kv]
     else:
@@ -154,10 +96,62 @@ def forward_extend_vectorized_5d(
     if sub_pool.store_dtype != sub_pool.dtype:
         k_lin = k_lin.view(sub_pool.dtype)
         v_lin = v_lin.view(sub_pool.dtype)
+    return k_lin, v_lin
+
+
+def forward_extend_vectorized_5d(
+    backend: AiterAttnBackend,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    bs0: int,
+    window_size,
+    sinks,
+) -> torch.Tensor:
+    """Use token-major K/V directly for fresh prompts and gather the full KV for cache hits."""
+    md = backend.forward_metadata
+    qo_indptr = md.qo_indptr[:bs0]
+    max_q = int(md.max_q_len)
+    prefixes = forward_batch.extend_prefix_lens_cpu
+    fresh = prefixes is not None and not any(prefixes)
+    if fresh:
+        k_lin = k.contiguous().view(-1, layer.tp_k_head_num, layer.qk_head_dim)
+        v_lin = v.contiguous().view(-1, layer.tp_v_head_num, layer.v_head_dim)
+        kv_indptr_lin = qo_indptr
+        max_kv = max_q
+    else:
+        k_lin, v_lin = _gather_linear_kv(
+            backend, layer, int(forward_batch.seq_lens_sum)
+        )
+        kv_indptr_lin = md.kv_indptr[:bs0]
+        max_kv = int(md.batch_max_kv_len)
+
+    # CK LINEAR requires matching K/V widths on some AITER versions and can
+    # produce non-finite rows for short cached extends on others.
+    if is_mimo_5d_layer(backend, layer):
+        left = window_size[0]
+        window = (left - 1, 0, 0) if left > 0 else (-1, -1, 0)
+        o = flash_attn_varlen_func(
+            q.contiguous().view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+            k_lin,
+            v_lin,
+            qo_indptr,
+            kv_indptr_lin,
+            max_q,
+            max_kv,
+            min_seqlen_q=0,
+            softmax_scale=layer.scaling,
+            causal=True,
+            window_size=window,
+            sink_ptr=sinks,
+        )
+        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     # For fp8 K/V we hand the raw fp8 tensors and the layer's per-tensor
     # descales straight to aiter.
-    if sub_pool.dtype == fp8_dtype:
+    if not fresh and k_lin.dtype == fp8_dtype:
         q_local, q_descale_local = backend._quantize_q_fp8(q)
         k_descale_local = (
             layer.k_scale if layer.k_scale is not None else backend.k_scale
@@ -171,16 +165,14 @@ def forward_extend_vectorized_5d(
         k_descale_local = None
         v_descale_local = None
 
-    kv_indptr_lin = backend.forward_metadata.kv_indptr[:bs0]
-    kv_indices_lin = torch.arange(total_kv, dtype=torch.int32, device=k_lin.device)
-    max_kv = int(backend.forward_metadata.batch_max_kv_len)
-    max_q = int(backend.forward_metadata.max_q_len)
-
+    kv_indices_lin = torch.arange(
+        k_lin.shape[0], dtype=torch.int32, device=k_lin.device
+    )
     o = mha_batch_prefill_func(
         q_local.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
         k_lin,
         v_lin,
-        backend.forward_metadata.qo_indptr[:bs0],
+        qo_indptr,
         kv_indptr_lin,
         kv_indices_lin,
         max_q,
@@ -211,8 +203,10 @@ def forward_decode_vectorized_5d(
     v_cache: torch.Tensor,
     o: torch.Tensor,
     sinks,
+    *,
+    verify_tokens: int = 0,
 ) -> None:
-    """``forward_decode`` specialization for the SHUFFLE 5D KV pool.
+    """Decode or verify a linear draft against the SHUFFLE 5D KV pool.
 
     Runs ``pa_decode_gluon`` for both full-attention and sliding-window
     layers — when SHUFFLE 5D is active the SWA sub-pool is also
@@ -237,7 +231,12 @@ def forward_decode_vectorized_5d(
     bs = forward_batch.batch_size
     num_kv_heads = layer.tp_k_head_num
     num_q_heads = layer.tp_q_head_num
-    q_group = num_q_heads // num_kv_heads
+    query_length = verify_tokens or 1
+    q_group = query_length * (num_q_heads // num_kv_heads)
+    context_lengths = forward_batch.seq_lens
+    if verify_tokens:
+        # Verify lengths exclude the current draft; Gluon expects them included.
+        context_lengths = context_lengths + verify_tokens
     is_swa_layer = (
         layer.sliding_window_size is not None and layer.sliding_window_size > -1
     )
@@ -251,6 +250,9 @@ def forward_decode_vectorized_5d(
         ctx_part = 256
         max_part_num = 1
         sliding_window_arg = int(layer.sliding_window_size)
+        if is_mimo_5d_layer(backend, layer):
+            # Gluon's persistent kernel subtracts the query block from the window.
+            sliding_window_arg += query_length
     else:
         block_tables_pa = backend.forward_metadata.kv_indices
         ctx_part = 256
@@ -268,7 +270,7 @@ def forward_decode_vectorized_5d(
     )
     max_logits = torch.empty_like(exp_sums)
     temporary_output = torch.empty(
-        (bs, num_kv_heads, max_part_num, q_group, layer.qk_head_dim),
+        (bs, num_kv_heads, max_part_num, q_group, layer.v_head_dim),
         dtype=q_in.dtype,
         device=q_in.device,
     )
@@ -287,10 +289,10 @@ def forward_decode_vectorized_5d(
         query=q_in,
         key_cache=k_cache,
         value_cache=v_cache,
-        context_lengths=forward_batch.seq_lens,
+        context_lengths=context_lengths,
         block_tables=block_tables_pa,
         softmax_scale=layer.scaling,
-        query_length=1,
+        query_length=query_length,
         max_context_partition_num=max_part_num,
         context_partition_size=ctx_part,
         compute_type=backend.input_dtype,

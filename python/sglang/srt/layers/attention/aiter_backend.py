@@ -193,6 +193,7 @@ from sglang.srt.layers.attention.aiter_triton_mla import (
 from sglang.srt.layers.attention.aiter_utils import (
     forward_decode_vectorized_5d,
     forward_extend_vectorized_5d,
+    is_mimo_5d_layer,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
@@ -854,6 +855,7 @@ class AiterAttnBackend(AttentionBackend):
     # (test_aiter_fp8_kv_scales_paths.py).
     deterministic_prefill_max_q: Optional[int] = None
     _fp8_prefill_q_enabled: bool = False
+    use_mimo_5d: bool = False
     use_muse_attention_paths: bool = False
     muse_extend_fp8_q: bool = False
     muse_extend_gluon: bool = False
@@ -1052,6 +1054,13 @@ class AiterAttnBackend(AttentionBackend):
         # 4D `.view(-1, page, H, D)` cannot be applied to a 5D pool.
         self.kv_cache_is_vectorized_5d = _kv_cache_is_vectorized_5d(
             model_runner.token_to_kv_pool
+        )
+        self.use_mimo_5d = (
+            self.kv_cache_is_vectorized_5d
+            and model_runner.model_config.hf_config.model_type == "mimo_v2"
+            and is_gfx95_supported()
+            and self.page_size == 64
+            and self.input_dtype == self.kv_cache_dtype == torch.bfloat16
         )
         _require_untranslated_storage(model_runner.token_to_kv_pool, self.swa_kv_pool)
 
@@ -5437,6 +5446,20 @@ class AiterAttnBackend(AttentionBackend):
                     and forward_batch.forward_mode.is_target_verify()
                 ):
                     k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+                    # A 4D view cannot undo the SHUFFLE permutation of the 5D pool.
+                    if is_mimo_5d_layer(self, layer):
+                        forward_decode_vectorized_5d(
+                            self,
+                            q,
+                            layer,
+                            forward_batch,
+                            k_cache,
+                            v_cache,
+                            o,
+                            sinks,
+                            verify_tokens=self.forward_metadata.max_q_len,
+                        )
+                        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
                     page_table = self.forward_metadata.kv_indices
                     batch_max_kv_len = page_table.shape[1] * self.page_size
 

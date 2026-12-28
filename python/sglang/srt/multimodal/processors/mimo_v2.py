@@ -16,6 +16,7 @@ import torch
 import torch.nn.functional as F
 from fastapi import HTTPException
 from PIL import Image
+from transformers.image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD
 from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
     Qwen2_5_VLVisionConfig,
 )
@@ -198,19 +199,6 @@ class Content:
                 )
 
 
-# OPENAI_CLIP stats, matching Qwen2VLImageProcessor (preprocessor_config.json
-# image_mean/image_std with do_rescale 1/255). Kept in 0-255 space because
-# standardize_batch sees un-rescaled PIL tensors. ImageNet values were wrong
-# for MiMo-VL and scrambled colors.
-_QWEN2VL_PIXEL_MEAN = (
-    torch.Tensor([0.48145466, 0.4578275, 0.40821073]).view(-1, 1, 1) * 255.0
-)
-_QWEN2VL_PIXEL_STD = (
-    torch.Tensor([0.26862954, 0.26130258, 0.27577711]).view(-1, 1, 1) * 255.0
-)
-_mean_std_cache = {}
-
-
 def _decode_frames_and_timestamps(vdw, ele):
     # Shared E/D frame-sampling recipe: smart_nframes + linspace + permute.
     total_frames, video_fps = len(vdw), vdw.avg_fps
@@ -269,11 +257,16 @@ class MiMoProcessor:
         video_process_num_threads=16,
         video_decode_num_threads=0,
         device=None,
+        image_mean=None,
+        image_std=None,
         **kwargs,
     ):
         self.tokenizer = tokenizer
         self.video_process_num_threads = video_process_num_threads
         self.video_decode_num_threads = video_decode_num_threads
+        self.image_mean = tuple(OPENAI_CLIP_MEAN if image_mean is None else image_mean)
+        self.image_std = tuple(OPENAI_CLIP_STD if image_std is None else image_std)
+        self._mean_std_cache = {}
 
         if device is None:
             self.device = None
@@ -426,6 +419,8 @@ class MiMoProcessor:
             kwargs["audio_sampling_rate"] = audio_cfg["sampling_rate"]
 
         image_cfg = (mm_config or {}).get("image", {})
+        kwargs["image_mean"] = image_cfg.get("image_mean", pc.get("image_mean"))
+        kwargs["image_std"] = image_cfg.get("image_std", pc.get("image_std"))
         if "device" in image_cfg:
             kwargs["device"] = image_cfg["device"]
 
@@ -1320,23 +1315,21 @@ class MiMoProcessor:
         else:
             return pil_image.convert("RGB")
 
-    @staticmethod
-    def standardize_batch(images: torch.Tensor) -> torch.Tensor:
-        device_key = str(images.device)
-        if device_key not in _mean_std_cache:
-            _mean_std_cache[device_key] = (
-                _QWEN2VL_PIXEL_MEAN.detach()
-                .clone()
-                .to(images.device)
-                .view(1, -1, 1, 1),
-                _QWEN2VL_PIXEL_STD.detach().clone().to(images.device).view(1, -1, 1, 1),
+    def preprocess_fingerprint_payload(self):
+        return {"image_mean": self.image_mean, "image_std": self.image_std}
+
+    def standardize_batch(self, images: torch.Tensor) -> torch.Tensor:
+        if images.device not in self._mean_std_cache:
+            # PIL pixels and video frames are still in [0, 255] here.
+            self._mean_std_cache[images.device] = tuple(
+                images.new_tensor(values, dtype=torch.float32).view(1, -1, 1, 1) * 255.0
+                for values in (self.image_mean, self.image_std)
             )
-        mean, std = _mean_std_cache[device_key]
+        mean, std = self._mean_std_cache[images.device]
         return (images - mean) / std
 
-    @classmethod
     def get_visual_transform_batch(
-        cls,
+        self,
         frames: torch.Tensor,
         factor: int,
         min_pixels: int,
@@ -1347,7 +1340,7 @@ class MiMoProcessor:
             frames = frames.to(device)
 
         _, _, h, w = frames.shape
-        h_bar, w_bar = cls.smart_resize(h, w, factor, min_pixels, max_pixels)
+        h_bar, w_bar = self.smart_resize(h, w, factor, min_pixels, max_pixels)
 
         resized = F.interpolate(
             frames.float(),
@@ -1355,13 +1348,12 @@ class MiMoProcessor:
             mode="bilinear",
             align_corners=False,
         )
-        standardized = cls.standardize_batch(resized)
+        standardized = self.standardize_batch(resized)
 
         return standardized, w_bar, h_bar
 
-    @classmethod
     def get_visual_transform(
-        cls,
+        self,
         img: torch.Tensor | Image.Image,
         factor: int,
         min_pixels: int,
@@ -1384,7 +1376,7 @@ class MiMoProcessor:
         if device is not None:
             img_tensor = img_tensor.to(device)
 
-        h_bar, w_bar = cls.smart_resize(h, w, factor, min_pixels, max_pixels)
+        h_bar, w_bar = self.smart_resize(h, w, factor, min_pixels, max_pixels)
 
         img_resized = F.interpolate(
             img_tensor.unsqueeze(0),
@@ -1392,7 +1384,7 @@ class MiMoProcessor:
             mode="bilinear",
             align_corners=False,
         )
-        img_standardized = cls.standardize_batch(img_resized).squeeze(0)
+        img_standardized = self.standardize_batch(img_resized).squeeze(0)
 
         return img_standardized, w_bar, h_bar
 
@@ -1547,8 +1539,15 @@ class MiMoV2Processor(BaseMultimodalProcessor):
         self.use_image_processor_gpu = envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
         device = get_device().device if self.use_image_processor_gpu else None
 
+        image_processor = getattr(self._processor, "image_processor", None)
         self.mimo_processor = MiMoProcessor(
             tokenizer=self._processor.tokenizer,
+            image_mean=image_processor.image_mean
+            if image_processor is not None
+            else processor_config.get("image_mean"),
+            image_std=image_processor.image_std
+            if image_processor is not None
+            else processor_config.get("image_std"),
             patch_size=patch_size,
             image_min_pixels=processor_config.get("image_min_pixels", None)
             or 4 * unit_size * unit_size,

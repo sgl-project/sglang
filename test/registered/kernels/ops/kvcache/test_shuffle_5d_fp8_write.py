@@ -96,6 +96,25 @@ class TestShuffle5dFp8Write(unittest.TestCase):
 
         self.assertTrue(torch.equal(k_got, self.k) and torch.equal(v_got, self.v))
 
+    def test_asymmetric_heads(self):
+        """Shuffled pages must preserve K192 and V128 from strided token rows."""
+        from sglang.kernels.ops.kvcache.shuffle_5d_cache import (
+            launch_gather_shuffle_5d_to_linear,
+            launch_reshape_and_cache_shuffle_5d,
+        )
+
+        packed = torch.randn(
+            NUM_TOKENS, NUM_HEADS * (192 + 128), dtype=torch.bfloat16, device="cuda"
+        )
+        k, v = packed.split([NUM_HEADS * 192, NUM_HEADS * 128], -1)
+        k, v = k.view(-1, NUM_HEADS, 192), v.view(-1, NUM_HEADS, 128)
+        kc = k.new_zeros(NUM_BLOCKS, NUM_HEADS, 192 // 8, BLOCK_SIZE, 8)
+        vc = v.new_zeros(NUM_BLOCKS, NUM_HEADS, BLOCK_SIZE // 8, 128, 8)
+        launch_reshape_and_cache_shuffle_5d(k, v, kc, vc, self.loc)
+        got_k, got_v = launch_gather_shuffle_5d_to_linear(kc, vc, self.loc)
+        self.assertTrue(torch.equal(got_k, k))
+        self.assertTrue(torch.equal(got_v, v))
+
 
 if __name__ == "__main__":
     unittest.main()

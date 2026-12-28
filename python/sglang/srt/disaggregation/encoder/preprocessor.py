@@ -226,6 +226,15 @@ class EncoderPreprocessor:
             if mm_process_config is not None
             else {}
         )
+        if self.model_type == "mimo_v2" and self.image_processor is not None:
+            self.vision_config = {
+                **self.vision_config,
+                "image": {
+                    "image_mean": self.image_processor.image_mean,
+                    "image_std": self.image_processor.image_std,
+                    **(self.vision_config.get("image") or {}),
+                },
+            }
         for modality_str in ["image", "video", "audio"]:
             if not self.vision_config.get(modality_str, None):
                 self.vision_config[modality_str] = {}

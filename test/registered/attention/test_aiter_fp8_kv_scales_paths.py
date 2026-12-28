@@ -289,6 +289,59 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
             with self.subTest(prefix_lens=prefix_lens):
                 self._check_vectorized_5d_prefill(prefix_lens, extend_lens)
 
+    @unittest.skipUnless(_RUNNABLE and is_gfx95_supported(), "requires gfx95")
+    def test_mimo_5d_cached_prefill(self):
+        """Each suffix must attend to its own cached pages and only its causal rows."""
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        k = torch.zeros(7, 1, 24, 64, 8, dtype=torch.bfloat16, device=_DEVICE)
+        v = k.new_zeros(7, 1, 8, 128, 8)
+        # With zero QK and zero suffix values the answer is the signed
+        # fraction of visible tokens belonging to each prefix.
+        v[0].fill_(1)
+        v[2:6].fill_(-1)
+        backend = self._make_backend(k, v)
+        backend.kv_cache_is_vectorized_5d = backend.use_mimo_5d = True
+        backend.kv_cache_dtype = torch.bfloat16
+        backend.page_size = 64
+        pool = backend.token_to_kv_pool
+        pool.k_buffer, pool.v_buffer = [k], [v]
+        pool.store_dtype = pool.dtype = torch.bfloat16
+        slots = torch.cat([torch.arange(88), torch.arange(128, 128 + 285)])
+        backend.forward_metadata = SimpleNamespace(
+            qo_indptr=torch.tensor([0, 24, 53], dtype=torch.int32, device=_DEVICE),
+            kv_indptr=torch.tensor([0, 88, 373], dtype=torch.int32, device=_DEVICE),
+            kv_indices=slots.to(device=_DEVICE, dtype=torch.int32),
+            swa_page_table=None,
+            paged_kv_view=None,
+            max_q_len=29,
+            batch_max_kv_len=285,
+        )
+        batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.EXTEND,
+            attn_attend_prefix_cache=False,
+            extend_prefix_lens_cpu=[64, 256],
+            seq_lens_sum=373,
+            out_cache_loc=None,
+        )
+        layer = RadixAttention(16, 192, 192**-0.5, 1, 0, v_head_dim=128)
+        out = backend.forward_extend(
+            k.new_zeros(53, 16 * 192),
+            k.new_zeros(53, 1, 192),
+            v.new_zeros(53, 1, 128),
+            layer,
+            batch,
+            save_kv_cache=False,
+        )
+        expected = torch.cat([64 / torch.arange(65, 89), -256 / torch.arange(257, 286)])
+        torch.testing.assert_close(
+            out.float(),
+            expected.to(_DEVICE)[:, None].expand(53, 16 * 128),
+            atol=0.005,
+            rtol=0.005,
+        )
+
     def _check_vectorized_5d_prefill(self, prefix_lens, extend_lens):
         batch = len(extend_lens)
         seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]

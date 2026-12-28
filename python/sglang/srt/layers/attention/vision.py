@@ -1203,6 +1203,8 @@ class VisionAiterAttention(nn.Module):
             seq_lens = cu_seqlens_gpu[1:] - cu_seqlens_gpu[:-1]
             max_seqlen = seq_lens.max().item()
 
+        left, right = kwargs.get("window_size", (-1, -1))
+        sink = kwargs.get("s_aux")
         return self.flash_attn_varlen_func(
             q=q,
             k=k,
@@ -1212,6 +1214,8 @@ class VisionAiterAttention(nn.Module):
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
             softmax_scale=softmax_scale,
+            window_size=(left, right, 0),
+            sink_ptr=None if sink is None else sink.float().contiguous(),
         )
 
 
