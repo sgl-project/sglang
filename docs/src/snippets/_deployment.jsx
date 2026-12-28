@@ -3353,6 +3353,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       error: "Invalid configuration",
     }[status] || "Unverified");
     const selectedOption = (dim) => (dim.options || []).find((option) => option.id === sel[dim.id]);
+    const deviceLabel = HARDWARE_CATALOG.npu.some((hw) => hw.id === sel.hw) ? "NPU" : "GPU";
     const hardwareLabel = hwGroups.flatMap((group) => group.items)
       .find((hardware) => hardware.id === sel.hw)?.label || sel.hw.toUpperCase();
     const recommendedRecipe = recommendedBuilderRecipe(sel.hw, sel);
@@ -3557,7 +3558,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <span>{recommendedRecipe.unverified ? "Derived recipe" : "Recommended recipe"} / {hardwareLabel}</span>
               <strong>
                 {[
-                  `${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node} GPU${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node === 1 ? "" : "s"}`,
+                  `${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node} ${deviceLabel}${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node === 1 ? "" : "s"}`,
                   recommendedRecipe.tp_size > 1 && `TP ${recommendedRecipe.tp_size}`,
                   `Ulysses ${recommendedRecipe.ulysses_degree}`,
                   recommendedRecipe.ring_degree > 1 && `Ring ${recommendedRecipe.ring_degree}`,
@@ -3583,11 +3584,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           <div className="sgd-builder-row-body">
             <div className="sgd-builder-resource-grid">
               {renderStepper("nodes", "Nodes")}
-              {renderStepper("gpus_per_node", "GPUs / node")}
+              {renderStepper("gpus_per_node", deviceLabel + "s / node")}
             </div>
             {Number(sel.nodes) > 1 && (
               <p className="sgd-builder-resource-summary">
-                {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} GPUs
+                {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} {deviceLabel}s
               </p>
             )}
             <button

@@ -45,11 +45,9 @@ export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="Ascend 950">
-Start with the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) and matching PyTorch, torch_npu, Triton and sgl_kernel_npu builds.
+Set up the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) with compatible versions of PyTorch, `torch_npu`, Triton and `sgl_kernel_npu`. Follow the [MindIE-SD installation guide](https://gitcode.com/Ascend/MindIE-SD) to install the latest version.
 
-Install the latest [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) by following its installation instructions.
-
-The [Ascend changes in #62576](https://github.com/sgl-project/sglang/pull/62576) include the MAGI-2 base implementation from #62561.
+Use [PR #62576](https://github.com/sgl-project/sglang/pull/62576) for Ascend. It includes MAGI-2 Base from #62561.
 
 ```bash Use the Ascend checkout in an existing SGLang NPU environment
 git init sglang-magi2-ascend
@@ -60,7 +58,7 @@ export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 export MODEL_PATH=/data/MAGI-2
 ```
 
-Continue with the [Ascend 950 server and request examples](#ascend-950).
+Select **950PR/DT Series** in the picker or use the [Ascend launch examples](#launch-examples).
 </Tab>
 </Tabs>
 
@@ -122,15 +120,18 @@ Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video upd
 
 ## 4. Choose a hardware configuration
 
-Use a single node with one Ulysses rank per GPU. Set `--num-gpus` and `--ulysses-degree` to the same value. The picker generates the launch command and matching JSON. Start from these configurations for a 720p clip.
+Use a single node with one Ulysses rank per device. Set `--num-gpus` and `--ulysses-degree` to the same value. The picker generates the launch command and matching JSON. Start from these configurations for a 720p clip.
 
 <table>
-  <thead><tr><th>GPUs</th><th>Attention</th><th>BF16 resident layers</th><th>FP8 tier</th><th>FP8 resident layers</th></tr></thead>
+  <thead><tr><th>Hardware</th><th>Attention</th><th>BF16 resident layers</th><th>FP8 setting</th><th>FP8 resident layers</th></tr></thead>
   <tbody>
     <tr><td>4 × B300</td><td>fa</td><td>30/40</td><td><code>fp8_experts_fast</code></td><td>40/40</td></tr>
+    <tr><td>4 × B200</td><td>fa</td><td>18/40</td><td><code>fp8_experts_fast</code></td><td>40/40</td></tr>
     <tr><td>4 × H200</td><td>fa</td><td>12/40</td><td><code>fp8_experts_sm90</code></td><td>16/40</td></tr>
     <tr><td>8 × H200</td><td>fa</td><td>24/40</td><td><code>fp8_experts_sm90</code></td><td>40/40</td></tr>
     <tr><td>8 × MI355X</td><td>aiter</td><td>40/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
+    <tr><td>4 × MI350X</td><td>aiter</td><td>30/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
+    <tr><td><a href="#launch-examples">8 × Ascend 950</a></td><td>ascend_sparse_attn</td><td>—</td><td><code>--quantization mxfp8</code></td><td>32/40</td></tr>
   </tbody>
 </table>
 
@@ -177,16 +178,17 @@ On one H200, the Python pipeline used **54.47 GiB** for 2 seconds (50 frames, 16
 Select the server profile in the picker and restart the server when you change it. Set **Quality gate** to **Auto** and select **Cache-DiT** separately. The picker starts with caching off.
 
 <table>
-  <thead><tr><th>Profile</th><th>4 × B300 or 4/8 × H200</th><th>8 × MI355X</th><th>Request settings</th></tr></thead>
+  <thead><tr><th>Profile</th><th>4 × B300 or 4/8 × H200</th><th>8 × MI355X</th><th>8 × Ascend 950</th><th>Request settings</th></tr></thead>
   <tbody>
-    <tr><td>Reference</td><td>BF16 dense</td><td>BF16 dense</td><td><code>lossless</code>, cache off</td></tr>
-    <tr><td>Balanced</td><td>FP8 experts + FlashAttention (FA)</td><td>FP8 experts + AITER MXFP8 attention</td><td><code>high</code>, W8-S5</td></tr>
-    <tr><td>Fast</td><td>FP8 + Sol</td><td>A8W4 experts (MXFP4) + AITER MXFP8 attention</td><td><code>high</code>, W8-S5</td></tr>
+    <tr><td>Reference</td><td>BF16 dense</td><td>BF16 dense</td><td>—</td><td><code>lossless</code>, cache off</td></tr>
+    <tr><td>Balanced</td><td>FP8 experts + FlashAttention (FA)</td><td>FP8 experts + AITER MXFP8 attention</td><td>MXFP8 streamed</td><td><code>high</code></td></tr>
+    <tr><td>Fast</td><td>FP8 + Sol</td><td>A8W4 experts (MXFP4) + AITER MXFP8 attention</td><td>MXFP8 + MXFP4 ×16</td><td><code>high</code></td></tr>
   </tbody>
 </table>
 
-Use `"scm_preset": "magi2_s5"` for both Balanced and Fast. The cache alias `"fast"` selects a different schedule with six skipped steps.
+On NVIDIA and AMD, use `"scm_preset": "magi2_s5"` for Balanced and Fast. The cache alias `"fast"` selects a different schedule with six skipped steps.
 
+- **Ascend 950** uses sparse attention with sparsity 0.8. Start with Cache-DiT off, then try the [adaptive threshold request](#ascend-request).
 - **NVIDIA Fast** uses [Sol](#try-sol-on-nvidia-gpus) with `tau=1.0`. Keep the first 3 steps dense on four B300s, 4 on eight H200s or 2 on four H200s. The four-H200 configuration uses 16 resident layers.
 - **MI355X Fast** uses `mxfp4_fast` to reduce expert memory. If memory is not a limit, [Sol on 8× MI355X](#sol-mi355x) was faster on our 10-second text clip. Both AMD profiles use MXFP8 video attention with BF16 for audio and text. Balanced (`fp8_mxfp8attn`) also keeps attention in BF16 for the first four steps. Prefer it for speech.
 
@@ -259,7 +261,7 @@ Keep the AITER backend and the `fp8_mxfp8attn` tier. Send these fields with a 16
 
 The first four steps keep dense BF16 attention. S7 skips video on seven steps instead of five and still computes audio on all 16. See the [measured results](#sol-mi355x-results).
 
-- **Speech:** S7 starts skipping at step 5, earlier than S5. Prefer Balanced for dialogue, or compare both clips first.
+- **Speech:** S7 starts skipping at step 5 and S5 at step 8. Prefer Balanced for dialogue, or compare both clips first.
 - **Length:** Clips up to 15 seconds completed. A 20-second run failed during decoding with an out-of-resources error, so use Balanced for longer clips.
 - **Fallback:** An AITER build without Sol support can run dense attention without a warning. Compare the time with the results below.
 
@@ -345,70 +347,12 @@ sglang serve --model-path "$MODEL_PATH" \
 ```
 </Accordion>
 
-### Ascend 950
+<Accordion title="Ascend 950 (8 NPUs)">
+For 250 frames, start with streamed MXFP8. To keep the full DiT on the NPUs, try mixed precision and compare the video and audio with a same-seed BF16 reference. Clear `SGLANG_MAGI2_EXPERT_MXFP4` in your shell before choosing a command.
 
-All runs used eight Ascend 950 devices, Ulysses degree 8, 1280×720 at 25 fps, seed 42 and attention sparsity 0.8. Every matched request enabled Cache-DiT. Fixed and adaptive refer to the requested residual difference threshold (RDT) mode. The logs do not give a cache hit count for each request.
-
-**MXFP8 streamed** keeps 32 of 40 DiT blocks resident. **MXFP8 resident** keeps all 40. **MXFP4 ×16** and **MXFP4 ×20** keep the DiT resident and quantize both routed expert projections in 16 or 20 MoE blocks. Other eligible projections use MXFP8.
-
-Times are in seconds. Total includes pipeline overhead. Peak memory uses the MB values reported by the server. Cold marks the first completed request after startup. Compare warm runs at the same frame and step counts.
-
-#### Runs with up to two consecutive cached steps
-
-These requests used two front blocks, one back block, RDT 0.4, four warmup steps and second-order TaylorSeer. The server logged a limit of two consecutive cached steps. The requests omitted FP8 Ulysses communication.
-
-| DiT | Frames | Steps | RDT | Text s | Denoise s | Decode s | Total s | Peak MB |
-|---|---:|---:|---|---:|---:|---:|---:|---:|
-| MXFP4 ×16 | 102 | 16 | Adaptive (cold) | 21.14 | 23.08 | 2.73 | 48.75 | 75,664 |
-| MXFP8 resident | 102 | 16 | Adaptive (cold) | 21.84 | 24.77 | 2.77 | 51.19 | 86,384 |
-| MXFP8 resident | 102 | 16 | Adaptive (cold) | 21.77 | 24.83 | 2.72 | 51.08 | 86,384 |
-| MXFP8 resident | 102 | 16 | Adaptive | 3.55 | 24.24 | 1.34 | 30.90 | 88,532 |
-| MXFP8 streamed | 102 | 16 | Adaptive | 3.65 | 42.48 | 1.13 | 49.08 | 78,426 |
-| MXFP4 ×16 | 102 | 100 | Adaptive | 3.43 | 111.79 | 1.38 | 118.58 | 75,672 |
-| MXFP8 resident | 102 | 100 | Adaptive | 3.60 | 119.24 | 1.40 | 126.01 | 88,052 |
-| MXFP8 streamed | 102 | 100 | Adaptive | 3.56 | 209.32 | 1.18 | 215.87 | 77,306 |
-| MXFP4 ×16 | 250 | 16 | Adaptive | 1.99 | 78.57 | 3.88 | 106.63 | 90,452 |
-| MXFP8 streamed | 250 | 16 | Fixed (cold) | 21.49 | 103.19 | 9.67 | 138.68 | 86,054 |
-| MXFP8 streamed | 250 | 16 | Adaptive | 3.62 | 98.92 | 8.24 | 114.65 | 90,060 |
-| MXFP4 ×16 | 250 | 100 | Adaptive | 3.55 | 385.36 | 2.47 | 395.21 | 90,634 |
-| MXFP8 streamed | 250 | 100 | Fixed | 3.60 | 479.11 | 9.26 | 495.84 | 86,060 |
-| MXFP8 streamed | 250 | 100 | Adaptive | 3.56 | 505.90 | 8.35 | 521.67 | 90,448 |
-
-#### Earlier runs with MXFP8 Ulysses
-
-The earlier build enabled MXFP8 Ulysses at startup. MXFP4 ×20 used two front blocks, one back block, RDT 0.4 and up to four consecutive cached steps. Streamed MXFP8 used one front block, zero back blocks, RDT 0.5 and unlimited consecutive cached steps. These settings differ from the preceding table.
-
-| DiT | Frames | Steps | RDT | Text s | Denoise s | Decode s | Total s | Peak MB |
-|---|---:|---:|---|---:|---:|---:|---:|---:|
-| MXFP8 streamed | 102 | 16 | Adaptive (cold) | 24.88 | 39.56 | 3.88 | 70.38 | 77,822 |
-| MXFP4 ×20 | 250 | 2 | Adaptive (cold) | 23.18 | 18.33 | 4.62 | 49.98 | 85,200 |
-| MXFP4 ×20 | 250 | 16 | Fixed | 3.61 | 61.25 | 1.66 | 70.39 | 81,444 |
-| MXFP4 ×20 | 250 | 16 | Adaptive | 3.57 | 67.89 | 1.62 | 76.97 | 90,100 |
-| MXFP8 streamed | 250 | 16 | Adaptive | 3.57 | 77.71 | 9.88 | 95.44 | 90,840 |
-| MXFP4 ×20 | 250 | 100 | Adaptive | 3.56 | 280.75 | 1.65 | 289.79 | 90,622 |
-| MXFP4 ×20 | 250 | 100 | Fixed | 3.64 | 266.35 | 1.67 | 275.48 | 83,484 |
-| MXFP4 ×20 | 250 | 100 | Fixed | 3.70 | 263.12 | 1.67 | 272.31 | 82,784 |
-
-#### Choose routed expert precision
-
-Start from the original checkpoint with `--quantization mxfp8`. `SGLANG_MAGI2_EXPERT_MXFP4` is read once at load and affects routed experts only; attention, shared experts and modality projections keep MXFP8.
-
-| Setting | Routed experts | MoE blocks |
-|---|---|---|
-| unset or `off` | MXFP8 | none |
-| `gate_up_down:16` | MXFP4 | 10–25 |
-| `gate_up_down:20` | MXFP4 | 8–27 |
-| `gate_up_down:24` | MXFP4 | 6–29 |
-| `gate_up_down` | MXFP4 | all 36 |
-| `gate_up_down:2-5,20,37` | MXFP4 | the listed blocks |
-
-A single number selects a count of MoE blocks. Explicit indices are zero-based and must fall within blocks 2–37. Check the resolved block list at startup. Compare video and audio against a same-seed BF16 reference when choosing precision.
-
-#### Launch one server
-
-Use the Ascend checkout from the installation tab. Start one server at a time with the expert policy unset in the parent shell.
-
-**MXFP8 with layerwise offload** keeps 32 blocks resident and streams eight. This configuration completed 250 frames at 100 steps.
+<Tabs>
+<Tab title="Streamed MXFP8">
+Keep 32 of the 40 DiT blocks on each NPU and stream the remaining eight from host memory.
 
 ```bash
 OMP_NUM_THREADS=64 \
@@ -437,7 +381,9 @@ sglang serve \
   2>&1 | tee magi2_ascend_mxfp8_offload.log
 ```
 
-**Resident MXFP4 ×16** converts the routed experts in blocks 10–25. At 250 frames and 100 steps, denoising took 385.36 s and the full request took 395.21 s.
+</Tab>
+<Tab title="Resident MXFP4 ×16">
+Keep all 40 DiT blocks on each NPU. Use MXFP4 for the routed experts in blocks 10–25 and MXFP8 for the remaining routed experts.
 
 ```bash
 OMP_NUM_THREADS=64 \
@@ -463,7 +409,9 @@ sglang serve \
   2>&1 | tee magi2_ascend_mxfp4_resident.log
 ```
 
-**Resident MXFP8** was measured at 102 frames. Use the streamed configuration for the 250-frame MXFP8 example.
+</Tab>
+<Tab title="Resident MXFP8">
+Use this configuration for 102 frames. For 250 frames, switch to streamed MXFP8 to reduce memory use.
 
 ```bash
 OMP_NUM_THREADS=64 \
@@ -485,53 +433,26 @@ sglang serve \
   2>&1 | tee magi2_ascend_mxfp8_resident.log
 ```
 
-#### Send a request
+</Tab>
+</Tabs>
 
-The following request matches the adaptive settings in the first table. For resident MXFP8 set `num_frames` to 102. To reproduce a fixed-threshold run, change `enable_adaptive_rdt` to `false`. For an uncached control, set `enable_cache_dit` to `false` and omit `cache_dit_params`.
+**Routed expert precision**
 
-```bash
-curl -fsS http://127.0.0.1:30000/v1/videos \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "prompt": "A cinematic close-up of a waterfall cascading over moss-covered rocks in a lush green forest, sunlight filtering through the trees, realistic water movement, natural ambient sounds, slowly moving camera.",
-    "quality": "high",
-    "size": "1280x720",
-    "num_frames": 250,
-    "fps": 25,
-    "num_inference_steps": 100,
-    "seed": 42,
-    "enable_cache_dit": true,
-    "cache_dit_params": {
-      "enable_adaptive_rdt": true,
-      "residual_diff_threshold": 0.4,
-      "Fn_compute_blocks": 2,
-      "Bn_compute_blocks": 1,
-      "max_warmup_steps": 4,
-      "max_continuous_cached_steps": 2,
-      "enable_taylorseer": true,
-      "taylorseer_order": 2
-    }
-  }'
-```
+Set `SGLANG_MAGI2_EXPERT_MXFP4` before starting the server. It selects which routed experts use MXFP4. Attention, shared experts and modality projections retain MXFP8.
 
-To test MXFP8 Ulysses separately, add `"ulysses_comm_quantization": "fp8"` to the request with `"quality": "high"`. This changes communication precision.
+| Setting | Routed experts | MoE blocks |
+|---|---|---|
+| unset or `off` | MXFP8 | none |
+| `gate_up_down:16` | MXFP4 | 10–25 |
+| `gate_up_down:20` | MXFP4 | 8–27 |
+| `gate_up_down:24` | MXFP4 | 6–29 |
+| `gate_up_down` | MXFP4 | all 36 |
+| `gate_up_down:2-5,20,37` | MXFP4 | the listed blocks |
 
-If decoding fails during HCCL communicator initialization, check that your Ascend runtime includes the [VAE communicator warmup](https://github.com/sgl-project/sglang/commit/e8b7907d9148ba2952c287dc3f252bc979a30417). A host allocation failure during Qwen text encoding requires checking host RAM and pinned memory.
+A single number selects a count of MoE blocks. Explicit indices are zero-based and must fall within blocks 2–37. Check the resolved block list at startup. Compare video and audio against a same-seed BF16 reference when choosing precision.
 
-#### Check what ran
-
-```bash
-grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses|DiT resident blocks|after denoising|Pixel data generated' \
-  magi2_ascend_mxfp4_resident.log
-```
-
-| Line | Meaning |
-|---|---|
-| `W4A4 routed experts in 16/36 MoE blocks: [10, 11, … 25]` | the exact blocks converted to MXFP4 |
-| `using mhMoE w4a4` and `using mhMoE w8a8` | both local expert operators executed; a `declined input` line means a block fell back to grouped matmul |
-| `using EagleQBSA mix, sparsity=0.8, KV blocks kept per row=356/1776` | sparse attention ran on 250 frames; 147/733 is the 102-frame mask |
-| `packed MXFP8 Ulysses executed` | Q, K, V and the attention output crossed ranks as MXFP8 |
-| `DiT resident blocks=40/40` | nothing streamed from host during denoising |
+Use the [Ascend request](#ascend-request) to reproduce the [250-frame measurements](#text-to-video-with-audio).
+</Accordion>
 
 ### Fit longer clips
 
@@ -620,14 +541,52 @@ For 16-step requests with `"enable_cache_dit": true` and no threshold or schedul
 }
 ```
 
+### Ascend request
+
+Generate a 10-second clip at 720p and 25 fps with adaptive Cache-DiT. Use streamed MXFP8 or resident mixed precision for this request. For resident MXFP8, set `num_frames` to `102`.
+
+```bash
+curl -fsS http://127.0.0.1:30000/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "prompt": "A cinematic close-up of a waterfall cascading over moss-covered rocks in a lush green forest, sunlight filtering through the trees, realistic water movement, natural ambient sounds, slowly moving camera.",
+    "quality": "high",
+    "size": "1280x720",
+    "num_frames": 250,
+    "fps": 25,
+    "num_inference_steps": 100,
+    "seed": 42,
+    "enable_cache_dit": true,
+    "cache_dit_params": {
+      "enable_adaptive_rdt": true,
+      "residual_diff_threshold": 0.4,
+      "Fn_compute_blocks": 2,
+      "Bn_compute_blocks": 1,
+      "max_warmup_steps": 4,
+      "max_continuous_cached_steps": 2,
+      "enable_taylorseer": true,
+      "taylorseer_order": 2
+    }
+  }'
+```
+
+To compare settings on the same prompt and seed, change one option at a time.
+
+- **Fixed threshold** — Set `enable_adaptive_rdt` to `false` to keep the threshold at 0.4.
+- **Cache-DiT off** — Set `enable_cache_dit` to `false` and omit `cache_dit_params`.
+- **MXFP8 Ulysses** — Add `"ulysses_comm_quantization": "fp8"` at the top level to quantize communication between ranks. Keep `quality` set to `high`.
+
 ## 6. Check speed and quality
 
 ### Text to video with audio
 
-These measurements use MAGI-2 Base revision `3cd23d8b`. The airport departure board prompt generates 10 seconds at 1280 × 720, 25 fps (250 frames), 16 Euler steps and seed 42. Each GPU group lists Reference, Balanced and Fast in order. Speedup is relative to BF16 on the same hardware. On NVIDIA it also reflects placement, because the BF16 runs stream part of the DiT from host memory (see the [resident layers](#4-choose-a-hardware-configuration)). D2, D3 and D4 give the number of initial dense steps.
+Each run generated 10 seconds of video with audio at 1280 × 720 and 25 fps (250 frames), using 16 Euler steps and seed 42. Compare profiles on the same hardware. The GPU and NPU runs used different prompts, timers and memory counters.
+
+- **NVIDIA and AMD** used MAGI-2 Base revision `3cd23d8b` and the airport departure board prompt. Speedup and quality metrics use BF16 on the same hardware as the reference. On NVIDIA, BF16 streams some DiT layers from host memory. D2, D3 and D4 indicate the number of initial dense steps.
+- **Ascend 950** used the [waterfall request](#ascend-request) with `num_inference_steps` set to `16`, adaptive Cache-DiT and attention sparsity 0.8. The server reported pipeline time and peak reserved memory for one warm run per profile. Dashes indicate missing BF16 comparisons.
 
 <table>
-  <thead><tr><th>GPUs</th><th>Profile</th><th>Time (speedup)</th><th>Peak GiB/GPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <thead><tr><th>Hardware</th><th>Profile</th><th>Time (speedup)</th><th>Peak GiB/device</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
   <tbody>
     <tr><td>4 × B300</td><td>BF16</td><td>229.79 s (1.00×)</td><td>214.75</td><td>Reference</td><td>0</td><td>1</td></tr>
     <tr><td>4 × B300</td><td>FP8 + FA</td><td>153.47 s (1.50×)</td><td>192.39</td><td>18.98 dB</td><td>0.2923</td><td>0.9770</td></tr>
@@ -641,6 +600,8 @@ These measurements use MAGI-2 Base revision `3cd23d8b`. The airport departure bo
     <tr><td>8 × MI355X</td><td>BF16</td><td>132.99 s (1.00×)</td><td>154.38</td><td>Reference</td><td>0</td><td>1</td></tr>
     <tr><td>8 × MI355X</td><td>FP8 + MXFP8 attention</td><td>68.50 s (1.94×)</td><td>225.80</td><td>19.74 dB</td><td>0.2670</td><td>0.9832</td></tr>
     <tr><td>8 × MI355X</td><td>A8W4 + AITER</td><td>56.58 s (2.35×)</td><td>88.98</td><td>18.62 dB</td><td>0.2977</td><td>0.4133</td></tr>
+    <tr><td>8 × Ascend 950</td><td>Streamed MXFP8</td><td>114.65 s</td><td>87.95</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>8 × Ascend 950</td><td>Resident MXFP8 + MXFP4 ×16</td><td>106.63 s</td><td>88.33</td><td>—</td><td>—</td><td>—</td></tr>
   </tbody>
 </table>
 
@@ -648,7 +609,38 @@ On four B300s, D2 finished in 119.36 s with PCM cosine 0.8255. D3 retained more 
 
 On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU and saved 11.92 s over Balanced. PCM cosine fell from 0.9832 to 0.4133 on this prompt. Listen to both clips to assess speech quality. Balanced exceeded BF16 peak memory because it retained a BF16 copy of the experts for non-video tokens.
 
-<Accordion title="Measurement method and warmup">
+On eight Ascend 950 NPUs, mixed precision kept all 40 DiT blocks resident and used MXFP4 for routed experts in 16 blocks. Streamed MXFP8 kept 32 blocks resident. Check video and audio quality against BF16 before switching profiles.
+
+<Accordion title="Ascend 950 at 100 steps">
+The [250-frame request](#ascend-request) uses a residual difference threshold (RDT) of 0.4 and allows up to two consecutive cached steps. Each row shows one warm run on eight NPUs.
+
+| DiT configuration | RDT | Denoising (s) | Pipeline total (s) | Peak reserved (GiB) |
+|---|---|---:|---:|---:|
+| Streamed MXFP8 | Adaptive | 505.90 | 521.67 | 88.33 |
+| Resident MXFP8 + MXFP4 ×16 | Adaptive | 385.36 | 395.21 | 88.51 |
+| Streamed MXFP8 | Fixed | 479.11 | 495.84 | 84.04 |
+
+With adaptive RDT, resident mixed precision reduced pipeline time by **24%** compared with streamed MXFP8. Both expert precision and the number of resident blocks changed.
+</Accordion>
+
+<Accordion title="Verify Ascend mixed precision in the server log">
+
+```bash
+grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses|DiT resident blocks|after denoising|Pixel data generated' \
+  magi2_ascend_mxfp4_resident.log
+```
+
+| Line | Meaning |
+|---|---|
+| `W4A4 routed experts in 16/36 MoE blocks: [10, 11, … 25]` | the exact blocks converted to MXFP4 |
+| `using mhMoE w4a4` and `using mhMoE w8a8` | both local expert operators executed. A `declined input` line means a block fell back to grouped matmul |
+| `using EagleQBSA mix, sparsity=0.8, KV blocks kept per row=356/1776` | sparse attention ran on 250 frames. 147/733 is the 102-frame mask |
+| `packed MXFP8 Ulysses executed` | Q, K, V and the attention output crossed ranks as MXFP8 |
+| `DiT resident blocks=40/40` | nothing streamed from host during denoising |
+
+</Accordion>
+
+<Accordion title="GPU measurement method and warmup">
 - **Software** used Transformers 5.19.0 and PyTorch 2.15.0+cu134 on NVIDIA or 2.11.0+rocm10.0.0 on AMD. The eight-GPU MI355X runs enabled `SGLANG_ROCM_MHA_V4=1`.
 - **Timing** measures the slowest rank from pipeline entry through audio and video decoding. It excludes model loading, HTTP and MP4 encoding. Each row is a single observation following a shorter request. The B300 Sol row uses a repeat (144.47 s on the first request after reloading). Four H200s ran D2 first. Eight H200s ran D4 after D2. Warm each configuration separately before comparing steady-state latency.
 - **Memory** is the highest `torch.cuda.max_memory_allocated()` across ranks. It excludes unused allocator reservations and external buffers. Caching video KV can increase memory use even with smaller weights.
