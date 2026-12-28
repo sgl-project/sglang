@@ -29,7 +29,7 @@ from sglang.srt.runtime_context import get_context, get_memory, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
+    from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 
 logger = logging.getLogger(__name__)
 

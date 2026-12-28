@@ -40,7 +40,7 @@ def init_mha_backend(
         get_num_kv_heads=lambda _tp_size: 8,
         attention_arch=AttentionArch.MHA,
         context_len=4096,
-        hf_config=None,
+        hf_config=SimpleNamespace(model_type="llama"),
     )
     model_runner = SimpleNamespace(
         model_config=model_config,

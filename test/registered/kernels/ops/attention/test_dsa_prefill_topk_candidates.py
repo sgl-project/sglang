@@ -201,5 +201,45 @@ def test_ties(k):
     run_bf16(scores, indices, count, thr, k)
 
 
+@pytest.mark.parametrize("dtype", ["fp32", "bf16"])
+@pytest.mark.parametrize("k", [512, 2048])
+def test_wide_ties(k, dtype):
+    """Wide rank-k bins must yield k valid indices without dropping higher scores beyond the first 256 entries."""
+    _requires_sm100()
+    run = run_all if dtype == "fp32" else run_bf16
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    cap = TOPK_CANDIDATES_CAP
+
+    def copy_kth(s):
+        order = s.argsort(descending=True)
+        s[order[k - 400 : k + 1200]] = s[order[k - 1]].item()
+
+    scores, indices, count, thr = make_rows(4, k, [cap, 9000, 3000, 8192], gen)
+    scores[0] = 0.0
+    thr[0] = 0.0
+    copy_kth(scores[1, :9000])
+    # k - 100 scores above, then 1000 zeros of both signs, the rest below
+    s = scores[2, :3000]
+    s[: k - 100] = 5.0
+    s[k - 100 : k + 900] = 0.0
+    s[k - 100 : k + 900 : 2] = -0.0
+    thr[2] = s.min().half().float()
+    # 4096 zeros arrive first, then k - 100 scores above and 200 of a higher value in the zeros' bin
+    # (one fp16-code bin of score - T for fp32, one log bin for bf16)
+    s = scores[3, :8192]
+    late = 4096 + (k - 100)
+    s[:4096] = 0.0
+    s[4096:late] = 5.0
+    s[late : late + 200] = 2.0**-8 if dtype == "fp32" else 2.0**-7
+    s[late + 200 :] = -0.5
+    thr[3] = -1.0
+    run(scores, indices, count, thr, k)
+    # T = -inf rows (short rows keep every key)
+    scores, indices, count, thr = make_rows(2, k, [cap, 5000], gen, thr_mode="neg_inf")
+    scores[0] = -3.0
+    copy_kth(scores[1, :5000])
+    run(scores, indices, count, thr, k)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

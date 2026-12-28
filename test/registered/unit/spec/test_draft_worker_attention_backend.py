@@ -19,10 +19,10 @@ from sglang.srt.layers.attention.attention_registry import NonCausalDraftAttenti
 from sglang.srt.runtime_context import get_context, override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import draft_worker_common
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_amd_ci(est_time=2, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 _GET_CONFIG = "sglang.srt.hf_transformers.get_config"
 _CACHED_FILE = "transformers.utils.cached_file"
@@ -96,7 +96,6 @@ class TestDraftWorkerAttentionBackend(CustomTestCase):
         draft_is_mla=False,
         draft_has_sliding_window=False,
         layout="nhd",
-        unified_verify=True,
         unified_memory=False,
         deterministic=False,
     ):
@@ -118,7 +117,6 @@ class TestDraftWorkerAttentionBackend(CustomTestCase):
                 return_value=(draft_is_mla, draft_has_sliding_window),
             ),
             envs.SGLANG_AITER_KV_CACHE_LAYOUT.override(layout),
-            envs.SGLANG_AITER_UNIFIED_VERIFY.override(unified_verify),
         ):
             return draft_worker_common.resolve_draft_worker_attention_backend()
 
@@ -130,7 +128,6 @@ class TestDraftWorkerAttentionBackend(CustomTestCase):
             dict(draft_is_mla=True),
             dict(draft_has_sliding_window=True),
             dict(layout="vectorized_5d"),
-            dict(unified_verify=False),
             dict(unified_memory=True),
             dict(deterministic=True),
         ):
