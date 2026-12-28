@@ -5014,7 +5014,17 @@ class Scheduler(
                 return
             self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
-                move([req], self.waiting_queue)
+                insert_at = None
+                # FCFS keeps list order, so a retracted request must return to
+                # its original arrival slot instead of the tail.
+                if is_retracted and self.schedule_policy == "fcfs":
+                    recv_time = req.time_stats.scheduler_recv_time
+                    insert_at = len(self.waiting_queue)
+                    for idx, waiting_req in enumerate(self.waiting_queue):
+                        if waiting_req.time_stats.scheduler_recv_time > recv_time:
+                            insert_at = idx
+                            break
+                move([req], self.waiting_queue, at=insert_at)
             elif not self.uocr_runtime.enqueue(
                 self.waiting_queue, req, is_retracted=is_retracted
             ):

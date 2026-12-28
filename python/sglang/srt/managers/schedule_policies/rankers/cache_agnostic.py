@@ -36,7 +36,7 @@ class FcfsRanker(BaseRanker):
             waiting_queue.sort(
                 key=lambda x: (
                     x.priority * self.priority_sign,
-                    x.time_stats.wait_queue_entry_time,
+                    x.time_stats.scheduler_recv_time,
                 )
             )
 
