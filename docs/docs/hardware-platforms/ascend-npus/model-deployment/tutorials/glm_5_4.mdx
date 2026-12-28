@@ -1,0 +1,329 @@
+---
+title: "GLM-5.4"
+metatags:
+  description: "Deploy GLM-5.4 on Ascend NPUs with SGLang, covering single-node and two-node serving and prefill-decode disaggregation."
+---
+
+## Introduction
+
+[GLM-5.4](https://docs.z.ai/guides/llm/glm-5.4) is a Mixture-of-Experts (MoE) model in the GLM (General Language Model)
+series developed by Zhipu AI. It uses a Loop Transformer architecture with dual-bank sparse attention and supports
+long-context generation.
+
+This document demonstrates the deployment of GLM-5.4 on Ascend 950PR and 950DT NPUs using SGLang, including single-node serving and
+two-node prefill-decode (PD) disaggregation on 950PR, and two-node co-located serving on 950DT.
+The examples use a GLM-5.4 MXFP8 checkpoint and a CANN 9.2.0 runtime.
+
+## Supported features
+
+| Feature                       | Example usage |
+|-------------------------------|---------------|
+| Tensor Parallelism            | `--tp-size 8` (950PR), `--tp-size 16` (950DT) |
+| Quantization                  | `--quantization mxfp8` (co-located), checkpoint configuration (PD) |
+| Sliding Window Attention      | `--swa-full-tokens-ratio 0.1` |
+| PD Disaggregation             | `--disaggregation-mode prefill` / `decode` with `--disaggregation-transfer-backend ascend` |
+| Chunked Prefill               | `--chunked-prefill-size 4096` |
+| NPU Graph                     | `--disable-prefill-cuda-graph` (both), `--disable-decode-cuda-graph` (PD only) |
+
+<Note>
+The **Example usage** column reflects the configurations below. For parameter details, see
+[Parameter Reference](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#parameter-reference).
+</Note>
+
+For feature compatibility and configuration constraints,
+see [Feature Compatibility](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-compatibility).
+
+## Prerequisites
+
+### Environment
+
+Before following this tutorial, complete the environment setup described in the following guides.
+
+- [Ascend NPU Quickstart](/docs/hardware-platforms/ascend-npus/getting-started/quick_start) walks you through launching
+  the official container image, starting the SGLang server, and sending a test request.
+- [SGLang Installation with NPU Support](/docs/hardware-platforms/ascend-npus/getting-started/installation) covers
+  component versions, installation from source or a Dockerfile, and recommended system settings.
+
+The examples assume eight 950PR/DT NPUs per node, CANN **9.2.0**, and compatible `sgl-kernel-npu` custom operators.
+PD disaggregation also requires inter-node HCCL/Gloo connectivity, MemFabric-Hybrid with device URMA support,
+and `sgl-router`.
+
+### Model weights
+
+Prepare a GLM-5.4 MXFP8 checkpoint and reserve sufficient disk space for the weights. For PD disaggregation,
+mount the same checkpoint on both nodes or distribute identical copies to the same local path.
+
+- [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) (MXFP8, approximately 780 GB).
+  The checkpoint is also available on [ModelScope](https://modelscope.cn/models/ZhipuAI/GLM-5.4).
+
+For hardware specifications (memory per device and devices per node),
+see [Ascend NPU Reference — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
+
+## Installation
+
+<Warning>
+Reserve at least **30 GB** of free disk space for the Docker image in addition to the space required for the model weights.
+</Warning>
+
+The following example uses the `cann9.2.0-950-glm54` image for 950PR and 950DT.
+For details, see [Docker image versions](/docs/hardware-platforms/ascend-npus/faq#8-docker-image-versions-stable-release-vs-daily-build).
+
+Install [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
+on each host. The following commands select all eight NPUs and mount the model directory at `/model` inside the container.
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   NAME: container name
+#   WEIGHTS: GLM-5.4 MXFP8 weight directory on the host
+#   SGLANG_ROOT: compatible SGLang source checkout on the host
+# ============================================================
+NAME=sglang-glm54
+WEIGHTS='/path/to/GLM-5.4'
+SGLANG_ROOT='/path/to/sglang'
+IMAGE=quay.io/ascend/sglang:cann9.2.0-950-glm54
+
+# Pull the image.
+docker pull "$IMAGE"
+
+# Create the container.
+docker run -itd --name "$NAME" --privileged --network=host --ipc=host \
+    -e ASCEND_VISIBLE_DEVICES=0-7 -e ASCEND_USE_FIA=1 \
+    -v /etc/ascend_install.info:/etc/ascend_install.info \
+    -v /usr/local/sbin:/usr/local/sbin \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    -v "$SGLANG_ROOT:/workspace/sglang:ro" \
+    -v "$WEIGHTS:/model:ro" \
+    --entrypoint bash "$IMAGE"
+
+# Enter the container.
+docker exec -it "$NAME" bash
+```
+
+Run the following commands in each worker shell before starting the server.
+
+```shell
+SGLANG_ROOT=/workspace/sglang
+export PYTHONPATH="${SGLANG_ROOT}/python:${PYTHONPATH:-}"
+SITE="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/sgl_kernel_npu/_cann/vendors/sgl_kernel_npu"
+export ASCEND_CUSTOM_OPP_PATH="$SITE:${ASCEND_CUSTOM_OPP_PATH:-}"
+export LD_LIBRARY_PATH="$SITE/op_api/lib:${LD_LIBRARY_PATH:-}"
+```
+
+## Online service deployment
+
+### 950PR
+
+#### Single-node deployment
+
+The following example deploys GLM-5.4 on a single 950PR node with **TP=8** for text generation.
+
+```shell
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: GLM-5.4 MXFP8 weight directory in the container
+# ============================================================
+MODEL_PATH='/model'
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+unset ASCEND_LAUNCH_BLOCKING HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
+export HCCL_BUFFSIZE=500 STREAMS_PER_DEVICE=32 SGLANG_SET_CPU_AFFINITY=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_SOCKET_IFNAME=lo
+export HCCL_OP_EXPANSION_MODE=AIV
+
+sglang serve \
+    --model-path "$MODEL_PATH" --served-model-name glm54 \
+    --host 0.0.0.0 --port 30000 \
+    --tp-size 8 \
+    --page-size 128 --trust-remote-code \
+    --attention-backend ascend --device npu \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
+    --max-running-requests 8 \
+    --chunked-prefill-size 4096 \
+    --disable-prefill-cuda-graph \
+    --quantization mxfp8 --language-model-only \
+    --swa-full-tokens-ratio 0.1 \
+    --mem-fraction-static 0.92 --max-prefill-tokens 16384
+```
+
+#### Prefill-decode disaggregation deployment
+
+The 950PR example uses **one prefill node and one decode node (1P1D)**. Each node loads a complete model
+instance across its eight NPUs.
+
+Both workers use **TP=8** and the Ascend transfer backend. Omit `--language-model-only` on both workers.
+Ensure that the decode node can reach the prefill node on ports `8995` (bootstrap) and `24670` (MemFabric store).
+
+Save the following script as `run_pd_node.sh` on both nodes. Update the IP addresses, network interface, and
+model path. Run `bash run_pd_node.sh prefill` on the prefill node and `bash run_pd_node.sh decode` on the decode node.
+
+```shell
+#!/usr/bin/env bash
+set -eo pipefail
+# ============================================================
+# Before running, update the following variables:
+#   PREFILL_IP, DECODE_IP: communication IP addresses
+#   NIC: HCCL/Gloo network interface name
+#   MODEL_PATH: GLM-5.4 MXFP8 weight directory in the container
+# ============================================================
+PREFILL_IP='<prefill-node-ip>'
+DECODE_IP='<decode-node-ip>'
+NIC='<network-interface>'
+MODEL_PATH='/model'
+
+ROLE="${1:?Usage: run_pd_node.sh prefill|decode}"
+case "$ROLE" in
+    prefill) HOST_IP="$PREFILL_IP"; PORT=30001 ;;
+    decode)  HOST_IP="$DECODE_IP";  PORT=30002 ;;
+    *) echo "Invalid role: $ROLE" >&2; exit 2 ;;
+esac
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+unset ASCEND_LAUNCH_BLOCKING HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
+export HCCL_BUFFSIZE=500 STREAMS_PER_DEVICE=32 SGLANG_SET_CPU_AFFINITY=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC"
+export SGLANG_HOST_IP="$HOST_IP"
+export HCCL_OP_EXPANSION_MODE=AICPU_TS
+export TORCH_COMPILE_DISABLE=1 TORCHDYNAMO_DISABLE=1
+export MF_HYBM_USE_VMM_SEGMENT=1
+export ASCEND_MF_STORE_URL="tcp://${PREFILL_IP}:24670"
+export ASCEND_MF_TRANSFER_PROTOCOL=device_urma
+
+sglang serve \
+    --model-path "$MODEL_PATH" --served-model-name glm54 \
+    --host "$HOST_IP" --port "$PORT" \
+    --tp-size 8 \
+    --page-size 128 --trust-remote-code \
+    --attention-backend ascend --device npu \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
+    --max-running-requests 8 \
+    --chunked-prefill-size 4096 \
+    --disable-prefill-cuda-graph \
+    --disaggregation-mode "$ROLE" \
+    --disaggregation-transfer-backend ascend \
+    --disaggregation-bootstrap-port 8995 \
+    --swa-full-tokens-ratio 0.1 \
+    --mem-fraction-static 0.87 --max-prefill-tokens 4096 \
+    --context-length 32768 --max-total-tokens 65536 \
+    --disable-decode-cuda-graph
+```
+
+Launch the router after both workers are ready. Set `--model-id` to the same value as `--served-model-name`
+on the workers.
+
+```shell
+# ============================================================
+# Before running, update the following variables:
+#   P_MASTER_IP: prefill node IP
+#   D_MASTER_IP: decode node IP
+#   ROUTER_HOST_IP: router listening IP
+# ============================================================
+P_MASTER_IP="<prefill-node-ip>"
+D_MASTER_IP="<decode-node-ip>"
+ROUTER_HOST_IP="<router-host-ip>"
+
+sgl-router \
+    --model-id glm54 \
+    --no-tokenizer \
+    --worker-urls "http://${P_MASTER_IP}:30001" \
+                  "http://${D_MASTER_IP}:30002" \
+    --host "${ROUTER_HOST_IP}" \
+    --port 30000
+```
+
+### 950DT
+
+#### Two-node co-located deployment
+
+Run the following command on both 950DT nodes with **TP=16** across 16 NPUs. Set `NODE_RANK` to `0` on the head
+node and `1` on the other node. Use the same `MASTER_IP` on both nodes.
+
+```shell
+NODE_RANK=0
+MASTER_IP='<node0-ip>'
+HOST_IP='<local-node-ip>'
+NIC='<network-interface>'
+MODEL_PATH='/model'
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+unset ASCEND_LAUNCH_BLOCKING HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
+export HCCL_BUFFSIZE=500 STREAMS_PER_DEVICE=32 SGLANG_SET_CPU_AFFINITY=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC"
+export SGLANG_HOST_IP="$HOST_IP"
+export HCCL_OP_EXPANSION_MODE=AIV
+
+sglang serve \
+    --model-path "$MODEL_PATH" --served-model-name glm54 \
+    --host 0.0.0.0 --port 30000 \
+    --nnodes 2 --node-rank "$NODE_RANK" \
+    --dist-init-addr "${MASTER_IP}:20000" \
+    --tp-size 16 \
+    --page-size 128 --trust-remote-code \
+    --attention-backend ascend --device npu \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
+    --max-running-requests 8 \
+    --chunked-prefill-size 4096 \
+    --disable-prefill-cuda-graph \
+    --quantization mxfp8 --language-model-only \
+    --swa-full-tokens-ratio 0.1 \
+    --mem-fraction-static 0.92 --max-prefill-tokens 16384
+```
+
+## Functional verification
+
+After the service starts, send a prompt to the single-node server, the head node for two-node co-located deployment,
+or the PD router on port `30000`.
+
+```shell
+# ============================================================
+# Before running, update the following variables:
+#   HOST: single-node server IP, head node IP, or PD router IP
+#   PORT: HTTP port for the server or router
+# ============================================================
+HOST="<router-or-server-ip>"
+PORT=30000
+
+curl "http://${HOST}:${PORT}/generate" \
+    -H "Content-Type: application/json" \
+    -d '{
+        "text": "What is the capital of France?",
+        "sampling_params": {
+            "max_new_tokens": 64,
+            "temperature": 0
+        }
+    }'
+```
+
+Expect an HTTP 200 response containing the generated answer (for example, "Paris").
+
+For additional examples, see
+[Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
+
+## Accuracy evaluation
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
+
+## Performance
+
+For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
+
+## Best practices
+
+The PD example uses `--context-length 32768` per request and `--max-total-tokens 65536` for the shared token pool.
+Tune `--mem-fraction-static`, `--chunked-prefill-size`, and `--max-running-requests` based on HBM usage,
+time to first token (TTFT), time per output token (TPOT), and request throughput.
+
+## Performance tuning
+
+For tuning guidance, see [Optimization on Ascend NPU](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning).
+
+## FAQ
+
+For common environment, installation, and parameter issues, refer to the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
