@@ -693,34 +693,46 @@ def _merged_experts_fused_moe_lora_add_impl(
         # cached table row keeps it.
         b_stage_config = {k: v for k, v in b_stage_config.items() if k != "USE_TMA"}
 
-    invoke_fused_moe_kernel(
-        intermediate.view(-1, max_lora_rank),
-        lora_b_virtual,
-        None,
-        output,
-        None,
-        None,
-        None,
-        topk_weights,
-        topk_ids,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        mul_routed_weight,
-        1,
-        b_stage_config,
-        tl.bfloat16 if hidden_states.dtype == torch.bfloat16 else tl.float16,
-        False,
-        False,
-        False,
-        False,
-        False,
-        None,
-        fuse_add_to_output=True,
-        add_output_mask=token_lora_mask,
-        router_topk=topk_ids.shape[1],
-        a_output_slices=a_output_slices,
-    )
+    def _expand(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, *, slices: int):
+        invoke_fused_moe_kernel(
+            a,
+            b,
+            None,
+            out,
+            None,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            1,
+            b_stage_config,
+            tl.bfloat16 if hidden_states.dtype == torch.bfloat16 else tl.float16,
+            False,
+            False,
+            False,
+            False,
+            False,
+            None,
+            fuse_add_to_output=True,
+            add_output_mask=token_lora_mask,
+            router_topk=topk_ids.shape[1],
+            a_output_slices=slices,
+        )
+
+    a = intermediate.view(-1, max_lora_rank)
+    if a_output_slices == 2 and mul_routed_weight:
+        # The paired expand kernel cannot multiply router weights. Reuse the
+        # joint shrink and weight each half in its own expand epilogue.
+        for a_slice, b_slice, out_slice in zip(
+            a.chunk(2, dim=1), lora_b_virtual.chunk(2, dim=1), output.chunk(2, dim=-1)
+        ):
+            _expand(a_slice, b_slice, out_slice, slices=1)
+    else:
+        _expand(a, lora_b_virtual, output, slices=a_output_slices)
 
 
 def merged_experts_fused_moe_lora_add(
