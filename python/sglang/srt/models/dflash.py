@@ -1167,7 +1167,7 @@ class DFlashDecoderLayer(nn.Module):
     def defers_output(self, hidden_states: torch.Tensor) -> bool:
         """Whether the MLP's output convolution travels to the consumer's residual add + RMSNorm instead of
         finishing in this layer; asked only of a layer with an MLP convolution and no post-feed-forward norm."""
-        return self.mlp_conv.fused
+        return muse_gfx95_like
 
     def defer_boundary_reduce(self, hidden_states: torch.Tensor) -> bool:
         """Whether o_proj and down_proj skip their all-reduce, leaving it to ``sublayer_boundary``; asked only of a

@@ -700,9 +700,6 @@ def test_forward_extend_does_not_offer_the_fused_step(monkeypatch, case):
 
 
 class _Conv:
-    def __init__(self, fused=False):
-        self.fused = fused
-
     def prepare(self, h):
         return h + 1, h.sum()
 
@@ -748,7 +745,7 @@ class _Mlp(_Sub):
         return x * self.scale
 
 
-def _decoder_layer(fused=False):
+def _decoder_layer():
     calls = {"norm": [], "attn": [], "mlp": []}
     with (
         patch.object(dm, "RMSNorm", lambda hidden_size, eps: _Norm(calls["norm"])),
@@ -761,7 +758,7 @@ def _decoder_layer(fused=False):
             layer_id=0,
             attention_cls=lambda **kwargs: _Attn(3.0, calls["attn"], "o_proj"),
             attention_conv=_Conv(),
-            mlp_conv=_Conv(fused),
+            mlp_conv=_Conv(),
         )
     assert layer.post_self_attn_layernorm is None
     assert layer.post_feedforward_layernorm is None
@@ -780,7 +777,8 @@ def _stock_layer_forward(h, r, fused):
 
 @pytest.mark.parametrize("fused", [False, True])
 def test_decoder_layer_runs_the_stock_sublayers(fused):
-    layer, calls = _decoder_layer(fused)
+    layer, calls = _decoder_layer()
+    layer.defers_output = lambda h: fused
     h, r = torch.randn(2, 3), torch.randn(2, 3)
     hidden, residual, pending = layer(None, h, None, r)
     want_h, want_r, want_k = _stock_layer_forward(h, r, fused)
@@ -821,6 +819,7 @@ def test_pass_through_around_hooks_keep_the_stock_layer(monkeypatch):
         monkeypatch.setattr(
             dm.DFlashDecoderLayer, name, dm.DFlashDecoderLayer.__dict__[name]
         )
+    monkeypatch.setattr(dm.DFlashDecoderLayer, "defers_output", lambda self, h: True)
     HookRegistry.reset()
     try:
         for name in _LAYER_STEPS:
@@ -830,7 +829,7 @@ def test_pass_through_around_hooks_keep_the_stock_layer(monkeypatch):
                 HookType.AROUND,
             )
         HookRegistry.apply_hooks()
-        layer, _ = _decoder_layer(fused=True)
+        layer, _ = _decoder_layer()
         h, r = torch.randn(2, 3), torch.randn(2, 3)
         hidden, residual, pending = layer(None, h, None, r)
         out, res = layer.sublayer_boundary(
