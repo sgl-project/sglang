@@ -20,7 +20,7 @@ from sglang.kernels.ops.attention.dsv4 import (
     fused_q_indexer_rope_hadamard_fp4_quant,
     fused_q_indexer_rope_hadamard_quant,
     plan_topk_v2,
-    topk_transform_paged,
+    topk_transform_paged_aot,
     topk_transform_paged_v2,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
@@ -368,7 +368,7 @@ def topk_transform_pytorch_vectorized(
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
-    """Vectorized PyTorch fallback for topk_transform_paged.
+    """Vectorized PyTorch fallback for topk_transform_paged_v2.
     All helper tensors (arange, zeros) are cached to avoid device-tensor
     creation during HIP/CUDA graph capture."""
 
@@ -551,8 +551,6 @@ class C4IndexerBackendMixin:
         forward_batch: ForwardBatch,
         indexer_metadata: PagedIndexerMetadata,
     ) -> bool:
-        if not envs.SGLANG_OPT_DSV4_NONPAGED_INDEXER.get():
-            return False
         # This path calls CUDA DeepGEMM and assumes the CUDA FP8+FP32 packed
         # indexer cache layout. Explicitly reject HIP, NPU, and other devices.
         if not is_cuda() or is_hip():
@@ -888,11 +886,33 @@ class C4IndexerBackendMixin:
             ]
 
         all_rows = slice(0, _c4sl.shape[0])
+        # XPU can select the v2 op with empty metadata and no routing plan.
+        xpu_topk_v2 = is_xpu() and self.dsa_topk_backend.should_use_topk_v2()
+
+        def prepare_topk_plan(rows: slice) -> Optional[torch.Tensor]:
+            if xpu_topk_v2:
+                return indexer_metadata.topk_metadata
+            # V2 reads the plan before its PDL wait on the score producer.
+            if not indexer_metadata.use_topk_v2:
+                return None
+            if c4_seq_lens is indexer_metadata.compressed_seq_lens:
+                if rows == all_rows:
+                    return indexer_metadata.topk_metadata
+                # Nonpaged scoring can use a different chunk size from paged.
+                size = indexer_metadata.rows_per_chunk
+                if (
+                    size
+                    and rows.start % size == 0
+                    and rows.stop == min(rows.start + size, query_rows)
+                ):
+                    assert indexer_metadata.topk_metadata_chunks is not None
+                    return indexer_metadata.topk_metadata_chunks[rows.start // size]
+            return plan_topk_v2(c4_seq_lens[rows])
 
         def run_topk_transform(
             rows: slice,
             logits: torch.Tensor,
-            topk_plan: Optional[torch.Tensor] = None,
+            topk_plan: Optional[torch.Tensor],
         ) -> None:
             row_raw_indices = raw_indices[rows] if raw_indices is not None else None
             if self.dsa_topk_backend.is_torch():
@@ -913,15 +933,9 @@ class C4IndexerBackendMixin:
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
-            elif indexer_metadata.use_topk_v2:
-                if topk_plan is None:
-                    # The cached plan routes rows by their index in the full
-                    # range, so a chunk needs one built over its own rows.
-                    topk_plan = (
-                        indexer_metadata.topk_metadata
-                        if rows == all_rows
-                        else plan_topk_v2(c4_seq_lens[rows])
-                    )
+            elif indexer_metadata.use_topk_v2 or xpu_topk_v2:
+                if not xpu_topk_v2:
+                    assert topk_plan is not None
                 topk_transform_paged_v2(
                     logits,
                     c4_seq_lens[rows],
@@ -932,7 +946,8 @@ class C4IndexerBackendMixin:
                     row_raw_indices,
                 )
             else:
-                topk_transform_paged(
+                # SGLANG_OPT_USE_TOPK_V2 off, ROCm / XPU only (CUDA always runs v2).
+                topk_transform_paged_aot(
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
@@ -955,15 +970,7 @@ class C4IndexerBackendMixin:
                 num_rows=nonpaged_plan.query_rows,
                 rows_per_chunk=nonpaged_plan.rows_per_chunk,
             ):
-                topk_plan = None
-                if indexer_metadata.use_topk_v2:
-                    # Plan before scoring so topk_transform_paged_v2 never runs
-                    # back-to-back with plan_topk_v2 on the same stream.
-                    topk_plan = (
-                        indexer_metadata.topk_metadata
-                        if rows == all_rows
-                        else plan_topk_v2(c4_seq_lens[rows])
-                    )
+                topk_plan = prepare_topk_plan(rows)
                 logits = self._nonpaged_mqa_logits(
                     q_indexer=q_indexer,
                     weights=weights,
@@ -992,6 +999,7 @@ class C4IndexerBackendMixin:
             k_scale = token_to_kv_pool.get_index_k_fp4_scale_buffer(c4_indexer.layer_id)
 
             def run_fp4_indexer(rows: slice) -> None:
+                topk_plan = prepare_topk_plan(rows)
                 logits = aiter_fp4_paged_mqa_logits(
                     q_fp4=q_fp4[rows],
                     q_scale=q_scale[rows],
@@ -1005,7 +1013,7 @@ class C4IndexerBackendMixin:
                     decode_workspace=metadata.fp4_decode_workspace,
                     prefill_workspace=metadata.fp4_prefill_workspace,
                 )
-                run_topk_transform(rows, logits)
+                run_topk_transform(rows, logits, topk_plan)
 
             # The scores are the layer's largest transient and their width tracks
             # context length, so prefill splits the rows into whatever fits the
@@ -1036,7 +1044,7 @@ class C4IndexerBackendMixin:
             def run_paged_indexer(
                 rows: slice,
                 metadata: torch.Tensor,
-                topk_plan: Optional[torch.Tensor] = None,
+                topk_plan: Optional[torch.Tensor],
             ) -> None:
                 row_q = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
                 logits = fn(
@@ -1074,7 +1082,9 @@ class C4IndexerBackendMixin:
                         topk_plans[chunk_idx] if topk_plans is not None else None,
                     )
             else:
-                run_paged_indexer(all_rows, deep_gemm_metadata)
+                run_paged_indexer(
+                    all_rows, deep_gemm_metadata, prepare_topk_plan(all_rows)
+                )
 
         if hisparse_coordinator is not None:
             if hisparse_decode:

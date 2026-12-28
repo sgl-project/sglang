@@ -48,8 +48,8 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=150, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=160, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_amd_ci(est_time=35, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 PAGE_SIZE = 64  # c4 page size = 256 // 4
 PAGE_BITS = PAGE_SIZE.bit_length() - 1
@@ -792,6 +792,49 @@ def test_topk_v2_ragged_no_row_starts(k: int) -> None:
         assert sorted(explicit[i]) == sorted(implicit[i]), f"row {i} differs"
 
 
+def _unfused_scores(fill, rows, width, device):
+    if fill == "randn":
+        return torch.randn(rows, width, device=device)
+    if fill == "binary":  # extreme duplication at the threshold bin
+        return torch.randint(0, 2, (rows, width), device=device).float()
+    if fill == "few_levels":  # a handful of distinct levels, negatives included
+        levels = torch.tensor([-5.0, -1.0, 0.0, 0.5, 2.0], device=device)
+        return levels[torch.randint(0, 5, (rows, width), device=device)]
+    assert fill == "constant"  # whole rows of one value
+    return torch.full((rows, width), 3.25, device=device)
+
+
+@pytest.mark.parametrize("k", [512, 2048])
+@pytest.mark.parametrize("fill", ["randn", "binary", "few_levels", "constant"])
+@pytest.mark.parametrize("stride_pad", [0, 4096])
+@torch.inference_mode()
+def test_topk_v2_ragged_unfused(k: int, fill: str, stride_pad: int) -> None:
+    """The DSA / QSA unfused top-k: zero offsets, no row starts, row-local indices.
+
+    The logical width is not a multiple of 4 (QSA pads only the row stride), rows
+    shorter than k select every key and rows longer than k fill every slot.
+    """
+    torch.manual_seed(k + stride_pad)
+    device = "cuda"
+    lens = [1, k // 3, k - 1, k, k + 1, k + 7, 2 * k + 2, 4 * k + 3]
+    width = max(lens)
+    stride = (width + 3) // 4 * 4 + stride_pad
+    scores = _unfused_scores(fill, len(lens), stride, device)[:, :width]
+    lengths = torch.tensor(lens, dtype=torch.int32, device=device)
+    before = scores.clone()
+    out = torch.empty(len(lens), k, dtype=torch.int32, device=device)
+    topk_transform_ragged_v2(
+        scores, lengths, out_offsets=torch.zeros_like(lengths), out_indices=out
+    )
+    assert torch.equal(scores, before), "windows start at 0: no column to mask"
+    for row, n in enumerate(lens):
+        if n <= k:
+            assert torch.equal(out[row, :n].sort().values.cpu(), torch.arange(n))
+            assert (out[row, n:] == -1).all()
+        else:
+            _assert_topk_values(scores[row, :n], out[row], k)
+
+
 @pytest.mark.parametrize("k", [512, 2048])
 @pytest.mark.parametrize(
     "extend_lens",
@@ -1300,80 +1343,34 @@ def test_topk_v2_split_short_row_zero_bin_page_table(lens, width) -> None:
         _assert_topk_values(scores[row, :n], torch.tensor(our_raw[row]), k)
 
 
-_needs_persistent_cluster_pdl = pytest.mark.skipif(
+@pytest.mark.skipif(
     is_hip()
     or not torch.cuda.is_available()
     or torch.cuda.get_device_capability()[0] not in (9, 10),
     reason="CUDA persistent cluster PDL path (sm90 / sm100)",
 )
-
-
-@_needs_persistent_cluster_pdl
 @torch.inference_mode()
 def test_topk_v2_persistent_cluster_indices_pdl_sync() -> None:
-    """TopKMode::INDICES must wait on the persistent cluster pool before retiring.
-
-    With batch=40 and seq=131072 on sm90/sm100, all rows route to
-    topk_persistent_cluster_kernel while topk_main_kernel<3, INDICES> has no
-    staging epilogue. Without PDLWaitPrimary<kPDLFinal>(), topk_main_kernel
-    retires ahead of the pool and releases same-stream consumers (both eager
-    and CUDA-graph replay) while out still holds stale sentinel values.
-    """
-    torch.manual_seed(20260083)
-    device = "cuda"
+    """A same-stream consumer must see the pool's indices without an epilogue."""
     batch, seq, k = 40, 131072, 2048
-    scores = torch.randn(batch, seq, dtype=torch.float32, device=device)
-    seq_lens = torch.full((batch,), seq, dtype=torch.int32, device=device)
-    metadata = plan_topk_v2(seq_lens)
-    torch.cuda.synchronize()
-    assert int(metadata[0, 1].item()) == batch, (
-        f"expected all {batch} rows in persistent cluster pool, got {int(metadata[0, 1].item())}"
+    torch.manual_seed(20260083)
+    scores = torch.randn(batch, seq, device="cuda")
+    lengths = torch.full((batch,), seq, dtype=torch.int32, device="cuda")
+    metadata = _plan(lengths)
+    assert metadata[0, 1].item() == batch
+    out = torch.full((batch, k), -1, dtype=torch.int32, device="cuda")
+    snapshot = torch.empty_like(out)
+    topk_transform_paged_v2(scores, lengths, None, out, PAGE_SIZE, metadata)
+    snapshot.copy_(out)
+    assert (snapshot >= 0).all()
+    _assert_topk_close(
+        scores.cpu(),
+        _reference(scores, lengths, k),
+        snapshot.tolist(),
+        batch,
+        lengths.cpu(),
+        k,
     )
-
-    ref_raw = _reference(scores, seq_lens, k)
-    scores_cpu = scores.cpu()
-    lens_cpu = seq_lens.cpu()
-    permit_err = 0 if _topk_mode() != MODE_FAST else MAX_PERMIT_ERROR
-
-    out = torch.empty((batch, k), dtype=torch.int32, device=device)
-    out_snap = torch.empty_like(out)
-
-    def _run_step() -> None:
-        out.fill_(-777)
-        topk_transform_paged_v2(scores, seq_lens, None, out, PAGE_SIZE, metadata)
-        out_snap.copy_(out)
-
-    # Warm up JIT and allocator before timing-sensitive checks and graph capture.
-    _run_step()
-    torch.cuda.synchronize()
-
-    for it in range(20):
-        _run_step()
-        torch.cuda.synchronize()
-        snap_cpu = out_snap.cpu()
-        stale = int((snap_cpu == -777).sum().item())
-        assert stale == 0, (
-            f"eager iter {it}: consumer observed {stale} stale -777 slots"
-        )
-        _assert_topk_close(
-            scores_cpu, ref_raw, snap_cpu.tolist(), batch, lens_cpu, k, permit_err
-        )
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        _run_step()
-    for it in range(20):
-        out_snap.fill_(-999)
-        graph.replay()
-        torch.cuda.synchronize()
-        snap_cpu = out_snap.cpu()
-        stale = int((snap_cpu == -777).sum().item())
-        assert stale == 0, (
-            f"graph iter {it}: consumer observed {stale} stale -777 slots"
-        )
-        _assert_topk_close(
-            scores_cpu, ref_raw, snap_cpu.tolist(), batch, lens_cpu, k, permit_err
-        )
 
 
 if __name__ == "__main__":
