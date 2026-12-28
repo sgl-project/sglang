@@ -255,13 +255,13 @@ def time_bursts(
 
 
 def capture_graph(
-    step: Callable[[], torch.Tensor],
+    step: Callable[[torch.Tensor], torch.Tensor],
     capture: Optional[Callable[[], ContextManager[None]]],
-    ingraph_calls: int,
+    inps: List[torch.Tensor],
     barrier: Callable[[], None],
     n_warmup: int,
 ) -> Tuple[CUDAGraph, torch.Tensor]:
-    """Warm ``step`` up eagerly, then capture ``ingraph_calls`` back-to-back calls of it into a graph.
+    """Warm ``step`` up eagerly, then capture one call per tensor in ``inps`` back to back into a graph.
 
     A class that brings no ``capture`` scope is captured plainly, with nothing registered with the peers; whether its
     replay then reads what it should is what ``graph_error`` measures.
@@ -271,7 +271,7 @@ def capture_graph(
     # Eager warm-up first: it builds kernels and workspaces outside the graph. Inside a capture context a non-captured
     # call is a warm-up that returns zeros, so it would not exercise the kernel.
     for _ in range(n_warmup):
-        step()
+        step(inps[0])
     barrier()
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
@@ -280,8 +280,8 @@ def capture_graph(
     # capture ends, on every rank.
     with capture() if capture is not None else contextlib.nullcontext():
         with torch.cuda.graph(graph, stream=stream):
-            for _ in range(ingraph_calls):
-                out = step()
+            for x in inps:
+                out = step(x)
     # Registration only agreed on the peers' addresses, it did not wait for them. A rank that replays now hands its
     # kernel an address a peer has yet to publish.
     barrier()
@@ -306,34 +306,36 @@ def eager_error(
 
 
 def graph_error(
-    step: Callable[[], torch.Tensor],
+    step: Callable[[torch.Tensor], torch.Tensor],
     graph: CUDAGraph,
     captured_out: torch.Tensor,
-    inp: torch.Tensor,
-    source: torch.Tensor,
-    ingraph_calls: int,
+    inps: List[torch.Tensor],
+    sources: List[torch.Tensor],
     barrier: Callable[[], None],
 ) -> Tuple[float, str]:
     """(relative error, where it is not finite) of one graph replay against the same calls launched eagerly.
 
     The timed path in graph mode is the replay, and the eager check never touches it: a graph registered with a peer
     address that was not published yet reads stale memory and still returns finite numbers. Both sides here run the
-    same ``ingraph_calls`` calls on the same input ``source``, so the loss of the codec itself cancels out and what is
-    left is the registration. It is a collective: every rank runs it. The last thing it does is refill ``inp`` with
-    ``source``, so the timed calls that follow read the input both sides were checked on.
+    same calls on the same distinct inputs ``sources``, so the loss of the codec itself cancels out and what is left
+    is the registration. It is a collective: every rank runs it. The last thing it does is refill each buffer in
+    ``inps`` from ``sources``, so the timed calls that follow read the inputs both sides were checked on.
     """
-    inp.copy_(source)
-    for _ in range(ingraph_calls):
-        out = step()
+    for x, src in zip(inps, sources):
+        x.copy_(src)
+    for x in inps:
+        out = step(x)
     # A copy, because the next call may write the buffer this output lives in again.
     expected = out.float().clone()
     barrier()
-    inp.copy_(source)
+    for x, src in zip(inps, sources):
+        x.copy_(src)
     graph.replay()
     torch.cuda.synchronize()
     barrier()
     result = _relative_error(captured_out, expected)
-    inp.copy_(source)
+    for x, src in zip(inps, sources):
+        x.copy_(src)
     return result
 
 
@@ -386,39 +388,46 @@ def run_backend(
     inp = _random_input(size // 2, device, seed)
     error, bad, in_place = eager_error(backend, inp)
 
-    def step() -> torch.Tensor:
+    def step(x: torch.Tensor) -> torch.Tensor:
         # What is timed is one out-of-place all-reduce, the call a server makes. A backend that reduces into its
         # input is given a copy, the way ``GroupCoordinator._all_reduce_out_place`` clones for PyMscclpp and for its
         # own in-place fallback, so that copy is counted where the server pays it.
-        return backend.call(inp.clone() if in_place else inp)
+        return backend.call(x.clone() if in_place else x)
 
     if bad:
         report_nonfinite(
             timing.raw_dir, backend.name, timing.mode, "eager", inp, seed, bad
         )
     if timing.mode == "graph":
+        inps = [
+            _random_input(size // 2, device, _input_seed(rank, size, f"timed-{i}"))
+            for i in range(timing.ingraph_calls)
+        ]
         graph, captured = capture_graph(
-            step, backend.capture, timing.ingraph_calls, barrier, timing.n_warmup
+            step, backend.capture, inps, barrier, timing.n_warmup
         )
         # Warm the replay up, with a barrier after each so the ranks stay together. None of this is timed.
         for _ in range(timing.n_warmup):
             graph.replay()
             barrier()
-        graph_seed = _input_seed(rank, size, "graph")
-        source = _random_input(size // 2, device, graph_seed)
-        replay_error, bad = graph_error(
-            step, graph, captured, inp, source, timing.ingraph_calls, barrier
-        )
+        graph_seed = _input_seed(rank, size, f"graph-{timing.ingraph_calls - 1}")
+        sources = [
+            _random_input(size // 2, device, _input_seed(rank, size, f"graph-{i}"))
+            for i in range(timing.ingraph_calls)
+        ]
+        replay_error, bad = graph_error(step, graph, captured, inps, sources, barrier)
         if bad:
             report_nonfinite(
-                timing.raw_dir, backend.name, timing.mode, "graph", source, graph_seed, bad
+                timing.raw_dir, backend.name, timing.mode, "graph", sources[-1], graph_seed, bad
             )  # fmt: skip
         error = max(error, replay_error)
         call: Callable[[], object] = graph.replay
     else:
         for _ in range(timing.n_warmup):
-            step()
-        call = step
+            step(inp)
+
+        def call() -> torch.Tensor:
+            return step(inp)
     barrier()
     kept = time_bursts(
         call=call,

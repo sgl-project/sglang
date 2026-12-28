@@ -220,7 +220,9 @@ class RunBackendTest(CustomTestCase):
              mock.patch.object(worker, "graph_error", return_value=(0.25, "")):  # fmt: skip
             rows, _, bursts = self.run_backend(backend(), mode="graph", n_warmup=2)
         self.assertEqual({r["precision_error"] for r in rows}, {0.25})
-        self.assertEqual(capture.call_args.args[2], 10)  # ingraph_calls
+        inps = capture.call_args.args[2]
+        self.assertEqual(len(inps), 10)  # ingraph_calls
+        self.assertEqual(len({x.data_ptr() for x in inps}), 10)  # distinct buffers
         self.assertEqual(
             graph.replay.call_count, 2
         )  # the warm-up replays, none of them timed
