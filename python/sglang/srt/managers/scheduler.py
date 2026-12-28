@@ -298,6 +298,7 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 )
 from sglang.srt.managers.scheduler_components.dp_attn import (
     DRAIN_STATE_NO_LISTENER,
+    DPExtensionWord,
     MLP_SYNC_CARRIES_DRAIN_STATE,
     SchedulerDPAttnAdapter,
     should_skip_scheduler_all_gather,
@@ -1725,6 +1726,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        # None until the first MLP-sync gather lands.
+        self._dp_any_rank_at_min_bs: Optional[bool] = None
+        self._dp_local_at_min_bs = False
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1768,6 +1772,13 @@ class Scheduler(
             self.dynamic_chunk_sizer = sizer
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        if self.attn_dp_enabled and self.prefill_decode_interval_min_bs > 0:
+            # Snapshot here: the spec path gathers twice a step, and the
+            # callback must not recount from the batch it is handed.
+            self._dp_local_at_min_bs = (
+                sum(1 for req in self.running_reqs if not req.is_prefill_only)
+                >= self.prefill_decode_interval_min_bs
+            )
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1777,14 +1788,38 @@ class Scheduler(
         # idles the GPU between chunks. DP attention keeps the synchronized
         # cadence because peer ranks may still be decoding.
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
-        if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
-            nothing_decodes and not self.require_mlp_sync
-        ):
+        below_min_bs = running_batch.batch_size() < self.prefill_decode_interval_min_bs
+        if self.attn_dp_enabled and self._dp_any_rank_at_min_bs is not None:
+            # Ranks step in lockstep; judge the threshold cluster-wide.
+            below_min_bs = not self._dp_any_rank_at_min_bs
+        if below_min_bs or (nothing_decodes and not self.require_mlp_sync):
             self._prefill_decode_interval_remaining = 0
             return False
 
         self._prefill_decode_interval_remaining -= 1
         return True
+
+    def _dp_min_bs_callbacks(self) -> dict:
+        if not (
+            self.attn_dp_enabled
+            and self.prefill_decode_interval > 0
+            and self.prefill_decode_interval_min_bs > 0
+        ):
+            return {}
+        return dict(
+            get_extension_word=self._dp_min_bs_word,
+            on_extension_word=self._on_dp_min_bs_words,
+        )
+
+    def _dp_min_bs_word(self, batch: Optional[ScheduleBatch]) -> int:
+        return int(self._dp_local_at_min_bs)
+
+    def _on_dp_min_bs_words(self, word: DPExtensionWord) -> None:
+        if word.words is None:
+            self._dp_any_rank_at_min_bs = None
+            return
+        # == 1: rows outside the DP group can hold stale values.
+        self._dp_any_rank_at_min_bs = bool((word.words == 1).any())
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
         # A DP peer below prefill_decode_interval_min_bs does not defer and runs
@@ -1793,6 +1828,8 @@ class Scheduler(
             not self.require_mlp_sync
             or self.prefill_decode_interval_min_bs == 0
             or self.prefill_delayer is None
+            # Cluster-wide decision: every rank defers, no peer in the gather.
+            or (self.attn_dp_enabled and self._dp_any_rank_at_min_bs is not None)
         ):
             return
         PrefillDelayerSinglePassExecutor(
@@ -3310,6 +3347,7 @@ class Scheduler(
             **self.gc_controller.full_gc_vote_callbacks(),
             **self.profiler_manager.dp_decode_hold_callbacks(),
             **self._dp_drain_column_callbacks(),
+            **self._dp_min_bs_callbacks(),
         )
 
     def _dp_drain_column_callbacks(self) -> dict:

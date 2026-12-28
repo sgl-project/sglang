@@ -31,13 +31,21 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_scheduler(
-    *, interval: int, min_bs: int, require_mlp_sync: bool = False
+    *,
+    interval: int,
+    min_bs: int,
+    require_mlp_sync: bool = False,
+    attn_dp_enabled: bool = False,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.require_mlp_sync = require_mlp_sync
+    scheduler.attn_dp_enabled = attn_dp_enabled
+    scheduler._dp_any_rank_at_min_bs = None
+    scheduler.running_reqs = []
+    scheduler._dp_local_at_min_bs = False
     return scheduler
 
 
@@ -74,6 +82,120 @@ class TestPrefillDecodeIntervalMinBs(unittest.TestCase):
         self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(5)))
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
+
+
+class TestPrefillDecodeIntervalDpMinBs(unittest.TestCase):
+    def _make_dp_scheduler(self, *, min_bs: int = 6) -> Scheduler:
+        return _make_scheduler(
+            interval=2,
+            min_bs=min_bs,
+            require_mlp_sync=True,
+            attn_dp_enabled=True,
+        )
+
+    def test_peer_at_threshold_defers_despite_local_below(self):
+        scheduler = self._make_dp_scheduler()
+        scheduler._dp_any_rank_at_min_bs = True
+        _arm(scheduler)
+
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(5)))
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(5)))
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(5)))
+
+    def test_no_rank_at_threshold_in_snapshot_admits(self):
+        scheduler = self._make_dp_scheduler()
+        scheduler._dp_any_rank_at_min_bs = False
+        _arm(scheduler)
+
+        # Snapshot says no rank was at the threshold, so admit even
+        # though the local batch has since grown past min_bs.
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(9)))
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
+
+    def test_no_gather_data_falls_back_to_local_batch(self):
+        scheduler = self._make_dp_scheduler()
+        _arm(scheduler)
+
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(5)))
+        _arm(scheduler)
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(6)))
+
+    def test_on_words(self):
+        scheduler = self._make_dp_scheduler()
+
+        scheduler._on_dp_min_bs_words(
+            SimpleNamespace(words=torch.tensor([[0, 0], [1, 0]]))
+        )
+        self.assertTrue(scheduler._dp_any_rank_at_min_bs)
+
+        scheduler._on_dp_min_bs_words(SimpleNamespace(words=torch.zeros(2, 2)))
+        self.assertFalse(scheduler._dp_any_rank_at_min_bs)
+
+        # Stale rows outside the DP group must not count as at-threshold.
+        scheduler._on_dp_min_bs_words(
+            SimpleNamespace(words=torch.tensor([[7], [-3]]))
+        )
+        self.assertFalse(scheduler._dp_any_rank_at_min_bs)
+
+        scheduler._on_dp_min_bs_words(SimpleNamespace(words=None))
+        self.assertIsNone(scheduler._dp_any_rank_at_min_bs)
+
+    def test_word_reports_snapshot_not_callback_batch(self):
+        # The spec path gathers twice a step, first with a None or prefill
+        # batch; both gathers must report the snapshot from scheduling.
+        scheduler = self._make_dp_scheduler()
+        scheduler.running_reqs = [
+            SimpleNamespace(is_prefill_only=False) for _ in range(5)
+        ] + [SimpleNamespace(is_prefill_only=True)]
+        scheduler._should_defer_prefill(_make_running_batch(5))
+        self.assertEqual(scheduler._dp_min_bs_word(None), 0)
+        self.assertEqual(scheduler._dp_min_bs_word(_make_running_batch(9)), 0)
+
+        scheduler.running_reqs.append(SimpleNamespace(is_prefill_only=False))
+        scheduler._should_defer_prefill(_make_running_batch(6))
+        self.assertEqual(scheduler._dp_min_bs_word(None), 1)
+
+    def test_fake_gather_agrees_across_ranks(self):
+        ranks = [self._make_dp_scheduler() for _ in range(2)]
+        for rank, decoding in zip(ranks, (5, 6)):
+            rank.running_reqs = [
+                SimpleNamespace(is_prefill_only=False) for _ in range(decoding)
+            ]
+            rank._should_defer_prefill(_make_running_batch(decoding))
+            _arm(rank)
+        words = torch.tensor([[rank._dp_min_bs_word(None)] for rank in ranks])
+        for rank in ranks:
+            rank._on_dp_min_bs_words(SimpleNamespace(words=words))
+        # The rank below the threshold defers too; decisions match.
+        self.assertEqual(
+            [rank._should_defer_prefill(_make_running_batch(5)) for rank in ranks],
+            [True, True],
+        )
+
+    def test_delayer_negotiation_skipped_under_cluster_decision(self):
+        scheduler = self._make_dp_scheduler()
+        scheduler.prefill_delayer = Mock()
+        with patch(
+            "sglang.srt.managers.scheduler.PrefillDelayerSinglePassExecutor"
+        ) as executor:
+            scheduler._dp_any_rank_at_min_bs = True
+            scheduler._negotiate_prefill_delayer_while_deferring()
+            executor.assert_not_called()
+
+            # Fallback (no gather data): a peer may be in the delayer gather.
+            scheduler._dp_any_rank_at_min_bs = None
+            scheduler._negotiate_prefill_delayer_while_deferring()
+            executor.assert_called_once()
+
+    def test_callbacks_only_when_dp_interval_and_min_bs(self):
+        self.assertEqual(self._make_dp_scheduler(min_bs=0)._dp_min_bs_callbacks(), {})
+        self.assertEqual(
+            _make_scheduler(interval=2, min_bs=6)._dp_min_bs_callbacks(), {}
+        )
+        self.assertEqual(
+            set(self._make_dp_scheduler()._dp_min_bs_callbacks()),
+            {"get_extension_word", "on_extension_word"},
+        )
 
 
 class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
