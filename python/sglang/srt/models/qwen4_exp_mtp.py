@@ -37,6 +37,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         prefix: str = "",
     ) -> None:
         nn.Module.__init__(self)
+        self._last_loaded_params: set[str] = set()
         quant_config = self.own_quant_config(config, quant_config)
 
         self.is_mrope_enabled = self._is_mrope_enabled(config)

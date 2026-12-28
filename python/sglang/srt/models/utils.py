@@ -17,9 +17,49 @@ from functools import lru_cache
 
 import numpy as np
 import torch
+from torch import nn
 
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import is_npu
+
+_PRIMARY_MTP_WEIGHT_NAMES = frozenset(
+    {
+        "weight",
+        "qweight",
+        "weight_packed",
+        "w13_weight",
+        "w2_weight",
+        "w13_qweight",
+        "w2_qweight",
+        "w13_weight_packed",
+        "w2_weight_packed",
+    }
+)
+
+
+def validate_mtp_loaded_weights(
+    model: nn.Module,
+    loaded_params: set[str],
+    *,
+    shared_prefixes: tuple[str, ...] = ("model.embed_tokens.", "lm_head."),
+) -> None:
+    # Shared target weights and optional/online quantization scales are excluded.
+    required = {
+        name
+        for name, _ in model.named_parameters()
+        if not name.startswith(shared_prefixes)
+        and name.rsplit(".", 1)[-1] in _PRIMARY_MTP_WEIGHT_NAMES
+    }
+    missing = sorted(required - loaded_params)
+    if missing:
+        preview = ", ".join(missing[:10])
+        if len(missing) > 10:
+            preview += f" (+{len(missing) - 10} more)"
+        raise ValueError(
+            f"{type(model).__name__} is missing {len(missing)}/{len(required)} "
+            f"required MTP weights, including {preview}. "
+            "Ensure the checkpoint includes mtp.* weights or disable MTP speculative decoding."
+        )
 
 
 def keeps_no_quant_config(hf_config, quant_config) -> None:

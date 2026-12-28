@@ -1,4 +1,4 @@
-"""Model-owned MTP checkpoint selection, without allocating model weights."""
+"""Model-owned MTP checkpoint selection and full-load validation."""
 
 import unittest
 from types import SimpleNamespace
@@ -109,6 +109,128 @@ class TestQwenCheckpointSelection(CustomTestCase):
             with self.subTest(name=name):
                 self.assertEqual(main.is_unused_checkpoint_weight(name), main_unused)
                 self.assertEqual(draft.is_unused_checkpoint_weight(name), draft_unused)
+
+
+class TestQwenMtpWeightLoadValidation(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from sglang.test.layer_ut_utils import setup_single_process_dist
+
+        super().setUpClass()
+        setup_single_process_dist(cls)
+
+    @staticmethod
+    def _checkpoint(model):
+        for name, param in model.named_parameters():
+            if name in ("model.embed_tokens.weight", "lm_head.weight"):
+                continue
+            key = "mtp." + name.removeprefix("model.")
+            weight = torch.ones_like(param)
+            if name.endswith((".qkv_proj.weight", ".gate_up_proj.weight")):
+                layer = model.get_submodule(name.removesuffix(".weight"))
+                prefix, proj, _ = key.rsplit(".", 2)
+                parts = ("q", "k", "v") if proj == "qkv_proj" else ("gate", "up")
+                for part, shard in zip(parts, weight.split(layer.output_sizes)):
+                    yield f"{prefix}.{part}_proj.weight", shard
+            elif name.endswith((".w13_weight", ".w2_weight")):
+                prefix, leaf = key.rsplit(".", 1)
+                parts = ("gate", "up") if leaf == "w13_weight" else ("down",)
+                for i, expert in enumerate(weight):
+                    for part, shard in zip(parts, expert.chunk(len(parts))):
+                        yield f"{prefix}.{i}.{part}_proj.weight", shard
+            else:
+                yield key, weight
+
+    @staticmethod
+    def _cases():
+        from transformers import Qwen3MoeConfig
+
+        from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
+        from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+        from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+        from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+        from sglang.srt.models.qwen3_moe_mtp import Qwen3MoeForCausalLMMTP
+        from sglang.srt.models.qwen3_next_mtp import Qwen3NextForCausalLMMTP
+        from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+
+        tiny = dict(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            num_experts=2,
+            num_experts_per_tok=1,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            max_position_embeddings=32,
+            partial_rotary_factor=1.0,
+            # Pure-PyTorch RoPE avoids platform-specific rotary kernels on CPU.
+            rope_scaling=dict(
+                rope_type="longrope",
+                short_factor=[1.0] * 4,
+                long_factor=[1.0] * 4,
+                factor=1.0,
+                original_max_position_embeddings=32,
+            ),
+        )
+        return (
+            (Qwen3_5ForCausalLMMTP, Qwen3_5TextConfig(**tiny), "fc.weight"),
+            (
+                Qwen4ExpForCausalLMMTP,
+                Qwen4ExpTextConfig(**tiny, hc_count=2, hc_lowrank=8),
+                "fc_embedding.weight",
+            ),
+            (Qwen3NextForCausalLMMTP, Qwen3NextConfig(**tiny), "model.norm.weight"),
+            (
+                Qwen3MoeForCausalLMMTP,
+                Qwen3MoeConfig(**tiny),
+                "pre_fc_norm_hidden.weight",
+            ),
+        )
+
+    def test_full_and_partial_loads(self):
+        """Full loads reject missing MTP weights while partial updates remain allowed."""
+        from sglang.srt.model_loader.loader import _load_validated_weights
+        from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+        from sglang.srt.runtime_context import get_context, get_flags
+
+        self.enterContext(get_context().override_server_args(device="cpu"))
+        self.enterContext(
+            get_flags().moe.override(a2a_backend=None, runner_backend=None)
+        )
+        for cls, config, omitted in self._cases():
+            with self.subTest(model=cls.__name__), torch.device("cpu"):
+                model = cls(config)
+                embedding = torch.zeros(config.vocab_size, config.hidden_size)
+                with self.assertRaises(ValueError) as cm:
+                    _load_validated_weights(
+                        model, [("model.embed_tokens.weight", embedding)]
+                    )
+                self.assertIn(cls.__name__, str(cm.exception))
+                if cls is Qwen3_5ForCausalLMMTP:
+                    skipped = [
+                        ("mtp.unused.weight", torch.empty(0)),
+                        ("mtp.layers.1.mlp.experts.0.up_proj.weight", torch.empty(0)),
+                    ]
+                    self.assertEqual(model.load_weights(skipped), set())
+
+                weights = dict(self._checkpoint(model))
+                _load_validated_weights(model, weights.items())
+
+                key = "mtp." + omitted.removeprefix("model.")
+                update = torch.zeros_like(weights.pop(key))
+                with self.assertRaises(ValueError) as cm:
+                    _load_validated_weights(model, weights.items())
+                self.assertIn(omitted, str(cm.exception))
+
+                if cls is Qwen3_5ForCausalLMMTP:
+                    _load_validated_weights(
+                        model, [(key, update)], validate_complete=False
+                    )
+                    torch.testing.assert_close(model.get_parameter(omitted), update)
 
 
 if __name__ == "__main__":

@@ -1106,7 +1106,7 @@ class Qwen3MoeForCausalLM(nn.Module):
 
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
-    ):
+    ) -> set[str]:
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             ("qkv_proj", "q_proj", "q"),
@@ -1125,6 +1125,7 @@ class Qwen3MoeForCausalLM(nn.Module):
 
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
+        loaded_params: set[str] = set()
 
         for name, loaded_weight in weights:
             if self._is_unused_checkpoint_weight(name, is_mtp):
@@ -1176,6 +1177,7 @@ class Qwen3MoeForCausalLM(nn.Module):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 # Track if this is an expert weight to enable early skipping
@@ -1203,6 +1205,7 @@ class Qwen3MoeForCausalLM(nn.Module):
                         shard_id=shard_id,
                         expert_id=expert_id,
                     )
+                    loaded_params.add(name)
                     break
                 else:
                     if is_expert_weight:
@@ -1221,6 +1224,7 @@ class Qwen3MoeForCausalLM(nn.Module):
                             param, "weight_loader", default_weight_loader
                         )
                         weight_loader(param, loaded_weight)
+                        loaded_params.add(name)
                     else:
                         logger.warning(f"Parameter {name} not found in params_dict")
 
@@ -1234,6 +1238,7 @@ class Qwen3MoeForCausalLM(nn.Module):
                     )
                 }
             )
+        return loaded_params
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):

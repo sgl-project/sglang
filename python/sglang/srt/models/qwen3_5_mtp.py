@@ -41,6 +41,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER, Qwen3_5ForCausalLM
+from sglang.srt.models.utils import validate_mtp_loaded_weights
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -170,6 +171,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         prefix: str = "",
     ) -> None:
         nn.Module.__init__(self)
+        self._last_loaded_params: set[str] = set()
         quant_config = self.own_quant_config(config, quant_config)
 
         self.is_mrope_enabled = self._is_mrope_enabled(config)
@@ -420,9 +422,15 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             input_ids, hidden_states, self.lm_head, forward_batch
         )
 
+    def begin_full_weight_load(self) -> None:
+        self._last_loaded_params = set()
+
+    def validate_loaded_weights(self) -> None:
+        validate_mtp_loaded_weights(self, self._last_loaded_params)
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
-    ):
+    ) -> set[str]:
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
 
@@ -552,7 +560,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 param = params_dict[name_mapped]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight, shard_id)
-                name = name_mapped
+                loaded_params.add(name_mapped)
                 break
             else:
                 # 2) Process MoE expert weights (including fused experts)
@@ -609,7 +617,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                             shard_id=shard_id,
                             expert_id=expert_id,
                         )
-                    name = name_mapped
+                    loaded_params.add(name_mapped)
                     break
                 else:
                     # Skip expert weight if not handled by current rank
@@ -626,12 +634,13 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                             param, "weight_loader", default_weight_loader
                         )
                         weight_loader(param, loaded_weight)
+                        loaded_params.add(name)
                     else:
                         logger.warning_once(
                             f"Parameter {name} not found in params_dict, skip loading"
                         )
 
-            loaded_params.add(name)
+        self._last_loaded_params = loaded_params
         return loaded_params
 
 

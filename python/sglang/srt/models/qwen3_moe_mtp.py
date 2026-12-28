@@ -30,6 +30,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_moe import Qwen3MoeForCausalLM, Qwen3MoeModel
+from sglang.srt.models.utils import validate_mtp_loaded_weights
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 
@@ -44,6 +45,7 @@ class Qwen3MoeForCausalLMMTP(Qwen3MoeForCausalLM):
         prefix: str = "",
     ) -> None:
         nn.Module.__init__(self)
+        self._last_loaded_params: set[str] = set()
         self.config = config
         config.num_hidden_layers = 1
         self.quant_config = quant_config
@@ -124,10 +126,18 @@ class Qwen3MoeForCausalLMMTP(Qwen3MoeForCausalLM):
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self._is_unused_checkpoint_weight(name, is_mtp=True)
 
+    def begin_full_weight_load(self) -> None:
+        self._last_loaded_params = set()
+
+    def validate_loaded_weights(self) -> None:
+        validate_mtp_loaded_weights(self, self._last_loaded_params)
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
-    ):
-        return super().load_weights(weights, is_mtp=True)
+    ) -> set[str]:
+        loaded_params = super().load_weights(weights, is_mtp=True)
+        self._last_loaded_params = loaded_params
+        return loaded_params
 
 
 EntryClass = [Qwen3MoeForCausalLMMTP]

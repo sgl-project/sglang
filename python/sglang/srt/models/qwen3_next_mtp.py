@@ -34,7 +34,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM, Qwen3NextModel
-from sglang.srt.models.utils import npu_draft_quant_config
+from sglang.srt.models.utils import npu_draft_quant_config, validate_mtp_loaded_weights
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu
 
@@ -54,6 +54,7 @@ class Qwen3NextForCausalLMMTP(Qwen3NextForCausalLM):
         prefix: str = "",
     ) -> None:
         nn.Module.__init__(self)
+        self._last_loaded_params: set[str] = set()
         # Deep-copy so MTP mutations below don't leak into the target's config.
         config = copy.deepcopy(config)
         self.config = config
@@ -144,10 +145,18 @@ class Qwen3NextForCausalLMMTP(Qwen3NextForCausalLM):
             input_ids, hidden_states, self.lm_head, forward_batch
         )
 
+    def begin_full_weight_load(self) -> None:
+        self._last_loaded_params = set()
+
+    def validate_loaded_weights(self) -> None:
+        validate_mtp_loaded_weights(self, self._last_loaded_params)
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
-    ):
-        super().load_weights(weights, is_mtp=True)
+    ) -> set[str]:
+        loaded_params = super().load_weights(weights, is_mtp=True)
+        self._last_loaded_params = loaded_params
+        return loaded_params
 
 
 EntryClass = [Qwen3NextForCausalLMMTP]
