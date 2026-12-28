@@ -3193,6 +3193,7 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+    _draft_glue_failed = False
 
     def __init__(
         self,
@@ -5049,17 +5050,25 @@ class DeepseekV4AscendAttnBackend(
 
     def _draft_metadata_glue_enabled(self, ctx) -> bool:
         """Whether this replay can use the fused draft metadata launch."""
+        if not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get():
+            return False
+
+        if self._draft_glue_failed:
+            return False
+
+        if self.glue_draft_metadata():
+            return False
+
+        if not ctx.graph_mode.is_target_verify() or ctx.is_idle_replay:
+            return False
+
+        if ctx.ragged_layout is not None or self._draft_swa_ring_size is None:
+            return False
+
         positions = ctx.forward_batch.positions
         return (
-            envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get()
-            and not getattr(self, "_draft_glue_failed", False)
-            and self._draft_swa_ring_size is not None
-            and not self.glue_draft_metadata()
-            and ctx.graph_mode.is_target_verify()
-            and not ctx.is_idle_replay
-            and ctx.ragged_layout is None
-            and positions is not None
-            and int(positions.numel()) == int(ctx.bs) * int(ctx.tokens_per_bs)
+            positions is not None
+            and positions.numel() == ctx.bs * ctx.tokens_per_bs
         )
 
     def _refresh_draft_metadata_glue(self, ctx) -> bool:
