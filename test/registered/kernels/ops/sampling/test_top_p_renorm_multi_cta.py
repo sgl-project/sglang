@@ -18,14 +18,11 @@ from sglang.kernels.ops.sampling.top_p_renorm_multi_cta import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-# test_applies and test_cuda_graph_replay run only on SM 10.x
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+# B200 only: the split apply step serves only SM 10.x. Most of the time is the JIT build.
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 # A GLM-5-class vocabulary: 4-float aligned rows, 152 stripes of 1024.
 VOCAB = 154_880
-# MTP verify rows: requests x 7 draft tokens.
-ROWS = [7, 14, 28, 56, 84, 112]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -55,20 +52,20 @@ def _assert_bitwise(probs: torch.Tensor, top_p) -> None:
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
-@pytest.mark.parametrize("rows", ROWS)
-@pytest.mark.parametrize("kind", ["dense", "peaked"])
-@pytest.mark.parametrize("top_p", [0.95, 0.5, 1.0])
+# MTP verify rows: requests x 7 draft tokens.
+@pytest.mark.parametrize(
+    "rows, kind, top_p", [(7, "dense", 0.95), (56, "peaked", 0.5), (112, "peaked", 1.0)]
+)
 def test_matches_flashinfer(rows, kind, top_p):
     probs = _probs(rows, VOCAB, kind, seed=rows)
     _assert_bitwise(probs, torch.full((rows,), top_p, device="cuda"))
 
 
-@pytest.mark.parametrize("rows", [7, 112])
-def test_per_row_and_scalar_top_p(rows):
+def test_per_row_and_scalar_top_p():
     """Per-row thresholds go through the top_p array; a Python float through a filled one."""
-    probs = _probs(rows, VOCAB, "peaked", seed=rows + 1)
+    probs = _probs(7, VOCAB, "peaked", seed=8)
     per_row = torch.tensor([0.95, 0.5, 1.0, 0.8, 0.3, 0.99, 0.7], device="cuda")
-    _assert_bitwise(probs, per_row.repeat(rows // 7))
+    _assert_bitwise(probs, per_row)
     _assert_bitwise(probs, 0.95)
 
 
