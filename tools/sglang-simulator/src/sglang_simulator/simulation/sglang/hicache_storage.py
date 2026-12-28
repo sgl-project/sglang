@@ -159,8 +159,6 @@ class MockHiCacheStorage(HiCacheStorage):
         self._conns_by_tid: dict[int, sqlite3.Connection] = {}
         self._ensure_db_initialized()
 
-    _pool_storage_key = staticmethod(_pool_storage_key)
-
     def _is_mha_draft_sidecar(self, pool_name: Optional[str]) -> bool:
         if self.backend_name != "mooncake" or pool_name not in (
             PoolName.DRAFT,
@@ -178,7 +176,7 @@ class MockHiCacheStorage(HiCacheStorage):
         self, key: str, pool_name: Optional[str] = None
     ) -> tuple[str, ...]:
         if not self._configs:
-            return (self._pool_storage_key(key, pool_name),)
+            return (_pool_storage_key(key, pool_name),)
         force_tp = self._is_mha_draft_sidecar(pool_name)
         return tuple(
             dict.fromkeys(
@@ -301,6 +299,13 @@ class MockHiCacheStorage(HiCacheStorage):
                 [(k,) for k in unique],
             )
 
+    def _lookup_hits(self, keys: Sequence[str]) -> list[bool]:
+        if not keys:
+            return []
+        resolved = [self._resolve_keys(key) for key in keys]
+        existing = self._existing_raw_keys(stem for stems in resolved for stem in stems)
+        return [all(stem in existing for stem in stems) for stems in resolved]
+
     def get(
         self,
         key: str,
@@ -319,19 +324,10 @@ class MockHiCacheStorage(HiCacheStorage):
         target_locations: Optional[Any] = None,
         target_sizes: Optional[Any] = None,
     ) -> List[torch.Tensor | None]:
-        locations = (
-            list(target_locations)
-            if target_locations is not None
-            else [None] * len(keys)
-        )
-        resolved = [self._resolve_keys(key) for key in keys]
-        existing = self._existing_raw_keys(stem for stems in resolved for stem in stems)
-        return [
-            (_DUMMY_META_TENSOR if loc is None else loc)
-            if all(stem in existing for stem in stems)
-            else None
-            for loc, stems in zip(locations, resolved)
-        ]
+        hits = self._lookup_hits(keys)
+        if target_locations is None:
+            return [_DUMMY_META_TENSOR if hit else None for hit in hits]
+        return [loc if hit else None for loc, hit in zip(target_locations, hits)]
 
     def set(
         self,
@@ -359,9 +355,7 @@ class MockHiCacheStorage(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        resolved = [self._resolve_keys(key) for key in keys]
-        existing = self._existing_raw_keys(stem for stems in resolved for stem in stems)
-        return [all(stem in existing for stem in stems) for stems in resolved]
+        return self._lookup_hits(keys)
 
     def batch_set_v1(
         self,
@@ -369,7 +363,7 @@ class MockHiCacheStorage(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        self._insert_raw_keys(stem for key in keys for stem in self._resolve_keys(key))
+        self.batch_set(keys)
         return [True] * len(keys)
 
     def exists(self, key: str) -> bool:
@@ -380,14 +374,8 @@ class MockHiCacheStorage(HiCacheStorage):
         keys: List[str],
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> int:
-        if not keys:
-            return 0
-        resolved = [self._resolve_keys(key) for key in keys]
-        existing = self._existing_raw_keys(stem for stems in resolved for stem in stems)
-        for idx, stems in enumerate(resolved):
-            if not all(stem in existing for stem in stems):
-                return idx
-        return len(keys)
+        hits = self._lookup_hits(keys)
+        return next((idx for idx, hit in enumerate(hits) if not hit), len(hits))
 
     def batch_exists_v2(
         self,

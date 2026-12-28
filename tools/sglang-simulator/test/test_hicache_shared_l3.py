@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import os
+import sqlite3
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import sglang_simulator.simulation.sglang.hicache_storage as storage_mod
 import torch
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
@@ -192,10 +195,6 @@ def test_cross_process_live_visibility_and_clear(tmp_path: Path):
 def test_legacy_plaintext_key_file_migrates_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    import sqlite3
-
-    import sglang_simulator.simulation.sglang.hicache_storage as storage_mod
-
     keys_path = tmp_path / "hicache_storage_keys.txt"
     seed_content = "legacy_k0\nlegacy_k1\n\n"
     keys_path.write_text(seed_content, encoding="utf-8")
@@ -218,8 +217,6 @@ def test_legacy_plaintext_key_file_migrates_cleanly(
         assert store.get("legacy_k0") is not None and store.get("legacy_k2") is None
         dst = torch.zeros(4)
         assert store.batch_get(["legacy_k0", "legacy_k2"], [dst, dst]) == [dst, None]
-
-        from concurrent.futures import ThreadPoolExecutor
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             assert pool.submit(store.exists, "legacy_k0").result()
