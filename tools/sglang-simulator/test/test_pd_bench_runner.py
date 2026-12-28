@@ -588,6 +588,9 @@ def transport_modules(monkeypatch):
         calls.append(("engine", gpu_id))
 
     mode = SimpleNamespace(disaggregation_mode="prefill")
+    memory = SimpleNamespace(
+        enable_hierarchical_cache=False, hicache_storage_backend="file"
+    )
     module(monkeypatch, "sglang")
     module(monkeypatch, "sglang.srt")
     module(monkeypatch, "sglang.srt.distributed")
@@ -609,7 +612,12 @@ def transport_modules(monkeypatch):
         "sglang.srt.distributed.device_communicators",
         mooncake_transfer_engine=engine,
     )
-    module(monkeypatch, "sglang.srt.runtime_context", get_disagg=lambda: mode)
+    module(
+        monkeypatch,
+        "sglang.srt.runtime_context",
+        get_disagg=lambda: mode,
+        get_memory=lambda: memory,
+    )
     monkeypatch.setattr(disaggregation, "_TRANSPORT_HOOKS_INSTALLED", False)
     return utils, engine, mode, calls, get_kv_class, init_engine
 
