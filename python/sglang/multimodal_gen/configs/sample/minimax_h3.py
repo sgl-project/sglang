@@ -6,7 +6,10 @@ from typing import Any, ClassVar
 
 import msgspec
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.utils import optional_positive_finite_float
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
     MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE,
@@ -73,6 +76,13 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "reference_resize_mode",
             }
         )
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        return {
+            **super().request_media_fields(),
+            "conditions": MediaFieldSpec(keys=frozenset({"uri"})),
+        }
 
     @staticmethod
     def _video_hooks():
@@ -303,7 +313,8 @@ class MiniMaxH3SamplingParams(SamplingParams):
         self.reference_resize_mode = str(self.reference_resize_mode).strip().lower()
         if self.reference_resize_mode not in MINIMAX_H3_REFERENCE_RESIZE_MODES:
             raise ValueError(
-                "reference_resize_mode must be one of {'match', 'max', 'diffusers'}, "
+                "reference_resize_mode must be one of "
+                f"{sorted(MINIMAX_H3_REFERENCE_RESIZE_MODES)}, "
                 f"got {self.reference_resize_mode!r}"
             )
 

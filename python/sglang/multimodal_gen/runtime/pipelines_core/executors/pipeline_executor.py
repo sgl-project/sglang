@@ -24,12 +24,23 @@ from sglang.multimodal_gen.runtime.distributed import (
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     IPC_A2A_MULTI,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+    SDMA_A2A,
+    SdmaTransferError,
+)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
 )
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
+)
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
+from sglang.multimodal_gen.runtime.observability.profiler import (
+    SGLDiffusionProfiler,
+    maybe_record_function,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
@@ -46,11 +57,6 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_unrecoverable_device_error,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
-from sglang.multimodal_gen.runtime.utils.profiler import (
-    SGLDiffusionProfiler,
-    maybe_record_function,
-)
 
 if TYPE_CHECKING:
     # Only for type checkers; avoids runtime circular import
@@ -66,6 +72,8 @@ def _forward_error_ends_the_replica(error: Exception) -> bool:
     ranks are still inside the failed forward's collectives, or keep serving
     from a device that can no longer be trusted.
     """
+    if SdmaTransferError.caused(error):
+        return True
     if is_out_of_memory_error(error):
         return get_replica_group().world_size > 1
     # Only RuntimeError messages are matched: a request error may quote the
@@ -200,6 +208,7 @@ class PipelineExecutor(ABC):
         stage."""
         if stage.role_affinity == RoleType.DENOISER:
             IPC_A2A_MULTI.check_timeout()
+            SDMA_A2A.check_timeout()
 
     @staticmethod
     def _step_stage_profiler() -> None:

@@ -91,6 +91,8 @@ def _maybe_deserialize(obj: Any) -> Any:
 
 def _quantize_video_uint8(video: torch.Tensor) -> torch.Tensor:
     """Map the decoded [0,1] float video to 0..255 uint8; consumers divide by 255."""
+    if video.dtype == torch.uint8:
+        return video
     out = video.float()
     if float(out.max()) <= 1.0 + 1e-3:
         out = out * 255.0

@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
@@ -40,13 +41,16 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.utils import (
     _quantize_video_uint8,
     msgpack_encode_spliced,
 )
-from sglang.multimodal_gen.runtime.entrypoints.utils import (
-    prepare_request,
-    select_output_audio,
+from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
     SKIP_DECODE_UNSUPPORTED_ERROR,
+)
+from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+    select_output_audio,
 )
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDenoisingEnv,
@@ -54,7 +58,6 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutStreamData,
     map_per_sample_tensors,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -416,6 +419,19 @@ def _serialize_extra_streams(
     return serialized or None
 
 
+def _batch_av_pairs(result: OutputBatch) -> OutputBatch:
+    """A joint decoder returns one (THWC frames, waveform) pair per sample; a response is
+    built from batched tensors, the video as [B, C, T, H, W]."""
+    if not isinstance(result.output, list):
+        return result
+    frames, waveforms = zip(*result.output)
+    return dataclasses.replace(
+        result,
+        output=torch.from_numpy(np.stack(frames)).movedim(-1, 1),
+        audio=torch.from_numpy(np.stack(waveforms)),
+    )
+
+
 def _build_response(
     request_id: str,
     prompt: str,
@@ -431,6 +447,7 @@ def _build_response(
     stored: collects the batched tensors to put in the output store, or None to inline them
     num_outputs: the response count when the batch carries no decoded output
     """
+    result = _batch_av_pairs(result)
     batch_size = result.output.shape[0] if result.output is not None else num_outputs
     inference_time_s = (
         result.metrics.total_duration_s
