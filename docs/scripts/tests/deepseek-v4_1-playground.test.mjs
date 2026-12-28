@@ -130,6 +130,24 @@ test("Flash-1214 Ascend launch and cURL use the same configured port", () => {
   }
 });
 
+test("A PD role points the Flash-1214 Ascend cURL at the router", () => {
+  const start = playgroundSource.indexOf("  const curlPort =");
+  const end = playgroundSource.indexOf("\n  const routerText =", start);
+  assert.ok(start >= 0 && end > start, "Could not locate curlPort");
+  const curlTextFor = new Function(
+    "config", "base", "baseCell", "pdRouter", "PD_PORTS", "pdMode", "env", "modelName", "interpolate",
+    `${playgroundSource.slice(start, end)}\nreturn curlText;`,
+  );
+  const router = config.playgroundFeatures.pdDisagg.router;
+  const interpolate = (text, env) => text.replace(/{{(\w+)}}/g, (_, key) => env[key] ?? key);
+  const env = { CURL_HOST: "localhost", CURL_PORT: "30000", ASCEND_1214_PORT: "8001" };
+  const sel = { ...selection, variant: "flash-1214" };
+  for (const [pdRouter, pdMode, port] of [[router, "prefill", router.port], [null, "off", 8001]]) {
+    const curl = curlTextFor(config, sel, {}, pdRouter, {}, pdMode, env, "test-model", interpolate);
+    assert.ok(curl.includes(`localhost:${port}/v1/chat/completions`), curl);
+  }
+});
+
 test("Playground Env offers only the port that the selected recipe uses", () => {
   const start = playgroundSource.indexOf("  const placeholderGroups =");
   const end = playgroundSource.indexOf("\n  const handleSaveEnv", start);

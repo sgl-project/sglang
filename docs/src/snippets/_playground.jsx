@@ -3373,7 +3373,8 @@ export const Playground = ({ config }) => {
   const curlPort = (pdRouter && pdRouter.port != null)
     ? pdRouter.port : PD_PORTS[pdMode]?.serve;
   const curlEnv = curlPort != null
-    ? { ...env, CURL_PORT: String(curlPort), CURL_DECODE_PORT: String(curlPort) }
+    ? { ...env, CURL_PORT: String(curlPort), CURL_DECODE_PORT: String(curlPort),
+        ASCEND_1214_PORT: String(curlPort) }
     : env;
   const curlTemplate = typeof config.curl === "function"
     ? config.curl({ ...base, pdMode }, baseCell) : config.curl;
@@ -3500,8 +3501,7 @@ export const Playground = ({ config }) => {
     const usesHost = /\{\{CURL_HOST\}\}/.test(raw);
     const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT|ASCEND_1214_PORT)\}\}/);
     const portVar = portVarMatch ? portVarMatch[1] : null;
-    // A PD role overrides only the CURL_* ports.
-    if (usesHost && portVar && (overriddenPort == null || !portVar.startsWith("CURL_"))) {
+    if (usesHost && portVar && overriddenPort == null) {
       return { kind: "host-and-port", portVar };
     }
     if (usesHost && portVar && overriddenPort != null) {
