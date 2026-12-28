@@ -2251,13 +2251,14 @@ class CommonKVManager(BaseKVManager):
             and self.resolved_kv_cache_dtype is not None
             and info.resolved_kv_cache_dtype != self.resolved_kv_cache_dtype
         ):
-            raise RuntimeError(
+            logger.error(
                 f"Resolved KV cache dtype mismatch: prefill server resolved "
                 f"kv_cache_dtype={info.kv_cache_dtype} to {info.resolved_kv_cache_dtype}, "
                 f"but decode server resolved kv_cache_dtype={self.kv_cache_dtype_str} to "
                 f"{self.resolved_kv_cache_dtype}. Both servers must use the same KV cache "
                 f"element dtype."
             )
+            return False
 
         minimax_state_types = set(getattr(self.kv_args, "state_types", ())) & {
             StateType.MINIMAX_INDEX_K,

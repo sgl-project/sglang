@@ -221,8 +221,9 @@ class TestPDAutoKVCacheDtypeHandshake(CustomTestCase):
         self.assertEqual(payload["resolved_kv_cache_dtype"], "float16")
 
         decode = _decode_manager("auto", torch.bfloat16)
-        with self.assertRaisesRegex(RuntimeError, "Resolved KV cache dtype mismatch"):
-            _handshake(decode, payload)
+        # Returning False lets _ensure_prefill_info skip only this mismatched
+        # prefill while healthy peers keep serving.
+        self.assertFalse(_handshake(decode, payload))
         self.assertEqual(decode.prefill_info_table, {})
 
     def test_bf16_auto_vs_bf16_auto_accepted_end_to_end(self):
