@@ -42,7 +42,7 @@ pub(crate) const TOOL_SEARCH: &str = "tool_search";
 /// it found in a `tool_search_output`, and those tools become callable.
 ///
 /// A `tool_search_output` becomes the tool result (the found definitions as
-/// JSON) followed by a system message declaring the newly loaded tools — the
+/// JSON) followed by a system message declaring the newly loaded tools -- the
 /// chat form whose DeepSeek recipe prompt is the one the engine renders for
 /// the Responses request itself. Deferred tools (`defer_loading: true`) are
 /// left out of `tools` until a result loads them, as the engine hides them.
@@ -116,8 +116,9 @@ impl ToolSearch {
                               "parameters": parameters, "strict": strict}),
             );
             if self.loaded.contains(name) {
-                // An exact repeat is already loaded; anything else would declare
-                // a second tool under the name.
+                // An exact repeat is already loaded; anything else, even a
+                // spelled-out default, declares a second tool under the name,
+                // which the recipe refuses.
                 if self.definitions.get(name) == Some(&fields) {
                     continue;
                 }
@@ -242,8 +243,9 @@ pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
     };
 
     // Tools first: deferred declarations decide what a search result loads.
+    let searching = uses_tool_search(&req);
     let (tools, tool_map, mut search) = match req.get("tools").filter(|v| !v.is_null()) {
-        Some(tools) => convert_tools(tools, uses_tool_search(&req))?,
+        Some(tools) => convert_tools(tools, searching)?,
         None => Default::default(),
     };
 
@@ -295,6 +297,13 @@ pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
     if let Some(tc) = req.get("tool_choice").filter(|v| !v.is_null()) {
         let (choice, allowed) = convert_tool_choice(tc)?;
         if let Some(allowed) = allowed {
+            if searching {
+                // Tools a search result loads are declared mid-conversation,
+                // beyond `restrict_tools`' reach.
+                return Err(
+                    "`tool_choice.allowed_tools` cannot be combined with tool search".into(),
+                );
+            }
             restrict_tools(&mut tools, &allowed)?;
         }
         chat.insert("tool_choice".into(), choice);
@@ -820,13 +829,20 @@ fn convert_tools(
             let name = tool
                 .get("name")
                 .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
                 .ok_or_else(|| format!("tools[{i}] is missing `name`"))?;
-            search.deferred.insert(name.to_owned(), tool.clone());
+            if let Some(first) = search.deferred.insert(name.to_owned(), tool.clone()) {
+                if first != *tool {
+                    return Err(format!(
+                        "tools defers `{name}` more than once, with different definitions"
+                    ));
+                }
+            }
             continue;
         }
         if typ != Some("namespace") {
             convert_tool(tool, None, &format!("tools[{i}]"), &mut out, &mut map)?;
-            if typ == Some("function") {
+            if hide_deferred && typ == Some("function") {
                 if let Some(name) = tool.get("name").and_then(Value::as_str) {
                     search
                         .definitions
@@ -862,7 +878,10 @@ fn convert_tools(
             return Err(format!("tools: more than one tool is named `{name}`"));
         }
     }
-    search.loaded = seen.into_iter().map(str::to_owned).collect();
+    if hide_deferred {
+        // Only a search result's `load` reads the bookkeeping.
+        search.loaded = seen.into_iter().map(str::to_owned).collect();
+    }
     Ok((out, map, search))
 }
 
@@ -1293,6 +1312,43 @@ mod tests {
         let c = chat(json!({"model": "m", "input": "x", "tools": [
             {"type": "function", "name": "f", "defer_loading": true}]}));
         assert_eq!(c["tools"][0]["function"]["name"], "f");
+    }
+
+    #[test]
+    fn duplicate_deferred_tools_must_match_and_need_names() {
+        let mut req = search_request(json!({"type": "function", "name": "create_event"}));
+        let deferred = req["tools"][2].clone();
+        req["tools"].as_array_mut().unwrap().push(deferred);
+        assert!(to_chat(req.clone(), false).is_ok());
+        req["tools"][3]["description"] = "Something else".into();
+        let err = to_chat(req.clone(), false).unwrap_err();
+        assert!(
+            err.contains("defers `create_event` more than once"),
+            "{err}"
+        );
+        req["tools"][3]["name"] = "".into();
+        let err = to_chat(req, false).unwrap_err();
+        assert!(err.contains("tools[3] is missing `name`"), "{err}");
+    }
+
+    #[test]
+    fn allowed_tools_choice_is_refused_with_tool_search() {
+        let mut req = search_request(json!({"type": "function", "name": "create_event"}));
+        req["tool_choice"] = json!({"type": "allowed_tools", "mode": "auto",
+                                    "tools": [{"type": "function", "name": "list_events"}]});
+        let err = to_chat(req, false).unwrap_err();
+        assert!(err.contains("`tool_choice.allowed_tools`"), "{err}");
+    }
+
+    /// Definition identity is byte-wise, as the recipe's: relisting a listed
+    /// schemaless tool with a spelled-out `{"type": "object", "properties": {}}`
+    /// is refused, exactly as the engine's own `/v1/responses` refuses it.
+    #[test]
+    fn a_relisted_tool_must_repeat_its_declaration_exactly() {
+        let req = search_request(json!({"type": "function", "name": "list_events",
+            "parameters": {"type": "object", "properties": {}}}));
+        let err = to_chat(req, false).unwrap_err();
+        assert!(err.contains("`list_events` is already declared"), "{err}");
     }
 
     #[test]
