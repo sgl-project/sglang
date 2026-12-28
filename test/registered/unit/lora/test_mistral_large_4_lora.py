@@ -780,6 +780,7 @@ class TestMistralLarge4LoraCuteDsl(CustomTestCase):
         quant_config = ModelOptFp4Config(is_checkpoint_nvfp4_serialized=True)
         layer = SimpleNamespace(
             moe_runner_config=SimpleNamespace(is_gated=True),
+            w13_weight=torch.zeros(2, 256, 64, dtype=torch.uint8),
             w13_weight_scale_2=torch.tensor([[0.5, 1.0], [2.0, 2.0]]),
         )
         with (
