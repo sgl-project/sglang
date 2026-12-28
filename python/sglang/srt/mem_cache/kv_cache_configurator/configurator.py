@@ -308,6 +308,7 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
     memory_pool_config: MemoryPoolConfig
     loc_space_scale: int = 1
     modelslim_cache_layout: Optional[Any] = None
+    runtime_reserve_gb: float = 0.0
 
 
 class _InitializedPools(msgspec.Struct, frozen=True, kw_only=True):
@@ -692,6 +693,7 @@ class KVCacheConfigurator:
             memory_pool_config=config,
             loc_space_scale=self.loc_space_scale,
             modelslim_cache_layout=self.modelslim_cache_layout,
+            runtime_reserve_gb=getattr(self, "runtime_reserve_gb", 0.0),
         )
 
     @property

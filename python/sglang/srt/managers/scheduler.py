@@ -1539,10 +1539,9 @@ class Scheduler(
             memory_device, get_device().gpu_id, empty_cache=False
         )
         if memory_device == "npu":
-            configurator = getattr(
-                self.tp_worker.model_runner, "kv_cache_configurator", None
+            runtime_reserve_gb = getattr(
+                self.tp_worker.model_runner, "runtime_reserve_gb", 0.0
             )
-            runtime_reserve_gb = getattr(configurator, "runtime_reserve_gb", 0.0)
             min_headroom_gb = max(runtime_reserve_gb, 0.5)
             if runtime_reserve_gb > 0:
                 logger.info(

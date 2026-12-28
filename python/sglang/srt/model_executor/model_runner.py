@@ -1176,6 +1176,7 @@ class ModelRunner:
         self.memory_pool_config = result.memory_pool_config
         self.kv_loc_space_scale = result.loc_space_scale
         self.modelslim_cache_layout = result.modelslim_cache_layout
+        self.runtime_reserve_gb = result.runtime_reserve_gb
         if self.is_hybrid_swa:
             self.full_max_total_num_tokens = result.full_max_total_num_tokens
             self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
