@@ -1421,8 +1421,9 @@ class Envs:
     # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
     # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
-    # Qwen3.5/3.8 GDN prefill on ROCm, each bit-identical to the unfused path: the gates on blocks of tokens and,
-    # with SGLANG_USE_AITER=1 on gfx95x for Quark per-token FP8 linears, one input quant shared by in_proj_qkvz and
+    # Qwen3.5/3.8 GDN prefill on ROCm, each bit-identical to the unfused path: the gates on blocks of tokens, in layers
+    # whose gates run on their own (such as those above 8,192 Q+K+V elements a token, as Qwen3.8 at TP1), and, with
+    # SGLANG_USE_AITER=1 on gfx95x for Quark per-token FP8 linears, one input quant shared by in_proj_qkvz and
     # in_proj_ba, and the gated RMSNorm writing out_proj's FP8 input.
     SGLANG_AMD_GDN_PREFILL_FUSED = EnvBool(False)
     # User policy: off keeps the FLA Triton GDN chunk prefill. Set 1 when serving a GDN model
