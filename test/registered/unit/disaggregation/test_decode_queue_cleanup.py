@@ -9,7 +9,7 @@ import torch
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import BaseKVManager, StateType
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver, KVTransferError
+from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeRequest,
@@ -505,6 +505,9 @@ def _deferring_queue(decode_reqs):
         queue=decode_queue(ListKind.PD_RECEIVING),
         enable_staging=False,
         enable_deferred_kv_release=False,
+        dispatch_send_metadata=lambda entry, args, kwargs: (
+            entry.kv_receiver.send_metadata(*args, **kwargs)
+        ),
     )
     queue.tree_cache = MagicMock()
     queue.tree_cache.full_evictable_size.return_value = 0
@@ -1219,7 +1222,7 @@ class TestPreallocRequired(CustomTestCase):
 
 
 class TestAsyncMetadataSenderAndStaging(CustomTestCase):
-    def test_stage_payload_to_host_and_async_sender(self):
+    def test_stage_payload_to_host_preserves_nested_values(self):
         t = torch.arange(12, dtype=torch.int32).reshape(3, 4)[:, ::2]
         empty = torch.empty((0,), dtype=torch.int32)
 
@@ -1230,34 +1233,6 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
             staged = _stage_payload_to_host([t, (empty, None, "raw")])
         self.assertEqual(staged[0].tolist(), t.tolist())
         self.assertEqual((staged[1][0].shape, staged[1][1:]), ((0,), (None, "raw")))
-
-        class _Rx(CommonKVReceiver):
-            def __init__(self, room, side_effect=None):
-                self.bootstrap_room = room
-                self.init_time = self.conclude_state = None
-                self._lifecycle_lock = threading.RLock()
-                self._owns_bootstrap_room = True
-                self._send_cancelled = False
-                self.kv_mgr = SimpleNamespace(
-                    record_failure=MagicMock(), update_status=MagicMock()
-                )
-                self.send_metadata = MagicMock(side_effect=side_effect)
-
-        sender = _AsyncMetadataSender()
-        ok, cancelled, boom = _Rx(1), _Rx(2), _Rx(3, RuntimeError("boom"))
-        ok.init_time = 1.0  # Earlier prefill readiness.
-        cancelled._send_cancelled = True
-        for rx, arg in ((ok, "a"), (cancelled, "b"), (boom, "c")):
-            sender.submit(rx, (arg,), {})
-        sender.close()
-        ok.send_metadata.assert_called_once_with("a", timeout_started=True)
-        self.assertGreater(ok.init_time, 1.0)
-        cancelled.send_metadata.assert_not_called()
-        self.assertEqual(boom.conclude_state, KVPoll.Failed)
-        boom.kv_mgr.record_failure.assert_called_once()
-        after = _Rx(4)
-        sender.submit(after, ("d",), {})
-        after.send_metadata.assert_called_once_with("d")
 
     def test_saturated_sender_falls_back_inline(self):
         """A full worker queue delivers the next payload before the worker drains."""

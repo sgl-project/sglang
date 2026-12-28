@@ -2335,12 +2335,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         args = (page_indices, decode_req.metadata_buffer_index, state_indices)
         if ready is not None:
             decode_req.pending_metadata = (ready, args, metadata_kwargs)
-        elif isinstance(self.transfer_queue, DecodeTransferQueue):
+        else:
             self.transfer_queue.dispatch_send_metadata(
                 decode_req, args, metadata_kwargs
             )
-        else:
-            decode_req.kv_receiver.send_metadata(*args, **metadata_kwargs)
         if (
             decode_req.is_rebootstrap
             and get_disagg().disaggregation_decode_allocation_policy == "early"
