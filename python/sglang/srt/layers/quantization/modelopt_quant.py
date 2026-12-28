@@ -1471,10 +1471,17 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
         if self._moe_runner_backend.is_flashinfer_trtllm():
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 align_fp8_moe_weights_for_flashinfer_trtllm,
+                reserve_trtllm_moe_workspace,
             )
 
             # ModelOpt FP8 stores weights in [Up, Gate] order, so we need to swap
             align_fp8_moe_weights_for_flashinfer_trtllm(layer, swap_w13_halves=True)
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.w2_weight.shape[1],
+                intermediate_size=layer.w2_weight.shape[2],
+                quant_mode="fp8_per_tensor",
+            )
         elif self._moe_runner_backend.is_flashinfer_cutlass():
             assert (
                 hasattr(layer, "w13_input_scale") and layer.w13_input_scale is not None
@@ -3433,6 +3440,19 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             # placeholders from create_weights.
             layer.w13_blockscale_swizzled = layer.w13_weight_scale
             layer.w2_blockscale_swizzled = layer.w2_weight_scale
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                reserve_trtllm_moe_workspace,
+            )
+
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.trtllm_padded_hidden_size or layer.hidden_size,
+                intermediate_size=layer.moe_runner_config.intermediate_size_per_partition,
+                quant_mode="nvfp4",
+                use_per_token_scale=bool(self.quant_config.use_per_token_activation),
+                weight_scale_1=layer.w13_weight_scale.view(torch.float8_e4m3fn),
+                weight_scale_2=layer.w2_weight_scale.view(torch.float8_e4m3fn),
+            )
 
         else:
             # CUTLASS processing - handle w13 and w2 separately

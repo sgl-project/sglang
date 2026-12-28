@@ -1623,6 +1623,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                     clamp_limit,
                     persistent=False,
                 )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                reserve_trtllm_moe_workspace,
+            )
+
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.hidden_size,
+                intermediate_size=layer.intermediate_size_per_partition,
+                quant_mode="bf16",
+            )
 
         if _is_npu:
             # The kernels set the dispatcher output dtype themselves -- they are
