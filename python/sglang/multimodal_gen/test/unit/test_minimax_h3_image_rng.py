@@ -76,7 +76,7 @@ class SamplingVAE(torch.nn.Module):
         return [torch.randn(24, 1, height // 16, width // 16, generator=generator)]
 
 
-def _encode_references(req, server, monkeypatch, sizes):
+def _encode_references(req, server_args, monkeypatch, sizes):
     monkeypatch.setattr(
         reference_encoding,
         "minimax_h3_prepared_reference_image",
@@ -90,12 +90,12 @@ def _encode_references(req, server, monkeypatch, sizes):
     vae = SamplingVAE()
     req.extra.pop(REFS)
     MiniMaxH3VisualEncodingStage(
-        vae, server.pipeline_config.vae_config.arch_config
-    ).forward(req, server)
+        vae, server_args.pipeline_config.vae_config.arch_config
+    ).forward(req, server_args)
     return vae
 
 
-def _denoise(req, server, monkeypatch):
+def _denoise(req, server_args, monkeypatch):
     captured = {}
 
     def loop(**kwargs):
@@ -103,9 +103,9 @@ def _denoise(req, server, monkeypatch):
         return kwargs["initial_video_rows"].clone()
 
     monkeypatch.setattr(denoise_loop, "minimax_h3_image_denoise_loop", loop)
-    MiniMaxH3TimestepPreparationStage().forward(req, server)
-    MiniMaxH3LatentPreparationStage().forward(req, server)
-    MiniMaxH3DenoisingStage(ZeroVelocityModel()).forward(req, server)
+    MiniMaxH3TimestepPreparationStage().forward(req, server_args)
+    MiniMaxH3LatentPreparationStage().forward(req, server_args)
+    MiniMaxH3DenoisingStage(ZeroVelocityModel()).forward(req, server_args)
     return captured["keyframe_cond_rows"]
 
 
@@ -113,7 +113,7 @@ def _denoise(req, server, monkeypatch):
     torch.cuda.is_available(),
     reason="CPU-only weight-free test; it mixes CPU and CUDA tensors on GPU hosts",
 )
-def test_draws_target_then_anchors_then_posteriors(server, monkeypatch):
+def test_draws_target_then_anchors_then_posteriors(server, monkeypatch):  # noqa: F811
     req = make_req(server, "edit")
     before = torch.random.get_rng_state().clone()
     vae = _encode_references(req, server, monkeypatch, [(64, 32), (96, 32)])
@@ -136,7 +136,7 @@ def test_draws_target_then_anchors_then_posteriors(server, monkeypatch):
     assert torch.equal(req.extra[NOISE].generator.get_state(), expected.get_state())
 
 
-def test_noise_is_a_function_of_the_seed(server, monkeypatch):
+def test_noise_is_a_function_of_the_seed(server, monkeypatch):  # noqa: F811
     def noise(seed):
         req = make_req(server, "edit", seed=seed)
         anchors = _denoise(req, server, monkeypatch)
@@ -154,7 +154,10 @@ def test_noise_is_a_function_of_the_seed(server, monkeypatch):
     torch.cuda.is_available(),
     reason="CPU-only weight-free test; it mixes CPU and CUDA tensors on GPU hosts",
 )
-def test_ranks_without_the_encode_draw_get_the_same_noise(server, monkeypatch):
+def test_ranks_without_the_encode_draw_get_the_same_noise(
+    server,  # noqa: F811
+    monkeypatch,
+):
     # Rank 0 draws in visual encoding; a receiving rank (or dedup sibling) only
     # sees the published rows and draws in latent preparation.
     owner = make_req(server, "edit")

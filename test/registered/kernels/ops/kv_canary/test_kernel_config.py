@@ -84,7 +84,6 @@ def _build_plan_fixtures(
     torch.Tensor,
     torch.Tensor,
 ]:
-    bs = 3
     max_reqs = 4
     max_seq_len = 16
     req_pool_indices = torch.tensor([1, 2, 3], dtype=torch.int64, device=device)
