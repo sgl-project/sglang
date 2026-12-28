@@ -383,7 +383,7 @@ class DeepseekV2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
-        self.activation_quant = DenseSiluAndMulQuant(self.down_proj)
+        self.activation_quant = DenseSiluAndMulQuant(self.down_proj, mxfp8_only=True)
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
@@ -598,8 +598,9 @@ class DeepseekV2MLP(nn.Module):
                 x = gate_up.new_empty((M, N // 2))
                 silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
         else:
-            if forward_batch is None or (
-                forward_batch.forward_mode.is_decode()
+            if self.activation_quant.enabled and (
+                forward_batch is None
+                or forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_extend()
             ):
                 x = self.activation_quant.forward(

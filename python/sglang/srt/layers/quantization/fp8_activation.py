@@ -232,11 +232,13 @@ def fp8_group_quant_fusion_allowed() -> bool:
 class DenseSiluAndMulQuant:
     """Keep the normal activation unless down_proj can consume our FP8/MXFP8 input."""
 
-    def __init__(self, down_proj: RowParallelLinear) -> None:
+    def __init__(
+        self, down_proj: RowParallelLinear, *, mxfp8_only: bool = False
+    ) -> None:
         self.enabled = False
         self.down_proj = down_proj
         self.quant_method = down_proj.quant_method
-        self.aiter = use_aiter()
+        self.aiter = False if mxfp8_only else use_aiter()
         # Resolved on the first decode: the bpreshuffle happens at weight load.
         self.aiter_enabled = None
         # ROCm: whether down_proj's weights turned out per-tensor, without a
@@ -244,7 +246,8 @@ class DenseSiluAndMulQuant:
         self._per_tensor = None
         self._cuda_mode: str | None = None
         if _is_hip:
-            self.enabled = self._rocm_candidate(down_proj)
+            if not mxfp8_only:
+                self.enabled = self._rocm_candidate(down_proj)
             return
         if not is_cuda():
             return
@@ -296,6 +299,9 @@ class DenseSiluAndMulQuant:
                 self._cuda_mode = "mxfp8_deepgemm"
                 self.enabled = True
                 return
+            return
+
+        if mxfp8_only:
             return
 
         if not (
