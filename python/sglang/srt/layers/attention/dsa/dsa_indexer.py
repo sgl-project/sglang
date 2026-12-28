@@ -209,7 +209,6 @@ from sglang.srt.layers.dcp.layout import dsa_shards_index_k, get_dcp_lens
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
-from sglang.srt.layers.rotary_embedding.mrope import resolve_fused_rope_args
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
@@ -429,10 +428,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.is_neox_style = is_neox_style
         self.block_size = block_size
         self.scale_fmt = scale_fmt
-        uses_mrope = bool(rope_scaling and "mrope_section" in rope_scaling)
-        self.fused_indexer_hadamard = self.apply_hadamard and (
-            is_neox_style or uses_mrope
-        )
+        self.fused_indexer_hadamard = is_neox_style
         self.use_dsa_indexer_fusion = self._can_use_dsa_indexer_fusion(
             config, is_neox_style
         )
@@ -445,7 +441,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and _use_aiter
             and not self.skip_rope
             and not index_k_uses_rmsnorm
-            and not uses_mrope
             and fused_fp8_writer_geometry_supported(
                 self.head_dim, self.rope_head_dim, self.block_size
             )
@@ -631,7 +626,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # torch's build lock -- for models the shape gate then rejects anyway.
         self.use_gfx950_fused_indexer = (
             not self.use_dsa_indexer_fusion
-            and not uses_mrope
             and gfx950_shape_ok
             and gfx950_weights_ok
             and gfx950_fused_indexer_runtime_ok()
@@ -805,23 +799,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     @property
     def _indexer_cos_sin_cache(self) -> torch.Tensor:
         return self.rotary_emb.cos_sin_cache
-
-    def _supports_fused_rope(self, positions: torch.Tensor) -> bool:
-        return (
-            self.skip_rope
-            or positions.ndim == 1
-            or hasattr(self.rotary_emb, "cos_sin_rows")
-        )
-
-    def _fused_rope_args(
-        self, positions: torch.Tensor
-    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
-        return resolve_fused_rope_args(
-            self.rotary_emb,
-            positions,
-            skip_rope=self.skip_rope,
-            cacheable=not _is_in_piecewise_or_breakable_cuda_graph(),
-        )
 
     def prepare_merged_k_gate(self) -> None:
         # Post-load, before graph capture: the bf16-head-gate decode reads x once
@@ -1507,8 +1484,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         layer_id: int,
         act_quant,
         out_cache_loc: Optional[torch.Tensor] = None,
-        *,
-        cos_sin_cache: Optional[torch.Tensor] = None,
     ) -> None:
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
@@ -1559,8 +1534,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 out_cache_loc=out_cache_loc,
             )
             return
-        if cos_sin_cache is None:
-            cos_sin_cache = self._indexer_cos_sin_cache
         if (
             not _is_fp8_fnuz
             and out_cache_loc is not None
@@ -1575,7 +1548,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     self.k_norm.weight,
                     self.k_norm.bias,
                     self.k_norm.variance_epsilon,
-                    cos_sin_cache,
+                    self._indexer_cos_sin_cache,
                     positions if rows is None else positions.index_select(0, rows),
                     page_size,
                     hadamard=self.fused_indexer_hadamard,
@@ -1589,7 +1562,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.k_norm.weight,
             self.k_norm.bias,
             self.k_norm.variance_epsilon,
-            cos_sin_cache,
+            self._indexer_cos_sin_cache,
             positions,
             hadamard=self.fused_indexer_hadamard,
             neox_style=self.is_neox_style,
@@ -1621,7 +1594,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # num_tokens (graph split-op contract) slices q/k/positions/out_cache_loc
         # to the unpadded count; the returned q_fp8/weights are sliced to match.
-        cos_sin_cache, positions = self._fused_rope_args(positions)
         out_cache_loc = forward_batch.out_cache_loc
         if num_tokens is not None:
             positions = positions[:num_tokens]
@@ -1646,40 +1618,40 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 layer_id,
                 act_quant,
                 out_cache_loc=out_cache_loc,
-                cos_sin_cache=cos_sin_cache,
             )
             q = self._project_q(q_lora, num_tokens=num_tokens).view(
                 -1, self.n_heads, self.head_dim
             )
-            return self._fused_q_quant(
-                q, weights_raw, positions, forward_batch, cos_sin_cache=cos_sin_cache
-            )
+            return self._fused_q_quant(q, weights_raw, positions, forward_batch)
 
+        # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
+        # then fused Q kernel (current) || fused K kernel + cache store (alt).
+        # wait_stream calls are ordered by issue position so each side waits only
+        # on the GEMMs it consumes, not on the other side's fused kernel.
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
 
-        q = self._project_q(q_lora, num_tokens=num_tokens).view(
-            -1, self.n_heads, self.head_dim
-        )
+        key, weights_raw = self._fused_k_weights(x)
+        if num_tokens is not None:
+            key = key[:num_tokens]
+            weights_raw = weights_raw[:num_tokens]
+        _record_stream(self.alt_stream, key)
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
-            key, weights_raw = self._fused_k_weights(x)
-            if num_tokens is not None:
-                key = key[:num_tokens]
-                weights_raw = weights_raw[:num_tokens]
-        _record_stream(current_stream, weights_raw)
+            q = self._project_q(q_lora, num_tokens=num_tokens).view(
+                -1, self.n_heads, self.head_dim
+            )
+        _record_stream(current_stream, q)
 
-        current_stream.wait_stream(self.alt_stream)
         if not fuse_ssmax_in_q:
             weights_raw = self._apply_ssmax_to_head_gates(
                 weights_raw, positions, forward_batch, inplace=True
             )
-            if self.ssmax_scaling_s is not None:
-                self.alt_stream.wait_stream(current_stream)
-        q_fp8, weights = self._fused_q_quant(
-            q, weights_raw, positions, forward_batch, cos_sin_cache=cos_sin_cache
-        )
+
+        current_stream.wait_stream(self.alt_stream)
+        self.alt_stream.wait_stream(current_stream)
+        q_fp8, weights = self._fused_q_quant(q, weights_raw, positions, forward_batch)
         with torch.cuda.stream(self.alt_stream):
             self._fused_k_prepare_and_store(
                 key,
@@ -1688,7 +1660,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 layer_id,
                 act_quant,
                 out_cache_loc=out_cache_loc,
-                cos_sin_cache=cos_sin_cache,
             )
 
         current_stream.wait_stream(self.alt_stream)
@@ -1700,8 +1671,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights_raw: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-        *,
-        cos_sin_cache: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.skip_rope:
             ssmax_log1p_pos = (
@@ -1719,13 +1688,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 ssmax_s=self.ssmax_scaling_s,
                 ssmax_b=self.ssmax_scaling_b,
             )
-        if cos_sin_cache is None:
-            cos_sin_cache = self._indexer_cos_sin_cache
         return fused_q_indexer_rope_first_quant(
             q.contiguous(),
             weights_raw,
             self.softmax_scale * self.n_heads**-0.5,
-            cos_sin_cache,
+            self._indexer_cos_sin_cache,
             positions,
             hadamard=self.fused_indexer_hadamard,
             neox_style=self.is_neox_style,
@@ -3022,10 +2989,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             _is_cuda
             and self.use_dsa_indexer_fusion
             and not cp_active
-            and self._supports_fused_rope(positions)
+            and positions.ndim == 1
         ):
             key_raw, _ = self._fused_k_weights(x)
-            cos_sin_cache, positions = self._fused_rope_args(positions)
             if num_tokens is not None:
                 assert num_tokens <= key_raw.shape[0]
                 key_raw = key_raw[:num_tokens]
@@ -3037,7 +3003,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 layer_id,
                 act_quant,
                 out_cache_loc=out_cache_loc,
-                cos_sin_cache=cos_sin_cache,
             )
         else:
             key = self._get_k_bf16(x, positions)
@@ -3363,7 +3328,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and self.use_dsa_indexer_fusion
             and not in_piecewise_or_breakable_cuda_graph
             and forward_batch.attn_cp_metadata is None
-            and self._supports_fused_rope(positions)
+            # The fused rope kernels index the cache with 1-D positions only.
+            and positions.ndim == 1
         ) or (
             self._wk_gate_weight is not None
             and (
