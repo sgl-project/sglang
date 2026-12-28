@@ -3121,6 +3121,20 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         layer.w13_weight_scale_2[:, 0],
                         layer.w13_weight_scale_2[:, 1],
                     ):
+                        if self._moe_runner_backend.is_lora_marlin():
+                            untied = int(
+                                (
+                                    layer.w13_weight_scale_2[:, 0]
+                                    != layer.w13_weight_scale_2[:, 1]
+                                ).sum()
+                            )
+                            raise NotImplementedError(
+                                f"{untied} of {layer.w13_weight_scale_2.shape[0]} "
+                                "local experts have different gate and up global "
+                                "weight scales; lora_marlin applies one per expert "
+                                "to both halves. Use --moe-runner-backend "
+                                "lora_cutedsl to preserve both scales."
+                            )
                         logger.warning_once(
                             "w1_weight_scale_2 must match w3_weight_scale_2. "
                             "Accuracy may be affected."

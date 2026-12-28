@@ -770,6 +770,47 @@ class TestMistralLarge4LoraCuteDsl(CustomTestCase):
         ):
             self.assertEqual(resolve_lora_moe_runner_backend(trl_view), {})
 
+    def test_lora_marlin_rejects_untied_nvfp4_gate_up_global_scales(self):
+        from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp4Config,
+            ModelOptNvFp4FusedMoEMethod,
+        )
+
+        quant_config = ModelOptFp4Config(is_checkpoint_nvfp4_serialized=True)
+        layer = SimpleNamespace(
+            moe_runner_config=SimpleNamespace(is_gated=True),
+            w13_weight_scale_2=torch.tensor([[0.5, 1.0], [2.0, 2.0]]),
+        )
+        with (
+            patch(
+                "sglang.srt.layers.quantization.modelopt_quant.get_moe_runner_backend",
+                return_value=MoeRunnerBackend.LORA_MARLIN,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.modelopt_quant.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.NONE,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.modelopt_quant.is_cuda",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.modelopt_quant.get_platform",
+                return_value=SimpleNamespace(is_blackwell=True),
+            ),
+            patch(
+                "sglang.srt.layers.quantization.modelopt_quant."
+                "prepare_moe_nvfp4_layer_for_marlin"
+            ) as mock_prepare,
+        ):
+            method = ModelOptNvFp4FusedMoEMethod(quant_config)
+            with self.assertRaisesRegex(
+                NotImplementedError, "different gate and up global weight scales"
+            ):
+                method.process_weights_after_loading(layer)
+            mock_prepare.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
