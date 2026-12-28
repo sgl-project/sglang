@@ -11,7 +11,7 @@ Usage:
 import multiprocessing as mp
 import socket
 import unittest
-import warnings
+from concurrent.futures import ProcessPoolExecutor
 
 import torch
 import torch.distributed as dist
@@ -37,7 +37,7 @@ def _get_open_port():
         return s.getsockname()[1]
 
 
-def _worker(rank, port, deterministic, numel, max_size, unsupported):
+def _worker(rank, port, deterministic, numel, max_size):
     torch.cuda.memory._set_allocator_settings("expandable_segments:True")
     envs.SGLANG_USE_1STAGE_ALLREDUCE.set("1" if deterministic else "0")
     device = torch.device(f"cuda:{rank}")
@@ -54,22 +54,8 @@ def _worker(rank, port, deterministic, numel, max_size, unsupported):
     def expandable_segments():
         return custom_all_reduce._allocator_settings()["expandable_segments"]
 
-    # Some HIP builds accept the setting but report lack of support at snapshot time.
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", UserWarning)
-        enabled = expandable_segments()
-    unavailable = not enabled and any(
-        str(w.message).startswith("expandable_segments not supported on this platform")
-        for w in caught
-    )
+    assert expandable_segments()
     ar_group = dist.new_group(backend="gloo")
-    states = [None] * WORLD_SIZE
-    dist.all_gather_object(states, (enabled, unavailable), group=ar_group)
-    if all(missing for _, missing in states):
-        dist.destroy_process_group()
-        unsupported.set()
-        return
-    assert all(active for active, _ in states), f"allocator states by rank: {states}"
     kwargs = {} if max_size is None else {"max_size": max_size}
     custom_ar = custom_all_reduce.CustomAllreduce(
         group=ar_group, device=device, **kwargs
@@ -112,12 +98,8 @@ def _worker(rank, port, deterministic, numel, max_size, unsupported):
 def _run_workers(deterministic, numel=NUMEL, max_size=None):
     ctx = mp.get_context("spawn")
     port = _get_open_port()
-    unsupported = ctx.Event()
     procs = [
-        ctx.Process(
-            target=_worker,
-            args=(rank, port, deterministic, numel, max_size, unsupported),
-        )
+        ctx.Process(target=_worker, args=(rank, port, deterministic, numel, max_size))
         for rank in range(WORLD_SIZE)
     ]
     for p in procs:
@@ -127,10 +109,11 @@ def _run_workers(deterministic, numel=NUMEL, max_size=None):
     failed = {rank: p.exitcode for rank, p in enumerate(procs) if p.exitcode != 0}
     if failed:
         raise AssertionError(f"worker processes failed, exit codes by rank: {failed}")
-    if unsupported.is_set():
-        raise unittest.SkipTest(
-            "PyTorch does not support expandable segments on this platform"
-        )
+
+
+def _supports_expandable_segments() -> bool:
+    torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+    return torch.cuda.memory._snapshot()["allocator_settings"]["expandable_segments"]
 
 
 @unittest.skipIf(
@@ -138,6 +121,16 @@ def _run_workers(deterministic, numel=NUMEL, max_size=None):
     f"requires {WORLD_SIZE} GPUs",
 )
 class TestCustomAllreduceExpandableSegments(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Probe the shared PyTorch build without changing the parent allocator.
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
+            enabled = pool.submit(_supports_expandable_segments).result()
+        if enabled is False:
+            raise unittest.SkipTest("PyTorch cannot enable expandable segments")
+
     def test_deterministic(self):
         _run_workers(deterministic=True)
 
