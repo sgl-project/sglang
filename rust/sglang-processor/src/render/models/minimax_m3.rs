@@ -608,14 +608,6 @@ mod tests {
                 "MiniMax-M3 media",
             ),
             (
-                user(json!([{"type": "input_image", "image_url": "a"}])),
-                "MiniMax-M3 media",
-            ),
-            (
-                user(json!([{"type": "image_url", "image_url": {}}])),
-                "an image part with no url",
-            ),
-            (
                 user(json!([image("a"), text("]<]image[>[")])),
                 "text that spells the image placeholder",
             ),
@@ -656,6 +648,19 @@ mod tests {
                     Err(TemplateError::NeedsRenderFallback { ref message }) if message == expected
                 ),
                 "{request}: expected decline `{expected}`"
+            );
+        }
+        for invalid in [
+            user(json!([{"type": "input_image", "image_url": "a"}])),
+            user(json!([{"type": "image_url", "image_url": {}}])),
+        ] {
+            assert!(
+                matches!(
+                    render_images(&formatter, invalid.clone()),
+                    Err(TemplateError::Renderer { ref message })
+                        if message.contains("invalid chat message at index 0")
+                ),
+                "{invalid}: expected Renderer error"
             );
         }
         let string_format = checkpoint("{% for m in messages %}{{ m.content }}|{% endfor %}");

@@ -112,7 +112,7 @@ ChatFormatter::supports_openai_lowering() -> bool
 ChatFormatter::encode_chat_request(&Value, &default_kwargs, &dyn TextTokenizer) -> Result<Vec<i32>, TemplateError>
 ChatFormatter::encode_chat_request_with(&Value, &default_kwargs, &dyn TextTokenizer, ChatPrepareOptions) -> Result<Vec<i32>, TemplateError>
 TemplateArgs::new(&Value, &default_kwargs) -> TemplateArgs
-ValidatedChat::{new, with_tools, body, prepare}
+ValidatedChat::{with_tools, body, prepare}
 ValidatedTokenizeChat::{new, body, prepare, prepare_compat}
 PreparedChat::{new, into_text, encode(&dyn TextTokenizer)}
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>

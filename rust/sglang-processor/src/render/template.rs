@@ -481,10 +481,11 @@ impl ChatFormatter {
         add_generation_prompt: bool,
         add_special_tokens: bool,
     ) -> Result<PreparedChat, TemplateError> {
-        self.validate_chat_format_mode(body, add_generation_prompt, true)?;
+        let body = Self::with_normalized_tokenize_effort(body)?;
+        self.validate_chat_format_mode(&body, add_generation_prompt, true)?;
         let mut prepared = self.prepare_typed(
             request,
-            body,
+            &body,
             defaults,
             ChatInput::Tokenize(add_generation_prompt),
             false,

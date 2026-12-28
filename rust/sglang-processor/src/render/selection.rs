@@ -246,8 +246,10 @@ fn resolve_encoding_override(
     loaded_err: bool,
     response_template: bool,
 ) -> Option<(Option<ChatFormatter>, Option<String>)> {
+    let trimmed = display_name_lower.trim_end_matches('/');
+    let display_basename = trimmed.rsplit_once('/').map_or(trimmed, |(_, base)| base);
     let kimi_fallback_name = if identity.model_type.is_none() && identity.architectures.is_empty() {
-        display_name_lower
+        display_basename
     } else {
         ""
     };
@@ -270,11 +272,7 @@ fn resolve_encoding_override(
     // A router configured with a tokenizer file and a model ID can lack
     // config.json. Use Dynamo's checkpoint name detection in that case.
     if identity.model_type.is_none() && identity.architectures.is_empty() && loaded_err {
-        let name = display_name_lower
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
+        let name = display_basename;
         if dynamo_renderer::deepseek_formatter_for(&None, name).is_some() {
             let version = name
                 .strip_prefix("deepseek")
@@ -298,7 +296,7 @@ fn resolve_encoding_override(
     let is_kimi_k3 = identity.is_kimi_k3()
         || (identity.model_type.is_none()
             && identity.architectures.is_empty()
-            && kimi_k3_formatter_for(model_type_lower, display_name_lower, true).is_some());
+            && kimi_k3_formatter_for(model_type_lower, display_basename, true).is_some());
     if is_kimi_k3 {
         return Some((
             Some(ChatFormatter::kimi_k3_for(
