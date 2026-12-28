@@ -16,7 +16,7 @@ import torch
 
 from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
@@ -3352,6 +3352,137 @@ class TestVerifyGraphRefresh(CustomTestCase):
         self.assertEqual(metadata.positions_cmp_padding_c1.tolist(), [5, 4])
         self.assertTrue((metadata.dsv41_win_topk_length == 4).all())
         self.assertTrue((metadata.dsv41_cmp_topk_length_c2 == 3).all())
+
+
+class TestA3IndexerConfig(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.server_args = self.enterContext(
+            published_topology(page_size=128, disaggregation_transfer_backend="ascend")
+        )
+        for module in (dsv4_backend, dsv4_memory_pool):
+            self.enterContext(patch.object(module, "is_npu_arch35", return_value=False))
+
+    def _pool(self, index_dtype):
+        return DSV4NPUTokenToKVPool(
+            max_num_reqs=1,
+            swa_size=256,
+            full_size=256,
+            c4_size=0,
+            c128_size=0,
+            c4_state_pool_size=0,
+            c128_state_pool_size=0,
+            page_size=128,
+            swa_page_size=128,
+            dtype=torch.int8,
+            c4_state_dtype=torch.float32,
+            c128_state_dtype=torch.float32,
+            qk_nope_head_dim=448,
+            qk_rope_head_dim=64,
+            indexer_head_dim=128,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            compression_ratios=[2, 1],
+            kv_source_layers=[0, 1],
+            indexer_kv_cache_dtype=index_dtype,
+        )
+
+    def test_pd_rejects_mismatched_index_keys_before_transfer(self):
+        """Non-DSpark peers must agree on index K and scale regions even with identical main KV."""
+        from sglang.srt.disaggregation.common import conn
+        from sglang.srt.disaggregation.utils import get_pd_kv_layout
+
+        decode = self._pool("int8")
+        args = SimpleNamespace(
+            kv_cache_dtype_str="int8",
+            kv_layout=get_pd_kv_layout(decode),
+            kv_item_lens=decode.get_contiguous_buf_infos()[2],
+            mla_compression_ratios=decode.compression_ratios,
+            page_size=decode.page_size,
+            engine_rank=0,
+            system_dp_rank=0,
+            pp_rank=0,
+            watermark_policy=None,
+            state_types=[],
+        )
+        with (
+            patch.object(conn, "get_local_ip_auto", return_value="127.0.0.1"),
+            patch.object(conn, "get_zmq_socket_on_host", return_value=(0, None)),
+            patch.object(conn.zmq, "Context"),
+            patch.object(conn.requests, "get") as get,
+        ):
+            manager = conn.CommonKVManager(
+                args,
+                conn.DisaggregationMode.DECODE,
+                self.server_args,
+                is_mla_backend=True,
+            )
+            peer = dict(
+                attn_tp_size=1,
+                attn_cp_size=1,
+                dp_size=1,
+                pp_size=1,
+                page_size=128,
+                kv_cache_dtype="int8",
+                follow_bootstrap_room=True,
+                kv_layout=get_pd_kv_layout(self._pool(None)),
+            )
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = peer
+            with self.assertRaisesRegex(RuntimeError, "KV layout mismatch"):
+                manager.try_ensure_parallel_info("prefill:8998")
+            self.assertEqual(manager.prefill_info_table, {})
+            peer["kv_layout"] = get_pd_kv_layout(self._pool("int8"))
+            self.assertTrue(manager.try_ensure_parallel_info("prefill:8998"))
+
+    def test_only_active_int8_candidate_sources_require_fixed_blocks(self):
+        """Only an active A3 INT8 candidate source requires the fixed block geometry."""
+
+        def init_cpu(backend, runner, **kwargs):
+            backend.token_to_kv_pool = runner.token_to_kv_pool
+            backend.is_draft_worker = runner.is_draft_worker
+
+        def start(pool, blocks, size, source=1):
+            hf = SimpleNamespace(
+                index_topk=512,
+                index_n_heads=32,
+                index_head_dim=128,
+                compress_ratios=pool.compression_ratios,
+                candidate_source_layer_id=source,
+                candidate_topk_blocks=blocks,
+                candidate_block_size=size,
+            )
+            runner = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_config=hf,
+                    num_attention_heads=64,
+                    head_dim=512,
+                    sliding_window_size=128,
+                ),
+                token_to_kv_pool=pool,
+                is_draft_worker=False,
+                spec_algorithm=None,
+                decode_num_tokens_per_req=lambda: 1,
+            )
+            return DeepseekV4AscendAttnBackend(runner)
+
+        with (
+            patch.object(dsv4_backend.AscendAttnBackend, "__init__", init_cpu),
+            patch.object(dsv4_backend, "_dsv41_a3_compressor_kernel"),
+            patch.object(dsv4_backend, "check_cuda_graph_backend", return_value=False),
+        ):
+            pool = self._pool("int8")
+            start(pool, -1, -1)
+            start(pool, 0, 0)
+            start(pool, 1024, 8, source=-1)
+            start(pool, 2048, 8)
+            start(self._pool(None), 1024, 8)
+            for blocks, size in ((1024, 8), (2048, 4)):
+                with self.assertRaisesRegex(
+                    ValueError, "candidate_topk_blocks.*candidate_block_size"
+                ):
+                    start(pool, blocks, size)
 
 
 class TestA3Int8Indexer(CustomTestCase):

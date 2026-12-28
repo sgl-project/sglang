@@ -464,6 +464,14 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             indexer_kv_cache_dtype=self.indexer_kv_cache_dtype,
         )
 
+    @override
+    def pd_kv_layout(self) -> str:
+        layout = super().pd_kv_layout()
+        # A3 V4.1 can add a separate index scale region without changing main KV.
+        if self._is_v41_model() and not is_npu_arch35():
+            return f"{layout},index:{self.v41_indexer_layout.value}"
+        return layout
+
     def _is_v41_model(self) -> bool:
         pinned = getattr(self, "_npu_window_generation", None)
         if pinned is not None:

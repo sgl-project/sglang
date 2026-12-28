@@ -3376,17 +3376,10 @@ class DeepseekV4AscendAttnBackend(
                     "the attention TP size."
                 )
             else:
-                pool = self.token_to_kv_pool
-                if pool.v41_indexer_layout is NPUDSV4IndexerLayout.INT8:
-                    self._int8_indexer = A3Int8Indexer(
-                        pool=pool,
-                        num_heads=self._dsv4_index_n_heads,
-                        head_dim=self._dsv4_index_head_dim,
-                        topk=self._dsv4_index_topk,
-                    )
+                self._int8_indexer = self._resolve_dsv41_a3_indexer()
                 try:
                     self._a3_attention_ops = self._resolve_dsv41_a3_attention_ops(
-                        pool.swa_kv_pool.layout
+                        self.token_to_kv_pool.swa_kv_pool.layout
                     )
                     _dsv41_a3_compressor_kernel()
                 except ImportError as exc:
@@ -3494,6 +3487,27 @@ class DeepseekV4AscendAttnBackend(
                 "DeepSeek-V4.1 NPU prefill graph not enabled: low-ratio sources "
                 "and attention stay at eager breaks."
             )
+
+    def _resolve_dsv41_a3_indexer(self) -> A3Int8Indexer | None:
+        pool = self.token_to_kv_pool
+        if pool.v41_indexer_layout is not NPUDSV4IndexerLayout.INT8:
+            return None
+
+        # The A3 INT8 QLI V2 tiler fixes both dimensions of an active source.
+        if self._dsv41_candidate_ratio() is not None:
+            blocks = self._dsv41_candidate_topk_blocks
+            size = self._dsv41_candidate_block_size
+            if (blocks, size) != (2048, 8):
+                raise ValueError(
+                    "Ascend A3 INT8 indexer requires candidate_topk_blocks=2048 "
+                    f"and candidate_block_size=8, got ({blocks}, {size})."
+                )
+        return A3Int8Indexer(
+            pool=pool,
+            num_heads=self._dsv4_index_n_heads,
+            head_dim=self._dsv4_index_head_dim,
+            topk=self._dsv4_index_topk,
+        )
 
     def _supports_dsv4_prefill_graph_capture(self) -> bool:
         if not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
