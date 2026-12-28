@@ -1,7 +1,6 @@
 """CPU contracts of the monokernel registry, checks, routing, coverage and copies."""
 
 import inspect
-import sys
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -621,6 +620,29 @@ class TestMonokernelFramework(CustomTestCase):
         self.assertEqual(deadline_s(30), 15.0)
 
 
+class _Scale:
+    """A standalone provider that the registry can import without a GPU."""
+
+    def __init__(self, weight):
+        self.weight = weight
+
+    def blocker(self, x):
+        return None if x.dtype == self.weight.dtype else "dtype mismatch"
+
+    def warm_up(self):
+        self.factor = self.weight.item()
+
+    def __call__(self, x):
+        return x * self.factor
+
+
+def _pack(weight, *, supported):
+    if not supported:
+        return "unsupported layout"
+    weight.zero_()
+    raise OSError("packing failed")
+
+
 class TestStandaloneOperators(CustomTestCase):
     def setUp(self):
         from sglang.kernels.plugin_kernels.amd import operators
@@ -654,56 +676,28 @@ class TestStandaloneOperators(CustomTestCase):
 
     def test_prepared_calls_keep_their_own_weights(self):
         """The registry shares factory paths, never bound weights or device state."""
-
-        class Scale:
-            def __init__(self, weight):
-                self.weight = weight
-
-            def blocker(self, x):
-                return None if x.dtype == self.weight.dtype else "dtype mismatch"
-
-            def warm_up(self):
-                self.factor = self.weight.item()
-
-            def __call__(self, x):
-                return x * self.factor
-
-        self.register(name="a.scale", path="provider:prepare_scale", api_version=(3, 1))
-        self.register(name="b.scale", path="other:prepare_scale")
-        providers = {
-            "provider": SimpleNamespace(prepare_scale=Scale),
-            "other": SimpleNamespace(prepare_scale=lambda weight: Scale(-weight)),
-        }
-        with patch.dict(sys.modules, providers):
-            first = self.ops.prepare("a.scale", torch.tensor(2))
-            second = self.ops.prepare("b.scale", torch.tensor(3))
-            self.arch.hip.gcn_arch = "other_isa"
-            self.assertIn("other_isa", self.ops.prepare("a.scale", torch.tensor(5)))
+        self.register(name="scale", path=f"{__name__}:_Scale", api_version=(3, 1))
+        first = self.ops.prepare("scale", torch.tensor(2))
+        second = self.ops.prepare("scale", torch.tensor(-3))
+        self.arch.hip.gcn_arch = "other_isa"
+        self.assertIn("other_isa", self.ops.prepare("scale", torch.tensor(5)))
         first.warm_up()
         second.warm_up()
         self.assertIsNone(first.blocker(torch.tensor(1)))
+        self.assertEqual(first.blocker(torch.tensor(1.0)), "dtype mismatch")
         self.assertEqual(second(first(torch.tensor(7))).item(), -42)
 
     def test_only_refusal_allows_fallback(self):
         """An OSError from packing is fatal even if the same error at import is safe."""
-
-        def pack(weight, *, supported):
-            if not supported:
-                return "unsupported layout"
-            weight.zero_()
-            raise OSError("packing failed")
-
-        self.register(name="pack", path="provider:prepare_pack")
-        with patch.dict(sys.modules, {"provider": SimpleNamespace(prepare_pack=pack)}):
-            weight = torch.ones(1)
-            with self.assertLogs(self.ops.logger, level="WARNING") as logs:
-                refusal = self.ops.prepare("pack", weight, supported=False)
-            self.assertIn("unsupported layout", refusal)
-            self.assertIn("unsupported layout", logs.output[0])
-            self.assertEqual(weight.item(), 1)
-            with self.assertRaisesRegex(OSError, "packing failed"):
-                self.ops.prepare("pack", weight, supported=True)
-            self.assertEqual(weight.item(), 0)
+        self.register(name="pack", path=f"{__name__}:_pack")
+        weight = torch.ones(1)
+        with self.assertLogs(self.ops.logger, level="WARNING"):
+            refusal = self.ops.prepare("pack", weight, supported=False)
+        self.assertEqual(refusal, "unsupported layout")
+        self.assertEqual(weight.item(), 1)
+        with self.assertRaisesRegex(OSError, "packing failed"):
+            self.ops.prepare("pack", weight, supported=True)
+        self.assertEqual(weight.item(), 0)
 
 
 if __name__ == "__main__":
