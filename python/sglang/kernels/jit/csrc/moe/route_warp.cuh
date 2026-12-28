@@ -114,6 +114,14 @@ inline constexpr uint32_t kVecSize = [] {
   return v;
 }();
 
+// One token's routing on one warp. Lane k < K + num_shared gets slot k: the
+// routed experts in ranking order, then the fused shared slots. `s_val` and
+// `s_key` are this warp's 32 * smem_pitch(E / 32) words of shared scratch.
+struct RouteSlot {
+  uint32_t expert;
+  float w;
+};
+
 template <
     uint32_t E,
     uint32_t K,
@@ -123,11 +131,9 @@ template <
     typename T,
     typename TB,
     bool kBias,
-    bool kUsePDL,
-    bool kMuseSpark,
-    bool kTokenBias,
-    uint32_t kNumWarps>
-__global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
+    bool kMuseSpark>
+SGL_DEVICE RouteSlot route_warp_token(
+    const Params& p, const TB* bias, const uint32_t token, const uint32_t lane_id, float* s_val, uint32_t* s_key) {
   using namespace device;
   constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
   constexpr uint32_t L = E / 32;          // experts per lane
@@ -137,48 +143,8 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
   static_assert(E % 32 == 0 && L <= 16 && K >= 1 && K <= 32);
   static_assert(!kMuseSpark || kScoring == Scoring::SIGMOID);
   static_assert(kBias || kSoftmax);
-  static_assert(!kTokenBias || (kBias && !kMuseSpark));
-
-  // Lane rows padded so 128-bit accesses stay conflict-free.
   constexpr uint32_t kPitch = smem_pitch(L);
-  __shared__ float s_val[kNumWarps][32 * kPitch];     // weights (sigmoid) or logits (softmax)
-  __shared__ uint32_t s_key[kNumWarps][32 * kPitch];  // unsorted keys, for the id lookup
-
-  const uint32_t lane_id = threadIdx.x % 32;
-  const uint32_t warp_id = threadIdx.x / 32;
-  const uint32_t token = blockIdx.x * kNumWarps + warp_id;
   const uint32_t base = lane_id * L;
-  const uint32_t k_total = K + p.num_shared;
-
-  if (token >= p.num_tokens) return;
-  auto bias = static_cast<const TB*>(p.bias);
-  if constexpr (kTokenBias) {
-    // Before the wait: input ids are written before the layer stack, never by a PDL predecessor.
-    if (p.input_ids[token * p.input_ids_stride] == p.bias_alt_token_id) {
-      bias = static_cast<const TB*>(p.bias_alt);
-    }
-  }
-  PDLWaitPrimary<kUsePDL>();
-
-  const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
-  const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
-  bool padded = p.num_non_padded != nullptr && token >= static_cast<uint32_t>(*p.num_non_padded);
-  if (p.dp_real_rows != nullptr) {
-    const uint32_t rank = token / p.dp_rows_per_rank;
-    const int64_t real = p.dp_real_rows_i64 ? static_cast<const int64_t*>(p.dp_real_rows)[rank]
-                                            : static_cast<const int32_t*>(p.dp_real_rows)[rank];
-    padded |= static_cast<int64_t>(token - rank * p.dp_rows_per_rank) >= real;
-  }
-  if (padded) {
-    if (lane_id < k_total) {
-      if constexpr (!kMuseSpark) out_w[lane_id] = 0.0f;
-      out_i[lane_id] = -1;
-      if (p.out_packed != nullptr) {
-        p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>(0xffff0000u);
-      }
-    }
-    return;
-  }
 
   // ---- load and score ----
   const auto row =
@@ -214,7 +180,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     // NaN ranks last (as DeepGEMM's mega-gate); + 0 turns -0 into +0.
     biased[j] = (biased[j] == biased[j]) ? biased[j] + 0.0f : -1e30f;
     key[j] = order_key(biased[j]);
-    s_val[warp_id][lane_id * kPitch + j] = val[j];
+    s_val[lane_id * kPitch + j] = val[j];
   }
 
   // ---- group selection (noaux_tc): keep TG groups by the sum of their top two ----
@@ -255,7 +221,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
   // lane) and looks the expert id up after the loop.
 #pragma unroll
   for (uint32_t j = 0; j < L; ++j) {
-    s_key[warp_id][lane_id * kPitch + j] = key[j];
+    s_key[lane_id * kPitch + j] = key[j];
   }
   merge_sort(key);
   uint32_t my_key = 0, my_lane = 0, my_run = 0;
@@ -286,7 +252,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     uint32_t hits = 0;
 #pragma unroll
     for (uint32_t j = 0; j < L; ++j) {
-      hits |= (s_key[warp_id][my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
+      hits |= (s_key[my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
     }
     // Equal keys of one lane pop in id order.
     for (uint32_t r = 0; r < my_run; ++r) {
@@ -294,7 +260,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     }
     const uint32_t j = __ffs(hits) - 1;
     expert = my_lane * L + j;
-    w = s_val[warp_id][my_lane * kPitch + j];
+    w = s_val[my_lane * kPitch + j];
   }
 
   // ---- weights ----
@@ -329,6 +295,68 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     expert = E + (lane_id - K);
     w = p.shared_weight;
   }
+  return {expert, w};
+}
+
+template <
+    uint32_t E,
+    uint32_t K,
+    uint32_t G,
+    uint32_t TG,
+    Scoring kScoring,
+    typename T,
+    typename TB,
+    bool kBias,
+    bool kUsePDL,
+    bool kMuseSpark,
+    bool kTokenBias,
+    uint32_t kNumWarps>
+__global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
+  using namespace device;
+  static_assert(!kTokenBias || (kBias && !kMuseSpark));
+
+  // Lane rows padded so 128-bit accesses stay conflict-free.
+  constexpr uint32_t kPitch = smem_pitch(E / 32);
+  __shared__ float s_val[kNumWarps][32 * kPitch];     // weights (sigmoid) or logits (softmax)
+  __shared__ uint32_t s_key[kNumWarps][32 * kPitch];  // unsorted keys, for the id lookup
+
+  const uint32_t lane_id = threadIdx.x % 32;
+  const uint32_t warp_id = threadIdx.x / 32;
+  const uint32_t token = blockIdx.x * kNumWarps + warp_id;
+  const uint32_t k_total = K + p.num_shared;
+
+  if (token >= p.num_tokens) return;
+  auto bias = static_cast<const TB*>(p.bias);
+  if constexpr (kTokenBias) {
+    // Before the wait: input ids are written before the layer stack, never by a PDL predecessor.
+    if (p.input_ids[token * p.input_ids_stride] == p.bias_alt_token_id) {
+      bias = static_cast<const TB*>(p.bias_alt);
+    }
+  }
+  PDLWaitPrimary<kUsePDL>();
+
+  const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
+  const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
+  bool padded = p.num_non_padded != nullptr && token >= static_cast<uint32_t>(*p.num_non_padded);
+  if (p.dp_real_rows != nullptr) {
+    const uint32_t rank = token / p.dp_rows_per_rank;
+    const int64_t real = p.dp_real_rows_i64 ? static_cast<const int64_t*>(p.dp_real_rows)[rank]
+                                            : static_cast<const int32_t*>(p.dp_real_rows)[rank];
+    padded |= static_cast<int64_t>(token - rank * p.dp_rows_per_rank) >= real;
+  }
+  if (padded) {
+    if (lane_id < k_total) {
+      if constexpr (!kMuseSpark) out_w[lane_id] = 0.0f;
+      out_i[lane_id] = -1;
+      if (p.out_packed != nullptr) {
+        p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>(0xffff0000u);
+      }
+    }
+    return;
+  }
+
+  const auto [expert, w] = route_warp_token<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
+      p, bias, token, lane_id, s_val[warp_id], s_key[warp_id]);
   if (lane_id < k_total) {
     out_w[lane_id] = w;
     out_i[lane_id] = static_cast<int32_t>(expert);

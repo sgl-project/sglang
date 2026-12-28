@@ -54,6 +54,7 @@ from sglang.benchmark.stream_metrics import (
     BatchStreamRecorder,
     validate_finish_reason,
 )
+from sglang.benchmark.traffic_requests import get_server_info, server_accept_length
 from sglang.benchmark.utils import dp_listener_urls, get_processor, get_tokenizer
 from sglang.profiler import run_profile
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -906,16 +907,12 @@ def run_one_case(
     output_throughput = decode_window_tokens / (latency - last_ttft)
     overall_throughput = (total_input_tokens + total_output_tokens) / latency
 
-    response = requests.get(url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    server_info = response.json()
-    internal_states = server_info.get("internal_states", [])
-    acc_length = -1
+    server_info = get_server_info(url, timeout=DEFAULT_TIMEOUT)
+    acc_length = server_accept_length(server_info)
+    if acc_length is None:
+        acc_length = -1
     last_gen_throughput = -1
-    for internal_state in internal_states:
-        val_acc = internal_state.get("avg_spec_accept_length")
-        if val_acc is not None:
-            acc_length = val_acc
+    for internal_state in server_info.get("internal_states", []):
         val_thr = internal_state.get("last_gen_throughput")
         if val_thr is not None:
             last_gen_throughput = val_thr
@@ -1222,9 +1219,7 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
     base_url = endpoint.base_url
 
     # Get tokenizer and server info
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    server_info = response.json()
+    server_info = get_server_info(base_url, timeout=DEFAULT_TIMEOUT)
     tokenizer_path = bench_args.local_tokenizer_path or _server_info_field(
         server_info, "tokenizer_path"
     )
@@ -1265,7 +1260,7 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
     if bench_args.skip_token_capacity_check:
         skip_token_capacity_threshold = float("inf")
 
-    # Router /get_server_info responses carry "router_manager"; worker
+    # Router /server_info responses carry "router_manager"; worker
     # responses never do, so its presence confirms a router by design.
     if not internal_states and server_info.get("router_manager"):
         print(

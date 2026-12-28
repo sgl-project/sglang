@@ -104,12 +104,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.w
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
-from sglang.multimodal_gen.runtime.server_warmup import prepare_warmup_image_path
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     SERVER_WARMUP_VIDEO_STEPS,
     build_warmup_reqs,
     lighten_warmup_req,
 )
+from sglang.multimodal_gen.runtime.warmup.server import prepare_warmup_image_path
 
 # Wan_Animate_2_14B_Config
 
@@ -363,12 +363,6 @@ def test_validate_server_args_keeps_a_platform_default_attention_backend():
     )
 
 
-def test_validate_server_args_rejects_mxfp8_offline_qk_rotation(monkeypatch):
-    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION", "true")
-    with pytest.raises(ValueError, match="MXFP8"):
-        Wan_Animate_2_14B_Config().validate_server_args(_parallel_server_args())
-
-
 class _RotatedQuantConfig:
     """A quantized checkpoint that ships offline Q/K rotation matrices for one block."""
 
@@ -383,10 +377,9 @@ class _RotatedQuantConfig:
 
 
 @pytest.mark.usefixtures("single_process_model_parallel")
-def test_block_refuses_a_checkpoint_with_offline_qk_rotation(monkeypatch):
+def test_block_refuses_a_checkpoint_with_offline_qk_rotation():
     # The parent block registers q_rot / k_rot and applies them in its own attention
     # path; forward_ref / forward_gen never do, so loading would be silently wrong.
-    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION", "true")
     with torch.device("meta"), pytest.raises(ValueError, match="offline Q/K rotation"):
         WanAnimate2TransformerBlock(
             64,
@@ -1737,7 +1730,7 @@ def _server_args(input_save_path: str) -> SimpleNamespace:
 def _build_server_warmup_reqs(server_args: SimpleNamespace) -> list[Req]:
     warmup_image = prepare_warmup_image_path(server_args)
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=Wan_Animate_2_14B_SamplingParam(),
     ):
         return build_warmup_reqs(
@@ -1864,7 +1857,7 @@ def test_representative_media_warmup_matches_served_attention_grids(tmp_path):
         "enable_audio": False,
     }
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_pipeline_config_classes",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_pipeline_config_classes",
         return_value=(Wan_Animate_2_14B_Config, Wan_Animate_2_14B_SamplingParam),
     ):
         (req,) = build_warmup_reqs(

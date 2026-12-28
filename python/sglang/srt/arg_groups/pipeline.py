@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    _shortest_prefill_age_cap_default,
     declare_resolution,
     run_post_process_pass,
 )
@@ -107,6 +108,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
         validate_experimental_sgl_marlin,
+        validate_metrics_server_port,
         validate_prefill_decode_interval,
         validate_response_store,
         validate_sampling_mask_max_tokens,
@@ -117,6 +119,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_response_store, server_args)
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)
+    run_hook(validate_metrics_server_port, server_args)
     # Before any reader of speculative_algorithm: the flag may reset it.
     run_hook(handle_aux_hidden_state_capture, server_args)
 
@@ -129,6 +132,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
+    # Model-independent: reads only the schedule, pipeline and dLLM flags.
+    run_post_process_pass(server_args, _shortest_prefill_age_cap_default)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
@@ -206,6 +211,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_eplb_and_dispatch,
         handle_expert_distribution_metrics,
         handle_lm_head_vp,
+        handle_shared_experts_dwdp,
         handle_shared_experts_tp,
     )
 
@@ -277,6 +283,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     run_hook(handle_model_specific_adjustments, server_args)
+
+    from sglang.srt.kernel_plugins.megakernel import (
+        select_oot_megakernel,
+        validate_oot_megakernel,
+    )
+
+    run_hook(select_oot_megakernel, server_args)
     run_hook(default_unset_prefill_decode_interval, server_args)
     # After the model overrides: Qwen4-Exp declares the PLE offload default there.
     run_hook(handle_offload_compatibility, server_args)
@@ -294,6 +307,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_deterministic_inference, server_args)
     run_hook(handle_nvfp4_prefill_kv_dequant_dtype, server_args)
     run_hook(handle_attention_backend_compatibility, server_args)
+    # Platform fallbacks must settle before Mamba chooses its cache strategy.
+    from sglang.srt.arg_groups.model_hook import handle_mamba_radix_cache
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.arg_groups.overrides import _sparse_head_overlap_disable
+
+    handle_mamba_radix_cache(server_args, model_config_of(server_args).hf_config)
+    run_post_process_pass(server_args, _sparse_head_overlap_disable)
     # Must run after the attention backend is resolved so the trtllm_mla
     # default (auto-selected for DeepseekV3ForCausalLM on sm100) is visible.
     run_hook(disable_prefill_cuda_graph_for_deepseek_trtllm_mla, server_args)
@@ -349,6 +369,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         validate_deepep_v2_dispatch_token_budget,
         validate_deepep_v2_speculative_draft,
         validate_flashinfer_a2a_token_budget,
+        validate_mlu_cnclep_prefill,
     )
 
     run_hook(handle_moe_kernel_config, server_args)
@@ -356,6 +377,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_shared_experts_tp, server_args)
     run_hook(handle_lm_head_vp, server_args)
     run_hook(handle_dense_dwdp, server_args)
+    run_hook(handle_shared_experts_dwdp, server_args)
     run_hook(handle_eplb_and_dispatch, server_args)
     run_hook(handle_expert_distribution_metrics, server_args)
     run_hook(handle_elastic_ep, server_args)
@@ -438,6 +460,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+    run_hook(validate_oot_megakernel, server_args)
+    run_hook(validate_mlu_cnclep_prefill, server_args)
 
     # Reads the final speculative, overlap, offload and parallel settings.
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop

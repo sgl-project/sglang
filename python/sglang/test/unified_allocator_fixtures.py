@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.decl import (
     StateLifetime,
     WindowLifetime,
     kv_layer_decls,
+    window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
@@ -276,10 +277,10 @@ def arena_of(
     """An arena over hand-built sub-pool specs, as a plan of them lays it out:
     a state sub-pool's unit is one entry, every other one's a page."""
     for s in sub_pool_specs:
-        expected = None if fused_draft is None else fused_draft.region(s.name)
-        assert s.draft_region is expected, (
-            f"sub-pool {s.name!r}: draft_region {s.draft_region} does not match "
-            f"the fused draft placement's {expected}"
+        part = None if fused_draft is None else fused_draft.parts.get(s.name)
+        assert s.draft_part == part, (
+            f"sub-pool {s.name!r}: draft_part {s.draft_part} is not the fused "
+            f"draft placement's part {part}"
         )
     bands = [
         ArenaBand(
@@ -904,7 +905,7 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
             None if isinstance(spec, RequestSubPoolSpec) else spec.host_entry_bytes()
         ),
         "draft_offset": (
-            None if spec.draft_region is None else spec.draft_offset_in_entry()
+            None if spec.draft_part is None else spec.draft_offset_in_entry()
         ),
         "max_slots": arena.num_entries(spec.name),
         "min_slot_index": arena.first_entry(spec.name),
@@ -922,7 +923,7 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
             "conv": tuple(_view_summary(v) for v in conv),
             "temporal": _view_summary(temporal),
         }
-        if spec.draft_region is not None:
+        if spec.draft_part is not None:
             d_conv, d_temporal = spec.draft_views(arena)
             out["views"]["draft_conv"] = tuple(_view_summary(v) for v in d_conv)
             out["views"]["draft_temporal"] = _view_summary(d_temporal)
@@ -970,7 +971,7 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
     else:
         assert isinstance(spec, MLASubPoolSpec), type(spec)
         out["views"] = {"kv": _ends_summary(spec.views(arena))}
-    if spec.draft_region is not None:
+    if spec.draft_part is not None:
         d_k, d_v = spec.draft_views(arena)
         out["views"]["draft_k"] = _ends_summary(d_k)
         out["views"]["draft_v"] = _ends_summary(d_v)
@@ -1140,6 +1141,24 @@ def build_declared_bundle(
     )
 
 
+def draft_part(
+    geometry,
+    *,
+    lanes: int = 1,
+    host: str = "full",
+    lifetime=None,
+    token_replicas: int = 1,
+):
+    """A one-runner fused draft part of ``lanes`` layers, as a placement
+    declares it for ``host``, for a hand-built sub-pool spec."""
+    return FusedDraftPlacement.from_counts(
+        counts={host: [lanes]},
+        geometries={host: geometry},
+        lifetimes=None if lifetime is None else {host: lifetime},
+        token_replicas={host: token_replicas},
+    ).parts[host]
+
+
 def bind_test_draft(
     bundle,
     placement: FusedDraftPlacement,
@@ -1302,6 +1321,13 @@ def _draft_id_facts(bundle, pool) -> dict:
     return out
 
 
+def _draft_band_fact(lifetime) -> tuple:
+    """A draft-only band as (layer kind, window)."""
+    if isinstance(lifetime, WindowLifetime):
+        return ("window", lifetime.window)
+    return ("state" if isinstance(lifetime, StateLifetime) else "full", None)
+
+
 def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
     """Plain data pinning every byte a target and its fused draft runners
     address, read off the built views (offsets from the arena's first byte,
@@ -1348,12 +1374,19 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
         out["target_state"] = _state_facts(allocator.state.pool, raw_base)
     if placement is not None:
         out["placement"] = {
-            "regions": {h: placement.region(h).lane_num for h in placement.hosts()},
+            "regions": {h: placement.parts[h].lane_num for h in placement.hosts()},
             "runners": tuple(dict(sorted(r.ranges.items())) for r in placement.runners),
             "new_bands": {
-                n: (b.kind, b.window) for n, b in sorted(placement.new_bands.items())
+                n: _draft_band_fact(placement.parts[n].lifetime)
+                for n in sorted(plan.draft_only_names())
             },
-            "hosted": dict(sorted(placement.hosted.items())),
+            "hosted": {
+                n: "window"
+                for n, part in sorted(placement.parts.items())
+                if isinstance(part.lifetime, WindowLifetime)
+                and n not in plan.draft_only_names()
+                and n != window_sub_pool_name(None)
+            },
         }
         out["fused_entry_bytes"] = {
             h: plan.sub_pool(h).spec.entry_bytes() for h in placement.hosts()

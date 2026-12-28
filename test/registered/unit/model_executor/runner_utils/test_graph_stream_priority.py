@@ -8,9 +8,6 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner.early_verify_metadata import (
-    EarlyVerifyMetadata,
-)
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
@@ -99,9 +96,6 @@ class TestGraphStreamPriority(CustomTestCase):
         torch.cuda.synchronize()
         self.assertTrue(glue.is_captured("k"))
         self.assertEqual(glue._capture_stream.priority, PRIORITY)
-
-        early = EarlyVerifyMetadata(device=torch.device("cuda"), log_every=1)
-        self.assertEqual(early._stream.priority, PRIORITY)
 
 
 if __name__ == "__main__":
