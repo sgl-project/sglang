@@ -59,9 +59,9 @@ class TestSerializePerEngineRank(unittest.TestCase):
     def test_http_adapter_posts_one_payload_per_engine_rank(self):
         adapter = HttpServerEngineAdapter.__new__(HttpServerEngineAdapter)
         adapter.server_args = ServerArgs(model_path="dummy", tp_size=2, pp_size=2)
-        with patch.object(adapter, "_make_request") as make_request:
+        with patch.object(adapter, "_post") as post:
             adapter.update_weights_from_tensor([("w", torch.zeros(2))])
-        body = make_request.call_args.args[1]
+        body = post.call_args.args[1]
         self.assertEqual(len(body["serialized_named_tensors"]), 4)
 
     def test_weight_sync_producer_sends_one_payload_per_engine_rank(self):
