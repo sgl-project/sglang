@@ -17,8 +17,6 @@ import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
 
 Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
 
-For Ascend 950, follow the Ascend installation tab below.
-
 <Tabs>
 <Tab title="NVIDIA CUDA">
 Use `uv` and a driver compatible with CUDA 13.4. The default BF16 configuration on four B300s streams part of the DiT from host memory. Budget about **1 TiB of host RAM**.
@@ -49,36 +47,7 @@ export MODEL_PATH=/data/MAGI-2
 <Tab title="Ascend 950">
 Start with the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) and matching PyTorch, torch_npu, Triton and sgl_kernel_npu builds.
 
-**Install the MindIE-SD 3.4.0 wheel.** MAGI-2 on Ascend needs two operators that earlier releases do not ship: the EagleQBSA sparse-attention operator with the native learnable sink, and the d512 MHMoE local experts. Both are in the 3.4.0 wheel, along with the fused MHMoE router and a prebuilt torch_npu plugin for PyTorch 2.10 through 2.13. The wheel depends on `torch` and `torch_npu` without pinning them, so constrain both to the versions your environment already has; it also needs `ascend-catlass-dsl`.
-
-```bash Install MindIE-SD
-python3 -m pip install "mindiesd==3.4.0" "torch==2.13.0" "torch_npu==2.13.0"
-```
-
-Replace `2.13.0` with your installed versions if they differ (`python3 -m pip show torch torch_npu`).
-
-Check that both halves of each operator are present before starting the server. This check verifies that the native sink and both local expert operators are available.
-
-```bash Verify the MindIE-SD operators
-python3 - <<'PY'
-import inspect, torch, torch_npu, mindiesd
-from mindiesd.layers import _custom_ops
-from mindiesd.layers.mhmoe import mhmoe_common
-print("MindIE-SD:", mindiesd.__version__)
-print("EQBSA python sink:", "learnable_sink" in inspect.signature(
-    _custom_ops.eagle_quant_block_sparse_attention).parameters)
-schema = torch._C._dispatch_find_schema_or_throw(
-    "mindiesd::eagle_quant_block_sparse_attention", "").schema()
-print("EQBSA native sink:", "learnable_sink" in str(schema))
-for name, sym in (
-    ("local_moe_ffn_w8a8", "aclnnLocalMoeFfnW8a8D512"),
-    ("local_moe_ffn_w4a4", "aclnnLocalMoeFfnW4a4D512"),
-):
-    print(sym, mhmoe_common.is_op_backend_available(name, sym))
-PY
-```
-
-Each operator check should print `True`. If the two EQBSA lines disagree, the Python package and the native plugin come from different builds; reinstall both from the same wheel.
+Install the latest [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) by following its installation instructions.
 
 The [Ascend changes in #62576](https://github.com/sgl-project/sglang/pull/62576) include the MAGI-2 base implementation from #62561.
 
