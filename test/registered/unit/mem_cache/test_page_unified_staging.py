@@ -9,7 +9,7 @@ import msgspec
 import torch
 
 from sglang.srt import runtime_context
-from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache import tree_cache_builder
 from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode, HiCacheDraftPlan
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
@@ -73,20 +73,20 @@ def _cpu_staging_environment(*, dcp_size=1, **memory_overrides):
         return torch.zeros(dims, dtype=dtype, device=device)
 
     with ExitStack() as stack:
-        for module in (runtime_context, kv_cache_builder, hybrid_pool_assembler):
+        for module in (runtime_context, tree_cache_builder, hybrid_pool_assembler):
             stack.enter_context(
                 mock.patch.object(module, "get_memory", return_value=memory)
             )
         stack.enter_context(
             mock.patch.object(
-                kv_cache_builder,
+                tree_cache_builder,
                 "get_schedule",
                 return_value=SimpleNamespace(page_size=PAGE_SIZE),
             )
         )
         stack.enter_context(
             mock.patch.object(
-                kv_cache_builder,
+                tree_cache_builder,
                 "get_disagg",
                 return_value=SimpleNamespace(
                     disaggregation_decode_retraction_backup=None
@@ -94,9 +94,9 @@ def _cpu_staging_environment(*, dcp_size=1, **memory_overrides):
             )
         )
         stack.enter_context(
-            mock.patch.object(kv_cache_builder, "is_npu", return_value=False)
+            mock.patch.object(tree_cache_builder, "is_npu", return_value=False)
         )
-        for module in (kv_cache_builder, hybrid_pool_assembler):
+        for module in (tree_cache_builder, hybrid_pool_assembler):
             stack.enter_context(
                 mock.patch.object(
                     module,
@@ -157,7 +157,7 @@ class TestPageUnifiedStaging(CustomTestCase):
                     )
                     geometry = _geometry(is_mla, layer_num=4 + draft_layers)
                     with _cpu_staging_environment():
-                        kv_cache_builder.prepare_hicache_staging(
+                        tree_cache_builder.prepare_hicache_staging(
                             tp_worker=worker, draft_plan=draft_plan
                         )
                         prepared = pool.hicache_write_back_staging
@@ -172,7 +172,7 @@ class TestPageUnifiedStaging(CustomTestCase):
                             "empty",
                             side_effect=AssertionError("late staging allocation"),
                         ):
-                            kv_cache_builder.prepare_hicache_staging(
+                            tree_cache_builder.prepare_hicache_staging(
                                 tp_worker=worker, draft_plan=draft_plan
                             )
                             host = hybrid_pool_assembler.build_kv_host_pool(
@@ -200,7 +200,7 @@ class TestPageUnifiedStaging(CustomTestCase):
                 pool = _device_pool(is_mla)
                 pool.host_capacity_tokens = pool.size * 2
                 worker = _worker(pool)
-                kv_cache_builder.prepare_hicache_staging(tp_worker=worker)
+                tree_cache_builder.prepare_hicache_staging(tp_worker=worker)
                 prepared = pool.hicache_write_back_staging
                 self.assertEqual(prepared.shape, _geometry(is_mla).page_dims(33))
                 pool.size //= 2
@@ -209,7 +209,7 @@ class TestPageUnifiedStaging(CustomTestCase):
                     "empty",
                     side_effect=AssertionError("late staging allocation"),
                 ):
-                    kv_cache_builder.prepare_hicache_staging(tp_worker=worker)
+                    tree_cache_builder.prepare_hicache_staging(tp_worker=worker)
                     host = hybrid_pool_assembler.build_kv_host_pool(
                         kv_pool=pool, page_size=PAGE_SIZE
                     )
@@ -259,7 +259,7 @@ class TestMHAPageFirstStaging(CustomTestCase):
                 self.subTest(head_num=head_num, page_size=page_size),
                 _mha_page_first_environment(),
                 mock.patch.object(
-                    kv_cache_builder,
+                    tree_cache_builder,
                     "get_schedule",
                     return_value=SimpleNamespace(page_size=page_size),
                 ),
@@ -278,7 +278,7 @@ class TestMHAPageFirstStaging(CustomTestCase):
                 # A large host pool, so only the per-round chunk bounds it.
                 pool.host_capacity_tokens = 1 << 16
                 with mock.patch.object(torch, "empty", side_effect=meta_empty):
-                    kv_cache_builder.prepare_hicache_staging(tp_worker=_worker(pool))
+                    tree_cache_builder.prepare_hicache_staging(tp_worker=_worker(pool))
                 self.assertEqual(
                     [buf.shape[0] for buf in pool.hicache_write_back_staging],
                     [tokens] * 2,
@@ -290,7 +290,7 @@ class TestMHAPageFirstStaging(CustomTestCase):
         # 4 layers x 4 heads x (16 + 16) x 2 B = 1 KiB per token: 976 tokens.
         with _mha_page_first_environment(hicache_size=1e-3):
             pool = _device_pool(is_mla=False)
-            kv_cache_builder.prepare_hicache_staging(tp_worker=_worker(pool))
+            tree_cache_builder.prepare_hicache_staging(tp_worker=_worker(pool))
             prepared = pool.hicache_write_back_staging
             host_pages = 976 // PAGE_SIZE + 1
             self.assertEqual(
