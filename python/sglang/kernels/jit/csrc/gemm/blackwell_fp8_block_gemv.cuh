@@ -4,6 +4,8 @@
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <sgl_kernel/ptx/barrier.cuh>
+
 #include <cooperative_groups.h>
 #include <cstdint>
 #include <cuda.h>  // CUDA_VERSION
@@ -145,18 +147,6 @@ SGL_DEVICE float unpack_ue8m0(uint32_t word, uint32_t kb) {
   return __uint_as_float(((word >> ((kb & 3u) * 8u)) & 0xffu) << 23u);
 }
 
-SGL_DEVICE void cluster_arrive_relaxed() {
-  asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
-}
-
-SGL_DEVICE void cluster_arrive_release() {
-  asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
-}
-
-SGL_DEVICE void cluster_wait() {
-  asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
-}
-
 template <
     uint32_t K,
     uint32_t N,
@@ -194,7 +184,7 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
   const uint32_t n_base = (blockIdx.x / kSplit) * kFeatures;
 
   if constexpr (kSplit > 1u) {
-    cluster_arrive_relaxed();
+    device::ptx::bar_cluster_arrive_relaxed();
   }
 
   const uint32_t stride = kSplit * kWarps;
@@ -307,13 +297,12 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
       out[static_cast<size_t>(i >> 4) * N + n_base + (i & 15u)] = device::cast<bf16_t>(sum_warps(i));
     }
   } else {
-    cluster_wait();
+    device::ptx::bar_cluster_wait_acquire();
     float* slice = cooperative_groups::this_cluster().map_shared_rank(partial[kWarps + rank], 0);
     for (uint32_t i = threadIdx.x; i < m * kFeatures; i += kWarps * 32) {
       slice[i] = sum_warps(i);
     }
-    cluster_arrive_release();
-    cluster_wait();
+    device::ptx::bar_cluster_sync();
     if (rank == 0u) {
       for (uint32_t i = threadIdx.x; i < m * kFeatures; i += kWarps * 32) {
         float s = 0.0f;
@@ -387,11 +376,9 @@ struct BlackwellFp8BlockGemvKernel {
       constexpr auto kCfg = blackwell_fp8_gemv::select_config(N, K / blackwell_fp8_gemv::kBlock, kTokens);
       constexpr size_t kSmemBytes = (kCfg.split == 1u ? kCfg.warps : kCfg.warps + kCfg.split) * kTokens *
                                     blackwell_fp8_gemv::kFeatures * sizeof(float);
+      static_assert(kSmemBytes <= 48u * 1024u, "dynamic smem fits within static 48 KiB default");
       auto kernel =
           blackwell_fp8_gemv::kernel<K, N, kTokens, kCfg.warps, kCfg.split, kAligned32, kUsePDL, kCfg.min_ctas>;
-      if constexpr (kSmemBytes > 48u * 1024u) {
-        RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-      }
       LaunchKernel((N / blackwell_fp8_gemv::kFeatures) * kCfg.split, kCfg.warps * 32u, device.unwrap(), kSmemBytes)
           .enable_pdl(kUsePDL)(
               kernel,

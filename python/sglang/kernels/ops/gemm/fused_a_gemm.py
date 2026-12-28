@@ -153,6 +153,9 @@ def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -
 
 def fp8_small_m_max_tokens(layer: torch.nn.Module) -> int:
     """Maximum token count routed to :func:`fp8_small_m_linear` for ``layer``."""
+    cached = getattr(layer, "small_m_w8a16_max_tokens", 0)
+    if cached > 0:
+        return cached
     weight = getattr(layer, "weight", None)
     if (
         weight is not None

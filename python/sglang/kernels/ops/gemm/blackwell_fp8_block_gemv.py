@@ -70,7 +70,8 @@ def use_blackwell_fp8_block_gemv(
         and k % 128 == 0
         and n >= 16
         and n % 16 == 0
-        and current_arch().is_sm(10)
+        # Auto thresholds are calibrated on B300 (SM103).
+        and current_arch().is_sm(10, 3)
     ):
         return False
     weight_bytes = n * k

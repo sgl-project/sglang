@@ -230,11 +230,29 @@ def test_blackwell_fp8_block_gemv_waits_for_pdl_producer(n, k):
 
 @pytest.mark.usefixtures("cuda_sm10x")
 def test_deepgemm_linear_dispatches_blackwell_gemv_and_respects_guards(monkeypatch):
+    from sglang.kernels.ops.gemm import blackwell_fp8_block_gemv as gemv_mod
     from sglang.srt.layers.quantization import fp8_utils
 
     m, n, k = 4, 2560, 5120
     xq, xs, wq, ws, ref = _make_w8a8_case(m, n, k, seed=55)
     bias = torch.randn((n,), device="cuda", dtype=torch.bfloat16)
+
+    # Auto dispatch is restricted to SM103 (B300); SM100 (B200) stays on DeepGEMM.
+    monkeypatch.setattr(
+        gemv_mod,
+        "current_arch",
+        lambda: SimpleNamespace(
+            is_sm=lambda maj, minor=None: maj == 10 and minor in (None, 0)
+        ),
+    )
+    assert not use_blackwell_fp8_block_gemv(m, n, k, [128, 128])
+    monkeypatch.setattr(
+        gemv_mod,
+        "current_arch",
+        lambda: SimpleNamespace(
+            is_sm=lambda maj, minor=None: maj == 10 and minor in (None, 3)
+        ),
+    )
 
     called = {"count": 0}
     real_gemv = fp8_utils.blackwell_fp8_block_gemv
@@ -347,9 +365,17 @@ def test_sm103_dense_o_proj_w8a16_dispatch_and_parity(monkeypatch, n, k, max_m):
             torch.testing.assert_close(out_e, ref_e, rtol=2e-2, atol=2e-2)
 
     layer = SimpleNamespace(
-        weight=w, weight_scale_inv=ws, bias=None, small_m_w8a16=True
+        weight=w,
+        weight_scale_inv=ws,
+        bias=None,
+        small_m_w8a16=True,
+        small_m_w8a16_max_tokens=0,
     )
     monkeypatch.setattr(dispatch, "_DEVICE_SM", 103)
+    layer.small_m_w8a16_max_tokens = dispatch.fp8_small_m_max_tokens(layer)
+    assert layer.small_m_w8a16_max_tokens == max_m
+    # Cached cutoff is reused without re-inspecting _DEVICE_SM or weight shape.
+    monkeypatch.setattr(dispatch, "_DEVICE_SM", 0)
     assert dispatch.fp8_small_m_max_tokens(layer) == max_m
     assert dispatch.fp8_small_m_linear(layer, x[:max_m]) is not None
     assert dispatch.fp8_small_m_linear(layer, x[: max_m + 1]) is None
