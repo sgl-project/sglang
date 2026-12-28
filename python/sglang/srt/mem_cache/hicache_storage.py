@@ -1225,18 +1225,23 @@ class HiCacheFile(HiCacheStorage):
         return tuple(key + suffix for suffix in self._unified_suffixes)
 
     def _scan_existing_files_to_metadata_cache(self) -> None:
+        from sglang.srt.mem_cache.storage.file.lru_file_evictor import owns_storage_stem
+
         try:
             names = os.listdir(self.file_path)
         except FileNotFoundError:
             return
+        owned_suffixes = self._unified_suffixes or (
+            self.config_suffix,
+            self.tp_config_suffix,
+        )
+        known_pools = frozenset(p.value for p in PoolName)
         for fn in names:
             if not fn.endswith(".bin"):
                 continue
             stem = fn[:-4]
             # Only files belonging to this rank/model.
-            if stem.endswith(
-                self._unified_suffixes or (self.config_suffix, self.tp_config_suffix)
-            ):
+            if owns_storage_stem(stem, owned_suffixes, known_pools):
                 self.metadata_cache.add(stem)
 
     def get(
