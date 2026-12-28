@@ -9,7 +9,14 @@ from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import (
+    get_memory,
+    get_model,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -32,6 +39,11 @@ class IntelAMXAttnBackend(AttentionBackend):
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
         self.use_mla = model_runner.use_mla_backend
+        self.full_embedding_prefill = (
+            get_model().is_embedding
+            and get_schedule().chunked_prefill_size == -1
+            and get_memory().disable_radix_cache
+        )
 
         # full->SWA translated out_cache_loc, computed once per forward (the only
         # set_kv_buffer is in eager forward_extend; decode writes KV in-kernel).
@@ -278,9 +290,17 @@ class IntelAMXAttnBackend(AttentionBackend):
 
         key_scale = layer.k_scale_float or 1.0
         value_scale = layer.v_scale_float or 1.0
-        is_causal = True
-        if layer.is_cross_attention or layer.attn_type == AttentionType.ENCODER_ONLY:
-            is_causal = False
+        # Only complete embedding prompts may look ahead. A verify chain without
+        # an explicit tree mask still relies on the kernel's causal mask.
+        is_causal = not (
+            layer.is_cross_attention
+            or layer.attn_type == AttentionType.ENCODER_ONLY
+            or (
+                layer.attn_type == AttentionType.DECODER_BIDIRECTIONAL
+                and self.full_embedding_prefill
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+            )
+        )
 
         # Gemma4's KV-shared layers pass k=v=None - the layer they share with
         # already wrote their extend K/V to the cache
