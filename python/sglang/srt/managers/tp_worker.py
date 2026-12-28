@@ -54,7 +54,10 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
-from sglang.srt.mem_cache.kv_cache_configurator import allocate_runner_memory_pool
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    MemoryPoolConfig,
+    allocate_runner_memory_pool,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
@@ -62,7 +65,6 @@ from sglang.srt.model_executor.graph_memory_usage import (
     summarize_graph_memory_usage,
     summarize_graph_time_usage,
 )
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.swa_recompute import (
     run_swa_recompute,
     swa_recompute_batch,
