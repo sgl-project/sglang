@@ -329,6 +329,8 @@ export const AgentX = ({ data: input }) => {
   };
   const noteText = (S) => ({
     "rename-mamba-strategy": <>Flags are mirrored from the submission image: <code style={S.code}>--mamba-scheduler-strategy</code> is the older spelling of <code style={S.code}>--mamba-radix-cache-strategy</code> (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/28151">#28151</a>). Current SGLang accepts only the new name.</>,
+    "rename-megakernel": <>Flags are mirrored from the submission image: <code style={S.code}>--enable-nvidia-megakernel</code> is renamed <code style={S.code}>--enable-megakernel</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/53202">#53202</a>), which accept only the new name.</>,
+    "rename-custom-mem-pool": <>Environment variables are mirrored from the submission image: <code style={S.code}>SGLANG_MOONCAKE_CUSTOM_MEM_POOL</code> is renamed <code style={S.code}>SGLANG_CUSTOM_MEM_POOL</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/38024">#38024</a>), which still accept the old name as deprecated.</>,
     "hicache-size": <><code style={S.code}>--hicache-size</code> is host DRAM per rank in GB, sized to SemiAnalysis's nodes. Scale it to your host memory.</>,
     efa: <><code style={S.code}>MOONCAKE_PROTOCOL=efa</code> reflects SemiAnalysis's AWS-EFA B300 cluster. Use <code style={S.code}>rdma</code> on InfiniBand.</>,
     "nixl-libfabric": <><code style={S.code}>SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC</code> reflects SemiAnalysis's AWS-EFA B300 cluster. On InfiniBand, leave it unset to use NIXL's default UCX backend.</>,
@@ -344,6 +346,8 @@ export const AgentX = ({ data: input }) => {
     const text = JSON.stringify(blocks);
     return [
       names.has("--mamba-scheduler-strategy") && "rename-mamba-strategy",
+      names.has("--enable-nvidia-megakernel") && "rename-megakernel",
+      env.SGLANG_MOONCAKE_CUSTOM_MEM_POOL !== undefined && "rename-custom-mem-pool",
       names.has("--hicache-size") && "hicache-size",
       env.MOONCAKE_PROTOCOL === "efa" && "efa",
       env.SGLANG_DISAGGREGATION_NIXL_BACKEND === "LIBFABRIC" && "nixl-libfabric",
