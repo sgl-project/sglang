@@ -756,9 +756,16 @@ def _warmup_req(*, probe: bool = False) -> SimpleNamespace:
 
 def test_worker_releases_the_probe_pool_before_the_next_request(monkeypatch):
     import sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a as ipc_a2a_module
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 
+    staging = {("qkv", torch.float16, 0): torch.empty(8, dtype=torch.float16)}
+    monkeypatch.setattr(usp, "_A2A_STAGING_BUFFERS", staging)
     calls = []
-    fake_device = SimpleNamespace(empty_cache=lambda: calls.append("empty_cache"))
+    fake_device = SimpleNamespace(
+        is_available=lambda: True,
+        synchronize=lambda: calls.append("synchronize"),
+        empty_cache=lambda: calls.append("empty_cache"),
+    )
     monkeypatch.setattr(
         gpu_worker_module.torch, "get_device_module", lambda: fake_device
     )
@@ -773,14 +780,16 @@ def test_worker_releases_the_probe_pool_before_the_next_request(monkeypatch):
     worker._release_warmup_pool(_warmup_req())
     worker._release_warmup_pool(_warmup_req(probe=True))
     assert calls == []
+    assert staging
 
     # the bounded re-warm after the probe regrows the pool from empty, and the
     # IPC staging buffers sized for the probe's messages go with it
     worker._release_warmup_pool(_warmup_req())
-    assert calls == ["drop_staging", "empty_cache"]
+    assert not staging
+    assert calls == ["drop_staging", "synchronize", "empty_cache"]
 
     worker._release_warmup_pool(SimpleNamespace(is_warmup=False, extra={}))
-    assert calls == ["drop_staging", "empty_cache"]
+    assert calls == ["drop_staging", "synchronize", "empty_cache"]
 
 
 def test_worker_keeps_the_pool_when_no_probe_ran(monkeypatch):
