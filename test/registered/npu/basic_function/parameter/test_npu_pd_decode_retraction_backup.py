@@ -25,6 +25,9 @@ RETRACT_ENV = {
     "SGLANG_TEST_RETRACT_INTERVAL": "8",
 }
 
+# Logged by the decode scheduler whenever the forced retraction fires.
+FORCED_RETRACTION_MARKER = "Testing retraction."
+
 NO_BACKUP_MESSAGE = "without a KV backup"
 
 
@@ -35,6 +38,16 @@ class _RetractionBackupBase(NpuPDServerMixin, PDDisaggregationServerBase):
     expected_backup = None
     extra_prefill_args = NPU_PD_ARGS
     decode_env_extra = RETRACT_ENV
+    # Capture the decode log so tests can prove the forced retraction ran.
+    capture_per_side_logs = True
+
+    def _assert_forced_retraction_happened(self):
+        log = self._decode_stdout_buf.getvalue() + self._decode_stderr_buf.getvalue()
+        self.assertIn(
+            FORCED_RETRACTION_MARKER,
+            log,
+            "SGLANG_TEST_RETRACT never forced a decode retraction",
+        )
 
     def _run_requests(self, count=4):
         def send(index):
@@ -69,6 +82,9 @@ class TestNpuPdRetractionBackupCpuTensor(_RetractionBackupBase):
     def test_requests_survive_forced_retraction(self):
         for status, text in self._run_requests():
             self.assertEqual(status, 200, text)
+        # Without this marker the 200s above could come from a run in which
+        # the forced retraction never actually happened.
+        self._assert_forced_retraction_happened()
         self.assert_engines_healthy()
 
 
@@ -87,6 +103,9 @@ class TestNpuPdRetractionBackupHostPool(_RetractionBackupBase):
     def test_requests_survive_forced_retraction(self):
         for status, text in self._run_requests():
             self.assertEqual(status, 200, text)
+        # Without this marker the 200s above could come from a run in which
+        # the forced retraction never actually happened.
+        self._assert_forced_retraction_happened()
         self.assert_engines_healthy()
 
 

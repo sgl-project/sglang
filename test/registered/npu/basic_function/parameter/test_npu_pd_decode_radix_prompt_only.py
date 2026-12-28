@@ -66,6 +66,26 @@ class TestNpuPdDecodeRadixCachePromptOnly(NpuPDServerMixin, PDDisaggregationServ
         self.assertEqual(warm_second, cold_second)
         self.assert_engines_healthy()
 
+    def test_output_token_kv_is_freed_from_the_decode_cache(self):
+        # Greedy outputs match whether or not output KV is reused, so compare
+        # the cache hits instead: turn 2 shares FIRST_PROMPT plus turn 1's
+        # output, but only FIRST_PROMPT can be a hit because the output KV was
+        # freed when turn 1 finished. A server that kept it would hit the
+        # whole shared prefix.
+        first = self.generate(FIRST_PROMPT)
+        self.assertEqual(first.status_code, 200, first.text)
+        first_body = first.json()
+        second = self.generate(FIRST_PROMPT + first_body["text"])
+        self.assertEqual(second.status_code, 200, second.text)
+        cached = second.json()["meta_info"]["cached_tokens"]
+        self.assertGreater(cached, 0, "decode radix cache never hit")
+        self.assertLessEqual(
+            cached,
+            first_body["meta_info"]["prompt_tokens"],
+            "decode reused output-token KV despite "
+            "--disaggregation-decode-radix-cache-prompt-only",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

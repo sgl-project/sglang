@@ -65,9 +65,19 @@ def get_mm_processor_cls(hf_config, model_config=None):
     if get_mm().enable_token_space_processor and not uses_transformers_backend:
         strategy_class = strategy_for(hf_config)
         if strategy_class is not None:
+            logger.info(
+                "Using token-space multimodal processor %s for %s",
+                strategy_class.__name__,
+                hf_config.architectures,
+            )
             return TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
                 strategy_class, serving_spec_for(hf_config)
             )
+        logger.warning(
+            "enable_token_space_processor is set but no strategy is registered "
+            "for %s; falling back to the legacy multimodal processor",
+            hf_config.model_type,
+        )
 
     for model_cls, processor_cls in PROCESSOR_MAPPING.items():
         if model_cls.__name__ not in hf_config.architectures:

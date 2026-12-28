@@ -85,7 +85,11 @@ class TestNpuMediaDefaultPolicy(_MediaCase):
         self._assert_rejected(self._ask(f"{self.media_base_url}/fast.png"))
 
     def test_cloud_metadata_url_rejected(self):
+        start = time.monotonic()
         self._assert_rejected(self._ask(CLOUD_METADATA_URL))
+        # The URL is blocked by policy, so the rejection must be immediate;
+        # only an accidental network timeout would take as long as one.
+        self.assertLess(time.monotonic() - start, 30)
 
     def test_local_file_allowed_by_default(self):
         self._assert_accepted(self._ask(pathlib.Path(self.allowed_png).as_uri()))

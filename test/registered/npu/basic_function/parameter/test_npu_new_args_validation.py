@@ -23,6 +23,7 @@ register_npu_ci(est_time=1200, suite="nightly-acc-test-4-npu-a5", nightly=True)
 DEFERRED_POLICY_REJECTION = (
     "does not yet support transfer backends other than Mooncake and NIXL"
 )
+WEIGHT_LOAD_MARKER = "Load weight begin"
 GRAPH_DISABLED_REJECTION = "CUDA graph capture is disabled"
 ENCODER_DISAGGREGATION_REJECTION = (
     "--enable-token-space-processor does not support encoder disaggregation"
@@ -130,6 +131,9 @@ class TestNpuPdDecodeAllocationPolicyDeferredRejected(_RejectionCase):
         args, env = self._disagg_args("early")
         _, output = launch_server_expecting_failure(args, env=env, wait=120)
         self.assertNotIn(DEFERRED_POLICY_REJECTION, output)
+        # It must also get past validation into weight loading; an unrelated
+        # startup crash would otherwise satisfy the negative check above.
+        self.assertIn(WEIGHT_LOAD_MARKER, output)
 
 
 class TestNpuStartupWeightLoadModeValidation(_RejectionCase):
