@@ -16,6 +16,10 @@ from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     make_row_source,
     resolve_real_kv_read_bytes,
 )
+from sglang.srt.kv_canary.pool_patcher.cpu_copy import (
+    label_copy_components,
+    patch_label_copy,
+)
 from sglang.srt.kv_canary.storage.api import (
     CanaryBand,
     PoolKind,
@@ -84,7 +88,16 @@ class StaticCanaryStorage:
     @staticmethod
     def retraction_carried(pool: KVCache) -> bool:
         """Whether ``cpu_tensor`` retraction backup saves and restores labels."""
-        return False
+        if not StaticCanaryStorage.serves(pool):
+            return False
+        pairs = _routed_role_views(pool)
+        if pairs is None:
+            return bool(label_copy_components(pool, window=False))
+        # Even an empty full route participates in a window pool's CPU copy.
+        return all(
+            label_copy_components(view, window=role == IdSpaceKind.SLIDING_WINDOW)
+            for role, view in pairs
+        )
 
     @classmethod
     def attach(
@@ -120,6 +133,16 @@ class StaticCanaryStorage:
             # A window-only EAGLE step routes no layers to the full pool.
             if sub_pool.layer_ids
         )
+        # Build every band before changing any copy method. A window restore
+        # filters each sub-pool's own chunks, including its label rows.
+        if retraction:
+            for band in bands:
+                assert band.sub_pool is not None
+                patch_label_copy(
+                    router.view(band.sub_pool),
+                    labels=band.labels,
+                    window_owner=pool if band.kind is PoolKind.SWA else None,
+                )
         logger.info(
             "kv-canary static storage: pool=%s read_bytes=%d bands=%s "
             "sources=%s kv_token_id_vs_position_offset=%d carries_retraction=%s",

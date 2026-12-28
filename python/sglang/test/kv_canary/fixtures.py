@@ -15,6 +15,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import LabelViewSpec, MHAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.unified_cache.components import (
     BASE_COMPONENT_TYPE,
     ComponentType,
@@ -122,6 +123,39 @@ def _kv_buf_infos(
         b[0].nbytes * page_size for b in v_buffer
     ]
     return ptrs, lens, item_lens
+
+
+def make_real_mla_pool(device) -> MLATokenToKVPool:
+    return MLATokenToKVPool(
+        size=32,
+        page_size=1,
+        dtype=torch.bfloat16,
+        kv_lora_rank=64,
+        qk_rope_head_dim=32,
+        layer_num=2,
+        device=device,
+        enable_memory_saver=False,
+    )
+
+
+def make_real_mha_pool(
+    device,
+    pool_class: type = MHATokenToKVPool,
+    dtype=torch.bfloat16,
+    page_size: int = 1,
+    layout: Optional[str] = None,
+):
+    return pool_class(
+        size=32,
+        page_size=page_size,
+        head_num=2,
+        head_dim=64,
+        dtype=dtype,
+        layer_num=2,
+        device=device,
+        enable_memory_saver=False,
+        kv_cache_layout=layout,
+    )
 
 
 def make_mha_pool(

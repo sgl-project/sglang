@@ -6,8 +6,13 @@ never a pool class. A view's per-layer methods take the layer id the router's
 `KVLayer.view_layer_id` names.
 """
 
+from __future__ import annotations
+
 import abc
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
+
+if TYPE_CHECKING:
+    import torch
 
 
 class KVLayoutView(abc.ABC):
@@ -26,10 +31,18 @@ class MLAKVView(KVLayoutView):
     storage_rank_replicated = True
 
 
+class LabeledCpuCopy(NamedTuple):
+    """A static sub-pool's CPU backup with one label row per saved slot."""
+
+    layers: list
+    labels: list[torch.Tensor]
+
+
 class LabelViewSpec(NamedTuple):
     """Physical rows exposed for labeling by this implementation."""
 
     rows: Literal["separate_kv", "latent", "indexed_latent"]
+    cpu_copy: Literal["none", "kv_chunks", "latent_chunks"] = "none"
 
 
 def label_view_spec(view: object) -> LabelViewSpec | None:
