@@ -700,7 +700,6 @@ class TestGDNMISOutput(CustomTestCase):
                 ):
                     chunk_gated_delta_rule(**(base | override))
 
-
     @torch.inference_mode()
     def test_use_initial_state_false_ignores_nonzero_ssm_state(self):
         torch.manual_seed(0)
@@ -745,6 +744,7 @@ class TestGDNMISOutput(CustomTestCase):
 
         torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
         torch.testing.assert_close(dirty_state, zero_state, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

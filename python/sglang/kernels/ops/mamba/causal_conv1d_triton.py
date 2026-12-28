@@ -235,7 +235,9 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     + (idx_tokens_conv * stride_conv_state_tok)[:, None]
                 )
 
-                mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[None, :]
+                mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[
+                    None, :
+                ]
                 tl.debug_barrier()  #  NOTE: use this due to bug in Triton compiler
                 tl.store(conv_states_ptrs_target, new_conv_state, mask)
 
@@ -613,9 +615,7 @@ def _causal_conv1d_fn_triton(
                 (out_tokens, dim), dtype=x.dtype, device=x.device
             ).transpose(0, 1)
         else:
-            out = o_ptr = torch.empty(
-                (dim, out_tokens), dtype=x.dtype, device=x.device
-            )
+            out = o_ptr = torch.empty((dim, out_tokens), dtype=x.dtype, device=x.device)
     else:
         out = o_ptr = torch.empty_like(x)
     _, width = weight.shape

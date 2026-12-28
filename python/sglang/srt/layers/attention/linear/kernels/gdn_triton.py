@@ -277,7 +277,9 @@ class TritonGDNKernel(LinearAttnKernelBase):
         recurrent_state = ssm_states
         recurrent_state_indices_args = {"initial_state_indices": cache_indices}
         inplace_update_args = {"inplace_update": inplace_update}
-        if not kwargs.get("use_initial_state", True) and not (is_cpu() or is_npu() or is_xpu()):
+        if not kwargs.get("use_initial_state", True) and not (
+            is_cpu() or is_npu() or is_xpu()
+        ):
             inplace_update_args["use_initial_state"] = False
         output_args = {}
         if (out is None) != (output_indices is None):
