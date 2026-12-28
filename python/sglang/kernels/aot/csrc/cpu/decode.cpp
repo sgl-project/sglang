@@ -1734,11 +1734,15 @@ void decode_attention_grouped_kernel_impl(
             /* mtt */ max_total_num_tokens);
 
         if (has_logit_cap) {
-          at::vec::map<float>(
-              [logit_cap, rlogit_cap](Vec x) { return Vec(logit_cap) * (x * Vec(rlogit_cap)).tanh(); },
-              s_i,
-              s_i,
-              BLOCK_H * BLOCK_N);
+          // The GEMM writes only h_size rows of n_size scores, with a fixed row stride.
+          for (int64_t h = 0; h < h_size; ++h) {
+            float* row = s_i + h * BLOCK_N;
+            at::vec::map<float>(
+                [logit_cap, rlogit_cap](Vec x) { return Vec(logit_cap) * (x * Vec(rlogit_cap)).tanh(); },
+                row,
+                row,
+                n_size);
+          }
         }
 
         // update the sm_scale coefficients
