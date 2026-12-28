@@ -135,6 +135,12 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
         got_alias = backend.forward_extend(q, k, v, layer, batch)
         self.assertNotEqual(got_alias.data_ptr(), q.data_ptr())
         torch.testing.assert_close(got_alias, ref, rtol=0, atol=0)
+
+        bad_dtype = torch.empty((128, 4 * 128), device="cuda", dtype=torch.float16)
+        batch._attn_output = bad_dtype
+        got_dtype = backend.forward_extend(q, k, v, layer, batch)
+        self.assertNotEqual(got_dtype.data_ptr(), bad_dtype.data_ptr())
+        torch.testing.assert_close(got_dtype, ref, rtol=0, atol=0)
         batch._attn_output = None
 
     @unittest.skipUnless(
