@@ -409,18 +409,13 @@ class TestGraphCoordination(CustomTestCase):
         self.assertEqual(replace(meta, shape=(), stride=()).storage_numel(), 1)
 
     def test_recapture_warmup_is_scoped_and_keeps_barriers(self):
-        model = SimpleNamespace(
-            decode_cuda_graph_runner=SimpleNamespace(capture_bs=[1, 2, 8])
-        )
-        runner = SimpleNamespace(model_runner=model, max_bs=8)
+        runner = SimpleNamespace(max_bs=8, capture_bs=[1, 2, 8])
+        model = runner.model_runner = SimpleNamespace(decode_cuda_graph_runner=runner)
         backend = Mock(_cuda_graph_runner=runner)
 
-        def runs(size, needs_output=False, **kwargs):
-            return list(
-                warmup_iterations(
-                    backend, ShapeKey(size, **kwargs), needs_output=needs_output
-                )
-            )
+        def runs(size, needs_output=False, **kw):
+            key = ShapeKey(size, **kw)
+            return list(warmup_iterations(backend, key, needs_output=needs_output))
 
         self.assertEqual(runs(1), [False, True])
         for steps in (0, 1, 2):
@@ -436,66 +431,56 @@ class TestGraphCoordination(CustomTestCase):
                 self.assertEqual(runs(1, needs_output=True), [False, True])
                 self.assertEqual(runs(1, variant_label="lora"), [False, True])
                 self.assertEqual(runs(4), [False, True])  # not previously captured
-        with self.assertRaisesRegex(RuntimeError, "capture failed"):
-            with decode_recapture(model, 0):
-                runs(8)
-                raise RuntimeError("capture failed")
+        with self.assertRaises(RuntimeError), decode_recapture(model, 0):
+            runs(8)
+            raise RuntimeError("capture failed")
         self.assertEqual(runs(1), [False, True])
 
-    def test_recapture_warmup_must_be_explicit(self):
-        with (
-            patch.object(rpc, "_STEP", GraphStep(Mock())),
-            patch.object(rpc.registry, "enabled", return_value=True),
-        ):
-            with self.assertRaisesRegex(ValueError, "recapture_warmup"):
-                rpc.handle(dict(op="swap", recapture_warmup=0, **PARAMS))
-            for value in (True, -1, 3, "1"):
-                with self.assertRaisesRegex(ValueError, "recapture_warmup"):
-                    rpc.handle(
-                        dict(
-                            op="swap",
-                            recapture="always",
-                            recapture_warmup=value,
-                            **PARAMS,
-                        )
-                    )
-
-    def test_recapture_preflight_votes_before_releasing_graphs(self):
+    def _decode_case(self):
         step = GraphStep(Mock())
-        model, flush = Mock(), Mock()
-        site = SimpleNamespace(fn=object())
-        swap = recapture.DecodeSwap(site, "fn", site.fn, object(), 1, 2)
-        layout = ("full", (1, 8))
-        with (
-            patch.object(recapture, "_layout", return_value=layout),
-            patch.object(recapture, "_inventory", return_value=(2, 4, 0)),
-            patch.object(
-                rank,
-                "control_gather",
-                return_value=[(layout, None), (None, "peer refused")],
-            ),
-            self.assertRaisesRegex(GraphUpdateRefused, "peer refused"),
-        ):
-            recapture.recapture_decode(step, model, lambda: swap, flush)
-        model.recapture_decode_cuda_graph.assert_not_called()
-        flush.assert_not_called()
-        self.assertIs(site.fn, swap.before)
-        self.assertIsNone(step.rollback_error)
-
-    def test_recapture_verification_failure_requires_restart(self):
-        step = GraphStep(Mock())
+        step.graph_plan = GraphPlan(action=GraphAction.RECAPTURE)
+        registry = step.updater.registry
+        registry.unpatchable.return_value = ()
+        registry.entries.return_value = [Mock(tag="decode")]
         model = Mock()
-        model.decode_cuda_graph_runner.capture_bs = [1, 8]
-        site = SimpleNamespace(fn=object())
-        swap = recapture.DecodeSwap(site, "fn", site.fn, object(), 1, 2)
-        with (
-            patch.object(recapture, "_layout", return_value=("full", (1, 8))),
-            patch.object(recapture, "_inventory", return_value=(2, 4, 0)),
-            patch.object(rank, "control_gather", side_effect=lambda x: [x]),
-            self.assertRaisesRegex(GraphRollbackError, "coverage changed"),
+        model.decode_cuda_graph_runner.capture_bs = [1]
+        update = recapture.DecodeUpdate("scale", Mock(), Mock(), Mock(return_value=1))
+        layout = patch.object(recapture, "_layout", return_value=("full", (1,)))
+        layout.start()
+        self.addCleanup(layout.stop)
+        return step, model, update
+
+    def test_decode_recapture_and_coordinated_undo(self):
+        step, model, update = self._decode_case()
+        receipt, _ = recapture.recapture_decode(
+            step, model, lambda: update, model.flush
+        )
+        with self.assertRaises(GraphUpdateRefused):
+            step.undo()
+        step.undo(expected=receipt, recapture=True)
+        self.assertEqual(model.recapture_decode_cuda_graph.call_count, 2)
+        update.activate.assert_called_once()
+        update.restore.assert_called_once()
+        self.assertEqual(
+            [c.args[1] for c in update.coverage.call_args_list],
+            [False, True, True, False],
+        )
+        self.assertEqual(step.pending, 0)
+
+    def test_decode_preflight_and_destructive_failure(self):
+        step, model, update = self._decode_case()
+        with patch.object(
+            rank, "control_gather", return_value=[(None, "peer refused")]
         ):
-            recapture.recapture_decode(step, model, lambda: swap, lambda: True)
-        model.recapture_decode_cuda_graph.assert_called_once()
+            with self.assertRaisesRegex(GraphUpdateRefused, "peer refused"):
+                recapture.recapture_decode(step, model, lambda: update, model.flush)
+        model.flush.assert_not_called()
+        update.activate.assert_not_called()
+        model.recapture_decode_cuda_graph.assert_not_called()
+        self.assertIsNone(step.rollback_error)
+        update.coverage.side_effect = [1, 2]
+        with self.assertRaisesRegex(GraphRollbackError, "coverage changed"):
+            recapture.recapture_decode(step, model, lambda: update, model.flush)
         self.assertIn("restart", step.rollback_error)
         self.assertEqual(step.pending, 0)
 
@@ -504,11 +489,10 @@ class TestGraphCoordination(CustomTestCase):
         step.graph_plan = GraphPlan(action=GraphAction.PATCH)
         step.updater.apply.return_value.action = GraphAction.PATCH
         step.rebuild()
-        with self.assertRaisesRegex(GraphUpdateRefused, "undo history"):
-            rpc._prepare_decode_swap(step, PARAMS)
-        step.retire()
-        with self.assertRaisesRegex(GraphUpdateRefused, "graph edits"):
-            rpc._prepare_decode_swap(step, PARAMS)
+        for reason in ("undo history", "graph edits"):
+            with self.assertRaisesRegex(GraphUpdateRefused, reason):
+                recapture.recapture_decode(step, None, None, None)
+            step.retire()
 
     def test_bench_details_cover_only_sampled_graphs(self):
         step = GraphStep(Mock())

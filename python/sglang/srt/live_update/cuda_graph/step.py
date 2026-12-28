@@ -265,9 +265,9 @@ class GraphStep:
         return receipt
 
     def record_recapture(
-        self, graphs: int, nodes: int, elapsed_ms: float
+        self, graphs: int, nodes: int, elapsed_ms: float, restore: Callable[[], None]
     ) -> GraphReceipt:
-        """Record a completed RPC recapture. No old executable survives it."""
+        """Keep the inverse rebuild, not the released runner or its graph handles."""
         from sglang.srt.live_update.cuda_graph.updater import GraphReceipt
 
         receipt = GraphReceipt(
@@ -276,6 +276,7 @@ class GraphStep:
             nodes=nodes,
             apply_ms=elapsed_ms,
         )
+        self._restore_bindings[id(receipt)] = restore
         self._receipts.append(receipt)
         return receipt
 
@@ -322,26 +323,33 @@ class GraphStep:
         """Never compensate an earlier transaction by undoing a later one."""
         return bool(self._receipts) and self._receipts[-1] is receipt
 
+    @property
+    def undo_requires_recapture(self) -> bool:
+        return bool(
+            self._receipts
+            and self._receipts[-1].action is GraphAction.RECAPTURE
+            and self._receipts[-1].graphs
+        )
+
     def undo(
         self,
         *,
         expected: Optional[GraphReceipt] = None,
-        recapture: Optional[Callable[[], None]] = None,
+        recapture: bool = False,
     ) -> GraphReceipt:
         if expected is not None and not self.is_latest(expected):
             raise GraphUpdateRefused("operator undo is not at the top of the stack")
+        # A single-rank compensation must never enter collective forwards.
+        if recapture != self.undo_requires_recapture:
+            raise GraphUpdateRefused("decode recapture undo requires rank agreement")
         receipt = self._receipts[-1]
-        if recapture is not None:
-            if receipt.action is not GraphAction.RECAPTURE:
-                raise GraphUpdateRefused("expected a recapture receipt")
-            recapture()
-        elif receipt.action is GraphAction.RECAPTURE and receipt.graphs:
-            raise GraphUpdateRefused("undo requires another decode recapture")
+        if recapture:
+            self._restore_bindings[id(receipt)]()
         else:
             self.updater.undo(receipt)
         self._receipts.pop()
         restore = self._restore_bindings.pop(id(receipt), None)
-        if restore is not None:
+        if restore is not None and not recapture:
             self._restore(restore)
         return receipt
 

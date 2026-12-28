@@ -74,15 +74,32 @@ engine.collective_rpc(
 )
 ```
 
-This path supports built-in dense activations on uncompiled CUDA decode
-graphs with the `full` backend only. Do not supply graph-only launch overrides. Pending undo
+The `swap` RPC only accepts built-in dense activations. The shared rebuild
+requires uncompiled CUDA decode graphs with the `full` backend.
+Do not supply graph-only launch overrides. Pending undo
 records and retired graph edits block recapture: a new forward cannot restore
 their graph handles or reproduce arbitrary edits. All ranks check the layout
 and flush caches before replacing the runner. After capture they check the
 batch sizes and activation node counts. `recaptured=true` means `undo` must
 capture again with the original Python binding; it cannot reuse the old runner.
-If destructive capture or verification fails, stop serving and restart the
+If binding installation, destructive capture or verification fails, restart the
 engine. A failure inside a collective may require terminating the workers.
+
+#### Other reproducible changes
+
+Trusted in-process providers can call `recapture_decode(step, model, prepare,
+flush_cache)` from `sglang.srt.live_update.cuda_graph.recapture` on every idle
+rank after agreeing on a `RECAPTURE` plan. `prepare()` must not mutate state.
+Return a `DecodeUpdate` with a stable cross-rank change key, local `activate`
+and `restore` callbacks, and `coverage(entries, updated)`. Verify the expected
+binding and graph contents and return the positive number of logical sites;
+the number of kernel launches per site may change. Do not retain old graph
+objects or perform collectives in these callbacks.
+
+The result is `(receipt, stats)`. After all ranks agree to undo the same latest
+update, call `step.undo(expected=receipt, recapture=True)` on each idle rank.
+This rebuilds with the previous binding and two warmups. The RPC does not
+accept arbitrary callbacks or infer providers from source changes.
 
 #### Reduce warmups on recapture
 

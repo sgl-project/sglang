@@ -45,7 +45,7 @@ from sglang.srt.live_update.cuda_graph.kernel_swap import (
 )
 from sglang.srt.live_update.cuda_graph.rank import control_gather as _gather
 from sglang.srt.live_update.cuda_graph.rank import rank_id as _rank
-from sglang.srt.live_update.cuda_graph.recapture import DecodeSwap, recapture_decode
+from sglang.srt.live_update.cuda_graph.recapture import DecodeUpdate, recapture_decode
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
     GraphAction,
@@ -62,7 +62,7 @@ from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
 from sglang.srt.live_update.recorder import Stage
 
 _STEP: Optional[GraphStep] = None
-_SITES: list = []  # one per receipt: previous binding, DecodeSwap, or None
+_SITES: list = []  # one per receipt: previous binding or None
 # These launchers use the same kUsePDL for enable_pdl and PDLWaitPrimary
 # before the first dependent load. A successful replay alone is not proof.
 _LOCAL_ACTIVATIONS = frozenset(
@@ -258,9 +258,9 @@ def _verify_activations(
     )
 
 
-def _prepare_decode_swap(step, p):
-    if step.pending or _SITES or step.has_retired_graph_edits:
-        raise GraphUpdateRefused("recapture would discard graph edits or undo history")
+def _prepare_decode_swap(p):
+    if _SITES:
+        raise GraphUpdateRefused("recapture would discard RPC undo history")
     if (
         p.get("call_site") != "sglang.srt.layers.activation:silu_and_mul"
         or not {p["old"], p["new"]} <= _LOCAL_ACTIVATIONS
@@ -276,12 +276,32 @@ def _prepare_decode_swap(step, p):
         raise GraphUpdateRefused("forced apply failure before recapture")
     module, attr = _resolve(p["call_site"])
     before = getattr(module, attr)
+    after = getattr(*_resolve(p["new"]))
+    # The initial call site wraps the JIT launcher to support other backends.
     if before.__name__ != p["old"].split(":")[1]:
         raise GraphUpdateRefused("the old activation does not match the call site")
     ((old, _),) = _probe_local(p["old"], p)
     ((new, _),) = _probe_local(p["new"], p)
-    return DecodeSwap(
-        module, attr, before, getattr(*_resolve(p["new"])), old.func, new.func
+    if old.func == new.func:
+        raise GraphUpdateRefused("expected distinct activation kernels")
+
+    def coverage(entries, updated):
+        if getattr(module, attr) is not (after if updated else before):
+            raise GraphUpdateRefused("the activation binding changed")
+        expected, other = (new, old) if updated else (old, new)
+        count = 0
+        for entry in entries:
+            for node in driver.kernel_nodes(entry.template):
+                if node.func == other.func:
+                    raise GraphUpdateRefused("unexpected activation in decode graphs")
+                count += node.func == expected.func
+        return count
+
+    return DecodeUpdate(
+        key=f"{p['call_site']}:{p['old']}->{p['new']}",
+        activate=functools.partial(setattr, module, attr, after),
+        restore=functools.partial(setattr, module, attr, before),
+        coverage=coverage,
     )
 
 
@@ -321,15 +341,14 @@ def _swap(step: GraphStep, p: dict, *, model_runner=None, flush_cache=None) -> d
     else:
         gp = _decide(step, p, inputs)
     if gp.release_graphs and p.get("recapture"):
-        swap, graphs, nodes, elapsed, stats = recapture_decode(
+        receipt, stats = recapture_decode(
             step,
             model_runner,
-            lambda: _prepare_decode_swap(step, p),
+            lambda: _prepare_decode_swap(p),
             flush_cache,
             warmup=p.get("recapture_warmup", 2),
         )
-        receipt = step.record_recapture(graphs, nodes, elapsed)
-        _SITES.append(swap)
+        _SITES.append(None)
         return dict(
             plan=msgspec.to_builtins(gp),
             applied=True,
@@ -375,20 +394,16 @@ def _plan(step: GraphStep, p: dict) -> dict:
     return dict(plan=msgspec.to_builtins(gp))
 
 
-def _undo(step: GraphStep, p: dict, *, model_runner=None, flush_cache=None) -> dict:
-    if _SITES and isinstance(_SITES[-1], DecodeSwap):
-
-        def restore():
-            recapture_decode(step, model_runner, _SITES[-1].reverse, flush_cache)
-
-        receipt = step.undo(recapture=restore)
-        _SITES.pop()
-        return dict(undone=receipt.summary(), recaptured=True)
-    receipt = step.undo()
+def _undo(step: GraphStep, p: dict) -> dict:
+    recapture = step.undo_requires_recapture
+    receipt = step.undo(recapture=recapture)
     site = _SITES.pop()
     if site:
         setattr(*site)
-    return dict(undone=receipt.summary())
+    result = dict(undone=receipt.summary())
+    if recapture:
+        result["recaptured"] = True
+    return result
 
 
 def _inventory(step: GraphStep, p: dict) -> dict:
@@ -525,16 +540,14 @@ def handle(
             )
     idle = is_idle is None or is_idle()
     if "recapture" in params or op == "undo":
-        undo_capture = (
-            op == "undo" and bool(_SITES) and isinstance(_SITES[-1], DecodeSwap)
-        )
+        undo_capture = op == "undo" and _STEP.undo_requires_recapture
         votes = _gather((idle, undo_capture))
         if any(other != undo_capture for _, other in votes):
             raise GraphUpdateRefused("ranks disagree on recapture history")
         idle = all(ready for ready, _ in votes)
     if not idle:
         raise RuntimeError("the engine is not idle")
-    if op in ("swap", "undo"):
+    if op == "swap":
         result = _OPS[op](
             _STEP, params, model_runner=model_runner, flush_cache=flush_cache
         )

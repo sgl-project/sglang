@@ -1,40 +1,35 @@
-"""Destructive decode recapture for the development activation-swap RPC."""
+"""Coordinated full decode rebuilds for reproducible, rank-local updates."""
 
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from types import ModuleType
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
-from sglang.srt.live_update.cuda_graph import driver, rank
+from sglang.srt.live_update.cuda_graph import rank
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphRollbackError,
     GraphUpdateRefused,
 )
 from sglang.srt.model_executor.runner_utils.recapture_warmup import decode_recapture
 
+if TYPE_CHECKING:
+    from sglang.srt.live_update.cuda_graph.registry import GraphEntry
+
 
 @dataclass(frozen=True)
-class DecodeSwap:
-    """Only built-in launchers: undo needs the Python binding, not old graph handles."""
+class DecodeUpdate:
+    """Trusted local callbacks; never retain graph entries or run collectives.
 
-    module: ModuleType
-    attr: str
-    before: Callable
-    after: Callable
-    old_func: int
-    new_func: int
+    The key identifies the same change on all ranks. coverage(entries, updated)
+    checks the expected binding and graphs and counts logical sites, not launches.
+    """
 
-    def reverse(self):
-        return DecodeSwap(
-            self.module,
-            self.attr,
-            self.after,
-            self.before,
-            self.new_func,
-            self.old_func,
-        )
+    key: str
+    activate: Callable[[], None]
+    restore: Callable[[], None]
+    coverage: Callable[[Sequence[GraphEntry], bool], int]
 
 
 def _layout(model, warmup):
@@ -73,77 +68,100 @@ def _layout(model, warmup):
     return type(runner.backend).__name__, tuple(runner.capture_bs), warmup
 
 
-def _inventory(registry, swap):
+def _inventory(registry, update, updated):
     reasons = registry.unpatchable()
     if reasons:
         raise GraphUpdateRefused("; ".join(reasons))
     entries = registry.entries()
     if not entries or any(e.tag != "decode" for e in entries):
         raise GraphUpdateRefused("requires a decode-only graph registry")
-    old = new = 0
-    for entry in entries:
-        for node in driver.kernel_nodes(entry.template):
-            old += node.func == swap.old_func
-            new += node.func == swap.new_func
-    return len(entries), old, new
+    sites = update.coverage(entries, updated)
+    if type(sites) is not int or sites <= 0:
+        raise GraphUpdateRefused("missing decode update coverage")
+    return len(entries), sites
 
 
 def recapture_decode(
-    step, model, prepare: Callable[[], DecodeSwap], flush_cache, *, warmup=2
+    step, model, prepare: Callable[[], DecodeUpdate], flush_cache, *, warmup=2
 ):
-    """Vote before entering collective forwards; never undo a released executable."""
+    """Run on every idle rank after a RECAPTURE vote. Publish only after verification."""
+    update, graphs, sites, elapsed, stats = _rebuild(
+        step, model, prepare, flush_cache, warmup, undo=False
+    )
+
+    def restore():
+        _rebuild(step, model, lambda: update, flush_cache, 2, undo=True)
+
+    return step.record_recapture(graphs, sites, elapsed, restore), stats
+
+
+@contextmanager
+def _phase(step):
+    """Vote on local failures before any rank starts the next phase."""
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = f"rank {rank.rank_id()}: {exc}"
+    errors = [e for e in rank.control_gather(error) if e]
+    if errors:
+        reason = "; ".join(errors)
+        if step.rollback_error:
+            step.rollback_error = (
+                f"decode recapture failed; restart the engine: {reason}"
+            )
+            raise GraphRollbackError(step.rollback_error)
+        raise GraphUpdateRefused(reason)
+
+
+def _rebuild(step, model, prepare, flush_cache, warmup, *, undo):
     error = layout = None
     try:
-        swap = prepare()
-        if getattr(swap.module, swap.attr) is not swap.before:
-            raise GraphUpdateRefused("the activation binding changed")
-        layout = _layout(model, warmup)
-        graphs, old, new = _inventory(step.updater.registry, swap)
-        if not old or new or swap.old_func == swap.new_func:
+        if step.rollback_error:
+            raise GraphUpdateRefused(step.rollback_error)
+        if step.pending != (1 if undo else 0) or step.has_retired_graph_edits:
             raise GraphUpdateRefused(
-                "expected only the source activation in decode graphs"
+                "recapture would discard graph edits or undo history"
             )
+        if not undo and not (step.graph_plan and step.graph_plan.release_graphs):
+            raise GraphUpdateRefused("expected a recapture plan")
+        if type(warmup) is not int or warmup not in (0, 1, 2):
+            raise GraphUpdateRefused("invalid decode warmup count")
+        update = prepare()
+        if not isinstance(update.key, str) or not update.key:
+            raise GraphUpdateRefused("missing decode update key")
+        if not callable(update.activate) or not callable(update.restore):
+            raise GraphUpdateRefused("missing reversible decode binding")
+        layout = (_layout(model, warmup), update.key, undo)
+        graphs, sites = _inventory(step.updater.registry, update, undo)
     except Exception as exc:
         error = f"rank {rank.rank_id()}: {exc}"
     votes = rank.control_gather((layout, error))
     errors = [e for _, e in votes if e]
     if errors or any(other != layout for other, _ in votes):
-        raise GraphUpdateRefused("; ".join(errors) or "ranks disagree on decode layout")
+        raise GraphUpdateRefused(
+            "; ".join(errors) or "ranks disagree on decode update or layout"
+        )
 
     # A rejected preflight must not flush only a subset of the TP workers.
-    try:
+    with _phase(step):
         if not flush_cache():
             raise GraphUpdateRefused("could not flush caches before decode capture")
-    except Exception as exc:
-        error = f"rank {rank.rank_id()}: {exc}"
-    errors = [e for e in rank.control_gather(error) if e]
-    if errors:
-        raise GraphUpdateRefused("; ".join(errors))
 
-    # init_decode_cuda_graph releases the previous runner first. From this
-    # point even peers that succeeded cannot fall back to their old graphs.
+    # A local binding failure must not strand peers in collective forwards.
+    # Once bindings diverge or the old runner is released, fail closed.
     step.rollback_error = "decode recapture interrupted; restart the engine"
-    start = time.perf_counter()
-    try:
-        setattr(swap.module, swap.attr, swap.after)
+    with _phase(step):
+        (update.restore if undo else update.activate)()
+
+    with _phase(step):
+        start = time.perf_counter()
         with decode_recapture(model, warmup) as stats:
             model.recapture_decode_cuda_graph()
         elapsed = (time.perf_counter() - start) * 1e3
-        if _layout(model, warmup) != layout or _inventory(
-            step.updater.registry, swap
-        ) != (
-            graphs,
-            0,
-            old,
-        ):
+        if _layout(model, warmup) != layout[0] or _inventory(
+            step.updater.registry, update, not undo
+        ) != (graphs, sites):
             raise RuntimeError("decode graph coverage changed after capture")
-    except Exception as exc:
-        error = f"rank {rank.rank_id()}: {exc}"
-    errors = [e for e in rank.control_gather(error) if e]
-    if errors:
-        step.rollback_error = (
-            "decode recapture failed; restart the engine: " + "; ".join(errors)
-        )
-        raise GraphRollbackError(step.rollback_error)
     step.rollback_error = None
-    return swap, graphs, old, elapsed, stats
+    return update, graphs, sites, elapsed, stats
