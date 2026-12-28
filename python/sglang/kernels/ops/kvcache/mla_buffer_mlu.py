@@ -37,6 +37,7 @@ def _get_mla_kv_buffer_kernel(
     cache_k_nope_ptr,
     cache_k_rope_ptr,
     loc_ptr,
+    scale_ptr,
     buffer_stride: tl.constexpr,
     nope_stride: tl.constexpr,
     rope_stride: tl.constexpr,
@@ -67,6 +68,8 @@ def _get_mla_kv_buffer_kernel(
             kv_buffer_ptr + loc[:, None] * buffer_stride + cols[None, :],
             mask=(cols < nope_dim + rope_dim)[None, :],
         )
+        if scale_ptr is not None:
+            val = val.to(tl.float32) * tl.load(scale_ptr + loc)[:, None]
         tl.store(
             cache_k_nope_ptr + rows[:, None] * nope_stride + nope_offsets[None, :],
             val[:, 0:nope_dim],
@@ -88,6 +91,7 @@ def get_mla_kv_buffer_mlu(
     cache_k_rope: Optional[torch.Tensor] = None,
     *,
     core_count: int,
+    scale: Optional[torch.Tensor] = None,
 ) -> None:
     """Gather MLA cache rows with a bounded persistent grid on MLU."""
     n_loc = loc.numel()
@@ -104,6 +108,7 @@ def get_mla_kv_buffer_mlu(
         cache_k_nope,
         cache_k_rope,
         loc,
+        scale,
         kv_buffer.stride(0),
         cache_k_nope.stride(0),
         cache_k_rope.stride(0) if cache_k_rope is not None else 0,

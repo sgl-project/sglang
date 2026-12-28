@@ -1,7 +1,6 @@
 import ctypes
 import sys
 import threading
-import time
 import unittest
 from array import array
 from collections import defaultdict
@@ -38,6 +37,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
@@ -220,6 +220,7 @@ def _cache_for_wrapper(**kwargs):
         "_components_tuple": (),
         "components": {},
         "tree_core": SimpleNamespace(enable_external_cache_linker=False),
+        "window_reprefill_tail_tokens": lambda req=None: 0,
         "tree_components": (ComponentType.FULL,),
         "write_through_threshold": 256,
         "pp_size": 1,
@@ -629,6 +630,28 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         if complete_lookup and len(backend.lookup_futures) > submitted:
             backend.lookup_futures[-1].set_result(list(backend.restorable))
             cache.linker.check_prefetch_events()
+
+    def test_prefetch_respects_window_reprefill_tail(self):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        # Seven input tokens with a two-token replay tail leave five usable
+        # tokens, or two complete pages. The last page cannot be admitted.
+        backend.restorable = [1, 2]
+        with patch.object(cache, "window_reprefill_tail_tokens", return_value=2):
+            self._enqueue(cache, req)
+            self.assertEqual(len(backend.submit_lookup.call_args.args[1][0].keys), 2)
+            backend.prefetch_futures[-1].set_result(True)
+            cache.linker.check_prefetch_events()
+            req.init_next_round_input(cache, match_mode=PrefixMatchMode.PROBE)
+            self.assertEqual(req.prefix_len, 4)
+        self._assert_balanced(cache, allocator)
+
+    def test_prefetch_skips_lookup_when_replay_tail_covers_prompt(self):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        with patch.object(cache, "window_reprefill_tail_tokens", return_value=7):
+            self._enqueue(cache, req)
+        backend.submit_lookup.assert_not_called()
+        self.assertFalse(backend.prefetch_futures)
+        self._assert_balanced(cache, allocator)
 
     def test_prefetch_lookup_is_non_blocking_and_allocates_only_after_hit(self):
         cache, backend, req, allocator = self._fixture()
@@ -1212,7 +1235,9 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend.offload = lambda transfers, session_id=None: False
         slots = allocator.state_slots
         guard = SlotGuard(lambda _: None)
-        guard.attach(slots, PoolName.MAMBA, "free", ("available_size", "_do_alloc"))
+        guard.attach(
+            slots, PoolName.MAMBA, drain_methods=("available_size", "_do_alloc")
+        )
         backend.pinned_slots = lambda pool: guard.resident_pinned_slots_by_pool[pool]
         for token in (11, 12):
             state = slots.alloc(1)
@@ -1227,12 +1252,11 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 first = state.item()
         held = slots.alloc(slots.available_size())
         guard.publish([(PoolName.MAMBA, "first", first, (PoolName.MAMBA, first))])
-        expires = time.time() + 10
-        guard.pin("reader", expires, {PoolName.MAMBA: ["first"]})
+        guard.pin("reader", 10.0, {PoolName.MAMBA: ["first"]})
         self._enqueue(cache, req)
-        assert (PoolName.MAMBA, first) in guard.deferred
+        assert (PoolName.MAMBA, first) in guard.deferred_releases
         assert len(backend.prefetch_futures) == 1
-        guard.unpin("reader", expires)
+        guard.unpin("reader", 10.0)
         slots.free(held)
         self._assert_balanced(cache, allocator)
 
