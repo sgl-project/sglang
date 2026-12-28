@@ -119,7 +119,7 @@ class LayerwiseOffloadableModuleMixin:
         if (
             not self.pin_parked_non_layer_weights
             or current_platform.is_mps()
-            or not torch.cuda.is_available()
+            or not (current_platform.is_npu() or torch.cuda.is_available())
         ):
             return False
         return any(
@@ -196,7 +196,9 @@ class LayerwiseOffloadableModuleMixin:
                     issued_async = True
                 else:
                     parameter.data = host_tensor.to(device)
-        if issued_async and torch.cuda.is_available():
+        if issued_async and device.type == "npu":
+            torch.get_device_module(device.type).current_stream(device).synchronize()
+        elif issued_async and torch.cuda.is_available():
             torch.cuda.current_stream(device).synchronize()
 
     def _capture_mps_cpu_non_layer_weights(self) -> None:

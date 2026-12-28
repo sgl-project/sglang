@@ -433,7 +433,8 @@ def _build_response(
     stored: collects the batched tensors to put in the output store, or None to inline them
     num_outputs: the response count when the batch carries no decoded output
     """
-    batch_size = result.output.shape[0] if result.output is not None else num_outputs
+    # AV decoders can return one (frames, waveform) pair per sample.
+    batch_size = len(result.output) if result.output is not None else num_outputs
     inference_time_s = (
         result.metrics.total_duration_s
         if result.metrics and result.metrics.total_duration_s > 0

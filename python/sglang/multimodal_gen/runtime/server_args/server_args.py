@@ -1364,25 +1364,35 @@ class ServerArgs(DisaggServerArgsMixin):
                         for role, backend in sorted(text_encoder_roles.items())
                     ),
                 )
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+        )
         from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
             MiniMaxH3PipelineConfig,
         )
 
-        if (
-            self.backend != Backend.DIFFUSERS
-            and isinstance(self.pipeline_config, MiniMaxH3PipelineConfig)
-            and self.attention_backend in ("laser_attn", "ascend_sparse_attn")
-            and "text_encoder" not in self.component_attention_backends
-            and "text_encoder" not in self.component_attention_backend_roles
-        ):
-            # Laser and Ascend sparse attention target the H3 transformer. Keep the
-            # Qwen3-VL text encoder on SDPA to preserve its causal mask semantics.
-            logger.info(
-                "Automatically set torch_sdpa backend for the MiniMax H3 text "
-                "encoder; %s applies to the transformer",
-                self.attention_backend,
-            )
-            self.component_attention_backends["text_encoder"] = "torch_sdpa"
+        sparse_transformer_models = (
+            (MiniMaxH3PipelineConfig, ("laser_attn", "ascend_sparse_attn")),
+            (Magi2BasePipelineConfig, ("ascend_sparse_attn",)),
+        )
+        for pipeline_cls, sparse_backends in sparse_transformer_models:
+            if (
+                self.backend != Backend.DIFFUSERS
+                and isinstance(self.pipeline_config, pipeline_cls)
+                and self.attention_backend in sparse_backends
+                and "text_encoder" not in self.component_attention_backends
+                and "text_encoder" not in self.component_attention_backend_roles
+            ):
+                # Sparse attention targets the transformer. Keep the text
+                # encoder on SDPA to preserve its causal mask semantics.
+                logger.info(
+                    "Automatically set torch_sdpa backend for the %s text "
+                    "encoder; %s applies to the transformer",
+                    pipeline_cls.__name__,
+                    self.attention_backend,
+                )
+                self.component_attention_backends["text_encoder"] = "torch_sdpa"
+                break
 
         if self.ring_degree > 1:
             if (

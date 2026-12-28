@@ -1,0 +1,389 @@
+// MAGI-2 (480B single-stage Magi2BasePipeline) deployment command builder.
+// Source of truth for hardware x quality-gate launch flags and /v1/videos payloads.
+export const config = (() => {
+  const AMD = new Set(["mi355x", "mi350x"]);
+  const BLACKWELL = new Set(["b300", "b200"]);
+
+  const effectiveQuality = (s) => {
+    if (s.quality !== "auto") return s.quality;
+    return s.profile === "dense" ? "lossless" : "high";
+  };
+
+  const residentLayersOf = (hw, n, profile) => {
+    if (profile === "dense") {
+      if (hw === "b300") return n === 8 ? 40 : 30;
+      if (hw === "b200") return n === 8 ? 32 : 18;
+      if (hw === "h200") return n === 8 ? 24 : 12;
+      if (AMD.has(hw)) return n === 8 ? 40 : 30;
+    }
+    if (hw === "h200" && n === 4) return 16;
+    return 40;
+  };
+
+  const tierOf = (hw, profile) => {
+    if (profile === "a8w4") return "mxfp4_fast";
+    if (profile !== "fp8_dense" && profile !== "fp8_sol") return null;
+    if (AMD.has(hw)) return "fp8_mxfp8attn";
+    return hw === "h200" ? "fp8_experts_sm90" : "fp8_experts_fast";
+  };
+
+  const profileSummaryOf = (hw, profile) => {
+    if (profile === "dense") return "BF16 dense";
+    return profile === "fp8_sol" ? tierOf(hw, profile) + " + Sol" : tierOf(hw, profile);
+  };
+
+  const supportsFp8 = (s) =>
+    !BLACKWELL.has(s.hw) || Number(s.gpus_per_node) === 4;
+
+  const supportsSol = (s) =>
+    (s.hw === "b300" && Number(s.gpus_per_node) === 4) ||
+    (s.hw === "h200" && [4, 8].includes(Number(s.gpus_per_node)));
+
+  const config = {
+    modelName: "MAGI-2",
+    supportedHardware: ["b300", "b200", "h200", "mi355x", "mi350x"],
+    groupHardware: true,
+    matchDims: [],
+    runModes: ["python"],
+    showPlaygroundLink: false,
+    placeholders: {
+      HOST_IP: { target: "command", label: "Bind host", default: "127.0.0.1" },
+      PORT: { target: "command", label: "Bind port", default: "30000" },
+      CURL_HOST: { target: "curl", label: "Server host", default: "127.0.0.1" },
+      CURL_PORT: { target: "curl", label: "Server port", default: "30000" },
+    },
+    overlayDims: [
+      {
+        id: "mode",
+        title: "Conditioning",
+        scope: "base",
+        default: "text",
+        description: "Use server-readable paths for first frames and reference media.",
+        learnMore: "#5-send-a-request",
+        options: [
+          { id: "text", label: "Text (T2VA)" },
+          { id: "image", label: "First frame (I2VA)" },
+          { id: "refs", label: "Three references (Ref2VA)" },
+        ],
+      },
+      {
+        id: "profile",
+        title: "Server profile",
+        scope: "serve",
+        default: "dense",
+        description: "Restart the server to change weight precision or attention backend.",
+        learnMore: "#4-choose-a-hardware-configuration",
+        options: [
+          {
+            id: "dense",
+            label: "BF16 dense",
+            recommended: true,
+            description: "Exact or lossless BF16 reference path across all supported accelerators.",
+          },
+          {
+            id: "fp8_dense",
+            label: "FP8 experts",
+            description: "Select W8-S5 for Balanced. NVIDIA uses FlashAttention. AMD keeps attention in BF16 for steps 0–3 before switching video attention to MXFP8.",
+            disabled: (s) => !supportsFp8(s),
+            disableReason: "Use four GPUs on Blackwell.",
+          },
+          {
+            id: "fp8_sol",
+            label: "FP8 + Sol",
+            description: "For Fast on NVIDIA, set up Sol with LSE support and select W8-S5. Use a 10-second clip to check sparse execution.",
+            disabled: (s) => !supportsSol(s),
+            disableReason: "This recipe targets 4 × B300, 4 × H200 or 8 × H200.",
+          },
+          {
+            id: "a8w4",
+            label: "A8W4 experts",
+            description: "Select W8-S5 for Fast on eight MI355Xs. MXFP4 experts use W4A16 for audio and text. Keep the DiT resident.",
+            disabled: (s) => !AMD.has(s.hw),
+            disableReason: "Requires AMD gfx950 (MI350X or MI355X).",
+          },
+        ],
+      },
+      {
+        id: "quality",
+        title: "Quality gate",
+        scope: "request",
+        default: "auto",
+        description: "Controls exact vs lossless vs approximate fast paths per request. Evaluate approximate outputs visually and aurally rather than relying on PSNR against BF16 alone.",
+        learnMore: "#3-quality-gates-and-evaluation-caveats",
+        options: [
+          {
+            id: "auto",
+            label: "Auto",
+            recommended: true,
+            description: "Selects lossless on BF16 dense servers and high on quantized servers.",
+          },
+          {
+            id: "exact",
+            label: "Exact (native)",
+            description: "Use reference math and token ordering with caching and fast reductions off. Verify parity on your hardware.",
+            disabled: (s) => s.profile !== "dense" || s.cache !== "off",
+            disableReason: "Exact native parity requires the BF16 dense server profile with Cache-DiT turned off.",
+          },
+          {
+            id: "lossless",
+            label: "Lossless",
+            description: "Same BF16 math with fused kernels, modality-grouped multi-ref packing and SDMA overlap.",
+            disabled: (s) => s.profile !== "dense",
+            disableReason: "Quantized server profiles require quality=\"high\" on the request.",
+          },
+          {
+            id: "high",
+            label: "High (lossy)",
+            description: "Enables FP8/MXFP4 experts and approximate fast paths. Validate perceptual video and speech quality on your checkpoint.",
+          },
+        ],
+      },
+      {
+        id: "clip",
+        title: "Clip",
+        scope: "request",
+        default: "smoke",
+        description: "Start with two seconds before scaling duration and activation memory.",
+        learnMore: "#5-send-a-request",
+        options: [
+          { id: "smoke", label: "2s · 720p · 25 fps" },
+          { id: "full", label: "10s · 720p · 25 fps" },
+          { id: "low", label: "10s · 540p · 12.5 fps" },
+        ],
+      },
+      {
+        id: "cache",
+        title: "Cache-DiT",
+        scope: "request",
+        default: "off",
+        description: "Asymmetric video-skip / audio-compute caching (updates audio every step when KV memory permits). Preset overrides work per request.",
+        learnMore: "#6-check-speed-and-quality",
+        options: [
+          { id: "off", label: "Off" },
+          {
+            id: "s5",
+            label: "W8-S5 (five skips)",
+            description: "Skips video on steps 8, 10, 11, 13, 14. Audio runs every step if the KV cache fits.",
+            disabled: (s) => s.quality === "exact",
+            disableReason: "Cache-DiT is disabled for exact native parity requests.",
+          },
+          {
+            id: "s4",
+            label: "W9-S4 (four skips)",
+            description: "Conservative 4-skip schedule (steps 9, 11, 13, 14) for speech-heavy clips.",
+            disabled: (s) => s.quality === "exact",
+            disableReason: "Cache-DiT is disabled for exact native parity requests.",
+          },
+          {
+            id: "s6",
+            label: "S6 (six skips)",
+            description: "Skips video on steps 6, 8, 10, 11, 13, 14; check speech onset on dialogue clips.",
+            disabled: (s) => s.quality === "exact",
+            disableReason: "Cache-DiT is disabled for exact native parity requests.",
+          },
+        ],
+      },
+    ],
+    commandBuilder: {
+      defaultSelection: {
+        hw: "b300",
+        nodes: 1,
+        gpus_per_node: 4,
+        topology_mode: "auto",
+        tp_size: 1,
+        ulysses_degree: 4,
+        ring_degree: 1,
+      },
+      resource: {
+        limits: {
+          nodes: { min: 1, max: 1 },
+          gpus_per_node: {
+            min: 4,
+            max: 8,
+            allowedValues: () => [4, 8],
+          },
+        },
+        // Supply per-hardware default shapes without claiming a live HTTP /v1/videos validation run.
+        verifiedRecipes: [
+          { id: "b300-4", hw: "b300", nodes: 1, gpus_per_node: 4, unverified: true },
+          { id: "b200-4", hw: "b200", nodes: 1, gpus_per_node: 4, unverified: true },
+          { id: "h200-8", hw: "h200", nodes: 1, gpus_per_node: 8, unverified: true },
+          { id: "mi355x-8", hw: "mi355x", nodes: 1, gpus_per_node: 8, unverified: true },
+          { id: "mi350x-4", hw: "mi350x", nodes: 1, gpus_per_node: 4, unverified: true },
+        ],
+        autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
+        validateTopology: (s, t) => {
+          const n = Number(s.gpus_per_node);
+          const allowed = config.commandBuilder.resource.limits.gpus_per_node.allowedValues(s);
+          if (
+            Number(s.nodes) !== 1 ||
+            !allowed.includes(n) ||
+            Number(t.tp_size) !== 1 ||
+            Number(t.ring_degree) !== 1 ||
+            Number(t.ulysses_degree) !== n
+          ) {
+            return ["Use one host with 4 or 8 accelerators, TP 1, Ring 1 and one Ulysses/EP rank per device."];
+          }
+          return [];
+        },
+      },
+      resolveDeployment: (s) => {
+        const resource = config.commandBuilder.resource;
+        const t = s.topology_mode === "manual" ? s : resource.autoTopology(s);
+        const errors = resource.validateTopology(s, t);
+        if (!config.supportedHardware.includes(s.hw)) errors.push("Unsupported GPU.");
+        const n = Number(s.gpus_per_node);
+        const amd = AMD.has(s.hw);
+        const q = effectiveQuality(s);
+        const sol = s.profile === "fp8_sol";
+        if (sol && !supportsSol(s)) {
+          errors.push("The Sol recipe requires 4 × B300, 4 × H200 or 8 × H200.");
+        }
+
+        if (s.profile === "a8w4" && !amd) {
+          errors.push("A8W4 requires AMD gfx950 (MI350X or MI355X).");
+        }
+        if (s.profile === "fp8_dense" && !supportsFp8(s)) {
+          errors.push("FP8 experts require EP4 on Blackwell.");
+        }
+        if (!config.overlayDims.find((dim) => dim.id === "profile").options.some((opt) => opt.id === s.profile)) {
+          errors.push("Unknown server profile. Select a supported profile.");
+        }
+        if (q === "exact" && (s.profile !== "dense" || s.cache !== "off")) {
+          errors.push("Exact native parity requires BF16 dense with Cache-DiT off.");
+        }
+        if (q === "lossless" && s.profile !== "dense") {
+          errors.push('Quantized profiles require quality="high" (or Auto).');
+        }
+        const env = amd
+          ? ["SGLANG_USE_AITER=1"]
+          : ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"];
+
+        if (s.hw === "mi355x" && n === 8) env.push("SGLANG_ROCM_MHA_V4=1");
+
+        const flags = [
+          '--model-path "$MODEL_PATH"',
+          "--num-gpus " + n,
+          "--ulysses-degree " + n,
+          "--attention-backend " + (amd ? "aiter" : sol ? "sol_attn" : "fa"),
+          "--use-fsdp-inference false",
+          "--warmup-mode off",
+        ];
+
+        if (sol) {
+          const params = {
+            tau: 1.0,
+            dense_steps: s.hw === "b300" ? 3 : n === 8 ? 4 : 2,
+            kv_splits: "auto",
+          };
+          flags.push("--attention-backend-config '" + JSON.stringify(params) + "'");
+        }
+
+        const layers = residentLayersOf(s.hw, n, s.profile);
+        const offload = layers < 40;
+
+        flags.push(
+          "--component-residency all=component-offload text_encoder=layerwise-offload dit=" +
+            (offload ? "layerwise-offload" : "resident"),
+        );
+        if (offload) {
+          flags.push(
+            "--dit-layerwise-resident-layers " + layers,
+            "--dit-layerwise-residency-policy strided",
+            "--dit-layerwise-residency-lifetime permanent",
+            "--dit-offload-prefetch-size 1",
+          );
+        }
+
+        const tier = tierOf(s.hw, s.profile);
+        if (tier && !errors.length) {
+          env.push("SGLANG_MAGI2_BASE_TIER=" + tier);
+          if (BLACKWELL.has(s.hw)) env.push("SGLANG_MAGI2_SM103_EP_OVERLAP=1");
+          if (s.hw === "h200" && n === 8) {
+            env.push("SGLANG_MAGI2_SM90_EP_DIRECT=1", "SGLANG_MAGI2_SM90_EP_OVERLAP=0");
+          }
+        }
+
+        flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
+
+        const warnings = [
+          "Validate this exact HTTP server and request combination on your hardware; offline 480B benchmarks are listed below.",
+        ];
+        if (sol) {
+          warnings.push("Check for MAGI-2 Sol attention active in the worker log. Short inputs and video references can fall back to FlashAttention.");
+          if (s.clip === "low" && s.mode === "text") warnings.push("This 540p clip is too short for sparse attention and runs dense. Use FP8 experts instead.");
+          if (s.mode !== "text") warnings.push("Check speech timing and reference identity against FP8 with FlashAttention.");
+        }
+        if (offload && s.cache !== "off") {
+          warnings.push("Start with Cache-DiT off. Verify layer streaming and audio on a short cached request before increasing duration.");
+        }
+        if (amd && (s.mode === "refs" || s.profile === "a8w4")) {
+          warnings.push("Repeat this request and compare reference fidelity and speech timing before deployment.");
+        }
+        if (s.cache === "s6") {
+          warnings.push("magi2_s6 skips video at step 6 (speech-onset window); listen carefully to dialogue starts.");
+        }
+
+        const status = errors.length ? "error" : "unverified";
+        return {
+          match: { hw: s.hw },
+          nnodes: 1,
+          verified: false,
+          env,
+          flags,
+          builder: {
+            topology: t,
+            topologySummary:
+              "Ulysses/EP " +
+              n +
+              " · " +
+              (offload ? "Layerwise offload (" + layers + "/40" + " strided)" : "Resident DiT (40/40)"),
+            resolvedSettings: {
+              profile: profileSummaryOf(s.hw, s.profile),
+              quality: s.quality === "auto" ? "Auto (" + q + ")" : q,
+            },
+            errors,
+            warnings,
+            verification: { serve: status, request: status },
+          },
+        };
+      },
+    },
+    curl: (s) => {
+      const low = s.clip === "low";
+      const payload = {
+        prompt: "A ferry crosses a quiet harbor. Waves lap against the hull.",
+        target: {
+          resolution: low ? "540p" : "720p",
+          aspect_ratio: "16:9",
+          fps: low ? 12.5 : 25,
+          duration_seconds: s.clip === "smoke" ? 2 : 10,
+        },
+        seed: 42,
+        num_inference_steps: 16,
+        guidance_scale: 1,
+        quality: effectiveQuality(s),
+        enable_cache_dit: s.cache !== "off",
+      };
+      if (["s4", "s5", "s6"].includes(s.cache)) {
+        payload.cache_dit_params = { scm_preset: "magi2_" + s.cache };
+      }
+      if (s.mode === "image") payload.input_reference = "/data/ferry.png";
+      if (s.mode === "refs") {
+        payload.prompt =
+          "The ferry in ref_1 sails through the harbor in ref_2 under the sunset in ref_3. Waves lap against the hull.";
+        payload.reference_groups = ["ferry", "harbor", "sunset"].map((name) => ({
+          image_path: "/data/" + name + ".png",
+        }));
+      }
+      return (
+        "curl -sS http://{{CURL_HOST}}:{{CURL_PORT}}/v1/videos -H 'Content-Type: application/json' -d '" +
+        JSON.stringify(payload, null, 2) +
+        "'"
+      );
+    },
+    cells: [],
+  };
+
+  return config;
+})();

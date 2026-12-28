@@ -240,6 +240,7 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "lakonik/pi-h3": "PiH3Pipeline",
     "sand-ai/magi-2-preview": "Magi2Pipeline",
     "magi-2-preview": "Magi2Pipeline",
+    "sand-ai/magi-2": "Magi2BasePipeline",
     "lerobot/pi05": "Pi05Pipeline",
     "pi05": "Pi05Pipeline",
     "pi0.5": "Pi05Pipeline",
@@ -875,8 +876,29 @@ def get_model_info(
 _discover_and_register_configs()
 
 
+def _is_magi2_base_model(model_path: str) -> bool:
+    """Detect local MAGI-2 Base checkpoints regardless of directory name."""
+    import json
+    import re
+
+    index_path = os.path.join(model_path, "base", "model.safetensors.index.json")
+    if not os.path.isfile(index_path):
+        return False
+    try:
+        with open(index_path, "r", encoding="utf-8") as f:
+            index = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict):
+        return False
+    gate_up = re.compile(r"block\.layers\.[0-9]+\.mlp\.moe_mlp\.W_gate_up")
+    return any(gate_up.fullmatch(key) for key in index["weight_map"])
+
+
 def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
     """Get the pipeline name for a known non-diffusers model."""
+    if _is_magi2_base_model(model_path):
+        return "Magi2BasePipeline"
     if is_vidu_s3_model(model_path):
         return "ViduS3Pipeline"
     if is_sensenova_u1_model(model_path):
