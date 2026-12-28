@@ -101,6 +101,14 @@ class WatermarkPrefill(Protocol):
 class WatermarkEngine(Protocol):
     """Per-server device state, owned by the target ModelRunner (``model_runner.watermark``)."""
 
+    def handoff_settings(self, features: ExecFeatures) -> dict[str, object]:
+        """Effective marking settings compared when two PD peers connect."""
+        ...
+
+    def seed_disagg_decode(self, reqs: Sequence[Req], features: ExecFeatures) -> None:
+        """Seed active decode slots from host-committed tokens before their first forward."""
+        ...
+
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[SampleWatermark]:
         """The batch's sampling watermark, or None when it has no watermark rows."""
         ...
