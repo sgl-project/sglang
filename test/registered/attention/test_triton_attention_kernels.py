@@ -839,6 +839,57 @@ class TestTritonAttention(CustomTestCase):
                     rtol=1e-2,
                 )
 
+    def test_context_attention_fwd_interleaved_qkv_large_offset(self):
+        """Regression for #57877: int32 overflow in context_attention_fwd offsets.
+
+        Q/K/V/O viewed from interleaved [tokens, 3, heads, head_dim] buffers have
+        stride(0) = 3 * heads * head_dim (12288 for 32 x 128). A 64-token sequence
+        starting at token 174720 reaches token offsets whose product with that
+        stride exceeds INT32_MAX, which wrapped and raised an illegal memory
+        access. Compare against the same sequence run from contiguous copies at
+        offset 0. Needs ~8.6 GiB of GPU memory.
+        """
+        device = get_device()
+        if torch.cuda.is_available():
+            free_bytes, _ = torch.cuda.mem_get_info()
+            if free_bytes < 10 * (1 << 30):
+                self.skipTest("needs ~10 GiB of free GPU memory")
+        dtype = torch.bfloat16
+        heads, head_dim, seq_len = 32, 128, 64
+        start = 174720
+        num_tokens = start + seq_len
+        self.assertGreaterEqual((start + seq_len - 1) * 3 * heads * head_dim, 2**31)
+
+        torch.manual_seed(0)
+        qkv = torch.randn(num_tokens, 3, heads, head_dim, dtype=dtype, device=device)
+        out = torch.zeros(num_tokens, 3, heads, head_dim, dtype=dtype, device=device)
+        self.assertEqual(qkv[:, 0].stride(0), 3 * heads * head_dim)
+        context_attention_fwd(
+            qkv[:, 0],
+            qkv[:, 1],
+            qkv[:, 2],
+            out[:, 0],
+            torch.tensor([start], dtype=torch.int32, device=device),
+            torch.tensor([seq_len], dtype=torch.int32, device=device),
+            seq_len,
+        )
+
+        tail = qkv[start:].clone()
+        ref = torch.empty(seq_len, heads, head_dim, dtype=dtype, device=device)
+        context_attention_fwd(
+            tail[:, 0].contiguous(),
+            tail[:, 1].contiguous(),
+            tail[:, 2].contiguous(),
+            ref,
+            torch.tensor([0], dtype=torch.int32, device=device),
+            torch.tensor([seq_len], dtype=torch.int32, device=device),
+            seq_len,
+        )
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(out[start:, 0], ref))
+        self.assertEqual(out[:start].count_nonzero().item(), 0)
+        self.assertEqual(out[start:, 1:].count_nonzero().item(), 0)
+
     def test_context_attention(self):
         head_dim = [128, 96, 80, 13]
 
