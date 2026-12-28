@@ -1,4 +1,6 @@
 import concurrent.futures
+import json
+import os
 import sys
 import tempfile
 import threading
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+import safetensors.torch
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
@@ -348,6 +351,174 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         self.assertEqual(set(dict(legacy)), set(dict(streaming)))
         for name, legacy_tensor in dict(legacy).items():
             torch.testing.assert_close(legacy_tensor, dict(streaming)[name])
+
+    def test_select_safetensors_files_filters_indexed_and_unindexed_remote_shards(self):
+        """RunAI shard selection skips unused object-storage shards via the cached
+        index (without remote header reads) and falls back to remote header probing
+        for unindexed shards, ignoring safetensors ``__metadata__``."""
+        uri = "s3://bucket/qwen35/"
+        main_shard = "s3://bucket/qwen35/model-00001-of-00002.safetensors"
+        draft_shard = "s3://bucket/qwen35/model-00002-of-00002.safetensors"
+        loader = loader_mod.RunaiModelStreamerLoader(
+            LoadConfig(load_format=LoadFormat.RUNAI_STREAMER)
+        )
+        draft_model = SimpleNamespace(
+            is_unused_checkpoint_weight=lambda name: not name.startswith("mtp.")
+        )
+
+        with tempfile.TemporaryDirectory() as cache_dir:
+            with open(
+                os.path.join(cache_dir, "model.safetensors.index.json"), "w"
+            ) as f:
+                json.dump(
+                    {
+                        "weight_map": {
+                            "model.layers.0.weight": "model-00001-of-00002.safetensors",
+                            "mtp.layers.0.weight": "model-00002-of-00002.safetensors",
+                        }
+                    },
+                    f,
+                )
+            model_config = SimpleNamespace(
+                model_path=cache_dir,
+                model_weights=uri,
+                revision=None,
+                hf_config=SimpleNamespace(),
+            )
+            streamed_files = []
+
+            def _fake_stream(files, _is_dist, _device, load_group=None):
+                streamed_files.append(list(files))
+                yield "mtp.layers.0.weight", torch.tensor([2.0])
+
+            with (
+                patch.object(loader_mod, "get_server_args", return_value=None),
+                patch.object(
+                    runai_utils.ObjectStorageModel, "get_path", return_value=cache_dir
+                ),
+                patch.object(
+                    runai_utils,
+                    "list_safetensors",
+                    return_value=[main_shard, draft_shard],
+                ),
+                patch.object(
+                    runai_utils,
+                    "read_safetensors_header",
+                    side_effect=AssertionError("indexed shards must not probe headers"),
+                ),
+                patch.object(
+                    weight_utils,
+                    "runai_safetensors_weights_iterator",
+                    side_effect=_fake_stream,
+                ),
+            ):
+                loader.target_device_str = "cpu"
+                loaded = dict(loader._get_all_weights(model_config, draft_model))
+
+            self.assertEqual(streamed_files, [[draft_shard]])
+            self.assertEqual(set(loaded), {"mtp.layers.0.weight"})
+
+            # Without an index, fall back to remote header reads and ignore __metadata__.
+            os.remove(os.path.join(cache_dir, "model.safetensors.index.json"))
+            probed_uris = []
+            headers = {
+                main_shard: {
+                    "__metadata__": {"format": "pt"},
+                    "model.layers.0.weight": {"dtype": "BF16", "shape": [1]},
+                },
+                draft_shard: {
+                    "__metadata__": {"format": "pt"},
+                    "mtp.layers.0.weight": {"dtype": "BF16", "shape": [1]},
+                },
+            }
+
+            def _fake_read_header(path: str) -> dict:
+                probed_uris.append(path)
+                return headers[path]
+
+            # Main model keeps non-mtp weights and must still skip mtp-only shards
+            # even when __metadata__ is present in the header.
+            main_model = SimpleNamespace(
+                is_unused_checkpoint_weight=lambda name: "mtp" in name
+            )
+            streamed_files.clear()
+            with (
+                patch.object(loader_mod, "get_server_args", return_value=None),
+                patch.object(
+                    runai_utils.ObjectStorageModel, "get_path", return_value=cache_dir
+                ),
+                patch.object(
+                    runai_utils,
+                    "list_safetensors",
+                    return_value=[main_shard, draft_shard],
+                ),
+                patch.object(
+                    runai_utils,
+                    "read_safetensors_header",
+                    side_effect=_fake_read_header,
+                ),
+                patch.object(
+                    weight_utils,
+                    "runai_safetensors_weights_iterator",
+                    side_effect=_fake_stream,
+                ),
+            ):
+                list(loader._get_all_weights(model_config, main_model))
+
+            self.assertEqual(probed_uris, [main_shard, draft_shard])
+            self.assertEqual(streamed_files, [[main_shard]])
+
+    def test_select_safetensors_files_local_and_bypass_guards(self):
+        """Local RunAI loads drop unused shards and keep full lists for prefixed
+        sources, draft_model_idx remapping, and empty selections."""
+        loader = loader_mod.RunaiModelStreamerLoader(
+            LoadConfig(load_format=LoadFormat.RUNAI_STREAMER)
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            main_path = os.path.join(folder, "main.safetensors")
+            draft_path = os.path.join(folder, "draft.safetensors")
+            safetensors.torch.save_file(
+                {"model.layers.0.weight": torch.tensor([1.0])}, main_path
+            )
+            safetensors.torch.save_file(
+                {"mtp.layers.0.weight": torch.tensor([2.0])}, draft_path
+            )
+            files = [main_path, draft_path]
+            config = SimpleNamespace(
+                model_path=folder, revision=None, hf_config=SimpleNamespace()
+            )
+            draft_model = SimpleNamespace(
+                is_unused_checkpoint_weight=lambda name: not name.startswith("mtp.")
+            )
+
+            source = loader.Source.init_new(config, draft_model)
+            self.assertEqual(
+                loader._select_safetensors_files(source, files, folder),
+                [draft_path],
+            )
+
+            # Empty selection preserves the original list for missing-weight validation.
+            unused_all = loader.Source.init_new(
+                config, SimpleNamespace(is_unused_checkpoint_weight=lambda _: True)
+            )
+            self.assertEqual(
+                loader._select_safetensors_files(unused_all, files, folder),
+                files,
+            )
+
+            # Prefixed secondary sources and draft_model_idx keep the full list.
+            prefixed = loader.Source.init_new(config, draft_model)
+            prefixed.prefix = "nested."
+            self.assertEqual(
+                loader._select_safetensors_files(prefixed, files, folder),
+                files,
+            )
+
+            loader.load_config.draft_model_idx = 1
+            self.assertEqual(
+                loader._select_safetensors_files(source, files, folder),
+                files,
+            )
 
 
 if __name__ == "__main__":

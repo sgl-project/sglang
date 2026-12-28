@@ -14,6 +14,7 @@ import itertools
 import json
 import logging
 import os
+import posixpath
 import re
 import struct
 import tempfile
@@ -991,19 +992,78 @@ def download_safetensors_index_file_from_hf(
             )
 
 
+def _normalize_shard_path(path: str, *, is_uri: bool) -> str:
+    if not is_uri:
+        return os.path.abspath(path)
+    scheme, rest = path.split("://", 1)
+    return f"{scheme.lower()}://{posixpath.normpath(rest)}"
+
+
+def _load_weight_names_by_shard(
+    hf_folder: Optional[str],
+    index_file: Optional[str],
+) -> Dict[str, List[str]]:
+    if not hf_folder or not index_file:
+        return {}
+    index_path = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_path):
+        return {}
+    with open(index_path) as f:
+        weight_map = json.load(f).get("weight_map") or {}
+    is_uri = "://" in hf_folder
+    names_by_shard: Dict[str, List[str]] = {}
+    for name, shard in weight_map.items():
+        raw_path = (
+            f"{hf_folder.rstrip('/')}/{shard.lstrip('/')}"
+            if is_uri
+            else os.path.join(hf_folder, shard)
+        )
+        shard_key = _normalize_shard_path(raw_path, is_uri=is_uri)
+        names_by_shard.setdefault(shard_key, []).append(name)
+    return names_by_shard
+
+
+def _read_shard_weight_names(path: str) -> Iterable[str]:
+    from sglang.srt.utils.runai_utils import (
+        is_runai_obj_uri,
+        read_safetensors_header,
+    )
+
+    if is_runai_obj_uri(path):
+        header = read_safetensors_header(path)
+        return [name for name in header if name != "__metadata__"]
+    with safetensors.safe_open(path, framework="pt") as weights:
+        return list(weights.keys())
+
+
 def filter_safetensors_files_by_weight_name(
     hf_weights_files: List[str],
     is_unused_weight: Optional[Callable[[str], bool]],
+    *,
+    hf_folder: Optional[str] = None,
+    index_file: Optional[str] = None,
 ) -> List[str]:
-    """Keep shards containing at least one weight required by the model."""
+    """Keep shards containing at least one weight required by the model.
+
+    When ``hf_folder`` and ``index_file`` point to an existing safetensors
+    index, shard membership is read from ``weight_map`` without opening every
+    shard. Unindexed shards fall back to reading the safetensors header
+    (locally via ``safetensors.safe_open`` or remotely via RunAI
+    ``read_safetensors_header`` for object-storage URIs).
+    """
     if is_unused_weight is None:
         return hf_weights_files
+    names_by_shard = _load_weight_names_by_shard(hf_folder, index_file)
     kept = []
     for path in hf_weights_files:
-        with safetensors.safe_open(path, framework="pt") as weights:
-            names = weights.keys()
-            if any(not is_unused_weight(name) for name in names):
-                kept.append(path)
+        shard_key = _normalize_shard_path(path, is_uri="://" in path)
+        names = (
+            names_by_shard[shard_key]
+            if shard_key in names_by_shard
+            else _read_shard_weight_names(path)
+        )
+        if any(not is_unused_weight(name) for name in names):
+            kept.append(path)
     # Preserve the model's existing missing-weight validation on empty selection.
     return kept or hf_weights_files
 
