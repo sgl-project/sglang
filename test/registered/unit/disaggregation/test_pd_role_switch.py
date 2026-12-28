@@ -293,11 +293,16 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertFalse(s._event_loop_should_restart)
         self.assertFalse(s._pd_role_switch_in_progress)
 
-    def test_non_ep_preflight_exception_propagates(self):
+    def test_non_ep_preflight_exception_rejects_switch(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.is_fully_idle.side_effect = RuntimeError("idle check failed")
-        with self.assertRaisesRegex(RuntimeError, "idle check failed"):
-            Scheduler.handle_pd_role_switch(s, PdRoleSwitchReqInput(new_role="decode"))
+        out = Scheduler.handle_pd_role_switch(
+            s, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertFalse(out.success)
+        self.assertTrue(out.safe_to_restore)
+        self.assertIn("idle check failed", out.message)
+        self.assertFalse(s._pd_role_switch_unhealthy)
         s.teardown_disaggregation.assert_not_called()
 
     def test_non_ep_capture_error_after_teardown_requires_restart(self):

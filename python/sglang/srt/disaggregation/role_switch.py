@@ -184,18 +184,16 @@ def _check_before_role_switch(
     ep_group: GroupCoordinator | None,
 ) -> tuple[tuple[str, bool] | None, tuple[int, ...] | None]:
     """Check this rank, then combine the results across the expert ranks."""
-    if ep_group is None:
-        return _check_rank_can_switch(scheduler, req, new_role)
-
-    # EP rank: check only this rank, then gather results from all ranks.
     try:
         rejection, capture_bs = _check_rank_can_switch(scheduler, req, new_role)
     except Exception as e:
-        # Even a rank that fails its check must join the gather.
         logger.exception("PD role switch check failed")
         rejection, capture_bs = (f"role switch check failed: {e}", True), None
-    rank_state = (scheduler.disaggregation_mode.value, capture_bs)
-    rejection = _merge_ep_rank_results(ep_group, rejection, rank_state)
+
+    if ep_group is not None:
+        # Even a rank that fails its check must join the gather.
+        rank_state = (scheduler.disaggregation_mode.value, capture_bs)
+        rejection = _merge_ep_rank_results(ep_group, rejection, rank_state)
     return rejection, capture_bs if rejection is None else None
 
 
