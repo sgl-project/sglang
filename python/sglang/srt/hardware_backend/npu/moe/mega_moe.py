@@ -34,7 +34,6 @@ logger = logging.getLogger(__name__)
 
 _BUFFER_NAME = "ascend_ops_mega_moe"
 _MX_DISPATCH_QUANT_MODE = 4
-_COMPACT_INDEX_DISABLED = False
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
 _MASK_CACHE: dict[tuple[int, torch.device, int, torch.dtype], torch.Tensor] = {}
@@ -422,26 +421,62 @@ def _can_fast_prepare(
     return True
 
 
+def _uses_batched_dispatch_a3(
+    hidden: int,
+    intermediate: int,
+    num_experts: int,
+    topk: int,
+    ep_size: int,
+) -> bool:
+    # Mirrors MatchesBatchedDispatchShape(Platform::A3, ...) at
+    # ops-transformer e833181ce; arch22 x and output y are bf16.
+    gate_up = 2 * intermediate
+    return (
+        (
+            hidden == 2048
+            and gate_up == 1024
+            and num_experts == 256
+            and topk == 8
+            and ep_size in (2, 4, 8)
+        )
+        or (
+            hidden == 2560
+            and gate_up == 1280
+            and num_experts == 512
+            and topk == 10
+            and ep_size in (8, 16)
+        )
+        or (
+            hidden == 4096
+            and gate_up == 2048
+            and num_experts == 512
+            and topk == 10
+            and ep_size == 8
+        )
+    )
+
+
 def _supports_compact_index_rows(
     state: _MegaMoEState,
     num_experts: int,
     topk: int,
     *,
-    is_arch35: bool,
+    is_a3: bool,
+    batched: bool,
     quantized: bool,
     int4: bool,
 ) -> bool:
-    # Mirrors ConfigureA3CompactIndexWindow / SupportsA3CompactIndexShape
-    # (batched=False). Legacy A3 offsets depend on local M and need capacity padding.
-    return (
-        not is_arch35
-        and quantized
-        and not int4
-        and state.ep_size <= 16
-        and 0 < num_experts <= 1024
-        and 0 < topk <= 8
-        and state.buffer_capacity * topk <= 4096
-    )
+    # Mirrors ConfigureA3CompactIndexWindow / SupportsA3CompactIndexShape at
+    # ops-transformer e833181ce (batched and legacy dispatch).
+    if not (is_a3 and quantized and not int4 and 0 < state.ep_size <= 16):
+        return False
+    if not (0 < num_experts <= (512 if batched else 1024)):
+        return False
+    if not (0 < topk <= (10 if batched else 8)):
+        return False
+    if batched:
+        return 0 < state.buffer_capacity <= 128 * 1024
+    return 0 < state.buffer_capacity and state.buffer_capacity * topk <= 4096
 
 
 @lru_cache(maxsize=64)
@@ -451,12 +486,12 @@ def _compact_index_window_bytes(
     num_experts: int,
     topk: int,
     ep_size: int,
+    batched: bool,
 ) -> int:
-    """Minimum CCL window bytes for the A3 CompactIndex layout.
+    """Minimum CCL window bytes for the selected A3 CompactIndex layout.
 
-    Mirrors GetA3CompactIndexWindowLayout / CalcLeastCclBufferSize in the
-    provider. The larger of batched and legacy dispatch is used so the check
-    holds whichever layout the provider selects.
+    Mirrors GetA3CompactIndexWindowLayout / CalcLeastCclBufferSize at
+    ops-transformer e833181ce.
     """
 
     def align(value: int, alignment: int) -> int:
@@ -464,24 +499,18 @@ def _compact_index_window_bytes(
 
     token_per_expert = ep_size * align(ep_size * 128 + 1, 128) * 4
     flag_bytes = max(ep_size * 512, 512 * 1024) + ep_size * 512
-    required = 0
-    for batched in (False, True):
-        permute_chunk = 2048 if batched else 1024
-        chunk_tokens = min(max_tokens, permute_chunk)
-        index_bytes = 2 if max_tokens * topk <= 32768 else 4
-        index_rows = chunk_tokens if batched else max_tokens
-        index_stride = align(index_rows * index_bytes, 32)
-        token_bytes = chunk_tokens * (hidden + 512)
-        a_bytes = align(align(token_bytes, 512) + index_stride * num_experts, 512)
-        if batched:
-            a_bytes += align(chunk_tokens * topk * 4, 512)
-        d_bytes = chunk_tokens * topk * hidden * 2
-        tensor_bytes = max(d_bytes, a_bytes) if batched else a_bytes + d_bytes
-        required = max(
-            required,
-            token_per_expert + tensor_bytes + flag_bytes + 10 * 1024 * 1024,
-        )
-    return required
+    permute_chunk = 2048 if batched else 1024
+    chunk_tokens = min(max_tokens, permute_chunk)
+    index_bytes = 2 if max_tokens * topk <= 32768 else 4
+    index_rows = chunk_tokens if batched else max_tokens
+    index_stride = align(index_rows * index_bytes, 32)
+    token_bytes = chunk_tokens * (hidden + 512)
+    a_bytes = align(align(token_bytes, 512) + index_stride * num_experts, 512)
+    if batched:
+        a_bytes += align(chunk_tokens * topk * 4, 512)
+    d_bytes = chunk_tokens * topk * hidden * 2
+    tensor_bytes = max(d_bytes, a_bytes) if batched else a_bytes + d_bytes
+    return token_per_expert + tensor_bytes + flag_bytes + 10 * 1024 * 1024
 
 
 def _compact_index_window_fits(
@@ -492,12 +521,13 @@ def _compact_index_window_fits(
     num_experts: int,
     topk: int,
     ep_size: int,
+    batched: bool,
 ) -> bool:
     ccl_buffer_size = getattr(sym_buffer, "ccl_buffer_size", None)
     if ccl_buffer_size is None:
         return False
     return ccl_buffer_size // 2 >= _compact_index_window_bytes(
-        max_tokens, hidden, num_experts, topk, ep_size
+        max_tokens, hidden, num_experts, topk, ep_size, batched
     )
 
 
@@ -602,7 +632,6 @@ def _prepare_inputs_fast(
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
-    global _COMPACT_INDEX_DISABLED
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
@@ -616,11 +645,12 @@ def run_mega_moe(
         NPUW4A8MXFP4MoEMethod,
         NPUW8A8Int8MoEMethod,
     )
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+    from sglang.srt.hardware_backend.npu.utils import is_npu_a3, is_npu_arch35
 
     layer = config.layer
     kernel = layer.w2_kernel
     is_arch35 = is_npu_arch35()
+    is_a3 = is_npu_a3()
     rows = x.shape[0]
     weight_types = {}
     quantized = False
@@ -662,7 +692,6 @@ def run_mega_moe(
         if state.valid_topk_ids and state.ep_size >= 2
         else None
     )
-    raw_x = x
     topk = state.topk_ids.shape[1]
     sym_buffer = _get_symm_buffer(
         x.device,
@@ -675,24 +704,29 @@ def run_mega_moe(
     )
     compact_index = False
     if _can_fast_prepare(x, state, config, is_arch35, num_token_non_padded):
-        compact_index = (
-            not _COMPACT_INDEX_DISABLED
-            and _supports_compact_index_rows(
-                state,
-                config.num_experts,
-                topk,
-                is_arch35=is_arch35,
-                quantized=quantized,
-                int4=int4,
-            )
-            and _compact_index_window_fits(
-                sym_buffer,
-                max_tokens=state.buffer_capacity,
-                hidden=x.shape[1],
-                num_experts=config.num_experts,
-                topk=topk,
-                ep_size=state.ep_size,
-            )
+        batched = _uses_batched_dispatch_a3(
+            x.shape[1],
+            config.intermediate_size_per_partition,
+            config.num_experts,
+            topk,
+            state.ep_size,
+        )
+        compact_index = _supports_compact_index_rows(
+            state,
+            config.num_experts,
+            topk,
+            is_a3=is_a3,
+            batched=batched,
+            quantized=quantized,
+            int4=int4,
+        ) and _compact_index_window_fits(
+            sym_buffer,
+            max_tokens=state.buffer_capacity,
+            hidden=x.shape[1],
+            num_experts=config.num_experts,
+            topk=topk,
+            ep_size=state.ep_size,
+            batched=batched,
         )
         x, ids, weights, mask = _prepare_inputs_fast(
             x,
@@ -722,34 +756,10 @@ def run_mega_moe(
         **weight_types,
         **(shared_args or {}),
     )
-    try:
-        output, _ = mega_moe(
-            x=x,
-            topk_ids=ids,
-            topk_weights=weights,
-            **megamoe_kwargs,
-        )
-    except Exception:
-        if not compact_index:
-            raise
-        _COMPACT_INDEX_DISABLED = True
-        logger.warning(
-            "MegaMoE compact-index fast path failed; falling back to "
-            "capacity-padded inputs.",
-            exc_info=True,
-        )
-        x, ids, weights, mask = _prepare_inputs(
-            raw_x,
-            state.topk_ids,
-            state.topk_weights,
-            state.buffer_capacity,
-            is_arch35,
-        )
-        megamoe_kwargs["x_active_mask"] = mask
-        output, _ = mega_moe(
-            x=x,
-            topk_ids=ids,
-            topk_weights=weights,
-            **megamoe_kwargs,
-        )
+    output, _ = mega_moe(
+        x=x,
+        topk_ids=ids,
+        topk_weights=weights,
+        **megamoe_kwargs,
+    )
     return output[:rows]

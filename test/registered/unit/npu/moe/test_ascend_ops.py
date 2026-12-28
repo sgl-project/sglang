@@ -538,7 +538,6 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         mega_mod._DUMMY_IDS.clear()
         mega_mod._MASK_CACHE.clear()
         mega_mod._MASK_CACHE_OWNER = None
-        mega_mod._COMPACT_INDEX_DISABLED = False
 
     def _run_layers(
         self,
@@ -554,6 +553,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         fail_compact=False,
         ccl_buffer_size=200 * 1024 * 1024,
         arch35=False,
+        a3=True,
         quantized=True,
     ):
         hidden = _HIDDEN
@@ -606,6 +606,8 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         config = SimpleNamespace(
             layer=layer,
             num_experts=num_experts,
+            hidden_size=hidden,
+            intermediate_size_per_partition=inter,
             activation="silu",
             gemm1_clamp_limit=None,
             gemm1_alpha=None,
@@ -659,6 +661,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                 return_value=arch35,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_a3",
+                return_value=a3 and not arch35,
             ),
             (
                 patch.object(
@@ -837,13 +843,9 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertIs(capture_l1, capture_l2)
         self.assertIsNot(warmup_l1, capture_l1)
 
-    def test_compact_index_failure_falls_back_to_padded_inputs(self):
-        fake_op, _, outputs = self._run_layers(layers=2, fail_compact=True)
-        self.assertEqual(len(outputs), 2)
-        self.assertEqual(fake_op.call_count, 3)
-        shapes = [tuple(call.kwargs["x"].shape) for call in fake_op.call_args_list]
-        self.assertEqual(shapes, [(6, _HIDDEN), (96, _HIDDEN), (96, _HIDDEN)])
-        self.assertTrue(self.mega_mod._COMPACT_INDEX_DISABLED)
+    def test_compact_index_failure_propagates_without_retry(self):
+        with self.assertRaisesRegex(RuntimeError, "compact index unsupported"):
+            self._run_layers(layers=2, fail_compact=True)
 
     def test_compact_index_skipped_when_ccl_window_too_small(self):
         fake_op, recorder, _ = self._run_layers(ccl_buffer_size=0)
@@ -853,7 +855,14 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         names = self._op_names(recorder)
         for forbidden in ("aten.where", "aten.all", "aten.any"):
             self.assertFalse(any(forbidden in n for n in names), names)
-        self.assertFalse(self.mega_mod._COMPACT_INDEX_DISABLED)
+
+    def test_a2_skips_compact_index(self):
+        fake_op, _, _ = self._run_layers(a3=False, num_non_padded=4)
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        self.assertEqual(kw["x_active_mask"].shape, (96,))
+        self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])
+        self.assertEqual(int(kw["x_active_mask"][4:].sum()), 0)
 
 
 class TestMegaMoEShared(CustomTestCase):
