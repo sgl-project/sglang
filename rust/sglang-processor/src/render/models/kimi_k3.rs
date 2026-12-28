@@ -23,7 +23,7 @@ const UNSUPPORTED_TOKENIZER_ARGS: [&str; 4] =
     ["truncation", "max_length", "padding", "return_tensors"];
 
 /// Prepare a segmented K3 prompt and its separately encoded assistant prefix.
-pub(crate) fn render(
+pub(in crate::render) fn render(
     is_k31: bool,
     request: &Value,
     defaults: &HashMap<String, Value>,
@@ -49,6 +49,9 @@ pub(crate) fn render(
     }
 
     let (mut kwargs, effort) = template_reasoning_args(request, defaults, Default::default())?;
+    if let Some(message) = request_chat_template_error(request, Some(defaults)) {
+        return Err(RenderError::Failed(message.into()));
+    }
     if let Some(arg) = DUPLICATE_TEMPLATE_ARGS
         .iter()
         .find(|arg| kwargs.contains_key(**arg))
@@ -56,9 +59,6 @@ pub(crate) fn render(
         return Err(RenderError::Failed(format!(
             "chat_template_kwargs duplicates Kimi K3 template argument {arg}"
         )));
-    }
-    if let Some(message) = request_chat_template_error(request, Some(defaults)) {
-        return Err(RenderError::Failed(message.into()));
     }
     if kwargs.contains_key("chat_template") {
         return Err(RenderError::Declined(
@@ -255,9 +255,9 @@ fn validate_kimi_messages(messages: &[Value]) -> Result<(), RenderError> {
 }
 
 /// `tokenization_kimi.py` splits long text into 400k-char windows at 25k-char
-/// runs so BPE stays aligned with Kimi-K3's Python tokenizer.
+/// runs.
 #[cfg(feature = "tokenizer")]
-pub fn kimi_k3_chunks<'a>(
+pub(crate) fn kimi_k3_chunks<'a>(
     segments: &[dynamo_tokenizers::EncodeSegment<'a>],
 ) -> Vec<dynamo_tokenizers::EncodeSegment<'a>> {
     use dynamo_tokenizers::EncodeSegment;

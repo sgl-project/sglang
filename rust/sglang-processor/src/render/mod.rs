@@ -986,7 +986,12 @@ impl ChatFormatter {
         let is_k31 = match model_type {
             Some(model_type) => model_type.eq_ignore_ascii_case("kimi_k31"),
             None => {
-                let lower = display_name.to_ascii_lowercase();
+                let lower = display_name
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 [
                     "kimi-k3.1",
                     "kimi_k3.1",

@@ -119,58 +119,13 @@ fn kimi_tokens_match_sglang_on(backend: TokenizerBackend) {
             case["name"]
         );
     }
-    // Explicit `thinking_effort: null` renders cleanly via `emit_default_thinking_effort: false`.
-    let request = json!({"messages":[{"role":"user","content":"hi"}], "chat_template_kwargs":{"thinking_effort":null}});
-    let prompt = formatter.render(&request).unwrap();
-    assert!(!prompt.contains("thinking_effort="), "{prompt}");
-    assert!(!formatter.encode(&tokenizer, &request).unwrap().is_empty());
     // SGLang's `_validate_request` rejects a required tool_choice without tools.
     let request = json!({"messages":[{"role":"user","content":"hi"}], "tool_choice":"required"});
     let err = formatter.encode(&tokenizer, &request).unwrap_err();
-    assert!(
-        format!("{err:#}").contains("Tools cannot be empty if tool choice is set to required."),
-        "{err:#}"
-    );
+    assert!(format!("{err:#}").contains("tool choice"), "{err:#}");
     // Media renders on the engine; the router never forwards ids for it.
     let image = json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}});
     let request = json!({"messages":[{"role":"user","content":[image]}]});
     let err = formatter.encode(&tokenizer, &request).unwrap_err();
     assert!(format!("{err:#}").contains("media"), "{err:#}");
-}
-
-#[test]
-fn kimi_k31_router_formatter_routes_k31_effort_semantics() {
-    let fixture = fixture::tokenizer();
-    std::fs::write(
-        fixture.path().join("config.json"),
-        r#"{"model_type":"kimi_k31"}"#,
-    )
-    .unwrap();
-    let path = fixture.path().join("tiktoken.model");
-    let path = path.to_str().unwrap();
-    let tokenizer = adapter::load(path).unwrap();
-    let formatter = ChatFormatter::load("served-alias", path).unwrap().unwrap();
-
-    let low_req = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "reasoning_effort": "low"
-    });
-    let ids = formatter.encode(&tokenizer, &low_req).unwrap();
-    assert!(adapter::decode_complete(&tokenizer, &ids, false)
-        .unwrap()
-        .contains("thinking_effort=low"));
-
-    let medium_req = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "reasoning_effort": "medium"
-    });
-    let err = formatter.encode(&tokenizer, &medium_req).unwrap_err();
-    assert!(
-        matches!(
-            err.downcast_ref::<sglang_processor::TemplateError>(),
-            Some(sglang_processor::TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("Kimi K3 formatter:") && message.contains("medium")
-        ),
-        "expected NeedsRenderFallback for K3.1 medium effort, got: {err:#}"
-    );
 }

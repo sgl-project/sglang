@@ -97,7 +97,6 @@ pub fn select_chat_formatter(
         if let Some(selected) = resolve_encoding_override(
             config,
             &identity,
-            model_source,
             &model_type_lower,
             &display_name_lower,
             loaded.is_err(),
@@ -241,12 +240,16 @@ fn load_checkpoint_template(
 fn resolve_encoding_override(
     config: &ChatFormatterOptions,
     identity: &ModelIdentity,
-    model_source: &str,
     model_type_lower: &Option<String>,
     display_name_lower: &str,
     loaded_err: bool,
     response_template: bool,
 ) -> Option<(Option<ChatFormatter>, Option<String>)> {
+    let kimi_fallback_name = if identity.model_type.is_none() && identity.architectures.is_empty() {
+        display_name_lower
+    } else {
+        ""
+    };
     // `chat_encoding.resolve_chat_encoding_spec` gives the configured parser precedence.
     match config.tool_call_parser.as_deref() {
         Some("deepseekv41") => return Some(deepseek_formatter(config, true, true)),
@@ -256,7 +259,7 @@ fn resolve_encoding_override(
             return Some((
                 Some(ChatFormatter::kimi_k3_for(
                     identity.model_type.as_deref(),
-                    model_source,
+                    kimi_fallback_name,
                 )),
                 None,
             ));
@@ -299,7 +302,7 @@ fn resolve_encoding_override(
         return Some((
             Some(ChatFormatter::kimi_k3_for(
                 identity.model_type.as_deref(),
-                model_source,
+                kimi_fallback_name,
             )),
             None,
         ));
