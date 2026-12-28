@@ -32,16 +32,13 @@ from sglang.srt.configs.bailing_hybrid import (
     BailingHybridConfig,
     is_bailing_multi_gate_enabled,
 )
+from sglang.srt.configs.draft_model_config import configure_draft_model
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
-from sglang.srt.configs.ernie55 import (
-    ERNIE5_5_ARCHS,
-    ERNIE5_5_MOE_ARCH,
-    to_dspark_draft_config,
-    to_nextn_draft_config,
-)
+from sglang.srt.configs.ernie55 import ERNIE5_5_ARCHS
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
+from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
@@ -446,10 +443,18 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
     return config
 
 
+JOINT_SCHEMA_HEAD_ARCHITECTURES = (
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+)
+
+
 @lru_cache
 def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional[dict]:
     """joint_head_config.json of a Clef checkpoint, whose joint schema head
     answers /v1/systemone decisions from the backbone's hidden states."""
+    if is_runai_obj_uri(model_path):
+        model_path = ObjectStorageModel.get_path(model_path)
     path = cached_file(
         model_path,
         "joint_head_config.json",
@@ -460,7 +465,9 @@ def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional
     if path is None:
         return None
     with open(path) as f:
-        return json.load(f)
+        config = json.load(f)
+    config.pop("dropout", None)
+    return config
 
 
 # The values the Kev reference reads for head.pt fields that older checkpoints
@@ -954,8 +961,21 @@ class ModelConfig:
             # A bare Ministral3 backbone configured as a mean-pooled embedder.
             self.hf_config.architectures = ["EmbeddingNemotron3Model"]
         self.joint_head_config = None
-        if self.hf_config.architectures == ["Qwen3_5ForConditionalGeneration"]:
+        if (
+            len(self.hf_config.architectures or ()) == 1
+            and self.hf_config.architectures[0] in JOINT_SCHEMA_HEAD_ARCHITECTURES
+        ):
             self.joint_head_config = load_joint_head_config(self.model_path, revision)
+            if (
+                self.joint_head_config is not None
+                and self.joint_head_config.get("hidden_size")
+                != self.hf_text_config.hidden_size
+            ):
+                raise ValueError(
+                    "joint_head_config.json hidden_size "
+                    f"({self.joint_head_config.get('hidden_size')}) does not match "
+                    f"backbone hidden_size ({self.hf_text_config.hidden_size})"
+                )
         if self.hf_config.architectures == ["Qwen3_5TextModel"]:
             self.pointer_head = load_pointer_head(self.model_path, revision)
             if self.pointer_head is not None:
@@ -1087,7 +1107,10 @@ class ModelConfig:
             ):
                 from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
 
-                detected = try_detect_fp4_experts(self.model_path)
+                detected = try_detect_fp4_experts(
+                    self.model_path,
+                    weights_path=getattr(self, "model_weights", None),
+                )
                 if detected is not None:
                     self.is_fp4_experts = detected
                     logger.info(
@@ -1323,7 +1346,7 @@ class ModelConfig:
             load_format = (
                 cfg.speculative_draft_load_format or draft_forced or load_format
             )
-        return ModelConfig(
+        model_config = ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=model_revision or cfg.revision,
@@ -1361,6 +1384,16 @@ class ModelConfig:
             load_format=load_format,
             **kwargs,
         )
+        if (
+            cfg.device == "mlu"
+            and is_draft_model
+            and model_config.quantization is not None
+        ):
+            raise NotImplementedError(
+                "MLU speculative decoding requires unquantized draft weights. "
+                f"Got draft quantization {model_config.quantization!r}."
+            )
+        return model_config
 
     def _configure_inkling2_loop(
         self, *, num_passes: Optional[int], share_cache: bool
@@ -1377,7 +1410,7 @@ class ModelConfig:
             and num_passes != checkpoint_passes
         ):
             raise ValueError(
-                "Inkling2 DSpark drafts read hidden states at fixed layer visits; "
+                "Inkling2 DSpark drafts read hidden states at fixed layer steps; "
                 f"serve them at the checkpoint's {checkpoint_passes} loop passes"
             )
         self.hf_config.configure_loop(num_passes=num_passes, share_cache=share_cache)
@@ -1409,319 +1442,9 @@ class ModelConfig:
         )
 
     def _config_draft_model(self):
-        is_draft_model = self.is_draft_model
-
-        if is_draft_model and self.speculative_algorithm in (None, "DSPARK"):
-            from sglang.srt.speculative.dspark_components.dspark_config import (
-                resolve_namespaced_dspark_draft_config,
-            )
-
-            projected = resolve_namespaced_dspark_draft_config(self.hf_config)
-            if projected is not None:
-                self.hf_config = self.hf_text_config = projected
-                draft_quantized = bool(
-                    projected.dspark_config.get("quantization_config")
-                )
-                if self.is_draft_quantization_explicit and self.quantization is None:
-                    if draft_quantized:
-                        raise ValueError(
-                            "Explicit unquant cannot override a quantized DSpark draft."
-                        )
-                    # Discard inherited metadata only on the isolated draft copy.
-                    projected.quantization_config = None
-                elif (
-                    not self.is_draft_quantization_explicit
-                    and not draft_quantized
-                    and _hf_arch(projected) == "LingV3ForCausalLMDSparkMLA"
-                ):
-                    # Native drafts are unquantized; do not inherit target quantization.
-                    projected.quantization_config = None
-                    self.quantization = None
-
-        from sglang.srt.configs.dots3 import Dots3Config
-
-        if is_draft_model and isinstance(self.hf_text_config, Dots3Config):
-            self.hf_config.architectures[0] = (
-                self.hf_text_config.configure_draft_model()
-            )
-
-        if (
-            is_draft_model
-            and self.speculative_algorithm == "DSPARK"
-            and self.hf_config.architectures[0] == "DSparkMiniMaxDraftModel"
-        ):
-            from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
-
-            self.hf_config = configure_minimax_m3_dspark(self.hf_config)
-            self.hf_text_config = self.hf_config
-            if self.is_draft_quantization_explicit and self.quantization is None:
-                self.hf_config.quantization_config = None
-
-        if is_draft_model and self.hf_config.architectures[0] in [
-            "DeepseekV3ForCausalLM",
-            "DeepseekV32ForCausalLM",
-        ]:
-            self.hf_config.architectures[0] = "DeepseekV3ForCausalLMNextN"
-
-        # Xing4_0 bundles a DeepSeek-V3-compatible MTP head (layer index ==
-        # num_hidden_layers); reuse DeepseekV3ForCausalLMNextN as the draft arch.
-        if is_draft_model and self.hf_config.architectures[0] == "Xing4_0ForCausalLM":
-            self.hf_config.architectures[0] = "DeepseekV3ForCausalLMNextN"
-            self.hf_config.num_nextn_predict_layers = 1
-
-        if is_draft_model and self.hf_config.architectures[0] == "GlmMoeDsaForCausalLM":
-            self.hf_config.architectures[0] = "GlmMoeDsaForCausalLMNextN"
-
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "DeepseekV4ForCausalLM"
-        ):
-            from sglang.srt.speculative.dspark_components.dspark_config import (
-                checkpoint_bundles_dspark_draft,
-            )
-
-            # A dspark-bundled checkpoint may also carry MTP layers; the
-            # selected algorithm decides which draft arch to load.
-            if checkpoint_bundles_dspark_draft(self.hf_config) and (
-                self.speculative_algorithm in (None, "DSPARK")
-            ):
-                self.hf_config.architectures[0] = "DeepseekV4ForCausalLMDSpark"
-                logger.info(
-                    "Draft checkpoint bundles a DSpark head; loading draft arch "
-                    "DeepseekV4ForCausalLMDSpark."
-                )
-            else:
-                self.hf_config.architectures[0] = "DeepseekV4ForCausalLMNextN"
-                self.hf_config.num_nextn_predict_layers = 1
-
-        if (
-            is_draft_model
-            and getattr(self.hf_text_config, "model_type", None) == "mistral_large_4"
-            and self.speculative_algorithm in (None, "DSPARK")
-        ):
-            from sglang.srt.hf_transformers.mistral_utils import (
-                mistral_large_4_dspark_draft_config,
-            )
-            from sglang.srt.speculative.dspark_components.dspark_config import (
-                checkpoint_bundles_dspark_draft,
-            )
-
-            if checkpoint_bundles_dspark_draft(self.hf_text_config):
-                self.hf_config = self.hf_text_config = (
-                    mistral_large_4_dspark_draft_config(self.hf_text_config)
-                )
-                # The draft ships in BF16 whatever the target's quantization.
-                if not self.is_draft_quantization_explicit:
-                    self.quantization = None
-
-        if is_draft_model and self.hf_config.architectures[0] == ERNIE5_5_MOE_ARCH:
-            if self.speculative_algorithm == "DSPARK":
-                to_dspark_draft_config(self.hf_config)
-            else:
-                to_nextn_draft_config(self.hf_config)
-
-        if is_draft_model and self.hf_config.architectures[0] == "Glm4MoeForCausalLM":
-            self.hf_config.architectures[0] = "Glm4MoeForCausalLMNextN"
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Glm4MoeLiteForCausalLM"
-        ):
-            self.hf_config.architectures[0] = "Glm4MoeLiteForCausalLMNextN"
-
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Glm5NextForConditionalGeneration"
-        ):
-            self.hf_config.architectures[0] = "Glm5NextForConditionalGenerationNextN"
-            self.hf_text_config.architectures = list(self.hf_config.architectures)
-            self.hf_text_config.num_nextn_predict_layers = 1
-            self.hf_text_config.linear_attn_config = None
-
-        if is_draft_model and self.hf_config.architectures[0] in [
-            "GlmOcrForConditionalGeneration",
-        ]:
-            self.hf_config.architectures[0] = "GlmOcrForConditionalGenerationNextN"
-
-        if is_draft_model and self.hf_config.architectures[0] == "JinaOCRForCausalLM":
-            self.hf_config.architectures[0] = "JinaOCRForCausalLMNextN"
-            # The FastMTP draft has one attention layer; size its KV pool for it.
-            self.hf_text_config.num_hidden_layers = 1
-
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "LongcatFlashForCausalLM"
-        ):
-            self.hf_config.architectures[0] = "LongcatFlashForCausalLMNextN"
-            self.hf_config.num_hidden_layers = self.hf_config.num_nextn_predict_layers
-
-        if is_draft_model and self.hf_config.architectures[0] == "MiMoForCausalLM":
-            self.hf_config.architectures[0] = "MiMoMTP"
-        if is_draft_model and self.hf_config.architectures[0] in MIMO_V2_MODEL_ARCHS:
-            self.hf_config.architectures[0] = "MiMoV2MTP"
-            self.hf_config.num_nextn_predict_layers = 1
-        if is_draft_model and self.hf_config.architectures[0] == "Step3p5ForCausalLM":
-            self.hf_config.architectures[0] = "Step3p5MTP"
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "InklingForConditionalGeneration"
-        ):
-            self.hf_config.architectures[0] = "InklingForConditionalGenerationMTP"
-            if self.hf_text_config.mtp_local_layer_ids:
-                # A local MTP depth keeps the trunk's window unless it declares
-                # its own: the draft backend builds its window rail only if set.
-                self.sliding_window_size = (
-                    self.hf_text_config.mtp_local_extent or self.sliding_window_size
-                )
-        if is_draft_model and self.hf_config.architectures[0] in INKLING2_ARCHS:
-            from sglang.srt.configs.inkling2 import Inkling2MTPConfig
-
-            if self.speculative_algorithm not in (None, "DSPARK"):
-                raise ValueError("Inkling2 MTP requires --speculative-algorithm DSPARK")
-            if self.quantization is not None and self.is_draft_quantization_explicit:
-                raise ValueError("Inkling2 MTP uses its checkpoint BF16 precision")
-            self.quantization = None
-            self.hf_config = Inkling2MTPConfig.from_target(self.hf_config)
-            self.hf_text_config = self.hf_config
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "GigaChat35ForCausalLM"
-        ):
-            self.hf_config.architectures[0] = "GigaChat35ForCausalLMNextN"
-        if is_draft_model and self.hf_config.architectures[0] == "GigaChat4ForCausalLM":
-            self.hf_config.architectures[0] = "GigaChat4ForCausalLMNextN"
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Step3p7ForConditionalGeneration"
-        ):
-            self.hf_config = self.hf_text_config
-            self.hf_config.architectures = ["Step3p5MTP"]
-        if is_draft_model and self.hf_config.architectures[0] in (
-            "Step5ForCausalLM",
-            "Step5ForConditionalGeneration",
-        ):
-            self.hf_config = copy.deepcopy(self.hf_text_config)
-            self.hf_text_config = self.hf_config
-            self.hf_config.architectures = ["Step5MTP"]
-        if is_draft_model and self.hf_config.architectures[0] in [
-            "BailingMoeV2ForCausalLM",
-            "BailingMoeForCausalLM",
-            "BailingMoeV2_5ForCausalLM",
-            "BailingMoeV3ForCausalLM",
-        ]:
-            self.hf_config.architectures[0] = "BailingMoeForCausalLMNextN"
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0]
-            == "BailingMoeV3VLForConditionalGeneration"
-        ):
-            self.hf_config = self.hf_text_config = self.hf_config.get_nextn_config()
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "BailingMoeForCausalLMNextN"
-            and isinstance(self.hf_config, BailingHybridConfig)
-        ):
-            # The NextN draft builds one full-attention layer; set the layout
-            # before anything sizes it.
-            self.hf_config.for_nextn_model = True
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Ernie4_5_MoeForCausalLM"
-        ):
-            self.hf_config.architectures[0] = "Ernie4_5_MoeForCausalLMMTP"
-
-        if is_draft_model and self.hf_config.architectures[0] == "Qwen3NextForCausalLM":
-            self.hf_config.architectures[0] = "Qwen3NextForCausalLMMTP"
-            self.hf_config.num_nextn_predict_layers = 1
-
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration"
-        ):
-            # The target's ModelConfig shares this hf_config object; deep-copy
-            # before the MTP rewrites below so the target keeps its full depth.
-            self.hf_config = copy.deepcopy(self.hf_config)
-            self.hf_text_config = get_hf_text_config(self.hf_config)
-            self.hf_config.architectures[0] = "Qwen4ExpForCausalLMMTP"
-            text_config = self.hf_text_config
-            text_config.num_nextn_predict_layers = 1
-            # layers_block_type follows layer_types, not num_hidden_layers,
-            # so both must shrink for the draft's full_attention_layer_ids to be [0].
-            text_config.num_hidden_layers = 1
-            text_config.layer_types = ["full_attention"]
-            text_config.full_attention_interval = 1
-
-        if is_draft_model and self.hf_config.architectures[0] == "Qwen3MoeForCausalLM":
-            self.hf_config.architectures[0] = "Qwen3MoeForCausalLMMTP"
-            self.hf_config.num_nextn_predict_layers = 1
-
-        if is_draft_model and self.hf_config.architectures[0] in [
-            "Qwen3_5ForConditionalGeneration",
-            "Qwen3_5MoeForConditionalGeneration",
-            "Qwen3_5ForCausalLM",
-            "Qwen3_5MoeForCausalLM",
-            "InternS2PreviewForConditionalGeneration",
-            "InternS2MobiusForConditionalGeneration",
-        ]:
-            if (
-                self.hf_config.architectures[0]
-                == "InternS2MobiusForConditionalGeneration"
-            ):
-                # The target owns 2,560 experts through four shared physical
-                # banks, while its bundled MTP layer is an ordinary Qwen3.5
-                # MoE layer with the checkpoint-declared smaller expert set.
-                self.hf_text_config.model_type = "qwen3_5_moe_text"
-                self.hf_text_config.num_experts = self.hf_text_config.mtp_num_experts
-                self.hf_text_config.num_experts_per_tok = (
-                    self.hf_text_config.mtp_num_experts_per_tok
-                )
-            self.hf_config.architectures[0] = "Qwen3_5ForCausalLMMTP"
-            self.hf_config.num_nextn_predict_layers = 1
-            self.hf_text_config.num_nextn_predict_layers = 1
-
-        if is_draft_model and self.hf_config.architectures[0] in (
-            "ExaoneMoEForCausalLM",
-            "ExaoneMoeForCausalLM",
-        ):
-            self.hf_config.architectures[0] = "ExaoneMoEForCausalLMMTP"
-            self.hf_config.num_nextn_predict_layers = 1
-
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Nemotron4ForConditionalGeneration"
-        ):
-            # Deep-copy: the target's ModelConfig may share this hf_config object.
-            self.hf_config = copy.deepcopy(self.hf_config)
-            self.hf_text_config = get_hf_text_config(self.hf_config)
-            self.hf_config.architectures[0] = "NemotronShortcutForCausalLMMTP"
-
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "NemotronH_Omni_Reasoning_V3"
-        ):
-            self.hf_config = self.hf_text_config
-            self.hf_config.architectures = ["NemotronHForCausalLMMTP"]
-            self.hf_config.num_nextn_predict_layers = 1
-
-        if is_draft_model and self.hf_config.architectures[0] in [
-            "NemotronHForCausalLM",
-            "NemotronHPuzzleForCausalLM",
-        ]:
-            self.hf_config.architectures[0] = "NemotronHForCausalLMMTP"
-            self.hf_config.num_nextn_predict_layers = 1
-
-        if is_draft_model and self.hf_config.architectures[0] == "HYV3ForCausalLM":
-            self.hf_config.architectures[0] = "HYV3ForCausalLMNextN"
-            self.hf_config.num_nextn_predict_layers = 1
-
-        if is_draft_model and self.hf_config.architectures[0] in (
-            "HYV4ForCausalLM",
-            "HYV4VLForConditionalGeneration",
-        ):
-            if self.speculative_algorithm == "DFLY":
-                self.hf_config.architectures[0] = "HYV4ForCausalLMDFly"
-            else:
-                self.hf_config.architectures[0] = "HYV4ForCausalLMNextN"
-                self.hf_config.num_nextn_predict_layers = 1
+        if not self.is_draft_model:
+            return
+        configure_draft_model(self)
 
     def _derive_hybrid_model(self):
         # Use self.context_len after it has been initialized to prevent using context_len which may be None.
@@ -1729,7 +1452,7 @@ class ModelConfig:
             self.hf_config.architectures, self.hf_text_config
         )
         # Drafts keep the listed rules: speculative workers size draft KV pools
-        # themselves, e.g. FROZEN_KV_MTP passes a single-pool dummy config.
+        # themselves.
         self.is_hybrid_swa = (
             is_hybrid_swa_model(self.hf_config.architectures, self.hf_text_config)
             and not (layer_types_only and self.is_draft_model)
@@ -2162,18 +1885,15 @@ class ModelConfig:
             ):
                 self.hc_hidden_size = self.hidden_size * hc_mult
         self.num_hidden_layers = self.hf_text_config.num_hidden_layers
-        # Partially looped models cache one attention layer per layer visit.
+        # A partial loop can share KV slots across steps.
         self.num_attention_layers = getattr(
             self.hf_text_config, "num_attention_layers", self.num_hidden_layers
         )
         if "LongcatFlashForCausalLM" in self.hf_config.architectures:
             self.num_attention_layers = self.num_hidden_layers * 2
-        if "IQuestLoopCoderForCausalLM" in self.hf_config.architectures:
-            loop_num = getattr(self.hf_text_config, "loop_num", 1)
-            self.num_attention_layers = int(self.num_hidden_layers * int(loop_num))
-        if "NanbeigeForCausalLM" in self.hf_config.architectures:
-            num_loops = getattr(self.hf_text_config, "num_loops", 1)
-            self.num_attention_layers = int(self.num_hidden_layers * int(num_loops))
+        loop_builder = get_full_stack_loop_builder(self.hf_config.architectures)
+        if loop_builder is not None:
+            self.num_attention_layers = loop_builder(self.hf_text_config).num_steps
         if "WhisperForConditionalGeneration" in self.hf_config.architectures:
             # Whisper has unique layer ID scheme:
             # - Encoder self-attention: 0 to encoder_layers-1 (no KV cache)
@@ -2657,6 +2377,7 @@ class ModelConfig:
         optimized_quantization_methods = [
             "fp8",
             "marlin",
+            "mistral5_mx",
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
@@ -3149,6 +2870,7 @@ multimodal_model_archs = [
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
     "Nemotron4ForConditionalGeneration",
+    "MistralLarge5ForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "PixtralForConditionalGeneration",
@@ -3225,6 +2947,7 @@ multimodal_piecewise_cuda_graph_supported_model_archs = [
 # generic multimodal rule disabled prefill CG for them despite the LM prefill
 # capturing cleanly.
 multimodal_breakable_cuda_graph_supported_model_archs = [
+    "MistralLarge5ForConditionalGeneration",
     "BailingMoeV3VLForConditionalGeneration",
     "MiniMaxM3SparseForConditionalGeneration",
     "Cohere2VisionForConditionalGeneration",

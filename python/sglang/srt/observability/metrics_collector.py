@@ -1815,6 +1815,16 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
         self.last_log_time = time.perf_counter()
 
+    def emit_graph_memory_usage(
+        self,
+        graph_memory_usage_gb: Mapping[str, float],
+    ) -> None:
+        for phase, memory_usage_gb in graph_memory_usage_gb.items():
+            self.graph_memory_usage_gb.labels(
+                **self.labels,
+                phase=phase,
+            ).set(memory_usage_gb)
+
     def emit_constants(
         self,
         max_total_num_tokens: int,
@@ -1836,11 +1846,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             self._log_gauge(self.max_total_num_tokens_swa, max_total_num_tokens_swa)
         self._log_gauge(self.weight_memory_usage_gb, weight_memory_usage_gb)
         self._log_gauge(self.kv_cache_memory_usage_gb, kv_cache_memory_usage_gb)
-        for phase, memory_usage_gb in graph_memory_usage_gb.items():
-            self.graph_memory_usage_gb.labels(
-                **self.labels,
-                phase=phase,
-            ).set(memory_usage_gb)
+        self.emit_graph_memory_usage(graph_memory_usage_gb)
         self._log_gauge(self.page_size, page_size)
         self._log_gauge(self.num_pages, num_pages)
         self._log_gauge(self.context_len, context_len)
@@ -2229,6 +2235,24 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             if adjusted_interval <= bound:
                 his._buckets[i].inc(num_new_tokens)
                 break
+
+    def observe_inter_token_latency_batch(
+        self,
+        labels: Dict[str, str],
+        total_interval: float,
+        bucket_counts: Dict[int, int],
+        histogram=None,
+    ):
+        """Batched Prometheus ITL update: 1 label lookup + 1 sum update + K bucket updates."""
+        his = (
+            histogram
+            if histogram is not None
+            else self.histogram_inter_token_latency.labels(**labels)
+        )
+        his._sum.inc(total_interval)
+        buckets = his._buckets
+        for bucket_idx, count in bucket_counts.items():
+            buckets[bucket_idx].inc(count)
 
     def observe_one_aborted_request(self, labels: Dict[str, str]):
         self.num_aborted_requests_total.labels(**labels).inc(1)
@@ -2669,6 +2693,25 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             labelnames=list(labels.keys()) + ["pool"],
         )
 
+        self.swa_dependency_miss_tokens = Counter(
+            name="sglang:swa_dependency_miss_tokens_total",
+            documentation="Prompt tokens a hybrid SWA model recomputed although "
+            "Full KV for them was cached: the match had Full KV up to the "
+            "branch point but no complete sliding window there, so prefill "
+            "resumed from the last position with one. Counted once per request "
+            "when its branch point enters the tree. Every TP rank reports the "
+            "same logical count; read one rank.",
+            labelnames=labels.keys(),
+        )
+
+        self.swa_interior_resume_points = Counter(
+            name="sglang:swa_interior_resume_points_total",
+            documentation="Interior SWA resume points published inside a "
+            "checkpointed span (SGLANG_SWA_RESUME_POINT_INTERVAL). Every TP "
+            "rank reports the same logical count; read one rank.",
+            labelnames=labels.keys(),
+        )
+
         self.backup_duration_seconds = Histogram(
             name="sglang:hicache_backup_duration_seconds",
             documentation="Time taken to back up KV cache from GPU to local "
@@ -2726,6 +2769,12 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_eviction_num_tokens(self, num_tokens: int) -> None:
         self.eviction_num_tokens.labels(**self.labels).inc(num_tokens)
+
+    def increment_swa_dependency_miss_tokens(self, num_tokens: int) -> None:
+        self.swa_dependency_miss_tokens.labels(**self.labels).inc(num_tokens)
+
+    def increment_swa_interior_resume_points(self, num_points: int) -> None:
+        self.swa_interior_resume_points.labels(**self.labels).inc(num_points)
 
     def increment_load_back_num_tokens(self, num_tokens: int, pool: str) -> None:
         self.load_back_num_tokens.labels(**self.labels, pool=pool).inc(num_tokens)
