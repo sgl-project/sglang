@@ -1399,6 +1399,24 @@ class Qwen4ExpPLELayer(nn.Module):
             )
             return F.silu(conv_output)
 
+        # Pack NPU prefill (EXTEND) and MIXED batches to reduce padding.
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.ple import (
+                packed_ple_conv,
+                should_pack_ple_conv,
+            )
+
+            if should_pack_ple_conv(batch, x.shape[0], self.short_conv_state_len):
+                return packed_ple_conv(
+                    x,
+                    self.conv1d.weight,
+                    self.short_conv_dilation,
+                    conv_state,
+                    batch,
+                    track=_ple_track_targets(forward_batch, batch),
+                    conv1d=_short_conv1d,
+                )
+
         if batch.use_decode_fast_path:
             # With tokens_per_seq=1 the padded/transpose path is x.unsqueeze(-1),
             # and each state boundary is a one-column shift; conv and SiLU stay native.
