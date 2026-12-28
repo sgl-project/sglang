@@ -36,11 +36,8 @@ def tensor_from_pointer(pointer, nbytes, shape, dtype, device, fmt):
         },
         storage,
     )
-    if (
-        torch.ops.npu.get_npu_format(tensor) != fmt
-        or torch_npu.get_storage_size(tensor) * tensor.element_size() != nbytes
-    ):
-        raise ValueError("NPU DWDP: incompatible physical weight layout")
+    if torch_npu.get_storage_size(tensor) * tensor.element_size() != nbytes:
+        raise ValueError("NPU DWDP: incompatible physical weight size")
     return tensor.view(torch.int32) if packed else tensor
 
 
