@@ -1275,6 +1275,9 @@ class Envs:
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(False)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
+    # Switch torch to expandable segments once engine init is done, so serve-time allocations
+    # do not fragment the reserve; memory allocated during engine init keeps ordinary segments.
+    SGLANG_ENABLE_ROCM_SERVING_EXPANDABLE_SEGMENTS = EnvBool(True)
     # Run the gfx950 TP4 quick all-reduce on the JIT build (quick_all_reduce_hip) instead of
     # sgl-kernel's; off by default, MiniMax-M3.1 turns it on at TP4 under INT4 or INT8.
     SGLANG_ROCM_QUICK_ALL_REDUCE_JIT = EnvBool(False)

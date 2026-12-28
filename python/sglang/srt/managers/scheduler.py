@@ -2577,6 +2577,12 @@ class Scheduler(
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
         triton_load_watch.mark_serving_started()
+        if _is_hip:
+            from sglang.srt.distributed.bootstrap_rocm import (
+                enable_serving_expandable_segments,
+            )
+
+            enable_serving_expandable_segments()
 
         if use_mlx():
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,

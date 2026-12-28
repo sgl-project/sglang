@@ -1,0 +1,97 @@
+"""ROCm: torch allocations made while serving go to expandable segments.
+
+Under burst load on ROCm, torch's caching allocator kept growing its reserve with
+ordinary segments until HIP could not allocate a hardware queue's scratch and the
+process aborted. Once engine init is done, the scheduler switches the allocator to
+expandable segments; a user's own expandable_segments setting and the kill switch
+are left alone, and nothing changes off HIP.
+"""
+
+import os
+import unittest
+from unittest.mock import MagicMock, patch
+
+import torch
+
+from sglang.srt.distributed.bootstrap_rocm import enable_serving_expandable_segments
+from sglang.srt.environ import envs
+from sglang.srt.managers import scheduler as scheduler_module
+from sglang.srt.utils import is_hip
+from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
+
+_ALLOC_CONF_ENVS = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+)
+
+
+def _expandable_segments_on() -> bool:
+    return "expandable_segments:True" in torch._C._accelerator_getAllocatorSettings()
+
+
+@unittest.skipUnless(is_hip(), "ROCm only")
+class TestRocmServingExpandableSegments(CustomTestCase):
+    def setUp(self):
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        self._env = patch.dict(os.environ)
+        self._env.start()
+        for name in _ALLOC_CONF_ENVS:
+            os.environ.pop(name, None)
+
+    def tearDown(self):
+        self._env.stop()
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        torch.cuda.empty_cache()
+
+    def test_new_allocations_land_in_expandable_segments(self):
+        enable_serving_expandable_segments()
+
+        self.assertTrue(_expandable_segments_on())
+        x = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+        segment = next(
+            s
+            for s in torch.cuda.memory_snapshot()
+            if s["address"] <= x.data_ptr() < s["address"] + s["total_size"]
+        )
+        self.assertTrue(segment["is_expandable"])
+
+    def test_user_expandable_segments_setting_wins(self):
+        os.environ["PYTORCH_HIP_ALLOC_CONF"] = "expandable_segments:False"
+
+        enable_serving_expandable_segments()
+
+        self.assertFalse(_expandable_segments_on())
+
+    def test_switch_off_keeps_ordinary_segments(self):
+        with envs.SGLANG_ENABLE_ROCM_SERVING_EXPANDABLE_SEGMENTS.override(False):
+            enable_serving_expandable_segments()
+
+        self.assertFalse(_expandable_segments_on())
+
+    def _run_event_loop_until_dispatch(self, *, is_hip_platform: bool):
+        with (
+            patch.object(scheduler_module, "_is_hip", is_hip_platform),
+            patch.object(scheduler_module, "triton_load_watch"),
+            patch.object(scheduler_module, "use_mlx", return_value=True),
+            patch.object(scheduler_module, "dispatch_event_loop") as dispatch,
+        ):
+            scheduler_module.Scheduler.run_event_loop(MagicMock())
+        dispatch.assert_called_once()
+
+    def test_event_loop_switches_on_hip(self):
+        self._run_event_loop_until_dispatch(is_hip_platform=True)
+
+        self.assertTrue(_expandable_segments_on())
+
+    def test_event_loop_leaves_allocator_alone_off_hip(self):
+        self._run_event_loop_until_dispatch(is_hip_platform=False)
+
+        self.assertFalse(_expandable_segments_on())
+
+
+if __name__ == "__main__":
+    unittest.main()
