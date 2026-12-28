@@ -20,7 +20,6 @@ KERNELS = {
     )
     for k, name, block in (
         (4096, "m3l_fx_o16", 1024),
-        (3072, "m3l_fx_k3072", 768),
         (1536, "m3l_fx_k1536", 768),
     )
     for t in (1, 2, 4)
@@ -30,7 +29,6 @@ SHAPES = {
     (4096, 4096): ((16, 1), (32, 2), (64, 4)),
     (2048, 4096): ((32, 1), (64, 2), (144, 4)),
     (4096, 1536): ((16, 1), (32, 2), (69, 4)),
-    (4096, 3072): ((16, 1), (32, 2), (64, 4)),
     (6144, 4096): ((16, 2), (48, 4)),
 }
 SHAPES_TWO_STEP = {
@@ -143,74 +141,6 @@ SHAPES_TWO_STEP = {
         (193, 255, "p32h"),
         (256, 256, "hb_e2"),
     ),
-    (4096, 3072): (
-        (129, 150, "hq_e4RQDVP"),
-        (152, 173, "hq_e4RQDVP"),
-        (175, 175, "hq_e4RQDVP"),
-        (177, 177, "hq_e4RQDVP"),
-        (180, 180, "hq_e4RQDVP"),
-        (184, 185, "hq_e4RQDVP"),
-        (188, 189, "hq_e4RQDVP"),
-        (192, 199, "hq_e4RQDVP"),
-        (200, 200, "hq_e4RQDV"),
-        (201, 201, "hq_e4RQDVP"),
-        (203, 203, "hq_e4RQDVP"),
-        (208, 209, "hq_e4RQDVP"),
-        (211, 211, "hq_e4RQDV"),
-        (214, 214, "hq_e4RQDVP"),
-        (216, 216, "hq_e4RQDVP"),
-        (217, 217, "hq_e4RQDV"),
-        (219, 220, "hq_e4RQDVP"),
-        (253, 253, "hq_e4RQDVP"),
-        (72, 73, "hq_e5QDV"),
-        (75, 76, "hq_e5QDV"),
-        (80, 81, "hq_e5QDV"),
-        (89, 90, "hq_e5QDV"),
-        (97, 98, "hq_e5QDV"),
-        (102, 102, "hq_e5QDV"),
-        (104, 105, "hq_e5QDV"),
-        (107, 109, "hq_e5QDV"),
-        (111, 114, "hq_e5QDV"),
-        (118, 118, "hq_e5QDV"),
-        (120, 122, "hq_e5QDV"),
-        (124, 125, "hq_e5QDV"),
-        (174, 174, "hq_e4RQDV"),
-        (176, 176, "hq_e4RQDV"),
-        (178, 178, "hq_e4RQDV"),
-        (181, 183, "hq_e4RQDV"),
-        (186, 187, "hq_e4RQDV"),
-        (190, 191, "hq_e4RQDV"),
-        (204, 207, "hq_e4RQDV"),
-        (210, 210, "hq_e4RQDV"),
-        (212, 213, "hq_e4RQDV"),
-        (215, 215, "hq_e4RQDV"),
-        (218, 218, "hq_e4RQDV"),
-        (221, 224, "hq_e4RQDV"),
-        (226, 245, "hq_e4RQDV"),
-        (247, 249, "hq_e4RQDV"),
-        (251, 252, "hq_e4RQDV"),
-        (254, 255, "hq_e4RQDV"),
-        (65, 71, "hq_e3QD"),
-        (74, 74, "hq_e3QD"),
-        (77, 79, "hq_e3QD"),
-        (82, 88, "hq_e3QD"),
-        (91, 96, "hq_e3QD"),
-        (99, 101, "hq_e3QD"),
-        (103, 103, "hq_e3QD"),
-        (106, 106, "hq_e3QD"),
-        (110, 110, "hq_e3QD"),
-        (115, 117, "hq_e3QD"),
-        (119, 119, "hq_e3QD"),
-        (123, 123, "hq_e3QD"),
-        (126, 128, "hq_e3QD"),
-        (246, 246, "hq_e3RQD"),
-        (250, 250, "hq_e3RQD"),
-        (256, 256, "hq_e3RQD"),
-        (65, 128, "p32hq4"),
-        (129, 191, "p32h2q4"),
-        (192, 192, "hb_e2"),
-        (193, 255, "p32h2q4"),
-    ),
     (6144, 4096): (
         (95, 95, "hq_e4QDVP"),
         (97, 97, "hq_e4RQDVP"),
@@ -262,8 +192,8 @@ _TWO_STEP_GEMM = {
 }
 Tile = collections.namedtuple(
     "Tile",
-    "min_m max_m co block_n threads d quant_in_kernel per_m symbol block_m packed qz any_scale",
-    defaults=(None, 16, False, None, False),
+    "min_m max_m co block_n threads d quant_in_kernel per_m symbol block_m packed qz",
+    defaults=(None, 16, False, None),
 )
 SHAPES_TILED = {
     (7168, 2048): (
@@ -426,47 +356,16 @@ SHAPES_TILED = {
     ),
 }
 SHAPES_TILED_QUANTIZED = {
-    (2112, 7168): (
-        Tile(1, 4, "n2112_k7168_m16", 16, 576, 2, False, True),
-        Tile(5, 8, "n2112_k7168_m16", 16, 640, 2, False, True),
-    )
-    + SHAPES_TILED[2112, 7168][2:5]
-    + (
-        Tile(
-            65,
-            144,
-            "n2112_k7168_m144_xcm",
-            64,
-            256,
-            0,
-            False,
-            False,
-            "fmu_dsr1_a_x16k2c",
-            16,
-        ),
-        Tile(
-            145,
-            256,
-            "n2112_k7168_m256_xcm",
-            64,
-            256,
-            0,
-            False,
-            False,
-            "fmu_dsr1_a_x64k4c",
-            32,
-        ),
-    ),
     (4096, 256): (
-        Tile(1, 4, "glm_shexp_dn_k256", 16, 192, 2, False, True, any_scale=True),
-        Tile(5, 8, "glm_shexp_dn_k256", 16, 256, 2, False, True, any_scale=True),
-        Tile(9, 64, "glm_shexp_dn_k256", 16, 384, 2, False, False, any_scale=True),
+        Tile(1, 4, "glm_shexp_dn_k256", 16, 192, 2, False, True),
+        Tile(5, 8, "glm_shexp_dn_k256", 16, 256, 2, False, True),
+        Tile(9, 64, "glm_shexp_dn_k256", 16, 384, 2, False, False),
     ),
     (4096, 512): (
-        Tile(1, 4, "glm_shexp_dn_k512", 16, 320, 2, False, True, any_scale=True),
-        Tile(5, 8, "glm_shexp_dn_k512", 16, 384, 2, False, True, any_scale=True),
-        Tile(9, 48, "glm_shexp_dn_k512", 16, 512, 2, False, False, any_scale=True),
-        Tile(49, 64, "glm_shexp_dn_k512_m64", 16, 256, 1, False, False, any_scale=True),
+        Tile(1, 4, "glm_shexp_dn_k512", 16, 320, 2, False, True),
+        Tile(5, 8, "glm_shexp_dn_k512", 16, 384, 2, False, True),
+        Tile(9, 48, "glm_shexp_dn_k512", 16, 512, 2, False, False),
+        Tile(49, 64, "glm_shexp_dn_k512_m64", 16, 256, 1, False, False),
     ),
 }
 _mods = {}
@@ -684,7 +583,6 @@ def try_prebuilt(x, WQ, w_scale, x_scale=None):
             or (
                 x_scale.dtype == torch.float32
                 and x_scale.shape == (M, K // 128)
-                and (tile.any_scale or x_scale.stride() == (1, M))
                 and x_scale.device == x.device
             )
         )
