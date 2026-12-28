@@ -22,13 +22,12 @@ import logging
 import math
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Union
 
 import torch
 import torch.distributed as dist
 
 from sglang.srt.beam_search.trie_output_head import configure_model_trie_output_heads
-from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
     LoadConfig,
@@ -51,6 +50,7 @@ from sglang.srt.configs.model_execution import (
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
+from sglang.srt.distributed.communication_op import all_reduce_launch_ranks
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
@@ -115,7 +115,6 @@ from sglang.srt.kernel_plugins.amd.binding import (
 )
 from sglang.srt.kernel_plugins.nvidia.binding import (
     install_megakernel,
-    megakernel_state,
 )
 from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager, context_tuple
@@ -154,7 +153,9 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv_cache_configurator import (
-    KVCacheConfigurator,
+    KVCacheConfigResult,
+    hybrid_swa_token_capacity,
+    logical_token_capacity,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
 from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
@@ -197,10 +198,6 @@ from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     resolve_elastic_cuda_graph_config,
     sync_elastic_cuda_graph_config,
     validate_elastic_cuda_graph_recapture,
-)
-from sglang.srt.model_executor.model_runner_components.kv_pool_runtime import (
-    compute_post_capture_kv_resize,
-    is_post_capture_kv_active,
 )
 from sglang.srt.model_executor.model_runner_components.layer_setup import (
     AttentionAndMoeLayers,
@@ -312,6 +309,9 @@ from sglang.srt.utils.nvtx_pytorch_hooks import PytHooks
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.post_capture_kv_resize import PostCaptureKVResize
+
 _is_npu = is_npu()
 
 if _is_npu:
@@ -366,15 +366,6 @@ def _prefill_cuda_graph_allows_pooled_positions(
     )
 
 
-def _all_ranks(values: list[int], *, op: dist.ReduceOp) -> list[int]:
-    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
-    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
-        return list(values)
-    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
-    dist.all_reduce(reduced, op=op, group=get_parallel().world_group.cpu_group)
-    return reduced.tolist()
-
-
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -426,6 +417,8 @@ class ModelRunner:
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
     decode_cuda_graph_runner: Optional[BaseRunner] = None
     elastic_graph_recapture_hook: Optional[Callable[[], None]] = None
+    kv_loc_space_scale: int = 1
+    modelslim_cache_layout: Optional[Any] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -524,7 +517,7 @@ class ModelRunner:
         self.decode_graph_runner_cls = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
-        # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
+        # Set with req_to_token_pool by bind_memory_pool; a draft runner's is the
         # target's.
         self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -594,7 +587,7 @@ class ModelRunner:
             raise
 
         # Get available memory before model loading.
-        # Stored for later use by alloc_memory_pool().
+        # Stored for later use by allocate_runner_memory_pool().
         self.init_torch_distributed()
 
         self._announce_recover_join_width()
@@ -836,73 +829,6 @@ class ModelRunner:
     def init_sampling_pipeline(self):
         self.sampling_pipeline = SamplingPipeline(
             sampler=self.sampler, watermark=self.watermark
-        )
-
-    def init_kv_cache_configurator(
-        self, draft_parallel_layout: DraftParallelLayout | None = None
-    ):
-        if _is_npu and not self.is_draft_worker:
-            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
-                configure_arch35_prefill_capacity,
-            )
-
-            configure_arch35_prefill_capacity(
-                self.model,
-                model_type=self.model_config.hf_text_config.model_type,
-                eager_prefill=(
-                    self.server_args.disable_prefill_cuda_graph
-                    and self.spec_algorithm.is_none()
-                    and not self.server_args.enable_two_batch_overlap
-                    and not get_exec().moe.is_ep_offset_joiner
-                ),
-            )
-
-        # The replica count that shares this KV budget is the deployment's, not
-        # the one a draft scope reports; the pool is allocated outside any scope,
-        # so the PP width comes from the runner's own group.
-        own_state = megakernel_state(self.model)
-        self.kv_cache_configurator = KVCacheConfigurator(
-            device=self.device,
-            gpu_id=self.gpu_id,
-            attn_dp_size=get_parallel().attn_dp_size,
-            pp_size=self.pp_group.world_size,
-            pp_group=self.pp_group,
-            model=self.model,
-            model_config=self.model_config,
-            server_args=self.server_args,
-            kv_cache_dtype=self.kv_cache_dtype,
-            kv_cache_dtype_str=self.kv_cache_dtype_str,
-            model_dtype=self.dtype,
-            page_size=self.page_size,
-            sliding_window_size=self.sliding_window_size,
-            spec_algorithm=self.spec_algorithm,
-            is_draft_worker=self.is_draft_worker,
-            post_capture_kv_active=is_post_capture_kv_active(
-                server_args=self.server_args,
-                is_draft_worker=self.is_draft_worker,
-                spec_algorithm=self.spec_algorithm,
-                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            ),
-            spec_aux_config=self.spec_aux_config,
-            draft_parallel_layout=draft_parallel_layout,
-            is_hybrid_swa=self.is_hybrid_swa,
-            is_hybrid_swa_compress=self.is_hybrid_swa_compress,
-            use_mla_backend=self.use_mla_backend,
-            layer_info=self.layer_info,
-            forward_stream=self.forward_stream,
-            req_to_token_pool=self.req_to_token_pool,
-            sampling_params_pool=self.sampling_params_pool,
-            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            token_to_kv_pool=self.token_to_kv_pool,
-            memory_pool_config=self.memory_pool_config,
-            draft_model_idx=self.draft_model_idx,
-            extra_mamba_cache_bytes_per_req=(
-                0 if own_state is None else own_state.state_bytes_per_slot
-            ),
-            extra_mamba_cache_bytes_per_request_row=(
-                0 if own_state is None else own_state.state_bytes_per_request_row
-            ),
-            allocate_intermediate_ssm=own_state is None or own_state.keeps_draft_ssm,
         )
 
     def init_mindspore_runner(self):
@@ -1242,32 +1168,7 @@ class ModelRunner:
         """
         return self.max_decode_logits_rows()
 
-    def alloc_memory_pool(
-        self,
-        memory_pool_config: Optional[MemoryPoolConfig] = None,
-        *,
-        draft_parallel_layout: DraftParallelLayout | None = None,
-    ):
-        """Allocate KV cache memory pools only (no backends or cuda graphs)."""
-        if memory_pool_config is not None:
-            self.memory_pool_config = memory_pool_config
-
-        self.init_kv_cache_configurator(draft_parallel_layout)
-        expert_slots = None
-        if get_exec().moe.enable_paged_experts and (
-            get_exec().moe.paged_experts_num_resident in (None, "auto")
-        ):
-            # --paged-experts-num-resident auto: the KV cache first, then the expert slots.
-            from sglang.srt.layers.moe.paged_experts.sizing import ExpertSlotSizing
-
-            expert_slots = ExpertSlotSizing.for_model(
-                self.model, self.kv_cache_configurator, self.pre_model_load_memory
-            )
-        result = self.kv_cache_configurator.configure(
-            pre_model_load_memory=self.pre_model_load_memory
-        )
-        if expert_slots is not None:
-            expert_slots.size(result.max_total_num_tokens)
+    def bind_memory_pool(self, result: KVCacheConfigResult) -> None:
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
         self.req_to_token_pool = result.req_to_token_pool
@@ -1276,6 +1177,8 @@ class ModelRunner:
         self.fused_sparse_kv_manager = None
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
+        self.kv_loc_space_scale = result.loc_space_scale
+        self.modelslim_cache_layout = result.modelslim_cache_layout
         if self.is_hybrid_swa:
             self.full_max_total_num_tokens = result.full_max_total_num_tokens
             self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
@@ -1283,7 +1186,7 @@ class ModelRunner:
         self._init_post_memory_pool_components()
 
     def _init_post_memory_pool_components(self):
-        """Post-pool component wiring, split out of alloc_memory_pool so forks
+        """Post-pool component wiring, split out of bind_memory_pool so forks
         that build bespoke memory pools can reuse it after allocating them."""
         self.init_runner_ids()
 
@@ -1374,7 +1277,7 @@ class ModelRunner:
                 return
         # A rank that skips a probe the others replay would leave them waiting
         # in its collectives; replay a shape only where every rank can.
-        (can_run,) = _all_ranks(
+        (can_run,) = all_reduce_launch_ranks(
             [runner.can_run_graph(forward_batch)], op=dist.ReduceOp.MIN
         )
         if not can_run:
@@ -1407,8 +1310,7 @@ class ModelRunner:
                 size,
             )
 
-    def post_capture_resize_kv_pool(self, *, draft_runners=()):
-        resize = compute_post_capture_kv_resize(self, draft_runners=draft_runners)
+    def apply_post_capture_kv_resize(self, resize: PostCaptureKVResize) -> None:
         self.max_total_num_tokens = resize.max_total_num_tokens
         if self.is_hybrid_swa:
             self.full_max_total_num_tokens = resize.full_max_total_num_tokens
@@ -1980,8 +1882,10 @@ class ModelRunner:
     def logical_max_total_num_tokens(self):
         """Request-token capacity in logical tokens, not per-rank DCP rows."""
         return self.req_to_token_pool.schedulable_token_capacity(
-            self.kv_cache_configurator.logical_token_capacity(
-                max_total_num_tokens=self.max_total_num_tokens
+            logical_token_capacity(
+                max_total_num_tokens=self.max_total_num_tokens,
+                is_hybrid_swa=self.is_hybrid_swa,
+                loc_space_scale=self.kv_loc_space_scale,
             )
         )
 
@@ -1996,7 +1900,7 @@ class ModelRunner:
     def effective_max_total_num_tokens(self):
         """Return the max token pool size considering hybrid swa settings."""
         if self.is_hybrid_swa:
-            capacity = self.kv_cache_configurator.hybrid_swa_token_capacity(
+            capacity = hybrid_swa_token_capacity(
                 allocator=self.token_to_kv_pool_allocator,
                 full_capacity=self.full_max_total_num_tokens,
                 swa_capacity=self.swa_max_total_num_tokens,

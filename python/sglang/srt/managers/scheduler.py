@@ -415,7 +415,6 @@ from sglang.srt.managers.utils import (
     make_abort_req,
     validate_input_length,
 )
-from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
@@ -426,13 +425,25 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
     record_forward_writes,
 )
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    KVCacheConfigurator,
+    allocate_target_memory_pool,
+)
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.post_capture_kv_resize import finalize_post_capture_kv
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import prefill_alignment
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
     lender_hbm_segment_size,
+)
+from sglang.srt.mem_cache.tree_cache_builder import (
+    agree_on_stage_request_capacity,
+    build_tree_cache,
+    prepare_hicache_staging,
+    register_cpu_retraction_draft_pools,
+    resolve_decode_retraction_backup,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
@@ -775,83 +786,7 @@ class Scheduler(
         self.maybe_init_hccl_dp_prewarm()
 
         # Init cache and memory pool
-        self.init_kv_event_lora_names()
-        result = kv_cache_builder.build_kv_cache(
-            server_args=self.server_args,
-            model_config=self.model_config,
-            tp_worker=self.tp_worker,
-            page_size=self.page_size,
-            spec_algorithm=self.spec_algorithm,
-            enable_metrics=get_observability().enable_metrics,
-            enable_kv_cache_events=bool(
-                get_observability().kv_events_config
-                and get_parallel().pp_rank == 0
-                and get_parallel().attn_tp_rank == 0
-                and get_parallel().attn_cp_rank == 0
-            ),
-            dynamo_kv_event_format=uses_dynamo_format(
-                get_observability().kv_events_config
-            ),
-            kv_event_lora_names=self.kv_event_lora_names,
-            enable_hierarchical_cache=self.enable_hierarchical_cache,
-            hicache_draft_plan=(
-                self.draft_worker.hicache_draft_plan
-                if self.draft_worker is not None
-                else None
-            ),
-            draft_window_reaches=(
-                self.draft_worker.draft_window_reaches
-                if self.draft_worker is not None
-                else None
-            ),
-        )
-        self.is_hybrid_swa = result.is_hybrid_swa
-        self.is_hybrid_ssm = result.is_hybrid_ssm
-        self.sliding_window_size = result.sliding_window_size
-        self.full_tokens_per_layer = result.full_tokens_per_layer
-        self.swa_tokens_per_layer = result.swa_tokens_per_layer
-        self.req_to_token_pool = result.req_to_token_pool
-        self.sampling_params_pool = result.sampling_params_pool
-        self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
-        self.logical_page_size = self.page_size
-        if is_cp_sharded_padded():
-            self.logical_page_size *= get_cp_strategy().cp_size
-        self.kv_shard_widening = page_interleave_shard_size(
-            self.token_to_kv_pool_allocator
-        )
-        self.disable_radix_cache = result.disable_radix_cache
-        self.tree_cache = result.tree_cache
-        self.mm_prefix_page_size = self._mm_cache_proof_page_size()
-        if self.enable_hierarchical_cache:
-            cache_controller = self.tree_cache.cache_controller
-            if cache_controller is not None:
-                cache_controller.load_fence_stream = (
-                    self.tp_worker.model_runner.forward_stream
-                )
-                cache_controller.write_fence_stream = (
-                    self.tp_worker.model_runner.forward_stream
-                )
-                # Overlap only: under PP a Mamba no_buffer state copy can still
-                # write a freed slot on the current stream.
-                cache_controller.forward_on_fence_stream = (
-                    get_schedule().launches_before_result
-                )
-        self.maybe_init_retraction_backup_fence()
-        self.emit_metrics_constants()
-
-        if (c := self.tp_worker.model_runner.canary_manager) is not None:
-            c.attach_radix_cache(self.tree_cache)
-
-        self.init_hisparse_coordinator()
-
-        # Prefill read-done lets the schedule stream run ahead of the forward that
-        # writes a stashed chunk. The cache controller's fence streams above order
-        # its copies behind that forward; the decode offload controller has none.
-        self.tp_worker.model_runner.kv_offload_fenced_on_forward_stream = (
-            self.enable_hierarchical_cache
-            and self.tree_cache.cache_controller is not None
-            and not decode_offloads_kvcache()
-        )
+        self.init_tree_cache()
 
         # Init running status
         self.init_running_status()
@@ -1379,32 +1314,15 @@ class Scheduler(
         else:
             self.external_corpus_manager = None
 
-    def init_target_memory_pool(self):
-        """Allocate target KV cache pools if they have not been allocated yet."""
-        if (
-            self.tp_worker.model_runner.memory_pool_config is not None
-            and self.tp_worker.model_runner.req_to_token_pool is not None
-            and self.tp_worker.model_runner.token_to_kv_pool_allocator is not None
-        ):
-            return
-        preloaded_weights_bytes = self.tp_worker.preloaded_weights_bytes
-        if self.draft_worker is not None:
-            preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
-        self.tp_worker.model_runner.account_preloaded_weights(preloaded_weights_bytes)
-        self.tp_worker.alloc_memory_pool(
-            draft_parallel_layout=(
-                self.draft_worker.draft_parallel_layout
-                if self.draft_worker is not None
-                else None
-            )
-        )
-
-    def init_memory_pools(self):
+    def init_memory_pools(self) -> Optional[KVCacheConfigurator]:
         """Allocate KV cache pools for target and draft workers."""
-        self.init_target_memory_pool()
+        post_capture_configurator = allocate_target_memory_pool(
+            tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
+        )
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
-        kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
+        resolve_decode_retraction_backup(tp_worker=self.tp_worker)
         if self.draft_worker is not None:
             pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
             self.draft_worker.alloc_memory_pool(
@@ -1415,13 +1333,124 @@ class Scheduler(
             )
             self.draft_worker.init_hicache_draft_plan()
             draft_kv_ring = self.draft_worker.draft_kv_ring
-            kv_cache_builder.register_cpu_retraction_draft_pools(
+            register_cpu_retraction_draft_pools(
                 allocator=allocator,
                 draft_runners=self.draft_worker.draft_model_runners(),
                 exclude_pools=(
                     (draft_kv_ring.pool,) if draft_kv_ring is not None else ()
                 ),
             )
+        return post_capture_configurator
+
+    def init_tree_cache(self) -> None:
+        self.init_kv_event_lora_names()
+        result = build_tree_cache(
+            server_args=self.server_args,
+            model_config=self.model_config,
+            tp_worker=self.tp_worker,
+            page_size=self.page_size,
+            spec_algorithm=self.spec_algorithm,
+            enable_metrics=get_observability().enable_metrics,
+            enable_kv_cache_events=bool(
+                get_observability().kv_events_config
+                and get_parallel().pp_rank == 0
+                and get_parallel().attn_tp_rank == 0
+                and get_parallel().attn_cp_rank == 0
+            ),
+            dynamo_kv_event_format=uses_dynamo_format(
+                get_observability().kv_events_config
+            ),
+            kv_event_lora_names=self.kv_event_lora_names,
+            enable_hierarchical_cache=self.enable_hierarchical_cache,
+            hicache_draft_plan=(
+                self.draft_worker.hicache_draft_plan
+                if self.draft_worker is not None
+                else None
+            ),
+            draft_window_reaches=(
+                self.draft_worker.draft_window_reaches
+                if self.draft_worker is not None
+                else None
+            ),
+        )
+        self.is_hybrid_swa = result.is_hybrid_swa
+        self.is_hybrid_ssm = result.is_hybrid_ssm
+        self.sliding_window_size = result.sliding_window_size
+        self.full_tokens_per_layer = result.full_tokens_per_layer
+        self.swa_tokens_per_layer = result.swa_tokens_per_layer
+        self.req_to_token_pool = result.req_to_token_pool
+        self.sampling_params_pool = result.sampling_params_pool
+        self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
+        self.logical_page_size = self.page_size
+        if is_cp_sharded_padded():
+            self.logical_page_size *= get_cp_strategy().cp_size
+        self.kv_shard_widening = page_interleave_shard_size(
+            self.token_to_kv_pool_allocator
+        )
+        self.disable_radix_cache = result.disable_radix_cache
+        self.tree_cache = result.tree_cache
+        self.mm_prefix_page_size = self._mm_cache_proof_page_size()
+        if self.enable_hierarchical_cache:
+            cache_controller = self.tree_cache.cache_controller
+            if cache_controller is not None:
+                cache_controller.load_fence_stream = (
+                    self.tp_worker.model_runner.forward_stream
+                )
+                cache_controller.write_fence_stream = (
+                    self.tp_worker.model_runner.forward_stream
+                )
+                # Overlap only: under PP a Mamba no_buffer state copy can still
+                # write a freed slot on the current stream.
+                cache_controller.forward_on_fence_stream = (
+                    get_schedule().launches_before_result
+                )
+        self.maybe_init_retraction_backup_fence()
+        self.emit_metrics_constants()
+
+        if (c := self.tp_worker.model_runner.canary_manager) is not None:
+            c.attach_radix_cache(self.tree_cache)
+
+        self.init_hisparse_coordinator()
+
+        # Prefill read-done lets the schedule stream run ahead of the forward that
+        # writes a stashed chunk. The cache controller's fence streams above order
+        # its copies behind that forward; the decode offload controller has none.
+        self.tp_worker.model_runner.kv_offload_fenced_on_forward_stream = (
+            self.enable_hierarchical_cache
+            and self.tree_cache.cache_controller is not None
+            and not decode_offloads_kvcache()
+        )
+
+    def finalize_post_capture(
+        self, post_capture_configurator: Optional[KVCacheConfigurator]
+    ) -> None:
+        model_runner = self.tp_worker.model_runner
+        if model_runner.token_to_kv_pool.post_capture_active:
+            prepare_hicache_staging(
+                tp_worker=self.tp_worker,
+                draft_plan=(
+                    self.draft_worker.hicache_draft_plan
+                    if self.draft_worker is not None
+                    else None
+                ),
+            )
+        self.init_streams(model_runner)
+        device_module = torch.get_device_module(model_runner.device)
+        # Warm up on the forward stream so the allocations stay reusable.
+        with device_module.stream(self.forward_stream):
+            prewarm_graph_pool_borrow()
+            if self.draft_worker is None:
+                model_runner.prewarm_sampling()
+            else:
+                self.draft_worker.prewarm_sampling()
+            if model_runner.token_to_kv_pool.post_capture_active:
+                measure_post_capture_transient(self)
+        self.kv_cache_allocation_time += finalize_post_capture_kv(
+            tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
+            post_capture_configurator=post_capture_configurator,
+        )
+        agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
@@ -1487,8 +1516,10 @@ class Scheduler(
         self.maybe_init_draft_worker()
 
         # Prepare KV cache pools for all workers
+        # Before KV sizing, whose free-memory reading must exclude the staging.
+        self.maybe_init_pp_copy_engine()
         tic = time.perf_counter()
-        self.init_memory_pools()
+        post_capture_configurator = self.init_memory_pools()
         self.kv_cache_allocation_time = time.perf_counter() - tic
         if self.enable_unified_memory:
             # The first compaction move must not happen while serving with a
@@ -1500,37 +1531,7 @@ class Scheduler(
         self.init_all_cuda_graphs()
 
         model_runner = self.tp_worker.model_runner
-        if model_runner.token_to_kv_pool.post_capture_active:
-            kv_cache_builder.prepare_hicache_staging(
-                tp_worker=self.tp_worker,
-                draft_plan=(
-                    self.draft_worker.hicache_draft_plan
-                    if self.draft_worker is not None
-                    else None
-                ),
-            )
-        self.init_streams(model_runner)
-        device_module = torch.get_device_module(model_runner.device)
-        # Warm up on the forward stream so the allocations stay reusable.
-        with device_module.stream(self.forward_stream):
-            prewarm_graph_pool_borrow()
-            if self.draft_worker is None:
-                model_runner.prewarm_sampling()
-            else:
-                self.draft_worker.prewarm_sampling()
-            if model_runner.token_to_kv_pool.post_capture_active:
-                measure_post_capture_transient(self)
-        if model_runner.token_to_kv_pool.post_capture_active:
-            tic = time.perf_counter()
-            model_runner.post_capture_resize_kv_pool(
-                draft_runners=(
-                    self.draft_worker.draft_model_runners()
-                    if self.draft_worker is not None
-                    else ()
-                )
-            )
-            self.kv_cache_allocation_time += time.perf_counter() - tic
-        kv_cache_builder.agree_on_stage_request_capacity(tp_worker=self.tp_worker)
+        self.finalize_post_capture(post_capture_configurator)
 
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.finalize_startup_weight_load()
