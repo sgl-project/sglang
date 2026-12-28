@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::super::RenderError;
 
-pub(in crate::render) fn is_parser(parser: &str) -> bool {
+pub(super) fn is_parser(parser: &str) -> bool {
     parser.eq_ignore_ascii_case("hunyuan")
 }
 
@@ -16,7 +16,7 @@ pub(in crate::render) fn matches_template(source: &str) -> bool {
         .all(|marker| source.contains(marker))
 }
 
-pub(in crate::render) fn apply(
+pub(super) fn apply(
     effort: &mut Option<Value>,
     kwargs: &mut HashMap<String, Value>,
 ) -> Result<(), RenderError> {
@@ -48,85 +48,57 @@ pub(in crate::render) fn apply(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
 
-    use crate::render::{
-        ChatFormatter, ChatFormatterOptions, TemplateError, select_chat_formatter,
-    };
-
-    struct TempCheckpoint(PathBuf);
-
-    impl TempCheckpoint {
-        fn new(chat_template: &str) -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("sglang-hunyuan-test-{}-{seq}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("config.json"), "{}").unwrap();
-            std::fs::write(
-                dir.join("tokenizer_config.json"),
-                json!({"chat_template": chat_template}).to_string(),
-            )
-            .unwrap();
-            Self(dir)
-        }
-
-        fn formatter(&self, parser: Option<&str>) -> ChatFormatter {
-            select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: self.0.to_string_lossy().into_owned(),
-                reasoning_parser: parser.map(str::to_owned),
-                ..Default::default()
-            })
-            .0
-            .unwrap()
-        }
-    }
-
-    impl Drop for TempCheckpoint {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::render::{ChatFormatter, TemplateError};
 
     #[test]
     fn hunyuan_effort_precedence_null_defaults_and_pretokenized_validation() {
-        let dir = TempCheckpoint::new(
-            "{% set reasoning_mode_token = 'no_think' %}{{ reasoning_effort }}",
-        );
-        let fmt = dir.formatter(Some("hunyuan"));
+        let mut fmt = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{% set reasoning_mode_token = 'no_think' %}{{ reasoning_effort }}"
+        }))
+        .unwrap();
+        if let ChatFormatter::HuggingFace { model_hooks, .. } = &mut fmt {
+            model_hooks.configure_template_parser(Some("hunyuan"));
+        }
         let empty = HashMap::new();
         let defaults = HashMap::from([("reasoning_effort".into(), json!("none"))]);
 
-        // `enable_thinking: false` maps to `"no_think"` while falsy `0` stays `"high"`,
-        // top-level effort beats kwargs, and `kwargs.reasoning_effort: null` blocks defaults.
+        let req = |extra: serde_json::Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "red"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
         for (body, defs, want) in [
             (
-                json!({"messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"enable_thinking": false}}),
+                req(json!({"chat_template_kwargs": {"enable_thinking": false}})),
                 &empty,
                 "no_think",
             ),
             (
-                json!({"messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"enable_thinking": 0}}),
+                req(json!({"chat_template_kwargs": {"enable_thinking": 0}})),
                 &empty,
                 "high",
             ),
             (
-                json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "medium", "chat_template_kwargs": {"reasoning_effort": "ultra"}}),
+                req(
+                    json!({"reasoning_effort": "medium", "chat_template_kwargs": {"reasoning_effort": "ultra"}}),
+                ),
                 &empty,
                 "high",
             ),
             (
-                json!({"messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"reasoning_effort": null}}),
+                req(json!({"chat_template_kwargs": {"reasoning_effort": null}})),
                 &defaults,
                 "high",
             ),
             (
-                json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "none", "chat_template_kwargs": {"reasoning_effort": null}}),
+                req(
+                    json!({"reasoning_effort": "none", "chat_template_kwargs": {"reasoning_effort": null}}),
+                ),
                 &defaults,
                 "no_think",
             ),
@@ -138,11 +110,18 @@ mod tests {
             );
         }
 
-        // Pretokenized validation enforces Hunyuan effort errors.
+        // Pretokenized validation accepts valid `low` (render-only decline) and rejects `ultra`.
+        ChatFormatter::validate_pretokenized_chat(
+            Some(&fmt),
+            &req(json!({"reasoning_effort": "low", "input_ids": [1, 2]})),
+            None,
+            &empty,
+        )
+        .unwrap();
         assert!(matches!(
             ChatFormatter::validate_pretokenized_chat(
                 Some(&fmt),
-                &json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "ultra", "input_ids": [1, 2]}),
+                &req(json!({"reasoning_effort": "ultra", "input_ids": [1, 2]})),
                 None,
                 &empty,
             ),

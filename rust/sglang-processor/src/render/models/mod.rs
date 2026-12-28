@@ -3,11 +3,11 @@
 mod beam;
 mod deepseek_v4;
 mod glm53;
-pub(super) mod hunyuan;
+mod hunyuan;
 mod kimi_k25;
 mod kimi_k3;
 mod minimax_m3;
-pub(super) mod nemotron;
+mod nemotron;
 mod pydantic_dump;
 mod qwen38;
 mod schema_types;
@@ -24,6 +24,7 @@ pub(crate) use self::deepseek_v4::{
     special_tokens as deepseek_v4_special_tokens, task as deepseek_v4_task,
 };
 pub(super) use self::glm53::{is_glm53, normalize_tool_content, render as render_glm53};
+pub(super) use self::hunyuan::matches_template as is_hunyuan_template;
 #[cfg(feature = "tokenizer")]
 pub(crate) use self::kimi_k3::kimi_k3_chunks;
 pub(super) use self::kimi_k3::{
@@ -34,6 +35,7 @@ pub(super) use self::minimax_m3::{
     IMAGE_PLACEHOLDER as MINIMAX_M3_IMAGE_TOKEN, is_minimax_m3, render as render_minimax_m3,
     validate_request as validate_minimax_m3,
 };
+pub(super) use self::nemotron::matches_template as is_nemotron_template;
 pub use self::pydantic_dump::continues_final_message;
 pub(super) use self::pydantic_dump::{
     engine_message, normalize_tools, parse_tool_arguments, split_jinja_continuation,
@@ -73,10 +75,8 @@ impl ModelReasoningHooks {
         }
     }
 
-    pub(super) fn with_template(mut self, source: Option<&str>) -> Self {
-        if let Some(source) = source {
-            self.template_effort = super::thinking::detect_model_effort(source);
-        }
+    pub(super) fn with_template_effort(mut self, effort: ModelEffort) -> Self {
+        self.template_effort = effort;
         self
     }
 
