@@ -1410,6 +1410,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 and not beam_launch_complete(self.reqs[i])
                 and self.reqs[i] not in reqs_to_exclude
             ]
+            unchanged = len(keep_indices) == len(self.reqs)
+        else:
+            unchanged = keep_indices == list(range(len(self.reqs)))
 
         if keep_indices is None or len(keep_indices) == 0:
             # Filter out all requests. Stale tensors are left as-is: is_empty()
@@ -1423,7 +1426,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return
 
-        if len(keep_indices) == len(self.reqs):
+        if unchanged:
             # No need to filter
             return
 
@@ -1474,6 +1477,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 new_indices=keep_indices_device,
                 new_indices_cpu=keep_indices,
             )
+
+    def sort_longest_kv_first(self) -> None:
+        """Reorder the rows longest KV first. The stable sort keeps equal
+        lengths in their order, so every rank gets the same rows."""
+        order = sorted(
+            range(len(self.reqs)), key=lambda i: self.reqs[i].seqlen, reverse=True
+        )
+        if order != list(range(len(order))):
+            self.filter_batch(keep_indices=order)
 
     def _clear_tracking(self) -> None:
         self.state_track_metadata = EMPTY_TRACKING
