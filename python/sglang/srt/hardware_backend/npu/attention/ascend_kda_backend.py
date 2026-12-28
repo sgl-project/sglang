@@ -49,16 +49,12 @@ class _AscendKDAExtendKernel:
         num_sequences = query_start_loc.shape[0] - 1
         source_indices = cache_indices[:num_sequences].to(torch.long)
         valid_state_mask = source_indices >= 0
-        # Forward metadata may use -1 for a padded request.  index_select would
-        # otherwise read the last cache slot and index_copy_ would overwrite it.
+        # Forward metadata may use -1 for a padded request.
         # Slot 0 is a gather placeholder for that padded row; its computed result
         # is irrelevant because padded rows are filtered before state writeback.
         gather_indices = source_indices.clamp_min(0)
-        initial_state = (
-            ssm_states.index_select(0, gather_indices)
-            .to(dtype=torch.float32)
-            .contiguous()
-        )
+        # aclnnIndexSelect can reject a per-layer view's nonzero storage offset on A5.
+        initial_state = ssm_states[gather_indices].to(dtype=torch.float32).contiguous()
         scale = k.shape[-1] ** -0.5
         query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
 
