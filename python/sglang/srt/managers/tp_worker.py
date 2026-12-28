@@ -877,12 +877,20 @@ class TpModelWorker(BaseTpWorker):
                     uncommitted_output_ids=uncommitted_output_ids,
                 )
             else:
-                # For prefill-only requests, create dummy token IDs on CPU
+                # For prefill-only requests, create dummy token IDs on CPU when
+                # pp_size == 1 (PP output transport runs NCCL all-gather over
+                # attention TP and expects device tensors).
                 # The size should match the batch size (number of sequences), not total tokens
+                input_device = forward_batch.input_ids.device
+                placeholder_device = (
+                    "cpu"
+                    if input_device.type == "cpu" or get_parallel().pp_size == 1
+                    else input_device
+                )
                 batch_result.next_token_ids = torch.zeros(
                     len(forward_batch.seq_lens),
                     dtype=torch.long,
-                    device=forward_batch.input_ids.device,
+                    device=placeholder_device,
                 )
                 if (
                     forward_batch.return_logprob

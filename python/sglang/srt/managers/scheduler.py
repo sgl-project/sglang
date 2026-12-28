@@ -7343,7 +7343,7 @@ class Scheduler(
             return
         if batch_result.next_draft_input is not None:
             payload = RelayPayload.from_draft_input(batch_result.next_draft_input)
-        elif batch_result.has_sampled_token_ids:
+        elif batch_result.has_sampled_token_ids and not batch.is_prefill_only:
             payload = RelayPayload(bonus_tokens=batch_result.next_token_ids)
         else:
             return

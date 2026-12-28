@@ -2283,9 +2283,16 @@ class LogitsProcessor(nn.Module):
         # pipeline (add_input_logprob_return_values) asserts input_token_logprobs is
         # non-None, converts it to a tuple, slices it, and validates its length —
         # all before score_request() ever sees the result. We can't set it to None
-        # without changing those shared asserts, so we fill with zeros to satisfy
-        # the pipeline. score_request() ignores this field entirely.
-        input_token_logprobs = torch.zeros(multi_item_indices.shape[0], device=device)
+        # without changing those shared asserts, so we fill with CPU zeros when
+        # pp_size == 1 (avoiding a GPU alloc and D2H copy; PP output transport
+        # uses NCCL all-gather over attention TP and expects device tensors).
+        # score_request() ignores this field entirely.
+        placeholder_device = (
+            "cpu" if device.type == "cpu" or get_parallel().pp_size == 1 else device
+        )
+        input_token_logprobs = torch.zeros(
+            multi_item_indices.shape[0], device=placeholder_device
+        )
 
         return LogitsProcessorOutput(
             next_token_logits=None,
@@ -2398,9 +2405,15 @@ class LogitsProcessor(nn.Module):
                         top_idxs[i].extend(indices[i])
                 del logits
 
+        # CPU zeros when pp_size == 1 satisfy the shared logprob pipeline's
+        # non-None / length asserts without a GPU alloc or D2H copy (see the
+        # MIS path above; PP output transport expects device tensors).
+        placeholder_device = (
+            "cpu" if device.type == "cpu" or get_parallel().pp_size == 1 else device
+        )
         return LogitsProcessorOutput(
             next_token_logits=None,
-            input_token_logprobs=torch.zeros(total, device=device),
+            input_token_logprobs=torch.zeros(total, device=placeholder_device),
             input_top_logprobs_val=top_vals,
             input_top_logprobs_idx=top_idxs,
             input_token_ids_logprobs_val=[

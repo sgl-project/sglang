@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_schedule,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
@@ -867,6 +868,23 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 continue
             req.logprob_start_len = max(req.logprob_start_len, encoder_len)
 
+    def _should_skip_input_logprob_token_ids(self) -> bool:
+        """Return True when LogitsProcessor will not read extend_input_logprob_token_ids."""
+        return (
+            self.return_logprob
+            and self.is_prefill_only
+            and bool(self.reqs)
+            and (
+                all(r.token_indices_to_pool is not None for r in self.reqs)
+                or (
+                    get_exec().features.enable_mis
+                    and all(
+                        r.multi_item_delimiter_indices is not None for r in self.reqs
+                    )
+                )
+            )
+        )
+
     def prepare_for_extend(self):
         self.forward_mode = ForwardMode.EXTEND
 
@@ -930,6 +948,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         has_replace_embeds = False
         input_id_pointer = 0
         input_id_lens = [len(input_id) for input_id in input_ids]
+        skip_input_logprob_token_ids = self._should_skip_input_logprob_token_ids()
         extend_input_logprob_token_ids = []
         multimodal_inputs = []
 
@@ -1000,7 +1019,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 req.already_computed = seq_len
             req.is_retracted = False
 
-            if self.return_logprob:
+            if self.return_logprob and not skip_input_logprob_token_ids:
                 # Find input logprob token ids.
                 # First, find a global index within origin_input_ids and slide it by 1
                 # to compute input logprobs. It is because you need the next token
@@ -1042,7 +1061,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     )
                 )
 
-        if self.return_logprob:
+        if self.return_logprob and not skip_input_logprob_token_ids:
             # Pin so the non_blocking H2D copy in ForwardBatch.init_new is stream-ordered
             extend_input_logprob_token_ids = torch.tensor(
                 extend_input_logprob_token_ids,
