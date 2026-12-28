@@ -642,6 +642,8 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_age_cap_s",
     "shortest_prefill_hard_age_cap_s",
     "pp_transport_backend",
+    "disaggregation_decode_admission_cap",
+    "disaggregation_decode_admission_max_wait_ms",
     "encoder_peer_hosts",
 )
 # fmt: on
