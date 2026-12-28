@@ -344,6 +344,28 @@ class TestGDNMISMetadata(CustomTestCase):
         self.assertIn(buckets[1], cache.tables)
         self.assertNotIn(buckets[2], cache.tables)
 
+        # Default max_graphs=None scales with num_layers (e.g., 48 layers x 3 = 144).
+        with patch("torch.cuda.graph_pool_handle", return_value=object()):
+            default_cache = GDNMISSubgraphCache(
+                buckets=buckets, max_staging_tokens=5120
+            )
+        with (
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.empty_cache"),
+            patch("torch.cuda.mem_get_info", return_value=(10**10, 10**10)),
+            patch("torch.cuda.CUDAGraph", _DummyGraph),
+            patch("torch.cuda.graph", _DummyGraphCtx),
+        ):
+            default_cache.precapture(
+                layers=layers[:48],
+                state_layer_cache_fn=lambda _: dummy_cache,
+                run_segments_fn=lambda **kw: None,
+                dtype=torch.bfloat16,
+                device=torch.device("cpu"),
+            )
+        self.assertEqual(len(default_cache.tables), 3)
+        self.assertEqual(len(default_cache.graphs), 144)
+
     def test_mis_precapture_gated_off_for_debug_and_memory_saver(self):
         from contextlib import nullcontext
         from types import SimpleNamespace

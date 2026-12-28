@@ -38,7 +38,6 @@ DEFAULT_PRECAPTURE_BUCKETS: tuple[tuple[int, int, int, int], ...] = (
     (512, 4, 1024, 64),
 )
 MAX_STAGING_TOKENS = 5120
-DEFAULT_MAX_GRAPHS = 128
 
 BucketKey = tuple[int, int, int, int]
 
@@ -269,7 +268,7 @@ class GDNMISSubgraphCache:
         *,
         buckets: tuple[BucketKey, ...] = DEFAULT_PRECAPTURE_BUCKETS,
         max_staging_tokens: int = MAX_STAGING_TOKENS,
-        max_graphs: int = DEFAULT_MAX_GRAPHS,
+        max_graphs: Optional[int] = None,
     ) -> None:
         self.capture_buckets: tuple[BucketKey, ...] = buckets
         self.select_buckets: tuple[BucketKey, ...] = tuple(
@@ -310,7 +309,7 @@ class GDNMISSubgraphCache:
         item_tokens: int,
         item_seqs: int,
     ) -> Optional[BucketKey]:
-        if q_tokens < GDN_CHUNK_SIZE or item_tokens < GDN_CHUNK_SIZE:
+        if q_tokens <= 0 or item_tokens <= 0:
             return None
         if q_seqs <= 0 or item_seqs <= 0:
             return None
@@ -429,14 +428,19 @@ class GDNMISSubgraphCache:
             )
 
             num_layers = len(layers)
+            effective_max_graphs = (
+                self.max_graphs
+                if self.max_graphs is not None
+                else len(eligible_buckets) * num_layers
+            )
             for bucket in eligible_buckets:
-                if len(self.graphs) + num_layers > self.max_graphs:
+                if len(self.graphs) + num_layers > effective_max_graphs:
                     logger.info(
                         "Skipping GDN MIS bucket %s: %d existing + %d layers exceeds max_graphs=%d.",
                         bucket,
                         len(self.graphs),
                         num_layers,
-                        self.max_graphs,
+                        effective_max_graphs,
                     )
                     continue
 

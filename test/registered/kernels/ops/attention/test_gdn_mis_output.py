@@ -886,10 +886,10 @@ class TestGDNMISOutput(CustomTestCase):
             torch.testing.assert_close(ssm_graph, ssm_eager, rtol=0, atol=0)
 
         # 1. Large bucket -> 2. Small bucket with t_len padded past zero_len (394) ->
-        # 3. 1-token items mixed into a >=64-token item batch on a different cache slot.
+        # 3. Short query & short 1-token items (< 64 tokens each) on a different cache slot.
         _run_case(query_len=160, item_lens=[40, 80, 64, 30], slot=1, pad_to=448)
         _run_case(query_len=70, item_lens=[18, 24, 26], slot=2, pad_to=448)
-        _run_case(query_len=64, item_lens=[1, 1, 1, 61], slot=4, pad_to=160)
+        _run_case(query_len=10, item_lens=[1, 1, 1, 1], slot=4, pad_to=128)
 
         # Teardown via cleanup() and re-precapture must still match eager bit-for-bit.
         cache.cleanup()
