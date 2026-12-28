@@ -1,9 +1,9 @@
 """MPS-only regression: graph fill copies KV slots despite a data_ptr collision."""
 
-import dataclasses
 import unittest
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.model_executor import cuda_graph_buffer_registry as registry_module
@@ -17,8 +17,7 @@ from sglang.test.ci.ci_register import register_mps_ci
 register_mps_ci(est_time=1, suite="extra-unit-test-mps")
 
 
-@dataclasses.dataclass
-class _MiniForwardBatch:
+class _MiniForwardBatch(msgspec.Struct):
     out_cache_loc: torch.Tensor
 
 
