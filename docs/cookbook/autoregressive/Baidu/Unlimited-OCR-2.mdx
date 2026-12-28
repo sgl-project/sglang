@@ -65,7 +65,7 @@ The additional NVIDIA platforms are starting recipes marked **Not Verified**. H2
 </Note>
 
 <Note>
-**Ascend NPU (experimental).** The `unlimited_ocr_v2` backend also runs on CANN. SGLang selects the NPU paged KV pool and a torch DASH attention path on its own, so the recipe needs no extra backend flag. Two settings matter:
+**Ascend NPU (experimental).** The `unlimited_ocr_v2` backend also runs on CANN with a matching `sgl-kernel-npu` build. SGLang selects the NPU paged KV pool and the DASH kernels on its own, so the recipe needs no extra backend flag. Two settings matter:
 
 - Pass `--cuda-graph-max-bs-decode` explicitly; without it the decode graph captures a batch far larger than the service uses.
 - Prefill graphs are not supported: the sparse prefill has host-side control flow that cannot be captured. Leave `--cuda-graph-backend-prefill` at its default.

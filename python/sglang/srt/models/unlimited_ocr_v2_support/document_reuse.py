@@ -239,15 +239,23 @@ def plan_tail_copy(
     )
 
 
-def text_tail(output_ids: Sequence[int], n: int) -> Optional[Tuple[int, List[int]]]:
-    """Return ``(start, tokens)``: the last ``n`` response tokens, token-level.
+def text_tail(
+    output_ids: Sequence[int], n: int, page_token_id: int
+) -> Optional[Tuple[int, List[int]]]:
+    """Return ``(start, tokens)``: up to ``n`` trailing tokens of the last page.
 
-    Markers are part of the response stream and stay in the slice, as in the
-    decode local window; callers replay them into the follow-up's page state.
+    Cut at the last marker so the slice carries none: a copied marker would be
+    replayed against the rewritten prompt's smaller page count and land in the
+    wrong page bucket.
     """
     if not output_ids or n <= 0:
         return None
-    start = max(0, len(output_ids) - n)
+    last_marker = -1
+    for i in range(len(output_ids) - 1, -1, -1):
+        if output_ids[i] == page_token_id:
+            last_marker = i
+            break
+    start = max(last_marker + 1, len(output_ids) - n)
     return start, list(output_ids[start:])
 
 
@@ -279,7 +287,7 @@ def tail_ranges(
     if lookahead > 0:
         spans.append((pages.page_starts[last + 1], pages.page_ends[last + 1]))
     if text_ok:
-        tail = text_tail(output_ids, TAIL_TOKENS)
+        tail = text_tail(output_ids, TAIL_TOKENS, page_token_id)
         if tail is not None:
             start = len(input_ids) + tail[0]
             spans.append((start, start + len(tail[1])))
@@ -482,8 +490,6 @@ class UocrReqState(msgspec.Struct):
     front: bool = False
     # Output tokens spliced in from the previous window, not generated.
     forced_len: int = 0
-    # Markers inside the spliced tail before this window's own marker.
-    forced_markers: int = 0
     # The prefill step's sample is replaced by the spliced text.
     skip_prefill_append: bool = False
     # First KV blocks whose coordinate rows were seeded with a pinned stamp.
@@ -583,10 +589,9 @@ def prefix_device_indices(req) -> Optional[torch.Tensor]:
 def _cut_at_extra_marker(out: List[int], page_token_id: int, pages: int) -> List[int]:
     """Drop what a marker-ended window wrote from the marker past its last page.
 
-    ``pages`` counts the window's own markers plus any context markers carried
-    in its spliced tail. The guard sees outputs one step late under overlap
-    scheduling, so another token, even another marker, can follow before its
-    forced EOS.
+    Keeping that marker would leave ``text_tail`` nothing to splice after it.
+    The guard sees outputs one step late under overlap scheduling, so another
+    token, even another marker, can follow before its forced EOS.
     """
     seen = 0
     for i, t in enumerate(out):
@@ -1172,8 +1177,7 @@ class DocReuse:
                 - _context_pages(req)
                 - lookahead
             )
-            forced_markers = 0 if req.uocr_doc is None else req.uocr_doc.forced_markers
-            out = _cut_at_extra_marker(out, page_id, own_pages + forced_markers)
+            out = _cut_at_extra_marker(out, page_id, own_pages)
         # Only outputs whose KV exists can be copied: positions < committed.
         out = out[: max(0, committed - len(req.origin_input_ids))]
         entry = DocEntry(
@@ -1308,7 +1312,7 @@ class DocReuse:
             )
             return None
 
-        text = text_tail(entry.output_ids, TAIL_TOKENS)
+        text = text_tail(entry.output_ids, TAIL_TOKENS, page_id)
         if text is None or len(text[1]) + 2 >= (
             req.sampling_params.max_new_tokens or 0
         ):
@@ -1334,7 +1338,6 @@ class DocReuse:
             cache.token_to_kv_pool_allocator.free(alloc)
             return None
         _mark_rewritten(req, alloc=alloc, page_base=page_base)
-        req_state(req).forced_markers = sum(1 for t in text[1] if t == page_id)
         req_state(req).text_plan = self._queue_prefix_copy(
             req,
             entry=entry,
@@ -1543,10 +1546,6 @@ class DocReuse:
         forced = plan.forced if n > 0 else plan.forced[-1:]
         req.output_ids.extend(array("q", forced))
         st = req_state(req)
-        if n == 0 and st.forced_markers:
-            if req.page_guard_state is not None:
-                req.page_guard_state.expected -= st.forced_markers
-            st.forced_markers = 0
         st.forced_len = len(forced)
         # The copied text sits in output_ids, where the length check counts it;
         # leaving it there cuts this window's own answer short by that many.

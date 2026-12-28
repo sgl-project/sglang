@@ -3180,7 +3180,7 @@ class KVCacheConfigurator:
         sparse_cfg = get_unlimited_ocr_v2_sparse_config(self.model_config.hf_config)
         num_layers = int(self.model_config.num_hidden_layers)
         sparse_layer_ids = list(range(num_layers))
-        if current_platform.is_npu:
+        if sizing_helpers._is_npu:
             # DASH maps one sparse block to one KV page, which is exactly the
             # NPU paged pool's layout, and its write path goes through
             # torch_npu._npu_reshape_and_cache.

@@ -43,7 +43,6 @@ from sglang.kernels.ops.elementwise.window_unpartition_add import (
     can_use_window_unpartition_add,
     window_unpartition_add,
 )
-from sglang.kernels.spec import PlatformInfo
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config, is_ocr2_config
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
@@ -411,15 +410,11 @@ class MLPBlock(nn.Module):
 
 
 _REL_POS_CACHE: dict = {}
-# Interpolated absolute position tables depend only on (weights, dtype, target
-# size), so every page after the first can reuse them.
-_ABS_POS_CACHE: dict = {}
 
 
 def clear_sam_rel_pos_cache() -> None:
     # sampled tables contain weight values, so in-place checkpoint reloads invalidate them
     _REL_POS_CACHE.clear()
-    _ABS_POS_CACHE.clear()
 
 
 def _cached_rel_pos(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Tensor:
@@ -429,41 +424,6 @@ def _cached_rel_pos(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Te
     if hit is None:
         hit = get_rel_pos(q_size, k_size, rel_pos)
         _REL_POS_CACHE[key] = hit
-    return hit
-
-
-def _cached_abs_pos_sam(abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
-    """Bicubic interpolation of ``pos_embed`` to ``tgt_size``, cached per shape."""
-    if abs_pos.size(1) == tgt_size:
-        return abs_pos
-    key = (
-        abs_pos.data_ptr(),
-        tuple(abs_pos.shape),
-        abs_pos.dtype,
-        abs_pos.device,
-        tgt_size,
-    )
-    hit = _ABS_POS_CACHE.get(key)
-    if hit is None:
-        hit = get_abs_pos_sam(abs_pos, tgt_size)
-        _ABS_POS_CACHE[key] = hit
-    return hit
-
-
-def _cached_clip_abs_pos(position_embedding: nn.Embedding, position_ids, size: int):
-    """Cached CLIP absolute positions for ``size`` tokens."""
-    weight = position_embedding.weight
-    key = (
-        weight.data_ptr(),
-        position_ids.data_ptr(),
-        weight.dtype,
-        weight.device,
-        size,
-    )
-    hit = _ABS_POS_CACHE.get(key)
-    if hit is None:
-        hit = get_abs_pos(position_embedding(position_ids), size)
-        _ABS_POS_CACHE[key] = hit
     return hit
 
 
@@ -608,7 +568,7 @@ class Attention(nn.Module):
         # pre-divided. Scaling the two decomposed terms (KH and KW wide) costs a
         # pass over that instead of the materialized [B, H, Q, KH*KW] bias;
         # head_dim is a power of two, so the rounding is identical.
-        prescaled = q.device.type == "npu"
+        prescaled = is_npu()
         if prescaled:
             inv_scale = 1.0 / scale
             rel_h = rel_h * inv_scale
@@ -623,7 +583,7 @@ class Attention(nn.Module):
 
         max_bias_bytes = (
             self._NPU_REL_POS_BIAS_MAX_BYTES
-            if q.device.type == "npu"
+            if is_npu()
             else self._REL_POS_BIAS_MAX_BYTES
         )
         if bias_bytes <= max_bias_bytes:
@@ -644,7 +604,7 @@ class Attention(nn.Module):
 
 def _attn_with_bias(q, k, v, bias, *, scale: float, prescaled: bool = False):
     """SDPA on other devices; npu_fusion_attention with the bias folded into pse."""
-    if q.device.type != "npu":
+    if not is_npu():
         return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias)
 
     import torch_npu
@@ -819,11 +779,11 @@ class PatchEmbed(nn.Module):
         # Ascend's internal-format conv reads the C-to-16 padding: this 3-channel
         # stem becomes an HBM-bound 68 ms call, the fused operator is 0.2 ms.
         if (
-            PlatformInfo.detect().device_type == "npu"
+            is_npu()
             and self.proj.kernel_size == self.proj.stride
             and self.proj.padding == (0, 0)
         ):
-            from sglang.kernels.ops.mm.patch_embed import patch_embed
+            from sgl_kernel_npu.operators.multimodal import patch_embed
 
             return patch_embed(x, self.proj.weight, self.proj.bias)
         x = self.proj(x)
@@ -954,7 +914,7 @@ class ImageEncoderViT(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.patch_embed(x)
         if self.pos_embed is not None:
-            x = x + _cached_abs_pos_sam(self.pos_embed, x.size(1))
+            x = x + get_abs_pos_sam(self.pos_embed, x.size(1))
 
         for blk in self.blocks:
             x = blk(x)
@@ -1050,8 +1010,8 @@ class CLIPVisionEmbeddings(nn.Module):
         class_embeds = self.class_embedding.expand(batch_size, 1, -1)
         embeddings = torch.cat([class_embeds, patch_embeds], dim=1)
 
-        embeddings = embeddings + _cached_clip_abs_pos(
-            self.position_embedding, self.position_ids, embeddings.size(1)
+        embeddings = embeddings + get_abs_pos(
+            self.position_embedding(self.position_ids), embeddings.size(1)
         )
         return embeddings
 
@@ -1082,7 +1042,7 @@ class NoTPAttention(torch.nn.Module):
         xqkv = self.qkv_proj(x)
         xqkv = xqkv.view(bsz, seqlen, 3, self.num_heads, self.head_dim)
 
-        if x.device.type == "npu":
+        if is_npu():
             # Token-major BSND is the QKV projection's natural layout. FIA also
             # returns BSND, so the output goes directly to out_proj without a
             # BNSD round trip. Numerics match SDPA on the OCR CLIP shapes.

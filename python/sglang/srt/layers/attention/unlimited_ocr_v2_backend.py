@@ -24,12 +24,14 @@ from sglang.kernels.ops.attention.unlimited_ocr_dash.dispatch import (
     route_prefill,
     win_bounds_decode,
 )
+from sglang.kernels.ops.attention.unlimited_ocr_dash.npu_ops import (
+    prefill_score_geometry,
+)
 from sglang.kernels.ops.attention.unlimited_ocr_dash.route import (
     SCAN_TILE,
     kbar_all_plan,
     kbar_tail_plan,
     prefill_row2req,
-    prefill_score_geometry,
 )
 from sglang.srt.configs.model_config import get_unlimited_ocr_v2_sparse_config
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -139,9 +141,9 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
 
     # max_seq_len drives the eager block-table width (graphs pin it instead).
     needs_cpu_seq_lens = True
-    # DASH has no FIA node in its decode graph, so the runner's host-side
-    # actual_seq_lengths_kv rebind has no consumer.
-    npu_graph_skips_length_update = True
+    # DASH has no FIA node in its decode graph; reuse the existing `use_fia`
+    # capability so the NPU runner skips the FIA host-length rebind.
+    use_fia = False
     # Document KV reuse whose queued edits run before each forward.
     doc_reuse: Optional[uocr_doc_reuse.DocReuse] = None
 
@@ -590,23 +592,14 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
     def main_kv_view(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Main K/V as ``[num_pages, block_size, num_kv_heads, head_dim]``."""
         k, v = self.kv_pool.get_kv_buffer(layer_id)
-        if is_npu():
-            # NPU paged pools return [pages, block, heads, dim] (FIA uses
-            # [pages*block, 1, heads, dim]); heads/dim are the last two axes.
-            if k.dim() != 4:
-                raise ValueError(
-                    "Unlimited-OCR-2 NPU main KV expects a 4-D paged view, "
-                    f"got shape {tuple(k.shape)}"
-                )
-            heads, dim = k.shape[2], k.shape[3]
-        else:
-            # Non-NPU NHD pools are per-layer [slots, heads, dim].
-            if k.dim() != 3:
-                raise ValueError(
-                    "Unlimited-OCR-2 main KV expects a 3-D NHD view off NPU, "
-                    f"got shape {tuple(k.shape)}"
-                )
-            heads, dim = k.shape[1], k.shape[2]
+        if k.dim() not in (3, 4):
+            raise ValueError(
+                "Unlimited-OCR-2 main KV expects a token-major or paged view, "
+                f"got shape {tuple(k.shape)}"
+            )
+        # Token-major [slots, H, D] and paged [pages, block, H, D] both keep
+        # heads and head_dim on the last two axes.
+        heads, dim = k.shape[-2], k.shape[-1]
         shape = (-1, self.block_size, heads, dim)
         return k.reshape(shape), v.reshape(shape)
 

@@ -810,8 +810,7 @@ class TestNPUMiniMaxSparsePool(CustomTestCase):
 
 
 class TestUnlimitedOCRV2KVPoolMove(CustomTestCase):
-    def test_npu_branch_delegates_to_page_major_pools(self):
-        from sglang.srt.mem_cache import memory_pool as memory_pool_mod
+    def test_page_major_pools_own_token_move(self):
         from sglang.srt.mem_cache.memory_pool import UnlimitedOCRV2KVPool
 
         pool = UnlimitedOCRV2KVPool(
@@ -860,8 +859,7 @@ class TestUnlimitedOCRV2KVPoolMove(CustomTestCase):
         rows = expected_index_k.flatten(1, 2)
         rows.index_copy_(1, tgt, rows.index_select(1, src))
 
-        with patch.object(memory_pool_mod, "_is_npu", True):
-            pool.move_kv_cache(tgt, src)
+        pool.move_kv_cache(tgt, src)
 
         torch.testing.assert_close(main._hicache_k_buffer, expected_k)
         torch.testing.assert_close(main._hicache_v_buffer, expected_v)
