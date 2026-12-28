@@ -834,18 +834,20 @@ class TestKvEventsNativeHashPrecondition(CustomTestCase):
 
         config = json.dumps({"publisher": "zmq"})
         cases = (
-            ("events_disabled", None, 0, RadixCache.create_simulated()),
+            ("events_disabled", None, 0, RadixCache.create_simulated(), False),
             (
                 "non_publisher_rank",
                 config,
                 1,
                 RadixCache.create_simulated(enable_kv_cache_events=True),
+                False,
             ),
             (
                 "radix_cache_disabled",
                 config,
                 0,
                 RadixCache.create_simulated(disable=True, enable_kv_cache_events=True),
+                True,
             ),
             (
                 "native_hashing_recorder",
@@ -857,9 +859,10 @@ class TestKvEventsNativeHashPrecondition(CustomTestCase):
                         kv_events=_NativeHashingRecorder(enabled=True, page_size=16)
                     ),
                 ),
+                True,
             ),
         )
-        for name, kv_events_config, attn_tp_rank, tree_cache in cases:
+        for name, kv_events_config, attn_tp_rank, tree_cache, expected_enabled in cases:
             with self.subTest(case=name):
                 with (
                     patch.object(
@@ -867,10 +870,14 @@ class TestKvEventsNativeHashPrecondition(CustomTestCase):
                     ) as ensure_hash,
                     patch.object(kv_events_publisher.EventPublisherFactory, "create"),
                 ):
-                    self._init_publisher(
+                    publisher = self._init_publisher(
                         kv_events_config, tree_cache, attn_tp_rank=attn_tp_rank
                     )
                 ensure_hash.assert_not_called()
+                self.assertIs(publisher.enable_kv_cache_events, expected_enabled)
+                self.assertEqual(
+                    publisher.kv_event_publisher is not None, expected_enabled
+                )
 
 
 if __name__ == "__main__":
