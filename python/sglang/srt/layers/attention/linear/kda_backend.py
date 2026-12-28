@@ -780,7 +780,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return False  # only recurrent_kda takes num_accepted_tokens
         if get_spec().speculative_algorithm is None:
             return False  # no verify round, and no intermediate scratch
-        if not get_memory().disable_radix_cache:
+        if (
+            not get_memory().disable_radix_cache
+            or get_exec().mamba.enable_mamba_extra_buffer
+        ):
             return False  # mamba radix tracking snapshots `temporal`
         if get_exec().mamba.enable_linear_replayssm_spec:
             return False  # the ring already owns the verify-round commitment

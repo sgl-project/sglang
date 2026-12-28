@@ -3927,8 +3927,13 @@ class KVCacheConfigurator:
         return requests * self._calculate_mamba_ratio()
 
     def _calculate_mamba_ratio(self) -> int:
-        if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:
+        if get_exec().mamba.decode_state_free_radix:
             return 1
+        if get_memory().disable_radix_cache:
+            return 1 + get_mamba_tracking_slots(
+                extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
+                overlap=get_schedule().launches_before_result,
+            )
 
         # Host-only checkpoints keep the live slot plus the ping-pong slots
         # the extra-buffer kernel writes. They do not keep a donate slot.
@@ -4537,17 +4542,21 @@ class KVCacheConfigurator:
         elif (
             get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix
         ) and get_schedule().max_running_requests is not None:
+            max_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+            slots_per_req = (
+                self._calculate_mamba_ratio()
+                if get_exec().mamba.enable_mamba_extra_buffer
+                else 1
+            )
             get_context().override(
                 "mamba_pool.from_max_running_requests",
-                max_mamba_cache_size=max(
-                    1, get_schedule().max_running_requests // self.attn_dp_size
-                ),
+                max_mamba_cache_size=max_reqs * slots_per_req,
             )
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm and on PD prefill.
             if reserves_spec_state:
                 intermediate_size = self._spec_intermediate_bytes(
-                    get_schedule().max_mamba_cache_size + spec_pre_alloc_rows + 1,
+                    max_reqs + spec_pre_alloc_rows + 1,
                     stage_per_req,
                     pp_layer_scale,
                 )

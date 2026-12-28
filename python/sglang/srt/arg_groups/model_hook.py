@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
     resolving_view,
+    streaming_session_mamba_checkpoint_of,
     use_mla_backend,
 )
 from sglang.srt.arg_groups.model_overrides.gemma4 import gemma4_attention_backends
@@ -1056,17 +1057,45 @@ def handle_mamba_radix_cache(server_args: Any, hf_config: Any):
         validate_mamba_no_buffer,
     )
 
+    cfg = resolving_view(server_args)
+    if (
+        cfg.enable_streaming_session_mamba_checkpoint
+        and not cfg.enable_streaming_session
+    ):
+        raise ValueError(
+            "--enable-streaming-session-mamba-checkpoint requires "
+            "--enable-streaming-session."
+        )
+
     run_post_process_pass(server_args, _mamba_radix_cache_resolution)
     view = resolved_view(server_args)
+    session_mamba_checkpoint = streaming_session_mamba_checkpoint_of(view)
     if not view.uses_mamba_radix_cache:
         # auto is arch-gated, so only an explicit strategy reaches a non-mamba
         # arch here, where it would arm the mamba paths and crash at prefill.
+        if view.disable_radix_cache and session_mamba_checkpoint:
+            raise ValueError(
+                "--enable-streaming-session-mamba-checkpoint requires a model "
+                f"with mamba state, got {hf_config.architectures[0]}."
+            )
         if mamba_extra_buffer_of(view):
             raise ValueError(
                 f"--mamba-radix-cache-strategy {view.mamba_radix_cache_strategy} "
                 f"needs mamba state, got {hf_config.architectures[0]}."
             )
         return
+
+    if (
+        view.disable_radix_cache
+        and session_mamba_checkpoint
+        and not mamba_extra_buffer_of(view)
+    ):
+        raise ValueError(
+            "--enable-streaming-session-mamba-checkpoint with "
+            "--disable-radix-cache requires extra_buffer or "
+            "extra_buffer_lazy, got "
+            f"--mamba-radix-cache-strategy={view.mamba_radix_cache_strategy!r}."
+        )
 
     if mamba_extra_buffer_of(view):
         validate_mamba_extra_buffer(

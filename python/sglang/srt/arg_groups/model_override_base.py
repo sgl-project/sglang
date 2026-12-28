@@ -308,11 +308,23 @@ def decode_state_free_radix_of(cfg: Any) -> bool:
     return cfg.decode_state_free_radix_default if forced is None else forced
 
 
+def streaming_session_mamba_checkpoint_of(cfg: Any) -> bool:
+    """Whether streaming sessions opt in to session-local Mamba checkpoints."""
+    # Partial configs (e.g. golden tests) may omit serving fields.
+    return bool(
+        getattr(cfg, "enable_streaming_session", False)
+        and getattr(cfg, "enable_streaming_session_mamba_checkpoint", False)
+    )
+
+
 def mamba_extra_buffer_of(cfg: Any) -> bool:
     """Return whether the resolved Mamba cache strategy requires an extra buffer."""
     if decode_state_free_radix_of(cfg):
         return False
-    return cfg.disable_radix_cache is False and cfg.mamba_radix_cache_strategy in (
+    allows_extra_buffer = (
+        cfg.disable_radix_cache is False or streaming_session_mamba_checkpoint_of(cfg)
+    )
+    return allows_extra_buffer and cfg.mamba_radix_cache_strategy in (
         "extra_buffer",
         "extra_buffer_lazy",
     )

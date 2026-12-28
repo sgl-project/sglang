@@ -187,7 +187,6 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_forward,
-    get_memory,
     get_parallel,
     get_schedule,
 )
@@ -937,9 +936,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.raw_bs = 0
 
     def _is_mamba_track_enabled(self) -> bool:
-        return get_exec().mamba.enable_mamba_extra_buffer and (
-            not get_memory().disable_radix_cache
-        )
+        return get_exec().mamba.enable_mamba_extra_buffer
 
     def _cache_loc_dtype(self):
         return torch.int64 if not is_npu() else torch.int32
