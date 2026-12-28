@@ -292,9 +292,9 @@ class TestFusedLowRatioCompress(CustomTestCase):
         override.install()
         cls.addClassCleanup(override.restore)
 
-    def _check_step(self, t, ratio: int, compressor_ops=None):
+    def _check_step(self, t, ratio: int, **kwargs):
         DeepseekV4AttnBackend._low_ratio_compress_fused(
-            t.backend, t.layer, t.x, t.req, t.pos, compressor_ops=compressor_ops
+            t.backend, t.layer, t.x, t.req, t.pos, **kwargs
         )
         ref_kv, ref_index = _reference(t, ratio)
         torch.cuda.synchronize()
@@ -336,7 +336,9 @@ class TestFusedLowRatioCompress(CustomTestCase):
             for result in (False, None):
                 with self.subTest(ratio=ratio, result=result):
                     self._check_step(
-                        _build(32, ratio, seed=132 + ratio), ratio, DecliningOps(result)
+                        _build(32, ratio, seed=132 + ratio),
+                        ratio,
+                        compressor_ops=DecliningOps(result),
                     )
 
     def test_pair_state_survives_the_next_decode_step(self):
@@ -363,31 +365,28 @@ class TestFusedLowRatioCompress(CustomTestCase):
         self.assertTrue(torch.equal(state, expected_state))
 
     def test_padded_rows_publish_nothing(self):
-        """A padded graph suffix carries raw_out_loc == 0 and out_loc == 0, which
-        both kernels must read off the arrays (the caller passes no mask)."""
-        n, pad = 8, 3
+        n, pad = 5, 3
         for ratio in (1, 2):
-            with self.subTest(ratio=ratio):
+            with self.subTest(ratio=ratio, mode="decode"):
+                # The kernel sees the full bucket and must skip slot zero.
+                t = _build(n + pad, ratio, seed=200 + ratio)
+                core = t.backend.forward_metadata.core_metadata
+                core.raw_out_loc[n:] = 0
+                t.out_loc[n:] = 0
+                self._check_step(t, ratio)
+
+            with self.subTest(ratio=ratio, mode="prefill_break"):
+                # One live token per request. Only the graph metadata is padded.
                 t = _build(n, ratio, seed=200 + ratio)
                 core = t.backend.forward_metadata.core_metadata
-                core.raw_out_loc[-pad:] = 0
-                core.c1_out_loc[-pad:] = 0
-                core.c2_out_loc[-pad:] = 0
-                DeepseekV4AttnBackend._low_ratio_compress_fused(
-                    t.backend, t.layer, t.x, t.req, t.pos
+                core.raw_out_loc = F.pad(core.raw_out_loc, (0, pad))
+                core.c1_out_loc = core.c2_out_loc = F.pad(t.out_loc, (0, pad))
+                starts = t.req.int()
+                self._check_step(
+                    t, ratio, extend_offsets=(starts, torch.ones_like(starts))
                 )
-                torch.cuda.synchronize()
-                # slot 0 of page 0 is the reserved dummy a padded row lands on without the predicate
-                self.assertFalse(
-                    t.kv_cache.view(torch.uint8)[0, :576].any(),
-                    "a padded row wrote main-KV slot 0",
-                )
-                if t.index_k_split:
-                    payload, scale = t.index_cache
-                    self.assertFalse(payload[0, 0, :, 0, :].any())
-                    self.assertFalse(scale[0, 0, :, 0].any())
-                else:
-                    self.assertFalse(t.index_cache[0][0, : INDEX_HEAD_DIM // 2].any())
+                self.assertEqual(core.raw_out_loc.numel(), n + pad)
+                self.assertEqual(getattr(core, f"c{ratio}_out_loc").numel(), n + pad)
 
     def test_open_group_rows_publish_nothing(self):
         """A live ratio-2 token at an even position completes no group, so the metadata

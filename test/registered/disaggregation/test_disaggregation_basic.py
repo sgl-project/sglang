@@ -11,8 +11,10 @@ import openai
 import requests
 from transformers import AutoTokenizer
 
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.eventually import eventually
 from sglang.test.kits.pause_generation_kit import PauseResumeInPlaceMixin
 from sglang.test.kits.spec_server_kits import SpecGrammarKit
 from sglang.test.server_fixtures.disaggregation_fixture import (
@@ -183,6 +185,76 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         # Nothing would continue a longer request.
         longer = generate(self.prefill_url, prompt, 2)
         self.assertEqual(longer.status_code, 400, longer.text)
+
+    def test_sampling_mask_without_a_real_handoff(self):
+        payload = {
+            "text": "The capital of France is",
+            "sampling_params": {"temperature": 0, "max_new_tokens": 1},
+            "return_sampling_mask": True,
+            "sampling_logprobs_mode": "support",
+        }
+        response = requests.post(
+            self.prefill_url + "/generate", json=payload, timeout=60
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        (sampled_token,) = result["output_ids"]
+        self.assertEqual(
+            result["meta_info"]["output_token_sampling_mask"], [[sampled_token]]
+        )
+        self.assertEqual(result["meta_info"]["output_token_sampling_logprobs"], [[0.0]])
+
+        empty = requests.post(
+            self.prefill_url + "/generate",
+            json={
+                **payload,
+                "sampling_params": {"temperature": 0, "max_new_tokens": 0},
+            },
+            timeout=60,
+        )
+        self.assertEqual(empty.status_code, 200, empty.text)
+        result = empty.json()
+        self.assertEqual(result["output_ids"], [])
+        self.assertEqual(result["meta_info"]["output_token_sampling_mask"], [])
+        self.assertEqual(result["meta_info"]["output_token_sampling_logprobs"], [])
+
+        for budget in (0, 1):
+            with self.subTest(fake_decode_budget=budget):
+                response = requests.post(
+                    self.decode_url + "/generate",
+                    json={
+                        **payload,
+                        "sampling_params": {"temperature": 0, "max_new_tokens": budget},
+                        "bootstrap_host": FAKE_BOOTSTRAP_HOST,
+                        "bootstrap_room": 7,
+                    },
+                    timeout=60,
+                )
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertIn("synthesizes its first token", response.text)
+
+    def test_sampling_mask_real_pd_zero_output(self):
+        """An internal handoff token must not appear as a sampling row in zero output."""
+        for mode in ("selected", "support"):
+            with self.subTest(mode=mode):
+                response = requests.post(
+                    self.lb_url + "/generate",
+                    json={
+                        "text": "The capital of France is",
+                        "sampling_params": {"top_p": 0.7, "max_new_tokens": 0},
+                        "return_sampling_mask": True,
+                        "sampling_logprobs_mode": mode,
+                    },
+                    timeout=60,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                data = response.json()
+                self.assertEqual(data["output_ids"], [])
+                self.assertEqual(data["meta_info"]["completion_tokens"], 0)
+                self.assertEqual(data["meta_info"]["output_token_sampling_mask"], [])
+                self.assertEqual(
+                    data["meta_info"]["output_token_sampling_logprobs"], []
+                )
 
     def test_first_token_finish(self):
         client = openai.Client(api_key="empty", base_url=f"{self.lb_url}/v1")
@@ -682,15 +754,18 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
 
             # Wait for abort cleanup, then check for leaked phantom requests.
             # With the bug, running_batch accumulates phantom prefill requests
-            # that are never cleaned up.
-            await asyncio.sleep(2)
-            num_running = await self._get_num_running_reqs(session)
-            self.assertEqual(
-                num_running,
-                0,
-                f"Prefill node has {num_running} phantom running requests "
-                f"after abort — pause_generation is leaking into running_batch",
-            )
+            # that are never cleaned up, so this never reaches 0.
+            @eventually(timeout=30, interval=0.2)
+            async def _no_phantom_running_reqs():
+                num_running = await self._get_num_running_reqs(session)
+                self.assertEqual(
+                    num_running,
+                    0,
+                    f"Prefill node has {num_running} phantom running requests "
+                    f"after abort — pause_generation is leaking into running_batch",
+                )
+
+            await _no_phantom_running_reqs()
 
 
 if __name__ == "__main__":

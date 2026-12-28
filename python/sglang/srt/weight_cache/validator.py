@@ -47,7 +47,7 @@ def validate(
 ) -> None:
     """Reader: raise unless the installed model matches the owner's attestation.
 
-    A process-local field (load_diff_format.process_local_fields) matches when
+    A process-local field (load_diff.format.process_local_fields) matches when
     it has the owner's dtype, shape and device kind, holds zeros, its places
     alias one another as on the owner, and it overlaps no fetched storage.
     """
