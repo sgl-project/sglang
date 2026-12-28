@@ -140,6 +140,15 @@ class TestServerArgsDocsCoverage(CustomTestCase):
             + "\n  ".join(stale),
         )
 
+    def test_cli_help_formats_cleanly(self):
+        """Formatting --help exercises argparse %-interpolation across every
+        registered flag, catching unescaped literal percent signs."""
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        help_text = parser.format_help()
+        self.assertIn("--model-path", help_text)
+        self.assertIn("--mm-preprocess-cache-size-mb", help_text)
+
 
 if __name__ == "__main__":
     unittest.main()
