@@ -51,6 +51,11 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
+from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
+    build_draft_model_runners,
+    collect_cuda_graph_runners,
+)
 from sglang.srt.speculative.eagle_info import (
     EagleDraftExtendInput,
     EagleDraftInput,
@@ -207,29 +212,21 @@ class MultiLayerEagleDraftWorker:
 
         # Load draft model weights only, in the draft's scope (its own MoE
         # runner, the target's all-to-all backend), as every draft phase runs.
-        with (
-            draft_tp_context(self.parallel_layout),
-            draft_pp_context(),
-            draft_model_scope(),
-        ):
-            self.draft_worker = TpModelWorker(
+        with draft_tp_context(self.parallel_layout), draft_pp_context():
+            self.draft_runner_list: List[ModelRunner] = build_draft_model_runners(
+                num_runners=self.speculative_num_steps,
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
-                is_draft_worker=True,
-                is_multi_layer_eagle=True,
-                # The draft runs at absolute target positions.
-                context_length=target_worker.model_runner.model_config.context_len,
+                target_model_config=target_worker.model_runner.model_config,
             )
 
-        # Alias for better readability
-        self.draft_runner_list: List[ModelRunner] = self.draft_worker.model_runner_list
         # Match `EagleDraftWorker.draft_runner` for generic draft-runner access.
         self.draft_runner: ModelRunner = self.draft_runner_list[0]
 
         # Chain-style MTP: each step propagates its own output hidden states to the
         # next step.  Non-chain: each step uses the target model's hidden states.
-        draft_arch = self.draft_worker.model_config.hf_config.architectures[0]
+        draft_arch = self.draft_runner.model_config.hf_config.architectures[0]
         self.chain_mtp_hidden_states = draft_arch in [
             "Step3p5MTP",
             "Step5MTP",
@@ -252,7 +249,8 @@ class MultiLayerEagleDraftWorker:
         """Allocate draft KV cache pools (called by scheduler)."""
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.draft_worker.alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_runner_list,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -270,7 +268,8 @@ class MultiLayerEagleDraftWorker:
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            self.draft_worker.init_attention_backends()
+            for runner in self.draft_runner_list:
+                runner.init_attention_backends()
             self.init_attention_backend()
 
     def init_cuda_graphs(self) -> None:
@@ -279,7 +278,8 @@ class MultiLayerEagleDraftWorker:
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
+            for runner in self.draft_runner_list:
+                runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             self._capture_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
@@ -287,7 +287,7 @@ class MultiLayerEagleDraftWorker:
         # graphs (the single-graph variant captures into the first of them).
         extend = self.cuda_graph_runner_for_draft_extend
         return [
-            *self.draft_worker.cuda_graph_runners(),
+            *collect_cuda_graph_runners(self.draft_runner_list),
             self.cuda_graph_runner,
             *(extend.runners if extend is not None else ()),
         ]
