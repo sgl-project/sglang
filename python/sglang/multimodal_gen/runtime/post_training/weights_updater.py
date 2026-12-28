@@ -73,6 +73,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     stack_or_compose_fused_lora,
     swap_peft_swiglu_fc1_lora_b,
 )
+from sglang.multimodal_gen.runtime.post_training.dropped_weights import (
+    strike_off_written,
+)
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.weight_sync.tensor_bucket import (
@@ -194,12 +197,14 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
     "Inplace update to inference tensor outside InferenceMode is not allowed"
     and returns an HTTP error.
     """
-    with torch.inference_mode():
+    with torch.inference_mode(), strike_off_written(module) as note_written:
         # updates must land in the load-dtype originals, not in a use's copies
         leave_use_dtype(module)
         restore_weight_snapshot(module)
         model_params = dict(module.named_parameters())
-        weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
+        weights_iter = note_written(
+            _iter_module_weight_updates(module, weights_iter, model_params)
+        )
 
         offload_managers: list = []
         if is_layerwise_offloaded_module(module):

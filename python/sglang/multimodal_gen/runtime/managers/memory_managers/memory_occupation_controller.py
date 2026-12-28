@@ -14,6 +14,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
     restore_weight_snapshot,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import ComposedPipelineBase
+from sglang.multimodal_gen.runtime.post_training.dropped_weights import (
+    allocate_dropped,
+    drop_parameters,
+    unwritten_parameters,
+)
 from sglang.multimodal_gen.runtime.post_training.weights_updater import (
     get_updatable_modules,
 )
@@ -169,6 +174,30 @@ class MemoryOccupationController:
                 f"failed to move modules to {device}; rollback finished: error={e}"
             ) from e
 
+    def unwritten_weights(self) -> list[str]:
+        """Dropped parameters no weight update has rewritten yet."""
+        if self.pipeline is None:
+            return []
+        return sorted(
+            f"{module_name}.{name}"
+            for module_name, module in get_updatable_modules(self.pipeline).items()
+            for name in unwritten_parameters(module)
+        )
+
+    def _drop_weights(self, names: list[str]) -> None:
+        modules = get_updatable_modules(self.pipeline)
+        unknown = sorted(set(names) - modules.keys())
+        if unknown:
+            raise ValueError(f"drop_weights names unknown modules {unknown}")
+        offloaded = [n for n in names if _is_layerwise_offload_managed(modules[n])]
+        if offloaded:
+            raise ValueError(
+                f"drop_weights: {offloaded} are layerwise-offloaded, their weights "
+                "are in host memory already"
+            )
+        for name in names:
+            drop_parameters(modules[name])
+
     def _offload_active_modules_to_cpu(self) -> dict[str, str]:
         restore_map: dict[str, str] = {}
         for name, module in get_updatable_modules(self.pipeline).items():
@@ -196,7 +225,11 @@ class MemoryOccupationController:
         for device, names in grouped.items():
             self._move_modules(names, device)
 
-    def release_memory_occupation(self) -> dict[str, bool | str]:
+    def release_memory_occupation(
+        self, drop_weights: list[str] | None = None
+    ) -> dict[str, bool | str]:
+        """Move every module to host memory; the parameters of those named in
+        ``drop_weights`` are freed instead, for an update after resume to rewrite."""
         logger.info(f"[SLEEP] release_memory_occupation rank={self.rank}")
         if self._sleeping:
             return self._memory_occupation_result(
@@ -211,6 +244,8 @@ class MemoryOccupationController:
                 message="pipeline not initialized",
             )
 
+        if drop_weights:
+            self._drop_weights(drop_weights)
         self._sleep_restore_map = self._offload_active_modules_to_cpu()
         self._sleeping = True
         return self._memory_occupation_result(
@@ -231,6 +266,8 @@ class MemoryOccupationController:
                 message="pipeline not initialized",
             )
 
+        for module in get_updatable_modules(self.pipeline).values():
+            allocate_dropped(module)
         if not self._sleep_restore_map:
             self._sleeping = False
             return self._memory_occupation_result(
