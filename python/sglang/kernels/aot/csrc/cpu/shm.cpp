@@ -8,6 +8,7 @@
 #endif
 
 #include <ATen/ATen.h>
+#include <c10/util/ScopeExit.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -16,6 +17,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <memory>
 
 // states for collectives
 enum coll_state {
@@ -35,52 +38,6 @@ enum coll_state {
   coll_alt1_reduce_scatter_naive__copy_in_done,
   coll_alt2_reduce_scatter_naive__copy_in_done,
 };
-
-// SHM building blocks
-struct SharedData {
-  const char* name;
-  int descriptor;
-  void* bytes;
-  size_t nbytes;
-};
-
-void shared_open(SharedData* data, const char* name, size_t nbytes) {
-  int d = shm_open(name, O_RDWR, S_IRUSR | S_IWUSR);
-  if (d != -1) {
-    struct stat status;
-    fstat(d, &status);
-    if (status.st_size < static_cast<off_t>(nbytes)) {
-      close(d);
-      data->descriptor = -1;
-      errno = ENOENT;
-      return;
-    }
-    void* bytes = mmap(NULL, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, d, 0);
-    data->name = name;
-    data->descriptor = d;
-    data->bytes = bytes;
-    data->nbytes = nbytes;
-  } else {
-    if (errno != ENOENT) {
-      // don't print if shm can not be found because we want to loop over from
-      // caller again until the other ranks created the shm
-      printf("shared_open %s failed, errno=%d\n", name, errno);
-    }
-    data->descriptor = -1;
-  }
-}
-
-void shared_create(SharedData* data, const char* name, void* bytes, size_t nbytes) {
-  int d = shm_open(name, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
-  if (d != -1) {
-    nbytes = write(d, bytes, nbytes);
-    if (nbytes > 0) {
-      shared_open(data, name, nbytes);
-    }
-  } else {
-    printf("shared_create %s failed\n", name);
-  }
-}
 
 // SHM based allreduce helper functions
 // buffer that holds shm name
@@ -112,6 +69,34 @@ struct allreduce_workspace {
   ];
   int mapped;
 };
+
+// A missing or undersized peer workspace is still being created.
+static allreduce_workspace* map_workspace(const char* name, bool create) {
+  constexpr size_t nbytes = sizeof(allreduce_workspace);
+  const int fd = shm_open(name, create ? O_CREAT | O_RDWR : O_RDWR, S_IRUSR | S_IWUSR);
+  if (fd == -1 && !create && errno == ENOENT) {
+    return nullptr;
+  }
+  TORCH_CHECK(fd != -1, "shm_open failed for ", name, ", errno=", errno);
+  auto close_fd = c10::make_scope_exit([fd] { close(fd); });
+
+  if (create) {
+    std::unique_ptr<allreduce_workspace> initial(new allreduce_workspace);
+    initial->mapped = 0;
+    const ssize_t written = write(fd, initial.get(), nbytes);
+    TORCH_CHECK(written == static_cast<ssize_t>(nbytes), "Failed to write SHM workspace ", name, ", wrote ", written);
+  } else {
+    struct stat status;
+    TORCH_CHECK(fstat(fd, &status) == 0, "fstat failed for ", name, ", errno=", errno);
+    if (status.st_size < static_cast<off_t>(nbytes)) {
+      return nullptr;
+    }
+  }
+
+  void* bytes = mmap(nullptr, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  TORCH_CHECK(bytes != MAP_FAILED, "mmap failed for ", name, ", errno=", errno);
+  return static_cast<allreduce_workspace*>(bytes);
+}
 
 #define BUFFER0_OFFSET(current_buffer) current_buffer* NAIVE_ALLREDUCE_THRESHOLD
 #define BUFFER1_OFFSET(current_buffer) 2 * NAIVE_ALLREDUCE_THRESHOLD + current_buffer* MAX_BUF_SIZE
@@ -235,17 +220,8 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
       addr_string,
       port_string,
       group_name);
-  // create shared workspace for SHM based collectives
-  SharedData allreduce_buffer;
-  // allocate workspace_buf for current rank
-  struct allreduce_workspace* workspace_buf;
-  struct allreduce_workspace* workspace_buf_other;
-  workspace_buf = (struct allreduce_workspace*)malloc(sizeof(struct allreduce_workspace));
-  workspace_buf->mapped = 0;
   snprintf(shm_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, rank);
-  shared_create(&allreduce_buffer, shm_name, workspace_buf, sizeof(struct allreduce_workspace));
-  free(workspace_buf);
-  workspace_buf = (struct allreduce_workspace*)allreduce_buffer.bytes;
+  auto* workspace_buf = map_workspace(shm_name, /*create=*/true);
   workspace_buf->states[STATE_GROUP_SYMMETRIC_ALLREDUCE] =
       coll_alt2_allreduce_naive__copy_in_done;                            // symmetric_naive_all_reduce
   workspace_buf->states[STATE_GROUP_DISTRIBUTED_ALLREDUCE] = coll_begin;  // distributed_naive_reduce
@@ -277,12 +253,9 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
   for (int i = 0; i < size; i++) {
     if (i != rank) {
       snprintf(shm_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, i);
-      // printf("open %s, %d\n", shm_name, rank);
       do {
-        shared_open(&allreduce_buffer, shm_name, sizeof(struct allreduce_workspace));
-      } while (allreduce_buffer.descriptor == -1 && errno == ENOENT);
-      workspace_buf_other = (struct allreduce_workspace*)allreduce_buffer.bytes;
-      ctx->workspace[i] = workspace_buf_other;
+        ctx->workspace[i] = map_workspace(shm_name, /*create=*/false);
+      } while (ctx->workspace[i] == nullptr);
     } else {
       ctx->workspace[i] = workspace_buf;
     }
