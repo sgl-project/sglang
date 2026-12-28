@@ -125,8 +125,9 @@ _add(
     },
 )
 _add(
-    "gb300-tp8-c1",
+    "gb300-tp8-c1-base",
     """#8 v-c1i18d-1w: GB300, 1 prefill tray (1x TP4) + 1 TP8 decode worker (2 trays, MNNVL), concurrency 1.
+    The base TP8 c1 switch set (the int-18d build); gb300-tp8-c1 extends it.
     gb300-tp4-c1 + the TP8 set: ARMHC TP8 cluster + parallel lane poll, FlashInfer eh_proj / lm_head / fused_a at
     TP8, the KDA persist PB/GOFF build options, the S8 step-graph glue (KDA conv commit, prelude, publish,
     stream-ordered seq lens, grouped draft copy, ring commit), the S9 draft-extend top-1 / seed rows / DSA
@@ -163,10 +164,11 @@ _add(
     },
 )
 _add(
-    "gb300-tp8-c1-2w",
-    """#9 v-c1i18n-2w-b2: GB300, 1 prefill tray (1x TP4) + 2 TP8 decode workers (4 trays), concurrency 1
-    (frontend: --router-session-affinity-mode soft).
-    gb300-tp8-c1 + ARMHC parallel poll + parallel tail, KDA persist acquire-exit ticket, MoE SMEM expert
+    "gb300-tp8-c1",
+    """The full TP8 c1 switch set (the int-18n build). Served as #9 v-c1i18n-2w-b2 (GB300, 1 prefill tray
+    (1x TP4) + 2 TP8 decode workers (4 trays), concurrency 1, frontend --router-session-affinity-mode soft)
+    and as #9-1P1D (the same with one TP8 decode worker). The preset names the flag set, not the worker count.
+    gb300-tp8-c1-base + ARMHC parallel poll + parallel tail, KDA persist acquire-exit ticket, MoE SMEM expert
     scales + skip exit cluster barrier, fused sparse MLA W_UV=2 + bulk KV gather, B1 dynamic-tile verify
     logits, the S14 indexer q chain (deferred KV-norm join, fused q proj + norm, fused k gate GEMM), FlashInfer
     autotune side stream, the S15 NextN draft hop (no extend) + attention front + inline draft q chain, the S16
