@@ -1186,6 +1186,7 @@ at::Tensor dequantize_k_cache_paged_dsa_cpu(
 
   const at::Float8_e4m3fn* src_ptr = quant_k_cache.data_ptr<at::Float8_e4m3fn>();
   at::BFloat16* out_ptr = output.data_ptr<at::BFloat16>();
+  const bool is_pow2_page = page_size > 0 && (page_size & (page_size - 1)) == 0;
 
   AT_DISPATCH_INDEX_TYPES(page_table_1_flattened.scalar_type(), "dequantize_k_cache_paged_dsa_cpu", [&] {
     const index_t* idx_ptr = page_table_1_flattened.data_ptr<index_t>();
@@ -1201,7 +1202,7 @@ at::Tensor dequantize_k_cache_paged_dsa_cpu(
           dim_quant,
           group_size,
           [=](int64_t tok) { return tok * kv_strideS; });
-    } else if ((page_size & (page_size - 1)) == 0) {
+    } else if (is_pow2_page) {
       const int page_shift = __builtin_ctzll(static_cast<unsigned long long>(page_size));
       const int64_t page_mask = page_size - 1;
       dequantize_k_cache_paged_dsa_impl(

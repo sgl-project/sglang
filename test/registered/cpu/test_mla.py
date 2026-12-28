@@ -427,6 +427,17 @@ class TestFlashMLASparseFwd(CustomTestCase):
             strided_q=True,
         )
 
+        # Multi-threaded OOB index raises RuntimeError (not std::terminate)
+        T, H, S, topk = 8, 32, 64, 32
+        q = torch.randn(T, H, 256, dtype=torch.bfloat16)
+        kv = torch.randn(S, 1, 256, dtype=torch.bfloat16)
+        indices = torch.randint(0, S, (T, 1, topk), dtype=torch.int32)
+        indices[-1, 0, -1] = S
+        with self.assertRaises(RuntimeError):
+            torch.ops.sgl_kernel.flash_mla_sparse_fwd_cpu(
+                q, kv, indices, 256**-0.5, 256, None, None
+            )
+
 
 class TestDequantizeKCachePagedDsa(CustomTestCase):
     def _run_case(
@@ -548,14 +559,30 @@ class TestDequantizeKCachePagedDsa(CustomTestCase):
         self._run_case(S=64, num_tokens=0, d_nope=256, d_rope=0)
         self._run_case(S=64, num_tokens=0, d_nope=512, d_rope=64)
 
-        # Out-of-bounds index raises RuntimeError
+        # Out-of-bounds index raises RuntimeError (both serial and multi-threaded paths)
         kv_bf16 = torch.randn(16, 1, 256, dtype=torch.bfloat16)
-        packed, _ = _pack_dsa_fp8_kv(kv_bf16, 256, 0)
+        packed, ref_bf16 = _pack_dsa_fp8_kv(kv_bf16, 256, 0)
         for bad_idx in (-1, 16):
             with self.assertRaises(RuntimeError):
                 torch.ops.sgl_kernel.dequantize_k_cache_paged_dsa_cpu(
                     packed, torch.tensor([bad_idx], dtype=torch.int32), 128
                 )
+            # num_tokens >= parallel_for threshold (div_up(81920, 256) == 320)
+            mt_idx = torch.zeros(512, dtype=torch.int32)
+            mt_idx[-1] = bad_idx
+            with self.assertRaises(RuntimeError):
+                torch.ops.sgl_kernel.dequantize_k_cache_paged_dsa_cpu(
+                    packed, mt_idx, 128
+                )
+
+        # Smoke test through Python dispatch hook in dequant_k_cache.py
+        from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+            dequantize_k_cache_paged_dsa,
+        )
+
+        idx = torch.tensor([0, 3, 15, 7], dtype=torch.int32)
+        actual = dequantize_k_cache_paged_dsa(packed, idx, 128)
+        torch.testing.assert_close(actual, ref_bf16[idx], rtol=0, atol=0)
 
 
 if __name__ == "__main__":
