@@ -2666,6 +2666,19 @@ class Envs:
     # trtllm no-RoPE sparse MLA: pad the top-k page table to a multiple of 4
     # and build its per-row lengths in one launch.
     SGLANG_OPT_DSA_NOPE_PT_FUSED = EnvBool(False)
+    # Captured k-pool verify: the head gate, the key and the top-k paged
+    # metadata run on their own streams beside the q chain.
+    SGLANG_OPT_DSA_INDEXER_STREAM_SCHED = EnvBool(False)
+    # With it, the indexer's x projections launch before the attention's q_a,
+    # and the absorb waits for wq_b only.
+    SGLANG_OPT_DSA_INDEXER_PRELAUNCH = EnvBool(False)
+    # Under the indexer, the no-RoPE KV write and the absorb run on two streams.
+    SGLANG_OPT_DSA_DECODE_ABSORB_SPLIT_STREAMS = EnvBool(False)
+    # k-pool tail write: one program per closed pool (bit-exact).
+    SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL = EnvBool(False)
+    # The k-pool top-k also writes the padded no-RoPE sparse MLA page table and
+    # its lengths (needs SGLANG_OPT_DSA_NOPE_PT_FUSED).
+    SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE = EnvBool(False)
 
     # ===================================================================
     # Muse Spark

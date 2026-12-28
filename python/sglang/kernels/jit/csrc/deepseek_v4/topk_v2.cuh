@@ -110,6 +110,10 @@ struct PageTransform {
   uint32_t pool_bits = 0;
   uint32_t tail_count = 0;
   uint32_t out_cols = 0;
+  // transform_kpool_lens: this row's length slot and the padded row width;
+  // columns [out_cols, pad_cols) are written -1. nullptr / 0: off.
+  int32_t* lens_out = nullptr;
+  uint32_t pad_cols = 0;
 
   SGL_DEVICE int32_t page_to_indices(uint32_t i) const {
     const uint32_t mask = (1u << page_bits) - 1u;
@@ -138,6 +142,8 @@ struct TopKPagedParams {
   const int32_t* __restrict__ out_offsets;
   uint32_t pool_bits;
   uint32_t out_cols;
+  int32_t* __restrict__ lens_out = nullptr;  // per-row active lengths (KPOOL only), nullable
+  uint32_t pad_cols = 0;                     // padded row width (KPOOL only)
 
   SGL_DEVICE const GlobalMetadata& global() const {
     return *reinterpret_cast<const GlobalMetadata*>(metadata);
@@ -164,6 +170,8 @@ struct TopKPagedParams {
       transform.tail_count =
           token_seq_lens == nullptr ? 0u : static_cast<uint32_t>(token_seq_lens[batch_id]) & pool_mask;
       transform.out_cols = out_cols;
+      transform.lens_out = lens_out == nullptr ? nullptr : lens_out + batch_id;
+      transform.pad_cols = pad_cols;
     }
     return transform;
   }
@@ -211,7 +219,9 @@ kpool_expand(uint32_t num_pools, uint32_t topk, int32_t* out, const PageTransfor
   const uint32_t history = min(num_pools, topk) << pool_bits;
   const uint32_t tail_end = history + t.tail_count;
   const uint32_t tail_base = num_pools << pool_bits;
-  for (uint32_t col = threadIdx.x; col < t.out_cols; col += kBlockSize) {
+  const uint32_t n_cols = t.pad_cols > t.out_cols ? t.pad_cols : t.out_cols;
+  uint32_t n_valid = 0;
+  for (uint32_t col = threadIdx.x; col < n_cols; col += kBlockSize) {
     int32_t value = -1;
     if (col < history) {
       const int32_t pool_id = selected(col >> pool_bits);
@@ -220,6 +230,21 @@ kpool_expand(uint32_t num_pools, uint32_t topk, int32_t* out, const PageTransfor
       value = t.kpool_token(tail_base + (col - history));
     }
     out[col] = value;
+    n_valid += value >= 0 ? 1u : 0u;
+  }
+  if (t.lens_out != nullptr) {
+    // pad_trtllm_nope_sparse_page_table's per-row count of entries >= 0 (a
+    // block-wide sum of the per-thread counts, bit by bit; every caller runs
+    // this with the whole block), and its empty-row fix (entry 0 -> token 0,
+    // length 1). Thread 0 wrote out[0] itself above.
+    const uint32_t per_thread_max = (n_cols + kBlockSize - 1) / kBlockSize;  // block-uniform
+    const uint32_t n_bits = 32u - static_cast<uint32_t>(__clz(static_cast<int>(per_thread_max)));
+    uint32_t total = 0;
+    for (uint32_t b = 0; b < n_bits; ++b) total += static_cast<uint32_t>(__syncthreads_count((n_valid >> b) & 1u)) << b;
+    if (threadIdx.x == 0) {
+      if (total == 0) out[0] = 0;
+      *t.lens_out = total > 0 ? static_cast<int32_t>(total) : 1;
+    }
   }
 }
 
@@ -1614,6 +1639,57 @@ struct TopKKernel {
       const uint32_t page_size,
       const uint32_t pool_size,
       const tvm::ffi::TensorView metadata) {
+    transform_kpool_impl(
+        scores, pool_lens, token_seq_lens, page_table, out_offsets, out, page_size, pool_size, metadata, nullptr, 0);
+  }
+
+  /**
+   * \brief `transform_kpool` that also writes each row's active length (the number of entries >= 0,
+   * at least 1, with the empty-row fix of pad_trtllm_nope_sparse_page_table) into `lens` and fills
+   * columns [out.size(1), pad_cols) of each row with -1 (they must lie inside the row stride).
+   */
+  static void transform_kpool_lens(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView pool_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> token_seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
+      const tvm::ffi::TensorView out,
+      const uint32_t page_size,
+      const uint32_t pool_size,
+      const tvm::ffi::TensorView metadata,
+      const tvm::ffi::TensorView lens,
+      const uint32_t pad_cols) {
+    using namespace host;
+    RuntimeCheck(lens.dtype().code == kDLInt && lens.dtype().bits == 32, "lens must be int32");
+    RuntimeCheck(lens.ndim() == 1 && lens.size(0) == out.size(0), "lens must be [batch]");
+    RuntimeCheck(pad_cols >= out.size(1) && static_cast<int64_t>(pad_cols) <= out.stride(0), "pad_cols out of row");
+    transform_kpool_impl(
+        scores,
+        pool_lens,
+        token_seq_lens,
+        page_table,
+        out_offsets,
+        out,
+        page_size,
+        pool_size,
+        metadata,
+        static_cast<int32_t*>(lens.data_ptr()),
+        pad_cols);
+  }
+
+  static void transform_kpool_impl(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView pool_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> token_seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
+      const tvm::ffi::TensorView out,
+      const uint32_t page_size,
+      const uint32_t pool_size,
+      const tvm::ffi::TensorView metadata,
+      int32_t* const lens_ptr,
+      const uint32_t pad_cols) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
     auto L = SymbolicSize{"max_seq_len"};
@@ -1697,6 +1773,8 @@ struct TopKKernel {
         .out_offsets = out_offsets_ptr,
         .pool_bits = static_cast<uint32_t>(std::countr_zero(pool_size)),
         .out_cols = out_cols,
+        .lens_out = lens_ptr,
+        .pad_cols = pad_cols,
     };
     launch<TopKMode::KPOOL>(params, static_cast<uint32_t>(L.unwrap()), device_.unwrap());
   }

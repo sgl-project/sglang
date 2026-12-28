@@ -66,6 +66,7 @@ def _jit_topk_v2_module(
         ("topk_transform_candidates_paged", f"{kernel}::transform_candidates_paged"),
         ("topk_plan", f"{kernel}::plan"),
         ("topk_transform_kpool", f"{kernel}::transform_kpool"),
+        ("topk_transform_kpool_lens", f"{kernel}::transform_kpool_lens"),
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
     ]
     return load_jit(
@@ -425,6 +426,40 @@ def topk_transform_kpool_v2(
         page_size,
         pool_size,
         metadata,
+    )
+
+
+def topk_transform_kpool_lens_v2(
+    scores: torch.Tensor,
+    pool_lens: torch.Tensor,
+    out: torch.Tensor,
+    pool_size: int,
+    metadata: torch.Tensor,
+    lens: torch.Tensor,
+    pad_cols: int,
+    *,
+    token_seq_lens: Optional[torch.Tensor] = None,
+    page_table: Optional[torch.Tensor] = None,
+    page_size: int = 1,
+    out_offsets: Optional[torch.Tensor] = None,
+) -> None:
+    """:func:`topk_transform_kpool_v2` that also writes the per-row lengths of
+    pad_trtllm_nope_sparse_page_table into ``lens`` (entries >= 0, at least 1;
+    an empty row's entry 0 becomes token 0) and -1 into columns
+    ``[out.size(1), pad_cols)``, which must lie inside ``out``'s row stride.
+    Same selection kernel, same values."""
+    _jit_topk_v2_module().topk_transform_kpool_lens(
+        scores,
+        pool_lens,
+        token_seq_lens,
+        page_table,
+        out_offsets,
+        out,
+        page_size,
+        pool_size,
+        metadata,
+        lens,
+        pad_cols,
     )
 
 
