@@ -14,9 +14,18 @@ Use the SGLang checkout that will actually serve the model. Start with `E0_RESUL
 | Check platform and feature coverage | `reference/support_features.mdx`, `reference/support_models.mdx`; for a specific switch check `reference/environment_variables.mdx`. |
 | Find a starting configuration | `model-deployment/best-practices/` for the matching model, precision, device and deployment role. A similar model is a hypothesis, not a preset. |
 | Distinguish queueing from memory or batch limits | Repo-root `docs/docs/advanced_features/hyperparameter_tuning.mdx`. Check Ascend applicability before adopting a general recommendation. |
-| Investigate remaining hotspots after existing fusions | `optimization/profiling.mdx` for trace collection; `development/operator_performance_optimizing.mdx` for operator benchmarks and optimization. Keep profiling separate from formal timing. |
+| Diagnose a feature result or locate a hotspot at any tuning step | Follow `optimization/profiling.mdx` for trace collection and `development/operator_performance_optimizing.mdx` for operator benchmarks. |
 
 Cross-check the recommendation with the coordinator KBs, MindIE KB, pinned source and installed runtime. Log the revision, path/section, applicable conditions and one testable change in `KNOWLEDGE_LOG.md`. Reuse that lookup until the question or revision changes. If a page is missing or conflicts with the runtime, record the gap and verify locally. Never infer unsupported status from missing documentation or claim a gain without a matched trial.
+
+## Diagnose a tie or regression
+
+Use profiling whenever it can guide the next change. In S4 and S5, investigate a flat or worse result on each affected phase before closing the feature. A speedup in P does not explain a regression in D.
+
+1. **Compare the same work.** Keep the unprofiled AISBench results. Have the service owner collect short, warmed control and candidate traces with `msprof` or `torch_npu.profiler` in separate diagnostic windows. Reuse matching traces. Match the frozen workload and deployment except for the change under test. Check actual batches, cache reuse and any coupled changes. If a dependency also changed, isolate it or limit the finding to the combination.
+2. **Prove execution and account for time.** Locate the expected calls on the host and device timelines. Quantify coverage and fallback at the measured shapes. Compare time per equivalent batch or delivered token on the critical rank and its peers. Show where time was saved, added or hidden by overlap. Include exposed copies, synchronization, idle gaps and communication. Flags, stack samples and summed kernel durations alone cannot establish this.
+3. **Test the explanation.** For graphs, compare replay coverage with refresh and copy costs. For overlap, measure concurrent work and waits at the join. For near-zero speculative acceptance, check proposals and verification against the same committed history, positions and KV state. Separate draft and verify cost per committed token. Investigate unexpected counters even when the feature ran.
+4. **Resolve or keep open.** If dispatch is missing, falls back unexpectedly or reveals a defect, correct it, recheck affected gates, profile the fix and retime without instrumentation. Reuse valid unprofiled results for unchanged builds and settings. Repeat a matched comparison if noise could explain the difference. Cite both traces, the mechanism and unprofiled measurements for any no-gain verdict. If capture fails, distorts the path or leaves the cause unclear, record the gap and next test. Continue independent work with the verified control.
 
 ## S4: choose the execution path
 

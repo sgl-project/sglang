@@ -85,6 +85,8 @@ Use the [official AISBench cases](assets/README.md#adapt-the-scripts) and [scori
 
 Report actual lengths and cache hit rates. Small shared prefixes in P and short uncached tails in D are valid. Never patch, restart or rerun just to reach 0% or 100%. Run each phase when ready. Joint recommendations require both results on the same deployment and concurrency apart from phase flags.
 
+**Include [profiling](references/performance-tuning.md#diagnose-a-tie-or-regression) in every S4/S5 brief.** If a feature ties or regresses, the worker must profile both paths for the affected workload. PM may keep the control immediately. Only conclude “no gain on this workload” when traces confirm the feature ran and explain the measured result. Otherwise keep the diagnosis open through handoff, resume and final reporting.
+
 ### S4 FEATURES (fixed order)
 
 Dispatch **one worker per applicable direction**, in order, with the relevant [tuning row](references/performance-tuning.md#s4-choose-the-execution-path) and last verified control. PM checks real use, quality, matched results and rollback before stacking. Adapt missing code. Record reasons for inapplicability or next tests for gaps.

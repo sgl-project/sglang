@@ -30,6 +30,7 @@ Use the formal AISBench total only. Keep the original reports, per-request detai
 - Compare like phases with the same workload, precision, input digest, device set and concurrency. For topology trials change only the parallel split and its required dependencies. Establish a fresh control at the chosen split before claiming any subsequent feature gain. A concurrency sweep locates operating points, not a feature speedup.
 - Check actual execution and regressions in G1, G3 and G4. Defer G2 to S6. Joint eligibility requires both phases on the same configuration and concurrency apart from phase flags. Report non-dominated points when throughput trades off; never add P and D rates or promote incomplete pairs.
 - For each [S4/S5 experiment](performance-tuning.md), record the hypothesis, applicability, effective path, patch/config SHA, P and D results or gaps, quality, rollback, decision and next action. A rejected flag alone is not an adaptation attempt. Separate tool errors from experiment failures.
+- For a tie or regression, link the [paired profiles and diagnosis](performance-tuning.md#diagnose-a-tie-or-regression) in `BOTTLENECKS.md`. PM checks both traces and the unprofiled results before accepting a workload-specific no-gain conclusion. If evidence is missing, keep the measured delta and record the open question, owner and next check. A failed or invalid run has no performance verdict.
 
 ## Evidence rules
 
@@ -136,6 +137,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - in_flight: <unsubmitted | unknown | job ID/PID + receipt | terminal + cleanup evidence>
 - last_evidence: <confirmed or falsified fact, path:line or hash>
 - phase_pairs: P=<baseline, candidate>; D=<baseline, candidate>; <deferred dependency + next probe>
+- open_diagnoses: <feature, phase, BOTTLENECKS.md entry, owner and next check, or none>
 - next_action: <one concrete next step>
 - blockers: <list with evidence paths>
 - waivers: <none | user-confirmed scope changes>
@@ -188,10 +190,13 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 ### `BOTTLENECKS.md`
 
 ```markdown
-# Bottleneck decomposition (trial <id>, profile <path>)
-| phase | component | observed_ms | share | L_compulsory | delta_core | delta_outer | evidence |
-- prefill/decode separated; include shapes/dtypes/callers and top kernels.
-- candidate ranking: <1..n with expected gain, risk, cost>
+# Profiling evidence for <feature> in <P or D>
+- Comparison: <control and candidate trial IDs, unprofiled results, workload, actual shapes and coupled changes>
+- Traces: <control and candidate paths, rank, stream and time range, active calls and fallback counts>
+- Critical path: <kernels, callers, dtypes, time per unit of work before and after, exposed costs and overlap>
+- Diagnosis: <cause and test, or evidence gap, owner and next check>
+- Decision: <scope of finding, configuration retained, rollback and retest evidence>
+- Candidate ranking: <expected gain, risk, cost>
 ```
 
 ### trial `meta.json`
