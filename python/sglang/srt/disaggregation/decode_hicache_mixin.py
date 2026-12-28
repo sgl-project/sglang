@@ -67,6 +67,17 @@ def _bigram_boundary_tokens(tree_cache) -> int:
 class DecodeHiCachePreallocMixin:
     """HiCache hooks for ``DecodePreallocQueue``: issue prefetch + reserve tokens."""
 
+    def _take_whole_promised_prefix(self) -> None:
+        """Let a load-back run however few tokens it moves.
+
+        Admission promises the prefill the whole L1 + L2 prefix, so the host
+        part has to reach the device whatever its size. The cache's default
+        size gate refuses a short one, and the restore then fails the request
+        after the prefill has already computed its prompt.
+        """
+        if self.scheduler.enable_decode_hicache:
+            self.tree_cache.load_back_threshold = 1
+
     def _build_decode_prefix_match(
         self, req: Req, result: Any, *, max_prefix_len: Optional[int] = None
     ) -> DecodePrefixMatch:

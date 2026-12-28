@@ -656,6 +656,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.request_retirer = request_retirer
         self.transfer_queue = transfer_queue
         self.tree_cache = tree_cache
+        self._take_whole_promised_prefix()
         self.host_pool = None
         self.host_reserved_tokens = 0
         self.host_window_entries = []

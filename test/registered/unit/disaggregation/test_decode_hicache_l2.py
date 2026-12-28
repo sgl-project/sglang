@@ -115,11 +115,17 @@ class _Queue(DecodeHiCachePreallocMixin, DecodeHiCacheTransferMixin):
     def __init__(self, cache):
         self.tree_cache = cache
         self.scheduler = SimpleNamespace(enable_decode_hicache=True)
+        # Same call the prealloc queue makes on a decode (see
+        # DecodePreallocQueue.__init__): a promised span loads at any size.
+        self._take_whole_promised_prefix()
 
 
 class TestDecodeHiCacheL2(CustomTestCase):
     def setUp(self):
         super().setUp()
+        self._build(page_size=128)
+
+    def _build(self, page_size):
         self.allocator = TokenToKVPoolAllocator(
             size=1024, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
         )
@@ -133,7 +139,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
                 tree_core_backend="python",
                 req_to_token_pool=self.pool,
                 token_to_kv_pool_allocator=self.allocator,
-                page_size=128,
+                page_size=page_size,
                 tree_slots=tree_slots_of((ComponentType.FULL,)),
             )
         )
@@ -143,6 +149,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
             ComponentType.FULL
         ]._full_kv_pool_host = self.controller.mem_pool_host
         self.cache.tree_core.set_hicache_enabled()
+        # The cache's own default; _Queue takes it down the way a decode does.
         self.cache.load_back_threshold = 10
         self.queue = _Queue(self.cache)
         storage_probe = patch.object(
@@ -183,12 +190,12 @@ class TestDecodeHiCacheL2(CustomTestCase):
             prefix_match=pm,
         )
 
-    def _host_prefix(self):
+    def _host_prefix(self, tail=128):
         l1 = self._insert(128)
         holder = self.cache.lock(l1)
-        l2 = self._insert(256)
+        l2 = self._insert(128 + tail)
         self._backup(l2)
-        self.cache.evict(EvictParams(num_tokens=128))
+        self.cache.evict(EvictParams(num_tokens=tail))
         self.addCleanup(self.cache.unlock, holder)
         return l1
 
@@ -297,6 +304,40 @@ class TestDecodeHiCacheL2(CustomTestCase):
         for dr in (loader, follower):
             self.queue._commit_hicache_local_restore_to_req(dr)
             self.cache.unlock(dr.req.lock)
+        self.cache.sanity_check()
+
+    def test_a_short_host_tail_is_restored_not_refused(self):
+        """Admission promised this span, so its host part must load however
+        short it is. Under the cache's own size gate the load is refused, and
+        the request fails after the prefill has already computed its prompt."""
+        self._build(page_size=1)
+        self._host_prefix(tail=5)
+        self.assertEqual(self.cache.load_back_threshold, 1)
+
+        self.cache.load_back_threshold = 10
+        refused = self._request(0)
+        with self.assertLogs(
+            "sglang.srt.disaggregation.decode_hicache_mixin", level="WARNING"
+        ):
+            self.queue._process_hicache_local_restores([refused])
+        self.assertEqual(refused.hicache_restore_status, HiCacheRestoreResult.FAILED)
+        self.queue._clean_hicache_prefetch_resources(refused)
+        self.cache.unlock(refused.req.lock)
+
+        self.cache.load_back_threshold = 1
+        dr = self._request(1)
+        self.queue._process_hicache_local_restores([dr])
+        self.assertEqual(HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Transferring)
+        self._complete()
+        self.queue._process_hicache_local_restores([dr])
+        self.assertEqual(HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Success)
+        self.queue._commit_hicache_local_restore_to_req(dr)
+        self.assertEqual(dr.req.prefix_len, 133)
+        torch.testing.assert_close(
+            self.pool.req_to_token[dr.req.kv.req_pool_idx, :133].long(),
+            self.cache.prefix_device_indices(dr.req).long(),
+        )
+        self.cache.unlock(dr.req.lock)
         self.cache.sanity_check()
 
     def test_tp_restore_readiness_is_synchronized_by_transfer_poll(self):
