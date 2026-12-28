@@ -85,11 +85,6 @@ impl crate::PreparedChat {
         if let Some(ids) = &self.ids {
             return Ok(ids.iter().map(|&id| id as i32).collect());
         }
-        if self.add_special_tokens {
-            let mut ids = tokenizer.encode(self.prompt.as_str(), true)?;
-            append_continuation(tokenizer, &mut ids, &self.continuation)?;
-            return Ok(ids);
-        }
         let segments = self.prompt.encode_segments().unwrap_or_else(|| {
             vec![dynamo_tokenizers::EncodeSegment::new(
                 self.prompt.as_str(),
@@ -109,7 +104,11 @@ impl crate::PreparedChat {
             }
             return Ok(ids);
         }
-        tokenizer.encode_chat(&segments, &self.continuation)
+        tokenizer.encode_chat_with_special_tokens(
+            &segments,
+            &self.continuation,
+            self.add_special_tokens,
+        )
     }
 }
 

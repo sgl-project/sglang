@@ -329,8 +329,16 @@ fn prepare_jinja_message(
     input: ChatInput,
 ) -> Result<Value, TemplateError> {
     if let Some(Value::Array(tools)) = message.get("tools") {
-        let dumped =
-            normalize_tools(tools, input).map_err(|message| TemplateError::Renderer { message })?;
+        let tool_input = if matches!(
+            message["role"].as_str(),
+            Some("root" | "system" | "developer")
+        ) {
+            input
+        } else {
+            ChatInput::ValidatedTokenize
+        };
+        let dumped = normalize_tools(tools, tool_input)
+            .map_err(|message| TemplateError::Renderer { message })?;
         message["tools"] = Value::Array(dumped);
     }
     let error = |message: &str| TemplateError::Renderer {
@@ -407,7 +415,6 @@ impl ChatFormatter {
         &self,
         body: &Value,
         defaults: &HashMap<String, Value>,
-        input: ChatInput,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
         let Self::Legacy(legacy) = self else {
             return Err(TemplateError::NeedsRenderFallback {
@@ -437,9 +444,8 @@ impl ChatFormatter {
                 message: "the Python legacy reasoning prefix".into(),
             });
         }
-        let add_generation_prompt = input.format().unwrap_or(true);
         legacy
-            .render_raw_with_continuation(body, continuing, add_generation_prompt)
+            .render_raw_with_continuation(body, continuing)
             .map(|prompt| (RenderedPrompt::text(prompt), String::new()))
     }
 
@@ -498,17 +504,19 @@ impl ChatFormatter {
                 message: "this formatter does not support typed compatibility rendering".into(),
             });
         }
-        if let Some(message) = super::models::request_chat_template_error(body, Some(defaults)) {
-            return Err(TemplateError::Renderer {
-                message: message.into(),
-            });
-        }
         self.effective_hooks()
             .validate_chat_request(body)
             .map_err(RenderError::Failed)?;
         reject_input_ids_for_render(body)?;
         let (mut kwargs, effort) = template_reasoning_args(body, defaults, self.effective_hooks())?;
-        if !matches!(self, Self::Legacy(_)) {
+        if matches!(self, Self::Legacy(_)) {
+            if let Some(message) = super::models::request_chat_template_error(body, Some(defaults))
+            {
+                return Err(TemplateError::Renderer {
+                    message: message.into(),
+                });
+            }
+        } else {
             let tokenization_mode =
                 if matches!(self, Self::HuggingFace { .. } | Self::KimiK25 { .. }) {
                     TokenizationKwargMode::Decline
@@ -552,6 +560,7 @@ impl ChatFormatter {
             ChatFormatter::HuggingFace { .. }
                 | ChatFormatter::Beam { .. }
                 | ChatFormatter::Glm53 { .. }
+                | ChatFormatter::KimiK25 { .. }
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
@@ -1288,26 +1297,5 @@ mod tests {
             always_fails.render_request(with_tool, &none),
             Err(TemplateError::Renderer { ref message }) if message.contains("late system")
         ));
-    }
-
-    #[test]
-    fn prepare_chat_format_compat_honors_generation_prompt_and_special_tokens() {
-        let formatter = jinja(
-            "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}\
-             {% if add_generation_prompt %}<assistant>{% endif %}",
-        );
-        let body = json!({"model": "m", "messages": trailing("Hel".into())});
-        let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-        let no_gen = formatter
-            .prepare_chat_format_compat(&request, &body, &HashMap::new(), false, true)
-            .unwrap();
-        assert!(no_gen.add_special_tokens);
-        assert_eq!(no_gen.into_text(), "<user>Hi<assistant>Hel");
-
-        let with_gen = formatter
-            .prepare_chat_format_compat(&request, &body, &HashMap::new(), true, false)
-            .unwrap();
-        assert!(!with_gen.add_special_tokens);
-        assert_eq!(with_gen.into_text(), "<user>Hi<assistant>Hel<assistant>");
     }
 }

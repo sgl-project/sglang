@@ -140,7 +140,6 @@ impl LegacyFormatter {
         &self,
         body: &Value,
         continuing: bool,
-        add_generation_prompt: bool,
     ) -> Result<String, TemplateError> {
         let mut system_message = self.spec.system_message.clone();
         let mut messages: Vec<(String, String)> = Vec::new();
@@ -208,13 +207,7 @@ impl LegacyFormatter {
         }
         let continuing = continuing && last_is_assistant;
         // `render_legacy_request` already enforced `may_append_reasoning_prefix`.
-        self.finalize_prompt(
-            &system_message,
-            &mut messages,
-            continuing,
-            add_generation_prompt,
-            None,
-        )
+        self.finalize_prompt(&system_message, &mut messages, continuing, true, None)
     }
 
     fn finalize_prompt(

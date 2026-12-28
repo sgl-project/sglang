@@ -246,6 +246,7 @@ impl ValidatedTokenizeChat {
         defaults: &HashMap<String, Value>,
         options: ChatPrepareOptions,
     ) -> Result<Self, TemplateError> {
+        ChatFormatter::normalize_tokenize_effort(&mut body)?;
         ChatFormatter::validate_chat_fields(&body, Some(defaults))?;
         models::validate_tokenize_tools(&mut body, options.allow_unverified_schema_regex)
             .map_err(TemplateError::from)?;
@@ -534,7 +535,7 @@ impl ChatFormatter {
                 .map_err(RenderError::from),
             ChatFormatter::Legacy(_) => {
                 return self
-                    .render_legacy_request(request, default_kwargs, input)
+                    .render_legacy_request(request, default_kwargs)
                     .map(|(prompt, continuation)| PreparedChat::new(prompt, continuation));
             }
             _ => Err(RenderError::Declined("this formatter's requests".into())),
@@ -707,7 +708,7 @@ impl ChatFormatter {
             .map_err(TemplateError::from)
     }
 
-    pub(super) fn validate_chat_format_mode(
+    fn validate_chat_format_mode(
         &self,
         request: &Value,
         add_generation_prompt: bool,
@@ -785,9 +786,11 @@ impl ChatFormatter {
         hooks
             .validate_chat_request(request)
             .map_err(RenderError::Failed)?;
-        if hooks.needs_effort_validation() {
-            template::template_reasoning_args(request, defaults, hooks)
-                .map_err(TemplateError::from)?;
+        if hooks.needs_effort_validation()
+            && let Err(RenderError::Failed(message)) =
+                template::template_reasoning_args(request, defaults, hooks)
+        {
+            return Err(TemplateError::Renderer { message });
         }
         Ok(())
     }
@@ -908,9 +911,14 @@ impl ChatFormatter {
             ChatFormatter::DeepSeekV41(tokenizer) => (true, tokenizer.as_ref()?),
             _ => return None,
         };
-        if let Some(messages) = request["messages"].as_array()
-            && let Err(error) = self::models::validate_tools_only(&request, messages, false)
-        {
+        if let Err(error) = reject_input_ids_for_render(&request) {
+            return Some(Err(error));
+        }
+        let messages = match Self::validate_chat_fields(&request, Some(default_kwargs)) {
+            Ok(messages) => messages,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Err(error) = self::models::validate_tools_only(&request, messages, false) {
             return Some(Err(TemplateError::from(error)));
         }
         let encoded = render_deepseek_v4(v41, ChatInput::Chat, &request, default_kwargs).and_then(

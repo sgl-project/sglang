@@ -575,7 +575,7 @@ pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(),
 /// and `_validate_request`'s schema-type normalization. `Function._serialize`
 /// keeps the keys in the order the client sent them, then the rest as declared,
 /// and leaves out an unset `strict` or `defer_loading`.
-pub(crate) fn function_dump(tool: &Value, input: ChatInput) -> Result<Map<String, Value>, String> {
+pub(super) fn function_dump(tool: &Value, input: ChatInput) -> Result<Map<String, Value>, String> {
     Ok(dump_function(tool, function_fields(tool)?, input))
 }
 
