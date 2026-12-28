@@ -90,6 +90,7 @@ from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, ge
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol, ErgoTokenizer
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -574,7 +575,8 @@ class Req(ReqDllmMixin):
         self.routing_key = routing_key
 
         # Check finish
-        self.tokenizer = None
+        self._tokenizer = None
+        self._ergo_stop_protocol: Optional[ErgoControlProtocol] = None
         self._cached_stop_token_ids: Optional[frozenset[int]] = None
         self._stop_ids_tokenizer = None
         self._stop_ids_sampling_params = None
@@ -1365,17 +1367,24 @@ class Req(ReqDllmMixin):
             self.sampling_params.stop_regex_max_len + 1,
         )
 
+    @property
+    def tokenizer(self):
+        return self._tokenizer
+
+    @tokenizer.setter
+    def tokenizer(self, tokenizer):
+        self._tokenizer = tokenizer
+        self._ergo_stop_protocol = (
+            tokenizer.control_protocol if isinstance(tokenizer, ErgoTokenizer) else None
+        )
+        self._ergo_stop_cursor = None
+
     def _extend_ergo_stop_prefix(
         self, start: int, new_accepted_len: int, accepted_tokens: Optional[List[int]]
     ) -> Optional[int]:
         """Skip adjacent Ergo reasoning blocks only until the first answer token."""
-        protocol = getattr(self.tokenizer, "control_protocol", None)
+        protocol = self._ergo_stop_protocol
         if protocol is None:
-            return start
-
-        from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol
-
-        if not isinstance(protocol, ErgoControlProtocol):
             return start
 
         # Output is append-only within a generation. Preview may inspect a draft

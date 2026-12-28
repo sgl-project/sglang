@@ -15,7 +15,7 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
     update_req_reasoning_tokens,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol
+from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol, ErgoTokenizer
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -57,6 +57,11 @@ class _FakeTokenizer:
 
     def decode(self, ids):
         return "".join(ID_TO_TEXT[int(i)] for i in ids)
+
+
+class _FakeErgoTokenizer(_FakeTokenizer, ErgoTokenizer):
+    def __init__(self, protocol):
+        self.control_protocol = protocol
 
 
 class _MockTokenizerForNormalize:
@@ -258,6 +263,9 @@ class TestStopStrSpeculative(unittest.TestCase):
                     initial_reasoning_state=InitialReasoningState.OPEN,
                 )
                 if ergo:
+                    req.tokenizer = _FakeErgoTokenizer(protocol)
+                else:
+                    # An unrelated tokenizer with a matching attribute is not Ergo.
                     req.tokenizer.control_protocol = protocol
                 if token_stop:
                     req.sampling_params.stop_token_ids = {token_stop}
