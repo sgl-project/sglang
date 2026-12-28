@@ -129,7 +129,7 @@ def _run_both_verify_no_rkv(
     cuda_log: FakeViolationLog,
     ref_log: FakeViolationLog,
     assert_equal: bool = True,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
 ) -> None:
     """``_run_both_verify`` with empty real_kv sources / NONE mode — the most common in-place verify run."""
     _run_both_verify(
@@ -205,7 +205,7 @@ def _stamp_clean_kv_chain(
     launch_canary_write_kernel_torch_reference(
         context=VerifyOrWriteContext(
             canary_buf=cuda_buf,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             violation_ring=log.ring,
             violation_write_index=log.write_index,
             slot_run_counter=log.slot_run_counter,
@@ -1310,7 +1310,7 @@ class TestLayoutAndScheduling:
         launch_canary_verify_kernel(
             context=VerifyOrWriteContext(
                 canary_buf=canary_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=log.ring,
                 violation_write_index=log.write_index,
                 slot_run_counter=log.slot_run_counter,
@@ -1367,7 +1367,7 @@ class TestLayoutAndScheduling:
         runner(
             context=VerifyOrWriteContext(
                 canary_buf=canary_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=log.ring,
                 violation_write_index=log.write_index,
                 slot_run_counter=log.slot_run_counter,
@@ -1717,7 +1717,7 @@ class TestViolationRing:
         buf_pair = _buf_pair()
         _stamp_head(buf_pair, slot_idx=1, token=1)
 
-        for tag in (CanaryLaunchTag.HEAD_K_FULL, CanaryLaunchTag.SWEEP_V_SWA):
+        for tag in (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.SWEEP_SWA):
             plan_pair = _plan_pair_single(slot_idx=1, position=99)
             cuda_log, _ = run_verify_diff(
                 buf_pair=buf_pair, plan_pair=plan_pair, kernel_kind=tag
@@ -1748,7 +1748,7 @@ class TestViolationRing:
         # verify kernel skips the token check (no TOKEN_MISMATCH bit) but the row's
         # expected_token field reflects the gathered sentinel value.
         # expected_aux = expected_chain_hash = splitmix64(ANCHOR) signed (same value as stored_chain_hash).
-        kernel_kind_val = int(CanaryLaunchTag.HEAD_K_FULL)
+        kernel_kind_val = int(CanaryLaunchTag.HEAD_FULL)
         slot_idx_val = 5
         position_val = 0
         stored_token_val = 33
@@ -1835,7 +1835,7 @@ class TestViolationRing:
             prev_slot_indices=[-1] * 4,
             device=_DEVICE,
         )
-        launch_tag = CanaryLaunchTag.HEAD_V_SWA
+        launch_tag = CanaryLaunchTag.HEAD_SWA
         cuda_log, _ = run_verify_diff(
             buf_pair=buf_pair, plan_pair=plan_pair, kernel_kind=launch_tag
         )

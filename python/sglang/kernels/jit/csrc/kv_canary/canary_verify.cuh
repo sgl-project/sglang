@@ -46,7 +46,9 @@ struct VerifyKernelParams {
   RealKvHashMode real_kv_hash_mode;
 };
 
-template <bool CHECK_VERIFY_EXPECTED_TOKEN>
+// CHECK_FINGERPRINT: compare each row's fingerprint with its bytes. Off for the head
+// pass, which runs before this forward's tail seals the rows it stamped.
+template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool CHECK_FINGERPRINT>
 __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ p) {
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t stride = gridDim.x * blockDim.x;
@@ -81,15 +83,10 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
     const int64_t stored_token = row[kCanaryFieldToken];
     const int64_t stored_position = row[kCanaryFieldPosition];
     const int64_t stored_chain_hash = row[kCanaryFieldPrevHash];
-    const int64_t stored_real_kv_hash = row[kCanaryFieldRealKvHash];
 
     const bool prev_reachable = (prev_slot_idx != kTokenToKvSlotPadding);
     const int64_t expected_chain_hash =
         prev_reachable ? static_cast<int64_t>(compute_slot_hash(p.labels, prev_slot_idx)) : stored_chain_hash;
-
-    const uint64_t expected_real_kv_hash_u64 =
-        real_kv_fold_sources(p.sources, p.num_sources, slot_idx, p.real_kv_hash_mode);
-    const int64_t expected_real_kv_hash = static_cast<int64_t>(expected_real_kv_hash_u64);
 
     FailReason fail_reason_bits{};
     if (prev_reachable && stored_chain_hash != expected_chain_hash) {
@@ -103,8 +100,13 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
     if (stored_position != expected_position) {
       fail_reason_bits |= FailReason::kVerifyPositionMismatch;
     }
-    if (stored_real_kv_hash != expected_real_kv_hash) {
-      fail_reason_bits |= FailReason::kVerifyRealKvHashMismatch;
+    if constexpr (CHECK_FINGERPRINT) {
+      const int64_t stored_real_kv_hash = row[kCanaryFieldRealKvHash];
+      const int64_t expected_real_kv_hash =
+          static_cast<int64_t>(real_kv_fold_sources(p.sources, p.num_sources, slot_idx, p.real_kv_hash_mode));
+      if (stored_real_kv_hash != expected_real_kv_hash) {
+        fail_reason_bits |= FailReason::kVerifyRealKvHashMismatch;
+      }
     }
 
     if (fail_reason_bits != FailReason{}) {
@@ -134,7 +136,7 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
   }
 }
 
-template <bool CHECK_VERIFY_EXPECTED_TOKEN>
+template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool CHECK_FINGERPRINT>
 struct CanaryVerifyKernel {
   static void
   run(tvm::ffi::TensorView canary_buf,
@@ -216,7 +218,8 @@ struct CanaryVerifyKernel {
     p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
 
     const uint32_t grid = kPersistentBlocks;
-    LaunchKernel(grid, kVerifyBlockSize, device)(canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN>, p);
+    LaunchKernel(grid, kVerifyBlockSize, device)(
+        canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN, CHECK_FINGERPRINT>, p);
   }
 };
 

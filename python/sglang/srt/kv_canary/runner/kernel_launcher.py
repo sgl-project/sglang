@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import Callable, Optional
 
 import torch
 
@@ -13,16 +13,11 @@ from sglang.kernels.ops.kv_canary.verify import (
     VerifyPlan,
 )
 from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.environ import envs
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
-from sglang.srt.kv_canary.endpoint import CanaryEndpoint, is_sweep_tag
+from sglang.srt.kv_canary.endpoint import CanaryEndpoint, is_sweep_tag, launches_for
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
 from sglang.srt.kv_canary.plan_input import PlanInput
 from sglang.srt.kv_canary.state import ViolationLog
-
-if TYPE_CHECKING:
-    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 
 _BOUNDARY_INT_DTYPES = (torch.int32, torch.int64)
 _INPUT_IDS = "forward_batch.input_ids"
@@ -35,7 +30,7 @@ def invoke_plan(
     plan_input: PlanInput,
     verify_plan: VerifyPlan,
     write_plan: WritePlan,
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     req_to_token: torch.Tensor,
     swa_window_size: int,
     req_to_verify_expected_tokens: Optional[torch.Tensor],
@@ -60,20 +55,22 @@ def invoke_plan(
 def launch_endpoints_per_forward(
     *,
     endpoints: tuple[CanaryEndpoint, ...],
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     tag_filter: Callable[[CanaryLaunchTag], bool],
     verify_plan: VerifyPlan,
     write_plan: WritePlan,
-    forward_batch: ForwardBatch,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    out_cache_loc: torch.Tensor,
     expected_inputs: ExpectedInputs,
     violation_log: ViolationLog,
     real_kv_hash_mode: RealKvHashMode,
     enable_write_input_assert: bool,
     enable_verify_token_assert: bool,
 ) -> None:
-    positions = _canonicalize_boundary_int64(forward_batch.positions, _POSITIONS)
-    out_cache_loc = _canonicalize_boundary_int64(forward_batch.out_cache_loc, _OUT_LOC)
-    input_ids = _canonicalize_boundary_int64(forward_batch.input_ids, _INPUT_IDS)
+    positions = _canonicalize_boundary_int64(positions, _POSITIONS)
+    out_cache_loc = _canonicalize_boundary_int64(out_cache_loc, _OUT_LOC)
+    input_ids = _canonicalize_boundary_int64(input_ids, _INPUT_IDS)
 
     num_tokens = int(positions.shape[0])
     if expected_inputs.tokens.shape[0] != num_tokens:
@@ -90,10 +87,9 @@ def launch_endpoints_per_forward(
     active_endpoints = [
         endpoint
         for endpoint in endpoints
-        if _endpoint_belongs_to_group(endpoint, group)
+        if launches_for(endpoint, group)
         and tag_filter(endpoint.kernel_kind)
         and not is_sweep_tag(endpoint.kernel_kind)
-        and passes_v_half_gate(endpoint.kernel_kind)
     ]
     assert len(active_endpoints) > 0
 
@@ -115,7 +111,7 @@ def launch_endpoints_per_forward(
 def launch_endpoints_sweep(
     *,
     endpoints: tuple[CanaryEndpoint, ...],
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     verify_plan: VerifyPlan,
     violation_log: ViolationLog,
     real_kv_hash_mode: RealKvHashMode,
@@ -123,9 +119,7 @@ def launch_endpoints_sweep(
     active_endpoints = [
         endpoint
         for endpoint in endpoints
-        if _endpoint_belongs_to_group(endpoint, group)
-        and is_sweep_tag(endpoint.kernel_kind)
-        and passes_v_half_gate(endpoint.kernel_kind)
+        if launches_for(endpoint, group) and is_sweep_tag(endpoint.kernel_kind)
     ]
     assert len(active_endpoints) > 0
 
@@ -135,30 +129,6 @@ def launch_endpoints_sweep(
             violation_log=violation_log,
             real_kv_hash_mode=real_kv_hash_mode,
         )
-
-
-def _is_v_half_tag(tag: CanaryLaunchTag) -> bool:
-    return tag in (
-        CanaryLaunchTag.HEAD_V_FULL,
-        CanaryLaunchTag.TAIL_V_FULL,
-        CanaryLaunchTag.SWEEP_V_FULL,
-        CanaryLaunchTag.HEAD_V_SWA,
-        CanaryLaunchTag.TAIL_V_SWA,
-        CanaryLaunchTag.SWEEP_V_SWA,
-    )
-
-
-def passes_v_half_gate(tag: CanaryLaunchTag) -> bool:
-    if not _is_v_half_tag(tag):
-        return True
-    return envs.SGLANG_KV_CANARY_ENABLE_MHA_V.get()
-
-
-def _endpoint_belongs_to_group(
-    endpoint: CanaryEndpoint, group: CanaryBufferGroup
-) -> bool:
-    suffix = endpoint.kernel_kind.name.rsplit("_", 1)[1]
-    return suffix == group.kind.name
 
 
 def _canonicalize_boundary_int64(

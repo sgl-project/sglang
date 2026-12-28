@@ -121,9 +121,9 @@ class CanaryLaunchCapacities:
             per_forward_write_entry_capacity=write_entry_capacity,
         )
 
-    def per_forward_workspace_bytes(self, *, num_buffer_groups: int) -> int:
+    def per_forward_workspace_bytes(self, *, num_bands: int) -> int:
         return (
-            num_buffer_groups
+            num_bands
             * (
                 VerifyPlan.allocation_bytes(self.per_forward_verify_capacity)
                 + WritePlan.allocation_bytes(self.per_forward_write_req_capacity)

@@ -27,7 +27,7 @@ def _manager(slots, groups):
         per_forward_write_req_capacity=128,
         per_forward_write_entry_capacity=4096,
     )
-    manager._buffer_groups = (None,) * groups
+    manager._bands = (None,) * groups
     return manager
 
 
