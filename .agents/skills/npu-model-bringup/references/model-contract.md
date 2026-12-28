@@ -1,6 +1,6 @@
 # S1: interpret checkpoint evidence
 
-The architecture worker drafts the model and reference findings in its assigned trial directory. Start with the existing `summary.json` and static contract, not a new scan. Check only relevant fields and serving code. The PM reconciles the architecture, knowledge and operator notes into the shared files. Standalone collection without `--run` writes evidence only.
+Start from the existing `summary.json` and static contract, not a new scan. The architecture worker drafts the model and reference findings in its own trial. Check only relevant fields and serving code. Standalone collection without `--run` writes evidence only.
 
 ## Follow up only where needed
 
@@ -37,11 +37,12 @@ Inspect relevant code and tests from a nearby adaptation and a later fix or reve
 
 Seed the handoff before deeper reading. For each gap, write **known fact → source → unresolved assumption → smallest test** as soon as the evidence is available. If the checkout and imported implementation differ, record both revisions and the single path chosen for testing. Use S2 to decide disputed runtime behavior; do not reread both trees to resolve it statically. Never present unverified behavior as a fact.
 
-The PM merges the following records. Each worker sends a short summary, evidence paths and unresolved decisions.
+Each worker drafts its section in the assigned trial. Send PM the decisions, gaps, section paths and digests. PM verifies the key claims, resolves conflicts and merges the verified sections into the shared records without retyping them or importing entire reports into chat. Return missing details to their author.
 
 - **`MODEL_CONTRACT.md`**: record checkpoint revision and metadata hashes, text architecture, attention/KV/state, MoE, quantization, loader mappings, draft and excluded weights, tokenizer and serving choices. For key claims cite a file/field or commit/line and label `authoritative`, `reference-code`, `inferred` or `unverified`. End with a short S2 list: gap → relevant code → smallest test. Consult vendor recipes, shipped source as text and pinned implementations for unresolved semantics.
+- **`KNOWLEDGE_LOG.md`**: incorporate the [knowledge worker's evidence](#knowledge-lookup), including failed calls and coverage gaps.
 - **`OPERATOR_CATALOG.md`**: merge the [operator worker's static findings](operator-catalog.md). Link existing KB searches and name the S2 tests needed to verify actual dispatch.
 - **`REFERENCES.md`**: cite the applicable cookbook if available, any gaps, tokenizer hash, template or request handler and recommended sampling. Independent logits or CPU slices are optional diagnostics.
-- [ENDSTATE.md](state-templates.md#endstatemd) records the initial topology, allowed splits, [measurement contract](gates.md#tuning-checks-s3s5), E0 dataset digest and [S6 evaluation settings](gates.md#g2-gpqa-diamond-accuracy). Keep model recommendations separate from the locked settings. Verify actual KV precision in S2.
+- PM locks the initial topology, allowed splits, [measurement contract](gates.md#tuning-checks-s3s5), E0 dataset digest and [S6 evaluation settings](gates.md#g2-gpqa-diamond-accuracy) in [ENDSTATE.md](state-templates.md#endstatemd). Keep model recommendations separate from the locked settings. Verify actual KV precision in S2.
 
 Before S2, link the collector summary, `KNOWLEDGE_LOG.md` and merged records in the run checkpoint. Confirm that gaps have source evidence, operator constraints and actionable tests. Static metadata cannot pass G1 or G2.
