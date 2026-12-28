@@ -159,6 +159,7 @@ pub(crate) struct TagConfig {
     pub end: &'static str,
     pub tool_start: Option<&'static str>,
     pub tool_start_at_line_start: bool,
+    pub preserve_tool_literals: bool,
     // Read only by the OpenAI layer.
     #[cfg_attr(not(feature = "openai"), allow(dead_code))]
     pub reasoning_default: ReasoningDefault,
@@ -220,6 +221,7 @@ pub(crate) struct TagDetector {
     previous_content: String,
     buffer: String,
     streamed_reasoning_tail: String,
+    tool_start_tail: Option<String>,
     stripped_think_start: bool,
     accumulated_reasoning: String,
 }
@@ -244,6 +246,7 @@ impl TagDetector {
             previous_content,
             buffer: String::new(),
             streamed_reasoning_tail: String::new(),
+            tool_start_tail: config.preserve_tool_literals.then(String::new),
             stripped_think_start: false,
             accumulated_reasoning: String::new(),
         }
@@ -295,6 +298,22 @@ impl TagDetector {
     }
 
     fn push_impl(&mut self, text: &str) -> (String, String) {
+        // Glm45Detector: a template-opened reasoning block has no generated
+        // opener. A later literal <think> belongs to the tool arguments.
+        if !self.stripped_think_start
+            && let (Some(token), Some(tail)) = (self.tool_start, &mut self.tool_start_tail)
+        {
+            // The end marker can flush a partial tool marker with normal text.
+            tail.push_str(text);
+            if let Some((prefix, _)) = tail.split_once(token)
+                && !prefix.contains(self.start)
+            {
+                self.stripped_think_start = true;
+                self.tool_start_tail = None;
+            } else if let Some((i, ch)) = tail.char_indices().rev().nth(token.len() - 1) {
+                tail.drain(..i + ch.len_utf8());
+            }
+        }
         self.buffer.push_str(text);
         let mut current = self.buffer.clone();
         let partial = [Some(self.start), Some(self.end), self.tool_start]
