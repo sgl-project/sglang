@@ -38,6 +38,7 @@ from sglang.srt.arg_groups.cuda_graph_hook import (
     handle_cuda_graph_config,
 )
 from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.hicache_hook import (
     handle_hicache,
     handle_hicache_ratio_default,
@@ -3688,7 +3689,7 @@ class TestHiCacheArgs(CustomTestCase):
                 )
 
     def test_deferred_allocation_accepts_only_cache_mode_write_back(self):
-        for policy in ("prefill_complete", "just_in_time"):
+        for policy in DEFERRED_DECODE_ALLOCATION_POLICIES:
             for mode, write_policy, accepted in (
                 ("cache", "write_back", True),
                 ("cache", "write_through", False),
