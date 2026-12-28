@@ -70,6 +70,7 @@ def _normalize_name(emitted: str, registered: Set[str]) -> str:
     head, dot, tail = emitted.partition(".")
     if (
         dot
+        and "." not in tail
         and head in registered
         and (head == tail or not any(n.startswith(f"{head}.") for n in registered))
     ):

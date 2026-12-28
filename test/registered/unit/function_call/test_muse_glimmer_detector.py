@@ -221,6 +221,7 @@ class TestMuseGlimmerDetector(CustomTestCase):
         for emitted, extra, expected in (
             ("get_weather.city", [], ["get_weather"]),
             ("get_weather.fetch", [], ["get_weather"]),
+            ("get_weather.fetch.deep", [], []),
             ("get_weather.", [], ["get_weather"]),
             ("get_weather.daily", sibling, ["get_weather.daily"]),
             # This may mean a sibling that does not exist, not the bare tool.

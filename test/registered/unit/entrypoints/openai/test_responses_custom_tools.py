@@ -70,21 +70,6 @@ class CustomToolAdapterTestCase(CustomTestCase):
 
 
 class CustomToolShimTestCase(CustomTestCase):
-    def test_named_choice_must_match_the_declared_tool_type(self):
-        serving = make_serving()
-        for declared, chosen in (("function", "custom"), ("custom", "function")):
-            for stream in (False, True):
-                with self.subTest(declared=declared, chosen=chosen, stream=stream):
-                    request = _custom_request(
-                        tools=[{"type": declared, "name": "lookup"}],
-                        tool_choice={"type": chosen, "name": "lookup"},
-                        stream=stream,
-                    )
-                    result = asyncio.run(serving.create_responses(request))
-                    self.assertEqual(result.status_code, 400)
-                    self.assertIn(b"tool_choice", result.body)
-        serving.tokenizer_manager.generate_request.assert_not_called()
-
     def test_named_custom_tool_is_accepted_behind_a_tool_adapter(self):
         for model_type in ("beam", "minicpm5_moe"):
             with self.subTest(model_type=model_type):

@@ -804,8 +804,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not self._declares_tool(request, tool_choice)
         ):
             return self.create_error_response(
-                f"Tool {tool_choice['name']!r} is not declared in tools "
-                f"with type {tool_choice['type']!r}",
+                f"Tool {tool_choice['name']!r} is not declared in tools",
                 param="tool_choice",
             )
 
@@ -1976,26 +1975,51 @@ class OpenAIServingResponses(OpenAIServingChat):
         self, request: ResponsesRequest, choice: Optional[dict] = None
     ) -> bool:
         """Check a required or named choice against the tools chat can render."""
-        if self.tool_call_parser == "muse":
-            members = namespace_function_names(request.tools)
-            if choice is None and members:
+        muse = self.tool_call_parser == "muse"
+        namespace = choice.get("namespace") if muse and choice else None
+        selected = f"{namespace}.{choice['name']}" if namespace is not None else None
+        for tool in request.tools:
+            if tool.type not in ("function", "custom"):
+                continue
+            if choice is None:
                 return True
-            if choice is not None and choice.get("namespace") is not None:
-                member = (choice["namespace"], choice["name"])
-                return choice["type"] == "function" and member in members.values()
-        # A tool adapter has already matched the type, and always names a function.
-        any_type = self._tool_adapter_cls is not None
-        return any(
-            tool.type in ("function", "custom")
-            and (
-                choice is None
-                or (
-                    tool.name == choice["name"]
-                    and (any_type or tool.type == choice["type"])
-                )
-            )
-            for tool in request.tools
-        )
+            if selected is not None:
+                # ATEM cannot distinguish a namespace member from a dotted tool.
+                if tool.name == selected:
+                    return False
+            elif tool.name == choice["name"]:
+                # An adapter has already checked the type before normalizing it.
+                if self._tool_adapter_cls is not None or tool.type == choice["type"]:
+                    return True
+
+        if not muse or (choice and (namespace is None or choice["type"] != "function")):
+            return False
+
+        found = False
+        for tool in request.tools:
+            if tool.type != "namespace" or not tool.name:
+                continue
+            # Malformed members must not enable a previously rejected request.
+            members = list(namespace_functions(tool))
+            if len(members) != len(tool.tools or []):
+                return False
+            for member in members:
+                name = member["name"]
+                if (
+                    not isinstance(name, str)
+                    or not isinstance(member.get("description"), str | None)
+                    or not isinstance(member.get("defer_loading"), bool | None)
+                    or not isinstance(member.get("parameters"), dict | None)
+                    or not isinstance(member.get("strict"), bool | None)
+                ):
+                    return False
+                if choice is None:
+                    found = True
+                elif f"{tool.name}.{name}" == selected:
+                    if found or (tool.name, name) != (namespace, choice["name"]):
+                        return False
+                    found = True
+        return found
 
     def _chat_tool_choice(self, tool_choice: Any) -> Any:
         """Nest an ``effective_tool_choice()`` result the way chat expects:
