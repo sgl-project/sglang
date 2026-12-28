@@ -156,6 +156,15 @@ struct OwnKeys {
       if ((valid >> j) & 1u) f(key[j], j);
     }
   }
+
+  // Range and count of this thread's valid keys.
+  SGL_DEVICE void range(uint32_t& l, uint32_t& h, uint32_t& c) {
+    for_each([&](uint32_t k, int) {
+      l = min(l, k);
+      h = max(h, k);
+      ++c;
+    });
+  }
 };
 
 // Each pair of waves owns four adjacent keys per lane from one peer.
@@ -203,7 +212,7 @@ publish_row(const Params& p, const OwnKeys& own_keys, int n_own, const float* ow
         if (high_bits(u, shift) == prefix) atomicAdd(&hist[(u >> s) & mask], 1u);
       });
       lds_barrier();
-      pick_digit(hist, sm, static_cast<int>(mask) + 1, need);
+      pick_digit(hist, sm, need);
       lds_barrier();
       prefix = (prefix << width) | sm.pick[0];
       shift = s;
@@ -296,7 +305,7 @@ emit_own(const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, boo
     }
   });
   taken = wave_sum(taken);
-  if ((tid & 63) == 0) sm.wave_min[tid >> 6] = taken;
+  if ((tid & 63) == 63) sm.wave_min[tid >> 6] = taken;  // wave_sum is valid in lane 63 only
   lds_barrier();
   int count = static_cast<int>(total_own_greater);
 #pragma unroll
