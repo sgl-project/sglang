@@ -149,9 +149,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_readonly_peeled(
     m_h2 = m_v[:, None] & m_k2[None, :]
 
     if valid_state:
-        b_h1 += tl.load(
-            h0 + o_v[:, None] * K + o_k1[None, :], mask=m_h1, other=0.0
-        ).to(tl.float32)
+        b_h1 += tl.load(h0 + o_v[:, None] * K + o_k1[None, :], mask=m_h1, other=0.0).to(
+            tl.float32
+        )
         if K > 64:
             b_h2 += tl.load(
                 h0 + o_v[:, None] * K + o_k2[None, :], mask=m_h2, other=0.0
@@ -189,7 +189,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_readonly_peeled(
             )
             b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
         m_tv = m_t[:, None] & m_v[None, :]
-        b_v = tl.load(v + o_t[:, None] * stride_v + o_v[None, :], mask=m_tv, other=0.0) - b_v
+        b_v = (
+            tl.load(v + o_t[:, None] * stride_v + o_v[None, :], mask=m_tv, other=0.0)
+            - b_v
+        )
         tl.store(
             v_new + o_t[:, None] * stride_v + o_v[None, :],
             b_v.to(v_new.dtype.element_ty),
@@ -234,7 +237,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_readonly_peeled(
             )
             if K > 64:
                 tl.store(
-                    h + last_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k2[None, :],
+                    h
+                    + last_t.to(tl.int64) * stride_h
+                    + o_v[:, None] * K
+                    + o_k2[None, :],
                     b_h2.to(h.dtype.element_ty),
                     mask=m_h2,
                 )
@@ -252,7 +258,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_readonly_peeled(
             )
             b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
         m_tv = m_t[:, None] & m_v[None, :]
-        b_v = tl.load(v + o_t[:, None] * stride_v + o_v[None, :], mask=m_tv, other=0.0) - b_v
+        b_v = (
+            tl.load(v + o_t[:, None] * stride_v + o_v[None, :], mask=m_tv, other=0.0)
+            - b_v
+        )
         tl.store(
             v_new + o_t[:, None] * stride_v + o_v[None, :],
             b_v.to(v_new.dtype.element_ty),
@@ -628,7 +637,15 @@ def chunk_gated_delta_rule_fwd_h(
         and initial_state_indices is not None
         and K <= 128
     ):
-        BV = 64
+        if is_hip() and g is not None:
+            BV, num_warps, num_stages = _select_chunk_h_config(
+                N, H, V, NT, True, k.device.index
+            )
+        else:
+            bv_env = os.getenv("SGLANG_GDN_CHUNK_H_BV")
+            BV = int(bv_env) if bv_env is not None else 64
+            num_warps = GDN_CHUNK_H_NUM_WARPS
+            num_stages = GDN_CHUNK_H_NUM_STAGES
         chunk_gated_delta_rule_fwd_kernel_h_readonly_peeled[
             (N * H, triton.cdiv(V, BV))
         ](
@@ -651,8 +668,8 @@ def chunk_gated_delta_rule_fwd_h(
             BT=BT,
             BV=BV,
             USE_G=g is not None,
-            num_warps=GDN_CHUNK_H_NUM_WARPS,
-            num_stages=GDN_CHUNK_H_NUM_STAGES,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
         return h, v_new
 

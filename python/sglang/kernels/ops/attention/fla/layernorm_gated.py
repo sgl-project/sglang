@@ -43,6 +43,7 @@ def _get_pdl_kwargs() -> dict:
         )
     return _PDL_KWARGS
 
+
 # Maximum rows per Triton block for layernorm gated kernel
 MAX_ROWS_PER_BLOCK = 4
 
@@ -370,8 +371,7 @@ def _layer_norm_fwd(
     # TODO: remove this branch once we upgrade from PyTorch 2.12.
     device_ctx = (
         nullcontext()
-        if on_current_cuda
-        or (x.device.type == "xpu" and torch.compiler.is_compiling())
+        if on_current_cuda or (x.device.type == "xpu" and torch.compiler.is_compiling())
         else device_context(x.device)
     )
     with device_ctx:

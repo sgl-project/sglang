@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+from contextlib import nullcontext
 from typing import Optional
 
 import torch
@@ -18,6 +19,7 @@ from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.fla.utils import (
     SUPPRESS_LEVEL,
     autocast_custom_fwd,
+    custom_device_ctx,
     has_packed_slots,
     input_guard,
     is_intel,
@@ -286,6 +288,12 @@ def chunk_gated_delta_rule(
             chunk boundary given by `track_chunk_idx` (a prefix-cache checkpoint). Default: `None`.
         track_chunk_idx (Optional[torch.Tensor]):
             Per-sequence chunk index of that boundary; passed together with `track_state`.
+        single_chunk_only (bool):
+            Caller assertion that every sequence in `cu_seqlens` has length
+            `<= CHUNK_SIZE` (64). Enables the read-only fused single-chunk
+            output path when `inplace_update=False` under inference mode;
+            passing `True` when any sequence exceeds 64 tokens produces
+            incorrect results. Default: `False`.
 
     Returns:
         o (torch.Tensor):
@@ -387,10 +395,6 @@ def chunk_gated_delta_rule(
     if initial_state is not None and not has_packed_slots(initial_state):
         initial_state = initial_state.contiguous()
     if not torch.is_grad_enabled():
-        from contextlib import nullcontext
-
-        from sglang.kernels.ops.attention.fla.utils import custom_device_ctx
-
         if not q.is_contiguous():
             q = q.contiguous()
         if not k.is_contiguous():

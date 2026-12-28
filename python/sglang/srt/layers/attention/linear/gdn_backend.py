@@ -1,5 +1,5 @@
-from itertools import accumulate
 import time
+from itertools import accumulate
 from typing import Optional, Tuple, Union
 
 import msgspec
@@ -154,7 +154,9 @@ class GDNMISChunkTables(msgspec.Struct, frozen=True):
     single_chunk_only: bool
 
 
-def _build_gdn_mis_chunk_tables(lengths: list[int], device: torch.device) -> GDNMISChunkTables:
+def _build_gdn_mis_chunk_tables(
+    lengths: list[int], device: torch.device
+) -> GDNMISChunkTables:
     cu = list(accumulate(lengths, initial=0))
     counts = [(l + 63) // 64 for l in lengths]
     offs = list(accumulate(counts, initial=0))
@@ -2194,7 +2196,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=query_start_loc,
             chunk_indices=chunk_tables.indices if chunk_tables is not None else None,
             chunk_offsets=chunk_tables.offsets if chunk_tables is not None else None,
-            single_chunk_only=chunk_tables.single_chunk_only if chunk_tables is not None else False,
+            single_chunk_only=chunk_tables.single_chunk_only
+            if chunk_tables is not None
+            else False,
             inplace_update=inplace_update,
             out=out,
             output_indices=output_indices,

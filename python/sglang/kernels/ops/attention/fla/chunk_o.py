@@ -407,7 +407,9 @@ def chunk_fwd_o(
             HAS_OUTPUT_INDICES=output_indices is not None,
             initial_state=initial_state,
             initial_state_indices=initial_state_indices,
-            stride_init_state=(initial_state.stride(0) if initial_state is not None else 0),
+            stride_init_state=(
+                initial_state.stride(0) if initial_state is not None else 0
+            ),
             USE_INIT_STATE_H0=(
                 initial_state is not None
                 and initial_state_indices is not None

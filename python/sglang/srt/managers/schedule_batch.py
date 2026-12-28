@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from sglang.srt.runtime_context import (
-    get_exec,
     get_disagg,
+    get_exec,
     get_schedule,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu

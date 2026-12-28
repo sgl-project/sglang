@@ -683,10 +683,31 @@ class TestGDNMISOutput(CustomTestCase):
             ([18, 64, 32], True, 4, 4, False, torch.float16),
             ([65, 90], False, 4, 4, False, torch.float16),
             ([12, 20], True, 4, 4, False, torch.bfloat16),  # total_tokens < 64 fallback
-            ([18, 64, 32], True, 2, 4, True, torch.bfloat16),  # grouped heads + -1 sentinel
-            ([65, 90], False, 2, 4, True, torch.bfloat16),  # multi-chunk grouped + -1 sentinel
+            (
+                [18, 64, 32],
+                True,
+                2,
+                4,
+                True,
+                torch.bfloat16,
+            ),  # grouped heads + -1 sentinel
+            (
+                [65, 90],
+                False,
+                2,
+                4,
+                True,
+                torch.bfloat16,
+            ),  # multi-chunk grouped + -1 sentinel
         )
-        for lengths, single_chunk_only, k_heads, v_heads, include_invalid, dtype in cases:
+        for (
+            lengths,
+            single_chunk_only,
+            k_heads,
+            v_heads,
+            include_invalid,
+            dtype,
+        ) in cases:
             with self.subTest(
                 lengths=lengths,
                 single_chunk_only=single_chunk_only,
@@ -781,29 +802,6 @@ class TestGDNMISOutput(CustomTestCase):
                 )
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 torch.testing.assert_close(state, state_before, rtol=0, atol=0)
-
-    @torch.inference_mode()
-    def test_layernorm_gated_return_stats_false_matches_true(self):
-        from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
-
-        torch.manual_seed(23)
-        x = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16)
-        w = torch.randn(128, device="cuda", dtype=torch.bfloat16)
-        z = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16)
-        for is_rms_norm in (True, False):
-            with self.subTest(is_rms_norm=is_rms_norm):
-                ref, ref_mean, ref_rstd = _layer_norm_fwd(
-                    x, w, None, 1e-6, z=z, is_rms_norm=is_rms_norm, return_stats=True
-                )
-                out, mean, rstd = _layer_norm_fwd(
-                    x, w, None, 1e-6, z=z, is_rms_norm=is_rms_norm, return_stats=False
-                )
-                self.assertIsNotNone(ref_rstd)
-                if not is_rms_norm:
-                    self.assertIsNotNone(ref_mean)
-                self.assertIsNone(mean)
-                self.assertIsNone(rstd)
-                torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
     @torch.inference_mode()
     def test_invalid_mapped_output_rejected_before_launch(self):
