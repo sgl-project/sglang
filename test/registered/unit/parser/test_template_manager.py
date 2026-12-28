@@ -899,20 +899,25 @@ class TestResolveAutoParsers(CustomTestCase):
         self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
 
     def test_dict_chat_template_first_entry_matches_template_manager_order(self):
-        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
-        tokenizer = _DummyTokenizer(
-            [],
-            chat_template={
-                "tool_use": self.qwen3_template,
-                "default": "Hello {{ user }}",
-            },
-        )
+        """Without an explicit name, insertion order wins over either template name."""
+        for first, second in (("default", "tool_use"), ("tool_use", "default")):
+            with self.subTest(first=first):
+                args = self._make_server_args(
+                    reasoning_parser="auto", tool_call_parser="auto"
+                )
+                tokenizer = _DummyTokenizer(
+                    [],
+                    chat_template={
+                        first: self.qwen3_template,
+                        second: "Hello {{ user }}",
+                    },
+                )
 
-        with _patch_hf_transformers(Mock(return_value=tokenizer)):
-            resolve_auto_parsers(args)
+                with _patch_hf_transformers(Mock(return_value=tokenizer)):
+                    resolve_auto_parsers(args)
 
-        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
-        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+                self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+                self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
 
     def test_dict_chat_template_missing_name_does_not_fall_back(self):
         args = self._make_server_args(
