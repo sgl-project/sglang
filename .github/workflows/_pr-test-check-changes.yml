@@ -178,6 +178,17 @@ jobs:
             "$URL" -o /tmp/partition-model.json
           echo "Fetched partition-model.json ($(wc -c < /tmp/partition-model.json) bytes)"
 
+      # The stage shards download this copy instead of each fetching the
+      # model from raw.githubusercontent.com again.
+      - name: Upload partition model
+        if: steps.partition-model-sha.outputs.sha != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: partition-model
+          path: /tmp/partition-model.json
+          retention-days: 1
+          overwrite: true
+
       - name: Compute partitions
         id: partitions
         run: |
