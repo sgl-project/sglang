@@ -45,27 +45,6 @@ with (
     )
 
 
-class TestMiniMaxPagedCache(CustomTestCase):
-    def test_fia_slots_share_page_offsets_with_indexer(self):
-        """Physical page IDs must address the same slots in both caches."""
-        from sglang.srt.layers.attention.minimax_sparse.npu_backend import (
-            _idx_cache_to_bnsd,
-            _kv_cache_to_bnsd,
-        )
-
-        for shape in [(384, 1, 1), (384, 1, 1, 1), (3, 128, 1, 1)]:
-            with self.subTest(shape=shape):
-                slots = torch.arange(384).view(shape)
-                k, v, pages, _, _ = _kv_cache_to_bnsd(slots, slots + 1, 128)
-                idx, idx_v, _, _ = _idx_cache_to_bnsd(slots, None, 128)
-                self.assertEqual(pages, 3)
-                self.assertIsNone(idx_v)
-                self.assertEqual(v[1, 127].item(), 256)
-                slots.view(-1)[256] = -1
-                self.assertEqual(k[2, 0].item(), -1)
-                self.assertEqual(idx[2, 0].item(), -1)
-
-
 class TestSparseKVGraphCapacity(CustomTestCase):
     def test_graph_batch_is_checked_before_graph_state_allocation(self):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
@@ -1291,6 +1270,27 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         )
         self.assertEqual(metadata.pool_page_table.tolist(), [[11, 12], [21, 22]])
         self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
+
+
+class TestMiniMaxPagedCache(CustomTestCase):
+    def test_fia_slots_share_page_offsets_with_indexer(self):
+        """Physical page IDs must address the same slots in both caches."""
+        from sglang.srt.layers.attention.minimax_sparse.npu_backend import (
+            _idx_cache_to_bnsd,
+            _kv_cache_to_bnsd,
+        )
+
+        for shape in [(384, 1, 1), (384, 1, 1, 1), (3, 128, 1, 1)]:
+            with self.subTest(shape=shape):
+                slots = torch.arange(384).view(shape)
+                k, v, pages, _, _ = _kv_cache_to_bnsd(slots, slots + 1, 128)
+                idx, idx_v, _, _ = _idx_cache_to_bnsd(slots, None, 128)
+                self.assertEqual(pages, 3)
+                self.assertIsNone(idx_v)
+                self.assertEqual(v[1, 127].item(), 256)
+                slots.view(-1)[256] = -1
+                self.assertEqual(k[2, 0].item(), -1)
+                self.assertEqual(idx[2, 0].item(), -1)
 
 
 if __name__ == "__main__":
