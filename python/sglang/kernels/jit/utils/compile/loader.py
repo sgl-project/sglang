@@ -154,7 +154,7 @@ def load_jit(
         cuda_files = converted  # absolute paths pass through resolve_sources below
         extra_cuda_cflags = _filter_hgcc_flags(extra_cuda_cflags) + sailify_flags
 
-    module_args = tuple(str(arg) for arg in args)
+    module_args = tuple([str(arg) for arg in args])
     compile_arch = resolve_compile_arch(cuda_arch_policy, module_args[0])
     spec = BuildSpec(
         module_args=module_args,
@@ -167,7 +167,7 @@ def load_jit(
         ldflags=tuple(DEFAULT_LDFLAGS + (extra_ldflags or [])),
         include_paths=tuple(includes),
         header_only=header_only,
-        cuda_units=tuple(tuple(unit) for unit in cuda_units or ()),
+        cuda_units=tuple([tuple(unit) for unit in cuda_units or ()]),
         compile_arch=compile_arch,
     )
     # On HIP the default flags probe the GPU, which only a module hipcc compiles needs.

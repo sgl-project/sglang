@@ -198,9 +198,8 @@ class SchedulePlanner:
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
         self._chunk_share_min_tokens = prefill_chunk_share_min_tokens
-        self._lpm_with_priority = (
-            policy_enum == SchedulePolicy.LPM and enable_priority_scheduling
-        )
+        self._is_lpm = policy_enum == SchedulePolicy.LPM
+        self._lpm_with_priority = self._is_lpm and enable_priority_scheduling
         # A fixed bounded batch could hold a new higher-priority request behind
         # committed lower-priority members, so lpm with priority sorts per pass instead.
         if self._lpm_with_priority and bounded_lpm_enabled:
@@ -216,7 +215,7 @@ class SchedulePlanner:
                 self._rank_bounded_batch,
                 WAITING_QUEUE_PREFIX_MATCH_MAX,
             )
-            if policy_enum == SchedulePolicy.LPM and bounded_lpm_enabled
+            if self._is_lpm and bounded_lpm_enabled
             else None
         )
         self._fcfs_fallback = FcfsRanker()
@@ -257,7 +256,9 @@ class SchedulePlanner:
             self._prepare_unranked_tail(tail, bootstrap_queue)
             return self._bounded.order(tail)
 
-        if self._lpm_with_priority:
+        if self._lpm_with_priority or (
+            self._is_lpm and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+        ):
             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
 
         ranker = self._active_ranker(waiting_queue)
@@ -306,13 +307,12 @@ class SchedulePlanner:
         return waiting_queue
 
     def _sort_lpm_with_priority(
-        self, waiting_queue: List[Req], bootstrap_queue: Iterable[Req]
-    ) -> List[Req]:
-        """Priority first, then longest cached prefix within a priority.
+        self, waiting_queue: list[Req], bootstrap_queue: Iterable[Req]
+    ) -> list[Req]:
+        """Longest cached prefix first, within a priority if priorities are on.
 
         Only the first WAITING_QUEUE_PREFIX_MATCH_MAX requests in (priority, arrival)
-        order are prefix-matched; the tail keeps that order, so priority still holds
-        where plain lpm falls back to unsorted FCFS.
+        order are prefix-matched; the tail keeps that order.
         """
         self._priority_fcfs.sort(waiting_queue, set())
         # NOTE: a decode server's prefix_len and last_node come from prealloc or

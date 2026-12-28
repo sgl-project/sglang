@@ -1143,6 +1143,7 @@ class DSV4Metadata:
     q_pad_buffer: Optional[torch.Tensor] = None
     # Set once a CUDA graph captures q_pad_buffer; it may not grow after that.
     q_pad_captured: bool = False
+    q_pad_pool: dict[tuple[int, int, torch.dtype, torch.device], list[torch.Tensor]] | None = None
 
     # What the candidate-source layer published for the index-source layers after
     # it, in the implementation's own type; never copied from the host.
@@ -1412,6 +1413,7 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_capacity: Optional[int] = None
         self._bcg_tail_buffers: Optional[tuple] = None
         self._bcg_tail_metadata: Dict[int, DSV4Metadata] = {}
+        self._bcg_q_pad_pool: dict[tuple[int, int, torch.dtype, torch.device], list[torch.Tensor]] = {}
         self._bcg_tail_num_token_non_padded: Optional[torch.Tensor] = None
         # Prefill CUDA graph source projection buffers per ratio, newest first.
         self._source_proj_bufs: Dict[int, list] = {}
@@ -3353,6 +3355,7 @@ class DeepseekV4AttnBackend(
                     forward_batch.out_cache_loc
                 ).to(torch.int32)
             )
+        self.forward_metadata.q_pad_pool = self._bcg_q_pad_pool
         self._activate_request_window()
         with_tail = (
             self.enable_decoder_swa_bounded_replay
@@ -3488,6 +3491,7 @@ class DeepseekV4AttnBackend(
         rows = self._prefill_graph_tail_block_rows(forward_batch)
         held = self._bcg_tail_metadata.get(rows)
         if held is None:
+            fresh.q_pad_pool = self._bcg_q_pad_pool
             self._bcg_tail_metadata[rows] = fresh
             return fresh
         held.refresh_for_breakable_cuda_graph_replay_(fresh)
