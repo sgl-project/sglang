@@ -1396,7 +1396,18 @@ class Scheduler(
     @torch.no_grad()
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
-        self.tp_worker.init_cuda_graphs()
+        # Raw NPUGraphs sharing a pool must capture in replay order.
+        pool_scope = None
+        if (
+            _is_npu
+            and self.draft_worker is not None
+            and self.spec_algorithm.is_dspark()
+        ):
+            pool_scope = self.draft_worker.target_graph_pool_scope()
+        if pool_scope is not None:
+            self.draft_worker.init_cuda_graphs()
+        with pool_scope or nullcontext():
+            self.tp_worker.init_cuda_graphs()
         if model_execution_config(ModelRole.DRAFT) is not None:
             # The target's graphs took memory: every rank, including stages
             # without a draft, refreshes the shared DeepGEMM budget here.
@@ -1407,7 +1418,7 @@ class Scheduler(
             refresh_deep_gemm_layout_memory_budget(
                 self.tp_worker.model_runner, only_if_initialized=True
             )
-        if self.draft_worker is not None:
+        if self.draft_worker is not None and pool_scope is None:
             self.draft_worker.init_cuda_graphs()
 
     def release_all_cuda_graphs(self) -> None:
