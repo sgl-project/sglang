@@ -70,7 +70,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils import capture_mode
-from sglang.srt.runtime_context import get_device, get_exec, get_parallel
+from sglang.srt.runtime_context import get_device, get_exec, get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,16 @@ class _PrelaunchedXProjections(NamedTuple):
     key: torch.Tensor
 
 
+class _VerifyRowsLogitsLayout(NamedTuple):
+    """A verify / draft-extend batch as ``batch`` requests of ``next_n`` rows for
+    the paged MQA logits: each row's pooled length, each request's block table."""
+
+    next_n: int
+    context_lens: torch.Tensor  # [batch, next_n] int32
+    block_table: torch.Tensor  # [batch, next_n * width], row b starts with request b's
+    schedule_metadata: torch.Tensor
+
+
 class _TopkPagedMetadata(NamedTuple):
     """The q-independent inputs of the deep_gemm branch of _get_topk_paged."""
 
@@ -98,6 +108,7 @@ class _TopkPagedMetadata(NamedTuple):
     decode_metadata: Tuple[Any, ...]
     page_table_1: Optional[torch.Tensor]
     topk_offsets: Optional[torch.Tensor]
+    verify_rows: Optional[_VerifyRowsLogitsLayout] = None
 
 
 def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
@@ -303,6 +314,16 @@ class IndexerKPool(MultiPlatformOp):
         if is_cuda():
             self.sm_count = deep_gemm.get_num_sms()
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
+        self.verify_logits_one_pass = (
+            self.head_gate_stream is not None
+            and envs.SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS.get()
+        )
+        self.verify_logits_b1 = (
+            self.verify_logits_one_pass
+            and envs.SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES.get()
+        )
+        if self.verify_logits_one_pass:
+            self._prepare_verify_logits_one_pass()
 
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
@@ -1252,6 +1273,113 @@ class IndexerKPool(MultiPlatformOp):
             decode_metadata=decode_metadata,
             page_table_1=page_table_1,
             topk_offsets=topk_offsets,
+            verify_rows=(
+                self._verify_rows_logits_layout(
+                    forward_batch, metadata, decode_metadata
+                )
+                if self.verify_logits_one_pass
+                else None
+            ),
+        )
+
+    def _prepare_verify_logits_one_pass(self) -> None:
+        """Build the one-pass logits kernels for the configured draft-token count
+        (outside graph capture); other row counts take DeepGEMM's next_n layout."""
+        from sglang.kernels.ops.attention.dsa import paged_mqa_logits_one_pass as op
+
+        next_n = get_spec().speculative_num_draft_tokens
+        self.verify_logits_rows = (
+            next_n if next_n is not None and op.is_supported(next_n) else None
+        )
+        if self.verify_logits_rows is not None:
+            op.prepare_paged_mqa_logits_one_pass(
+                self.verify_logits_rows,
+                torch.device("cuda", torch.cuda.current_device()),
+                b1_prewait=True if self.verify_logits_b1 else None,
+            )
+
+    def _verify_rows_logits_layout(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: BaseIndexerMetadata,
+        decode_metadata: Tuple[Any, ...],
+    ) -> Optional[_VerifyRowsLogitsLayout]:
+        """The batch as B requests x next_n rows, or None when it is not."""
+        if not (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            return None
+        plan = metadata.attn_metadata.kpool_write_plan
+        if plan is None or plan.pool_seqlens_per_q is None:
+            return None
+        next_n = int(plan.num_draft_tokens)
+        pool_seqlens, _, pool_block_tables, _, _ = decode_metadata
+        n_real = pool_seqlens.shape[0]
+        if (
+            next_n <= 1
+            or n_real % next_n != 0
+            or pool_block_tables.shape[0] < n_real
+            or not pool_block_tables.is_contiguous()
+            or not pool_seqlens.is_contiguous()
+        ):
+            return None
+        bs = n_real // next_n
+        context_lens = pool_seqlens.view(bs, next_n)
+        return _VerifyRowsLogitsLayout(
+            next_n=next_n,
+            context_lens=context_lens,
+            # A request's rows share one page table: row b * next_n read next_n
+            # rows wide is request b's table (blocks past its width are masked).
+            block_table=pool_block_tables[:n_real].view(bs, -1),
+            schedule_metadata=deep_gemm.get_paged_mqa_logits_metadata(
+                context_lens.clamp(min=1), 64, self.sm_count
+            ),
+        )
+
+    def _verify_rows_paged_logits(
+        self,
+        q_fp8: torch.Tensor,
+        kv_cache_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        layout: _VerifyRowsLogitsLayout,
+        max_context_len: int,
+    ) -> torch.Tensor:
+        """The paged MQA logits of B x next_n verify rows, bit-identical to the
+        one-row-per-request DeepGEMM call on every row's valid positions."""
+        from sglang.kernels.ops.attention.dsa import paged_mqa_logits_one_pass as op
+
+        bs, next_n = layout.context_lens.shape
+        q = q_fp8.view(bs, next_n, q_fp8.shape[1], q_fp8.shape[2])
+        if next_n == self.verify_logits_rows:
+            if bs == 1 and self.verify_logits_b1:
+                return op.paged_mqa_logits_one_pass_b1(
+                    q,
+                    kv_cache_fp8,
+                    weights,
+                    layout.context_lens,
+                    layout.block_table,
+                    max_context_len,
+                    prewait=True,
+                )
+            return op.paged_mqa_logits_one_pass(
+                q,
+                kv_cache_fp8,
+                weights,
+                layout.context_lens,
+                layout.block_table,
+                layout.schedule_metadata,
+                max_context_len,
+            )
+        return deep_gemm.fp8_paged_mqa_logits(
+            q,
+            kv_cache_fp8,
+            weights,
+            layout.context_lens,
+            layout.block_table,
+            layout.schedule_metadata,
+            max_context_len,
+            clean_logits=False,
         )
 
     def _get_topk_paged_with_metadata(
@@ -1282,16 +1410,30 @@ class IndexerKPool(MultiPlatformOp):
             pool_schedule_metadata,
             topk_v2_plan,
         ) = topk_meta.decode_metadata
-        logits = deep_gemm.fp8_paged_mqa_logits(
-            q_fp8.unsqueeze(1),
-            kv_cache_fp8,
-            weights,
-            pool_context_lens,
-            pool_block_tables,
-            pool_schedule_metadata,
-            pool_block_tables.shape[1] * 64,
-            clean_logits=False,
-        )
+        layout = topk_meta.verify_rows
+        if (
+            layout is not None
+            and q_fp8.shape[0] == layout.context_lens.numel()
+            and q_fp8.is_contiguous()
+        ):
+            logits = self._verify_rows_paged_logits(
+                q_fp8,
+                kv_cache_fp8,
+                weights,
+                layout,
+                pool_block_tables.shape[1] * 64,
+            )
+        else:
+            logits = deep_gemm.fp8_paged_mqa_logits(
+                q_fp8.unsqueeze(1),
+                kv_cache_fp8,
+                weights,
+                pool_context_lens,
+                pool_block_tables,
+                pool_schedule_metadata,
+                pool_block_tables.shape[1] * 64,
+                clean_logits=False,
+            )
         return self._topk_from_kpool_logits(
             logits=logits,
             pool_lens=pool_seqlens,
