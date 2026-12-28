@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.utils import pp_local_result_key
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, peer_layout
 from sglang.test.mori_stub import mori_stub
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
@@ -103,13 +104,25 @@ class TestLateTransferInfo(CustomTestCase):
                 sessions=("peer-0", "old-peer"),
                 layout=peer_layout(kv_layer_ids=list(range(8))),
             )
+        if manager_class is NixlKVManager:
+            attach_nixl_transport(
+                mgr,
+                SimpleNamespace(
+                    add_remote_agent=lambda metadata: metadata.decode("ascii")
+                ),
+                peers=("peer-0", "old-peer"),
+            )
         if manager_class is self.mori_manager_class:
             mgr.transfer_lock = threading.Lock()
         return mgr
 
     @staticmethod
     def _peer_key(mgr, name):
-        return mgr._peers[name] if isinstance(mgr, MooncakeKVManager) else name
+        return (
+            mgr._peers[name]
+            if isinstance(mgr, (MooncakeKVManager, NixlKVManager))
+            else name
+        )
 
     @staticmethod
     def _make_info(spec, room, peer="peer-0", required_dst_info_num=1):

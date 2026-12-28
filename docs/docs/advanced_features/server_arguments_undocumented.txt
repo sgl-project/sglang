@@ -27,7 +27,6 @@
 --enable-dsa-fused-indexer
 --enable-encoder-swa-bounded-replay
 --enable-flexkv
---enable-lean-attention
 --enable-linear-replayssm
 --enable-linear-replayssm-spec
 --enable-linker-mla-dedup
@@ -51,7 +50,6 @@
 --linear-replayssm-cache-len
 --max-ep-size
 --min-free-slots-delay
---mm-feature-transport
 --mm-global-cache-backend
 --mm-io-worker-num
 --mm-processor-worker-num

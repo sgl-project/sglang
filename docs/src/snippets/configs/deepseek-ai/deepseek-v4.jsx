@@ -398,6 +398,9 @@ sgl-eval run mmmu_pro \\
     // with a warning (combined support is planned upstream). No `cpStrategy`
     // knob: DeepSeek-V4 supports only interleave (the runtime rejects zigzag).
     attention: {
+      // Non-NPU DeepSeek-V4 asserts attn_dp_size == 1 for interleave prefill CP
+      // (see python/sglang/srt/arg_groups/deepseek_v4_hook.py).
+      interleaveCpRequiresDp1: (s) => !["a3", "a5"].includes(s.hw),
       knobs: [
         { id: "tp", label: "TP", values: [
           null,
@@ -3681,7 +3684,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3711,7 +3713,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3742,7 +3743,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
