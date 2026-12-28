@@ -1146,6 +1146,8 @@ def get_report_summary(
 
 def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs):
     # Validate flags that depend only on bench_args before launching a server.
+    if not 0.0 <= bench_args.cache_hit_rate <= 1.0:
+        raise ValueError("--cache-hit-rate must be in [0, 1]")
     if bench_args.backend is not None:
         warnings.warn(
             "server_batch --backend is deprecated and will be removed in the next "
@@ -1208,6 +1210,18 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
             "NOTE: replay prompts have recorded lengths; the token-capacity "
             f"skip guard assumes --input-len ({bench_args.input_len[0]}) per "
             "prompt, so set it near the trace's mean length."
+        )
+
+    bench_args.validate_lora()
+
+    if bench_args.apply_chat_template and not (
+        bench_args.fixed_prompt_file or bench_args.dataset_name in REPLAY_TEXT_DATASETS
+    ):
+        raise ValueError(
+            "--apply-chat-template requires --fixed-prompt-file or a replay "
+            "text dataset (sharegpt/custom): the other datasets generate "
+            "token ids directly, so there is no prompt text to run through a "
+            "chat template."
         )
 
     # set random seed
@@ -1310,18 +1324,6 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
                     f"no-op for them. Use batch_size > {effective_running_cap} "
                     f"to actually exercise multi-batch."
                 )
-
-    bench_args.validate_lora()
-
-    if bench_args.apply_chat_template and not (
-        bench_args.fixed_prompt_file or bench_args.dataset_name in REPLAY_TEXT_DATASETS
-    ):
-        raise ValueError(
-            "--apply-chat-template requires --fixed-prompt-file or a replay "
-            "text dataset (sharegpt/custom): the other datasets generate "
-            "token ids directly, so there is no prompt text to run through a "
-            "chat template."
-        )
 
     # Warmup
     if not bench_args.skip_warmup:
