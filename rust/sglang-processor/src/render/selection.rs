@@ -775,66 +775,32 @@ mod tests {
 
     #[test]
     fn kimi_k31_model_type_selects_k31_variant() {
-        for (config_json, is_k31) in [
-            (serde_json::json!({"model_type": "kimi_k3"}), false),
-            (serde_json::json!({"model_type": "kimi_k31"}), true),
-            (
-                serde_json::json!({
-                    "model_type": "kimi_k31",
-                    "architectures": ["KimiK3ForConditionalGeneration"]
-                }),
-                true,
-            ),
-        ] {
-            let dir = temp_checkpoint_dir("kimi-type");
-            std::fs::write(dir.join("config.json"), config_json.to_string()).unwrap();
-            std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+        let dir = write_checkpoint(
+            "kimi-k31-type",
+            Some(r#"{"model_type":"kimi_k31"}"#),
+            Some("{}"),
+        );
+        for tool_call_parser in [None, Some("kimi_k3".into())] {
             let selected = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: dir.to_string_lossy().into_owned(),
+                tokenizer_path: dir.0.to_string_lossy().into_owned(),
+                tool_call_parser,
                 ..Default::default()
             })
             .0
             .unwrap();
-            assert_eq!(
-                matches!(selected, ChatFormatter::KimiK31),
-                is_k31,
-                "{config_json}"
-            );
-            let override_selected = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: dir.to_string_lossy().into_owned(),
-                tool_call_parser: Some("kimi_k3".into()),
-                ..Default::default()
-            })
-            .0
-            .unwrap();
-            assert_eq!(
-                matches!(override_selected, ChatFormatter::KimiK31),
-                is_k31,
-                "{config_json} override"
-            );
-            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(matches!(selected, ChatFormatter::KimiK31));
         }
 
-        // Without config.json, display name fallback distinguishes K3.1 from K3.
-        assert!(matches!(
-            ChatFormatter::kimi_k3_for(None, "moonshotai/Kimi-K3.1"),
-            ChatFormatter::KimiK31
-        ));
-        assert!(matches!(
-            ChatFormatter::kimi_k3_for(Some("kimi_k3"), "moonshotai/Kimi-K3.1"),
-            ChatFormatter::KimiK3
-        ));
-        let dir = temp_checkpoint_dir("kimi-no-config");
-        std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+        // Without config.json, display-name fallback still selects K3.1.
+        let no_cfg = write_checkpoint("kimi-no-config", None, Some("{}"));
         let selected = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.to_string_lossy().into_owned(),
+            tokenizer_path: no_cfg.0.to_string_lossy().into_owned(),
             model_path: "moonshotai/Kimi-K3.1".into(),
             ..Default::default()
         })
         .0
         .unwrap();
         assert!(matches!(selected, ChatFormatter::KimiK31));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

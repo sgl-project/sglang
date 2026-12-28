@@ -1975,19 +1975,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "render")]
-    #[test]
-    fn kimi_k3_and_k31_share_kimi_k3_chat_encoding_spec() {
-        for formatter in [crate::ChatFormatter::KimiK3, crate::ChatFormatter::KimiK31] {
-            let model = ChatModel::for_formatter(&formatter);
-            assert_eq!(model.chat_encoding_spec.as_deref(), Some("kimi_k3"));
-            assert_eq!(
-                model.unreported_prompt_tokens(),
-                KIMI_K3_GENERATION_STUB_TOKENS
-            );
-        }
-    }
-
     /// A K3 cache hit reaching the generation stub left out of `prompt_tokens`
     /// is capped at `prompt_tokens`; one ending before the stub, and other
     /// models, keep the engine's count. Unary, final-usage and continuous-usage

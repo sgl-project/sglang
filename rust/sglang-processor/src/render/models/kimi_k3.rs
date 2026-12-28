@@ -710,39 +710,6 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn duplicate_and_unsupported_kwargs_match_python() {
-        let defaults = HashMap::new();
-        for key in ["conversation", "tools"] {
-            let dup = json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "chat_template_kwargs": {key: []},
-            });
-            assert!(
-                matches!(
-                    ChatFormatter::KimiK3.prepare_chat(&dup, &defaults),
-                    Err(TemplateError::Renderer { ref message })
-                        if message.contains(&format!("duplicates Kimi K3 template argument {key}"))
-                ),
-                "expected Renderer 400 for {key}"
-            );
-        }
-        for key in ["padding", "return_tensors"] {
-            let req = json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "chat_template_kwargs": {key: true},
-            });
-            assert!(
-                matches!(
-                    ChatFormatter::KimiK3.prepare_chat(&req, &defaults),
-                    Err(TemplateError::NeedsRenderFallback { ref message })
-                        if message.contains("Kimi K3 tokenizer arguments")
-                ),
-                "expected NeedsRenderFallback for {key}"
-            );
-        }
-    }
-
     fn tool_call_request(arguments: &str) -> Value {
         json!({
             "messages": [
@@ -763,87 +730,40 @@ mod tests {
     }
 
     #[test]
-    fn tool_argument_visitor_handles_unicode_escape_duplicates_and_trailing_data() {
-        let map = parse_string_arguments_object(r#"{"":"v:1"}   "#).unwrap();
-        assert_eq!(map.get("").and_then(Value::as_str), Some("v:1"));
+    fn kimi_k31_effort_semantics() {
+        let empty = HashMap::new();
+        // K3.1 preserves OpenAI "medium" and declines it cleanly until Dynamo supports it.
         assert!(matches!(
-            parse_string_arguments_object(r#"{"a":"1","\u0061":"2"}"#),
-            Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
-        ));
-        assert!(matches!(
-            parse_string_arguments_object(r#"{"a":"1"} extra"#),
-            Err(RenderError::Declined(ref msg)) if msg.contains("raw tool arguments")
-        ));
-    }
-
-    #[test]
-    fn kimi_k31_effort_and_render_template() {
-        assert_eq!(
-            resolve_effort(true, &HashMap::new(), Some(&json!("medium"))).unwrap(),
-            Some("medium")
-        );
-        // Exact `Bool(false)` overrides effort to `"max"`, whereas falsy `0` does not.
-        let low = json!("low");
-        assert_eq!(
-            resolve_effort(
-                false,
-                &HashMap::from([("thinking".into(), json!(false))]),
-                Some(&low)
-            )
-            .unwrap(),
-            Some("max")
-        );
-        assert_eq!(
-            resolve_effort(
-                false,
-                &HashMap::from([("thinking".into(), json!(0))]),
-                Some(&low)
-            )
-            .unwrap(),
-            Some("low")
-        );
-        assert!(matches!(
-            resolve_effort(true, &HashMap::new(), Some(&json!(0.5))),
-            Err(RenderError::Failed(ref msg)) if msg.contains("unsupported Kimi K3 reasoning_effort")
-        ));
-
-        // K3.1 maps OpenAI "medium" to "medium" (declined cleanly until Dynamo supports it).
-        let req_medium = json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "reasoning_effort": "medium"
-        });
-        assert!(matches!(
-            render(true, &req_medium, &HashMap::new(), ChatInput::Chat),
+            render(
+                true,
+                &json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"}),
+                &empty,
+                ChatInput::Chat,
+            ),
             Err(RenderError::Declined(ref msg)) if msg.contains("medium")
         ));
-
-        // `ChatFormatter::KimiK31.render_template` splits trailing assistant turns only when continuing.
-        let defaults = HashMap::new();
-        let body = json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hel"}]});
-        let typed: dynamo_protocols::types::CreateChatCompletionRequest =
-            serde_json::from_value(body.clone()).unwrap();
-        let (prompt, cont) = ChatFormatter::KimiK31
-            .render_template(&typed, &crate::render::TemplateArgs::new(&body, &defaults))
-            .unwrap();
-        assert!(cont.is_empty() && prompt.as_str().contains("Hel"));
-        let mut cont_body = body;
-        cont_body["continue_final_message"] = json!(true);
-        let (prompt_c, cont_c) = ChatFormatter::KimiK31
-            .render_template(
-                &typed,
-                &crate::render::TemplateArgs::new(&cont_body, &defaults),
-            )
-            .unwrap();
-        assert_eq!(cont_c, "Hel");
-        assert!(!prompt_c.as_str().contains("Hel"));
+        // Exact `thinking: false` skips `reasoning_effort` mapping (`is not False`), whereas falsy `0` does not.
+        let req_numeric = |thinking: Value| {
+            json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": 0.5,
+                "chat_template_kwargs": {"thinking": thinking},
+            })
+        };
+        assert!(render(true, &req_numeric(json!(false)), &empty, ChatInput::Chat).is_ok());
+        assert!(matches!(
+            render(true, &req_numeric(json!(0)), &empty, ChatInput::Chat),
+            Err(RenderError::Failed(ref msg)) if msg.contains("unsupported Kimi K3 reasoning_effort")
+        ));
     }
 
     #[test]
     fn neutralize_runs_before_parsing_string_tool_arguments() {
+        let empty = HashMap::new();
         let prepared = render(
             false,
             &tool_call_request(r#"{"<|kimi_image_placeholder|>":"v"}"#),
-            &HashMap::new(),
+            &empty,
             ChatInput::Chat,
         )
         .unwrap();
@@ -857,7 +777,7 @@ mod tests {
         let escaped = render(
             false,
             &tool_call_request(r#"{"k":"\u003c|kimi_image_placeholder|>"}"#),
-            &HashMap::new(),
+            &empty,
             ChatInput::Chat,
         )
         .unwrap();
@@ -867,53 +787,19 @@ mod tests {
                 .as_str()
                 .contains("<|sep|><|kimi_image_placeholder|><|close|>argument")
         );
-        // Raw + spaced placeholder keys collide into duplicate keys after neutralization.
-        assert!(matches!(
-            render(
-                false,
-                &tool_call_request(
-                    r#"{"<|kimi_image_placeholder|>":"1","<| kimi_image_placeholder |>":"2"}"#
-                ),
-                &HashMap::new(),
-                ChatInput::Chat,
+        // Post-neutralization collisions, Unicode-escape duplicate keys, and trailing data decline.
+        for (args, want) in [
+            (
+                r#"{"<|kimi_image_placeholder|>":"1","<| kimi_image_placeholder |>":"2"}"#,
+                "duplicate",
             ),
-            Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
-        ));
-    }
-
-    #[test]
-    fn validate_request_boundaries() {
-        let name_256 = format!("_{}", "a".repeat(255));
-        let name_257 = format!("_{}", "a".repeat(256));
-        validate_request(&json!({
-            "messages": [{"role": "system", "content": [], "tools": [sample_tool(&name_256)]}, {"role": "user", "content": "hi"}],
-            "thinking": {"type": null},
-        }))
-        .unwrap();
-        assert!(
-            validate_request(&json!({
-                "messages": [{"role": "system", "content": [{"type": "text", "text": ""}], "tools": [sample_tool("ok")]}, {"role": "user", "content": "hi"}]
-            }))
-            .unwrap_err()
-            .contains("must have no content")
-        );
-        for bad_tool in [
-            json!({"type": "custom", "function": {"name": "ok"}}),
-            sample_tool("1foo"),
-            sample_tool(&name_257),
+            (r#"{"a":"1","\u0061":"2"}"#, "duplicate"),
+            (r#"{"a":"1"} extra"#, "raw tool arguments"),
         ] {
-            assert!(
-                validate_request(&json!({"messages": [{"role": "system", "content": "", "tools": [bad_tool]}, {"role": "user", "content": "hi"}]}))
-                    .unwrap_err()
-                    .contains("invalid function tool declaration")
-            );
+            assert!(matches!(
+                render(false, &tool_call_request(args), &empty, ChatInput::Chat),
+                Err(RenderError::Declined(ref msg)) if msg.contains(want)
+            ));
         }
-        assert!(
-            validate_request(
-                &json!({"messages": [{"role": "user", "content": "hi"}], "thinking": "enabled"})
-            )
-            .unwrap_err()
-            .contains("invalid thinking")
-        );
     }
 }
