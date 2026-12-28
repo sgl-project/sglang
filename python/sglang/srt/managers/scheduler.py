@@ -1775,6 +1775,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_min_tokens = (
+            get_schedule().prefill_decode_interval_min_tokens
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1837,11 +1840,14 @@ class Scheduler(
         return True
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
-        # A DP peer below prefill_decode_interval_min_bs does not defer and runs
-        # the delayer's all-gather; join it with nothing to prefill.
+        # A DP peer below prefill_decode_interval_min_bs or min_tokens does not
+        # defer and runs the delayer's all-gather; join it with nothing to prefill.
         if (
             not self.require_mlp_sync
-            or self.prefill_decode_interval_min_bs == 0
+            or (
+                self.prefill_decode_interval_min_bs == 0
+                and getattr(self, "prefill_decode_interval_min_tokens", 0) == 0
+            )
             or self.prefill_delayer is None
         ):
             return
@@ -1874,7 +1880,13 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            min_toks = getattr(self, "prefill_decode_interval_min_tokens", 0)
+            if (
+                min_toks == 0
+                or getattr(self, "chunked_req", None) is not None
+                or (getattr(batch, "extend_num_tokens", None) or 0) >= min_toks
+            ):
+                self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
