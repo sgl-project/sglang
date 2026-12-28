@@ -78,6 +78,7 @@ def _int_exact_attn_kernel(
     NSC: tl.constexpr,
     HAS_SINK: tl.constexpr,
     O=None,
+    ZERO_SUMS: tl.constexpr = False,
     FUSE: tl.constexpr = False,
 ):
     """One split of the keys of one (query block, request, KV head).
@@ -190,6 +191,14 @@ def _int_exact_attn_kernel(
                 )
                 num += tl.dot(w, v8, out_dtype=tl.int32)
     if PASS == 0:
+        if ZERO_SUMS:  # pass 1 is a later launch: this call's sums start at zero
+            if sp == 0:
+                tl.store(
+                    NUM + srow[:, None] * D + rd[None, :],
+                    tl.zeros([BT * GP, D], tl.int32),
+                    mask=tmask[:, None],
+                )
+                tl.store(DEN + srow, tl.zeros([BT * GP], tl.int32), mask=tmask)
         tl.store(M_ + sp * TH + srow, m, mask=tmask)
         tl.store(
             SM_ + sp * TH + srow,
@@ -288,8 +297,8 @@ def int_exact_paged_attention(
     if fuse:
         num = den = mm
     else:
-        num = torch.zeros(T * H, D, dtype=torch.int32, device=q.device)
-        den = torch.zeros(T * H, dtype=torch.int32, device=q.device)
+        num = torch.empty(T * H, D, dtype=torch.int32, device=q.device)
+        den = torch.empty(T * H, dtype=torch.int32, device=q.device)
     for buf in (k8, v8):
         assert buf.stride(2) == 1 and (KV == 1 or buf.stride(1) == D), (
             "int_exact: each slot's heads must be contiguous"
@@ -322,7 +331,9 @@ def int_exact_paged_attention(
         num_warps=nw,
         num_stages=1,
     )
-    _int_exact_attn_kernel[(nqb, B * KV, NS)](*args, *rest, BT=BT, BS=BS, PASS=0, **kw)
+    _int_exact_attn_kernel[(nqb, B * KV, NS)](
+        *args, *rest, BT=BT, BS=BS, PASS=0, ZERO_SUMS=not fuse, **kw
+    )
     if fuse:
         _int_exact_attn_kernel[(nqb, B * KV, NS)](
             *args, *rest, BT=BT, BS=BS, PASS=1, O=o, FUSE=True, **kw
