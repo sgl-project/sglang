@@ -1042,9 +1042,13 @@ class FlashAttentionBackend(AttentionBackend):
                         )
                     )
                 if self._sched_meta_buf is not None:
+                    # FA3 flash_attn_with_kvcache omits max_seqlen_k, so the
+                    # kernel derives it from the captured page-table width.
+                    # Capture-time seq len is 1 and would drop the SplitKV
+                    # semaphore the kernel later requires.
                     sched = self._compute_scheduler_metadata(
                         bs,
-                        max(metadata.max_seq_len_k, 1),
+                        metadata.page_table.shape[1] * self.page_size,
                         metadata.cache_seqlens_int32,
                         metadata.cu_seqlens_q,
                     )
@@ -3989,8 +3993,9 @@ class FlashAttentionBackend(AttentionBackend):
                         )
                 else:
                     # Page table uses the static max_num_pages bound (no D2H).
-                    # max_seq_len_k only feeds scheduler_metadata below, so use
-                    # the free CPU mirror for a tight split heuristic when present.
+                    # Keep a host max on metadata for any remaining readers;
+                    # scheduler_metadata below sizes from the page-table width
+                    # the FA3 kernel actually sees.
                     metadata.max_seq_len_k = (
                         seq_lens_cpu.max().item()
                         if seq_lens_cpu is not None
@@ -4011,14 +4016,16 @@ class FlashAttentionBackend(AttentionBackend):
                         buffers=self.decode_cuda_graph_local_attn_metadata,
                     )
 
-                # Recompute scheduler_metadata into pre-allocated buffer
+                # Recompute scheduler_metadata into pre-allocated buffer.
+                # Match capture: FA3 derives max_seqlen_k from the static
+                # page-table width, not the live seq len.
                 if (
                     self._sched_meta_buf is not None
                     and metadata.scheduler_metadata is not None
                 ):
                     sched = self._compute_scheduler_metadata(
                         bs,
-                        metadata.max_seq_len_k,
+                        metadata.page_table.shape[1] * self.page_size,
                         metadata.cache_seqlens_int32,
                         metadata.cu_seqlens_q,
                     )
