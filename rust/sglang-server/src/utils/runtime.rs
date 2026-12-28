@@ -131,6 +131,19 @@ impl Runtime {
         self.core.crash_dump_snapshot()
     }
 
+    /// Block until a request dump is due, or until the runtime shuts down and
+    /// none is left to write (`None`).
+    pub(crate) fn wait_request_dump(&self) -> Option<crate::api_server::core::RequestDump> {
+        let waiting = self.core.waiting_request_dumps()?;
+        if let Ok(dump) = waiting.try_recv() {
+            return Some(dump);
+        }
+        flume::Selector::new()
+            .recv(waiting, |dump| dump.ok())
+            .recv(&self.shutdown_rx, |_| None)
+            .wait()
+    }
+
     /// Build the family context from `spec` and spawn `workers`
     /// `mm-worker-{i}` threads into the shutdown join set — late, once Python
     /// has built the mm spec (`Server.start_mm_workers`).
@@ -666,7 +679,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             metadata: crate::api_server::handlers::CoreMetadata::from(cfg.server_args.as_ref())
                 .with_server_info_state_keys(cfg.server_info_state_keys.clone()),
             metrics,
-            request_log: crate::api_server::core::RequestLog::from_server_args(&cfg.server_args)?,
+            request_log: Some(
+                crate::api_server::core::RequestLogControl::from_server_args(&cfg.server_args)?,
+            ),
             generate_validator: cfg.generate_validator.clone(),
             abort_hook: cfg.abort_hook.clone(),
         },
@@ -712,7 +727,13 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 cfg.server_args.clone(),
                 hicache_manager.clone(),
             );
-            (listener, service)
+            let node_peer_ranks = listener.local_addr().ok().and_then(|addr| {
+                api_server::grpc::health::node_peer_ranks(
+                    &cfg.server_args.deployment_info,
+                    addr.port(),
+                )
+            });
+            (listener, service, node_peer_ranks)
         });
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
@@ -736,7 +757,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         hicache_manager,
                         tokenizer.clone(),
                     );
-                    if let Some((listener, service)) = grpc_server {
+                    if let Some((listener, service, node_peer_ranks)) = grpc_server {
                         let kv_event_relay = cfg
                             .server_args
                             .deployment_info
@@ -750,6 +771,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                             api_server::grpc::app::serve(
                                 listener,
                                 service,
+                                node_peer_ranks,
                                 kv_event_relay,
                                 core,
                                 shutdown_rx
