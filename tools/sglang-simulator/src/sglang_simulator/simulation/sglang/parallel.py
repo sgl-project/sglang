@@ -161,6 +161,10 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
                 "Multiple replicas (--dp-size or --attn-dp-size > 1) require BLOCKING mode"
             )
     sim_tp_size = attn_dp_size
+    # The native launcher partitions PP x TP over the original hosts. Keep
+    # the TP workers if folded stages cannot be split evenly across hosts.
+    if (sim_tp_size * server_args.pp_size) % server_args.nnodes:
+        sim_tp_size = server_args.tp_size
     needs_folding = (
         server_args.tp_size != sim_tp_size
         or ep_size != 1
@@ -184,7 +188,7 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
         cp_strategy=None,
         cp_kv_layout=None,
         enable_cp_tp_group_sharing=False,
-        enable_cp_decode_attn_tp=False,
+        cp_decode_attn_mode=None,
         enable_kv_cache_sharding=False,
         enable_dsa_cache_layer_split=False,
     )
@@ -233,37 +237,55 @@ def model_parallel_layout(server_args):
         yield
         return
 
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import derive_spawn_ranks, get_parallel
 
     parallel = get_parallel()
     tp, ep = topology.tp_size, topology.ep_size
-    attn_dp = topology.attn_dp_size
-    attn_cp = topology.attn_cp_size
+    attn_dp, attn_cp = topology.attn_dp_size, topology.attn_cp_size
     attn_tp = tp // (attn_dp * attn_cp)
-    tp_rank = (
-        parallel.attn_dp_rank * attn_cp + parallel.attn_cp_rank
-    ) * attn_tp + parallel.attn_tp_rank
+    # A folded replica represents its first TP lane. With an unfolded
+    # multi-host TP layout the CPU lane already includes the CP offset.
+    tp_rank = parallel.attn_dp_rank * (tp // attn_dp) + parallel.attn_tp_rank
+    offset = topology.ep_join_rank_offset
+    world_rank = offset + parallel.pp_rank * tp + tp_rank
+    ranks = derive_spawn_ranks(
+        world_rank=world_rank,
+        tp_size=tp,
+        ep_join_rank_offset=offset,
+        attn_cp_size=attn_cp,
+        attn_tp_size=attn_tp,
+        moe_dp_size=1,
+        moe_ep_size=ep,
+    )
+    attn_tp_rank = tp_rank % attn_tp
     fields = dict(
         tp_size=tp,
         tp_rank=tp_rank,
         ep_size=ep,
         moe_ep_size=ep,
+        moe_ep_rank=ranks["moe_ep_rank"],
+        moe_tp_rank=ranks["moe_tp_rank"],
         attn_tp_size=attn_tp,
+        attn_tp_rank=attn_tp_rank,
         attn_dp_size=attn_dp,
         attn_cp_size=attn_cp,
+        attn_cp_rank=ranks["attn_cp_rank"],
         enable_cp_tp_group_sharing=topology.enable_cp_tp_group_sharing,
         moe_tp_size=tp // ep,
     )
-    for name, width in (
-        ("tp_group", tp),
-        ("attn_tp_group", attn_tp),
-        ("attn_cp_group", attn_cp),
-        ("moe_ep_group", ep),
-        ("moe_tp_group", tp // ep),
+    for name, width, rank, stride in (
+        ("tp_group", tp, tp_rank, 1),
+        ("attn_tp_group", attn_tp, attn_tp_rank, 1),
+        ("attn_cp_group", attn_cp, ranks["attn_cp_rank"], attn_tp),
+        ("moe_ep_group", ep, ranks["moe_ep_rank"], tp // ep),
+        ("moe_tp_group", tp // ep, ranks["moe_tp_rank"], 1),
     ):
         group = copy(getattr(parallel, name))
         group.world_size = width
-        group.ranks = list(range(width))
+        group.rank = world_rank
+        group.rank_in_group = rank
+        start = world_rank - rank * stride
+        group.ranks = list(range(start, start + width * stride, stride))
         fields[name] = group
     with parallel.override(**fields):
         yield

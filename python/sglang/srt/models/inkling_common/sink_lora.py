@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.models.inkling_common.kernels.comm import symm_mem_all_reduce
 
 
@@ -127,12 +126,7 @@ def forward_with_lora(
     run_lora = get_is_capture_mode() or bool(
         getattr(layer.lora_backend.batch_info, "has_active_lora", False)
     )
-    overlap_gate_up = (
-        envs.SGLANG_OPT_USE_INKLING_MULTI_STREAM_OVERLAP.get()
-        and run_lora
-        and x_td.is_cuda
-        and layer.experts_shared_outer_loras
-    )
+    overlap_gate_up = run_lora and x_td.is_cuda and layer.experts_shared_outer_loras
     if overlap_gate_up:
         device_major = torch.cuda.get_device_capability(x_td.device)[0]
         max_overlap_tokens = {9: 32, 10: 16}.get(device_major, 0)

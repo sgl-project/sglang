@@ -35,6 +35,7 @@ from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -150,6 +151,16 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             getattr(hf_config, "text_config", hf_config)
         )
 
+    @staticmethod
+    def _is_mrope_enabled(hf_config) -> bool:
+        if getattr(hf_config, "language_model_only", False):
+            return False
+        text_cfg = getattr(hf_config, "text_config", hf_config)
+        rope_cfg = getattr(text_cfg, "rope_parameters", None) or getattr(
+            text_cfg, "rope_scaling", None
+        )
+        return "mrope_section" in (rope_cfg or {})
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -159,6 +170,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         nn.Module.__init__(self)
         quant_config = self.own_quant_config(config, quant_config)
 
+        self.is_mrope_enabled = self._is_mrope_enabled(config)
         self.is_multimodal = hasattr(config, "text_config")
         if self.is_multimodal:
             config = config.text_config
@@ -301,6 +313,8 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             else:
                 hidden_states, _ = self.fc(hidden_states)
 
+            if self.is_mrope_enabled and forward_batch.mrope_positions is not None:
+                positions = forward_batch.mrope_positions
             with get_global_expert_distribution_recorder().disable_this_region():
                 hidden_states = self.model(
                     input_ids,
@@ -319,14 +333,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
 
         # Params for MoE experts (non-fused/fused)
         num_experts = getattr(self.config, "num_experts", None)

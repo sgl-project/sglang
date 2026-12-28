@@ -1173,6 +1173,9 @@ pub struct SamplingParams {
     /// /v1/messages when thinking is active).
     #[prost(bool, optional, tag = "30")]
     pub ignore_stop_in_reasoning: ::core::option::Option<bool>,
+    /// Stop only on stop_token_ids, ignoring model/tokenizer EOS token IDs.
+    #[prost(bool, optional, tag = "31")]
+    pub stop_token_ids_only: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WatermarkRequestConfig {
@@ -3723,8 +3726,7 @@ pub struct WeightGroupResponse {
     #[prost(string, tag = "2")]
     pub message: ::prost::alloc::string::String,
 }
-/// `/remote_instance_transfer_engine_info?rank=N` (and its deprecated alias
-/// `/get_remote_instance_transfer_engine_info`): the transfer-engine info a
+/// `/remote_instance_transfer_engine_info?rank=N`: the transfer-engine info a
 /// rank registered with this node's engine-info bootstrap server, proxied.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RemoteInstanceTransferEngineInfoRequest {
@@ -4013,7 +4015,7 @@ pub struct GetModelInfoResponse {
     #[prost(bool, tag = "4")]
     pub is_generation: bool,
     /// The launch-time `--preferred-sampling-params` object, or null when unset.
-    /// JSON carries the object itself (the HTTP `/get_model_info` shape); the
+    /// JSON carries the object itself (the HTTP `/model_info` shape); the
     /// protobuf field holds it as JSON text.
     #[prost(string, optional, tag = "5")]
     pub preferred_sampling_params: ::core::option::Option<::prost::alloc::string::String>,

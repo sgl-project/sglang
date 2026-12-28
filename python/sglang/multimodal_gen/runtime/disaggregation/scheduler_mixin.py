@@ -59,11 +59,15 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     RequestUnpickler,
     request_pickle_globals,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
+from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
+from sglang.multimodal_gen.runtime.ipc.cuda import (
     attach_cuda_tensors,
     detach_cuda_tensors,
 )
-from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    trace_slice,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     clone_scheduler_runtime,
@@ -74,7 +78,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import DiffStage, trace_slice
 from sglang.srt.observability.trace import TraceReqContext
 from sglang.srt.utils.network import NetworkAddress
 
