@@ -62,15 +62,18 @@ def _smla_attention(
             cmp_residual_kv=kv_lens.remainder(ratio),
         )
         if ratio == 4:
+            # C4 is the model's sparse-compressed route. The generic operator
+            # also accepts a dense compressed call without sparse indices, so
+            # the kernel cannot detect this missing model input for us.
+            if topk is None:
+                raise ValueError("Missing C4 indices for BF16 query rows")
             kwargs["cmp_sparse_indices"] = (
                 topk[:tokens]
                 .unsqueeze(1)
                 .to(torch.int32)
                 .contiguous()
-                if topk is not None
-                else None
             )
-            kwargs["cmp_topk"] = topk.shape[-1] if topk is not None else 0
+            kwargs["cmp_topk"] = topk.shape[-1]
         else:
             kwargs["cmp_topk"] = 0
     return sparse_flash_mla(q.contiguous(), **kwargs)[0]
@@ -95,6 +98,10 @@ def bf16_sparse_attention(
     """Attend to SWA and causal compressed rows with one A5 BF16 SMLA call."""
     if not q.shape[0] or not kv_lens.numel():
         return torch.zeros_like(q)
+    # The kernel receives ori_win_left=window-1. For window=0 that value is
+    # interpreted as an unlimited window, which changes model semantics.
+    if window <= 0:
+        raise ValueError("Sliding-window size must be positive")
     return _smla_attention(
         q,
         swa,
