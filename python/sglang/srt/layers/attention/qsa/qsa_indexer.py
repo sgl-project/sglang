@@ -244,6 +244,7 @@ class QSAIndexer(MultiPlatformOp):
                 positions,
                 self.q_layernorm,
                 self.rotary_emb,
+                output_dtype=pool.qsa_compressed_dtype if pool is not None else None,
             )
         if q is None:
             q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
@@ -256,7 +257,11 @@ class QSAIndexer(MultiPlatformOp):
         return q if query_slice is None else q[query_slice], token_k, False
 
     def normalize_compressed_keys(
-        self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
+        self,
+        compressed_keys: torch.Tensor,
+        block_positions: torch.Tensor,
+        *,
+        output_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         if _is_npu:
             from sglang.srt.hardware_backend.npu.attention.qsa import (
@@ -269,6 +274,7 @@ class QSAIndexer(MultiPlatformOp):
                 block_positions,
                 self.k_layernorm,
                 self.rotary_emb,
+                output_dtype=output_dtype,
             )
             if k is not None:
                 return k
@@ -312,7 +318,11 @@ class QSAIndexer(MultiPlatformOp):
             pooled, first = qsa_compress_group_slots(
                 source_keys, source_rope, group_locs
             )
-            k = self.normalize_compressed_keys(pooled, self._rope_from_matrix(first))
+            k = self.normalize_compressed_keys(
+                pooled,
+                self._rope_from_matrix(first),
+                output_dtype=compressed_buffer.dtype,
+            )
             store_compressed_keys(compressed_buffer, write_locs, k)
             return
         qsa_index_k_compress_store(

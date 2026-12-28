@@ -5,6 +5,7 @@
 """Qwen sparse attention with logical block IDs throughout the NPU path."""
 
 from functools import lru_cache
+from inspect import signature
 from itertools import accumulate, groupby
 
 import torch
@@ -51,7 +52,10 @@ _PADDING_PAGE_ID = 0
 _INVALID_BLOCK_ID = -1
 
 
-def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
+_HAS_FUSED_E4M3 = "output_dtype" in signature(qsa_rmsnorm_mrope).parameters
+
+
+def try_fused_norm_rope(tensor, rope_positions, norm, rotary, *, output_dtype=None):
     """Normalize and rotate indexer Q or K in one call, or return None to fall back."""
     if not (
         # The fused rotation uses NeoX pairs and interleaves axes for image positions.
@@ -71,6 +75,9 @@ def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
     lookup_positions = (
         rope_positions.ndim == 2 and rope_positions.size(-1) <= _ROPE_LOOKUP_MAX_ROWS
     )
+    options = {}
+    if _HAS_FUSED_E4M3 and output_dtype == torch.float8_e4m3fn:
+        options["output_dtype"] = output_dtype
     return qsa_rmsnorm_mrope(
         tensor,
         norm.weight,
@@ -81,6 +88,7 @@ def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
         getattr(rotary, "mrope_section", None) or (),
         rotary.rotary_dim,
         positions=rope_positions if lookup_positions else None,
+        **options,
     )
 
 
