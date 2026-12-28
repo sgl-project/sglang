@@ -25,9 +25,6 @@ def _reject_unsupported_features(model_runner: ModelRunner) -> None:
         "--enable-linear-replayssm-spec": server_args.enable_linear_replayssm_spec,
         "--enable-int8-mamba-checkpoint": server_args.enable_int8_mamba_checkpoint,
         "--enable-mis": server_args.enable_mis,
-        "--mamba-ssm-dtype values other than float32": (
-            server_args.mamba_ssm_dtype not in (None, "float32")
-        ),
     }
     enabled = [name for name, on in unsupported.items() if on]
     if enabled:
@@ -40,6 +37,12 @@ class MpsGDNAttnBackend(MambaAttnBackendBase):
     def __init__(self, model_runner: ModelRunner):
         _reject_unsupported_features(model_runner)
         super().__init__(model_runner)
+        ssm_dtype = self.state_pool.mamba_cache.temporal.dtype
+        if ssm_dtype != torch.float32:
+            raise ValueError(
+                f"The MPS GDN backend requires an fp32 SSM state pool, got "
+                f"{ssm_dtype}; pass --mamba-ssm-dtype float32"
+            )
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         self._has_initial_state = None
 

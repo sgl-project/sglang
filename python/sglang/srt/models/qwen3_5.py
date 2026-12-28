@@ -213,7 +213,8 @@ _is_xpu = is_xpu()
 # layouts are handled by the Triton kernel's per-head walk (the CPU fused op
 # still requires a power-of-two group). Other backends keep the original
 # tuple so their control flow is unchanged. Plain extend batches skip the fused
-# kernel on both CUDA and HIP and use qwen3_5_gdn_prefill_projection_views.
+# kernel on both CUDA and HIP and use qwen3_5_gdn_prefill_projection_views; MPS
+# uses those views for decode and extend alike.
 _GDN_FUSED_QKVZBA_RATIOS = (
     (1, 2, 3, 4, 8)
     if _use_aiter
@@ -1029,9 +1030,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
         )
-        use_fused_contiguous_unpack = (
-            not _is_mps
-            and self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+        use_fused_contiguous_unpack = _is_mps or (
+            self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
         if use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
@@ -1047,11 +1047,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
-            # The strided views feed only prefill GDN; DP-relabeled decode rows
-            # run the decode kernels, so pick the layout from the logical mode.
-            use_strided_prefill_z = (
-                _is_cuda or _is_hip
-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            # On CUDA/HIP the strided views feed only prefill GDN; DP-relabeled
+            # decode rows run the decode kernels, so pick the layout from the
+            # logical mode. The MPS conv and recurrence kernels take row
+            # strides in decode and extend alike.
+            use_strided_prefill_z = _is_mps or (
+                (_is_cuda or _is_hip)
+                and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z
