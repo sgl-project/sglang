@@ -202,6 +202,13 @@ SGL_DEVICE uint32_t load_acquire_sys(const uint32_t* ptr) {
   return val;
 }
 
+/// Acquire load of a flag that only this GPU writes.
+SGL_DEVICE uint32_t load_acquire_gpu(const uint32_t* ptr) {
+  uint32_t val;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+  return val;
+}
+
 /// Peer-visible flag increment. Relaxed: ordering is established by the
 /// surrounding fence, not by this store.
 SGL_DEVICE void red_add_relaxed_sys(uint32_t* ptr, uint32_t val) {
@@ -216,6 +223,11 @@ SGL_DEVICE void red_add_relaxed_gpu(uint32_t* ptr, uint32_t val) {
 /// 64-bit form of `red_add_relaxed_gpu`.
 SGL_DEVICE void red_add_relaxed_gpu(uint64_t* ptr, uint64_t val) {
   asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" : : "l"(ptr), "l"(val) : "memory");
+}
+
+/// Flag increment that also publishes every prior write to this GPU.
+SGL_DEVICE void red_add_release_gpu(uint32_t* ptr, uint32_t val) {
+  asm volatile("red.release.gpu.global.add.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
 }
 
 /// Flag increment that also publishes every prior write to system scope.
@@ -499,6 +511,10 @@ SGL_DEVICE uint32_t load_acquire_sys(const uint32_t* ptr) {
   return __hip_atomic_load(const_cast<uint32_t*>(ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
+SGL_DEVICE uint32_t load_acquire_gpu(const uint32_t* ptr) {
+  return __hip_atomic_load(const_cast<uint32_t*>(ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
 SGL_DEVICE void red_add_relaxed_sys(uint32_t* ptr, uint32_t val) {
   __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
@@ -517,6 +533,10 @@ SGL_DEVICE uint32_t atomic_add_relaxed_sys(uint32_t* ptr, uint32_t val) {
 
 SGL_DEVICE uint32_t atomic_add_acquire_sys(uint32_t* ptr, uint32_t val) {
   return __hip_atomic_fetch_add(ptr, val, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+SGL_DEVICE void red_add_release_gpu(uint32_t* ptr, uint32_t val) {
+  __hip_atomic_fetch_add(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 SGL_DEVICE void red_add_release_sys(uint32_t* ptr, uint32_t val) {

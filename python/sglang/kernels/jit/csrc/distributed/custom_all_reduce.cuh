@@ -380,7 +380,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   PDLWaitPrimary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank};
   if constexpr (Impl::kPublishCopy) {
-    barrier.publish_copy();
+    barrier.enter_grid();
   } else {
     barrier.arrive_relaxed();
   }
@@ -401,7 +401,11 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   ptx::fence_release_sys();
 #endif
   __syncthreads();
-  barrier.arrive_rel_acq();
+  if constexpr (Impl::kPublishCopy) {
+    barrier.leave_grid();
+  } else {
+    barrier.arrive_rel_acq();
+  }
 }
 
 template <uint32_t N>

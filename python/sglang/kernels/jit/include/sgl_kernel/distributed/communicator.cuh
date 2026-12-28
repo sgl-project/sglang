@@ -80,6 +80,7 @@ static_assert(sizeof(EpochCounter) == 8, "must match the counter allocation in c
  * arrival (unicast or through the multicast alias); the owner then takes `n` (the
  * world size) at once and, if the balance went negative, waits for it to return to
  * >= 0. A peer is at most one barrier ahead, so a balance stays in [-n, n - 1].
+ * `Barrier::leave_grid` waits before it takes, and the balance stays in [0, 3n - 2].
  *
  * Counting cannot tell rounds apart: a peer's next arrival may be taken in place of
  * another peer's in-flight one. Release arrivals have their own counter so that a
@@ -100,6 +101,10 @@ struct alignas(128) Semaphore {
   SGL_DEVICE void put_release() {
     ptx::red_add_release_sys(&m_release, 1);
   }
+  /// `put_release` for a taker on this GPU.
+  SGL_DEVICE void put_release_gpu() {
+    ptx::red_add_release_gpu(&m_release, 1);
+  }
   /// Increment the acquire counter after a system release fence in this thread.
   SGL_DEVICE void put_after_fence() {
     ptx::red_add_relaxed_sys(&m_release, 1);
@@ -119,6 +124,22 @@ struct alignas(128) Semaphore {
     if (static_cast<int32_t>(ptx::atomic_add_acquire_sys(&m_release, -n) - n) >= 0) return;
     while (static_cast<int32_t>(ptx::load_acquire_sys(&m_release)) < 0)
       ;
+  }
+  /// Wait for `n` release arrivals without taking them, so that several blocks can wait on one semaphore.
+  SGL_DEVICE void wait_acquire(uint32_t n) {
+    while (ptx::load_acquire_sys(&m_release) < n)
+      ;
+  }
+  /// `take_acquire` that leaves the arrivals in place until all `n` have landed.
+  SGL_DEVICE void wait_take_acquire(uint32_t n) {
+    this->wait_acquire(n);
+    ptx::red_add_relaxed_sys(&m_release, -n);
+  }
+  /// `wait_take_acquire` for arrivals from `put_release_gpu`.
+  SGL_DEVICE void wait_take_acquire_gpu(uint32_t n) {
+    while (ptx::load_acquire_gpu(&m_release) < n)
+      ;
+    ptx::red_add_relaxed_gpu(&m_release, -n);
   }
 
  private:
@@ -247,20 +268,31 @@ struct Barrier {
     }
   }
 
-  /// The preceding copy finished before this grid started. One thread can publish
-  /// all its stores with one fence, provided that thread sends every arrival.
-  SGL_DEVICE void publish_copy() const {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-      ptx::fence_release_sys();
-#pragma unroll 1
-      for (uint32_t r = 0; r < kWorldSize; ++r) {
-#pragma unroll 1
-        for (uint32_t b = 0; b < gridDim.x; ++b) {
-          m_semaphores[r][b].put_after_fence();
-        }
-      }
+  /// Meets the other ranks once for the whole grid and acquires what they wrote before their grids started.
+  /// The preceding kernel on the stream must have finished: with PDL its writes are not published here.
+  SGL_DEVICE void enter_grid() const {
+    if (m_idx == 0 && threadIdx.x < kWorldSize && threadIdx.x != m_rank) {
+      m_semaphores[threadIdx.x][0].put_release();
     }
-    if (threadIdx.x == m_rank) m_semaphores[m_rank][m_idx].take_acquire(kWorldSize);
+    if (threadIdx.x == m_rank) m_semaphores[m_rank][0].wait_acquire(kWorldSize - 1);
+  }
+
+  /// Ends a grid that began with `enter_grid`: block 0 collects this rank's blocks, then meets the other ranks.
+  /// It also takes the arrivals of `enter_grid`, which had to stay until every block had seen them.
+  SGL_DEVICE void leave_grid() const {
+    if (threadIdx.x != m_rank) return;
+    if (gridDim.x > 1) {
+      auto& blocks = m_semaphores[m_rank][1];
+      blocks.put_release_gpu();
+      if (m_idx != 0) return;
+      blocks.wait_take_acquire_gpu(gridDim.x);
+    }
+    ptx::fence_release_sys();
+#pragma unroll
+    for (uint32_t r = 0; r < kWorldSize; ++r) {
+      m_semaphores[r][0].put_after_fence();
+    }
+    m_semaphores[m_rank][0].wait_take_acquire(2 * kWorldSize - 1);
   }
 
   /// Synchronises only; for an arrival that publishes no data.
