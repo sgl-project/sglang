@@ -2,7 +2,6 @@
 
 import torch
 
-from sglang.srt.hardware_backend.npu.vmm import mapped_tensor
 from sglang.srt.layers.moe.dwdp.layout import PageAlignedLayout
 
 
@@ -26,14 +25,16 @@ def tensor_from_pointer(pointer, nbytes, shape, dtype, device, fmt):
     if packed:
         shape = (*shape[:-1], shape[-1] * 4)
         dtype = torch.int8
-    tensor = mapped_tensor(
-        pointer,
-        device,
-        nbytes,
-        size=tuple(shape),
-        stride=torch.empty(shape, device="meta").stride(),
-        dtype=dtype,
-        npu_format=fmt,
+    storage = torch_npu._C._construct_storage_from_data_pointer(pointer, device, nbytes)
+    tensor = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+        {
+            "size": tuple(shape),
+            "stride": torch.empty(shape, device="meta").stride(),
+            "dtype": dtype,
+            "storage_offset": 0,
+            "npu_format": fmt,
+        },
+        storage,
     )
     if (
         torch.ops.npu.get_npu_format(tensor) != fmt

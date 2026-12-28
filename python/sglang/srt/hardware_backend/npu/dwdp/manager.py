@@ -9,7 +9,6 @@ import logging
 import torch
 import torch.distributed as dist
 
-from sglang.srt.hardware_backend.npu.vmm import peer_pids, setup_phase
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -79,8 +78,15 @@ class NpuDwdpManager:
         return layers, build_layer_weight_specs(params, num_experts)
 
     def _setup_stage(self, function, *args):
-        with setup_phase(self._group.all_gather_object, function.__name__):
-            return function(*args)
+        value, error = None, None
+        try:
+            value = function(*args)
+        except Exception as exc:  # noqa: BLE001 - all ranks must exchange failures
+            error = f"{type(exc).__name__}: {exc}"
+        errors = self._group.all_gather_object(error)
+        if any(errors):
+            raise RuntimeError(f"NPU DWDP {function.__name__} failed: {errors}")
+        return value
 
     def setup(self, model) -> None:
         if self._setup_complete:
@@ -105,8 +111,10 @@ class NpuDwdpManager:
             )
             self._transport = transport
             identities = self._group.all_gather_object(transport.identity)
-            pids = peer_pids(identities, self.dwdp_rank)
-            self._setup_stage(self._publish_weights, layers, specs, pids)
+            peer_pids = [
+                pid for r, (_, _, pid) in enumerate(identities) if r != self.dwdp_rank
+            ]
+            self._setup_stage(self._publish_weights, layers, specs, peer_pids)
             metadata = self._group.all_gather_object(transport.exports)
             self._imports_started = True
             self._setup_stage(transport.import_peers, metadata, identities, layers)
