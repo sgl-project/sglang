@@ -87,5 +87,46 @@ def test_sparse_gqa_prefill_sm120_bit_exact(seqlens: list[int], topk: int, fp4: 
     assert torch.equal(actual, expected_ck)
 
 
+@torch.inference_mode()
+def test_sparse_gqa_prefill_sm120_empty_and_leading_masked_blocks():
+    """All-masked rows emit zeros and leading all-(-1) blocks match both Triton fallbacks."""
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    total, topk = 513, 64
+    q = (torch.randn((total, 16, 256), device="cuda", generator=gen) * 0.2).to(
+        torch.bfloat16
+    )
+    k, v = _kv(total, False, gen), _kv(total, False, gen)
+    cu = torch.tensor([0, total], dtype=torch.int64, device="cuda")
+    lengths = torch.tensor([total], dtype=torch.int32, device="cuda")
+    indices = torch.full((total, topk), -1, dtype=torch.int32, device="cuda")
+    for row in range(total):
+        count = min(row + 1, topk)
+        picked = torch.randperm(row + 1, device="cuda", generator=gen)[:count]
+        indices[row, :count] = torch.sort(picked)[0].to(torch.int32)
+
+    indices[20, :] = -1
+    indices[32, :] = -1
+    indices[32, 16:32] = torch.arange(16, dtype=torch.int32, device="cuda")
+    indices[48, :] = -1
+    indices[48, 32:48] = torch.arange(16, dtype=torch.int32, device="cuda")
+
+    scale = 256**-0.5
+    assert can_use_sparse_gqa_prefill_sm120(q, k, v, total, indices, cu)
+    actual = sparse_gqa_prefill_sm120(q, k, v, total, indices, cu, scale)
+    expected = sparse_gqa_fwd_interface_triton(q, k, v, total, indices, cu, scale)
+    expected_ck = sparse_gqa_fwd_interface_triton_ck(
+        q, k, v, indices, cu, cu, lengths, scale, max_q=total
+    )
+
+    assert torch.isfinite(actual).all()
+    assert torch.equal(
+        actual[20].view(torch.uint8), torch.zeros_like(actual[20]).view(torch.uint8)
+    )
+    assert actual[32].abs().sum() > 0
+    assert actual[48].abs().sum() > 0
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(actual.view(torch.uint8), expected_ck.view(torch.uint8))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
