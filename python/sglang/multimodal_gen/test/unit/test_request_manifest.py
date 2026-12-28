@@ -200,10 +200,7 @@ def test_generate_batch_records_request_id_output_path_and_digest(
     ]
 
 
-def test_offline_benchmark_runs_with_disable_safety_checker(monkeypatch):
-    """--disable-safety-checker must not add a request field SamplingParams
-    rejects: every request then fails and the run reports zero successes."""
-
+def test_offline_benchmark_passes_only_supported_sampling_params(monkeypatch):
     class FakeDeviceModule:
         @staticmethod
         def reset_peak_memory_stats():
@@ -232,9 +229,9 @@ def test_offline_benchmark_runs_with_disable_safety_checker(monkeypatch):
     )
     parser = argparse.ArgumentParser()
     BenchArgs.add_cli_args(parser)
-    args = parser.parse_args(
-        ["--disable-safety-checker", "--num-prompts", "1", "--disable-tqdm"]
-    )
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--disable-safety-checker"])
+    args = parser.parse_args(["--num-prompts", "1", "--disable-tqdm"])
 
     metrics = throughput_test(
         SimpleNamespace(model_path="m"), BenchArgs.from_cli_args(args)
