@@ -8,6 +8,7 @@ import torch
 from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
 from sglang.srt.distributed.device_communicators.vocab_exchange import (
     gather_full_logits,
+    row_all_to_all,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -22,6 +23,14 @@ class LogitsLayout(msgspec.Struct, frozen=True):
     vocab: Optional[VocabSlice] = None
     softcap: Optional[float] = None
     valid_vocab_size: Optional[int] = None
+
+    # Set for rank-major VP logits containing a padded row block for each peer.
+    local_rows: Optional[int] = None
+
+    def for_replay(self, rows: int) -> LogitsLayout:
+        if self.local_rows is None:
+            return self
+        return msgspec.structs.replace(self, local_rows=rows)
 
     def process_group(self):
         parallel = get_parallel()
@@ -61,6 +70,20 @@ class LogitsLayout(msgspec.Struct, frozen=True):
         if self.kind == "vocab":
             assert self.vocab is not None
             pg = self.process_group() if group is None else group
+            if self.local_rows is not None:
+                rows = (
+                    self.local_rows
+                    if raw_num_tokens is None
+                    else min(self.local_rows, raw_num_tokens)
+                )
+                full = row_all_to_all(
+                    pg,
+                    logits,
+                    local_rows=rows,
+                    vocab_size=self.vocab.vocab_size,
+                    softcap=self.softcap,
+                )
+                return self._mask_invalid_columns(full)
             full = gather_full_logits(logits, self.vocab, pg, softcap=self.softcap)
             if raw_num_tokens is not None:
                 full = full[:raw_num_tokens]

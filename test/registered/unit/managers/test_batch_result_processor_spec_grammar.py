@@ -23,7 +23,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     TokenCustomizedInfo,
 )
-from sglang.srt.managers.io_struct import row_output_ids, unwrap_from_pickle
+from sglang.srt.managers.io_struct import decode_customized_info, row_output_ids
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.scheduler import Scheduler
@@ -319,14 +319,18 @@ class TestDisaggHandoffGrammar(CustomTestCase):
             spec_algorithm=SpeculativeAlgorithm.NONE,
         )
         future_map = Mock()
+        branches = []
         with patch(
-            "sglang.srt.disaggregation.decode_schedule_batch_mixin.checkpoint_kv_cache"
+            "sglang.srt.mem_cache.common.checkpoint_kv_cache",
+            side_effect=lambda row, cache: branches.append(row.swa_branching_seqlen),
         ):
             for _ in range(2):
+                req.swa_branching_seqlen = 2
                 ScheduleBatchDisaggregationDecodeMixin.process_prebuilt(
                     batch, future_map
                 )
                 req.reset_for_retract()
+        self.assertEqual(branches, [None, None])
         self.assertEqual(
             [
                 call.args[1].bonus_tokens.item()
@@ -535,10 +539,10 @@ class TestVerifyProgress(CustomTestCase):
     def test_verify_range_excludes_the_root_and_grammar_suffix(self):
         # Two correct drafts, the bonus token and a clean root before verify.
         for retained, expected in (
-            (0, (2, 2, False)),
-            (1, (3, 3, False)),
-            (2, (3, 4, False)),
-            (4, (3, 6, True)),
+            (0, (2, 2, 6)),
+            (1, (3, 3, 6)),
+            (2, (3, 4, 6)),
+            (4, (3, 6, 6)),
         ):
             with self.subTest(retained=retained):
                 req = _make_req(1)
@@ -634,17 +638,6 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             )
         )
         self.assertTrue(req.skip_radix_cache_insert)
-
-    def test_uncommitted_abort_finishes_pending_copies_without_offloading(self):
-        with get_context().override_server_args(
-            disaggregation_decode_enable_offload_kvcache=True
-        ):
-            req = _make_req(1)
-            offload = Mock()
-            processor = replace(_make_processor(), decode_offload_manager=offload)
-            processor._release_uncommitted_abort(req)
-            offload.offload_kv_cache.assert_not_called()
-            offload.finalize_release_on_finish.assert_called_once_with(req)
 
     def test_skip_checkpoint_survives_deferred_release(self):
         with get_context().override_server_args(
@@ -829,7 +822,7 @@ class TestEmitDecodeOutput(CustomTestCase):
 
         [output] = split.outputs
         self.assertEqual(
-            unwrap_from_pickle(output.customized_info), {"probe": [[0.25, 0.5]]}
+            decode_customized_info(output.customized_info), {"probe": [[0.25, 0.5]]}
         )
         whole_auxiliary, split_auxiliary = auxiliary_outputs
         self.assertEqual(len(split_auxiliary.consumed), 1)

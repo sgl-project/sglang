@@ -179,7 +179,7 @@ class RocmPlatform(Platform):
             logger.info("Using hybrid_window_attn_h3 on ROCm.")
             return (
                 "sglang.multimodal_gen.runtime.layers.attention.backends."
-                "hybrid_window_attn_h3.HybridWindowAttentionH3Backend"
+                "h3.hybrid_window.HybridWindowAttentionH3Backend"
             )
 
         elif selected_backend in (

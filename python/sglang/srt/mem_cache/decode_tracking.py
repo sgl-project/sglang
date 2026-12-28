@@ -211,8 +211,9 @@ def _cancel_boundary_slots(batch: ScheduleBatch) -> None:
 
 def verify_tracking_for_launch(batch: ScheduleBatch) -> DecodeTracking | None:
     """Only resolve the draft bound for a pool that can write checkpoints."""
-    if not get_exec().mamba.enable_mamba_extra_buffer or not _pool_tracks_decode_state(
-        batch
+    if (
+        not get_exec().mamba.enable_mamba_decode_tracking
+        or not _pool_tracks_decode_state(batch)
     ):
         return None
     return prepare_verify_tracking(
@@ -332,7 +333,25 @@ def _settle_verify(
         return True
     plan = batch.decode_tracking
     position = plan.positions[i] if plan is not None else None
-    boundary = _verify_boundary(verify, mamba_track_grid(tree_cache.page_size))
+    interval = mamba_track_grid(tree_cache.page_size)
+    # The worker writes its last crossing, even when grammar termination
+    # keeps fewer tokens. Never name that write after an earlier boundary
+    # or keep the old name of the position it replaced.
+    if (
+        not verify.fully_committed
+        and verify.device_end // interval > verify.end // interval
+    ):
+        if position is not None and position >= 0:
+            overwritten = position == req.kv.mamba_last_track_idx
+            _storage(batch).advance(
+                req,
+                tracking=TrackingAdvance(boundary=None)
+                if overwritten
+                else TrackingAdvance(forget_previous=True),
+            )
+            return not overwritten
+        return True
+    boundary = _verify_boundary(verify, interval)
     if get_exec().mamba.enable_mamba_extra_buffer_lazy:
         if req.finished():
             # The keep slot must still hold the previously published depth.
@@ -367,7 +386,7 @@ def _tracks_state(req: Req, batch: ScheduleBatch) -> bool:
         req.kv.mamba_ping_pong_track_buffer is not None
         and batch.token_to_kv_pool_allocator.state.tracks_decode_state
         and req.bidir_prefix_len < 0
-        and not get_exec().mamba.disable_mamba_decode_tracking
+        and get_exec().mamba.enable_mamba_decode_tracking
     )
 
 
@@ -480,7 +499,7 @@ def settle_mixed_decode(
     if (
         req.kv.mamba_ping_pong_track_buffer is None
         or req.kv.mamba_last_track_seqlen is None
-        or get_exec().mamba.disable_mamba_decode_tracking
+        or not get_exec().mamba.enable_mamba_decode_tracking
         or not tree_cache.window_slots()
     ):
         return
