@@ -1,7 +1,7 @@
 """GigaChat 3.5 multi-head MTP.
 
 Multiple heads are served Step-3.5 style by sglang's multi-layer EAGLE worker
-(``MultiLayerEagleDraftWorker``): one ``GigaChat35ForCausalLMNextN`` instance per
+(``MultiLayerEagleWorkerV2``): one ``GigaChat35ForCausalLMNextN`` instance per
 speculative step, selected by ``draft_model_idx``, with hidden-state chaining
 (``chain_mtp_hidden_states``) so each head consumes the previous head's output
 hidden state instead of always reusing the target model's.

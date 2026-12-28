@@ -1769,7 +1769,7 @@ class InklingForConditionalGenerationMTP(nn.Module):
     """MTP draft model for Inkling speculative decoding.
 
     Each instance represents a single MTP layer. In multi-layer MTP,
-    MultiLayerEagleDraftWorker creates one instance per layer, each loading
+    MultiLayerEagleWorkerV2 creates one instance per layer, each loading
     different weights via draft_model_idx filtering.
     """
 

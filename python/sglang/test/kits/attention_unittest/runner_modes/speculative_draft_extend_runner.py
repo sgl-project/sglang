@@ -18,7 +18,7 @@ from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
 )
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import draft_top1_proposal
 
@@ -443,7 +443,7 @@ class _EagleDraftExtendV2WorkerHarness:
         self.hot_token_id = None
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
         self.draft_runner.model = model_forward
-        EagleDraftWorker._init_dsa_index_share_state(self)
+        EAGLEWorkerV2._init_dsa_index_share_state(self)
 
 
 def _build_eagle_draft_extend_fixture(

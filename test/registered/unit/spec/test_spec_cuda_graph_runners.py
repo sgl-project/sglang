@@ -1,7 +1,6 @@
 """Every spec worker lists the graph runners its init_cuda_graphs() captured, so
 graceful shutdown can free them before the communicators go away."""
 
-import inspect
 import unittest
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
@@ -22,32 +21,19 @@ from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
 from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
-from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import (
-    FrozenKVMTPDraftWorker,
-    FrozenKVMTPWorkerV2,
-)
-from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-    MultiLayerEagleDraftWorker,
-    MultiLayerEagleWorkerV2,
-)
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
+from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import FrozenKVMTPWorkerV2
+from sglang.srt.speculative.multi_layer_eagle_worker_v2 import MultiLayerEagleWorkerV2
 from sglang.srt.speculative.ngram_worker import NGRAMWorker
-from sglang.srt.speculative.standalone_worker_v2 import (
-    StandaloneDraftWorker,
-    StandaloneWorkerV2,
-)
+from sglang.srt.speculative.standalone_worker_v2 import StandaloneWorkerV2
 from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
 
 
 def _bare(cls, **attrs):
     """A stand-in for a ``cls`` worker, whose constructor loads models: the
-    attributes its cuda_graph_runners() reads, with that method and any
-    draft_worker property evaluated on them. The spec makes a read of any other
-    instance attribute fail."""
+    attributes its cuda_graph_runners() reads, with that method evaluated on
+    them. The spec makes a read of any other instance attribute fail."""
     worker = MagicMock(spec=cls, **attrs)
-    draft_worker = inspect.getattr_static(cls, "draft_worker", None)
-    if isinstance(draft_worker, property):
-        worker.draft_worker = draft_worker.fget(worker)
     if hasattr(cls, "draft_model_runners"):
         worker.draft_model_runners = MethodType(cls.draft_model_runners, worker)
     worker.cuda_graph_runners = MethodType(cls.cuda_graph_runners, worker)
@@ -64,15 +50,15 @@ def _tp_worker(model_runner):
     return _bare(TpModelWorker, model_runner=model_runner)
 
 
-def _eagle_draft(cls):
+def _eagle_attrs():
     # The breakable prefill graph sits on the draft model runner; the draft
-    # decode and draft-extend graphs on the draft worker itself.
-    return _bare(
-        cls,
-        draft_runner=_model_runner(prefill="draft prefill"),
-        cuda_graph_runner="draft decode",
-        cuda_graph_runner_for_draft_extend="draft extend",
-    )
+    # decode and draft-extend graphs sit on the worker itself.
+    return {
+        "draft_runner": _model_runner(prefill="draft prefill"),
+        "cuda_graph_runner": "draft decode",
+        "cuda_graph_runner_for_draft_extend": "draft extend",
+        "adaptive_controller": None,
+    }
 
 
 EAGLE_DRAFT = ["draft prefill", "draft decode", "draft extend"]
@@ -80,47 +66,33 @@ EAGLE_DRAFT = ["draft prefill", "draft decode", "draft extend"]
 CASES = {
     "eagle": (
         EAGLEWorkerV2,
-        lambda: {
-            "_draft_worker": _eagle_draft(EagleDraftWorker),
-            "adaptive_controller": None,
-        },
+        _eagle_attrs,
         EAGLE_DRAFT,
     ),
     "standalone": (
         StandaloneWorkerV2,
-        lambda: {
-            "_draft_worker": _eagle_draft(StandaloneDraftWorker),
-            "adaptive_controller": None,
-        },
+        _eagle_attrs,
         EAGLE_DRAFT,
     ),
     "frozen_kv_mtp": (
         FrozenKVMTPWorkerV2,
         lambda: {
-            "_draft_worker": _bare(
-                FrozenKVMTPDraftWorker,
-                draft_runner=_model_runner(prefill="draft prefill"),
-                cuda_graph_runner="draft decode",
-                cuda_graph_runner_for_draft_extend=None,
-            ),
-            "adaptive_controller": None,
+            "draft_runner": _model_runner(prefill="draft prefill"),
+            "cuda_graph_runner": "draft decode",
         },
         ["draft prefill", "draft decode"],
     ),
     "multi_layer_eagle": (
         MultiLayerEagleWorkerV2,
         lambda: {
-            "_draft_worker": _bare(
-                MultiLayerEagleDraftWorker,
-                draft_runner_list=[
-                    _model_runner(prefill="step 0 prefill"),
-                    _model_runner(prefill="step 1 prefill"),
-                ],
-                cuda_graph_runner=None,
-                # A composite: the per-step runners hold the graphs.
-                cuda_graph_runner_for_draft_extend=SimpleNamespace(
-                    runners=["step 0 extend", None, "step 2 extend"]
-                ),
+            "draft_runner_list": [
+                _model_runner(prefill="step 0 prefill"),
+                _model_runner(prefill="step 1 prefill"),
+            ],
+            "cuda_graph_runner": None,
+            # A composite: the per-step runners hold the graphs.
+            "cuda_graph_runner_for_draft_extend": SimpleNamespace(
+                runners=["step 0 extend", None, "step 2 extend"]
             ),
         },
         ["step 0 prefill", "step 1 prefill", "step 0 extend", "step 2 extend"],
@@ -140,9 +112,10 @@ CASES = {
             "_hosts_draft": True,
             "draft_model_runner": _model_runner(decode="draft decode"),
             "_aux_graph_runner": "draft aux",
-            "_mtp": _eagle_draft(EagleDraftWorker),
+            "_mtp_runner": _model_runner(prefill="mtp prefill"),
+            "_mtp_extend_graph_runner": "mtp extend",
         },
-        ["draft decode", "draft aux", *EAGLE_DRAFT],
+        ["draft decode", "draft aux", "mtp prefill", "mtp extend"],
     ),
     "clover": (
         CloverWorker,
@@ -205,16 +178,12 @@ class TestSpecCudaGraphRunners(CustomTestCase):
         controller.register(active)
         controller.register(state(3))
         target = _tp_worker(_model_runner(decode=active.target_graph_runner))
-        draft = _bare(
-            EagleDraftWorker,
-            draft_runner=_model_runner(prefill="draft prefill"),
-            cuda_graph_runner=active.cuda_graph_runner,
-            cuda_graph_runner_for_draft_extend=active.cuda_graph_runner_for_draft_extend,
-        )
         worker = _bare(
             EAGLEWorkerV2,
             _target_worker=target,
-            _draft_worker=draft,
+            draft_runner=_model_runner(prefill="draft prefill"),
+            cuda_graph_runner=active.cuda_graph_runner,
+            cuda_graph_runner_for_draft_extend=active.cuda_graph_runner_for_draft_extend,
             adaptive_controller=controller,
         )
 
@@ -234,24 +203,25 @@ class TestSpecCudaGraphRunners(CustomTestCase):
         self.assertTrue(set(_captured(target)).isdisjoint(_captured(worker)))
 
     def test_a_draft_worker_that_captured_nothing_lists_nothing(self):
-        """The runner fields default to None, so a draft worker whose capture
+        """The runner fields default to None, so a worker whose capture
         never set them does not fail shutdown."""
         for cls in (
-            EagleDraftWorker,
-            MultiLayerEagleDraftWorker,
-            FrozenKVMTPDraftWorker,
+            EAGLEWorkerV2,
+            MultiLayerEagleWorkerV2,
         ):
             self.assertIsNone(cls.cuda_graph_runner)
             self.assertIsNone(cls.cuda_graph_runner_for_draft_extend)
-        draft = _bare(
-            EagleDraftWorker,
+        self.assertIsNone(FrozenKVMTPWorkerV2.cuda_graph_runner)
+        self.assertIsNone(DMTPWorkerV2._mtp_extend_graph_runner)
+        worker = _bare(
+            EAGLEWorkerV2,
             draft_runner=_model_runner(),
-            cuda_graph_runner=EagleDraftWorker.cuda_graph_runner,
+            cuda_graph_runner=EAGLEWorkerV2.cuda_graph_runner,
             cuda_graph_runner_for_draft_extend=(
-                EagleDraftWorker.cuda_graph_runner_for_draft_extend
+                EAGLEWorkerV2.cuda_graph_runner_for_draft_extend
             ),
+            adaptive_controller=None,
         )
-        worker = _bare(EAGLEWorkerV2, _draft_worker=draft, adaptive_controller=None)
 
         self.assertEqual(_captured(worker), [])
 

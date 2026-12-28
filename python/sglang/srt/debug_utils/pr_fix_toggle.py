@@ -9,7 +9,7 @@ from sglang.srt.environ import envs
 
 _PR_REVERT_YAML_25015 = """
 patches:
-  - target: sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker.draft_forward
+  - target: sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.draft_forward
     edits:
       - match: |
           forward_batch.out_cache_loc = out_cache_loc[i]

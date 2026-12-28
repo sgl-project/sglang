@@ -64,7 +64,8 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 
 if TYPE_CHECKING:
-    from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+    from sglang.srt.speculative.eagle_draft_extend import DraftExtendHost
+    from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 
 
 def resolve_draft_extend_seq_len_fill_value(
@@ -127,7 +128,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     def __init__(
         self,
-        eagle_worker: EagleDraftWorker,
+        eagle_worker: EAGLEWorkerV2 | DraftExtendHost,
         *,
         draft_extend_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
