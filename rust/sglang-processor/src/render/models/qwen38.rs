@@ -10,7 +10,7 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    has_unrepresentable_raw_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
+    decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
     template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
@@ -69,9 +69,7 @@ pub(crate) fn render(
         return Err(DEVELOPER_ERROR.into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    if has_unrepresentable_raw_numbers(&messages, tools.as_deref()) {
-        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
-    }
+    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
     let prompt = render_model_jinja(formatter, None, messages, tools, args)?;
     Ok((prompt, prefix))
 }

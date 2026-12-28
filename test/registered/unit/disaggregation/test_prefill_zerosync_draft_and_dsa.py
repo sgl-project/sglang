@@ -85,13 +85,14 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             w = Mock(
                 speculative_algorithm=SA.EAGLE,
                 _async_copy_disagg_draft_to_cpu=enabled,
+                draft_runner=object(),
+                draft_parallel_layout=None,
             )
-            w._draft_worker = w.draft_worker
             w.target_worker.forward_batch_generation.return_value = (
                 GenerationBatchResult(logits_output=Mock())
             )
-            w.draft_worker._draft_extend_for_prefill.return_value = d
-            with patch(f"{ew}.draft_tp_context"), patch(f"{ew}.spec_stage_span"):
+            w._draft_extend_for_prefill.return_value = d
+            with patch(f"{ew}.draft_scope"), patch(f"{ew}.spec_stage_span"):
                 out = EAGLEWorkerV2._forward_prefill_batch(
                     w, NS(seq_lens=None, reqs=reqs, chunked_req=ch)
                 )
