@@ -64,6 +64,7 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_gfx95 = is_hip() and is_gfx95_supported()
 _is_npu = is_npu()
+_NEXTN_DRAFT_HOP = envs.SGLANG_OPT_NEXTN_DRAFT_HOP.get()
 
 
 def _request_nextn_moe_defer_finalize(decoder: nn.Module) -> None:
@@ -248,14 +249,23 @@ class DeepseekModelNextN(nn.Module):
                 ),
             )
 
-            if input_embeds is None:
-                input_embeds = self.embed_input_ids(input_ids, forward_batch)
-            hidden_states = input_embeds
+            hop_hidden = None
+            if input_embeds is None and _NEXTN_DRAFT_HOP:
+                from sglang.srt.speculative import nextn_draft_hop
 
-            if hidden_states.shape[0] > 0:
-                hidden_states = self._project_with_target_hidden(
-                    hidden_states, forward_batch=forward_batch
-                )
+                # eh_proj(eh_norm(embed[previous step's top-1], hidden)) from the hop kernel
+                hop_hidden = nextn_draft_hop.take(self, input_ids, forward_batch)
+            if hop_hidden is not None:
+                hidden_states = hop_hidden
+            else:
+                if input_embeds is None:
+                    input_embeds = self.embed_input_ids(input_ids, forward_batch)
+                hidden_states = input_embeds
+
+                if hidden_states.shape[0] > 0:
+                    hidden_states = self._project_with_target_hidden(
+                        hidden_states, forward_batch=forward_batch
+                    )
 
             residual_batch.start(forward_batch)
             index_topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
