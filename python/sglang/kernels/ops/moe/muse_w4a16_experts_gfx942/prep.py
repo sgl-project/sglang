@@ -1,11 +1,13 @@
 """What the two products read, written on the device from the step's routing: the
 slot table and the K-permuted activations. One launch.
 
-The table (laid out as in ``w4a16_experts_gfx942._isa``, word 0 the slot count) groups
-the step's (token, expert) pairs by expert, in expert order, up to SLOT_COLS a slot, an
-expert's pairs in token order. One wave builds it, a lane an expert: bit masks of the
-rows that route to it, kept in the LDS; a prefix sum over the lanes of the slots each
-needs; then every lane writes its own slots, a set bit of its masks at a time.
+The table has the slots of ``w4a16_experts_gfx942._isa``, but its word 0 is the slot
+count alone, because gate/up and down cut a slot into different numbers of tasks. The
+slots group the step's (token, expert) pairs by expert, in expert order, up to SLOT_COLS
+a slot, an expert's pairs in token order. One wave builds the table, a lane an expert:
+bit masks of the rows that route to it, kept in the LDS; a prefix sum over the lanes of
+the slots each needs; then every lane writes its own slots, a set bit of its masks at a
+time.
 
 ``xp`` is x with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7: a byte permute, a
 thread taking 8 K at a time.

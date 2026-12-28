@@ -187,12 +187,12 @@ def _run_entry(layer, x, scores, ids, start):
     )
 
 
-def _run_triton(layer, x, scores, ids, start):
+def _run_triton(layer, x, scores, ids, start, gain=GAIN):
     from sglang.srt.rocm_muse_spark.muse_moe_triton import muse_moe_triton
 
     return muse_moe_triton(
         x, scores, ids, layer.w13_weight, layer.w2_weight, start, _norm_weight(),
-        eps=EPS, post_norm_gain=GAIN, w13_scale=layer.w13_weight_scale,
+        eps=EPS, post_norm_gain=gain, w13_scale=layer.w13_weight_scale,
         w2_scale=layer.w2_weight_scale,
     )  # fmt: skip
 
@@ -268,8 +268,40 @@ def test_deterministic_inference_keeps_triton(monkeypatch):
 
     monkeypatch.setattr(mxfp8_input, "batch_invariant_or_deterministic", lambda: True)
     layer = _experts(local=2, scale_codes=(120,))
+    layer.gfx942_w4a16 = True  # as an earlier load left it
     assert mxfp4_moe.prepare_gfx942_w4a16(layer) == "deterministic inference"
-    assert not getattr(layer, "gfx942_w4a16", False)
+    assert not layer.gfx942_w4a16
+
+
+@pytest.mark.parametrize("rows", [1, 192, 193])
+def test_forward_takes_the_kernel_up_to_its_row_limit(experts, rows, monkeypatch):
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+    from sglang.srt.rocm_muse_spark.model import MuseSpark1xMxfp4Experts
+
+    monkeypatch.delenv("MUSE_MOE_BACKEND", raising=False)
+    local = start = experts.num_local_experts
+    with torch.device("meta"):
+        layer = MuseSpark1xMxfp4Experts(local, HIDDEN, INTER)
+    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+        weight = torch.nn.Parameter(getattr(experts, name), requires_grad=False)
+        setattr(layer, name, weight)
+    assert mxfp4_moe.prepare_gfx942_w4a16(layer) is None
+
+    calls = []
+    run = mxfp4_moe.run_gfx942_w4a16
+    monkeypatch.setattr(
+        mxfp4_moe, "run_gfx942_w4a16", lambda *a: calls.append(1) or run(*a)
+    )
+    x, ids = _x(rows, seed=60), _route(rows, "local", local, start, seed=60)
+    ids[:, 0] = -1  # no expert: adds nothing
+    scores = torch.rand((rows, TOP_K), device="cuda") + 0.05
+    norm = SimpleNamespace(weight=_norm_weight(), eps=EPS)
+    got = layer(x, scores, ids, start, norm).float()
+    assert len(calls) == (rows <= mxfp4_moe.GFX942_W4A16_MAX_ROWS)
+    want = _run_triton(
+        experts, gain=0.0, x=x, scores=scores, ids=ids, start=start
+    ).float()
+    assert (got - want).norm() / want.norm() < 6e-3
 
 
 if __name__ == "__main__":

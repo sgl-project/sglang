@@ -201,6 +201,7 @@ def prepare_gfx942_w4a16(experts) -> str | None:
         batch_invariant_or_deterministic,
     )
 
+    experts.gfx942_w4a16 = False
     # Its sums follow the batch's routing.
     if batch_invariant_or_deterministic():
         return "deterministic inference"
