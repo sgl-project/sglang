@@ -1471,7 +1471,7 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                     )
                 )
                 fake_client = SimpleNamespace(
-                    build_group=lambda **_: (True, ""),
+                    build_group=lambda **_: None,
                     _model_update_group=object(),
                 )
                 wire_iter = iter(wire_from_new)

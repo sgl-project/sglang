@@ -1,5 +1,5 @@
-//! Common control-plane endpoints — `/server_info`, `/get_model_info`
-//! (+ `/model_info` alias), `/flush_cache`, `/weights_checker`,
+//! Common control-plane endpoints — `/server_info`, `/model_info`,
+//! `/flush_cache`, `/weights_checker`,
 //! `/start_profile`, `/stop_profile`, `/abort_request`, backed by typed operations on
 //! [`crate::api_server::handlers::CoreHandle`]. Data-plane endpoints (incl. `/health*`,
 //! which round-trips a generate probe) live in the sibling `native_api` and
@@ -39,7 +39,6 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         // Control-plane: the core performs the typed operation and this
         // adapter renders its result as one non-streamed JSON response.
         .declared_route("/server_info", get(server_info))
-        .declared_route("/get_server_info", get(get_server_info))
         // Liveness and readiness flags, no scheduler round-trip: `/ping` is
         // the SageMaker probe (a paused server still answers 200), `/ready`
         // also needs the server unpaused.
@@ -58,9 +57,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .declared_route("/scale_elastic_ep", post(scale_elastic_ep))
         .declared_route("/is_scaling_elastic_ep", get(is_scaling_elastic_ep))
         .merge(dumper_routes())
-        // Static config, no scheduler round-trip. `/get_model_info` (+ `/model_info`
-        // alias).
-        .declared_route("/get_model_info", get(model_info))
+        // Static config, no scheduler round-trip.
         .declared_route("/model_info", get(model_info))
         .declared_route("/flush_cache", get(flush_cache).post(flush_cache))
         .declared_route("/weights_checker", get(check_weights).post(check_weights))
@@ -486,6 +483,7 @@ async fn forward_control_req(
 /// out; a relayed message is held to their levels in `auth_levels.json`.
 const RELAYED_BY: &[(&str, &[&str])] = &[
     ("AbortReq", &["/abort_request"]),
+    ("HealthCheckReq", &["/health_generate"]),
     ("GetInternalStateReq", &["/server_info"]),
     ("FlushCacheReqInput", &["/flush_cache"]),
     ("CheckWeightsReqInput", &["/weights_checker"]),
@@ -520,10 +518,7 @@ const RELAYED_BY: &[(&str, &[&str])] = &[
     ),
     (
         "InitWeightsSendGroupForRemoteInstanceReqInput",
-        &[
-            "/init_weights_send_group_for_remote_instance",
-            "/init_weights_send_group_for_remote_instance/preflight",
-        ],
+        &["/init_weights_send_group_for_remote_instance"],
     ),
     (
         "SendWeightsToRemoteInstanceReqInput",
@@ -614,7 +609,7 @@ async fn await_server_info(state: &AppState) -> Result<ServerInfo, Response> {
     }
 }
 
-/// `GET /get_model_info` (+ `/model_info` alias) — serialize the shared static
+/// `GET /model_info` — serialize the shared static
 /// model metadata, Python's launch-time model fields last (no scheduler
 /// round-trip).
 async fn model_info(State(state): State<Arc<AppState>>) -> Response {
@@ -651,15 +646,6 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
                 .into_response()
         }
     }
-}
-
-/// The deprecated alias Python keeps, warning on each use.
-async fn get_server_info(state: State<Arc<AppState>>) -> Response {
-    tracing::warn!(
-        "Endpoint '/get_server_info' is deprecated and will be removed in a future version. \
-         Please use '/server_info' instead."
-    );
-    server_info(state).await
 }
 
 /// `GET /ping` — Python's `is_healthy()`: up, not shutting down, and no
@@ -1229,36 +1215,33 @@ mod tests {
         });
         let app = routes().with_state(state);
 
-        for path in ["/get_model_info", "/model_info"] {
-            let response = app
-                .clone()
-                .oneshot(
-                    HttpRequest::builder()
-                        .uri(path)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let body = response_json(response).await;
-            assert_eq!(body["model_path"], "/model");
-            assert_eq!(body["served_model_name"], "served");
-            assert_eq!(body["tokenizer_path"], "/tokenizer");
-            assert_eq!(body["is_generation"], true);
-            assert_eq!(body["weight_version"], "weights-v1");
-            assert_eq!(body["load_format"], "safetensors");
-            assert_eq!(body["reasoning_parser"], "reasoner");
-            assert_eq!(body["tool_call_parser"], "tools");
-            assert_eq!(body["disaggregation_mode"], "prefill");
-            assert!(body["preferred_sampling_params"].is_null());
-            // Python's launch-time model fields follow the typed ones.
-            let keys: Vec<_> = body.as_object().unwrap().keys().collect();
-            assert_eq!(
-                keys[keys.len() - 2..],
-                ["has_image_understanding", "architectures"]
-            );
-            assert_eq!(body["architectures"], serde_json::json!(["Arch"]));
-        }
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/model_info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response_json(response).await;
+        assert_eq!(body["model_path"], "/model");
+        assert_eq!(body["served_model_name"], "served");
+        assert_eq!(body["tokenizer_path"], "/tokenizer");
+        assert_eq!(body["is_generation"], true);
+        assert_eq!(body["weight_version"], "weights-v1");
+        assert_eq!(body["load_format"], "safetensors");
+        assert_eq!(body["reasoning_parser"], "reasoner");
+        assert_eq!(body["tool_call_parser"], "tools");
+        assert_eq!(body["disaggregation_mode"], "prefill");
+        assert!(body["preferred_sampling_params"].is_null());
+        // Python's launch-time model fields follow the typed ones.
+        let keys: Vec<_> = body.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys[keys.len() - 2..],
+            ["has_image_understanding", "architectures"]
+        );
+        assert_eq!(body["architectures"], serde_json::json!(["Arch"]));
     }
 
     #[tokio::test]

@@ -23,7 +23,6 @@ import socket
 import tempfile
 import threading
 import time
-import uuid
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, suppress
 from typing import (
@@ -53,12 +52,13 @@ from sglang.srt.kernel_plugins.amd.binding import (
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
-    check_remote_nccl_weight_layout,
+    compute_nccl_param_names_digest,
+    get_remote_instance_nccl_param_names_digest,
     get_remote_instance_transfer_engine_info_per_rank,
-    ordered_weight_layout_digest,
     register_memory_region,
     trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
+    verify_nccl_param_names_digest,
 )
 from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.runtime_context import (
@@ -329,6 +329,9 @@ def _get_quantization_config(
         # pass mappings by reference to quant_config
         if hf_to_sglang_mapper is not None and quant_config is not None:
             quant_config.apply_weight_name_mapper(hf_to_sglang_mapper)
+        quant_config.model_quantize_while_loading = getattr(
+            model_class, "quantize_while_loading", False
+        )
         return quant_config
     return None
 
@@ -3783,42 +3786,70 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         return model.eval()
 
+    def _verify_nccl_param_names_digest(self, model: nn.Module) -> None:
+        cfg = self.load_config
+        tp_rank = cfg.tp_rank or 0
+        try:
+            parallel = get_parallel()
+        except ValueError:
+            parallel = None
+        mp = parallel is not None and model_parallel_is_initialized()
+        pp_w = parallel.pp_group.world_size if mp else 1
+        pp_size = max(parallel.pp_size if parallel else 1, pp_w)
+        if pp_size > 1:
+            raise RuntimeError(f"NCCL unsupported with {pp_size=} on {tp_rank=}.")
+        if parallel is not None and (dp_size := parallel.num_dp_ranks) > 1:
+            raise RuntimeError(f"NCCL unsupported with {dp_size=} on {tp_rank=}.")
+        seed_ip = cfg.remote_instance_weight_loader_seed_instance_ip
+        seed_port = cfg.remote_instance_weight_loader_seed_instance_service_port
+        if seed_ip is None or seed_port is None:
+            return
+        tp_grp = parallel.tp_group if mp and parallel.tp_group.world_size > 1 else None
+        is_r0 = tp_grp is None or tp_grp.rank_in_group == 0
+        res = (
+            get_remote_instance_nccl_param_names_digest(seed_ip, seed_port)
+            if is_r0
+            else None
+        )
+        pair = (res, compute_nccl_param_names_digest(model))
+        gathered = tp_grp.all_gather_object(pair) if tp_grp else [pair]
+        cds = tuple(d for _, d in gathered)
+        seed_url = NetworkAddress(seed_ip, seed_port).to_url()
+        verify_nccl_param_names_digest(cds, gathered[0][0], seed_url, tp_rank)
+
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
-        load_config = self.load_config
-        client_id = NetworkAddress.resolve_host(socket.gethostname())
-        seed_address = (
-            load_config.remote_instance_weight_loader_seed_instance_ip,
-            load_config.remote_instance_weight_loader_seed_instance_service_port,
-            load_config.remote_instance_weight_loader_send_weights_group_ports,
+        cfg = self.load_config
+        self._verify_nccl_param_names_digest(model)
+
+        instance_ip = NetworkAddress.resolve_host(socket.gethostname())
+        seed_args = (
+            cfg.remote_instance_weight_loader_seed_instance_ip,
+            cfg.remote_instance_weight_loader_seed_instance_service_port,
+            cfg.remote_instance_weight_loader_send_weights_group_ports,
+            instance_ip,
         )
-        if getattr(model, "optional_state_dict_keys", ()):
-            client_id = self._check_nccl_weight_layout(model, seed_address, client_id)
-        seed_args = (*seed_address, client_id)
-        if load_config.tp_rank == 0:
-            threading.Thread(
-                target=trigger_init_weights_send_group_for_remote_instance_request,
-                args=seed_args,
-            ).start()
+        can_trigger = cfg.tp_rank == 0 and all(seed_args[:3])
+        if can_trigger:
+            init_fn = trigger_init_weights_send_group_for_remote_instance_request
+            threading.Thread(target=init_fn, args=seed_args).start()
+
         start_build_group_tic = time.time()
-        success, message = client.build_group(
+        client.build_group(
             gpu_id=device_config.gpu_id,
-            tp_rank=load_config.tp_rank,
-            instance_ip=client_id,
+            tp_rank=cfg.tp_rank,
+            instance_ip=instance_ip,
         )
-        if not success:
-            raise RuntimeError(message)
         current_platform.synchronize()
         end_build_group_tic = time.time()
         logger.debug(
             f"finish building group for remote instance, time used: {(end_build_group_tic - start_build_group_tic):.4f}s"
         )
 
-        if load_config.tp_rank == 0:
+        if can_trigger:
             threading.Thread(
-                target=trigger_transferring_weights_request,
-                args=seed_args,
+                target=trigger_transferring_weights_request, args=seed_args
             ).start()
 
         start_get_weights_tic = time.time()
@@ -3844,31 +3875,6 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             client._model_update_group
         )
         current_platform.empty_cache()
-
-    def _check_nccl_weight_layout(
-        self, model, seed_address: tuple[str, int, list[int]], client_id: str
-    ) -> str:
-        parallel = get_parallel()
-        if parallel.num_dp_ranks != 1 or parallel.pp_size != 1:
-            raise RuntimeError(
-                "NCCL weight layout preflight requires single DP and PP ranks."
-            )
-        group = parallel.tp_group
-        layouts = group.all_gather_object(ordered_weight_layout_digest(model))
-        error = None
-        if group.is_first_rank:
-            # The connector and seed both use this ID in the process-group name.
-            client_id = f"{client_id}_{uuid.uuid4().hex}"
-            try:
-                check_remote_nccl_weight_layout(
-                    *seed_address, client_id, layouts=layouts
-                )
-            except RuntimeError as exc:
-                error = str(exc)
-        client_id, error = group.broadcast_object((client_id, error))
-        if error is not None:
-            raise RuntimeError(error)
-        return client_id
 
     def load_model_from_remote_instance_by_transfer_engine(
         self, model, transfer_engine, seed_url, tp_rank

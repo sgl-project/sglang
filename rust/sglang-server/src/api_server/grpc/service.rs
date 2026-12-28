@@ -473,7 +473,6 @@ impl SglangService for GrpcService {
                         .group_name
                         .unwrap_or_else(|| "weight_send_group".into()),
                     backend: request.backend.unwrap_or_else(|| "nccl".into()),
-                    weight_layouts: None,
                 })
                 .await,
         )

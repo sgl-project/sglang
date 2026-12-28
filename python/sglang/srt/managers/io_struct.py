@@ -2510,7 +2510,6 @@ class InitWeightsSendGroupForRemoteInstanceReqInput(BaseReq, kw_only=True):
     group_name: str = "weight_send_group"
     # The backend
     backend: str = "nccl"
-    weight_layouts: Optional[List[str]] = None
 
 
 # Now UpdateWeightsFromIPCReqInput and UpdateWeightsFromIPCReqOutput

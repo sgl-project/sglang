@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{
-        OriginalUri, Query, State,
+        Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
     http::StatusCode,
@@ -66,20 +66,12 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             post(init_weights_send_group_for_remote_instance),
         )
         .declared_route(
-            "/init_weights_send_group_for_remote_instance/preflight",
-            post(init_weights_send_group_for_remote_instance),
-        )
-        .declared_route(
             "/send_weights_to_remote_instance",
             post(send_weights_to_remote_instance),
         )
         .declared_route(
             "/remote_instance_transfer_engine_info",
             get(remote_instance_transfer_engine_info),
-        )
-        .declared_route(
-            "/get_remote_instance_transfer_engine_info",
-            get(get_remote_instance_transfer_engine_info),
         )
 }
 
@@ -110,18 +102,6 @@ async fn remote_instance_transfer_engine_info(
             .into_response(),
         Err(error) => python_error(StatusCode::BAD_REQUEST, &error.to_string()),
     }
-}
-
-/// The deprecated alias Python keeps, warning on each use.
-async fn get_remote_instance_transfer_engine_info(
-    state: State<Arc<AppState>>,
-    query: Result<Query<TransferEngineInfoQuery>, QueryRejection>,
-) -> Response {
-    tracing::warn!(
-        "Endpoint '/get_remote_instance_transfer_engine_info' is deprecated and will be removed \
-         in a future version. Please use '/remote_instance_transfer_engine_info' instead."
-    );
-    remote_instance_transfer_engine_info(state, query).await
 }
 
 /// Python's `_create_error_response`: `{"error": {"message": ...}}` with no code.
@@ -213,32 +193,14 @@ async fn destroy_weights_update_group(
     )
 }
 
-#[derive(serde::Deserialize)]
-struct WeightsSendGroupBody {
-    #[serde(flatten)]
-    request: api::InitWeightsSendGroupForRemoteInstanceRequest,
-    weight_layouts: Option<Vec<String>>,
-}
-
 async fn init_weights_send_group_for_remote_instance(
     State(state): State<Arc<AppState>>,
-    OriginalUri(uri): OriginalUri,
-    body: Result<Json<WeightsSendGroupBody>, JsonRejection>,
+    body: Result<Json<api::InitWeightsSendGroupForRemoteInstanceRequest>, JsonRejection>,
 ) -> Response {
-    let WeightsSendGroupBody {
-        request,
-        weight_layouts,
-    } = match self::body(body) {
-        Ok(body) => body,
+    let request = match self::body(body) {
+        Ok(request) => request,
         Err(message) => return native_error(StatusCode::BAD_REQUEST, &message, false),
     };
-    if uri.path().ends_with("/preflight") != weight_layouts.is_some() {
-        return native_error(
-            StatusCode::BAD_REQUEST,
-            "Weight layouts are required only for preflight.",
-            false,
-        );
-    }
     group_response(
         state
             .core
@@ -251,7 +213,6 @@ async fn init_weights_send_group_for_remote_instance(
                     .group_name
                     .unwrap_or_else(|| "weight_send_group".into()),
                 backend: request.backend.unwrap_or_else(|| "nccl".into()),
-                weight_layouts,
             })
             .await,
     )
@@ -695,31 +656,14 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap(), items)
     }
 
-    #[tokio::test]
-    async fn nccl_preflight_forwards_layouts_to_the_scheduler() {
-        let (status, _, items) = call(
-            "/init_weights_send_group_for_remote_instance/preflight",
-            r#"{"master_address":"h","ports":"1","group_rank":0,"world_size":2,"weight_layouts":["layout"]}"#,
-            serde_json::json!({"success": true, "message": "ok"}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            items[0].as_str(),
-            Some("InitWeightsSendGroupForRemoteInstanceReqInput")
-        );
-        assert_eq!(items[9].as_array().unwrap()[0].as_str(), Some("layout"));
-    }
-
     /// A missing, negative, or non-numeric rank is Python's 400 before any
-    /// lookup; the deprecated alias behaves the same.
+    /// lookup.
     #[tokio::test]
     async fn transfer_engine_info_rejects_a_bad_rank_before_looking_it_up() {
         for uri in [
             "/remote_instance_transfer_engine_info",
             "/remote_instance_transfer_engine_info?rank=-1",
             "/remote_instance_transfer_engine_info?rank=abc",
-            "/get_remote_instance_transfer_engine_info",
         ] {
             let (state, _intake_rx) = test_state();
             let response = routes()

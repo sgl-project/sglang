@@ -21,6 +21,10 @@ from sglang.srt.model_loader.loader import (
     RemoteInstanceModelLoader,
     ShardedStateLoader,
 )
+from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    compute_nccl_param_names_digest,
+    verify_nccl_param_names_digest,
+)
 from sglang.srt.models import qwen2_classification, qwen3_classification
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -210,46 +214,21 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                     transfer_engine.batch_transfer_sync_read.assert_not_called()
                     torch.testing.assert_close(model.score.bias, self.bias)
 
-    def test_legacy_nccl_seed_is_rejected_before_group_build(self):
-        model = _build(*_CASES[0])
-        loader = RemoteInstanceModelLoader(
-            LoadConfig(
-                load_format="remote_instance",
-                remote_instance_weight_loader_backend="nccl",
-                remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
-                remote_instance_weight_loader_seed_instance_service_port=30000,
-                remote_instance_weight_loader_send_weights_group_ports=[30001],
-                tp_rank=0,
-            )
-        )
-        client = Mock()
-        group = SimpleNamespace(
-            is_first_rank=True,
-            all_gather_object=lambda value: [value],
-            broadcast_object=lambda value: value,
-        )
-        with (
-            get_context().override_server_args(),
-            get_parallel().override(tp_group=group),
-            patch(
-                "sglang.srt.model_loader.loader.NetworkAddress.resolve_host",
-                return_value="127.0.0.1",
-            ),
-            patch(
-                "sglang.srt.model_loader.remote_instance_weight_loader_utils.requests.post",
-                return_value=SimpleNamespace(status_code=404),
-            ),
-        ):
-            with self.assertRaisesRegex(
-                RuntimeError, "cannot verify its weight layout"
-            ):
-                loader.load_model_from_remote_instance_by_nccl(
-                    model,
-                    client,
-                    SimpleNamespace(dtype=torch.float32),
-                    SimpleNamespace(gpu_id=0),
-                )
-        client.build_group.assert_not_called()
+    def test_nccl_digest_rejects_classifier_layout_without_score_bias(self):
+        for case in _CASES:
+            with self.subTest(cls=case[1]):
+                receiver = _build(*case)
+                seed = _build(*case)
+                seed.score.register_parameter("bias", None)
+                receiver_digest = compute_nccl_param_names_digest(receiver)
+                seed_digest = compute_nccl_param_names_digest(seed)
+                with self.assertRaisesRegex(RuntimeError, "NCCL layout mismatch"):
+                    verify_nccl_param_names_digest(
+                        (receiver_digest,),
+                        ((seed_digest,), None),
+                        url="http://seed",
+                        rank=0,
+                    )
 
     def test_snapshot_without_bias_still_loads(self):
         loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))

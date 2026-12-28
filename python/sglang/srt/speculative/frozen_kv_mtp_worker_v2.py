@@ -47,6 +47,11 @@ from sglang.srt.runtime_context import (
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
+from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
+    build_draft_model_runner,
+    collect_cuda_graph_runners,
+)
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     organize_draft_results,
@@ -83,10 +88,11 @@ from sglang.srt.utils.common import fast_topk
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.runner import BaseRunner
 
 
-class FrozenKVMTPDraftWorker(TpModelWorker):
+class FrozenKVMTPDraftWorker:
     """Frozen-KV MTP draft worker.
 
     The assistant reads target KV only. It reuses EAGLE's verify input/output
@@ -133,18 +139,12 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        with (
-            draft_tp_context(self.parallel_layout),
-            draft_pp_context(),
-            draft_model_scope(),
-        ):
-            super().__init__(
+        with draft_tp_context(self.parallel_layout), draft_pp_context():
+            self.draft_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
-                is_draft_worker=True,
-                # The draft runs at absolute target positions.
-                context_length=self.target_worker.model_runner.model_config.context_len,
+                target_model_config=self.target_worker.model_runner.model_config,
             )
 
         if hasattr(self.draft_model_runner.model, "set_embed_and_head"):
@@ -183,7 +183,8 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
 
-        super().alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_runner,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -200,7 +201,7 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            super().init_attention_backends()
+            self.draft_runner.init_attention_backends()
             self.draft_attn_backend = self._init_draft_attn_backend()
             self.draft_model_runner.draft_attn_backend = self.draft_attn_backend
 
@@ -210,25 +211,19 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            super().init_cuda_graphs(capture_decode_cuda_graph=False)
+            self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             self._capture_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
         return [
-            *super().cuda_graph_runners(),
+            *collect_cuda_graph_runners(self.draft_runner),
             self.cuda_graph_runner,
             self.cuda_graph_runner_for_draft_extend,
         ]
 
     @property
-    def draft_model_runner(self):
-        return self.model_runner
-
-    @property
-    def draft_runner(self):
-        # Alias for the inherited EAGLEWorkerV2 forward/verify skeleton, which
-        # reads `draft_worker.draft_runner`.
-        return self.model_runner
+    def draft_model_runner(self) -> ModelRunner:
+        return self.draft_runner
 
     def get_attn_backend(self):  # pragma: no cover - exposed for adaptive
         return self.draft_attn_backend
@@ -396,7 +391,7 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
         return FrozenKVMTPDraftInput.create_idle_input(
             device=self.device,
             hidden_size=self._recurrent_hidden_size,
-            dtype=self.model_config.dtype,
+            dtype=self.draft_runner.model_config.dtype,
             topk=self.topk,
             capture_hidden_mode=CaptureHiddenMode.LAST,
         )

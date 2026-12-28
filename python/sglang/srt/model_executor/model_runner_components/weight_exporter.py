@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 import torch
 import torch.distributed as dist
 
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    ordered_weight_layout_digest,
-)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import init_custom_process_group
@@ -18,9 +14,6 @@ from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
-
-_MAX_PENDING_PREFLIGHTS = 64
-_PENDING_PREFLIGHT_TTL_SECONDS = 300.0
 
 
 @dataclass(slots=True, kw_only=True)
@@ -31,9 +24,6 @@ class WeightExporter:
     get_model_path: Callable[[], str]
     get_model: Callable[[], Any]
     _weights_send_group: dict = field(default_factory=dict)
-    _weight_layout_preflights: dict[tuple[str, str, int, int, str, str], float] = field(
-        default_factory=dict
-    )
 
     def _weight_export_unsupported_reason(self) -> Optional[str]:
         for module in self.get_model().modules():
@@ -49,63 +39,6 @@ class WeightExporter:
         if reason is not None:
             raise RuntimeError(reason)
 
-    def check_remote_weight_layout(
-        self,
-        expected: list[str],
-        *,
-        master_address: str,
-        ports: str,
-        group_rank: int,
-        world_size: int,
-        group_name: str,
-        backend: str,
-    ) -> tuple[bool, str]:
-        parallel = get_parallel()
-        if parallel.num_dp_ranks != 1 or parallel.pp_size != 1:
-            return (
-                False,
-                "NCCL weight layout preflight requires single DP and PP ranks.",
-            )
-        if len(expected) != self.tp_size:
-            return False, "Seed and receiver have different tensor parallel sizes."
-        if (
-            len(ports.split(",")) != self.tp_size
-            or not group_name
-            or group_rank != 0
-            or world_size != 2
-            or backend not in ("nccl", "hccl")
-        ):
-            return False, "Invalid NCCL transfer group for weight layout preflight."
-        key = (master_address, ports, group_rank, world_size, group_name, backend)
-        self._weight_layout_preflights.pop(key, None)
-        local_digest = ordered_weight_layout_digest(self.get_model())
-        gathered = parallel.tp_group.all_gather_object((local_digest, time.monotonic()))
-        actual = [digest for digest, _ in gathered]
-        if actual != expected:
-            return False, (
-                "Seed and receiver have different ordered NCCL weight layouts. "
-                "Start a seed with matching model weights and SGLang code."
-            )
-        # Use rank 0's monotonic timestamp so every TP rank prunes identically.
-        now = gathered[0][1]
-        pending = self._weight_layout_preflights
-        expired = [
-            pending_key
-            for pending_key, created_at in pending.items()
-            if now - created_at >= _PENDING_PREFLIGHT_TTL_SECONDS
-        ]
-        for pending_key in expired:
-            del pending[pending_key]
-        # Reject new preflights at capacity rather than evicting an already-
-        # approved receiver that may be entering build_group().
-        if len(pending) >= _MAX_PENDING_PREFLIGHTS:
-            return (
-                False,
-                "Too many pending NCCL weight layout preflights; retry later.",
-            )
-        pending[key] = now
-        return True, "NCCL weight layouts match."
-
     def init_weights_send_group_for_remote_instance(
         self,
         master_address,
@@ -115,19 +48,18 @@ class WeightExporter:
         group_name,
         backend="nccl",
     ):
-        model = self.get_model()
-        if getattr(model, "optional_state_dict_keys", ()):
-            key = (master_address, ports, group_rank, world_size, group_name, backend)
-            if key not in self._weight_layout_preflights:
-                message = (
-                    "This NCCL transfer requires a matching weight layout preflight. "
-                    "Upgrade the receiver or use TransferEngine for legacy peers."
-                )
-                logger.error(message)
-                return False, message
-            del self._weight_layout_preflights[key]
+        try:
+            pp_size = get_parallel().pp_size
+        except ValueError:
+            pp_size = 1
+        if pp_size > 1:
+            return (
+                False,
+                f"Pipeline parallelism ({pp_size=}) cannot seed a remote instance via NCCL.",
+            )
         if any(
-            getattr(param, "_sglang_host_mapped", False) for param in model.parameters()
+            getattr(param, "_sglang_host_mapped", False)
+            for param in self.get_model().parameters()
         ):
             return False, "Engram host_uva cannot seed a remote instance."
         reason = self._weight_export_unsupported_reason()

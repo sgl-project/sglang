@@ -127,7 +127,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s.get_prefill_adder_class = lambda: adder_class
+        s._create_prefill_adder = lambda **kwargs: adder_class()
         s.page_size = 1
         s.tree_cache = RadixCache.create_simulated()
         s.token_to_kv_pool_allocator = SimpleNamespace(
