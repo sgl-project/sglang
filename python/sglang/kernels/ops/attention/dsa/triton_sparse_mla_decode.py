@@ -34,7 +34,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _sparse_mla_reduce_kernel,
     _sparse_mla_split_k_kernel,
 )
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
 _SplitKWorkspace = list[tuple[torch.Tensor, torch.Tensor]]
 _splitk_bufs: dict[tuple[torch.device, int], _SplitKWorkspace] = {}
@@ -189,12 +189,16 @@ def triton_sparse_mla_decode_splitk(
         BLOCK_K, max_kv_splits = _gfx950_sparse_mla_decode_tile_config(
             base_ctas, topk, BLOCK_K, max_kv_splits
         )
+    optimize_gfx942_bf16 = kv.dtype == torch.bfloat16 and is_gfx942_supported()
     if kv_splits is None:
         # Very sparse BF16 launches benefit from enough split-K work to queue
         # two workgroups per CU. Once token/head parallelism is less sparse, keep the
         # one-wave target to avoid paying extra partial-output reduction cost.
+        # On gfx942 the second workgroup pays off at every row count.
         target_wg_per_cu = 1.0
-        if not use_fp8_dot and base_ctas <= max(1, num_cu // 16):
+        if not use_fp8_dot and (
+            optimize_gfx942_bf16 or base_ctas <= max(1, num_cu // 16)
+        ):
             target_wg_per_cu = 2.0
         kv_splits = min(
             _kv_splits_heuristic(
@@ -226,6 +230,11 @@ def triton_sparse_mla_decode_splitk(
         else None
     )
     topk_length = lengths if lengths is not None else idx_flat
+    pipe_stages = 3
+    if optimize_gfx942_bf16:
+        # Extra stages buffer the gathered KV rows in the 64 KiB of LDS, which costs
+        # more than the overlap saves.
+        pipe_stages = 1
 
     if kv_splits == 1:
         fused_num_warps = 4
@@ -260,6 +269,7 @@ def triton_sparse_mla_decode_splitk(
                 MXFP4_HW_UNPACK=mxfp4_hw_unpack,
                 BLOCK_H=BLOCK_H,
                 BLOCK_K=BLOCK_K,
+                PIPE_STAGES=pipe_stages,
                 USE_I64_PAGE=not (
                     optimize_gfx950_fp8
                     and fused_num_warps == 2
@@ -326,7 +336,7 @@ def triton_sparse_mla_decode_splitk(
             PIPE_STAGES=(
                 _fp8_lengths_split_pipe_stages()
                 if lengths is not None and use_fp8_dot
-                else 3
+                else pipe_stages
             ),
             topk_length_ptr=topk_length,
             USE_TOPK_LENGTH=lengths is not None,
