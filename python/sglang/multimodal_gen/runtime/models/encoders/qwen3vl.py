@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     Qwen3VLTextModel,
     SrtTextWeightLoader,
+    srt_text_param_name,
 )
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionTransformer,
@@ -581,6 +582,18 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
             attentions=outputs.attentions,
             rope_deltas=outputs.rope_deltas,
         )
+
+    def checkpoint_parameter_name(self, name: str, params: Mapping) -> str | None:
+        """The parameter of ``params`` a checkpoint tensor fills whole, or None
+        when it is ignored or a shard of a fused parameter."""
+        if "rotary_emb.inv_freq" in name:
+            return None
+        if "visual." in name:
+            name = name.replace(".attn.qkv.", ".attn.qkv_proj.")
+        if not name.startswith("model.language_model."):
+            return name if name in params else None
+        target, shard_id = srt_text_param_name(params, name)
+        return target if shard_id is None and target in params else None
 
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], params: Mapping | None = None

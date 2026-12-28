@@ -22,7 +22,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.platforms import (
@@ -170,6 +170,11 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
         variant = str(server_args.model_variant or "").strip().lower()
         # the Ref2VA DiT of a fl2va+ref2va server
         return ("transformer_2",) if variant == MINIMAX_H3_DUAL_VARIANT else ()
+
+    def zero_shot_tasks(self, server_args) -> tuple[str, ...]:
+        """Tasks the loaded partition's transformer also serves beyond the
+        ones its release declares, without a separate checkpoint."""
+        return ()
 
     @staticmethod
     def _server_arg_value(value):

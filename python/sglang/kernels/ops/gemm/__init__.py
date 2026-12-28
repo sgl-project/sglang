@@ -15,9 +15,34 @@ if TYPE_CHECKING:
     import torch
 
     from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
+    from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
+
+register_op(
+    "gemm.low_latency_mxfp8_linear",
+    KernelBackend.PLUGIN,
+    spec.CUDA_SM10X,
+    target="sglang.kernels.plugin_kernels.nvidia.deepseek_v41.mxfp8:low_latency_mxfp8_linear",
+)
+
+
+def low_latency_mxfp8_supported() -> bool:
+    from sglang.kernels.plugin_kernels.nvidia.deepseek_v41 import mxfp8
+
+    return mxfp8.low_latency_mxfp8_supported()
+
+
+def low_latency_mxfp8_linear(
+    x: torch.Tensor | Mxfp8SwizzledInput,
+    weight: torch.Tensor,
+    weight_scale: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    return get_kernel("gemm.low_latency_mxfp8_linear", KernelBackend.PLUGIN)(
+        x, weight, weight_scale
+    )
+
 
 for _name, _backend in (
     ("linear_bf16_quack", KernelBackend.CUTE_DSL),
@@ -39,6 +64,22 @@ for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
         capabilities=frozenset({CapabilityRequirement.NPU}),
     )
 del _name
+
+register_op(
+    "gemm.fp8_scaled_mm_cpu",
+    KernelBackend.AOT,
+    frozenset({CapabilityRequirement.CPU}),
+    target="sglang.kernels.ops.gemm:fp8_scaled_mm_cpu",
+)
+
+
+def fp8_scaled_mm_cpu(x, weight, scales, block_size, bias, input_scale=None):
+    import sgl_kernel  # noqa: F401
+    import torch
+
+    return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+        x, weight, scales, block_size, bias, x.dtype, True, input_scale
+    )
 
 
 def npu_w8a8_block_fp8_linear(
@@ -460,7 +501,10 @@ __all__ = [
     "dual_gemm_swiglu_fp8",
     "dual_gemm_swiglu_quack",
     "fp8_scaled_mm",
+    "fp8_scaled_mm_cpu",
     "kimi_k3_tiny_gemm",
+    "low_latency_mxfp8_linear",
+    "low_latency_mxfp8_supported",
     "npu_w8a8_block_fp8_grouped_matmul",
     "npu_w8a8_block_fp8_linear",
     "try_qwen3x_nvfp4_gemm",
@@ -618,6 +662,16 @@ for _op, _target in (
         target=f"sglang.kernels.ops.gemm.{_target}",
     )
 del _op, _target
+# gfx942: the small-M FP8 block-scale linear with fused activation quant
+# that fp8_utils tries before the aiter quant + CK GEMM pair; registered for inventory.
+register_op(
+    "gemm.smallm_fp8_bs_linear_gfx942",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target=(
+        "sglang.kernels.ops.gemm.smallm_fp8_blockscale_gfx942:try_smallm_fp8_bs_linear"
+    ),
+)
 register_op(
     "gemm.project_active_codebook_logits",
     KernelBackend.TRITON,
