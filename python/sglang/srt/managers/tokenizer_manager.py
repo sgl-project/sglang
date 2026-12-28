@@ -2780,6 +2780,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs = {**self.preferred_sampling_params, **obj.sampling_params}
         else:
             sampling_kwargs = dict(obj.sampling_params)
+        if "is_normalized" in sampling_kwargs or "regex_is_internal" in sampling_kwargs:
+            raise ValueError("is_normalized and regex_is_internal are internal fields")
         # Schema-only flag: "max_new_tokens": null unless the client set a limit.
         if sampling_kwargs.pop("use_remaining_context", None) and (
             "max_new_tokens" not in obj.sampling_params

@@ -911,6 +911,7 @@ fn sampling_params_dict(params: &SamplingParams) -> Value {
         "stop_str_max_len",
         "stop_regex_max_len",
         "is_normalized",
+        "regex_is_internal",
     ] {
         fields.remove(name);
     }

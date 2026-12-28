@@ -17,13 +17,14 @@ import dataclasses
 import json
 import logging
 from threading import Lock
-from typing import Callable, Dict, List, Optional, Sequence, Union
+from typing import AbstractSet, Callable, Dict, List, Optional, Sequence, Union
 
 import msgspec
 import torch
 from xgrammar import (
     BatchGrammarMatcher,
     CompiledGrammar,
+    Grammar,
     GrammarCompiler,
     GrammarMatcher,
     StructuralTag,
@@ -407,7 +408,17 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         self.grammar_compiler = GrammarCompiler(
             tokenizer_info=tokenizer_info, cache_limit_bytes=compiler_limit
         )
-        self._framing_compiler = self._new_framing_compiler(tokenizer_info)
+        # HF may omit added special tokens from all_special_ids.
+        # Custom init_xgrammar tokenizers need not expose either attribute.
+        special_ids = set(getattr(tokenizer, "all_special_ids", None) or ())
+        added_decoder = getattr(tokenizer, "added_tokens_decoder", None) or {}
+        special_ids.update(
+            token_id
+            for token_id, token in added_decoder.items()
+            if getattr(token, "special", False)
+        )
+        self._user_reserved_ids = set(tokenizer_info.stop_token_ids) | special_ids
+        self.reserve_framing_tokens(())
         # The automatic pool scales with host CPUs, even for small decode batches.
         self.batch_matcher = BatchGrammarMatcher(max_threads=XGRAMMAR_BATCH_MAX_THREADS)
         self.vocab_size = vocab_size
@@ -421,28 +432,35 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
     def is_support_token_filter(self):
         return True
 
-    @staticmethod
-    def _new_framing_compiler(tokenizer_info: TokenizerInfo) -> GrammarCompiler:
-        # The cache mixes up token-level structural tags of different shapes, so
-        # framed grammars compile uncached (seen on xgrammar 0.2.1 through 0.2.7).
-        return GrammarCompiler(tokenizer_info=tokenizer_info, cache_enabled=False)
-
-    def reserve_framing_tokens(self, token_ids: Sequence[int]) -> None:
+    def _new_text_compiler(
+        self, framing: set[int], reserved: AbstractSet[int] = frozenset()
+    ) -> GrammarCompiler:
         info = self._tokenizer_info
-        reserved = set(token_ids)
-        # A leading 0xFF is invalid UTF-8, so framed text cannot match these while
-        # token elements still match by id; string tool tags spell them, so only framing.
-        vocab = [
-            b"\xff" + piece if token_id in reserved else piece
-            for token_id, piece in enumerate(info.decoded_vocab)
-        ]
-        self._framing_compiler = self._new_framing_compiler(
-            TokenizerInfo(
+        if framing or reserved:
+            # 0xFF blocks UTF-8 text matches but permits token rules by ID.
+            # Keep empty pieces special so XGrammar excludes them from any_tokens.
+            vocab = [
+                b"\xff" + piece
+                if token_id in framing or (token_id in reserved and piece)
+                else piece
+                for token_id, piece in enumerate(info.decoded_vocab)
+            ]
+            info = TokenizerInfo(
                 vocab,
                 VocabType.RAW,
                 vocab_size=info.vocab_size,
                 stop_token_ids=info.stop_token_ids,
+                add_prefix_space=info.add_prefix_space,
             )
+        # Use the backend LRU alone. XGrammar 0.2.1-0.2.7 also conflates
+        # token-level structural tags of different shapes in its compiler cache.
+        return GrammarCompiler(tokenizer_info=info, cache_enabled=False)
+
+    def reserve_framing_tokens(self, token_ids: Sequence[int]) -> None:
+        framing = set(token_ids)
+        self._framing_compiler = self._new_text_compiler(framing)
+        self._user_grammar_compiler = self._new_text_compiler(
+            framing, reserved=self._user_reserved_ids
         )
 
     def compile_framed_grammar(
@@ -451,7 +469,14 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         tag = json.dumps(
             frame({"type": "grammar", "grammar": str(grammar.ctx.grammar)})
         )
-        ctx = self._framing_compiler.compile_structural_tag(tag)
+        # Embedding the grammar as text recompiles it against the frame's vocabulary.
+        compiler = (
+            self._user_grammar_compiler
+            if grammar.grammar_stats
+            and grammar.grammar_stats.dispatch_type in ("regex", "ebnf", "lark")
+            else self._framing_compiler
+        )
+        ctx = compiler.compile_structural_tag(tag)
         return self._from_context(
             ctx, tag, GrammarStats(dispatch_type="structural_tag")
         )
@@ -566,15 +591,30 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="json"))
 
     def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
+        return self._compile_ebnf(key_string, self._user_grammar_compiler)
+
+    def dispatch_full_assistant_ebnf(self, key_string: str) -> BaseGrammarObject:
+        return self._compile_ebnf(key_string, self.grammar_compiler)
+
+    def _compile_ebnf(
+        self, key_string: str, compiler: GrammarCompiler
+    ) -> BaseGrammarObject:
         try:
-            ctx = self.grammar_compiler.compile_grammar(key_string)
+            ctx = compiler.compile_grammar(key_string)
             dispatch_type = "ebnf"
         except RuntimeError as ebnf_error:
             if not _XGRAMMAR_SUPPORTS_LARK:
                 logger.error(f"Hit invalid ebnf: {key_string=}, {ebnf_error=}")
                 return InvalidGrammarObject(str(ebnf_error))
             try:
-                ctx = self.grammar_compiler.compile_lark(key_string)
+                if compiler is self.grammar_compiler:
+                    ctx = compiler.compile_lark(key_string)
+                else:
+                    # Only the original vocabulary has the spellings Lark looks up.
+                    grammar = Grammar.from_lark(
+                        key_string, tokenizer_info=self._tokenizer_info
+                    )
+                    ctx = compiler.compile_grammar(grammar)
                 dispatch_type = "lark"
             except RuntimeError as lark_error:
                 error_message = (
@@ -646,8 +686,16 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         )
 
     def dispatch_regex(self, key_string: str) -> BaseGrammarObject:
+        return self._compile_regex(key_string, self._user_grammar_compiler)
+
+    def dispatch_internal_regex(self, key_string: str) -> BaseGrammarObject:
+        return self._compile_regex(key_string, self.grammar_compiler)
+
+    def _compile_regex(
+        self, key_string: str, compiler: GrammarCompiler
+    ) -> BaseGrammarObject:
         try:
-            ctx = self.grammar_compiler.compile_regex(key_string)
+            ctx = compiler.compile_regex(key_string)
         except RuntimeError as e:
             logger.error(f"Hit invalid regex: {key_string=}, {e=}")
             return InvalidGrammarObject(str(e))

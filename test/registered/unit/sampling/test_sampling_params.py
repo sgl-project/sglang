@@ -27,6 +27,7 @@ from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
     TOP_K_ALL,
     UNCOMMITTED_OUTPUT_IDS_KEY,
+    InternalRegex,
     SamplingParams,
     get_max_seq_length,
 )
@@ -514,13 +515,16 @@ class TestSamplingParamsMsgspecStruct(CustomTestCase):
         )
 
     def test_msgpack_round_trip_preserves_normalized_state(self):
+        """Repeated normalization and IPC must preserve server-generated regexes."""
         tokenizer = _tokenizer({"hello": [101, 102], "world": [201]})
         sp = SamplingParams(
+            regex=InternalRegex("hello|world"),
             stop=["hello", "world"],
             stop_regex=r"[a-z]{3}",
             stop_token_ids=[1, 2],
             temperature=0.5,
         )
+        sp.normalize(tokenizer)
         sp.normalize(tokenizer)
 
         rebuilt = msgspec.msgpack.decode(
@@ -528,6 +532,8 @@ class TestSamplingParamsMsgspecStruct(CustomTestCase):
         )
         self.assertIsInstance(rebuilt, SamplingParams)
         self.assertTrue(rebuilt.is_normalized)
+        self.assertTrue(rebuilt.regex_is_internal)
+        self.assertEqual(rebuilt.regex, "hello|world")
         self.assertEqual(rebuilt.stop_strs, ["hello", "world"])
         self.assertEqual(rebuilt.stop_str_max_len, 2)
         self.assertEqual(rebuilt.stop_regex_strs, [r"[a-z]{3}"])

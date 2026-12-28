@@ -16,6 +16,7 @@ from sglang.srt.entrypoints.openai.transcription_adapters.base import (
     TranscriptionAdapter,
     register_transcription_adapter,
 )
+from sglang.srt.sampling.sampling_params import InternalRegex
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +174,7 @@ class WhisperAdapter(TranscriptionAdapter):
             # max_target_positions is 448, so max_new_tokens caps at 447:
             # 1 prompt + 3 forced prefix + up to 444 free transcription = 448.
             "max_new_tokens": 447,
-            "regex": (
+            "regex": InternalRegex(
                 WHISPER_AUTODETECT_TS_REGEX if ts_variant else WHISPER_AUTODETECT_REGEX
             ),
             "skip_special_tokens": False,
