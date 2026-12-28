@@ -82,6 +82,7 @@ from sglang.srt.mem_cache.index_pool_ring import (
     indexpool_bytes_per_row,
     indexpool_ring_rows,
 )
+from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
 from sglang.srt.mem_cache.kv_cache_configurator.pool_config import MemoryPoolConfig
 from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
@@ -520,6 +521,15 @@ class KVCacheConfigurator:
                 self.model,
                 use_mla_backend=self.use_mla_backend,
             )
+        if (
+            not self.is_draft_worker
+            and get_memory().enable_unified_memory
+            and isinstance(self.token_to_kv_pool_allocator, ChainAllocator)
+            and self.token_to_kv_pool_allocator.storage is not None
+        ):
+            storage = self.token_to_kv_pool_allocator.storage
+            self._unified_plan = storage.plan
+            self._unified_sized = storage.sized
 
     def logical_token_capacity(self, *, max_total_num_tokens: int) -> int:
         return logical_token_capacity(
@@ -643,6 +653,10 @@ class KVCacheConfigurator:
                 # the target's state.
                 pools.token_to_kv_pool_allocator.state = state
 
+        self._install_ring_swa_regions(
+            pools.token_to_kv_pool_allocator, pools.token_to_kv_pool
+        )
+
         swa_max_total_num_tokens = sizes.swa_max_total_num_tokens
         alloc = pools.token_to_kv_pool_allocator
         if not self.is_draft_worker and is_swa_req_ring(alloc):
@@ -722,6 +736,42 @@ class KVCacheConfigurator:
     @property
     def pool_page_size(self) -> int:
         return get_schedule().page_size * self.loc_space_scale
+
+    def _install_ring_swa_regions(self, allocator, pool) -> None:
+        """Attach the per-request prompt+ring region allocator to the SWA pool."""
+        from sglang.srt.hardware_backend.npu.ring_swa import (
+            RingRegionAllocator,
+            ring_swa_requested,
+            validate_ring_swa_config,
+        )
+
+        if self.is_draft_worker or not ring_swa_requested():
+            return
+        hf_config = self.model_config.hf_config
+        window = getattr(hf_config, "sliding_window_size", None)
+        page_size = get_schedule().page_size
+        validate_ring_swa_config(
+            model_type=getattr(hf_config, "model_type", None),
+            window=window,
+            is_v2=is_unlimited_ocr_v2(hf_config),
+            disable_radix_cache=get_memory().disable_radix_cache,
+            enable_mixed_chunk=get_schedule().enable_mixed_chunk,
+            page_size=page_size,
+        )
+        regions = RingRegionAllocator(
+            page_size=page_size,
+            window=window,
+            total_pages=allocator.size_swa // page_size,
+        )
+        allocator._uocr_ring_regions = regions
+        pool._uocr_ring_regions = regions
+        logger.info(
+            "uocr ring SWA: prompt-sized KV regions over %d tokens "
+            "(window=%d, page=%d)",
+            regions.available_tokens(),
+            window,
+            page_size,
+        )
 
     def _derive_pool_sizes(self, *, config: MemoryPoolConfig) -> _PoolSizes:
         max_total_num_tokens = config.max_total_num_tokens
@@ -3646,6 +3696,22 @@ class KVCacheConfigurator:
                     and not token_to_kv_pool.needs_paged_swa_allocator
                 )
                 if effective_hybrid_swa:
+                    # Unlimited-OCR has no full-attention side; both checkpoint
+                    # spellings of model_type reach this branch.
+                    if sizes.full_max_total_num_tokens == 0 and (
+                        self.model_config.hf_config.model_type
+                        in ("unlimited-ocr", "unlimited_ocr")
+                    ):
+                        token_to_kv_pool_allocator = PureSWATokenToKVPoolAllocator(
+                            sizes.swa_max_total_num_tokens,
+                            page_size=get_schedule().page_size,
+                            dtype=self.kv_cache_dtype,
+                            device=self.device,
+                            kvcache=token_to_kv_pool,
+                            need_sort=need_sort,
+                            page_major=True,
+                        )
+                        return token_to_kv_pool_allocator
                     # DSV4 on NPU: SWA allocator subclass that also drives the
                     # c4/c128 allocators, producing a DSV4OutCacheLoc per alloc.
                     # V4.1 (compress_ratios 1/2) is excluded: its compressed
@@ -4788,6 +4854,8 @@ def is_post_capture_kv_active(
             and not get_spec().speculative_dflash_draft_kv_ring
             and token_to_kv_pool_allocator.get_kvcache().post_capture_active
         )
+    if token_to_kv_pool_allocator is not None:
+        return token_to_kv_pool_allocator.get_kvcache().post_capture_active
     return recorded_auto_kv_sizing(server_args).active and current_platform.is_cuda()
 
 
@@ -4872,18 +4940,12 @@ def allocate_runner_memory_pool(
     memory_pool_config: Optional[MemoryPoolConfig] = None,
     *,
     draft_parallel_layout: DraftParallelLayout | None = None,
-    configurator: Optional[KVCacheConfigurator] = None,
 ) -> KVCacheConfigResult:
-    if configurator is None:
-        configurator = build_kv_cache_configurator(
-            model_runner,
-            memory_pool_config=memory_pool_config,
-            draft_parallel_layout=draft_parallel_layout,
-        )
-    else:
-        assert memory_pool_config is None and draft_parallel_layout is None, (
-            "Pass memory_pool_config and draft_parallel_layout to build_kv_cache_configurator"
-        )
+    configurator = build_kv_cache_configurator(
+        model_runner,
+        memory_pool_config=memory_pool_config,
+        draft_parallel_layout=draft_parallel_layout,
+    )
     expert_slots = None
     if get_exec().moe.enable_paged_experts and (
         get_exec().moe.paged_experts_num_resident in (None, "auto")
@@ -4902,11 +4964,8 @@ def allocate_runner_memory_pool(
     return result
 
 
-def allocate_target_memory_pool(
-    *, tp_worker: BaseTpWorker, draft_worker=None
-) -> Optional[KVCacheConfigurator]:
+def allocate_target_memory_pool(*, tp_worker: BaseTpWorker, draft_worker=None) -> None:
     runner = tp_worker.model_runner
-    post_capture_configurator: Optional[KVCacheConfigurator] = None
     pools_ready = (
         runner.req_to_token_pool is not None
         and runner.token_to_kv_pool_allocator is not None
@@ -4919,16 +4978,14 @@ def allocate_target_memory_pool(
         if draft_worker is not None:
             preloaded_weights_bytes += draft_worker.preloaded_weights_bytes
         runner.account_preloaded_weights(preloaded_weights_bytes)
-        configurator = build_kv_cache_configurator(
-            runner,
-            draft_parallel_layout=(
-                draft_worker.draft_parallel_layout if draft_worker is not None else None
-            ),
-        )
         runner.bind_memory_pool(
-            allocate_runner_memory_pool(runner, configurator=configurator)
+            allocate_runner_memory_pool(
+                runner,
+                draft_parallel_layout=(
+                    draft_worker.draft_parallel_layout
+                    if draft_worker is not None
+                    else None
+                ),
+            )
         )
-        if configurator.post_capture_kv_active:
-            post_capture_configurator = configurator
     tp_worker.assert_memory_pool_capacity()
-    return post_capture_configurator

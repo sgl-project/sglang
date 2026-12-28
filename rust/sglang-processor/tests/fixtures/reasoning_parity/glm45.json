@@ -6,7 +6,8 @@
     {"chunks": ["<think>", "reason", "</think>", "done"]},
     {"chunks": ["I should call a tool", "<tool_", "call>get_weather</tool_call>"]},
     {"chunks": ["mention <tool_call> inline", "</think>", "ans"]},
-    {"chunks": ["ends at <tool_"]}
+    {"chunks": ["ends at <tool_"]},
+    {"chunks": ["reason<tool_call>call</think>"]}
   ],
   "cases": [
     {
@@ -126,14 +127,14 @@
       "force": true,
       "stream": true,
       "steps": [["mention ", "<tool_call> inline"], ["", "</think>"], ["", "ans"], ["", ""]],
-      "unary": ["mention <tool_call> inline", "ans"]
+      "unary": ["mention ", "<tool_call> inline</think>ans"]
     },
     {
       "input": 4,
       "force": true,
       "stream": false,
       "steps": [["mention ", "<tool_call> inline"], ["", "</think>"], ["", "ans"], ["", ""]],
-      "unary": ["mention <tool_call> inline", "ans"]
+      "unary": ["mention ", "<tool_call> inline</think>ans"]
     },
     {
       "input": 4,
@@ -176,6 +177,116 @@
       "stream": false,
       "steps": [["", "ends at <tool_"], ["", ""]],
       "unary": ["", "ends at <tool_"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "steps": [["reason", "<tool_call>call</think>"], ["", ""]],
+      "unary": ["reason", "<tool_call>call</think>"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "steps": [["reason", "<tool_call>call</think>"], ["", ""]],
+      "unary": ["reason", "<tool_call>call</think>"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "steps": [["", "reason<tool_call>call</think>"], ["", ""]],
+      "unary": ["", "reason<tool_call>call</think>"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "steps": [["", "reason<tool_call>call</think>"], ["", ""]],
+      "unary": ["", "reason<tool_call>call</think>"]
+    }
+  ],
+  "serving": [
+    {
+      "template": "glm53_always",
+      "chat_template": null,
+      "request": {
+        "messages": [{"role": "user", "content": "red"}],
+        "chat_template_kwargs": {"enable_thinking": true}
+      },
+      "chunks": ["plan", "<tool", "_call>tool</think>answer"],
+      "force": true,
+      "steps": [["plan", ""], ["", ""], ["", "<tool_call>tool</think>answer"], ["", ""]],
+      "unary": ["plan", "<tool_call>tool</think>answer"]
+    },
+    {
+      "template": "glm53_always",
+      "chat_template": null,
+      "request": {
+        "messages": [{"role": "user", "content": "red"}],
+        "chat_template_kwargs": {"enable_thinking": false}
+      },
+      "chunks": ["plan", "<tool", "_call>tool</think>answer"],
+      "force": true,
+      "steps": [["plan", ""], ["", ""], ["", "<tool_call>tool</think>answer"], ["", ""]],
+      "unary": ["plan", "<tool_call>tool</think>answer"]
+    },
+    {
+      "template": "glm53_always",
+      "chat_template": null,
+      "request": {
+        "messages": [
+          {"role": "user", "content": "red"},
+          {"role": "assistant", "content": "done</think> answer"}
+        ],
+        "chat_template_kwargs": {"enable_thinking": true},
+        "continue_final_message": true
+      },
+      "chunks": ["plan", "<tool", "_call>tool</think>answer"],
+      "force": true,
+      "steps": [["", "plan"], ["", ""], ["", "<tool_call>tool</think>answer"], ["", ""]],
+      "unary": ["", "plan<tool_call>tool</think>answer"]
+    },
+    {
+      "template": "glm45_toggleable",
+      "chat_template": "{%- if not enable_thinking is defined %}{% set enable_thinking = true %}{% endif -%}{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if enable_thinking %}<think>{% else %}<think></think>{% endif %}{% endif %}",
+      "request": {
+        "messages": [{"role": "user", "content": "red"}],
+        "chat_template_kwargs": {"enable_thinking": true}
+      },
+      "chunks": ["plan", "<tool", "_call>tool</think>answer"],
+      "force": true,
+      "steps": [["plan", ""], ["", ""], ["", "<tool_call>tool</think>answer"], ["", ""]],
+      "unary": ["plan", "<tool_call>tool</think>answer"]
+    },
+    {
+      "template": "glm45_toggleable",
+      "chat_template": "{%- if not enable_thinking is defined %}{% set enable_thinking = true %}{% endif -%}{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if enable_thinking %}<think>{% else %}<think></think>{% endif %}{% endif %}",
+      "request": {
+        "messages": [{"role": "user", "content": "red"}],
+        "chat_template_kwargs": {"enable_thinking": false}
+      },
+      "chunks": ["plan", "<tool", "_call>tool</think>answer"],
+      "force": false,
+      "steps": [["", "plan"], ["", ""], ["", "<tool_call>tool</think>answer"], ["", ""]],
+      "unary": ["", "plan<tool_call>tool</think>answer"]
+    },
+    {
+      "template": "glm45_toggleable",
+      "chat_template": "{%- if not enable_thinking is defined %}{% set enable_thinking = true %}{% endif -%}{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if enable_thinking %}<think>{% else %}<think></think>{% endif %}{% endif %}",
+      "request": {
+        "messages": [
+          {"role": "user", "content": "red"},
+          {"role": "assistant", "content": "done</think> answer"}
+        ],
+        "chat_template_kwargs": {"enable_thinking": true},
+        "continue_final_message": true
+      },
+      "chunks": ["plan", "<tool", "_call>tool</think>answer"],
+      "force": true,
+      "steps": [["", "plan"], ["", ""], ["", "<tool_call>tool</think>answer"], ["", ""]],
+      "unary": ["", "plan<tool_call>tool</think>answer"]
     }
   ]
 }
