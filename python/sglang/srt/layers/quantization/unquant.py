@@ -992,8 +992,9 @@ def get_bf16_gemm_backend() -> Bf16GemmBackend:
     return _BF16_GEMM_BACKEND
 
 
-# On gfx11 a weight row stride that is a multiple of 2 KiB aliases across L2/MALL
-# channels; padding by one 128 B cache line spreads rows across channels.
+# On gfx11 a weight row stride that is a multiple of 2 KiB puts the rows a skinny GEMM
+# reads together on the same L2/MALL channel; one 128 B cache line of pad spreads them.
+# Same rule as vLLM's cache_aliasing_pad_elems; measured on gfx1100 and gfx1151.
 _GFX11_ALIASING_ROW_BYTES = 2048
 _GFX11_ROW_PAD_BYTES = 128
 # Only 16-bit weights were measured; fp32 (e.g. MoE router gates) is left alone.
