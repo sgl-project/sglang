@@ -389,6 +389,9 @@ class TestLocalResult(CustomTestCase):
             return SimpleNamespace(logits_output=None, next_token_ids=torch.tensor([7]))
 
         stage._pp_prep_batch_result = prep
+        # The schedule stream may already wait for the forward launched last: behind it
+        # the host would get this result only when that later forward ends.
+        stage.copy_stream.wait_stream = mock.Mock()
         ready, forward_done = object(), object()
         meta = PPBatchMetadata(
             can_run_cuda_graph=False, forward_done=forward_done, pd_local_result=True
@@ -408,6 +411,7 @@ class TestLocalResult(CustomTestCase):
         # Behind the copy out of the forward's buffers and the forward itself.
         self.assertIs(completion.stream, stage.copy_stream)
         self.assertEqual(completion.after, [ready, forward_done])
+        stage.copy_stream.wait_stream.assert_not_called()
 
     def test_next_proxy_receive_waits_for_the_forward_like_the_ring(self):
         """The output send made the comm stream wait for the micro-batch's forward,

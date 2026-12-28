@@ -854,6 +854,8 @@ class Envs:
     # in result processing, which waits for the forward just launched. Only the last
     # stage gains, with an even pp_size and SGLANG_PP_COMM_OVERLAP off: with an odd
     # pp_size it sends before it receives, so the copies wait for that forward anyway.
+    # That is the output ring; a result kept on its stage does not wait for it
+    # (SGLANG_ENABLE_PP_PD_LOCAL_RESULT).
     SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H = EnvBool(True)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).

@@ -620,7 +620,8 @@ class SchedulerPPMixin:
             return self._pp_make_skip_output_result(batch, mb_metadata)
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
-            self.copy_stream.wait_stream(self.schedule_stream)
+            # Not the schedule stream: a last stage that sends before it receives has
+            # already made it wait for the forward just launched.
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
             batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
