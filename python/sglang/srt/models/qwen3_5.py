@@ -199,9 +199,6 @@ _gdn_use_alt_stream = _is_cuda or (
 _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
-_gdn_decode_fused_proj_conv = (
-    _is_cuda and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
-)
 _gdn_online_mxfp4 = (
     ("in_proj_qkvz", "out_proj")
     if envs.SGLANG_ROCM_GDN_ONLINE_MXFP4.get() and _use_aiter and _is_gfx95
@@ -1043,7 +1040,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             backend = getattr(backend, "linear_attn_backend", backend)
             packed_verify = getattr(backend, "supports_packed_verify", False)
         use_fused_proj_conv = (
-            _gdn_decode_fused_proj_conv
+            _is_cuda
             and (forward_batch.forward_mode.is_decode() or packed_verify)
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
@@ -1065,6 +1062,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
+            # HIP Triton conv1d, fused_qkv_split_gdn_prefill, fused_gdn_gating,
+            # and 3D-Z rms_norm_gated already honor these strides.
+            # Speculative extend/verify still unpacks.
             # The strided views feed only prefill GDN; DP-relabeled decode rows
             # run the decode kernels, so pick the layout from the logical mode.
             use_strided_prefill_z = (
@@ -1127,7 +1127,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
-        if not use_strided_prefill_z and _fp8_tuple_input(self.out_proj, len(z) // nv):
+        if not use_strided_prefill_z and _fp8_tuple_input(
+            self.out_proj, z.shape[0] // nv
+        ):
             fp8, _, _ = _layer_norm_fwd(
                 core_attn_out,
                 self.norm.weight,
@@ -1137,6 +1139,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 is_rms_norm=True,
                 activation=self.norm.activation,
                 quant_heads=nv,
+                return_stats=False,
             )
             return self.out_proj(fp8)[0]
 
@@ -1642,6 +1645,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        prepared = getattr(forward_batch, "_qwen_mtp_qkv", None)
+        if prepared is not None:
+            return prepared
         if _is_cuda and self.attn_output_gate:
             return self.forward_prepare_cuda_fused(
                 positions=positions,
