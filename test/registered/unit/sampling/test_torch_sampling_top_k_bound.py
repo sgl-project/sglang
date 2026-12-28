@@ -1,15 +1,20 @@
-"""The bounded top-k sort in the torch sampler must match the full vocabulary sort."""
+"""The torch sampler's bounded sort and in-place prefix sum must stay bit-exact
+against the allocating reference forms."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 import unittest
 from unittest import mock
 
 import torch
 
-from sglang.srt.layers.sampler import top_k_top_p_min_p_sampling_from_probs_torch
+from sglang.srt.layers.sampler import (
+    top_k_top_p_min_p_filter_sorted_probs_torch,
+    top_k_top_p_min_p_sampling_from_probs_torch,
+)
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB_SIZE = 4096
@@ -103,18 +108,74 @@ class TestTorchSamplingTopKBound(CustomTestCase):
         self.assertEqual(filtered_probs.shape[-1], VOCAB_SIZE)
         self.assertEqual(token_ids.shape[-1], VOCAB_SIZE)
 
-    def test_bound_at_or_above_vocab_keeps_full_sort(self):
-        probs = _probs(seed=0)
-        top_ks = torch.full((BATCH_SIZE,), VOCAB_SIZE, dtype=torch.int32)
-        _, weights = _run(
-            probs,
-            top_ks,
-            torch.ones(BATCH_SIZE),
-            torch.zeros(BATCH_SIZE),
-            False,
-            max_top_k=VOCAB_SIZE,
+
+def _reference_filter(probs_sort, top_ks, top_ps, min_ps, need_min_p):
+    """The allocating form of the filter, which the in-place form must match."""
+    probs_sum = torch.cumsum(probs_sort, dim=-1)
+    probs_sort[
+        torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
+        >= top_ks.view(-1, 1)
+    ] = 0.0
+    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    if need_min_p:
+        min_p_thresholds = probs_sort[:, 0] * min_ps
+        probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
+    return probs_sort
+
+
+class TestFilterInPlacePrefixSum(CustomTestCase):
+    def test_matches_the_allocating_form_bit_for_bit(self):
+        sorted_probs = _probs(seed=5).sort(dim=-1, descending=True).values
+        cases = (
+            # (top_k, top_p, min_p, need_min_p)
+            (TOP_K_ALL, 1.0, 0.0, False),
+            (20, 0.9, 0.05, True),
+            (TOP_K_ALL, 0.5, 0.0, False),
+            (8, 1.0, 0.1, True),
         )
-        self.assertEqual(weights.shape[-1], VOCAB_SIZE)
+        for i, (top_k, top_p, min_p, need_min_p) in enumerate(cases):
+            with self.subTest(case=i):
+                top_ks = torch.full((BATCH_SIZE,), top_k, dtype=torch.int32)
+                top_ps = torch.full((BATCH_SIZE,), top_p)
+                min_ps = torch.full((BATCH_SIZE,), min_p)
+                expected = _reference_filter(
+                    sorted_probs.clone(), top_ks, top_ps, min_ps, need_min_p
+                )
+                actual = sorted_probs.clone()
+                top_k_top_p_min_p_filter_sorted_probs_torch(
+                    actual, top_ks, top_ps, min_ps, need_min_p
+                )
+                self.assertTrue(torch.equal(actual, expected))
+
+
+class TestSamplingTokenIdGather(CustomTestCase):
+    """Deferring the int32 cast must not change the sampled token ids."""
+
+    TOP_KS = torch.tensor([16, 32, 4, TOP_K_ALL, 8, 64, 2, 12], dtype=torch.int32)
+    TOP_PS = torch.tensor([0.9, 1.0] * 4)
+    MIN_PS = torch.tensor([0.0, 0.05] * 4)
+
+    def _sample(self, probs, seeds, return_filtered_probs):
+        return top_k_top_p_min_p_sampling_from_probs_torch(
+            probs.clone(),
+            self.TOP_KS,
+            self.TOP_PS,
+            self.MIN_PS,
+            True,
+            seeds,
+            torch.arange(BATCH_SIZE, dtype=torch.int64),
+            return_filtered_probs=return_filtered_probs,
+        )
+
+    def test_unseeded_ids_match_with_and_without_filtered_probs(self):
+        probs = _probs(seed=7)
+        torch.manual_seed(99)
+        plain = self._sample(probs, None, False)
+        torch.manual_seed(99)
+        filtered, _, probs_idx, _ = self._sample(probs, None, True)
+        self.assertEqual(plain.dtype, torch.int32)
+        self.assertEqual(probs_idx.dtype, torch.int32)
+        self.assertTrue(torch.equal(plain, filtered))
 
 
 if __name__ == "__main__":

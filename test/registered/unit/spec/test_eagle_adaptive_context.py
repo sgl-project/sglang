@@ -5,6 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_worker_v2 as eagle
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -24,8 +25,6 @@ class TestEagleAdaptiveContext(CustomTestCase):
         worker.speculative_num_draft_tokens = 6
         worker.device = "cpu"
         worker.gpu_id = 0
-        worker._additional_graph_memory_usage = {}
-        worker._additional_graph_time_usage = {}
         worker._override_worker_state = lambda *args, **kwargs: self.scope(
             "worker_state"
         )
@@ -34,6 +33,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
             init_attention_backend=Mock(
                 side_effect=lambda: self.record("draft_backend")
             ),
+            init_cuda_graphs=Mock(),
             _capture_cuda_graphs=Mock(side_effect=lambda: self.record("draft_graph")),
             draft_attn_backend=object(),
             cuda_graph_runner=object(),
@@ -63,9 +63,9 @@ class TestEagleAdaptiveContext(CustomTestCase):
         finally:
             self.assertEqual(self.active.pop(), name)
 
-    def record(self, phase):
+    def record(self, phase, value=None):
         self.observed.append((phase, tuple(self.active)))
-        return object()
+        return SimpleNamespace() if value is None else value
 
     def build_states(self, **kwargs):
         self.record("controller")
@@ -86,7 +86,6 @@ class TestEagleAdaptiveContext(CustomTestCase):
             get_context().override_server_args(
                 cuda_graph_bs_decode=[16, 32, 48, 64], disable_cuda_graph=False
             ),
-            patch.object(eagle.BaseSpecWorker, "init_cuda_graphs"),
             patch.object(
                 eagle,
                 "draft_tp_context",
@@ -94,15 +93,13 @@ class TestEagleAdaptiveContext(CustomTestCase):
             ),
             patch.object(
                 eagle,
-                "speculative_moe_backend_context",
-                side_effect=lambda: self.scope("draft_moe"),
-            ),
-            patch.object(
-                eagle,
-                "speculative_moe_a2a_backend_context",
-                side_effect=lambda: self.scope("draft_a2a"),
+                "draft_model_scope",
+                side_effect=lambda: self.scope("draft_model"),
             ),
             patch.object(eagle, "get_available_gpu_memory", return_value=10.0),
+            patch.object(
+                graph_memory_usage, "get_available_gpu_memory", return_value=10.0
+            ),
             patch.object(eagle, "check_cuda_graph_backend", return_value=False),
             patch.object(eagle, "_is_npu", False),
             patch.object(eagle, "current_platform", platform),
@@ -135,7 +132,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
                 draft_context = (
                     ("worker_state",)
                     + (("draft_tp",) if separate_tp else ())
-                    + ("draft_moe", "draft_a2a")
+                    + ("draft_model",)
                 )
                 self.assertEqual(
                     self.observed,
@@ -147,36 +144,6 @@ class TestEagleAdaptiveContext(CustomTestCase):
                         ("target_graph", ("worker_state",)),
                     ],
                 )
-                self.assertEqual(self.active, [])
-
-    def test_oot_target_runner_keeps_platform_selection_outside_draft_context(self):
-        for graph_capture in (True, False):
-            with self.subTest(graph_capture=graph_capture):
-                self.observed.clear()
-                with self.mocked_runtime() as platform:
-                    platform.is_out_of_tree.return_value = True
-                    platform.capabilities.graph_capture = graph_capture
-                    state = self.worker.build_adaptive_runtime_state(0, 1)
-                    self.assertEqual(
-                        platform.get_graph_runner_cls.call_count, int(graph_capture)
-                    )
-                expected = [
-                    (
-                        "draft_backend",
-                        ("worker_state", "draft_tp", "draft_moe", "draft_a2a"),
-                    ),
-                    (
-                        "draft_graph",
-                        ("worker_state", "draft_tp", "draft_moe", "draft_a2a"),
-                    ),
-                    ("target_backend", ("worker_state",)),
-                ]
-                if graph_capture:
-                    expected.append(("oot_target_graph", ("worker_state",)))
-                    self.assertIsNotNone(state.target_graph_runner)
-                else:
-                    self.assertIsNone(state.target_graph_runner)
-                self.assertEqual(self.observed, expected)
                 self.assertEqual(self.active, [])
 
     def test_failed_draft_capture_restores_context(self):

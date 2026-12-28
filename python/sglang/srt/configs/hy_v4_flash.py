@@ -9,9 +9,11 @@ detection, MLA geometry, quantization) see them.
 from copy import deepcopy
 from typing import Any, Optional
 
+import msgspec
 from transformers.configuration_utils import PretrainedConfig
 
 from sglang.srt.configs.hy_v4 import HYV4VLVisionConfig
+from sglang.srt.configs.hy_v4_dfly import flatten_dfly_config_groups
 from sglang.srt.configs.hy_v4_vl_processing import HYV4VLProcessor
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
@@ -19,6 +21,8 @@ from sglang.srt.multimodal.customized_mm_processor_utils import (
 
 SPARSE_ATTENTION = "deepseek_sparse_attention"
 SLIDING_ATTENTION = "sliding_attention"
+# Per-request ring slots (>= compress_ratio + max verify width) for open IndexPool tails.
+INDEXPOOL_RING_SIZE = 32
 _SPARSE_ALIASES = {
     "sparse",
     "sparse_attention",
@@ -99,6 +103,9 @@ def _normalize_quantization_config(quant: Optional[dict]) -> Optional[dict]:
     if not quant:
         return quant
     quant = dict(quant)
+    groups = quant.get("config_groups")
+    if isinstance(groups, dict):
+        quant["config_groups"] = flatten_dfly_config_groups(groups)
     ignored = quant.get("modules_to_not_convert")
     if ignored:
         normalized = []
@@ -367,6 +374,39 @@ class HYV4FlashTextConfig(PretrainedConfig):
                 raise ValueError("engram_layer_ids are 1-based decoder layer numbers")
 
 
+class HYV4FlashDFlyConfig(msgspec.Struct, frozen=True, kw_only=True):
+    num_layers: int
+    mask_token_id: int
+    target_kv_layers: tuple[int, ...]
+    target_index_layers: tuple[int, ...]
+    target_index_topk: int
+    draft_index_topk: int
+    block_size: int
+
+
+def parse_dfly_config(
+    text_config: HYV4FlashTextConfig, block_size: int
+) -> HYV4FlashDFlyConfig:
+    from sglang.srt.configs.hy_v4_dfly import DFlyLayout, parse_dfly_spec
+
+    spec = parse_dfly_spec(
+        text_config,
+        block_size,
+        layout=DFlyLayout(
+            allow_window=False, allow_repeated_producers=False, allow_layer0_sparse=True
+        ),
+    )
+    return HYV4FlashDFlyConfig(
+        num_layers=spec.num_hidden_layers,
+        mask_token_id=spec.mask_token_id,
+        target_kv_layers=spec.target_kv_layers,
+        target_index_layers=spec.target_index_layers,
+        target_index_topk=spec.target_index_topk,
+        draft_index_topk=spec.draft_index_topk,
+        block_size=block_size,
+    )
+
+
 @register_customized_processor(HYV4VLProcessor)
 class HYV4FlashConfig(PretrainedConfig):
     model_type = "hy_v4_flash"
@@ -414,12 +454,20 @@ class HYV4FlashConfig(PretrainedConfig):
         quant = getattr(self.text_config, "quantization_config", None)
         if quant is not None:
             kwargs["quantization_config"] = quant
+        elif kwargs.get("quantization_config") is not None:
+            kwargs["quantization_config"] = _normalize_quantization_config(
+                kwargs["quantization_config"]
+            )
+            self.text_config.quantization_config = kwargs["quantization_config"]
         super().__init__(**kwargs)
         for key in _TOP_LEVEL_TEXT_KEYS:
             if hasattr(self.text_config, key):
                 setattr(self, key, getattr(self.text_config, key))
         if self.architectures:
             self.text_config.architectures = list(self.architectures)
+        for key, value in kwargs.items():
+            if key.startswith("dfly_"):
+                setattr(self.text_config, key, deepcopy(value))
 
     def _build_vision_config(self, vision_config) -> Optional[HYV4VLVisionConfig]:
         if vision_config is None:
@@ -440,4 +488,9 @@ class HYV4FlashConfig(PretrainedConfig):
         return self.text_config
 
 
-__all__ = ["HYV4FlashConfig", "HYV4FlashTextConfig"]
+__all__ = [
+    "HYV4FlashConfig",
+    "HYV4FlashDFlyConfig",
+    "HYV4FlashTextConfig",
+    "INDEXPOOL_RING_SIZE",
+]

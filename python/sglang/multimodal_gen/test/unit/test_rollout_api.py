@@ -4,6 +4,7 @@ import types
 import unittest
 
 import torch
+from fastapi import HTTPException
 
 from sglang.multimodal_gen.runtime.entrypoints.post_training.utils import (
     _maybe_deserialize,
@@ -17,6 +18,8 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDenoisingEnv,
     RolloutDitTrajectory,
     RolloutTrajectoryData,
+    concat_rollout_trajectory_data,
+    slice_rollout_trajectory_range,
 )
 
 
@@ -321,6 +324,148 @@ class TestBuildResponse(unittest.TestCase):
         self.assertEqual(g1.shape, (1, 8, 8))
         self.assertFalse(torch.equal(g0, g1))
 
+    def test_batch_conditioning_preserves_shared_rope_and_selects_metadata(self):
+        # sequence length equals batch size: shape alone cannot identify batch rows
+        rope = torch.arange(8).reshape(2, 4)
+        cond = {
+            "freqs_cis": ((rope, rope), (rope, rope)),
+            "freqs_complex": (rope, rope),
+            "img_shapes": [[(1, 2, 3)], [(1, 3, 2)]],
+            "txt_seq_lens": [5, 7],
+            "prompt_embeds": torch.arange(6).reshape(2, 3),
+        }
+        batch = OutputBatch(
+            output=torch.randn(2, 1, 8, 8),
+            rollout_trajectory_data=RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=cond)
+            ),
+        )
+        for i, response in enumerate(_build_response("r", "p", 0, True, batch)):
+            out = _maybe_deserialize(response.denoising_env["pos_cond_kwargs"])
+            torch.testing.assert_close(out["freqs_cis"][1][0], rope)
+            torch.testing.assert_close(out["freqs_complex"][0], rope)
+            torch.testing.assert_close(out["prompt_embeds"], cond["prompt_embeds"][i])
+            self.assertEqual(out["txt_seq_lens"], [cond["txt_seq_lens"][i]])
+            self.assertEqual(out["img_shapes"], [[list(cond["img_shapes"][i][0])]])
+
+    def test_ragged_captions_round_trip_as_one_list_entry_per_output(self):
+        from unittest.mock import patch
+
+        from sglang.multimodal_gen.configs.pipeline_configs import zimage
+
+        config = zimage.ZImagePipelineConfig()
+        config.vae_config.post_init()
+
+        def rope(ids):
+            return ids, -ids
+
+        def build_cond(seq_lens, *, sharded: bool, prepare_replay: bool):
+            embeds = torch.zeros(len(seq_lens), max(seq_lens), 4)
+            for row, seq_len in enumerate(seq_lens):
+                embeds[row, :seq_len] = float(seq_len)
+            batch = types.SimpleNamespace(
+                height=208,
+                width=272,
+                raw_latent_shape=(len(seq_lens), 16, 1, 26, 34),
+                did_sp_shard_latents=sharded,
+                prompt_embeds=[embeds],
+                prompt_seq_lens=[list(seq_lens)],
+            )
+            cond = config.prepare_pos_cond_kwargs(batch, "cpu", rope, None)
+            cond["encoder_hidden_states"] = config.get_pos_prompt_embeds(batch)
+            if prepare_replay:
+                return config.prepare_rollout_cond_kwargs(batch, cond, rope)
+            return cond
+
+        with patch.object(zimage, "get_sp_world_size", return_value=1):
+            standalone = [
+                build_cond([113], sharded=False, prepare_replay=False),
+                build_cond([177], sharded=False, prepare_replay=False),
+            ]
+            replay_cond = build_cond([113, 177], sharded=False, prepare_replay=True)
+
+        # Verify both dynamic-batch splitting and concat_rollout_trajectory_data
+        # preserve per-sample RoPE offsets (129 vs 193) across the 32-token boundary.
+        for rtd in (
+            RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=replay_cond)
+            ),
+            concat_rollout_trajectory_data(
+                [
+                    RolloutTrajectoryData(
+                        denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=cond)
+                    )
+                    for cond in standalone
+                ]
+            ),
+        ):
+            batch = OutputBatch(
+                output=torch.randn(2, 3, 4, 4),
+                rollout_trajectory_data=rtd,
+            )
+            for i, (response, expected_offset) in enumerate(
+                zip(_build_response("r", "p", 0, True, batch), (129, 193))
+            ):
+                out = _maybe_deserialize(response.denoising_env["pos_cond_kwargs"])
+                expected = standalone[i]
+                torch.testing.assert_close(
+                    out["encoder_hidden_states"], expected["encoder_hidden_states"]
+                )
+                self.assertEqual(
+                    out["caption_valid_lens"].item(),
+                    expected["caption_valid_lens"].item(),
+                )
+                self.assertEqual(int(out["freqs_cis"][1][0][0, 0]), expected_offset)
+                torch.testing.assert_close(
+                    out["freqs_cis"][0][0], expected["freqs_cis"][0][0]
+                )
+                torch.testing.assert_close(
+                    out["freqs_cis"][1][0], expected["freqs_cis"][1][0]
+                )
+
+        # At SP=2 the DiT keeps the shared max-length image offset (193) for both rows
+        # while each HTTP response still gets its own padded caption RoPE prefix.
+        with (
+            patch.object(zimage, "get_sp_world_size", return_value=2),
+            patch.object(zimage, "get_sp_parallel_rank", return_value=1),
+        ):
+            sp2_replay = build_cond([113, 177], sharded=True, prepare_replay=True)
+
+        sp2_output = OutputBatch(
+            output=torch.randn(2, 3, 4, 4),
+            rollout_trajectory_data=RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=sp2_replay)
+            ),
+        )
+        for i, response in enumerate(_build_response("r", "p", 0, True, sp2_output)):
+            out = _maybe_deserialize(response.denoising_env["pos_cond_kwargs"])
+            torch.testing.assert_close(
+                out["encoder_hidden_states"], standalone[i]["encoder_hidden_states"]
+            )
+            self.assertEqual(int(out["freqs_cis"][1][0][0, 0]), 193)
+            torch.testing.assert_close(
+                out["freqs_cis"][0][0], standalone[i]["freqs_cis"][0][0]
+            )
+            torch.testing.assert_close(
+                out["freqs_cis"][1][0], standalone[1]["freqs_cis"][1][0]
+            )
+
+    def test_per_row_rope_out_of_range_raises_index_error(self):
+        rope = torch.arange(8).reshape(2, 4)
+        rtd = RolloutTrajectoryData(
+            denoising_env=RolloutDenoisingEnv(
+                pos_cond_kwargs={"freqs_cis": [((rope, rope), (rope, rope))]}
+            )
+        )
+        batch = OutputBatch(
+            output=torch.randn(2, 1, 8, 8),
+            rollout_trajectory_data=rtd,
+        )
+        with self.assertRaises(IndexError):
+            _build_response("r", "p", 0, True, batch)
+        with self.assertRaises(IndexError):
+            slice_rollout_trajectory_range(rtd, 1, 2)
+
     def test_batch_dit_timesteps_on_each_row_one_serialize(self):
         B, T, D = 2, 4, 3
         batch = OutputBatch(
@@ -479,6 +624,93 @@ class TestBuildSamplingKwargs(unittest.TestCase):
         req = Req(sampling_params=sp)
         self.assertEqual(req.rollout_sde_step_indices, [0, 2])
         self.assertEqual(req.rollout_return_step_indices, [1, 3])
+
+    def test_extra_sampling_params_allows_sampling_knobs(self):
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        kwargs = _build_sampling_kwargs(
+            self._make_request(
+                extra_sampling_params={
+                    "guidance_scale_2": 2.5,
+                    "enable_teacache": True,
+                }
+            )
+        )
+        self.assertEqual(kwargs["guidance_scale_2"], 2.5)
+        self.assertTrue(kwargs["enable_teacache"])
+
+    def test_extra_sampling_params_rejects_path_and_output_control_fields(self):
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        # Regression test for sglang#51555: an unauthenticated client could
+        # inject these through extra_sampling_params and make GPUWorker
+        # create directories / overwrite arbitrary files (perf_dump_path)
+        # or re-enable on-disk output (save_output + output_path).
+        for field, value in [
+            ("perf_dump_path", "/tmp/evil/report.json"),
+            ("output_path", "/tmp/evil"),
+            ("output_file_name", "evil.mp4"),
+            ("save_output", True),
+            ("image_path", "/etc/passwd"),
+            ("video_path", "/etc/passwd"),
+            ("prompt_path", "/etc/passwd"),
+            ("frame_interpolation_model_path", "/tmp/evil/model.pkl"),
+            ("upscaling_model_path", "/tmp/evil/model.pth"),
+            ("request_id", "spoofed"),
+            ("data_type", "IMAGE"),
+            ("task_type", "ACTION"),
+            ("no_override_protected_fields", True),
+            # not a SamplingParams field at all (incl. the nested
+            # diffusers_kwargs escape hatch): unknown keys are rejected too.
+            ("diffusers_kwargs", {"key": "value"}),
+            ("not_a_real_field", 1),
+        ]:
+            with self.subTest(field=field):
+                with self.assertRaises(HTTPException) as ctx:
+                    _build_sampling_kwargs(
+                        self._make_request(extra_sampling_params={field: value})
+                    )
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertIn(field, ctx.exception.detail)
+
+    def test_extra_sampling_params_none_values_are_ignored(self):
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        # None means "unset" for an allowed knob: it is dropped by the
+        # None filter below. A blocked field set to None is still rejected:
+        # stripping it would let the downstream default (e.g. save_output
+        # defaults to True in build_sampling_params) silently re-enable
+        # the behaviour this endpoint forces off.
+        kwargs = _build_sampling_kwargs(
+            self._make_request(extra_sampling_params={"guidance_scale_2": None})
+        )
+        self.assertNotIn("guidance_scale_2", kwargs)
+        with self.assertRaises(HTTPException) as ctx:
+            _build_sampling_kwargs(
+                self._make_request(extra_sampling_params={"save_output": None})
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_extra_sampling_params_model_specific_field_needs_server_args(self):
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        # video_cfg_scale only exists on the LTX SamplingParams subclass. With
+        # no global server args set, the allowlist falls back to the base
+        # class, so it is rejected here; with a running LTX server it is
+        # allowed (the subclass is resolved from the global server args).
+        with self.assertRaises(HTTPException) as ctx:
+            _build_sampling_kwargs(
+                self._make_request(extra_sampling_params={"video_cfg_scale": 3.0})
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
 
 
 if __name__ == "__main__":
