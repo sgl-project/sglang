@@ -210,6 +210,8 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+# Specs rendered by the DeepSeek recipe, which decides thinking via _thinking_requested.
+_DEEPSEEK_RECIPE_SPECS = frozenset({"dsv4", "dsv41"})
 _TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES = 256
 # A 177-tool strict tag with its key takes about 1 MiB.
 _TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES = 64 << 20
@@ -5448,6 +5450,11 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         if not self.reasoning_parser:
             return False
+
+        if self.chat_encoding_spec in _DEEPSEEK_RECIPE_SPECS:
+            # Must match the prompt, which honours SGLANG_DEFAULT_THINKING; otherwise
+            # a response_format grammar is enforced inside the think region.
+            return bool(self._thinking_requested(request))
 
         if (
             self.chat_encoding_spec == "ergo"

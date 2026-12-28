@@ -4818,6 +4818,43 @@ class ServingChatTestCase(CustomTestCase):
         req = _user_request()
         self.assertFalse(self.chat._get_reasoning_from_request(req))
 
+    # --- DeepSeek V4 / V4.1 recipe: one thinking decision ---
+
+    def test_dsv4_grammar_gate_follows_default_thinking_env(self):
+        """require_reasoning must match the rendered prompt when thinking comes from
+        SGLANG_DEFAULT_THINKING, or a response_format grammar lands in the think region."""
+        self._setup_fallback("deepseek-v4")
+        for spec in ("dsv4", "dsv41"):
+            for default in (True, False):
+                with self.subTest(spec=spec, default=default):
+                    self.chat.chat_encoding_spec = spec
+                    with envs.SGLANG_DEFAULT_THINKING.override(default):
+                        req = _user_request()
+                        self.assertEqual(
+                            self.chat._get_reasoning_from_request(req),
+                            bool(self.chat._thinking_requested(req)),
+                        )
+                        self.assertEqual(
+                            self.chat._get_reasoning_from_request(req), default
+                        )
+
+    def test_dsv4_explicit_thinking_kwarg_beats_default(self):
+        self._setup_fallback("deepseek-v4")
+        self.chat.chat_encoding_spec = "dsv41"
+        with envs.SGLANG_DEFAULT_THINKING.override(True):
+            off = _user_request(chat_template_kwargs={"thinking": False})
+            self.assertFalse(self.chat._get_reasoning_from_request(off))
+        with envs.SGLANG_DEFAULT_THINKING.override(False):
+            on = _user_request(chat_template_kwargs={"thinking": True})
+            self.assertTrue(self.chat._get_reasoning_from_request(on))
+
+    def test_non_recipe_explicit_thinking_unchanged(self):
+        """Other explicit_thinking parsers keep ignoring SGLANG_DEFAULT_THINKING."""
+        self._setup_fallback("deepseek-v4")
+        self.chat.chat_encoding_spec = None
+        with envs.SGLANG_DEFAULT_THINKING.override(True):
+            self.assertFalse(self.chat._get_reasoning_from_request(_user_request()))
+
     # --- poolside_v1 (Laguna-XS.2) regression tests ---
 
     def test_qwen4_serving_contracts(self):
