@@ -174,6 +174,7 @@ class TestTrackConvStateDtype(CustomTestCase):
         qkv = torch.randn(4, 6, dtype=torch.float16)
         empty = torch.empty(0, dtype=torch.long)
         backend = object.__new__(GDNAttnBackend)
+        backend._use_strided_target_verify_qkv = False
         backend.forward_metadata = ForwardMetadata(
             query_start_loc=torch.tensor([0, 2, 4]),
             mamba_cache_indices=torch.tensor([6, 2]),
