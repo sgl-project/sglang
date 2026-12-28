@@ -92,6 +92,8 @@ class NPUGSM8KMixin(GSM8KMixin):
                 limit=limit,
                 eval_batch_size=self.gsm8k_eval_batch_size,
                 generation_config=generation_config,
+                # Keep the default dataset_dir: on the read-only modelscope mount
+                # evalscope reuses the prebuilt split cache instead of rebuilding it.
             )
             best = max(best, float(metrics.get("accuracy", 0.0)))
             if best >= threshold:

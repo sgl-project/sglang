@@ -4,9 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.mem_cache import state_vmm_backing
+from sglang.srt.mem_cache import post_capture_kv_resize, state_vmm_backing
 from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
-from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -44,18 +43,18 @@ class TestPostCaptureStateSizing(CustomTestCase):
         )
         with (
             patch.object(
-                kv_pool_runtime,
+                post_capture_kv_resize,
                 "get_schedule",
                 return_value=SimpleNamespace(mamba_full_memory_ratio=ratio),
             ),
-            patch.object(kv_pool_runtime, "get_context", return_value=context),
+            patch.object(post_capture_kv_resize, "get_context", return_value=context),
             patch.object(
-                kv_pool_runtime,
+                post_capture_kv_resize,
                 "_agreed_min",
                 side_effect=lambda n: n if agreed is None else min(n, agreed),
             ),
         ):
-            used = kv_pool_runtime.finalize_post_capture_state(pools, budget)
+            used = post_capture_kv_resize.finalize_post_capture_state(pools, budget)
         return used, overrides
 
     def test_ratio_split(self):
@@ -135,7 +134,7 @@ class TestPostCaptureStateSizing(CustomTestCase):
         )
         sharing_draft = SimpleNamespace(req_to_token_pool=target.req_to_token_pool)
         no_state = SimpleNamespace(req_to_token_pool=SimpleNamespace())
-        pools = kv_pool_runtime._post_capture_state_pools(
+        pools = post_capture_kv_resize._post_capture_state_pools(
             target, (sharing_draft, no_state)
         )
         self.assertEqual(pools, [target.req_to_token_pool])

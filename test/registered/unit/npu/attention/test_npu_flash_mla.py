@@ -240,7 +240,7 @@ def test_empty_batch_does_not_call_cann(backend):
     backend.forward_metadata = metadata
     layer = SimpleNamespace(tp_q_head_num=2, v_head_dim=512)
     output = backend._forward_flash_mla(
-        torch.empty(0, 2, 512), torch.empty(0, 2, 64), layer, batch
+        torch.empty(0, 2, 512), torch.empty(0, 2, 64), layer
     )
     assert output.shape == (0, 1024)
     backend.flash_mla_metadata.assert_not_called()
@@ -392,7 +392,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
         page_size=128,
         model_config=model_config,
         kv_cache_dtype=torch.bfloat16,
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         req_to_token_pool=SimpleNamespace(
             row_width=512, req_to_token=torch.zeros(2, 512)
         ),
@@ -641,6 +641,7 @@ def test_pool_configurator_only_merges_dspark_target_cache(
 
     config = config_mod.KVCacheConfigurator.__new__(config_mod.KVCacheConfigurator)
     config.is_draft_worker = is_draft
+    config.token_to_kv_pool = None
     config.modelslim_cache_layout = None
     config.kv_shard_rank = None
     config.server_args = SimpleNamespace(indexer_kv_cache_dtype=None)
@@ -754,7 +755,7 @@ def test_verify_mask_broadcasts_across_query_block(backend):
     rope = torch.zeros(tokens, 2, 64, dtype=torch.bfloat16)
     layer = SimpleNamespace(layer_id=0, tp_q_head_num=2, v_head_dim=512, scaling=0.1)
 
-    output = backend._forward_flash_mla(q, rope, layer, batch)
+    output = backend._forward_flash_mla(q, rope, layer)
 
     assert output.shape == (tokens, 1024)
     torch.testing.assert_close(output[:width], torch.ones_like(output[:width]))
