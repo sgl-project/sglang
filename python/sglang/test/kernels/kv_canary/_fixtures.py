@@ -248,3 +248,31 @@ def dummy_pseudo_tensors(num_tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
         torch.zeros(num_tokens, dtype=torch.int64, device=_DEVICE),
         torch.zeros(num_tokens, dtype=torch.int64, device=_DEVICE),
     )
+
+
+def make_out_cache_loc(
+    *,
+    req_pool_indices: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    req_to_token: torch.Tensor,
+) -> torch.Tensor:
+    """``out_cache_loc`` as the scheduler lays it out: each active request's new
+    ids ``req_to_token[rp, prefix : prefix + extend]`` in request order, then a
+    padding request's tokens as id 0."""
+    active: list[int] = []
+    padding = 0
+    for rp, prefix, extend in zip(
+        req_pool_indices.tolist(), prefix_lens.tolist(), extend_seq_lens.tolist()
+    ):
+        extend = max(int(extend), 0)
+        if rp == 0:
+            padding += extend
+            continue
+        ids = req_to_token[rp, max(int(prefix), 0) : int(prefix) + extend].tolist()
+        active += ids + [0] * (extend - len(ids))
+    return torch.tensor(
+        active + [0] * max(padding, 1 if not active else 0),
+        dtype=torch.int64,
+        device=req_to_token.device,
+    )

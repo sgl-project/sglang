@@ -1546,7 +1546,9 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self._fwd_to_sched_event = order.Event()
         self._war_barrier_enabled = True
         self.tp_worker = SimpleNamespace(
-            last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
+            last_shared_read_runner=SimpleNamespace(
+                shared_read_done_event=None, canary_manager=None
+            )
         )
         self.spec_worker = None
 

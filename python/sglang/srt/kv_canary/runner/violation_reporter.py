@@ -137,6 +137,8 @@ def _format_violation(
     # Address failures use the auxiliary word for slot IDs, never a chain hash.
     if bits_int & FailReason.VERIFY_PAGE_MISMATCH:
         body = [f"  address: token slot={slot_idx} page-derived slot={expected_aux}"]
+    elif bits_int & FailReason.VERIFY_ROW_UNBOUND:
+        body = [f"  address: current slot={slot_idx} predecessor slot={expected_aux}"]
     elif bits_int & FailReason.WRITE_ROW_UNBOUND:
         body = ["  address: write destination or predecessor unavailable"]
     elif is_write:
