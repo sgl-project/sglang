@@ -50,6 +50,18 @@ for _op in ("moe.moe_align_block_size", "moe.moe_align_single_cta"):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="moe_align")
 del _op
 register_op(
+    "moe.moe_align_block_size",
+    KernelBackend.TORCH,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.kernels.ops.moe.moe_align_mlu:moe_align_block_size_mlu",
+)
+register_op(
+    "moe.simulate_round_robin_routing",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="round_robin_mlu",
+)
+register_op(
     "moe.topk_softmax",
     KernelBackend.AOT,
     spec.HIP_ONLY,
@@ -197,6 +209,7 @@ register_op(
     spec.CUDA_ONLY,
     module="gemma4_routing",
 )
+register_op("moe.w4a16_expert_routing", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op("moe.gemma4_fused_routing", KernelBackend.TRITON, module="gemma4_routing")
 for _op, _caps in (
     ("moe.mask_topk_ids", spec.CUDA_OR_HIP),
@@ -306,6 +319,9 @@ for _mod, _fn in (
 ):
     register_op(f"moe.{_fn}", KernelBackend.FLYDSL, spec.HIP_ONLY, module=_mod)
 del _mod, _fn
+# gfx942 (MI300X): the routed experts of a Quark MXFP4 layer, up to 64 rows a call;
+# BF16 activations x MXFP4 weights read where the W4A16 fallback keeps them.
+register_op("moe.w4a16_experts_gfx942", KernelBackend.FLYDSL, spec.HIP_ONLY)
 register_op(
     "moe.multi_router_topk", KernelBackend.TRITON, spec.CUDA_ONLY, module="multi_router"
 )
