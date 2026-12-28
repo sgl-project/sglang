@@ -1983,6 +1983,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     src_token_indices=src_units,
                     token_item_lens=[width] * len(index_k.src_ptrs),
                     pack_offset_bytes=pack_offset_bytes,
+                    # transfer_worker synchronized TransferKVChunk.wait_event.
+                    src_ready=True,
                 )
                 if packed is not None:
                     packed_ptrs, src_units = packed
@@ -2286,6 +2288,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 kv_data_ptrs=src_ptrs,
                 src_token_indices=src_token_indices,
                 token_item_lens=token_bytes,
+                # transfer_worker synchronized TransferKVChunk.wait_event.
+                src_ready=True,
             )
             if packed is not None:
                 packed_ptrs, src_token_indices = packed
@@ -2419,6 +2423,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             token_item_lens=[s.copy_bytes for s in slices],
             src_token_item_lens=[s.src_token_bytes for s in slices],
             pack_offset_bytes=pack_offset_bytes,
+            # transfer_worker synchronized TransferKVChunk.wait_event.
+            src_ready=True,
         )
         if packed is None:
             return None

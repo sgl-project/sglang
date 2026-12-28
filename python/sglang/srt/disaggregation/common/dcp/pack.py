@@ -47,6 +47,11 @@ def try_pack_dcp_src(
     src_token_item_lens: Optional[Sequence[int]] = None,
     pack_offset_bytes: int = 0,
     pack_capacity_bytes: Optional[int] = None,
+    # Set by a caller that has already ordered this gather against the writes
+    # to kv_data_ptrs, as the PD transfer worker does by synchronizing
+    # TransferKVChunk.wait_event. Otherwise the gather waits on the calling
+    # thread's current stream.
+    src_ready: bool = False,
 ) -> Optional[Tuple[List[int], npt.NDArray[np.int64]]]:
     if pack_offset_bytes < 0:
         raise ValueError(
@@ -85,12 +90,10 @@ def try_pack_dcp_src(
         else None
     )
     gather_stream = pack_buffer.get_gather_stream()
-    # The gather is not ordered against the worker thread's current stream.
-    # That stream is the legacy default one, whose event waits for every
-    # blocking stream's queued work, which includes the running prefill
-    # forward, four times per chunk; TransferKVChunk.wait_event, synchronized
-    # before the gather, is what orders it. The row-index copy goes on the
-    # gather stream, still before the gather it feeds.
+    if not src_ready:
+        gather_stream.wait_stream(pack_buffer.producer_stream())
+    # The row-index copy goes on the gather stream, still before the gather it
+    # feeds, so it does not need the edge a src_ready caller skips.
     with device_stream_context(gather_stream):
         row_indices = torch.as_tensor(
             src_token_indices, device=pack.device, dtype=torch.int64

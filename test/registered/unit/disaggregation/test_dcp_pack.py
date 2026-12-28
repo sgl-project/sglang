@@ -302,6 +302,45 @@ class TestTryDcpPack(CustomTestCase):
         self.assertEqual(copy_mock.call_args.args[3], [8, 12])
 
 
+class TestGatherOrdering(CustomTestCase):
+    """The gather waits on the calling thread's current stream unless the
+    caller already ordered it, as the PD transfer worker does by synchronizing
+    TransferKVChunk.wait_event before it reads the source KV."""
+
+    def _gather_stream(self, **kwargs) -> Mock:
+        pack = torch.zeros(64, dtype=torch.uint8)
+        gather_stream = Mock()
+        buf = SimpleNamespace(
+            buffer=pack,
+            fits=lambda n: n <= pack.numel(),
+            get_ptr=lambda: 0x1000,
+            get_size=lambda: pack.numel(),
+            get_gather_stream=lambda: gather_stream,
+            producer_stream=lambda: Mock(),
+        )
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.dcp.pack.device_stream_context",
+                return_value=nullcontext(),
+            ),
+            patch("sglang.srt.disaggregation.common.dcp.pack.copy_mla_rows_into_pack"),
+        ):
+            try_pack_dcp_src(
+                pack_buffer=buf,
+                kv_data_ptrs=[0xA000],
+                src_token_indices=np.array([0, 1], dtype=np.int64),
+                token_item_lens=[8],
+                **kwargs,
+            )
+        return gather_stream
+
+    def test_the_gather_waits_on_the_producer_by_default(self):
+        self._gather_stream().wait_stream.assert_called_once()
+
+    def test_a_src_ready_caller_skips_the_wait(self):
+        self._gather_stream(src_ready=True).wait_stream.assert_not_called()
+
+
 class TestGatherStreamPriority(CustomTestCase):
     """Only a PD DCP pack buffer gathers at high priority. Every other staging
     buffer, including a TP-up SWA gather, keeps the default, where a gather
