@@ -586,7 +586,7 @@ class TestSnapshotLoader(CustomTestCase):
         reader.published = {
             k: torch.arange(m.nbytes, dtype=torch.uint8) for k, m in metadata.items()
         }
-        from sglang.srt.weight_cache.local_daemon import LocalDaemonSource
+        from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
 
         peer = _MemorySource((manifest, reader))
         store = _MemoryStore()

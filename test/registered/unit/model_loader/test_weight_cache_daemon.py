@@ -1,5 +1,6 @@
-"""Check collective configuration before the weight daemon creates groups."""
+"""Daemon startup and discovery must agree on whether weights are available."""
 
+import socket
 import unittest
 from unittest import mock
 
@@ -12,6 +13,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce import (
 )
 from sglang.srt.runtime_context import get_context
 from sglang.srt.weight_cache import daemon
+from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -19,6 +21,47 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestDaemonInit(CustomTestCase):
+    def test_skipped_publication_reports_a_clean_miss(self):
+        for transport, load_format in (("torch_ipc", "auto"), ("auto", "dummy")):
+            with (
+                self.subTest(transport=transport, load_format=load_format),
+                get_context().override_server_args(
+                    weight_cache_transport=transport, load_format=load_format
+                ) as args,
+                mock.patch.object(
+                    daemon.current_platform, "get_device_uuid", return_value="gpu0"
+                ),
+                mock.patch.object(
+                    daemon.WeightCacheDaemon, "_initialize_runtime", return_value=None
+                ),
+            ):
+                cache = daemon.WeightCacheDaemon(args, gpu_id=0, tp_rank=0, pp_rank=0)
+                cache.load()
+                self.assertIsNone(cache.publisher)
+
+                client, server = socket.socketpair()
+                with client, server:
+                    client.settimeout(2)
+                    send_msg(
+                        client,
+                        {"type": "handshake", "protocol_version": PROTOCOL_VERSION},
+                    )
+                    send_msg(client, {"type": "query_config", "accept_snapshot": True})
+                    cache._handle_connection(server)
+                    hello = recv_msg(client)
+                    self.assertEqual(hello["status"], "ok")
+                    self.assertIsNone(hello["publication_id"])
+                    self.assertIsNone(hello["transport_backend"])
+                    self.assertEqual(
+                        recv_msg(client),
+                        {
+                            "status": "ok",
+                            "snapshot": False,
+                            "publication_id": None,
+                            "config": None,
+                        },
+                    )
+
     def test_collective_flags_precede_group_creation(self):
         for check_p2p in (False, True):
             with self.subTest(check_p2p=check_p2p):

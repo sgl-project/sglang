@@ -2,7 +2,7 @@
 """Protocol definitions for the weight cache daemon.
 
 The daemon and its engines compare LoadSpec dicts (msgspec.to_builtins) with
-load_spec_mismatches. Also: quantization checks, the environment stamp, rank and
+load_spec_mismatches. Also: checkpoint metadata, the environment stamp, rank and
 GPU ids, and the socket paths and messages.
 """
 
@@ -86,197 +86,10 @@ def get_quant_method_name(quant_config: Any) -> str:
 
 
 def resolve_cache_quantization(model_config: ModelConfig) -> tuple[str, Any]:
-    """Resolve the method and config used by IPC checks and LoadSpec."""
+    """Resolve the method and config used by LoadSpec."""
     config = getattr(model_config.hf_config, "quantization_config", None)
     method = get_quant_method_name(model_config.quantization)
     return method or get_quant_method_name(config), config
-
-
-# ---------------------------------------------------------------------------
-# IPC quantization-method allowlist
-# ---------------------------------------------------------------------------
-#
-# CUDA IPC zero-copy sharing exports ONLY raw tensor data, so it is correct only
-# when process_weights_after_loading's entire effect is captured by that data.
-# Methods that stamp Python-side metadata (e.g. block-FP8's format_ue8m0) or
-# repack/transpose weights into shapes the meta-init client can't reproduce
-# (per-tensor FP8, Marlin, AWQ/GPTQ) would serve silently-wrong numerics. Only
-# methods verified to round-trip through pure tensor export are allowed; every
-# other method hard-errors. Extend the registry below only after verifying a
-# method end-to-end.
-
-
-class UnsupportedQuantForIPCError(RuntimeError):
-    """Raised when a quantization method is not on the verified allowlist for
-    CUDA IPC zero-copy weight sharing."""
-
-
-def _get_quant_field(quant_config: Any, key: str) -> Any:
-    """Read a field from a quant config that may be a dict or an object."""
-    if quant_config is None:
-        return None
-    if isinstance(quant_config, dict):
-        return quant_config.get(key)
-    return getattr(quant_config, key, None)
-
-
-def _fp8_round_trips_via_ipc(quant_config: Any) -> bool:
-    """Only block-wise FP8 is verified.
-
-    Block-wise FP8 (weight_block_size set) preserves weight shape and the only
-    post-load metadata it stamps is accounted for. Per-tensor FP8 transposes
-    `layer.weight` during post-processing, a shape change the meta-init client
-    cannot reproduce, so it is not supported.
-    """
-    return _get_quant_field(quant_config, "weight_block_size") is not None
-
-
-# quant_method name -> predicate(quant_config) -> bool (True == verified safe).
-# A method absent from this registry is unsupported and hard-errors.
-IPC_QUANT_ALLOWLIST = {
-    "": lambda _quant_config: True,  # unquantized
-    "fp8": _fp8_round_trips_via_ipc,  # only block-wise FP8 verified
-}
-
-
-def is_ipc_quant_supported(quant_method: str, quant_config: Any) -> bool:
-    """Return True if `quant_method` is verified safe for IPC zero-copy sharing."""
-    predicate = IPC_QUANT_ALLOWLIST.get(quant_method)
-    if predicate is None:
-        return False
-    return bool(predicate(quant_config))
-
-
-def _check_ergo_host_backed_ipc(
-    quant_method: str,
-    quant_config: Any,
-    *,
-    where: str,
-    model_config: Optional[ModelConfig],
-    device: Any = None,
-) -> None:
-    if model_config is None:
-        return
-    hf_config = getattr(model_config, "hf_config", None)
-    if hf_config is None:
-        return
-    architectures = getattr(hf_config, "architectures", None) or ()
-    if (
-        getattr(hf_config, "model_type", None) != "ergo"
-        and "ErgoForCausalLM" not in architectures
-    ):
-        return
-
-    # lazy: keep protocol.py torch-free at import time
-    import torch
-
-    from sglang.srt.layers.moe.host_backed_experts import (
-        ergo_routed_layer_count,
-        resolve_ergo_host_backed_plan,
-    )
-
-    try:
-        num_routed = ergo_routed_layer_count(hf_config)
-    except ValueError as exc:
-        raise UnsupportedQuantForIPCError(
-            f"[weight_cache:{where}] Cannot verify Ergo host-backed expert "
-            f"placement for CUDA IPC weight sharing: {exc}. Disable the weight "
-            f"cache (--weight-cache-mode off)."
-        ) from exc
-    if num_routed == 0:
-        return
-
-    if torch.get_default_device().type == "meta":
-        return
-
-    if device is not None:
-        target_device = torch.device(device)
-    elif torch.get_default_device().type == "cuda":
-        target_device = torch.get_default_device()
-    elif torch.cuda.is_available():
-        target_device = torch.device("cuda", torch.cuda.current_device())
-    else:
-        return
-
-    if target_device.type != "cuda":
-        return
-
-    raw_dtype = getattr(model_config, "dtype", None)
-    compute_dtype = raw_dtype if isinstance(raw_dtype, torch.dtype) else torch.bfloat16
-    try:
-        plan = resolve_ergo_host_backed_plan(
-            hf_config,
-            quant_config,
-            quant_method=quant_method,
-            compute_dtype=compute_dtype,
-            device=target_device,
-            sync_ranks=False,
-            add_model_bytes_to_free=(where == "client"),
-        )
-    except ValueError as exc:
-        raise UnsupportedQuantForIPCError(
-            f"[weight_cache:{where}] Cannot verify Ergo host-backed expert "
-            f"placement for CUDA IPC weight sharing: {exc}. Disable the weight "
-            f"cache (--weight-cache-mode off)."
-        ) from exc
-
-    if plan.host_expert_layers > 0:
-        raise UnsupportedQuantForIPCError(
-            f"[weight_cache:{where}] Free GPU memory "
-            f"({plan.min_free_gpu_bytes / 2**30:.2f} GiB) places "
-            f"{plan.host_expert_layers}/{plan.num_routed_layers} Ergo routed "
-            f"expert layers in pinned host memory "
-            f"({plan.gpu_expert_layers}/{plan.num_routed_layers} on GPU), "
-            f"which CUDA IPC weight sharing does not support. Use more GPUs "
-            f"so all routed experts fit in GPU memory, or disable the weight "
-            f"cache (--weight-cache-mode off)."
-        )
-
-
-def check_ipc_quant_support(
-    quant_method: str,
-    quant_config: Any,
-    *,
-    where: str,
-    model_config: Optional[ModelConfig] = None,
-    device: Any = None,
-) -> None:
-    """Hard-error unless `quant_method` is verified safe for IPC zero-copy sharing.
-
-    `where` is a short tag (e.g. "daemon"/"client") used only in the error
-    message. Raises UnsupportedQuantForIPCError with an actionable message.
-    """
-    # The checkpoint's quant config does not cover the KDA projections;
-    # they are quantized to padded per-channel FP8 at load, which the client cannot rebuild.
-    if envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get():
-        raise UnsupportedQuantForIPCError(
-            f"[weight_cache:{where}] SGLANG_OPT_GLM53_KDA_PTPC_MODULES quantizes "
-            f"BF16 KDA projections at load, which CUDA IPC weight sharing does not "
-            f"support. Unset it or disable the weight cache (--weight-cache-mode off)."
-        )
-    _check_ergo_host_backed_ipc(
-        quant_method,
-        quant_config,
-        where=where,
-        model_config=model_config,
-        device=device,
-    )
-    if is_ipc_quant_supported(quant_method, quant_config):
-        return
-    verified = ", ".join(
-        (repr(m) if m else "'' (unquantized)") for m in IPC_QUANT_ALLOWLIST
-    )
-    raise UnsupportedQuantForIPCError(
-        f"[weight_cache:{where}] quantization method {quant_method!r} is not "
-        f"verified for CUDA IPC zero-copy weight sharing. Its "
-        f"process_weights_after_loading may stamp Python-side metadata "
-        f"(e.g. format_ue8m0) or repack/transpose weights into shapes the "
-        f"meta-initialized client cannot reproduce, which would silently serve "
-        f"wrong-numerics weights. Verified methods: {verified}. Note: FP8 is "
-        f"only verified for block-wise configs (weight_block_size set), not "
-        f"per-tensor FP8. Disable the weight cache (--weight-cache-mode off) "
-        f"for this model."
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +98,7 @@ def check_ipc_quant_support(
 
 
 MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 
 class ProtocolVersionError(RuntimeError):

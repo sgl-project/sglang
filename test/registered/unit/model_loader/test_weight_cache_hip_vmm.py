@@ -1,57 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 import socket
-import sys
 import unittest
 from contextlib import ExitStack
-from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.utils import hip_vmm_utils as hip
 from sglang.srt.weight_cache import transport, vmm_driver
-from sglang.srt.weight_cache.protocol import UnsupportedQuantForIPCError, recv_msg
-from sglang.srt.weight_cache.transport import VmmFdTransportBackend
 from sglang.srt.weight_cache.vmm_driver import HipVmmDriver
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=3, stage="base-b", runner_config="1-gpu-small-amd")
-
-
-class HipVmmCompatibilityTest(unittest.TestCase):
-    def setUp(self):
-        self.moe = SimpleNamespace(enable_eplb=False)
-        stack = ExitStack()
-        self.addCleanup(stack.close)
-        stack.enter_context(mock.patch.object(transport, "is_hip", return_value=True))
-        stack.enter_context(
-            mock.patch.object(
-                transport, "get_exec", return_value=SimpleNamespace(moe=self.moe)
-            )
-        )
-
-    def test_eplb_cannot_move_read_only_experts(self):
-        self.moe.enable_eplb = True
-        with self.assertRaisesRegex(ValueError, "--enable-eplb"):
-            transport.check_hip_vmm_support("vmm_fd", "")
-        transport.check_hip_vmm_support("torch_ipc", "")
-
-    def test_fp8_normalization_requires_a_matching_post_load_dtype(self):
-        fp8 = SimpleNamespace(is_fp8_fnuz=mock.Mock(return_value=True))
-        with mock.patch.dict(
-            sys.modules, {"sglang.kernels.ops.quantization.fp8_kernel": fp8}
-        ):
-            with self.assertRaisesRegex(
-                UnsupportedQuantForIPCError, "MI300X.*e4m3fnuz"
-            ):
-                transport.check_hip_vmm_support("vmm_fd", "fp8")
-            transport.check_hip_vmm_support("vmm_fd", "")
-            transport.check_hip_vmm_support("torch_ipc", "fp8")
-            with mock.patch.object(transport, "is_hip", return_value=False):
-                transport.check_hip_vmm_support("vmm_fd", "fp8")
-            fp8.is_fp8_fnuz.return_value = False
-            transport.check_hip_vmm_support("vmm_fd", "fp8")
 
 
 class HipDriverTest(unittest.TestCase):
@@ -105,17 +66,15 @@ class HipDriverTest(unittest.TestCase):
             ),
             mock.patch("torch.cuda.current_device", return_value=3),
         ):
-            exporter = VmmFdTransportBackend()
-            exporter.storage._handles = [123, 124]
-            exporter.storage._alloc_sizes = [512, 1024]
-            client = VmmFdTransportBackend()
+            exporter = transport.VmmWeightStorage()
+            exporter._handles = [123, 124]
+            exporter._alloc_sizes = [512, 1024]
+            client = transport.VmmWeightStorage()
             sender, receiver = socket.socketpair()
             with sender, receiver:
                 try:
-                    exporter.send_fetch_state_response(
-                        sender, config={}, entries={}, pid=1
-                    )
-                    client.recv_fetch_state_response(receiver, recv_msg(receiver))
+                    exporter.send_fds(sender)
+                    client.receive_fds(receiver, exporter.allocation_sizes)
                     self.assertEqual(client.num_allocations, 2)
                     self.assertEqual(
                         [

@@ -4756,6 +4756,22 @@ def get_model_loader(
 ) -> BaseModelLoader:
     """Get a model loader based on the load format."""
 
+    if load_config.load_format == LoadFormat.IPC_CACHE:
+        from sglang.srt.weight_cache.config import can_try_local_snapshot
+
+        if can_try_local_snapshot(load_config, model_config):
+            from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+            from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
+
+            return SnapshotLoader(
+                load_config, sources=(LocalDaemonSource(load_config),)
+            )
+        load_config = dataclasses.replace(
+            load_config,
+            load_format=load_config.fallback_load_format,
+            fallback_load_format=LoadFormat.AUTO,
+        )
+
     if load_config.load_format == LoadFormat.DUMMY:
         return DummyModelLoader(load_config)
 
@@ -4785,8 +4801,7 @@ def get_model_loader(
 
     # Online modelopt_fp4 converts weights through DefaultModelLoader unless the
     # caller explicitly requests ModelOpt calibration/checkpoint/export work.
-    # Non-local loaders still own their weight transport path, and so does a
-    # weight-cache client (IPC_CACHE), which receives the daemon's weights.
+    # Non-local loaders still own their weight transport path.
     modelopt_fp4_online = (
         model_config
         and model_config.quantization == "modelopt_fp4"
@@ -4800,7 +4815,6 @@ def get_model_loader(
         not in (
             LoadFormat.RUNAI_STREAMER,
             LoadFormat.REMOTE_INSTANCE,
-            LoadFormat.IPC_CACHE,
         )
     )
 
@@ -4809,21 +4823,6 @@ def get_model_loader(
         or model_config.quantization
         in ["modelopt_fp8", "modelopt_fp4", "modelopt_mixed", "modelopt"]
     )
-    # A weight-cache client cannot run ModelOpt's load-time quantization
-    # (calibration, checkpoint restore or export); its disk fallback skips it too.
-    if (
-        load_config.load_format == LoadFormat.IPC_CACHE
-        and modelopt_quantization
-        and not modelopt_fp4_online
-        and not model_config._is_already_quantized()
-    ):
-        raise ValueError(
-            "The weight cache serves a daemon's loaded weights and cannot "
-            "quantize this checkpoint with ModelOpt at load time (calibration, "
-            "checkpoint restore or export). Set --weight-cache-mode off to load "
-            "and quantize it from disk."
-        )
-
     if model_optloader_allowed and modelopt_quantization:
         # Only serialized checkpoints can bypass ModelOpt for a shard loader.
         # Raw checkpoints still need calibration/checkpoint restore/export, even
@@ -4896,11 +4895,5 @@ def get_model_loader(
 
     if load_config.load_format == LoadFormat.RUNAI_STREAMER:
         return RunaiModelStreamerLoader(load_config)
-
-    if load_config.load_format == LoadFormat.IPC_CACHE:
-        from sglang.srt.weight_cache.local_daemon import LocalDaemonSource
-        from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
-
-        return SnapshotLoader(load_config, sources=(LocalDaemonSource(load_config),))
 
     return DefaultModelLoader(load_config)

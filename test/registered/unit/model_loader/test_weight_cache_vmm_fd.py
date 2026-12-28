@@ -1,35 +1,10 @@
-"""
-CPU-only unit tests for the weight cache's vmm_fd transport.
-
-The CUDA driver calls (cuMemCreate, fd export/import, cuMemMap) need a GPU and
-are left to the GPU tests. Everything around them runs here, with host memory
-standing in for the VMM allocations:
-
-  - the packing plan: slots, alignment, allocation sizes, aliasing
-  - the daemon's export path (NamedTensorPublisher.export_state ->
-    VmmFdTransportBackend.prepare_export): values, ties, and freeing every
-    original as its allocation is filled
-  - the packing plan's sizes and the free device memory, logged before
-    anything is allocated or copied, and the warning when the free memory is
-    below the largest allocation
-  - the fetch_state exchange over a socketpair, then rebuilding every tensor
-    on the engine side
-  - engine-side layout validation
-  - fd passing, including that every fd is closed on success, on error and on
-    a malformed message, and that received fds are close-on-exec
-  - a client that breaks off a fetch part-way, followed by a healthy one
-  - a loaded model keeps its transport mappings after the model object goes
-  - --weight-cache-transport selection, the daemon liveness check (a zombie
-    counts as exited) and the non-fatal daemon-exit watcher
-"""
+"""VMM packing, aliasing, allocation lifetimes and FD passing with host memory."""
 
 import array
 import contextlib
 import copy
-import gc
 import os
 import socket
-import threading
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -39,23 +14,15 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from sglang.srt.utils import cuda_vmm_utils
-from sglang.srt.weight_cache import named_tensor, transport
-from sglang.srt.weight_cache.daemon import WeightCacheDaemon
-from sglang.srt.weight_cache.daemon_publisher import NamedTensorPublisher
-from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
-from sglang.srt.weight_cache.transport import (
-    VMM_FD_BACKEND,
-    TorchIpcTransportBackend,
-    VmmFdTransportBackend,
-    recv_fds,
-    send_fds,
-)
+from sglang.srt.weight_cache import transport
+from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
+from sglang.srt.weight_cache.transport import VmmWeightStorage, recv_fds, send_fds
 from sglang.srt.weight_cache.vmm_layout import (
     SLOT_ALIGNMENT,
     plan_vmm_pack,
     validate_vmm_layout,
-    view_from_entry,
 )
+from sglang.srt.weight_cache.vmm_transport import VmmTransport
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -177,18 +144,23 @@ class _TinyModel(torch.nn.Module):
         )
 
 
-# The daemon serves a request whose LoadSpec dict equals its own.
-_CACHE_CONFIG = {"checkpoint_id": "tiny", "tp_rank": 0}
+def _model_tensors(model):
+    state = {
+        name: (param.detach(), True)
+        for name, param in model.named_parameters(remove_duplicate=False)
+    }
+    state.update(
+        (name, (buf.detach(), False))
+        for name, buf in model.named_buffers(remove_duplicate=False)
+    )
+    return state
 
 
-def _make_daemon(model, backend) -> WeightCacheDaemon:
-    """A daemon with a loaded model, without the GPU/distributed setup."""
-    daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
-    daemon.publisher = NamedTensorPublisher(backend)
-    daemon.publisher.model = model
-    daemon.gpu_id = 0
-    daemon.config = _CACHE_CONFIG
-    return daemon
+def _map_host_storage(client, reservation, sizes):
+    client._reservation = SimpleNamespace(base=reservation.base, close=lambda: None)
+    client._device = CPU
+    client._alloc_sizes = list(sizes)
+    client._alloc_offsets = transport._prefix_offsets(sizes)
 
 
 def _slot_key(entry):
@@ -294,28 +266,17 @@ class TestVmmPackPlan(CustomTestCase):
 
 
 class TestVmmExportAndImport(CustomTestCase):
-    """Daemon export through the real backend and daemon code, the
-    fetch_state exchange over a socketpair, then the engine-side import."""
-
     def test_round_trip(self):
         torch.manual_seed(0)
-        model = _TinyModel()
-        model_ref = weakref.ref(model)
-        # Model/loader callbacks can create cycles that refcounting cannot free.
-        model.python_cycle = [model]
-        names = list(model.state_dict()) + ["cache"]
-        tensors = dict(model.named_parameters(remove_duplicate=False))
-        tensors.update(model.named_buffers(remove_duplicate=False))
-        expected = {name: tensors[name].detach().clone() for name in names}
+        state = _model_tensors(_TinyModel())
+        names = list(state)
+        expected = {name: tensor.clone() for name, (tensor, _) in state.items()}
         originals = {
-            name: StorageWeakRef(tensors[name].untyped_storage())
-            for name in names
-            if tensors[name].untyped_storage().nbytes()
+            name: StorageWeakRef(tensor.untyped_storage())
+            for name, (tensor, _) in state.items()
+            if tensor.untyped_storage().nbytes()
         }
-        del tensors
-
-        # One slot per allocation, so packing runs over several allocations.
-        backend = VmmFdTransportBackend(
+        storage = VmmWeightStorage(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
         freed_at_each_empty_cache = []
@@ -323,29 +284,24 @@ class TestVmmExportAndImport(CustomTestCase):
             empty_cache.side_effect = lambda: freed_at_each_empty_cache.append(
                 {name for name, ref in originals.items() if ref.expired()}
             )
-            daemon = _make_daemon(model, backend)
-            del model
-            daemon.publisher.export_state()
-        self.assertIsNone(model_ref())
-        self.assertIsNone(daemon.publisher.model)
-        entries = daemon.publisher.state_entries
-        storage = backend.storage
+            entries = storage.prepare_export(state)
+        self.assertFalse(state)
         reservation = storage._reservation
 
         self.assertEqual(list(entries), names)
-        self.assertGreater(backend.num_allocations, 3)
+        self.assertGreater(storage.num_allocations, 3)
         self.assertEqual(
             reservation.mapped,
             list(zip(storage._alloc_offsets, storage.allocation_sizes)),
         )
-        self.assertEqual(backend.exported_bytes, reservation.size)
+        self.assertEqual(storage.exported_bytes, reservation.size)
 
         # The cache is emptied once before packing, when the plan still holds
         # every original, and then after each allocation. Every original is
         # freed once its allocation is filled, not at the end.
         before_packing, *freed_at_each_allocation = freed_at_each_empty_cache
         self.assertEqual(before_packing, set())
-        self.assertEqual(len(freed_at_each_allocation), backend.num_allocations)
+        self.assertEqual(len(freed_at_each_allocation), storage.num_allocations)
         for alloc_index, freed in enumerate(freed_at_each_allocation):
             packed_so_far = {
                 name
@@ -354,48 +310,33 @@ class TestVmmExportAndImport(CustomTestCase):
             }
             self.assertEqual(freed, packed_so_far)
 
-        # fetch_state: layout first, then one fd per allocation.
+        validate_vmm_layout(entries, storage.allocation_sizes)
         before = _open_fd_count()
-        exported = _memfds([b"alloc-%d" % i for i in range(backend.num_allocations)])
+        exported = _memfds([b"alloc-%d" % i for i in range(storage.num_allocations)])
         exported_inodes = [os.fstat(fd).st_ino for fd in exported]
         received_inodes = []
-        client = VmmFdTransportBackend()
+        client = VmmWeightStorage()
 
         def fake_map(fds, sizes):
             # Stand-in for import + cuMemMap: map the same host memory.
             received_inodes.extend(os.fstat(fd).st_ino for fd in fds)
-            client.storage._reservation = SimpleNamespace(
-                base=reservation.base, close=lambda: None
-            )
-            client.storage._device = CPU
-            client.storage._alloc_sizes = list(sizes)
-            client.storage._alloc_offsets = transport._prefix_offsets(sizes)
+            _map_host_storage(client, reservation, sizes)
 
         a, b = socket.socketpair()
-        try:
-            with (
-                mock.patch.object(storage._driver, "export_fd", side_effect=exported),
-                mock.patch.object(
-                    client.storage, "_map_imported", side_effect=fake_map
-                ),
-                mock.patch.object(
-                    transport, "tensor_from_pointer", _cpu_tensor_from_pointer
-                ),
-            ):
-                backend.send_fetch_state_response(
-                    a, config={"k": "v"}, entries=entries, pid=4321
-                )
-                response = recv_msg(b)
-                self.assertEqual(response["transport_backend"], VMM_FD_BACKEND)
-                self.assertEqual(response["allocation_sizes"], storage.allocation_sizes)
-                response = client.recv_fetch_state_response(b, response)
-                imported = {
-                    name: client.import_tensor(entry)
-                    for name, entry in response["entries"].items()
-                }
-        finally:
-            a.close()
-            b.close()
+        with (
+            a,
+            b,
+            mock.patch.object(storage._driver, "export_fd", side_effect=exported),
+            mock.patch.object(client, "_map_imported", side_effect=fake_map),
+            mock.patch.object(
+                transport, "tensor_from_pointer", _cpu_tensor_from_pointer
+            ),
+        ):
+            storage.send_fds(a)
+            client.receive_fds(b, storage.allocation_sizes)
+            imported = {
+                name: client.import_tensor(entry) for name, entry in entries.items()
+            }
         self.assertEqual(received_inodes, exported_inodes)
         self.assertEqual(_open_fd_count(), before)  # both sides closed every fd
 
@@ -416,98 +357,36 @@ class TestVmmExportAndImport(CustomTestCase):
         )  # only the tie shares
 
         client.close()
-        backend.close()
+        storage.close()
         self.assertEqual(reservation.close_calls, 1)
 
     def test_cached_buffer_owner_is_released_before_packing(self):
         from sglang.srt.layers.rotary_embedding import factory
+        from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonPublisher
 
         model = _TinyModel()
+        model_ref = weakref.ref(model)
+        # Model/loader callbacks can create cycles that refcounting cannot free.
+        model.python_cycle = [model]
         cached_layer = torch.nn.Module()
         cached_layer.register_buffer("view", model.cache[1], persistent=False)
         owner_ref = weakref.ref(cached_layer)
         original = StorageWeakRef(model.cache.untyped_storage())
         cache = {"example": cached_layer}
-        daemon = _make_daemon(
-            model,
-            VmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
-        )
+        publisher = LocalDaemonPublisher(VmmTransport(VmmWeightStorage()))
+        self.addCleanup(publisher.close)
+        publisher.model = model
         del model, cached_layer
-        with mock.patch.object(factory, "_ROPE_DICT", cache), _host_vmm():
-            daemon.publisher.export_state()
+        with (
+            mock.patch.object(factory, "_ROPE_DICT", cache),
+            mock.patch("sglang.srt.weight_cache.sources.local_daemon.current_platform"),
+        ):
+            publisher.get_export_transport()
+        self.assertIsNone(model_ref())
         self.assertFalse(cache)
         self.assertIsNone(owner_ref())
         self.assertTrue(original.expired())
-        self.assertIsNone(daemon.publisher.model)
-        daemon.publisher.close()
-
-    def test_transformers_moe_layer_registry_is_released_before_packing(self):
-        from sglang.srt.models import transformers as transformers_backend
-
-        model = _TinyModel()
-        tensors = dict(model.named_parameters(remove_duplicate=False))
-        tensors.update(model.named_buffers(remove_duplicate=False))
-        originals = {
-            name: StorageWeakRef(tensor.untyped_storage())
-            for name, tensor in tensors.items()
-            if tensor.untyped_storage().nbytes()
-        }
-        del tensors
-        # The Transformers backend registers each MoE layer, which holds the
-        # experts' weights, in a module-level dict.
-        moe_layer = torch.nn.Module()
-        moe_layer.experts = model.proj
-        registry = {"model.layers.0.mlp": moe_layer}
-        daemon = _make_daemon(
-            model,
-            VmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
-        )
-        del model, moe_layer
-        with (
-            mock.patch.object(
-                transformers_backend, "_TRANSFORMERS_MOE_LAYERS", registry
-            ),
-            mock.patch.object(
-                _TinyModel,
-                "release_moe_layer_registry",
-                transformers_backend.MoEMixin.release_moe_layer_registry,
-                create=True,
-            ),
-            _host_vmm(),
-        ):
-            daemon.publisher.export_state()
-        self.assertEqual(
-            [name for name, ref in originals.items() if not ref.expired()], []
-        )
-        self.assertEqual(registry, {})
-        daemon.publisher.close()
-
-    def test_state_dict_hook_output_is_exported_not_the_live_tensor(self):
-        model = torch.nn.Linear(2, 3, bias=False)
-        live_weight = model.weight.detach().clone()
-
-        def double_weight(module, state_dict, prefix, local_metadata):
-            state_dict[prefix + "weight"] = state_dict[prefix + "weight"] * 2
-
-        model._register_state_dict_hook(double_weight)
-        backend = VmmFdTransportBackend(
-            device=CPU, granularity=GRANULARITY, max_alloc_bytes=1 << 20
-        )
-        with _host_vmm():
-            daemon = _make_daemon(model, backend)
-            daemon.publisher.export_state()
-        entry = daemon.publisher.state_entries["weight"]
-        pointer = (
-            backend.storage._reservation.base
-            + backend.storage._alloc_offsets[entry["alloc_index"]]
-            + entry["offset"]
-        )
-        exported = view_from_entry(
-            _cpu_storage(pointer, entry["storage_nbytes"]), entry, CPU
-        )
-        torch.testing.assert_close(exported, live_weight * 2, rtol=0, atol=0)
-        # The live parameter was not repointed at the hook's output.
-        torch.testing.assert_close(model.weight.detach(), live_weight, rtol=0, atol=0)
+        self.assertIsNone(publisher.model)
 
 
 class TestValidateVmmLayout(CustomTestCase):
@@ -682,344 +561,173 @@ class TestFdPassing(CustomTestCase):
             a.close()
             b.close()
 
-    def test_partial_fd_export_closes_fds_before_reporting_success(self):
-        backend = VmmFdTransportBackend()
-        backend.storage._handles = [1, 2]
-        backend.storage._alloc_sizes = [GRANULARITY, GRANULARITY]
+    def test_partial_fd_export_closes_fds_before_sending(self):
+        storage = VmmWeightStorage()
+        storage._handles = [1, 2]
         before = _open_fd_count()
+        a, b = socket.socketpair()
         with (
+            a,
+            b,
             mock.patch.object(
-                backend.storage._driver,
+                storage._driver,
                 "export_fd",
                 side_effect=[*_memfds([b"a"]), RuntimeError("export failed")],
             ),
-            mock.patch.object(transport, "send_msg") as header,
-            self.assertRaisesRegex(RuntimeError, "export failed"),
         ):
-            backend.send_fetch_state_response(mock.Mock(), config={}, entries={}, pid=1)
-        header.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "export failed"):
+                storage.send_fds(a)
+            a.shutdown(socket.SHUT_WR)
+            self.assertEqual(b.recv(1), b"")
         self.assertEqual(_open_fd_count(), before)
-
-    def test_daemon_closes_exported_fds_when_sending_fails(self):
-        before = _open_fd_count()
-        backend = VmmFdTransportBackend()
-        backend.storage._handles = [1, 2]
-        backend.storage._alloc_sizes = [GRANULARITY, GRANULARITY]
-        a, b = socket.socketpair()
-        b.close()
-        exported = _memfds([b"a", b"b"])
-        with mock.patch.object(
-            backend.storage._driver, "export_fd", side_effect=exported
-        ):
-            with self.assertRaises(OSError):
-                backend.send_fetch_state_response(a, config={}, entries={}, pid=1)
-        a.close()
-        self.assertEqual(_open_fd_count(), before)
-
-    def _send_layout(self, entries, sizes, fd_contents):
-        """Daemon side of fetch_state; returns (daemon socket, engine socket)."""
-        backend = VmmFdTransportBackend()
-        backend.storage._handles = list(range(len(fd_contents)))
-        backend.storage._alloc_sizes = sizes
-        a, b = socket.socketpair()
-        with mock.patch.object(
-            backend.storage._driver, "export_fd", side_effect=_memfds(fd_contents)
-        ):
-            backend.send_fetch_state_response(a, config={}, entries=entries, pid=1)
-        return a, b
 
     def test_engine_rejects_a_bad_layout_before_reading_any_fd(self):
-        before = _open_fd_count()
-        bad = {
-            "x": {
-                "alloc_index": 3,
-                "offset": 0,
-                "storage_nbytes": 4,
-                "storage_offset": 0,
-                "shape": [1],
-                "stride": [1],
-                "dtype": "float32",
-                "is_param": True,
-            }
-        }
-        a, b = self._send_layout(bad, [GRANULARITY], [b"a"])
-        client = VmmFdTransportBackend()
-        try:
-            with mock.patch.object(client.storage, "_map_imported") as map_imported:
-                with self.assertRaisesRegex(ValueError, "does not fit"):
-                    client.recv_fetch_state_response(b, recv_msg(b))
-            map_imported.assert_not_called()
-        finally:
-            a.close()
-            b.close()  # drops the fd still queued on the socket
-        self.assertEqual(_open_fd_count(), before)
+        plan = plan_vmm_pack(
+            {"x": (torch.ones(4, dtype=torch.uint8), True)},
+            device=CPU,
+            granularity=GRANULARITY,
+            max_alloc_bytes=GRANULARITY,
+        )
+        plan.entries["x"]["alloc_index"] = 3
+        manifest = SnapshotManifest(
+            version="v1",
+            spec_digest="rank0",
+            storages={
+                "x": StorageMeta(
+                    nbytes=4, device="cuda", device_uuid="gpu", sharing="shared_ro"
+                )
+            },
+            source={"entries": plan.entries, "allocation_sizes": plan.alloc_sizes},
+            load_diff=b"",
+            attestation=b"",
+        )
+        reader = VmmTransport(connect=lambda: self.fail("connected before preflight"))
+        with (
+            mock.patch("torch.cuda.current_device", return_value=0),
+            mock.patch(
+                "sglang.srt.weight_cache.vmm_transport.current_platform"
+            ) as platform,
+        ):
+            platform.get_device_uuid.return_value = "gpu"
+            with self.assertRaisesRegex(ValueError, "does not fit"):
+                reader.fetch(
+                    manifest=manifest,
+                    device=torch.device("cuda"),
+                    storage=VmmWeightStorage(),
+                )
 
     def test_engine_closes_received_fds_when_mapping_fails(self):
         before = _open_fd_count()
-        a, b = self._send_layout({}, [GRANULARITY, GRANULARITY], [b"a", b"b"])
-        client = VmmFdTransportBackend()
-        try:
-            with mock.patch.object(
-                client.storage, "_map_imported", side_effect=RuntimeError("map failed")
+        a, b = socket.socketpair()
+        client = VmmWeightStorage()
+        with a, b:
+            fds = _memfds([b"a", b"b"])
+            try:
+                send_fds(a, fds)
+            finally:
+                _close_all(fds)
+            with (
+                mock.patch.object(
+                    client, "_map_imported", side_effect=RuntimeError("map failed")
+                ),
+                self.assertRaisesRegex(RuntimeError, "map failed"),
             ):
-                with self.assertRaisesRegex(RuntimeError, "map failed"):
-                    client.recv_fetch_state_response(b, recv_msg(b))
-        finally:
-            a.close()
-            b.close()
+                client.receive_fds(b, [GRANULARITY, GRANULARITY])
         self.assertEqual(_open_fd_count(), before)
 
 
 class TestAttachAfterAFailedAttach(CustomTestCase):
-    """A client that breaks off a fetch_state part-way leaves the daemon able
-    to serve the next one: every fd exported or received for the broken
-    request is closed, the daemon keeps its allocation handles, and the next
-    client gets fresh fds for them and reads every tensor.
-
-    The daemon handles each connection with its request handler, as serve()
-    does; memfds and host memory stand in for the driver's fd export and the
-    engine's mapping, so the handles here are placeholders (the GPU tests map
-    real allocations). Both sides run in this process, so the fd count covers
-    both."""
-
-    # Where the client gives up, in the order of the exchange.
-    BREAK_OFF_POINTS = (
-        "after_request",  # before the daemon answers: its send fails
-        "after_response",  # whatever fds were sent are left on the socket
-        "midway_through_fds",  # the daemon's send fails after half of them
-        "mapping_fails",  # after every fd arrived
-        "after_mapping",  # without importing any tensor
-    )
-    # The daemon's send fails at these points; at the others it may finish.
-    DAEMON_SEND_FAILS = ("after_request", "midway_through_fds")
+    """A broken attach must leave the same allocations available to a fresh reader."""
 
     def setUp(self):
         torch.manual_seed(0)
-        model = _TinyModel()
-        tensors = dict(model.named_parameters(remove_duplicate=False))
-        tensors.update(model.named_buffers(remove_duplicate=False))
-        self.expected = {name: t.detach().clone() for name, t in tensors.items()}
-        del tensors
-        # One slot per allocation, so that a fetch passes several fds.
-        backend = VmmFdTransportBackend(
+        state = _model_tensors(_TinyModel())
+        self.expected = {name: t.clone() for name, (t, _) in state.items()}
+        self.storage = VmmWeightStorage(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
-        self.backend = backend
-        self.daemon = _make_daemon(model, backend)
-        del model
-        with _host_vmm():
-            self.daemon.publisher.export_state()
-        self.addCleanup(backend.close)
+        self.addCleanup(self.storage.close)
+        self.enterContext(_host_vmm())
+        self.entries = self.storage.prepare_export(state)
         self.driver = _FdExportDriver()
-        for patcher in (
+        self.enterContext(
             mock.patch.object(
                 cuda_vmm_utils, "_get_cuda_driver", return_value=self.driver
-            ),
-            mock.patch.object(
-                transport, "tensor_from_pointer", _cpu_tensor_from_pointer
-            ),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        # Per mapping, the handle that each received fd was exported from.
-        self.mapped = []
-
-    def _serve(self, conn, errors):
-        """Handle one connection in a thread, as WeightCacheDaemon.serve() does."""
-
-        def handle():
-            try:
-                self.daemon._handle_connection(conn)
-            except Exception as e:  # serve() logs it and goes on
-                errors.append(e)
-            finally:
-                conn.close()
-
-        thread = threading.Thread(target=handle)
-        thread.start()
-        return thread
-
-    def _map(self, client, fds, sizes):
-        """Stand-in for import + cuMemMap: note the handles the fds name, then
-        map the daemon's host memory."""
-        self.mapped.append([os.pread(fd, 64, 0).decode() for fd in fds])
-        client.storage._reservation = SimpleNamespace(
-            base=self.backend.storage._reservation.base,
-            close=lambda: None,
+            )
         )
-        client.storage._device = CPU
-        client.storage._alloc_sizes = list(sizes)
-        client.storage._alloc_offsets = transport._prefix_offsets(sizes)
 
     def _attach(self, break_off=None):
-        """One fetch_state on a fresh connection, which the client gives up at
-        ``break_off``. Returns copies of every tensor the client imported
-        (None if it gave up) and the errors the daemon raised."""
-        daemon_sock, client_sock = socket.socketpair()
-        for sock in (daemon_sock, client_sock):
-            sock.settimeout(10)
-        half = self.backend.num_allocations // 2
-        client_gone = threading.Event()
+        sender, receiver = socket.socketpair()
+        client = VmmWeightStorage()
+        half = self.storage.num_allocations // 2
         send_fd = transport._send_fd
 
-        def send_fd_after_half_waits_for_the_client(sock, fd, index):
-            if break_off == "midway_through_fds" and index == half:
-                # Not an OSError, so that the test cannot mistake it for the
-                # failed send it expects.
-                if not client_gone.wait(10):
-                    raise AssertionError("the client did not close its socket")
+        def send_until_disconnect(sock, fd, index):
+            if index == half:
+                _close_all(recv_fds(receiver, half))
+                receiver.close()
             send_fd(sock, fd, index)
 
-        request = {
-            "type": "fetch_state",
-            "protocol_version": PROTOCOL_VERSION,
-            "config": _CACHE_CONFIG,
-        }
-        send_msg(client_sock, request)
-        if break_off == "after_request":
-            client_sock.close()
-        errors = []
-        client = VmmFdTransportBackend()
-        with mock.patch.object(
-            transport, "_send_fd", send_fd_after_half_waits_for_the_client
-        ):
-            thread = self._serve(daemon_sock, errors)
-            try:
-                if break_off == "after_request":
-                    return None, errors
-                response = recv_msg(client_sock)
-                self.assertEqual(response["status"], "ok")
-                if break_off == "after_response":
-                    return None, errors
-                if break_off == "midway_through_fds":
-                    _close_all(recv_fds(client_sock, half))
-                    client_sock.close()
-                    return None, errors
-                if break_off == "mapping_fails":
-                    with (
-                        mock.patch.object(
-                            client.storage,
-                            "_map_imported",
-                            side_effect=RuntimeError("map failed"),
-                        ),
-                        self.assertRaisesRegex(RuntimeError, "map failed"),
-                    ):
-                        client.recv_fetch_state_response(client_sock, response)
-                    return None, errors
-                with mock.patch.object(
-                    client.storage,
-                    "_map_imported",
-                    side_effect=lambda fds, sizes: self._map(client, fds, sizes),
+        def map_imported(fds, sizes):
+            if break_off == "mapping_fails":
+                raise RuntimeError("map failed")
+            self.assertEqual(
+                [os.pread(fd, 64, 0).decode() for fd in fds], self.storage._handles
+            )
+            _map_host_storage(client, self.storage._reservation, sizes)
+
+        with sender, receiver, contextlib.closing(client):
+            if break_off == "before_send":
+                receiver.close()
+                with self.assertRaises(OSError):
+                    self.storage.send_fds(sender)
+                return
+            if break_off == "midway_through_fds":
+                with (
+                    mock.patch.object(transport, "_send_fd", send_until_disconnect),
+                    self.assertRaises(OSError),
                 ):
-                    client.recv_fetch_state_response(client_sock, response)
-                if break_off == "after_mapping":
-                    return None, errors
-                # Copy the values out while the mapping is still valid.
-                imported = {
-                    name: client.import_tensor(entry).clone()
-                    for name, entry in response["entries"].items()
-                }
-                return imported, errors
-            finally:
-                client.close()
-                client_sock.close()
-                client_gone.set()
-                thread.join(timeout=10)
-                self.assertFalse(thread.is_alive())
+                    self.storage.send_fds(sender)
+                return
+            self.storage.send_fds(sender)
+            if break_off == "after_send":
+                return
+            with mock.patch.object(client, "_map_imported", side_effect=map_imported):
+                if break_off == "mapping_fails":
+                    with self.assertRaisesRegex(RuntimeError, "map failed"):
+                        client.receive_fds(receiver, self.storage.allocation_sizes)
+                    return
+                client.receive_fds(receiver, self.storage.allocation_sizes)
+            if break_off == "after_mapping":
+                return
+            return {
+                name: client.import_tensor(entry).clone()
+                for name, entry in self.entries.items()
+            }
 
     def test_a_failed_attachment_is_followed_by_a_healthy_one(self):
-        storage = self.backend.storage
-        handles = list(storage._handles)
+        handles = list(self.storage._handles)
         self.assertGreater(len(handles), 1)
         before = _open_fd_count()
-        for break_off in self.BREAK_OFF_POINTS:
+        for break_off in (
+            "before_send",
+            "midway_through_fds",
+            "after_send",
+            "mapping_fails",
+            "after_mapping",
+        ):
             with self.subTest(break_off=break_off):
                 exported = self.driver.exported
-                _, errors = self._attach(break_off)
-                if break_off in self.DAEMON_SEND_FAILS:
-                    self.assertEqual(len(errors), 1)
-                    self.assertIsInstance(errors[0], OSError)  # e.g. EPIPE
-                # The broken request got fresh fds, and all of them are closed.
+                self._attach(break_off)
                 self.assertEqual(self.driver.exported - exported, len(handles))
                 self.assertEqual(_open_fd_count(), before)
 
-                self.mapped.clear()
-                imported, errors = self._attach()
-                self.assertEqual(errors, [])
+                imported = self._attach()
                 self.assertEqual(_open_fd_count(), before)
-                # Fresh fds for the same retained handles, in order.
-                self.assertEqual(storage._handles, handles)
-                self.assertEqual(self.mapped, [handles])
+                self.assertEqual(self.storage._handles, handles)
                 self.assertEqual(set(imported), set(self.expected))
                 for name, tensor in self.expected.items():
                     torch.testing.assert_close(imported[name], tensor, rtol=0, atol=0)
-
-
-class TestLoadedModelKeepsItsMappings(CustomTestCase):
-    def test_failed_load_keeps_mappings_after_installing_a_parameter(self):
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-
-        backend = mock.Mock(spec=TorchIpcTransportBackend)
-        reader = named_tensor.NamedTensorReader(
-            LoadConfig(load_format=LoadFormat.IPC_CACHE),
-            backend,
-            lambda: {"entries": {"weight": {}, "bias": {}}},
-            b"",
-        )
-        backend.import_tensor.side_effect = [
-            torch.full((3, 2), 3.0),
-            RuntimeError("failed to import bias"),
-        ]
-        skeleton = torch.nn.Linear(2, 3, device="meta")
-        model_config = SimpleNamespace(
-            dtype=torch.float32, quantization=None, hf_config=SimpleNamespace()
-        )
-        with (
-            mock.patch.object(named_tensor, "_LOADED_MODEL_TRANSPORTS", []) as retained,
-            mock.patch.object(named_tensor, "_initialize_model", return_value=skeleton),
-            mock.patch(
-                "sglang.srt.model_loader.loader._get_quantization_config",
-                return_value=None,
-            ),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "failed to import bias"):
-                reader.install(model_config=model_config, group=None)
-            backend.close.assert_not_called()
-            self.assertIn(backend, retained)
-            self.assertEqual(skeleton.weight.sum().item(), 18.0)
-
-    def test_a_parameter_outliving_the_model_stays_mapped(self):
-        """The imported tensors do not own the transport's mappings, and a
-        parameter can outlive the model object, so the loader must not release
-        the mappings when the model goes away."""
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-
-        closed = []
-
-        class _Recording(TorchIpcTransportBackend):
-            def import_tensor(self, entry):
-                return torch.full(entry["shape"], 3.0)
-
-            def close(self):
-                closed.append(self)
-
-        backend = _Recording()
-        reader = named_tensor.NamedTensorReader(
-            LoadConfig(load_format=LoadFormat.IPC_CACHE), backend, dict, b""
-        )
-        meta_model = torch.nn.Linear(2, 3, bias=False, device="meta")
-        model = reader._bind_entries(
-            meta_model, {"weight": {"shape": [3, 2], "is_param": True}}
-        )
-        weight = model.weight
-        del model, meta_model
-        gc.collect()
-        try:
-            self.assertEqual(closed, [])
-            self.assertIn(backend, named_tensor._LOADED_MODEL_TRANSPORTS)
-            self.assertEqual(weight.sum().item(), 18.0)
-        finally:
-            named_tensor._LOADED_MODEL_TRANSPORTS.remove(backend)
 
 
 if __name__ == "__main__":

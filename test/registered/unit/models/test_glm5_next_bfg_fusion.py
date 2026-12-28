@@ -11,10 +11,6 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models import glm5_next
 from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.srt.weight_cache.protocol import (
-    UnsupportedQuantForIPCError,
-    check_ipc_quant_support,
-)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -408,20 +404,25 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
             with self.subTest(n=n, k=k):
                 self.assertFalse(prefers_torch(8191, n, k))
 
-    def test_ipc_weight_cache_is_rejected(self):
-        # The checkpoint's quant config passes the allowlist, but the switch
-        # quantizes its BF16 KDA projections at load.
+    def test_kda_quantization_uses_the_checkpoint_loader(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+        from sglang.srt.model_loader.loader import DefaultModelLoader, get_model_loader
+
+        model = SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_draft_model=False,
+            quantization="fp8",
+            hf_config=SimpleNamespace(
+                architectures=["Glm5ForCausalLM"],
+                quantization_config={"weight_block_size": [128, 128]},
+            ),
+        )
         with envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override("o_proj"):
-            for where in ("daemon", "client"):
-                with (
-                    self.subTest(where=where),
-                    self.assertRaisesRegex(
-                        UnsupportedQuantForIPCError, "SGLANG_OPT_GLM53_KDA_PTPC"
-                    ),
-                ):
-                    check_ipc_quant_support(
-                        "fp8", {"weight_block_size": [128, 128]}, where=where
-                    )
+            loader = get_model_loader(
+                LoadConfig(load_format=LoadFormat.IPC_CACHE), model
+            )
+            self.assertIs(type(loader), DefaultModelLoader)
+            self.assertEqual(loader.load_config.load_format, LoadFormat.AUTO)
 
 
 if __name__ == "__main__":

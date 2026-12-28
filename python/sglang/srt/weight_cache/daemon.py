@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Weight Cache Daemon - one persistent process per rank.
 
-Each daemon loads its shard from disk and publishes a validated snapshot or
-named tensors. Engines with a matching LoadSpec connect over a Unix socket.
+Eligible ranks publish a validated CUDA VMM snapshot over a Unix socket.
+Otherwise each daemon reports a cache miss without loading weights.
 
 Usage:
     # Single-node: launch all TP rank daemons with a single command:
     python -m sglang.srt.weight_cache.daemon \
         --model-path /path/to/model --tp-size 4 \
-        --load-format auto --dtype auto --quantization fp8
+        --load-format auto --dtype bfloat16
 
     # Multi-node: run on each node with --nnodes and --node-rank:
     # Node 0:
@@ -50,9 +50,8 @@ from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     SpawnRanks,
-    get_exec,
+    get_model,
     get_parallel,
-    get_spec,
     publish,
     spawn_world_rank,
 )
@@ -61,23 +60,15 @@ from .coordinator import RankMessage, sync_ranks
 from .protocol import (
     PROTOCOL_VERSION,
     ProtocolVersionError,
-    check_ipc_quant_support,
     check_protocol_version,
     compute_global_rank,
     compute_local_gpu_id,
     get_ready_path,
     get_socket_path,
-    load_spec_mismatches,
     recv_msg,
-    resolve_cache_quantization,
     send_msg,
-    weight_cache_incompatibility,
 )
-from .transport import (
-    TORCH_IPC_BACKEND,
-    check_hip_vmm_support,
-    resolve_daemon_transport,
-)
+from .transport import VMM_FD_BACKEND
 from .utils import cleanup_stale_daemon_files, load_format_identity
 
 logger = logging.getLogger(__name__)
@@ -86,12 +77,10 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.server_args import ServerArgs
 
-    from .daemon_publisher import DaemonPublisher
+    from .schema import LoadSpec
+    from .sources.local_daemon import LocalDaemonPublisher
 
-# Per-connection timeout for the serial serve loop. A client exchange is tiny
-# (a config dict + IPC handle metadata), so this generous bound never trips a
-# healthy client, yet guarantees one hung/dead peer can't stall the other
-# engine ranks indefinitely.
+# One stalled client must not block the serial serve loop indefinitely.
 CLIENT_CONNECTION_TIMEOUT = 30.0
 
 
@@ -182,29 +171,8 @@ class WeightCacheDaemonArgs:
         )
 
 
-def _builds_host_ple_table(model_config: "ModelConfig") -> bool:
-    """Whether the engine would build Qwen4-Exp's PLE table in host memory.
-
-    The weight cache does not carry it. A config without PLE layers builds none.
-    Only the class the model resolves to counts: one built on the native Qwen4-Exp
-    implementation builds the table, under whatever name it is registered; an
-    external class registered under the Qwen4-Exp name does not.
-    """
-    if not get_exec().offload.ple_offload_embedding or not getattr(
-        model_config.hf_text_config, "ple_layer_ids", None
-    ):
-        return False
-    from sglang.srt.model_loader.utils import get_model_architecture
-    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
-
-    model_cls, _ = get_model_architecture(model_config)
-    return issubclass(model_cls, Qwen4ExpForConditionalGeneration)
-
-
 class WeightCacheDaemon:
     """Serve one rank of an immutable weight publication until shutdown."""
-
-    publication_id: Optional[str] = None
 
     def __init__(
         self,
@@ -226,18 +194,22 @@ class WeightCacheDaemon:
         self.pp_size = cfg.pp_size
         self.pp_rank = pp_rank
         self.moe_a2a_backend = cfg.moe_a2a_backend
-        self.deepep_mode = cfg.deepep_mode
-        self.load_format = cfg.load_format
-        self.model_loader_extra_config = cfg.model_loader_extra_config
+        self.load_config = LoadConfig(
+            load_format=cfg.load_format,
+            fallback_load_format=cfg.load_format,
+            weight_cache_transport=cfg.weight_cache_transport,
+            model_loader_extra_config=cfg.model_loader_extra_config,
+            tp_rank=tp_rank,
+        )
         self.dist_init_method = dist_init_method
-        self.transport_name = resolve_daemon_transport(cfg.weight_cache_transport)
 
         device_uuid = current_platform.get_device_uuid(gpu_id)
         self.socket_path = get_socket_path(device_uuid)
         self.ready_path = get_ready_path(device_uuid)
 
         self.config: Optional[Dict[str, Any]] = None  # this rank's LoadSpec, as a dict
-        self.publisher: Optional[DaemonPublisher] = None
+        self.publisher: Optional[LocalDaemonPublisher] = None
+        self.publication_id: Optional[str] = None
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -306,57 +278,35 @@ class WeightCacheDaemon:
             f"world_size={self.tp_size * self.pp_size})"
         )
 
-    def load(self):
-        """Publish this rank's weights after the owners agree on the load."""
-        # A raw loader can run its own collectives. Only the local export is
-        # safe to catch and report to the other owners.
-        spec, memory_before_load, snapshot_loader = self._load_weights()
-        if snapshot_loader is not None:
-            manifest = snapshot_loader.publish_snapshot()
-            self.publication_id = manifest.version
-            logger.info(
-                "Published VMM snapshot %s (%d storages)",
-                manifest.version,
-                len(manifest.storages),
-            )
-            return
+    def load(self) -> None:
+        """Agree on a snapshot or an empty publication before loading weights."""
+        model_config = self._initialize_runtime()
         try:
-            self.publisher.publish(
-                spec=spec, gpu_id=self.gpu_id, memory_before_load=memory_before_load
-            )
-            message = RankMessage(
-                agree=msgspec.msgpack.encode(
-                    (spec.digest(include_rank=False), self.publisher.backend_name)
-                ),
-                payload=os.urandom(16) if self.pp_rank == self.tp_rank == 0 else b"",
-            )
+            spec = self._snapshot_spec(model_config)
+            agree = b""
+            if spec is not None:
+                from .sources.local_daemon import LocalDaemonPublisher
+
+                # Probe FD export before any owner enters the checkpoint loader.
+                self.publisher = LocalDaemonPublisher.for_device(self.gpu_id)
+                agree = msgspec.msgpack.encode(
+                    (
+                        spec.digest(include_rank=False),
+                        load_format_identity(self.load_config.load_format),
+                    )
+                )
         except Exception as exc:
-            logger.exception("Weight cache export failed")
-            message = RankMessage(error=repr(exc))
-        # A fresh leader nonce distinguishes successive exports of one spec.
-        self.publication_id = self._sync_publication(message)[0].payload.hex()
+            self._sync_publication(RankMessage(error=repr(exc)))
+            raise
+        self._sync_publication(RankMessage(agree=agree))
+        if spec is None:
+            logger.info("No eligible VMM snapshot, serving a cache miss")
+            return
+
+        self.config = msgspec.to_builtins(spec)
+        self._load_snapshot(model_config, spec)
 
     def _initialize_runtime(self) -> "ModelConfig":
-        # Zero-copy IPC weight sharing requires a platform whose tensors can be
-        # exported through multiprocessing reduction: CUDA-alike platforms
-        # (CUDA / ROCm) via _share_cuda_, and NPU via native torch_npu reduction.
-        # Fail loud here instead of dying deep inside the export with an opaque
-        # error on anything else.
-        if not current_platform.is_cuda_alike() and not current_platform.is_npu():
-            raise RuntimeError(
-                f"[WeightCacheDaemon] the weight cache daemon requires an "
-                f"IPC-capable platform (CUDA, ROCm, or NPU/Ascend) for zero-copy "
-                f"weight sharing, but the active platform device type is "
-                f"{current_platform.device_type!r}. Disable the weight cache "
-                f"(--weight-cache-mode off)."
-            )
-        # expandable_segments makes torch's caching allocator hand out memory
-        # that cannot be exported via _share_cuda_, so the IPC export below would
-        # die mid-way with an opaque CUDA error. Fail fast with an actionable
-        # message before touching the device. vmm_fd copies the weights into
-        # allocations of its own, so it works with either allocator setting.
-        if self.transport_name == TORCH_IPC_BACKEND:
-            self._assert_ipc_compatible_allocator()
         current_platform.set_device(current_platform.get_device(self.gpu_id))
 
         # Reduce thread contention during multi-process loading
@@ -391,93 +341,46 @@ class WeightCacheDaemon:
 
         model_config = ModelConfig.from_server_args(server_args)
 
-        quant_method, quant_config = resolve_cache_quantization(model_config)
-
-        # Refuse unsupported quant methods before creating distributed groups
-        # or touching model weights.
-        check_ipc_quant_support(
-            quant_method,
-            quant_config,
-            where="daemon",
-            model_config=model_config,
-            device=current_platform.get_device(self.gpu_id),
-        )
-        check_hip_vmm_support(self.transport_name, quant_method)
-        # Refuse incompatible launch modes before creating distributed groups.
-        if reason := weight_cache_incompatibility(
-            speculative_algorithm=get_spec().speculative_algorithm,
-            elastic_ep_backend=get_exec().moe.elastic_ep_backend,
-            enable_eplb=bool(get_exec().moe.enable_eplb),
-        ):
-            raise ValueError(reason)
-
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
         self._init_distributed(server_args, model_config)
-        self._initialize_eplb_expert_location_metadata(model_config)
         return model_config
 
-    def _load_weights(self):
-        model_config = self._initialize_runtime()
+    def _snapshot_spec(self, model_config: "ModelConfig") -> Optional["LoadSpec"]:
+        from .config import (
+            build_load_spec,
+            can_try_local_snapshot,
+            path_checkpoint_id,
+            vmm_snapshot_support,
+        )
 
-        from sglang.srt.configs.device_config import DeviceConfig
+        if get_model().modelopt_quant or not can_try_local_snapshot(
+            self.load_config, model_config
+        ):
+            return None
+
         from sglang.srt.model_executor.model_runner_components.load_model_utils import (
             prepare_model_config_for_construction,
         )
-        from sglang.srt.model_loader.loader import (
-            get_model_loader,
-            resolve_model_shared_experts,
+
+        prepare_model_config_for_construction(
+            model_config, is_draft_worker=False, device=current_platform.device_type
         )
-        from sglang.srt.runtime_context import get_model
+        spec = build_load_spec(
+            model_config,
+            checkpoint_id=path_checkpoint_id(),
+            device=torch.device(current_platform.device_type, self.gpu_id),
+        )
+        return spec if vmm_snapshot_support(spec) is None else None
 
-        from .config import build_load_spec, path_checkpoint_id
-        from .daemon_publisher import LocalDaemonPublisher, create_daemon_publisher
+    def _load_snapshot(self, model_config: "ModelConfig", spec: "LoadSpec") -> None:
+        from sglang.srt.configs.device_config import DeviceConfig
+        from sglang.srt.model_loader.loader import resolve_model_shared_experts
 
-        # Loading can mutate the HF quantization config after fingerprinting.
-        try:
-            prepare_model_config_for_construction(
-                model_config, is_draft_worker=False, device=current_platform.device_type
-            )
-            if _builds_host_ple_table(model_config):
-                raise ValueError(
-                    "--ple-offload-embedding keeps the PLE table in host memory, "
-                    "which the weight cache does not carry"
-                )
-            spec = build_load_spec(
-                model_config,
-                checkpoint_id=path_checkpoint_id(),
-                device=torch.device(current_platform.device_type, self.gpu_id),
-            )
-            publisher = create_daemon_publisher(
-                transport_name=self.transport_name,
-                device_id=self.gpu_id,
-                spec=spec,
-                load_format=self.load_format,
-            )
-            is_snapshot = isinstance(publisher, LocalDaemonPublisher)
-            # Two formats can select the same files but use different collectives.
-            settings = (
-                publisher.backend_name,
-                is_snapshot,
-                spec.digest(include_rank=False),
-                load_format_identity(self.load_format),
-            )
-            message = RankMessage(agree=msgspec.msgpack.encode(settings))
-        except Exception as exc:
-            self._sync_publication(RankMessage(error=repr(exc)))
-            raise
-        self._sync_publication(message)
-        self.publisher = publisher
-        self.config = msgspec.to_builtins(spec)
+        from .snapshot_loader import SnapshotLoader
 
         current_platform.empty_cache()
-        memory_before_load = torch.cuda.memory_reserved(self.gpu_id)
-
-        load_config = LoadConfig(
-            load_format=self.load_format,
-            model_loader_extra_config=self.model_loader_extra_config,
-            tp_rank=self.tp_rank,
-        )
+        load_config = self.load_config
 
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
@@ -487,22 +390,9 @@ class WeightCacheDaemon:
 
         # No runner selects this model's values: bind its layout for the build.
         shared_experts = resolve_model_shared_experts(model_config, load_config)
-        if is_snapshot:
-            from .snapshot_loader import SnapshotLoader
-
-            loader = SnapshotLoader(
-                dataclasses.replace(
-                    load_config, fallback_load_format=load_config.load_format
-                ),
-                publisher=publisher,
-                spec=spec,
-            )
-        else:
-            loader = get_model_loader(
-                load_config=load_config, model_config=model_config
-            )
+        loader = SnapshotLoader(load_config, publisher=self.publisher, spec=spec)
         with get_model().override(shared_experts=shared_experts):
-            publisher.model = loader.load_model(
+            self.publisher.model = loader.load_model(
                 model_config=model_config,
                 device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
             )
@@ -513,16 +403,22 @@ class WeightCacheDaemon:
             f"Model loaded from disk in {elapsed:.2f}s"
         )
 
-        return spec, memory_before_load, loader if is_snapshot else None
+        manifest = loader.publish_snapshot()
+        self.publication_id = manifest.version
+        logger.info(
+            "Published VMM snapshot %s (%d storages)",
+            manifest.version,
+            len(manifest.storages),
+        )
 
-    def _sync_publication(self, message: RankMessage) -> list[RankMessage]:
+    def _sync_publication(self, message: RankMessage) -> None:
         timeout = resolving_view(self.server_args).weight_cache_timeout
         if timeout <= 0:
             # Gloo reads timedelta(0) as its wait-forever sentinel.
             raise ValueError(f"--weight-cache-timeout must be positive, got {timeout}")
         group = get_parallel().world_group if dist.is_initialized() else None
         try:
-            return sync_ranks(
+            sync_ranks(
                 group=group,
                 message=message,
                 timeout=datetime.timedelta(seconds=timeout),
@@ -535,48 +431,6 @@ class WeightCacheDaemon:
             )
             # Process-group teardown can block after a failed collective.
             os._exit(1)
-
-    @staticmethod
-    def _assert_ipc_compatible_allocator() -> None:
-        """Reject allocator configs incompatible with CUDA IPC export.
-
-        The expandable-segments allocator returns memory that cannot be shared
-        through torch's _share_cuda_ handle, which would make the export fail
-        partway with an opaque error. Detect it up front and fail loud.
-        """
-        for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
-            conf = os.environ.get(var, "")
-            for field in conf.split(","):
-                key, _, value = field.partition(":")
-                if (
-                    key.strip() == "expandable_segments"
-                    and value.strip().lower() == "true"
-                ):
-                    raise RuntimeError(
-                        f"[WeightCacheDaemon] {var} sets expandable_segments:True, "
-                        f"which is incompatible with CUDA IPC weight sharing: the "
-                        f"expandable-segments allocator hands out memory that cannot "
-                        f"be exported via _share_cuda_, so the IPC handle export "
-                        f"would fail mid-way. Unset expandable_segments for the "
-                        f"weight cache daemon process (it can stay enabled for the "
-                        f"engine itself), or use --weight-cache-transport vmm_fd."
-                    )
-
-    def _initialize_eplb_expert_location_metadata(self, model_config) -> None:
-        """Build the same initial physical expert layout as the engine
-        (ModelRunner.maybe_init_expert_location_metadata), with or without EPLB:
-        a static --init-expert-location map places the experts in both."""
-        from sglang.srt.eplb.expert_location import (
-            compute_initial_expert_location_metadata,
-            set_global_expert_location_metadata,
-        )
-
-        set_global_expert_location_metadata(
-            compute_initial_expert_location_metadata(
-                model_config=model_config,
-                moe_ep_rank=get_parallel().moe_ep_rank,
-            )
-        )
 
     def release_nccl_communicators(self) -> None:
         """Destroy the NCCL communicators that only loading used
@@ -591,7 +445,7 @@ class WeightCacheDaemon:
             )
 
     def serve(self):
-        """Block and serve IPC handles over Unix socket."""
+        """Serve snapshot metadata and file descriptors over a Unix socket."""
         # Do NOT unlink an existing socket here: stale-file cleanup is the launch
         # path's job (cleanup_stale_daemon_files refuses to remove a socket whose
         # .ready still points at a live PID). A leftover live socket makes bind()
@@ -657,11 +511,8 @@ class WeightCacheDaemon:
 
     def _handle_connection(self, conn: socket.socket):
         """Handle a single client connection."""
-        from .daemon_publisher import LocalDaemonPublisher
-
         req = recv_msg(conn)
         publisher = self.publisher
-        is_snapshot = isinstance(publisher, LocalDaemonPublisher)
 
         try:
             if req.get("type") == "handshake":
@@ -671,14 +522,15 @@ class WeightCacheDaemon:
                     {
                         "status": "ok",
                         "protocol_version": PROTOCOL_VERSION,
-                        "transport_backend": publisher.backend_name,
+                        "transport_backend": VMM_FD_BACKEND
+                        if publisher is not None
+                        else None,
                         "publication_id": self.publication_id,
                     },
                 )
                 req = recv_msg(conn)
 
-            if req.get("type") in ("fetch_state", "fetch_snapshot"):
-                # Reject legacy clients before they reach config or IPC handling.
+            if req.get("type") == "fetch_snapshot":
                 check_protocol_version(req.get("protocol_version"))
         except ProtocolVersionError as e:
             send_msg(
@@ -692,21 +544,19 @@ class WeightCacheDaemon:
             return
 
         if req.get("type") == "query_config":
-            # Configuration probes need no payload. A reader may opt into
-            # receiving the manifest with this reply, before rank agreement.
             reply = {
                 "status": "ok",
                 "config": self.config,
                 "publication_id": self.publication_id,
-                "snapshot": is_snapshot,
+                "snapshot": publisher is not None,
             }
-            if is_snapshot and req.get("accept_snapshot"):
+            if publisher is not None and req.get("accept_snapshot"):
                 reply.update(manifest=publisher.encoded_manifest, pid=os.getpid())
             send_msg(conn, reply)
 
         elif req.get("type") == "fetch_snapshot":
             if (
-                not is_snapshot
+                publisher is None
                 or req.get("version") != self.publication_id
                 or req.get("spec_digest") != publisher.spec_digest
             ):
@@ -714,43 +564,6 @@ class WeightCacheDaemon:
                 return
             send_msg(conn, {"status": "ok", "version": self.publication_id})
             publisher.send_snapshot(conn)
-
-        elif req.get("type") == "fetch_state":
-            # Client requests full state with IPC handles
-            # (daemon, engine) value of every field that differs.
-            mismatches = load_spec_mismatches(self.config, req["config"])
-            if mismatches:
-                logger.warning(
-                    f"[WeightCacheDaemon gpu={self.gpu_id}] "
-                    f"Config mismatch: {mismatches}"
-                )
-                send_msg(conn, {"status": "mismatch", "daemon_config": self.config})
-                return
-
-            if is_snapshot:
-                if not req.get("accept_snapshot"):
-                    send_msg(
-                        conn,
-                        {
-                            "status": "error",
-                            "message": "Upgrade the client to load VMM snapshots",
-                        },
-                    )
-                    return
-                send_msg(
-                    conn,
-                    {
-                        "status": "ok",
-                        "config": self.config,
-                        "transport_backend": publisher.backend_name,
-                        "manifest": publisher.encoded_manifest,
-                        "pid": os.getpid(),
-                        "publication_id": self.publication_id,
-                    },
-                )
-                return
-
-            publisher.send_state(conn, config=self.config)
 
         elif req.get("type") == "ping":
             send_msg(conn, {"status": "ok"})
