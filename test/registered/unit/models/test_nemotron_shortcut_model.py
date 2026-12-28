@@ -646,6 +646,43 @@ class TestMistralLarge5Contracts(CustomTestCase):
                 method = Mistral5Mxfp4MoEMethod("experts")
                 self.assertTrue(_fuses_routed_scaling_factor_in_topk(method, backend))
 
+    def test_mtp_draft_defaults_to_marlin_when_target_is_marlin(self):
+        """Mistral 5 MTP defaults the draft MoE backend to marlin when the target uses marlin."""
+        from sglang.srt.arg_groups.nemotron_shortcut_hook import _mtp_defaults
+
+        text_config = SimpleNamespace(
+            mtp_fp8_kv_cache=False, num_nextn_predict_layers=3
+        )
+        base_cfg = dict(
+            model_path="/model",
+            speculative_draft_model_path=None,
+            speculative_draft_kv_cache_dtype=None,
+            speculative_moe_runner_backend=None,
+            speculative_num_steps=None,
+            speculative_eagle_topk=None,
+            speculative_num_draft_tokens=None,
+        )
+        for is_mistral, target_backend, expected in (
+            (True, "marlin", "marlin"),
+            (True, "flashinfer_cutedsl", "flashinfer_cutedsl"),
+            (False, "marlin", "triton"),
+        ):
+            with self.subTest(is_mistral=is_mistral, target_backend=target_backend):
+                defaults = _mtp_defaults(
+                    SimpleNamespace(**base_cfg),
+                    text_config,
+                    is_mistral_large_5=is_mistral,
+                    moe_runner_backend=target_backend,
+                )
+                self.assertEqual(defaults["speculative_moe_runner_backend"], expected)
+        explicit = _mtp_defaults(
+            SimpleNamespace(**{**base_cfg, "speculative_moe_runner_backend": "triton"}),
+            text_config,
+            is_mistral_large_5=True,
+            moe_runner_backend="marlin",
+        )
+        self.assertNotIn("speculative_moe_runner_backend", explicit)
+
 
 if __name__ == "__main__":
     unittest.main()
