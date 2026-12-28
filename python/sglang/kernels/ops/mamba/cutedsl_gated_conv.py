@@ -378,6 +378,8 @@ def _prefill_host(
 
 
 _sm_count_cache: dict = {}
+# Token chunks the auto pick chooses from, smallest first.
+_AUTO_CHUNKS = (16, 32, 64, 128)
 
 
 def _pick_chunk(total_tokens, dim, block_d, device):
@@ -389,10 +391,10 @@ def _pick_chunk(total_tokens, dim, block_d, device):
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         _sm_count_cache[device] = sms
     d_tiles = (dim + block_d - 1) // block_d
-    for chunk in (128, 64, 32):
+    for chunk in reversed(_AUTO_CHUNKS[1:]):
         if d_tiles * ((total_tokens + chunk - 1) // chunk) >= 3 * sms:
             return chunk
-    return 16
+    return _AUTO_CHUNKS[0]
 
 
 def _vec_width(dim, dtype):
@@ -420,6 +422,50 @@ def _token_dynamic(t, align):
     return from_dlpack(
         t.detach(), assumed_align=align, enable_tvm_ffi=True
     ).mark_compact_shape_dynamic(mode=0, stride_order=tuple(range(t.dim())))
+
+
+def _compile_prefill(
+    key,
+    chunk,
+    proj,
+    weight,
+    bias_t,
+    out,
+    conv_state,
+    query_start_loc,
+    slot_idx,
+    has_initial_state,
+    n_chunks,
+    B,
+    dim,
+    slots,
+    K,
+    vec,
+    block_d,
+    unroll,
+):
+    return _compiled(
+        key,
+        _prefill_host,
+        _token_dynamic(proj, _PROJ_ALIGN),
+        from_dlpack(weight.detach(), enable_tvm_ffi=True),
+        from_dlpack(bias_t.detach(), enable_tvm_ffi=True),
+        _token_dynamic(out, _PROJ_ALIGN),
+        from_dlpack(conv_state.detach(), enable_tvm_ffi=True),
+        _token_dynamic(query_start_loc, query_start_loc.element_size()),
+        _token_dynamic(slot_idx, slot_idx.element_size()),
+        _token_dynamic(has_initial_state, has_initial_state.element_size()),
+        n_chunks,
+        B,
+        dim,
+        slots,
+        K,
+        chunk,
+        vec,
+        block_d // vec,
+        unroll,
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+    )
 
 
 def gated_causal_conv1d_prefill(
@@ -476,16 +522,15 @@ def gated_causal_conv1d_prefill(
     if block_d % vec:
         raise ValueError(f"block_d={block_d} is not a multiple of {vec} channels")
     max_len = T if max_seq_len is None else max_seq_len
-    if chunk is None:
+    auto_chunk = chunk is None
+    if auto_chunk:
         chunk = max(
             _pick_chunk(total_tokens=T, dim=dim, block_d=block_d, device=proj.device),
             min_chunk,
         )
     n_chunks = (max_len + chunk - 1) // chunk
     bias_t = bias if bias is not None else _zero_bias(dim, proj.device, proj.dtype)
-    key = (
-        "prefill",
-        chunk,
+    layout = (
         block_d,
         unroll,
         proj.dtype,
@@ -496,30 +541,39 @@ def gated_causal_conv1d_prefill(
         _layout_key(bias_t),
         _layout_key(conv_state),
     )
+    key = ("prefill", chunk) + layout
     kernel = _compiled_kernels.get(key)
     if kernel is None:
-        kernel = _compiled(
-            key,
-            _prefill_host,
-            _token_dynamic(proj, _PROJ_ALIGN),
-            from_dlpack(weight.detach(), enable_tvm_ffi=True),
-            from_dlpack(bias_t.detach(), enable_tvm_ffi=True),
-            _token_dynamic(out, _PROJ_ALIGN),
-            from_dlpack(conv_state.detach(), enable_tvm_ffi=True),
-            _token_dynamic(query_start_loc, query_start_loc.element_size()),
-            _token_dynamic(slot_idx, slot_idx.element_size()),
-            _token_dynamic(has_initial_state, has_initial_state.element_size()),
-            n_chunks,
-            B,
-            dim,
-            slots,
-            K,
-            chunk,
-            vec,
-            block_d // vec,
-            unroll,
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        # The auto chunk follows the token count, so compile every auto choice for this
+        # layout on the first call (the server warmup) instead of when a new prefill size
+        # first shows up while serving.
+        chunks = (
+            sorted({max(c, min_chunk) for c in _AUTO_CHUNKS}) if auto_chunk else [chunk]
         )
+        for c in chunks:
+            if ("prefill", c) + layout in _compiled_kernels:
+                continue
+            _compile_prefill(
+                ("prefill", c) + layout,
+                c,
+                proj,
+                weight,
+                bias_t,
+                out,
+                conv_state,
+                query_start_loc,
+                slot_idx,
+                has_initial_state,
+                n_chunks,
+                B,
+                dim,
+                slots,
+                K,
+                vec,
+                block_d,
+                unroll,
+            )
+        kernel = _compiled_kernels[key]
     kernel(
         proj,
         weight,

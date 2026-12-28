@@ -146,6 +146,21 @@ class TestCuteDslGatedConv(CustomTestCase):
                 self.assertTrue(torch.equal(out, out_base))
                 self.assertTrue(torch.equal(state, state_base))
 
+    def test_first_auto_call_compiles_every_auto_chunk(self):
+        """A new prefill size must not wait for the compiler while serving."""
+        from sglang.kernels.ops.mamba import cutedsl_gated_conv as m
+
+        proj, weight, _, _, qsl, slots = _make([37], torch.float16, 5, False)
+        # A slot count no other test uses gives a layout nothing compiled yet.
+        state = torch.zeros(SLOTS + 3, DIM, K - 1, device="cuda", dtype=torch.float16)
+        has_init = torch.zeros(1, device="cuda", dtype=torch.int32)
+        before = set(m._compiled_kernels)
+        m.gated_causal_conv1d_prefill(proj, state, weight, None, qsl, slots, has_init)
+        chunks = {
+            key[1] for key in set(m._compiled_kernels) - before if key[0] == "prefill"
+        }
+        self.assertEqual(chunks, {max(c, K - 1) for c in m._AUTO_CHUNKS})
+
     def test_pick_chunk_thresholds(self):
         """Measured on B300 (148 SMs) at LFM3-1.7B's conv width: >= 3 CTAs per SM."""
         from sglang.kernels.ops.mamba import cutedsl_gated_conv as m
