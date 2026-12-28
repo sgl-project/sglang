@@ -134,7 +134,6 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         super().__init__()
         self.server_args = server_args
         self._target_worker = target_worker
-        self._draft_worker = None
         self.model_runner = target_worker.model_runner
         self._init_draft(gpu_id, nccl_port)
         self._tp_sync = SpecTpSync(get_dp_tp_group())

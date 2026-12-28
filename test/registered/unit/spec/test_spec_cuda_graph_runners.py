@@ -41,7 +41,7 @@ from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
 
 def _bare(cls, **attrs):
     """A stand-in for a ``cls`` worker, whose constructor loads models: the
-    attributes its cuda_graph_runners() reads, with that method and the class's
+    attributes its cuda_graph_runners() reads, with that method and any
     draft_worker property evaluated on them. The spec makes a read of any other
     instance attribute fail."""
     worker = MagicMock(spec=cls, **attrs)
@@ -146,13 +146,12 @@ CASES = {
     ),
     "clover": (
         CloverWorker,
-        lambda: {"_draft_worker": None, "draft_graph": "clover draft"},
+        lambda: {"draft_graph": "clover draft"},
         ["clover draft"],
     ),
     "dspark_last_pp_stage": (
         DSparkWorkerV2,
         lambda: {
-            "_draft_worker": None,
             "_hosts_draft": True,
             "draft_model_runner": _model_runner(decode="draft decode"),
         },
@@ -160,10 +159,10 @@ CASES = {
     ),
     "dspark_non_last_pp_stage": (
         DSparkWorkerV2,
-        lambda: {"_draft_worker": None, "_hosts_draft": False},
+        lambda: {"_hosts_draft": False},
         [],
     ),
-    "dfly": (DFlyWorkerV2, lambda: {"_draft_worker": None}, []),
+    "dfly": (DFlyWorkerV2, lambda: {}, []),
     "ngram": (NGRAMWorker, lambda: {}, []),
     "uno": (
         UnoWorkerV2,
