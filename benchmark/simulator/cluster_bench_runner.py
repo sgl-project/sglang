@@ -179,6 +179,8 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
     def benchmark(
         self, benchmark_config: BenchmarkConfig, dataset: BaseDataset
     ) -> dict:
+        self.request_stats = []
+        self.raw_stats = {}
         requests = _prepare_workload_requests(
             dataset, id_prefix="cluster", role_label="Cluster"
         )
@@ -190,6 +192,7 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
         uses_load_feedback = (
             end_times is None
             and len(self.runners) > 1
+            and len(requests) > 1
             and self.router.policy not in (None, "round_robin")
         )
         rounds = self.routing_rounds if uses_load_feedback else 1
@@ -256,6 +259,10 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
     def flush_cache(self):
         for runner in self.runners:
             runner.flush_cache()
+
+    def clear_hicache_storage(self):
+        for runner in self.runners:
+            runner.clear_hicache_storage()
 
     def shutdown(self):
         if self._shutdown:

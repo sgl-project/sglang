@@ -260,15 +260,35 @@ def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
         assert p2_stats["cluster-0"]["final_device_hit_len"] == 0
         assert p2_stats["cluster-1"]["final_device_hit_len"] == 0
 
-        # 3. Idle replicas and empty workloads succeed, while missing metrics or
-        # missing request stats on an active replica fail the run even when a
-        # stale request.jsonl from an earlier pass exists on disk.
+        # 3. Idle replicas and empty workloads succeed (without redundant
+        # load-feedback rounds on 0/1-request inputs), while missing metrics or
+        # missing request stats on an active replica clear stale stats and fail
+        # even when a stale request.jsonl from an earlier pass exists on disk.
+        flushes = []
+        with monkeypatch.context() as m:
+            m.setattr(runner, "flush_cache", lambda: flushes.append(1))
+            assert (
+                runner.benchmark(bench_cfg, SimpleDataset(reqs=[next(iter(ds))]))[
+                    "completed"
+                ]
+                == 1
+            )
+            assert runner.benchmark(bench_cfg, SimpleDataset(reqs=[]))["completed"] == 0
+        assert flushes == []
+
+        cleared = []
+        with monkeypatch.context() as m:
+            for idx, sub in enumerate(runner.runners):
+                m.setattr(sub, "clear_hicache_storage", lambda i=idx: cleared.append(i))
+            runner.clear_hicache_storage()
+        assert cleared == [0, 1]
+
         runner.routing_rounds = 1
         runner.router = RecordedClusterRouter({"c0": 0})
         idle_metrics = runner.benchmark(bench_cfg, SimpleDataset(reqs=[next(iter(ds))]))
         assert idle_metrics["completed"] == 1
         assert idle_metrics["instances"][1] is None
-        assert runner.benchmark(bench_cfg, SimpleDataset(reqs=[]))["completed"] == 0
+        assert len(runner.get_request_stats()) == 1
 
         runner.router = RecordedClusterRouter({"c0": 0, "c1": 1, "c2": 0})
 
@@ -282,6 +302,7 @@ def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
                 match=r"failed replicas=\[1\], missing 1/3 request stats",
             ):
                 runner.benchmark(bench_cfg, ds)
+        assert runner.get_request_stats() == []
 
         with monkeypatch.context() as m:
             m.setattr(runner.runners[1], "get_request_stats", lambda: [])
