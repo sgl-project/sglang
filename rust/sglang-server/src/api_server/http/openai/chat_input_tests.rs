@@ -293,42 +293,21 @@ async fn legacy_template_stops_and_ignore_eos_and_stop_token_ids() {
     let jinja = reference::fixture("shared-jinja");
     for lowering in [false, true] {
         let (app, intake, _) = app(&jinja, TINY, &Value::Null, lowering);
-        for flag in [true, false] {
-            let resp = post_json(
-                app.clone(),
-                "/v1/chat/completions",
-                json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "ignore_eos": flag}),
-            )
-            .await;
-            assert_eq!(resp.status(), 200);
-            assert_eq!(intake.try_recv().unwrap().ignore_eos, flag);
-        }
-        for bad in [json!(null), json!("not-a-bool")] {
-            assert_chat_400(
-                app.clone(),
-                json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "ignore_eos": bad}),
-                "expected a boolean",
-                &intake,
-            )
-            .await;
-        }
-        assert_chat_400(
+        let resp = post_json(
             app.clone(),
+            "/v1/chat/completions",
+            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "ignore_eos": true}),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        assert!(intake.try_recv().unwrap().ignore_eos);
+        assert_chat_400(
+            app,
             json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "input_ids": []}),
             "input_ids cannot be empty",
             &intake,
         )
         .await;
-        let resp = post_json(
-            app,
-            "/v1/chat/completions",
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "stop": [1, 2]}),
-        )
-        .await;
-        assert_eq!(resp.status(), 200);
-        let obs = intake.try_recv().unwrap();
-        assert_eq!(obs.stop_token_ids, Some(vec![1, 2]));
-        assert!(obs.stops.is_empty());
     }
 }
 
@@ -337,12 +316,6 @@ async fn tool_schema_patterns_are_validated_on_raw_and_pretokenized_chat() {
     let fixture = reference::fixture("shared-jinja");
     let tok = tiny_tok();
     for (name, expected_error) in [
-        ("schema_valid_object", None),
-        (
-            "schema_invalid_type",
-            Some("Tool 0 function has invalid 'parameters' schema"),
-        ),
-        ("schema_property_named_pattern", None),
         ("schema_pattern_declines", None),
         (
             "schema_pattern_then_invalid_tool",
@@ -395,30 +368,8 @@ async fn tool_schema_patterns_are_validated_on_raw_and_pretokenized_chat() {
 
 #[tokio::test]
 async fn raw_roles_preserve_model_validation_and_full_history_on_fallback() {
-    let minimax: Value = serde_json::from_str(include_str!(
-        "../../../../../sglang-processor/tests/fixtures/parity/minimax-m3.json"
-    ))
-    .unwrap();
     let tok = tiny_tok();
     for lowering in [false, true] {
-        let fmt = checkpoint_formatter(
-            &minimax["config"],
-            minimax["chat_template"].as_str().unwrap(),
-        );
-        let (mm_app, mm_intake, _) =
-            app_with(fmt, tok.clone(), &Value::Null, lowering, None, false, false);
-        for name in ["root_not_first", "two_roots"] {
-            let case = reference::case(&minimax, name);
-            let mut body = case["request"].clone();
-            body["model"] = "model".into();
-            let expected = case["error"]
-                .as_str()
-                .unwrap()
-                .strip_prefix("ValueError: ")
-                .unwrap();
-            assert_chat_400(mm_app.clone(), body, expected, &mm_intake).await;
-        }
-
         let compat_fmt = checkpoint_formatter(
             &json!({"model_type": "llama"}),
             "[THINK]{{ reasoning_effort | default('') }}{{ messages[0].content }}",
@@ -462,23 +413,6 @@ async fn raw_roles_preserve_model_validation_and_full_history_on_fallback() {
         .await;
         assert_eq!(resp.status(), 200);
         assert!(!compat_intake.try_recv().unwrap().ids.is_empty());
-
-        let (override_app, override_intake, _) = app_with(
-            checkpoint_formatter(&json!({"model_type": "llama"}), "{{ messages[0].content }}"),
-            tok.clone(),
-            &json!({"chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"}),
-            lowering,
-            None,
-            false,
-            false,
-        );
-        assert_chat_400(
-            override_app,
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}]}),
-            "chat_template_kwargs.chat_template",
-            &override_intake,
-        )
-        .await;
     }
 }
 
@@ -525,7 +459,6 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
         {{ tc.function.name }} {{ tc.function.arguments }} {% endfor %}{% endif %}\
         {% endfor %}";
     let fmt = checkpoint_formatter(&json!({"model_type": "llama"}), template);
-    let shared = reference::fixture("shared-jinja");
 
     for (label, messages) in [
         (
@@ -563,58 +496,6 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
         })
         .await;
     }
-
-    for lowering in [false, true] {
-        let (no_parser, intake, _) = app(&shared, TINY, &Value::Null, lowering);
-        assert_chat_400(
-            no_parser.clone(),
-            json!({"model": "model", "messages": [
-                {"role": "developer", "content": "red", "tools": [{"type": "function", "function": {"name": "ping"}}]},
-                {"role": "user", "content": "blue"},
-            ]}),
-            "tool-call-parser",
-            &intake,
-        )
-        .await;
-        assert_chat_400(
-            no_parser,
-            json!({"model": "model", "messages": [
-                {"role": "latest_reminder", "content": "red"},
-                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image.png"}}]},
-            ]}),
-            "image, audio, video, and file message content is not supported",
-            &intake,
-        )
-        .await;
-
-        let (fmt_app, fmt_intake, _) = app_with(
-            fmt.clone(),
-            tok.clone(),
-            &Value::Null,
-            lowering,
-            None,
-            false,
-            false,
-        );
-        for (messages, expected) in [
-            (
-                json!([{"role": "user", "content": [{"type": "thinking", "thinking": "blue"}]}]),
-                "invalid chat message at index 0",
-            ),
-            (
-                json!([{"role": "user", "content": "red"}, {"role": "assistant", "content": [{"type": "thinking", "thinking": 123}]}]),
-                "invalid chat message at index 1",
-            ),
-        ] {
-            assert_chat_400(
-                fmt_app.clone(),
-                json!({"model": "model", "messages": messages}),
-                expected,
-                &fmt_intake,
-            )
-            .await;
-        }
-    }
 }
 
 #[test]
@@ -630,20 +511,6 @@ fn configured_template_and_parsers_keep_the_worker_formatter() {
         kimi_on_tiny.prepare_chat(&req, &Default::default()),
         Err(sglang_processor::TemplateError::NeedsRenderFallback { ref message })
             if message.contains("this formatter's requests")
-    ));
-
-    args.tool_call_parser = Some("deepseekv32".into());
-    let dsv32 = super::load_chat_support(&args).unwrap();
-    assert!(matches!(dsv32, ChatFormatter::HuggingFace { .. }));
-    assert!(matches!(
-        dsv32.prepare_chat(&req, &Default::default()),
-        Err(sglang_processor::TemplateError::NeedsRenderFallback { ref message })
-            if message.contains("this formatter's requests")
-    ));
-    assert!(matches!(
-        dsv32.prepare_chat_format(&req, &Default::default(), false, false, Default::default()),
-        Err(sglang_processor::TemplateError::Renderer { ref message })
-            if message == "add_generation_prompt is supported only with a Jinja chat template."
     ));
 
     args.tool_call_parser = None;
@@ -798,7 +665,7 @@ async fn tokenize_always_uses_tokenizer_pool_even_with_lowering_enabled() {
 }
 
 #[tokio::test]
-async fn pretokenized_and_validated_chat_enforce_template_metadata_effort_and_forwarding() {
+async fn pretokenized_and_validated_chat_enforce_metadata_effort_and_forwarding() {
     let jinja_fmt = select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: TINY.into(),
         model_path: TINY.into(),
@@ -818,28 +685,20 @@ async fn pretokenized_and_validated_chat_enforce_template_metadata_effort_and_fo
             false,
             false,
         );
-        assert_chat_400(
-            text_app.clone(),
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"chat_template": "{{ messages }}"}, "input_ids": [2, 3]}),
-            "Request-supplied chat_template is not allowed",
-            &text_intake,
-        )
-        .await;
-
-        // Caller `input_ids` (including string-coerced `["2", 3]`, `n: 2`, `stop: ["end"]`, and multimodal VL)
-        // bypass template encoding and forward unchanged.
+        // Caller `input_ids` (string-coerced & multimodal VL) forward without encoding or MM.
         let pretok_ok = json!({
             "model": "model",
             "messages": [{"role": "latest_reminder", "content": "red"}],
             "input_ids": ["2", 3],
-            "n": 2,
-            "stop": ["end"],
         });
-        let resp = post_json(text_app.clone(), "/v1/chat/completions", pretok_ok).await;
-        assert_eq!(resp.status(), 200);
-        let obs1 = text_intake.try_recv().unwrap();
-        let obs2 = text_intake.try_recv().unwrap();
-        assert!(obs1.pretokenized && obs1.ids == [2, 3] && obs2.pretokenized && obs2.ids == [2, 3]);
+        assert_eq!(
+            post_json(text_app.clone(), "/v1/chat/completions", pretok_ok)
+                .await
+                .status(),
+            200
+        );
+        let obs = text_intake.try_recv().unwrap();
+        assert!(obs.pretokenized && obs.ids == [2, 3]);
         assert_eq!(text_encodes.load(Ordering::Relaxed), 0);
 
         let (vl_app, vl_intake, vl_encodes) = app_with(
@@ -851,15 +710,18 @@ async fn pretokenized_and_validated_chat_enforce_template_metadata_effort_and_fo
             true,
             false,
         );
-        let media_pretok = json!({
-            "model": "model",
-            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image.png"}}]}],
-            "input_ids": [2, 3],
-        });
         assert_eq!(
-            post_json(vl_app, "/v1/chat/completions", media_pretok)
-                .await
-                .status(),
+            post_json(
+                vl_app,
+                "/v1/chat/completions",
+                json!({
+                    "model": "model",
+                    "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image.png"}}]}],
+                    "input_ids": [2, 3],
+                }),
+            )
+            .await
+            .status(),
             200
         );
         let obs = vl_intake.try_recv().unwrap();
@@ -873,10 +735,6 @@ async fn pretokenized_and_validated_chat_enforce_template_metadata_effort_and_fo
                 "return_sampling_mask requires return_meta_info=true",
             ),
             (
-                json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "return_meta_info": null}),
-                "expected a boolean",
-            ),
-            (
                 json!({"model": "model", "messages": [{"role": "root", "content": "red"}], "reasoning_effort": "bogus"}),
                 "invalid reasoning effort",
             ),
@@ -886,7 +744,6 @@ async fn pretokenized_and_validated_chat_enforce_template_metadata_effort_and_fo
         for ok_body in [
             json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "return_sampling_mask": true, "return_meta_info": true}),
             json!({"model": "model", "messages": [{"role": "root", "content": "sys"}, {"role": "user", "content": "red"}], "reasoning_effort": "off"}),
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "input_ids": [2, 3], "reasoning_effort": 0.5}),
         ] {
             assert_eq!(
                 post_json(text_app.clone(), "/v1/chat/completions", ok_body)

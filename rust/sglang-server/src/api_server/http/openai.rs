@@ -64,8 +64,7 @@ pub(crate) fn render_chat_prompt(
     defaults: &ChatTemplateKwargs,
 ) -> Result<RenderedChat, String> {
     let body = serde_json::to_value(request).map_err(|error| error.to_string())?;
-    template::render_chat(formatter, &body, request, defaults, false)
-        .map_err(|error| error.to_string())
+    template::render_chat(formatter, &body, request, defaults).map_err(|error| error.to_string())
 }
 
 /// Resolve the formatter for OpenAI chat completions. The tokenizer pool

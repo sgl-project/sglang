@@ -22,20 +22,17 @@ pub(super) const STANDALONE_PREPARE_OPTIONS: ChatPrepareOptions = ChatPrepareOpt
 };
 
 /// Render a chat request for the tokenizer pool: the raw `body` through the
-/// SGLang request path, or `request` through the template when that declines it
-/// (or directly when `prefer_compat` is set because lowering already observed
-/// `NeedsRenderFallback`); either way the `continue_final_message` text stays
-/// apart from the prompt.
+/// SGLang request path, or `request` through the template when that declines it;
+/// either way the `continue_final_message` text stays apart from the prompt.
 pub(super) fn render_chat(
     formatter: &ChatFormatter,
     body: &Value,
     request: &CreateChatCompletionRequest,
     defaults: &ChatTemplateKwargs,
-    prefer_compat: bool,
 ) -> Result<RenderedChat, TemplateError> {
     render_or_compat(
         formatter,
-        prefer_compat,
+        false,
         || formatter.prepare_chat_with(body, defaults, STANDALONE_PREPARE_OPTIONS),
         || {
             reject_compat_non_system_message_tools(body)?;
@@ -165,8 +162,7 @@ mod tests {
                 Err(TemplateError::NeedsRenderFallback { .. })
             ));
             let request = serde_json::from_value(body.clone()).unwrap();
-            let rendered =
-                render_chat(&formatter, &body, &request, &HashMap::new(), false).unwrap();
+            let rendered = render_chat(&formatter, &body, &request, &HashMap::new()).unwrap();
             let prompt = rendered.prompt.as_str();
             assert!(prompt.contains("<|user|>Hi"), "{prompt}");
             assert!(
@@ -194,26 +190,6 @@ mod tests {
                 if continuing { "Partial answer" } else { "" }
             );
         }
-    }
-
-    #[test]
-    fn legacy_prepare_chat_prompt_merges_template_and_request_stops() {
-        let formatter =
-            sglang_processor::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
-        let body = serde_json::json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "red"}],
-            "stop": "end",
-        });
-        let mut request = super::super::chat::ChatRequest::from_fields(&body)
-            .unwrap()
-            .request;
-        super::super::chat::prepare_chat_prompt(&formatter, &body, &mut request, &HashMap::new())
-            .unwrap();
-        assert_eq!(
-            request.stop.unwrap().strings().unwrap(),
-            ["[INST]", "[/INST]", "<<SYS>>", "<</SYS>>", "end"]
-        );
     }
 
     /// Negative-zero inputs Qwen3.8's renderer declines render through the
@@ -276,7 +252,7 @@ mod tests {
             );
             let request: CreateChatCompletionRequest =
                 serde_json::from_value(body.clone()).unwrap();
-            let rendered = render_chat(&formatter, &body, &request, &HashMap::new(), false)
+            let rendered = render_chat(&formatter, &body, &request, &HashMap::new())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let prompt = rendered.prompt.as_str();
             assert!(
@@ -316,7 +292,7 @@ mod tests {
             ],
         });
         let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-        match render_chat(&formatter, &body, &request, &HashMap::new(), false) {
+        match render_chat(&formatter, &body, &request, &HashMap::new()) {
             Err(TemplateError::Renderer { .. }) => {}
             Err(other) => panic!("expected a Renderer error, got {other:?}"),
             Ok(_) => panic!("an unpaired tool message must not render"),

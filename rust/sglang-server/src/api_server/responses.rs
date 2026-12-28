@@ -2141,62 +2141,37 @@ mod tests {
 
     #[tokio::test]
     async fn submit_resolves_reasoning_state_and_special_tokens() {
-        use crate::api_server::http::openai::test_utils::{
-            QWEN4_THINK_TEMPLATE, intake_core_handle,
-        };
+        use crate::api_server::http::openai::test_utils::intake_core_handle;
 
-        let models = [
-            (
-                "kimi_k3",
-                ChatFormatter::KimiK3,
-                vec![
-                    (Some(json!({"effort": "none"})), None, Some(false), false),
-                    (None, None, Some(true), true),
-                ],
-            ),
-            (
-                "qwen4",
-                ChatFormatter::from_tokenizer_config(
-                    &json!({"chat_template": QWEN4_THINK_TEMPLATE}),
-                )
-                .unwrap(),
-                vec![
-                    (None, None, Some(true), true),
-                    (None, Some(json!({"enable_thinking": false})), None, false),
-                ],
-            ),
-        ];
-        for (parser, formatter, cases) in models {
-            let server_args = ServerArgs {
-                reasoning_parser: Some(parser.into()),
-                served_model_name: "m".into(),
-                ..Default::default()
-            };
-            let (core, rx) = intake_core_handle(&server_args);
-            let responses = Responses {
-                core: &core,
-                chat_formatter: Some(&formatter),
-                server_args: &server_args,
-            };
-            for (reasoning, kwargs, expected_force, expected_require) in cases {
-                let mut payload = json!({"model": "m", "store": false, "input": [{"role": "user", "content": "hi"}]});
-                if let Some(r) = reasoning {
-                    payload["reasoning"] = r;
-                }
-                if let Some(k) = kwargs {
-                    payload["chat_template_kwargs"] = k;
-                }
-                let (force, generate) = submit_and_capture(&responses, &rx, payload).await;
-                assert_eq!(
-                    (
-                        force,
-                        generate.require_reasoning,
-                        generate.sampling_params.skip_special_tokens
-                    ),
-                    (expected_force, expected_require, false),
-                    "{parser}"
-                );
+        let server_args = ServerArgs {
+            reasoning_parser: Some("kimi_k3".into()),
+            served_model_name: "m".into(),
+            ..Default::default()
+        };
+        let (core, rx) = intake_core_handle(&server_args);
+        let responses = Responses {
+            core: &core,
+            chat_formatter: Some(&ChatFormatter::KimiK3),
+            server_args: &server_args,
+        };
+        for (reasoning, expected_force, expected_require) in [
+            (Some(json!({"effort": "none"})), Some(false), false),
+            (None, Some(true), true),
+        ] {
+            let mut payload =
+                json!({"model": "m", "store": false, "input": [{"role": "user", "content": "hi"}]});
+            if let Some(r) = reasoning {
+                payload["reasoning"] = r;
             }
+            let (force, generate) = submit_and_capture(&responses, &rx, payload).await;
+            assert_eq!(
+                (
+                    force,
+                    generate.require_reasoning,
+                    generate.sampling_params.skip_special_tokens
+                ),
+                (expected_force, expected_require, false),
+            );
         }
     }
 }

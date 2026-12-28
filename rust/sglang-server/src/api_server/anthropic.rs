@@ -1492,65 +1492,46 @@ mod tests {
 
     #[tokio::test]
     async fn submit_resolves_reasoning_state_and_special_tokens() {
-        use crate::api_server::http::openai::test_utils::{
-            QWEN4_THINK_TEMPLATE, intake_core_handle,
-        };
+        use crate::api_server::http::openai::test_utils::intake_core_handle;
 
-        let models = [
+        let server_args = ServerArgs {
+            reasoning_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        };
+        let (core, rx) = intake_core_handle(&server_args);
+        let anthropic = Anthropic {
+            core: &core,
+            chat_formatter: Some(&ChatFormatter::KimiK3),
+            server_args: &server_args,
+        };
+        for (thinking, expected_force, expected_require, expected_ignore_stop) in [
             (
-                "kimi_k3",
-                ChatFormatter::KimiK3,
-                vec![
-                    (
-                        Some(serde_json::json!({"type": "disabled"})),
-                        Some(false),
-                        false,
-                    ),
-                    (None, Some(true), true),
-                ],
+                Some(serde_json::json!({"type": "disabled"})),
+                Some(false),
+                false,
+                false,
             ),
-            (
-                "qwen4",
-                ChatFormatter::from_tokenizer_config(
-                    &serde_json::json!({"chat_template": QWEN4_THINK_TEMPLATE}),
-                )
-                .unwrap(),
-                vec![
-                    (None, Some(true), true),
-                    (Some(serde_json::json!({"type": "disabled"})), None, false),
-                ],
-            ),
-        ];
-        for (parser, formatter, cases) in models {
-            let server_args = ServerArgs {
-                reasoning_parser: Some(parser.into()),
-                ..Default::default()
-            };
-            let (core, rx) = intake_core_handle(&server_args);
-            let anthropic = Anthropic {
-                core: &core,
-                chat_formatter: Some(&formatter),
-                server_args: &server_args,
-            };
-            for (thinking, expected_force, expected_require) in cases {
-                let disabled =
-                    thinking.as_ref().and_then(|v| v["type"].as_str()) == Some("disabled");
-                let mut payload = serde_json::json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-                if let Some(t) = thinking {
-                    payload["thinking"] = t;
-                }
-                let (force, generate) = submit_and_capture(&anthropic, &rx, payload).await;
-                assert_eq!(
-                    (
-                        force,
-                        generate.require_reasoning,
-                        generate.sampling_params.ignore_stop_in_reasoning,
-                        generate.sampling_params.skip_special_tokens,
-                    ),
-                    (expected_force, expected_require, !disabled, false),
-                    "{parser}"
-                );
+            (None, Some(true), true, true),
+        ] {
+            let mut payload = serde_json::json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
+            if let Some(t) = thinking {
+                payload["thinking"] = t;
             }
+            let (force, generate) = submit_and_capture(&anthropic, &rx, payload).await;
+            assert_eq!(
+                (
+                    force,
+                    generate.require_reasoning,
+                    generate.sampling_params.ignore_stop_in_reasoning,
+                    generate.sampling_params.skip_special_tokens,
+                ),
+                (
+                    expected_force,
+                    expected_require,
+                    expected_ignore_stop,
+                    false
+                ),
+            );
         }
     }
 

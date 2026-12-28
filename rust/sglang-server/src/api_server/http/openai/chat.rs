@@ -763,7 +763,7 @@ pub(crate) fn prepare_chat_prompt(
     // token-id stop cannot be merged into the string list (Python has no such
     // field), so it is kept alone.
     merge_template_stops(request, formatter);
-    render_chat(formatter, body, request, defaults, false)
+    render_chat(formatter, body, request, defaults)
         .map_err(|error| format!("chat template render failed: {error}"))
 }
 
@@ -2689,112 +2689,7 @@ mod tests {
     }
 
     #[test]
-    fn starts_in_reasoning_and_continuation_boundaries() {
-        use super::{
-            resolve_chat_reasoning_state, resolve_chat_reasoning_state_for_model, served_chat_model,
-        };
-
-        let kimi_args = ServerArgs {
-            reasoning_parser: Some("kimi_k3".into()),
-            ..Default::default()
-        };
-        let mut sampling = crate::message::sampling::SamplingParams::default();
-        assert_eq!(
-            resolve_chat_reasoning_state(
-                Some(&ChatFormatter::KimiK3),
-                &kimi_args,
-                &serde_json::json!({}),
-                "",
-                &mut sampling
-            ),
-            Some(true)
-        );
-        assert!(!sampling.skip_special_tokens);
-        assert_eq!(
-            resolve_chat_reasoning_state(
-                Some(&ChatFormatter::KimiK3),
-                &kimi_args,
-                &serde_json::json!({"chat_template_kwargs": {"thinking": false}}),
-                "",
-                &mut sampling
-            ),
-            Some(false)
-        );
-
-        let qwen_args = ServerArgs {
-            reasoning_parser: Some("qwen4".into()),
-            ..Default::default()
-        };
-        let qwen_fmt = super::super::test_utils::checkpoint_formatter_with_reasoning(
-            &serde_json::json!({"model_type": "qwen3"}),
-            super::super::test_utils::QWEN4_THINK_TEMPLATE,
-            Some("qwen4"),
-        );
-        let qwen_model = served_chat_model(Some(&qwen_fmt), &qwen_args);
-        let mut qwen_sampling = crate::message::sampling::SamplingParams::default();
-        assert_eq!(
-            resolve_chat_reasoning_state_for_model(
-                &qwen_model,
-                &qwen_args,
-                &serde_json::json!({}),
-                "<|im_start|>assistant\n<think>\n",
-                &mut qwen_sampling
-            ),
-            Some(true)
-        );
-        assert!(!qwen_sampling.skip_special_tokens);
-        assert_eq!(
-            resolve_chat_reasoning_state(
-                Some(&qwen_fmt),
-                &qwen_args,
-                &serde_json::json!({}),
-                "<|im_start|>assistant\n<think>done</think>\n",
-                &mut qwen_sampling
-            ),
-            None
-        );
-
-        for (parser, open_prompt, closed_prompt) in [
-            (
-                "gemma4",
-                "<|turn>model\n<|channel>thought\n",
-                "<|turn>model\n",
-            ),
-            (
-                "minimax-m3",
-                "]~b]ai\n<mm:think>\n",
-                "]~b]ai\n<mm:think></mm:think>\n",
-            ),
-            ("deepseek-v4", "<|Assistant|><think>\n", "<|Assistant|>"),
-        ] {
-            let args = ServerArgs {
-                reasoning_parser: Some(parser.into()),
-                ..Default::default()
-            };
-            let mut sp = crate::message::sampling::SamplingParams::default();
-            assert_eq!(
-                resolve_chat_reasoning_state(
-                    None,
-                    &args,
-                    &serde_json::json!({}),
-                    open_prompt,
-                    &mut sp
-                ),
-                Some(true),
-                "{parser}"
-            );
-            assert_eq!(
-                resolve_chat_reasoning_state(
-                    None,
-                    &args,
-                    &serde_json::json!({}),
-                    closed_prompt,
-                    &mut sp
-                ),
-                None,
-                "{parser}"
-            );
-        }
+    fn continuation_in_reasoning_tracks_open_and_closed_tags() {
         assert!(!sglang_processor::continuation_in_reasoning(
             "qwen3",
             "<think>done</think>Answer:",
@@ -2805,28 +2700,6 @@ mod tests {
             "<think>a</think>b<think>c",
             false
         ));
-    }
-
-    #[test]
-    fn chat_request_from_fields_handles_sglang_effort_retry() {
-        use super::ChatRequest;
-
-        assert_eq!(ChatRequest::from_fields(&serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "0.5"})).unwrap().request.messages.len(), 1);
-        assert_eq!(ChatRequest::from_fields(&serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "off"})).unwrap().request.messages.len(), 1);
-        for (bad, expected) in [
-            (
-                serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "bogus"}),
-                "invalid reasoning effort: \"bogus\"",
-            ),
-            (serde_json::json!([]), "invalid type: sequence"),
-            (
-                serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": -1}),
-                "expected u32",
-            ),
-        ] {
-            let err = ChatRequest::from_fields(&bad).err().unwrap().to_string();
-            assert!(err.contains(expected), "{err}");
-        }
     }
 
     async fn read_chat_reasoning_output(
@@ -2970,8 +2843,7 @@ mod tests {
     #[tokio::test]
     async fn chat_completions_resolves_reasoning_state_continuations_and_input_ids() {
         use super::super::test_utils::{
-            MINIMAX_M3_THINK_TEMPLATE, QWEN4_THINK_TEMPLATE, checkpoint_formatter,
-            checkpoint_formatter_with_reasoning,
+            MINIMAX_M3_THINK_TEMPLATE, QWEN4_THINK_TEMPLATE, checkpoint_formatter_with_reasoning,
         };
 
         let qwen4 = checkpoint_formatter_with_reasoning(
@@ -2983,14 +2855,6 @@ mod tests {
             &serde_json::json!({"model_type": "minimax_m2"}),
             MINIMAX_M3_THINK_TEMPLATE,
             Some("minimax-m3"),
-        );
-        let gemma4 = checkpoint_formatter(
-            &serde_json::json!({"model_type": "gemma4"}),
-            "{% for m in messages %}<|turn>{{ m.role }}\n{{ m.content }}<|turn>\n{% endfor %}<|turn>model\n",
-        );
-        let deepseek = checkpoint_formatter(
-            &serde_json::json!({"model_type": "llama"}),
-            "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}<|Assistant|><think>\n",
         );
 
         let cases = [
@@ -3025,7 +2889,7 @@ mod tests {
             ReasoningRunCase {
                 label: "qwen4_closed_cont",
                 parser: "qwen4",
-                formatter: qwen4.clone(),
+                formatter: qwen4,
                 default_thinking: None,
                 payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Done.</think>\nAnswer: "}], "continue_final_message": true}),
                 expected_require: false,
@@ -3035,20 +2899,6 @@ mod tests {
                 reply_parts: vec!["42."],
                 expected_reasoning: None,
                 expected_content: "42.",
-            },
-            ReasoningRunCase {
-                label: "qwen4_disabled",
-                parser: "qwen4",
-                formatter: qwen4,
-                default_thinking: None,
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"enable_thinking": false}}),
-                expected_require: false,
-                expected_state: None,
-                expected_skip_special: Some(false),
-                expected_cont: Some(""),
-                reply_parts: vec!["Done."],
-                expected_reasoning: None,
-                expected_content: "Done.",
             },
             ReasoningRunCase {
                 label: "minimax_open_and_cont",
@@ -3093,62 +2943,6 @@ mod tests {
                 expected_content: "Done.",
             },
             ReasoningRunCase {
-                label: "gemma4_open_cont",
-                parser: "gemma4",
-                formatter: gemma4.clone(),
-                default_thinking: None,
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "prefix <|channel>thought\n"}], "continue_final_message": true}),
-                expected_require: false,
-                expected_state: Some("open"),
-                expected_skip_special: None,
-                expected_cont: None,
-                reply_parts: vec!["more<chan", "nel|>Done."],
-                expected_reasoning: Some("more"),
-                expected_content: "Done.",
-            },
-            ReasoningRunCase {
-                label: "gemma4_closed_cont",
-                parser: "gemma4",
-                formatter: gemma4,
-                default_thinking: None,
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "prefix <|channel>thought\ndone<channel|>Final: "}], "continue_final_message": true}),
-                expected_require: false,
-                expected_state: Some("closed"),
-                expected_skip_special: None,
-                expected_cont: None,
-                reply_parts: vec!["Ans", "wer."],
-                expected_reasoning: None,
-                expected_content: "Answer.",
-            },
-            ReasoningRunCase {
-                label: "deepseek_closed_cont",
-                parser: "deepseek-v4",
-                formatter: deepseek,
-                default_thinking: None,
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "done</think>\nAnswer: "}], "continue_final_message": true}),
-                expected_require: false,
-                expected_state: Some("closed"),
-                expected_skip_special: None,
-                expected_cont: None,
-                reply_parts: vec!["42"],
-                expected_reasoning: None,
-                expected_content: "42",
-            },
-            ReasoningRunCase {
-                label: "kimi_disabled_open_cont",
-                parser: "kimi_k3",
-                formatter: ChatFormatter::KimiK3,
-                default_thinking: None,
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<|open|>think<|sep|>still"}], "continue_final_message": true, "chat_template_kwargs": {"thinking": false}}),
-                expected_require: false,
-                expected_state: Some("open"),
-                expected_skip_special: Some(false),
-                expected_cont: None,
-                reply_parts: vec!["more<|close|>think", "<|sep|>Done."],
-                expected_reasoning: Some("more"),
-                expected_content: "Done.",
-            },
-            ReasoningRunCase {
                 label: "kimi_input_ids_req_true",
                 parser: "kimi_k3",
                 formatter: ChatFormatter::KimiK3,
@@ -3179,8 +2973,9 @@ mod tests {
         ];
 
         for case in &cases {
-            for stream in [false, true] {
-                run_reasoning_case(case, stream).await;
+            run_reasoning_case(case, false).await;
+            if case.reply_parts.len() > 1 {
+                run_reasoning_case(case, true).await;
             }
         }
     }

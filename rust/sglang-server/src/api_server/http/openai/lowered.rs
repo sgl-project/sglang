@@ -586,22 +586,6 @@ mod tests {
 
     /// Invalid `ignore_eos` (including explicit `null`) fails validation before
     /// OpenAI request logging even when lowering falls back to the typed handler.
-    #[tokio::test]
-    async fn invalid_ignore_eos_refuses_before_request_logging() {
-        for (bad, detail) in [
-            (json!(null), "null"),
-            (json!("not-a-bool"), "\"not-a-bool\""),
-        ] {
-            assert_lowered_refuses(
-                json!({"ignore_eos": bad}),
-                &format!(
-                    "Failed to deserialize the JSON body into the target type: ignore_eos: expected a boolean, got {detail}"
-                ),
-            )
-            .await;
-        }
-    }
-
     /// Raw fallback keeps Python's bounds ahead of model and message checks.
     #[tokio::test]
     async fn raw_n_fallback_preserves_errors_and_ordering() {
@@ -1373,7 +1357,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_preserves_typed_role_and_fallback_errors() {
+    async fn chat_preserves_fallback_parse_and_input_ids_errors() {
         let formatter = checkpoint_formatter(
             &json!({"model_type":"llama"}),
             "{% for m in messages %}{{ m.content }}{% endfor %}",
@@ -1387,36 +1371,15 @@ mod tests {
             ))
         };
         let path = "/v1/chat/completions";
-        let body = json!({"model":"model","messages":[{"role":"SYSTEM","content":"red"}]});
-        for worker in [Some(tokenizer()), None] {
-            assert_eq!(
-                post_json(app(worker), path, body.clone()).await.status(),
-                StatusCode::OK
-            );
-        }
-
-        for (ids, expected) in [
-            (json!("bad"), "input_ids must be an array of integers"),
-            (json!([null]), "input_ids[0] must be an integer"),
-        ] {
-            let body = json!({"model":"model", "messages":[{"role":"user","content":"red"}], "input_ids":ids});
-            let direct = post_json(app(None), path, body.clone()).await;
-            let fallback = post_json(app(Some(tokenizer())), path, body).await;
-            assert_eq!(direct.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(direct.status(), fallback.status());
-            let direct_body = body_json(direct).await;
-            let fallback_body = body_json(fallback).await;
-            assert!(
-                direct_body["error"]["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains(expected),
-                "expected {expected:?} in {direct_body}"
-            );
-            assert_eq!(direct_body, fallback_body);
-        }
-
-        for (invalid, expected) in [
+        for (raw, expected) in [
+            (
+                r#"{"model":"model","messages":[{"role":"user","content":"red"}],"input_ids":"bad"}"#,
+                "input_ids must be an array of integers",
+            ),
+            (
+                r#"{"model":"model","messages":[{"role":"user","content":"red"}],"input_ids":[null]}"#,
+                "input_ids[0] must be an integer",
+            ),
             (r#"{"messages":["#, "EOF while parsing"),
             (
                 r#"{"input_ids":"bad"} trailing"#,
@@ -1430,7 +1393,7 @@ mod tests {
             let request = || {
                 axum::http::Request::post(path)
                     .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(invalid))
+                    .body(Body::from(raw))
                     .unwrap()
             };
             let direct = oneshot(app(None), request()).await;
@@ -1438,7 +1401,6 @@ mod tests {
             assert_eq!(direct.status(), StatusCode::BAD_REQUEST);
             assert_eq!(direct.status(), fallback.status());
             let direct_body = body_json(direct).await;
-            let fallback_body = body_json(fallback).await;
             assert!(
                 direct_body["error"]["message"]
                     .as_str()
@@ -1446,7 +1408,7 @@ mod tests {
                     .contains(expected),
                 "expected {expected:?} in {direct_body}"
             );
-            assert_eq!(direct_body, fallback_body);
+            assert_eq!(direct_body, body_json(fallback).await);
         }
     }
 

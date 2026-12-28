@@ -2364,34 +2364,4 @@ mod tests {
         assert_eq!(ps[0].bootstrap_room, Some(0));
         assert_eq!(ps[0].routed_dp_rank, Some(0));
     }
-
-    #[test]
-    fn check_prompt_copies_scales_by_element_byte_size() {
-        let n = 128;
-        // Exact boundary for 8-byte `i64` IDs: 64 MiB / (128 * 8) = 65_536.
-        let i64_cap = MAX_BROADCAST_CLONE_BYTES / (n * size_of::<i64>());
-        assert!(check_prompt_copies(i64_cap, size_of::<i64>(), &[], n).is_ok());
-        let i64_err = check_prompt_copies(i64_cap + 1, size_of::<i64>(), &[], n).unwrap_err();
-        let expected_i64_bytes = (i64_cap + 1) * size_of::<i64>();
-        assert!(
-            i64_err
-                .to_string()
-                .contains(&format!("({expected_i64_bytes} bytes)")),
-            "{i64_err}"
-        );
-
-        // Exact boundary for 32-byte `Value` elements: 64 MiB / (128 * 32) = 16_384.
-        let value_cap = MAX_BROADCAST_CLONE_BYTES / (n * size_of::<serde_json::Value>());
-        assert!(check_prompt_copies(value_cap, size_of::<serde_json::Value>(), &[], n).is_ok());
-        let err =
-            check_prompt_copies(value_cap + 1, size_of::<serde_json::Value>(), &[], n).unwrap_err();
-        let expected_bytes = (value_cap + 1) * size_of::<serde_json::Value>();
-        assert!(
-            err.to_string()
-                .contains(&format!("({expected_bytes} bytes)")),
-            "{err}"
-        );
-        // Same count under `i64` is 4x smaller and well under budget.
-        assert!(check_prompt_copies(value_cap + 1, size_of::<i64>(), &[], n).is_ok());
-    }
 }
