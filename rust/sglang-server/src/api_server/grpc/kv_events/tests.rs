@@ -51,7 +51,7 @@ impl Drop for Publisher {
 fn service(publisher: &Publisher) -> (KvEventsService, watch::Sender<bool>) {
     let (stop, stopped) = watch::channel(false);
     let relay = KvEventRelay::start(&publisher.endpoint);
-    (KvEventsService::new(Some(relay), stopped), stop)
+    (KvEventsService::new(Some(relay), None, stopped), stop)
 }
 
 async fn subscribe(service: &KvEventsService) -> Result<Batches, Status> {
@@ -196,7 +196,7 @@ async fn missed_batch_leaves_a_gap_in_the_sequence_numbers() {
 #[tokio::test]
 async fn kv_events_off_is_a_failed_precondition() {
     let (_stop, stopped) = watch::channel(false);
-    let service = KvEventsService::new(None, stopped);
+    let service = KvEventsService::new(None, None, stopped);
     let status = subscribe(&service).await.err().expect("a status");
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
 }
@@ -316,7 +316,7 @@ async fn a_stopped_relay_ends_open_streams_and_refuses_new_ones() {
     let mut publisher = Publisher::bind().await;
     let (_stop, stopped) = watch::channel(false);
     let (relay, follower) = KvEventRelay::spawn(&publisher.endpoint);
-    let service = KvEventsService::new(Some(relay), stopped);
+    let service = KvEventsService::new(Some(relay), None, stopped);
     let mut open = subscribe(&service).await.unwrap();
     publish_until_received(&mut publisher, 0, &mut open).await;
 
@@ -325,4 +325,196 @@ async fn a_stopped_relay_ends_open_streams_and_refuses_new_ones() {
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
     let status = subscribe(&service).await.err().expect("a status");
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+}
+
+type Snapshot = ResponseStream<pb::GetKvSnapshotResponse>;
+
+/// Stand-in for `ZmqEventPublisher`'s snapshot ROUTER socket: answers one
+/// `snapshot` request with `chunks`, each `(header, batch)`.
+async fn snapshot_endpoint(chunks: Vec<(rmpv::Value, Bytes)>) -> (PathBuf, String) {
+    use zeromq::{RouterSocket, SocketRecv};
+
+    let dir = std::env::temp_dir().join(format!("kv-snapshot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let endpoint = format!("ipc://{}/snapshot", dir.display());
+    let mut socket = RouterSocket::new();
+    socket.bind(&endpoint).await.unwrap();
+    tokio::spawn(async move {
+        let request = socket.recv().await.unwrap().into_vec();
+        let [client, delimiter, body] = <[Bytes; 3]>::try_from(request).unwrap();
+        assert!(delimiter.is_empty());
+        assert_eq!(body.as_ref(), b"snapshot");
+        for (header, batch) in chunks {
+            let mut encoded = Vec::new();
+            rmpv::encode::write_value(&mut encoded, &header).unwrap();
+            let frames = vec![client.clone(), Bytes::new(), encoded.into(), batch];
+            socket.send(frames.try_into().unwrap()).await.unwrap();
+        }
+        // Keep the connection open: the client must end the stream itself.
+        std::future::pending::<()>().await;
+    });
+    (dir, endpoint)
+}
+
+/// `KVSnapshotHeader` with the publisher's trailing `publisher_id` and `topic`.
+fn header(status: i64, cursor: i64, index: i64, total: i64) -> rmpv::Value {
+    use rmpv::Value;
+    Value::Array(vec![
+        Value::from(1),
+        Value::from(status),
+        Value::from(cursor),
+        Value::from(index),
+        Value::from(total),
+        Value::Binary(vec![7; 16]),
+        Value::from("topic"),
+    ])
+}
+
+/// `[ts, events, attn_dp_rank]` holding one store per hash.
+fn stores_batch(hashes: &[i64]) -> Bytes {
+    use rmpv::Value;
+    let events = hashes
+        .iter()
+        .map(|&hash| {
+            Value::Map(vec![
+                (Value::from("type"), Value::from("BlockStored")),
+                (
+                    Value::from("block_hashes"),
+                    Value::Array(vec![Value::from(hash)]),
+                ),
+                (
+                    Value::from("token_ids"),
+                    Value::Array(vec![Value::from(1), Value::from(2)]),
+                ),
+                (Value::from("block_size"), Value::from(2)),
+            ])
+        })
+        .collect();
+    let batch = Value::Array(vec![Value::F64(0.5), Value::Array(events), Value::from(0)]);
+    let mut encoded = Vec::new();
+    rmpv::encode::write_value(&mut encoded, &batch).unwrap();
+    encoded.into()
+}
+
+async fn get_snapshot(endpoint: Option<String>) -> Result<Snapshot, Status> {
+    let (stop, stopped) = watch::channel(false);
+    // Kept open: a dropped sender stops the streams.
+    std::mem::forget(stop);
+    // A relay to nothing: the snapshot needs only that KV events are on.
+    let relay = KvEventRelay::start("ipc:///nonexistent/kv-events");
+    let service = KvEventsService::new(Some(relay), endpoint, stopped);
+    Ok(service
+        .get_kv_snapshot(Request::new(pb::GetKvSnapshotRequest {}))
+        .await?
+        .into_inner())
+}
+
+/// The responses until the stream ends or errs.
+async fn collect(
+    mut stream: Snapshot,
+) -> (Vec<pb::get_kv_snapshot_response::Item>, Option<Status>) {
+    let mut items = Vec::new();
+    loop {
+        match tokio::time::timeout(TIMEOUT, stream.next())
+            .await
+            .expect("stuck")
+        {
+            Some(Ok(response)) => items.push(response.item.unwrap()),
+            Some(Err(status)) => return (items, Some(status)),
+            None => return (items, None),
+        }
+    }
+}
+
+fn stored_hashes(item: &pb::get_kv_snapshot_response::Item) -> Vec<i64> {
+    let pb::get_kv_snapshot_response::Item::Blocks(blocks) = item else {
+        panic!("not blocks: {item:?}");
+    };
+    blocks
+        .stored
+        .iter()
+        .flat_map(|stored| stored.block_hashes.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_snapshot_forwards_every_chunk_then_resumes_after_the_cursor() {
+    use pb::get_kv_snapshot_response::Item;
+
+    let cases = [
+        // Two chunks; the live stream resumes after cursor 6.
+        (
+            vec![
+                (header(0, 6, 0, 2), stores_batch(&[1, 2])),
+                (header(0, 6, 1, 2), stores_batch(&[3])),
+            ],
+            vec![vec![1, 2], vec![3]],
+            7,
+        ),
+        // An empty cache before the first batch: one empty chunk at cursor -1.
+        (
+            vec![(header(0, -1, 0, 1), stores_batch(&[]))],
+            vec![vec![]],
+            0,
+        ),
+    ];
+    for (chunks, expected, next_sequence_number) in cases {
+        let (dir, endpoint) = snapshot_endpoint(chunks).await;
+        let (items, error) = collect(get_snapshot(Some(endpoint)).await.unwrap()).await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(error.is_none(), "{error:?}");
+        let (end, blocks) = items.split_last().unwrap();
+        assert_eq!(
+            blocks.iter().map(stored_hashes).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            end,
+            &Item::End(pb::KvSnapshotEnd {
+                next_sequence_number
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_the_publisher_cannot_serve_is_an_error_not_a_snapshot() {
+    let cases = [
+        // FAILED: no snapshot until the engine restarts.
+        (
+            vec![(header(1, 3, 0, 1), stores_batch(&[]))],
+            tonic::Code::FailedPrecondition,
+        ),
+        // BUSY: too many requests wait; retry.
+        (
+            vec![(header(2, 3, 0, 1), stores_batch(&[]))],
+            tonic::Code::Unavailable,
+        ),
+        // A chunk out of order: the rest would not rebuild the cache.
+        (
+            vec![
+                (header(0, 3, 0, 3), stores_batch(&[1])),
+                (header(0, 3, 2, 3), stores_batch(&[2])),
+            ],
+            tonic::Code::Internal,
+        ),
+    ];
+    for (chunks, code) in cases {
+        let (dir, endpoint) = snapshot_endpoint(chunks).await;
+        let (items, error) = collect(get_snapshot(Some(endpoint)).await.unwrap()).await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(error.map(|status| status.code()), Some(code));
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, pb::get_kv_snapshot_response::Item::End(_))),
+            "no end without a whole snapshot"
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_snapshot_endpoint_is_a_failed_precondition() {
+    let error = get_snapshot(None).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
 }

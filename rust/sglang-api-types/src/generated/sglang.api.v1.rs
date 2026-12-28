@@ -1704,6 +1704,35 @@ pub struct HiCacheStorageResponse {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SubscribeKvEventsRequest {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetKvSnapshotRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetKvSnapshotResponse {
+    #[prost(oneof = "get_kv_snapshot_response::Item", tags = "1, 2")]
+    pub item: ::core::option::Option<get_kv_snapshot_response::Item>,
+}
+/// Nested message and enum types in `GetKvSnapshotResponse`.
+pub mod get_kv_snapshot_response {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Item {
+        #[prost(message, tag = "1")]
+        Blocks(super::KvSnapshotBlocks),
+        /// always last
+        #[prost(message, tag = "2")]
+        End(super::KvSnapshotEnd),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KvSnapshotBlocks {
+    #[prost(message, repeated, tag = "1")]
+    pub stored: ::prost::alloc::vec::Vec<BlockStored>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct KvSnapshotEnd {
+    /// the first batch the snapshot does not include
+    #[prost(uint64, tag = "1")]
+    pub next_sequence_number: u64,
+}
 /// Mirrors the engine's EventBatch: \[ts, events, attn_dp_rank\], plus the ZMQ sequence frame.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct KvEventBatch {

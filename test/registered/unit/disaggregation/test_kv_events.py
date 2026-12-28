@@ -35,6 +35,9 @@ from sglang.srt.disaggregation.kv_events import (
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
+from sglang.srt.managers.scheduler_components.kv_events_publisher import (
+    SchedulerKvEventsPublisher,
+)
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -125,6 +128,46 @@ class TestLocalKvEventSource(CustomTestCase):
             "dp_rank": 0,
         }
         self._assert_event_received(publisher, relay)
+
+    def test_rust_server_gets_the_snapshot_endpoint_only_when_one_is_served(self):
+        """`GetKvSnapshot` forwards the endpoint the publisher reports under
+        `snapshot_endpoint`, the key the Rust server reads, and nothing else."""
+
+        class Publisher:
+            def __init__(self, source):
+                self.source = source
+
+            def local_relay_endpoint(self):
+                return "ipc:///tmp/relay"
+
+            def describe_local_source(self, block_size):
+                return self.source
+
+        cases = [
+            ({"endpoint": "tcp://127.0.0.1:5557"}, None),
+            (None, None),
+            (
+                {
+                    "endpoint": "tcp://127.0.0.1:5557",
+                    "snapshot_endpoint": "tcp://127.0.0.1:5559",
+                },
+                "tcp://127.0.0.1:5559",
+            ),
+        ]
+        for source, expected in cases:
+            with patch.object(SchedulerKvEventsPublisher, "init_kv_events"):
+                scheduler_publisher = SchedulerKvEventsPublisher(
+                    kv_events_config=None,
+                    tree_cache=None,
+                    send_metrics_from_scheduler=None,
+                    get_max_running_requests=lambda: 1,
+                    max_total_num_tokens=1,
+                    get_stats=lambda: None,
+                    kv_event_publisher=Publisher(source),
+                )
+            relay = scheduler_publisher.local_kv_event_relay(block_size=16)
+            self.assertEqual(relay.get("snapshot_endpoint"), expected, source)
+            self.assertEqual(relay["endpoint"], "ipc:///tmp/relay")
 
     def test_relay_socket_that_cannot_bind_leaves_the_launch_running(self):
         """A TMPDIR too long for a socket path turns off only the gRPC stream."""
