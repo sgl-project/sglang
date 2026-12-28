@@ -218,7 +218,7 @@ void fused_experts_int4_w4a8_kernel_impl(
   std::vector<int32_t> active_brg_experts;
   std::vector<int32_t> expert_to_b2_slot;
   bool use_preunpack_s2 = false;
-  if (moe_w4a8_b2_unpacked_bytes(M, N, K, E, topk, at::get_num_threads()) > 0) {
+  if (moe_b2_unpacked_bytes(CPUQuantMethod::INT4_W4A8, M, N, K, E, topk, at::get_num_threads()) > 0) {
     active_brg_experts.reserve(E);
     expert_to_b2_slot.assign(E, -1);
     for (int64_t mb = 0; mb < MB; ++mb) {

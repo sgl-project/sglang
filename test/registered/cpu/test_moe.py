@@ -813,6 +813,7 @@ class TestFusedExperts:
         [
             (CPUQuantMethod.INT4_W4A8, "gelu"),
             (CPUQuantMethod.MXFP4_W4A8_INT8, "silu"),
+            (CPUQuantMethod.FP8_W8A16, "silu"),
         ],
     )
     def test_w4a8_moe_skewed_prefill(self, quant, activation):
@@ -836,6 +837,7 @@ class TestFusedExperts:
         )
         topk_weight = torch.full((M, topk), 1.0 / topk, dtype=torch.float32)
 
+        block_size = None
         if quant == CPUQuantMethod.INT4_W4A8:
             gs = 32
             w1 = torch.randint(-128, 128, (E, K // 8, 2 * N), dtype=torch.int32)
@@ -850,6 +852,15 @@ class TestFusedExperts:
             w2p, z2p, s2p = torch.ops.sgl_kernel.convert_weight_packed_scale_zp(
                 w2, z2, s2, 1, is_symmetric=True
             )
+        elif quant == CPUQuantMethod.FP8_W8A16:
+            block_size = [128, 128]
+            w1 = torch.randn((E, 2 * N, K)).clamp(-4, 4).to(torch.float8_e4m3fn)
+            w2 = torch.randn((E, K, N)).clamp(-4, 4).to(torch.float8_e4m3fn)
+            s1 = torch.rand((E, (2 * N + 127) // 128, (K + 127) // 128)) * 0.01
+            s2 = torch.rand((E, (K + 127) // 128, (N + 127) // 128)) * 0.01
+            w1p = torch.ops.sgl_kernel.convert_weight_packed(w1)
+            w2p = torch.ops.sgl_kernel.convert_weight_packed(w2)
+            s1p, s2p, z1p, z2p = s1, s2, None, None
         else:
             w1 = torch.randint(0, 256, (E, 2 * N, K // 2), dtype=torch.uint8)
             w2 = torch.randint(0, 256, (E, K, N // 2), dtype=torch.uint8)
@@ -873,11 +884,14 @@ class TestFusedExperts:
             w2_scale=s2p,
             w1_zp=z1p,
             w2_zp=z2p,
+            block_size=block_size,
             is_vnni=True,
             activation=activation,
             inplace=False,
         )
-        # Strict bit-exact batch invariance against M=1 row-by-row execution.
+        # Strict bit-exact batch invariance against M=1 row-by-row execution for W4A8;
+        # FP8 W8A16 compares BRGEMM (prefill) against tinygemm (M=1) within BF16 tolerance.
+        tol = 1e-2 if quant == CPUQuantMethod.FP8_W8A16 else 0
         for row in (0, 1, 31, 32, 159, 319):
             ref = run_fused_experts(
                 a[row : row + 1],
@@ -890,11 +904,12 @@ class TestFusedExperts:
                 w2_scale=s2p,
                 w1_zp=z1p,
                 w2_zp=z2p,
+                block_size=block_size,
                 is_vnni=True,
                 activation=activation,
                 inplace=False,
             )
-            torch.testing.assert_close(out[row : row + 1], ref, rtol=0, atol=0)
+            torch.testing.assert_close(out[row : row + 1], ref, rtol=tol, atol=tol)
 
     @pytest.mark.parametrize(
         "quant",

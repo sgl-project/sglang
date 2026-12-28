@@ -648,6 +648,16 @@ enum class FP8ScaleMode {
 };
 
 // fp8 weight-only quantization (block-wise, per-channel, or per-tensor)
+template <FP8ScaleMode scale_mode>
+void unpack_fp8_to_bf16(
+    at::BFloat16* __restrict__ Btmp,
+    const at::Float8_e4m3fn* __restrict__ packed_B,
+    const float* __restrict__ scale,
+    int64_t N,
+    int64_t K,
+    int64_t ldb,
+    int64_t ldb_tmp);
+
 template <typename scalar_t, typename out_t = scalar_t, FP8ScaleMode scale_mode = FP8ScaleMode::BlockWise>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,

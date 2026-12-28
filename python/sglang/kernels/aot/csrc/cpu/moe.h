@@ -260,21 +260,31 @@ inline int64_t moe_btmp_elems_per_thread(int64_t N, int64_t K) {
       int64_t(get_cache_blocks<T>(BLOCK_N * N)) * BLOCK_N * N);
 }
 
-// Cap Stage 2 pre-unpacked w2 buffer in B_tmp for W4A8 MoE (INT4 / MXFP4); returns 0 on decode,
-// if exceeding kMaxW4A8MoePreunpackBytes, or if expanding B_tmp would exceed kMaxCachedWorkspaceBytes.
-constexpr int64_t kMaxW4A8MoePreunpackBytes = 512LL * 1024 * 1024;
+// Cap Stage 2 pre-unpacked w2 buffer in B_tmp for quantized MoE (INT4 / MXFP4 W4A8 / FP8 W8A16);
+// returns 0 on decode, if exceeding kMaxMoePreunpackBytes, or if expanding B_tmp would exceed kMaxCachedWorkspaceBytes.
+constexpr int64_t kMaxMoePreunpackBytes = 512LL * 1024 * 1024;
 
-inline int64_t moe_w4a8_b2_unpacked_bytes(int64_t M, int64_t N, int64_t K, int64_t E, int64_t topk, int num_threads) {
+inline int64_t
+moe_b2_unpacked_bytes(CPUQuantMethod quant, int64_t M, int64_t N, int64_t K, int64_t E, int64_t topk, int num_threads) {
   if (M * topk < 8 * E) {
+    return 0;
+  }
+  const bool is_fp8 = (quant == CPUQuantMethod::FP8_W8A16);
+  const bool is_w4a8 = (quant == CPUQuantMethod::INT4_W4A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8);
+  if (!is_fp8 && !is_w4a8) {
     return 0;
   }
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
-  const int64_t bytes = E * div_up(K, BLOCK_N) * BLOCK_N * N;
-  if (bytes > kMaxW4A8MoePreunpackBytes) {
+  const int64_t elem_size = is_fp8 ? static_cast<int64_t>(sizeof(uint16_t)) : 1;
+  const int64_t bytes = E * div_up(K, BLOCK_N) * BLOCK_N * N * elem_size;
+  if (bytes > kMaxMoePreunpackBytes) {
     return 0;
   }
-  const int64_t b_thread_bytes = num_threads * moe_btmp_elems_per_thread<int8_t>(N, K);
+  const int64_t b_thread_bytes =
+      num_threads * (is_fp8
+                         ? (moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K) * static_cast<int64_t>(sizeof(uint16_t)))
+                         : moe_btmp_elems_per_thread<int8_t>(N, K));
   if (bytes <= b_thread_bytes) {
     return bytes;
   }
@@ -283,16 +293,18 @@ inline int64_t moe_w4a8_b2_unpacked_bytes(int64_t M, int64_t N, int64_t K, int64
   const int64_t max_num_blocks = div_up(max_num_tokens_padded, BLOCK_M);
   const int64_t align_elems =
       max_num_tokens_padded + max_num_blocks + (num_threads + 1) * E + (E + 1) + (max_num_blocks + 1);
-  const int64_t act_scale_elems = std::max(M * div_up(K, kInt4W4A8KBlock), M * topk * div_up(N, kInt4W4A8KBlock));
-  const size_t total =
-      cpu::align_up_bytes(static_cast<size_t>(bytes), cpu::kWorkspaceAlign) +
-      cpu::align_up_bytes(static_cast<size_t>(num_threads * BLOCK_M * K), cpu::kWorkspaceAlign) +
-      cpu::align_up_bytes(static_cast<size_t>(align_elems) * sizeof(int32_t), cpu::kWorkspaceAlign) +
-      cpu::align_up_bytes(static_cast<size_t>(M * topk * N) * sizeof(uint16_t), cpu::kWorkspaceAlign) +
-      cpu::align_up_bytes(static_cast<size_t>(M * topk * K) * sizeof(uint16_t), cpu::kWorkspaceAlign) +
-      cpu::align_up_bytes(static_cast<size_t>(std::max(M * K, M * topk * N)), cpu::kWorkspaceAlign) +
-      cpu::align_up_bytes(static_cast<size_t>(act_scale_elems) * sizeof(float), cpu::kWorkspaceAlign) +
-      cpu::align_up_bytes(static_cast<size_t>(act_scale_elems) * sizeof(int32_t), cpu::kWorkspaceAlign);
+  size_t total = cpu::align_up_bytes(static_cast<size_t>(bytes), cpu::kWorkspaceAlign) +
+                 cpu::align_up_bytes(
+                     static_cast<size_t>(num_threads * BLOCK_M * K * get_act_elem_size(quant)), cpu::kWorkspaceAlign) +
+                 cpu::align_up_bytes(static_cast<size_t>(align_elems) * sizeof(int32_t), cpu::kWorkspaceAlign) +
+                 cpu::align_up_bytes(static_cast<size_t>(M * topk * N) * sizeof(uint16_t), cpu::kWorkspaceAlign) +
+                 cpu::align_up_bytes(static_cast<size_t>(M * topk * K) * sizeof(uint16_t), cpu::kWorkspaceAlign);
+  if (is_w4a8) {
+    const int64_t act_scale_elems = std::max(M * div_up(K, kInt4W4A8KBlock), M * topk * div_up(N, kInt4W4A8KBlock));
+    total += cpu::align_up_bytes(static_cast<size_t>(std::max(M * K, M * topk * N)), cpu::kWorkspaceAlign) +
+             cpu::align_up_bytes(static_cast<size_t>(act_scale_elems) * sizeof(float), cpu::kWorkspaceAlign) +
+             cpu::align_up_bytes(static_cast<size_t>(act_scale_elems) * sizeof(int32_t), cpu::kWorkspaceAlign);
+  }
   return total <= cpu::kMaxCachedWorkspaceBytes ? bytes : 0;
 }
 
