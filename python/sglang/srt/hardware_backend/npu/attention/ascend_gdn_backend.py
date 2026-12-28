@@ -349,7 +349,14 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             if cu_seqlens is not None
             else None
         )
-        h = k.new_empty(
+        # chunk_state receives each chunk's entering state, so it must share the
+        # dtype of the state it continues from. The SSM state pool is float32
+        # unless --mamba-ssm-dtype or the config selects another dtype, so this
+        # follows the state dtype for every NPU GDN model, not only for decision
+        # checkpoints. No caller passes a state-less chunk today; k keeps the
+        # activation dtype if one ever does. The buffer is [NT, NH, DV, Dk], so a
+        # float32 state pool makes it twice the size of a bfloat16 one.
+        h = (initial_state if initial_state is not None else k).new_empty(
             len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
         )  # [NT, NH, DV, Dk]
 
