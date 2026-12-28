@@ -271,6 +271,7 @@ _WIDTH_AND_GROUP = (
     ("tp_size", "tp_group"),
     ("pp_size", "pp_group"),
     ("attn_tp_size", "attn_tp_group"),
+    ("attn_dp_size", "dp_lane_group"),
     ("attn_cp_size", "attn_cp_group"),
     ("moe_ep_size", "moe_ep_group"),
 )
@@ -2022,6 +2023,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
 _PLATFORM_VALUES: Dict[str, str] = {
     "device_sm": "get_device_sm",
     "device_capability": "get_device_capability",
+    "xpu_arch": "get_xpu_arch",
 }
 
 

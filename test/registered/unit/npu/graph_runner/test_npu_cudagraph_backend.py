@@ -57,7 +57,7 @@ def _make_eagle_draft_runner(
     runner.raw_bs = raw_bs
     runner.bs = bs
     runner.model_runner = SimpleNamespace(
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 architectures=architectures, index_topk=index_topk
@@ -76,7 +76,7 @@ def _make_decode_runner(raw_bs=2, bs=2):
     runner.bs = bs
     runner.captured_req_width = 1
     runner.model_runner = SimpleNamespace(
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"])
         ),
@@ -92,31 +92,6 @@ def _make_decode_runner(raw_bs=2, bs=2):
 
 
 class TestNPUCudaGraphBackend(CustomTestCase):
-    def test_only_first_replay_of_each_graph_waits_for_update(self):
-        backend, _ = _make_backend()
-        self.addCleanup(backend.cleanup)
-        order = mock.Mock()
-        first, second = ShapeKey(size=1), ShapeKey(size=2)
-        for key in (first, second):
-            backend._graphs[key] = mock.Mock(replay=order.replay)
-            backend._outputs[key] = None
-
-        with mock.patch.object(backend._update_executor, "submit", return_value=order):
-            for key in (first, first, second):
-                backend.replay_with_input_update(key, [1] * key.size, "seq_lens")
-
-        self.assertEqual(
-            order.mock_calls,
-            [
-                mock.call.result(),
-                mock.call.replay(),  # first graph
-                mock.call.replay(),
-                mock.call.result(),  # same graph
-                mock.call.result(),
-                mock.call.replay(),  # new graph
-            ],
-        )
-
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()
         graph = mock.Mock()

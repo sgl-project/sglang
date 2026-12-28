@@ -38,6 +38,12 @@ for _fn in ("rmsnorm", "fused_add_rmsnorm", "rmsnorm_quant", "fused_add_rmsnorm_
 del _fn
 
 register_op("layernorm.grouped_gemma_rmsnorm", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op(
+    "layernorm.fused_rmsnorm_fp8_group_quant_ue8m0",
+    KernelBackend.JIT,
+    spec.CUDA_SM10X,
+    module="rmsnorm_fp8_group_quant",
+)
 register_op("layernorm.rmsnorm_fanout", KernelBackend.CUTE_DSL, spec.CUDA_SM10X)
 
 # One dispatcher: the generic two-launch kernels, the SM90 single-pass kernels
