@@ -11,6 +11,38 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestQuantizedKVPool(unittest.TestCase):
+    def test_mla_fp4_cpu_copy_restores_block_scales(self):
+        """Retracted FP4 rows must keep their scales when restored to new slots."""
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPoolFP4
+        from sglang.srt.runtime_context import get_parallel
+
+        pool = MLATokenToKVPoolFP4(
+            size=8,
+            page_size=1,
+            dtype=torch.bfloat16,
+            kv_lora_rank=16,
+            qk_rope_head_dim=16,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        pool.cpu_offloading_chunk_size = 2
+        src = torch.tensor([2, 5, 1])
+        dst = torch.tensor([6, 3, 7])
+        buffers = pool.kv_buffer + pool.kv_scale_buffer
+        for i, buf in enumerate(buffers):
+            buf.copy_(torch.arange(buf.numel()).reshape(buf.shape) + 20 * i)
+        expected = [buf[src] for buf in buffers]
+
+        with get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0):
+            backup = pool.get_cpu_copy(src)
+            for buf in buffers:
+                buf.zero_()
+            pool.load_cpu_copy(backup, dst)
+
+        for buf, rows in zip(buffers, expected, strict=True):
+            torch.testing.assert_close(buf[dst], rows)
+
     def test_mla_fp4_move_kv_cache_moves_block_scales_with_data(self):
         """move_kv_cache carries each slot's block scales with its FP4 data;
         stale target scales would dequantize the moved data wrong."""

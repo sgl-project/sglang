@@ -5528,6 +5528,7 @@ def want_mla_seg_page_layout(
 class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
+    kv_scale_buffer: Optional[List[torch.Tensor]] = None
     fp8_cast_on_write = False
     _backed_view_rows: Optional[int] = None
     rocm_fp8_cast_on_write = False
@@ -5609,7 +5610,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         self.model_layer_ids = tuple(
             range(self.start_layer, self.start_layer + self.layer_num)
         )
-        self.kv_scale_buffer = None
         self.mla_seg_page_layout = self._want_mla_seg_page_layout()
         self.mla_asm_dynamic_q = (
             self.mla_seg_page_layout
@@ -6303,7 +6303,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 else:
                     kv_rows = self.kv_buffer[layer_id][chunk_indices]
                 kv_cpu = kv_rows.to("cpu", non_blocking=True)
-                kv_cache_cpu[-1].append(kv_cpu)
+                if self.kv_scale_buffer is None:
+                    kv_cache_cpu[-1].append(kv_cpu)
+                else:
+                    # Retraction can restore these rows into different slots.
+                    scales = self.kv_scale_buffer[layer_id][chunk_indices]
+                    scales_cpu = scales.to("cpu", non_blocking=True)
+                    kv_cache_cpu[-1].append((kv_cpu, scales_cpu))
         current_platform.synchronize()
         return kv_cache_cpu
 
@@ -6321,6 +6327,12 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             for i in range(0, len(indices), chunk_size):
                 chunk_indices = indices[i : i + chunk_size]
                 kv_cpu = kv_cache_cpu[layer_id][i // chunk_size]
+                if self.kv_scale_buffer is not None:
+                    kv_cpu, scales_cpu = kv_cpu
+                    scales = self.kv_scale_buffer[layer_id]
+                    scales[chunk_indices] = scales_cpu.to(
+                        scales.device, non_blocking=True
+                    )
                 assert kv_cpu.shape[0] == len(chunk_indices)
                 kv_chunk = kv_cpu.to(self.kv_buffer[0].device, non_blocking=True)
                 if self.mla_seg_page_layout:
