@@ -54,7 +54,9 @@ from sglang.srt.managers.schedule_batch import (
     retract_victim,
     split_cached_prefix_by_tier,
 )
-from sglang.srt.managers.scheduler_components.decode_estimator import DecodeEstimator
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -241,7 +243,7 @@ class PrefillAdder:
         self.running_batch = running_batch
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
-        self.decode_estimator = DecodeEstimator(new_token_ratio=new_token_ratio)
+        self.estimator = DecodeTokenEstimator(new_token_ratio=new_token_ratio)
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
 
@@ -280,7 +282,7 @@ class PrefillAdder:
 
         if running_batch is not None:
             running_new_tokens = [
-                self.decode_estimator.running_decode(r) for r in running_batch.reqs
+                self.estimator.running_decode(r) for r in running_batch.reqs
             ]
             self.memory_budget.reserve_running_requests(
                 running_batch.reqs, max_new_tokens=running_new_tokens
@@ -379,7 +381,7 @@ class PrefillAdder:
             return block.input_tokens, block.output_tokens
         return (
             len(req.full_untruncated_fill_ids),
-            self.decode_estimator.admitted_decode(req),
+            self.estimator.admitted_decode(req),
         )
 
     def _check_prefill_budget(
@@ -505,7 +507,7 @@ class PrefillAdder:
                 - extend_len
                 if is_chunked
                 else 0,
-                deferred_max_new_tokens=self.decode_estimator.admitted_decode(req)
+                deferred_max_new_tokens=self.estimator.admitted_decode(req)
                 if is_chunked
                 else 0,
                 commit_unfinished=commit_unfinished,
@@ -825,7 +827,7 @@ class PrefillAdder:
             slot_reserve=slot_reserve,
             prefix_len=req.prefix_len,
             extend_len=new_len,
-            max_new_tokens=0 if rest else self.decode_estimator.admitted_decode(req),
+            max_new_tokens=0 if rest else self.estimator.admitted_decode(req),
             state_slots=self.memory_budget.request_state_slots(req),
             chunk_limit=chunk_limit,
             is_chunked=bool(rest),
@@ -922,7 +924,7 @@ class PrefillAdder:
             req,
             state_slots=self.memory_budget.request_state_slots(req),
             extend_input_len=cand_extend_input_len,
-            max_new_tokens=self.decode_estimator.admitted_decode(req),
+            max_new_tokens=self.estimator.admitted_decode(req),
             chunk_limit=limit,
             chunk_align=self.cuts.grid if self.cuts.grid > 1 else None,
         )
@@ -1035,9 +1037,9 @@ class PrefillAdder:
         them: a running request at the decode ratio, an admitted one whole."""
         return sum(
             (
-                self.decode_estimator.running_decode(r)
+                self.estimator.running_decode(r)
                 if running
-                else self.decode_estimator.admitted_decode(r)
+                else self.estimator.admitted_decode(r)
             )
             for r in reqs
             if not self._exact_length(r)
@@ -1235,7 +1237,7 @@ class PrefillAdder:
                     )
                     max_new_tokens = admission.max_new_tokens
                     if admission.is_chunked and not is_chunked:
-                        max_new_tokens = self.decode_estimator.admitted_decode(req)
+                        max_new_tokens = self.estimator.admitted_decode(req)
                     admission = msgspec.structs.replace(
                         admission,
                         prefix_len=prefix_len,
@@ -1416,7 +1418,7 @@ class PrefillAdder:
             max_new_tokens = 0
             tile_tokens = extend_len
         else:
-            max_new_tokens = self.decode_estimator.admitted_decode(req)
+            max_new_tokens = self.estimator.admitted_decode(req)
 
         cost = self._price_prefill(
             req,
@@ -1503,7 +1505,7 @@ class PrefillAdder:
         min_tokens_to_remove = (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
-            + self.decode_estimator.admitted_decode(req)
+            + self.estimator.admitted_decode(req)
             - self.memory_budget.remaining_for_preemption(req)
         )
         for running_req in sorted_valid_running_reqs:
@@ -1511,7 +1513,7 @@ class PrefillAdder:
             priority_diff = (req.priority - running_req.priority) * (-priority_sign)
 
             if priority_diff > self.priority_scheduling_preemption_threshold:
-                victim_tokens = self.decode_estimator.running_decode(running_req)
+                victim_tokens = self.estimator.running_decode(running_req)
                 preemptible_reqs.append(running_req)
                 preemptible_tokens.append(victim_tokens)
                 min_tokens_to_remove -= victim_tokens

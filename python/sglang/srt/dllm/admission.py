@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sglang.srt.dllm.blocks import DllmStep, OutputBlocks
-from sglang.srt.managers.scheduler_components.decode_estimator import (
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
     clipped_remaining_decode,
 )
 from sglang.srt.managers.scheduler_components.prefill_admission import (

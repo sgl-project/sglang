@@ -480,9 +480,7 @@ def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking
             preempt_list=[],
             priority_scheduling_preemption_threshold=0,
             memory_budget=NS(remaining_for_preemption=lambda r: 0),
-            decode_estimator=NS(
-                admitted_decode=lambda r: 4, running_decode=lambda r: 100
-            ),
+            estimator=NS(admitted_decode=lambda r: 4, running_decode=lambda r: 100),
         )
         assert PrefillAdder.preempt_to_schedule(adder, hi, None) is False
 

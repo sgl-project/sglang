@@ -25,7 +25,7 @@ def _fixed_decode_slots(req: Req) -> int | None:
     return None if group is None else group.decode_slot_budget()
 
 
-class DecodeEstimator(msgspec.Struct, frozen=True):
+class DecodeTokenEstimator(msgspec.Struct, frozen=True):
     new_token_ratio: float
 
     def admitted_decode(self, req: Req) -> int:

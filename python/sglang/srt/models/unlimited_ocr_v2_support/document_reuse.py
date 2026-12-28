@@ -27,7 +27,7 @@ from typing import (
 import msgspec
 import torch
 
-from sglang.srt.managers.scheduler_components.decode_estimator import (
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
     clipped_remaining_decode,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import (
