@@ -6,7 +6,6 @@ import traceback
 from io import BytesIO
 from typing import Optional
 
-import requests
 import torch
 from PIL import Image
 from transformers import AutoProcessor
@@ -18,7 +17,11 @@ from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.utils.device import is_cuda, is_xpu
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import empty_gpu_cache
-from sglang.test.vlm_utils import IMAGE_MAN_IRONING_URL, IMAGE_SGL_LOGO_URL
+from sglang.test.vlm_utils import (
+    IMAGE_MAN_IRONING_URL,
+    IMAGE_SGL_LOGO_URL,
+    get_or_download_file,
+)
 
 register_cuda_ci(
     est_time=0,
@@ -54,8 +57,8 @@ class VLMInputTestBase:
 
         cls.main_image = []
         for image_url in cls.image_urls:
-            response = requests.get(image_url)
-            cls.main_image.append(Image.open(BytesIO(response.content)))
+            with open(get_or_download_file(image_url), "rb") as image_file:
+                cls.main_image.append(Image.open(BytesIO(image_file.read())))
 
         cls.processor = AutoProcessor.from_pretrained(
             cls.model_path, trust_remote_code=True
