@@ -476,8 +476,15 @@ struct PerTokenGroupQuant8bitV2Kernel {
           masked_m);
     };
 
-    if (masked_layout && is_column_major && scale_ue8m0 && fuse_silu_and_mul) {
-      launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
+    if (masked_layout) {
+      host::RuntimeCheck(
+          is_column_major && scale_ue8m0,
+          "masked v2 quantization requires column-major UE8M0 scales");
+      if (fuse_silu_and_mul) {
+        launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
+      } else {
+        launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::false_type{});
+      }
       return;
     }
 
