@@ -26,7 +26,7 @@ use super::template::RenderedChat;
 use super::{AppState, ChatFormatter, batch_n_error};
 use crate::api_server::core::{CoreError, OpenAiRequest, ReceivedAs};
 use crate::api_server::http::native_api::{
-    GenerateItem, RequestState, RequestTiming, drain_unary_frame, generate_requests,
+    NativeFrame, RequestState, RequestTiming, drain_unary_frame, generate_requests,
     generation_event_stream_with,
 };
 use crate::message::config::ServerArgs;
@@ -221,31 +221,21 @@ pub(super) async fn chat(
                 let rid = call.public_id().to_owned();
                 drain_unary_frame(&mut call, &rid, request)
                     .await
-                    .map(|frame| GenerateItem::Frame(Box::new(frame)))
+                    .map(NativeFrame::into_chat_response)
             },
         ))
         .await;
-        let items = match drained {
-            Ok(items) => items,
+        let output = match drained {
+            Ok(output) => output,
             Err(error) => return Some(call_error_response(&error)),
         };
-        // Every item is a frame: a failed one answered above.
-        let output = items
-            .iter()
-            .map(|item| {
-                let value = serde_json::to_value(item).expect("api.v1 types serialize to JSON");
-                serde_json::from_value::<GenerateResponse>(value)
-            })
-            .collect::<Result<Vec<_>, _>>();
-        return Some(
-            match output.ok().and_then(|output| responder.unary(output)) {
-                Some(reply) => reply_response(reply),
-                None => error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unreadable /generate response",
-                ),
-            },
-        );
+        return Some(match responder.unary(output) {
+            Some(reply) => reply_response(reply),
+            None => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unreadable /generate response",
+            ),
+        });
     }
 
     let incremental = state.server_args.incremental_streaming_output;

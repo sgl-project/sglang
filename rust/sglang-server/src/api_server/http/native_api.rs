@@ -1261,6 +1261,10 @@ async fn generate_single(
 }
 
 impl NativeFrame {
+    pub(super) fn into_chat_response(self) -> api::GenerateResponse {
+        self.frame
+    }
+
     /// Whether the frame carries a prompt's worth of top logprobs, whose
     /// rendering scales with the prompt.
     fn has_prompt_rows(&self) -> bool {
@@ -1285,7 +1289,7 @@ impl GenerateItem {
 /// failed batch item is its own `{ "error": ... }` entry in the array).
 #[derive(Debug, serde::Serialize)]
 #[serde(untagged)]
-pub(super) enum GenerateItem {
+enum GenerateItem {
     // Boxed: a frame is ~300 bytes against the error's ~40, and a batch
     // array holds one per item.
     Frame(Box<NativeFrame>),
@@ -1295,7 +1299,7 @@ pub(super) enum GenerateItem {
 }
 
 /// Fold a unary request to its terminal HTTP result. Shared by single + batch.
-pub(super) async fn drain_unary(
+async fn drain_unary(
     call: &mut CoreCall,
     rid_str: &str,
     request: RequestState,
