@@ -243,14 +243,25 @@ class SparseMqaAttnBackend(AttentionBackend):
                 )
             )
             if use_throwaway_paged:
+                # Clone verify slices: when B=1, a 1-element slice is contiguous
+                # with a non-zero byte offset, violating FlashInfer's 16B alignment.
                 seq_lens = (
-                    rows.context_lens[next_n - 1 :: next_n]
+                    rows.context_lens[next_n - 1 :: next_n].clone(
+                        memory_format=torch.contiguous_format
+                    )
                     if next_n > 1
-                    else rows.context_lens
-                ).contiguous()
+                    else rows.context_lens.contiguous()
+                )
+                if seq_lens.data_ptr() % 16 != 0:
+                    seq_lens = seq_lens.clone(memory_format=torch.contiguous_format)
+                block_table = pages.to(torch.int32).contiguous()
+                if block_table.data_ptr() % 16 != 0:
+                    block_table = block_table.clone(
+                        memory_format=torch.contiguous_format
+                    )
                 self._throwaway.plan_paged(
                     seq_lens=seq_lens,
-                    block_table=pages.to(torch.int32).contiguous(),
+                    block_table=block_table,
                     next_n=next_n,
                     max_keys=self.score_width,
                     deterministic=self.ordered,

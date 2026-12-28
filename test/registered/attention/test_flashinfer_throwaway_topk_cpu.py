@@ -8,23 +8,26 @@ from sglang.srt.layers.attention.dsa import flashinfer_throwaway_topk as ft
 from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
     _ThrowawayPrefillCandidates,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestFlashInferThrowawayTopKCPU(unittest.TestCase):
     @staticmethod
     def _clear_caches():
-        ft.is_sm100_plus.cache_clear()
+        ft.is_sm10x.cache_clear()
         ft._has_flashinfer_attn_score_cls.cache_clear()
 
     def setUp(self):
         self._clear_caches()
         self.addCleanup(self._clear_caches)
 
-    def test_refuses_pre_sm100(self):
+    def test_refuses_non_sm10x(self):
         mock_arch = MagicMock()
-        mock_arch.is_sm_at_least.return_value = False
+        mock_arch.is_sm.return_value = False
         with patch.object(ft, "current_arch", return_value=mock_arch):
-            self.assertFalse(ft.is_sm100_plus())
+            self.assertFalse(ft.is_sm10x())
             self.assertFalse(ft.has_flashinfer_mqa_topk())
             self.assertFalse(ft.has_flashinfer_paged_mqa_topk())
             with envs.SGLANG_OPT_FLASHINFER_THROWAWAY_TOPK.override(True):
@@ -36,19 +39,28 @@ class TestFlashInferThrowawayTopKCPU(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ft.DSv41ThrowawayTopK()
 
-    def test_sm100_enabled_gate(self):
+    def test_sm10x_enabled_gate(self):
         mock_arch = MagicMock()
-        mock_arch.is_sm_at_least.return_value = True
+        mock_arch.is_sm.return_value = True
         with patch.object(ft, "current_arch", return_value=mock_arch):
-            self.assertTrue(ft.is_sm100_plus())
+            self.assertTrue(ft.is_sm10x())
             with envs.SGLANG_OPT_FLASHINFER_THROWAWAY_TOPK.override(False):
                 self.assertFalse(ft.throwaway_topk_enabled())
             with envs.SGLANG_OPT_FLASHINFER_THROWAWAY_TOPK.override(True):
                 self.assertTrue(ft.throwaway_topk_enabled())
 
+    def test_verify_seq_lens_b1_alignment(self):
+        context_lens = torch.tensor([10, 11, 12, 13], dtype=torch.int32)
+        next_n = 4
+        raw_view = context_lens[next_n - 1 :: next_n]
+        self.assertNotEqual(raw_view.contiguous().data_ptr() % 16, 0)
+        cloned = raw_view.clone(memory_format=torch.contiguous_format)
+        self.assertEqual(cloned.data_ptr() % 16, 0)
+        self.assertEqual(cloned.tolist(), [13])
+
     def test_ml5_contract_guards(self):
         with (
-            patch.object(ft, "is_sm100_plus", return_value=True),
+            patch.object(ft, "is_sm10x", return_value=True),
             patch.object(ft, "has_flashinfer_mqa_topk", return_value=True),
             patch.object(ft, "has_flashinfer_paged_mqa_topk", return_value=True),
         ):
@@ -99,7 +111,7 @@ class TestFlashInferThrowawayTopKCPU(unittest.TestCase):
                     return out
                 return res
 
-        with patch.object(ft, "is_sm100_plus", return_value=True):
+        with patch.object(ft, "is_sm10x", return_value=True):
             helper = ft.ML5ThrowawayTopK(num_heads=8, top_k=2048, page_size=64)
             with patch.object(
                 helper, "_get_prefill_wrapper", return_value=_FakeWrapper()
@@ -140,7 +152,7 @@ class TestFlashInferThrowawayTopKCPU(unittest.TestCase):
 
     def test_dsv41_contract_and_prepare_inputs(self):
         with (
-            patch.object(ft, "is_sm100_plus", return_value=True),
+            patch.object(ft, "is_sm10x", return_value=True),
             patch.object(ft, "has_flashinfer_mqa_topk", return_value=True),
         ):
             helper = ft.DSv41ThrowawayTopK(num_heads=32, top_k=512)

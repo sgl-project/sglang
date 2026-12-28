@@ -43,13 +43,13 @@ _INT32_MAX = (1 << 31) - 1
 
 
 @functools.cache
-def is_sm100_plus() -> bool:
-    return current_arch().is_sm_at_least(10)
+def is_sm10x() -> bool:
+    return current_arch().is_sm(10)
 
 
 @functools.cache
 def _has_flashinfer_attn_score_cls(name: str) -> bool:
-    if not is_sm100_plus():
+    if not is_sm10x():
         return False
     try:
         from flashinfer import attn_scores
@@ -67,7 +67,7 @@ def has_flashinfer_paged_mqa_topk() -> bool:
 
 
 def throwaway_topk_enabled() -> bool:
-    return is_sm100_plus() and envs.SGLANG_OPT_FLASHINFER_THROWAWAY_TOPK.get()
+    return is_sm10x() and envs.SGLANG_OPT_FLASHINFER_THROWAWAY_TOPK.get()
 
 
 def can_use_ml5_throwaway_primsts() -> bool:
@@ -131,8 +131,8 @@ class ML5ThrowawayTopK:
     """Cached SM100+ PrimsTS throwaway TopK wrappers for ML5 FP8 indexer."""
 
     def __init__(self, num_heads: int = 8, top_k: int = 2048, page_size: int = 64):
-        if not is_sm100_plus():
-            raise RuntimeError("ML5ThrowawayTopK requires SM100+ (Blackwell).")
+        if not is_sm10x():
+            raise RuntimeError("ML5ThrowawayTopK requires SM10x (Blackwell).")
         self.num_heads = num_heads
         self.top_k = top_k
         self.page_size = page_size
@@ -227,7 +227,7 @@ class ML5ThrowawayTopK:
 
     def can_prefill(self, total_keys: int, batch_size: int, num_rows: int) -> bool:
         return (
-            is_sm100_plus()
+            is_sm10x()
             and has_flashinfer_mqa_topk()
             and self.num_heads in _PRIMSTS_PREFILL_HEADS
             and self.top_k in _PRIMSTS_TOPKS
@@ -240,7 +240,7 @@ class ML5ThrowawayTopK:
 
     def can_paged_decode(self, batch_size: int, next_n: int, max_keys: int) -> bool:
         return (
-            is_sm100_plus()
+            is_sm10x()
             and has_flashinfer_paged_mqa_topk()
             and self.num_heads in _PRIMSTS_DECODE_HEADS
             and self.top_k in _PRIMSTS_TOPKS
@@ -368,8 +368,8 @@ class DSv41ThrowawayTopK:
     """Cached SM100+ CuTeDSL throwaway TopK wrappers for DSv4.1 MXFP4 prefill."""
 
     def __init__(self, num_heads: int = 32, top_k: int = 512):
-        if not is_sm100_plus():
-            raise RuntimeError("DSv41ThrowawayTopK requires SM100+ (Blackwell).")
+        if not is_sm10x():
+            raise RuntimeError("DSv41ThrowawayTopK requires SM10x (Blackwell).")
         self.num_heads = num_heads
         self.top_k = top_k
         self._wrappers: Dict[tuple, object] = {}
@@ -384,7 +384,7 @@ class DSv41ThrowawayTopK:
         has_row_shard: bool,
     ) -> bool:
         return (
-            is_sm100_plus()
+            is_sm10x()
             and has_flashinfer_mqa_topk()
             and not has_row_shard
             and compression_ratio == expected_ratio
@@ -494,8 +494,8 @@ class DSv41ThrowawayTopK:
             kv_list = [0]
             for r in rows_per_request:
                 qo_list.append(qo_list[-1] + r)
-            for l in lens_per_request:
-                kv_list.append(kv_list[-1] + l)
+            for length in lens_per_request:
+                kv_list.append(kv_list[-1] + length)
             qo_indptr = torch.tensor(qo_list, dtype=torch.int32, device=q_fp4.device)
             kv_indptr = torch.tensor(kv_list, dtype=torch.int32, device=q_fp4.device)
 
