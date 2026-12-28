@@ -102,17 +102,17 @@ static allreduce_workspace* map_workspace(const char* name, bool create) {
     do {
       error = posix_fallocate(fd, 0, static_cast<off_t>(nbytes));
     } while (error == EINTR);
-    TORCH_CHECK(error == 0, "Failed to allocate SHM workspace ", name, ": ", std::strerror(error));
+    TORCH_CHECK(error == 0, "Failed to allocate SHM workspace /dev/shm/", name, ": ", std::strerror(error));
   } else {
     struct stat status;
-    TORCH_CHECK(fstat(fd, &status) == 0, "fstat failed for ", name, ": ", std::strerror(errno));
+    TORCH_CHECK(fstat(fd, &status) == 0, "fstat failed for /dev/shm/", name, ": ", std::strerror(errno));
     if (status.st_size < static_cast<off_t>(nbytes)) {
       return nullptr;
     }
   }
 
   void* bytes = mmap(nullptr, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  TORCH_CHECK(bytes != MAP_FAILED, "mmap failed for ", name, ": ", std::strerror(errno));
+  TORCH_CHECK(bytes != MAP_FAILED, "mmap failed for /dev/shm/", name, ": ", std::strerror(errno));
   unlink_on_error.release();
   return static_cast<allreduce_workspace*>(bytes);
 }
