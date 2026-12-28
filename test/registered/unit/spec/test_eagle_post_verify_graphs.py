@@ -16,6 +16,7 @@ greedy, compact top-k and dense sampled, at batch sizes up to 64, and the graphs
 still match eager sampling. A round's outputs must survive the next round's replay,
 and the async host copy must read the round it was handed."""
 
+import gc
 import os
 import unittest
 from contextlib import contextmanager
@@ -403,6 +404,38 @@ class TestPostVerifyGraphs(CustomTestCase):
                 ("capture",),
             ],
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+    def test_automatic_gc_stays_off_through_both_captures(self):
+        """Automatic GC is off while the main and the commit graph capture, since a
+        collection can destroy an older graph mid-capture, and is back as it was after."""
+        seen = []
+        graphs = eagle_post_verify_graphs._PostVerifyGraphs(
+            body=lambda slot: seen.append(gc.isenabled()) or (slot.outputs[0] + 1,),
+            commit=lambda slot, outputs: seen.append(gc.isenabled()),
+            sim_rng=torch.Generator(),
+        )
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        with (
+            torch.cuda.stream(torch.cuda.Stream()),
+            patch(
+                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
+            ),
+        ):
+            for enabled in (True, False):
+                (gc.enable if enabled else gc.disable)()
+                seen.clear()
+                slot = SimpleNamespace(
+                    num_requests=1,
+                    facts=SamplingFacts(all_greedy=True),
+                    max_top_k=None,
+                    sampled_vocab=0,
+                    device="cuda",
+                    outputs=(torch.zeros(1, device="cuda"),),
+                )
+                graphs._capture(slot)
+                self.assertEqual(seen, [False, False])
+                self.assertEqual(gc.isenabled(), enabled)
 
     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
         """With the post-verify graphs on, they and the eager verify draw each round's
