@@ -148,9 +148,9 @@ The MXFP8 kernels are Blackwell-only, so Hopper (H200) serves the full-precision
 
 Validated on 8×H200 — reasoning and tool-call auto-detection plus long-context generation. For prefill/decode disaggregation on Hopper, see §3.4.
 
-### 2.5 Ascend NPU (A3 Series)
+### 2.5 Ascend A3
 
-The **Ascend A3** tab above points to this recipe. For official MXFP8 weights on A5, see section 2.6.
+The **Ascend A3** tab above points to this recipe. For Ascend A5, see section 2.6.
 
 Select **A3 Series + W8A8** in the Deploy panel above.
 The recipe runs on **one Ascend A3 node: 8 cards / 16 dies**, with `--tp-size 16` and DP attention over 4 groups (`--dp-size 4 --enable-dp-attention --enable-dp-lm-head`).
@@ -208,7 +208,7 @@ It pins `--reasoning-parser minimax-m3` — what `auto` resolves to for M3 — a
 
 Image input was not part of the verified run, and no NPU benchmark numbers are published for M3 yet.
 
-### 2.6 Ascend A5 (950) with official MXFP8 weights
+### 2.6 Ascend A5 (950)
 
 For text-only inference on eight Ascend 950DT devices, use A5-compatible CANN, torch_npu and sgl_kernel_npu.
 Enable FIA to bypass the arch22-only paged decode kernel. In Docker, mount the host's `/etc/hccl_rootinfo.json` read-only at the same path.
@@ -216,7 +216,7 @@ Enable FIA to bypass the arch22-only paged decode kernel. In Docker, mount the h
 ```bash
 export ASCEND_USE_FIA=1
 export HCCL_OP_EXPANSION_MODE=AIV HCCL_SOCKET_IFNAME=lo HCCL_BUFFSIZE=500
-python -m sglang.launch_server \
+sglang serve \
   --model-path MiniMaxAI/MiniMax-M3-MXFP8 \
   --device npu --tp-size 8 --attention-backend ascend \
   --dtype bfloat16 --kv-cache-dtype bf16 --page-size 128 \
