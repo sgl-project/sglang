@@ -101,8 +101,10 @@ class TestTboFilterBatchMarker(CustomTestCase):
 
     def test_pre_planned_parent_does_not_leak_ready_into_children(self):
         parent = _make_target_verify_batch(8)
+        parent.mixed_prefill_reqs = 4
         parent.mark_forward_metadata_ready(replan_equivalent=True)
         child = _filter(parent, lo=0, hi=4)
+        self.assertIsNone(child.mixed_prefill_reqs)
         self.assertFalse(child.forward_metadata_ready)
         self.assertFalse(child.forward_metadata_replan_equivalent)
 

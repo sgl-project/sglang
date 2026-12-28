@@ -18,12 +18,15 @@ register_npu_ci(est_time=5, suite="extra-a-test-npu")
 maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 from sglang.srt import runtime_context as rc
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMaskBuilder,
     ForwardMetadata,
     _expand_dsa_sparse_indices,
+    _fia_mixed_split_enabled,
+    _mixed_fia,
     _reshape_kv_for_fia_nz,
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
@@ -43,6 +46,49 @@ with (
     from sglang.srt.hardware_backend.npu.modules import (
         deepseek_v2_attention_mla_npu as mla_npu,
     )
+
+
+class TestMixedFia(CustomTestCase):
+    def test_opt_in(self):
+        flag = envs.SGLANG_NPU_FIA_MIXED_SPLIT
+        with (
+            patch.object(
+                sys.modules["torch_npu"].npu, "get_soc_version", return_value=260
+            ) as soc,
+            flag.override("0"),
+        ):
+            self.assertFalse(_fia_mixed_split_enabled())
+            flag.clear()
+            self.assertFalse(_fia_mixed_split_enabled())
+            flag.set("1")
+            self.assertTrue(_fia_mixed_split_enabled())
+            soc.return_value = 220
+            self.assertFalse(_fia_mixed_split_enabled())
+
+    def test_prefill_boundary(self):
+        # The last prefill chunk and both decode rows each contain one token.
+        query = torch.arange(5)
+        tables = torch.arange(4)
+        with patch(
+            f"{AscendAttnBackend.__module__}.fused_infer_attention_score",
+            side_effect=lambda **kw: (kw["query"], None),
+        ) as fia:
+            inputs = dict(
+                query=query,
+                block_table=tables,
+                actual_seq_lengths=[2, 3, 4, 5],
+                actual_seq_lengths_kv=[8, 12, 7, 9],
+            )
+            _mixed_fia(None, **inputs)
+            fia.assert_called_once_with(**inputs)
+            fia.reset_mock()
+            output, _ = _mixed_fia(2, **inputs)
+        prefill, decode = [call.kwargs for call in fia.call_args_list]
+        self.assertEqual(prefill["actual_seq_lengths"], [2, 3])
+        self.assertEqual(decode["actual_seq_lengths"], [1, 2])
+        self.assertEqual(decode["actual_seq_lengths_kv"], [7, 9])
+        self.assertTrue(torch.equal(decode["block_table"], tables[2:]))
+        self.assertTrue(torch.equal(output, query))
 
 
 class TestSparseKVGraphCapacity(CustomTestCase):
