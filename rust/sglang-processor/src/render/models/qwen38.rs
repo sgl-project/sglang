@@ -13,9 +13,8 @@ use super::template_context::{
     decline_reserved_kwargs, has_unrepresentable_raw_numbers, join_text_parts,
     prepare_model_jinja_args, render_model_jinja, template_tools,
 };
+use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
-
-const MEDIA_PARTS: &[&str] = &["image_url", "video_url", "audio_url", "input_audio"];
 
 /// What the template raises on a developer turn, which Dynamo would fold into
 /// the system turn.
@@ -52,7 +51,7 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
     let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
     // Read before `messages` is taken out of the request.
     let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
@@ -82,7 +81,7 @@ pub(crate) fn render(
 /// null fields, tool calls dumped, and content as
 /// `process_content_for_template_format` and `normalize_tool_content` leave it.
 fn template_message(message: Value, content_parts: bool) -> Result<Value, RenderError> {
-    let mut message = engine_message(message);
+    let mut message = engine_message(&message)?;
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
@@ -93,7 +92,7 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
     };
     if parts
         .iter()
-        .any(|part| MEDIA_PARTS.contains(&part["type"].as_str().unwrap_or_default()))
+        .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
     {
         return Err(RenderError::Declined("Qwen3.8 media".into()));
     }
