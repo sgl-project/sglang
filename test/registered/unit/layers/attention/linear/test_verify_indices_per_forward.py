@@ -28,7 +28,7 @@ from sglang.test.test_utils import CustomTestCase
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "mem_cache" / "kv"))
 from test_declared_parts import _build  # noqa: E402
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 _T = 3
 # The small fixture's slots are aligned to 32 bytes, not the arena's granule.

@@ -25,7 +25,7 @@ from sglang.srt.weight_cache.vmm_transport import VmmTransport, _check_layout
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestVmmTransport(CustomTestCase):

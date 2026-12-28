@@ -23,7 +23,7 @@ from sglang.srt.model_loader.loader import DefaultModelLoader  # noqa: E402
 from sglang.srt.model_loader.utils import resolve_transformers_arch  # noqa: E402
 from sglang.srt.runtime_context import get_context  # noqa: E402
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _Stop(Exception):

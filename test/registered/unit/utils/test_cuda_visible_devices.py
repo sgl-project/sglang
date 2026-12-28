@@ -10,7 +10,7 @@ from sglang.srt.utils import cuda_vmm_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 GPU_2 = "GPU-22222222-2222-2222-2222-222222222222"
 GPU_7 = "GPU-77777777-7777-7777-7777-777777777777"

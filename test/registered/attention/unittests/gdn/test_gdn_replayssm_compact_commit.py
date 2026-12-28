@@ -8,7 +8,7 @@ from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=7, stage="base-b", runner_config="1-gpu-large")
 
 DEVICE = "cuda"
 CACHE_LEN = 16

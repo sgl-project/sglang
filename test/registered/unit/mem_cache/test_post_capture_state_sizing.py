@@ -9,7 +9,7 @@ from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=4, stage="base-a", runner_config="cpu")
 
 _MB = 1 << 20
 

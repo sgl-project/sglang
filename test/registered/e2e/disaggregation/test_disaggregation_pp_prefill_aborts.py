@@ -38,7 +38,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=240, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=119, stage="extra-b", runner_config="4-gpu-h100")
 
 _MIN_ROUNDS = 3
 # Measured: 8 of 48 aborts landed mid-transfer in 3 rounds; 8 rounds leave margin.

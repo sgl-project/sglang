@@ -33,7 +33,7 @@ from _fakes import (  # noqa: E402
     use_cuda_binding,
 )
 
-register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=4, stage="base-a", runner_config="cpu")
 
 
 class TestMegakernelGuards(CustomTestCase):

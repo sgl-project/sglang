@@ -18,7 +18,7 @@ from sglang.srt.mem_cache.multimodal_cache import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=3, stage="base-b", runner_config="1-gpu-small")
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 

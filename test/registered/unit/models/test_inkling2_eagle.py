@@ -7,7 +7,7 @@ import pytest
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.inkling_mxfp8_utils import build_mxfp8_decode_prologue as build
 
-register_cuda_ci(est_time=37, stage="extra-b", runner_config="4-gpu-gb300")
+register_cuda_ci(est_time=13, stage="extra-b", runner_config="4-gpu-gb300")
 
 
 def test_mxfp8_cache_needs_the_fused_decode_prologue():

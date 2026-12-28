@@ -28,7 +28,7 @@ from sglang.test.unified_allocator_fixtures import setup_allocator_context
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "mem_cache" / "kv"))
 from test_declared_parts import _build  # noqa: E402
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 _BS = 3
 

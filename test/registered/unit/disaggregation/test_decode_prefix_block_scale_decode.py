@@ -15,7 +15,7 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 PAGE_SIZE = 4
 # The request's pages in token order; their slots fill req_to_token row 0.

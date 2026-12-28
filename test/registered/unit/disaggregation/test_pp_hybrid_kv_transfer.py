@@ -35,7 +35,7 @@ from sglang.test.mooncake_utils import (
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=16, suite="base-a-test-cpu")
 
 
 def _full_attention_ids(*, num_layers: int, interval: int) -> list:

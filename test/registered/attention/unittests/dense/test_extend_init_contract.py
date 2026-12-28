@@ -38,7 +38,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=13, stage="base-a", runner_config="1-gpu-small")
 # The FA3 cases skip on SM100+; the 5090 above is SM120.
-register_cuda_ci(est_time=17, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
 
 _EXTEND_CASE = DenseAttentionCase(
     name="extend_no_prefix_smoke",

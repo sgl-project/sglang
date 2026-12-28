@@ -17,7 +17,7 @@ from sglang.srt.lora.moe.quant_info import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _E, _H, _I, _TOPK = 2, 128, 64, 4
 

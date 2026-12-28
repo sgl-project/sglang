@@ -37,8 +37,8 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=180, stage="extra-a", runner_config="2-gpu-large")
-register_cuda_ci(est_time=274, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=43, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=99, stage="extra-b", runner_config="4-gpu-b200")
 from sglang.test.page_interleave_utils import (
     _GATHER_DTYPE,
     _GATHER_PAGE_SIZE,

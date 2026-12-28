@@ -33,7 +33,7 @@ from sglang.test.tree_slots import (
     window_evictable,
 )
 
-register_cuda_ci(est_time=24, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=24, suite="extra-a-test-1-gpu-small-amd")
 
 

@@ -26,7 +26,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _fakes import ARCH, SPEC, server_args  # noqa: E402
 
-register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
 TARGET = "fake_accelerator"
 PATH = "fake_oot_megakernel:SPEC"
