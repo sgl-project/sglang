@@ -66,7 +66,7 @@ pub struct AppContext {
     /// Per-worker active-load bookkeeping shared by the proxy, policies,
     /// timeout janitor, and metrics.
     pub router_inflight_load: Arc<RouterInflightLoadRegistry>,
-    pub decode_gate: DecodeGate,
+    pub decode_gate: Arc<DecodeGate>,
     /// Lightweight Prometheus-format metrics registry served via
     /// `/metrics`. Shared with the edge middleware (requests_total /
     /// responses_total), the chat handler (worker_requests_total), the
@@ -136,7 +136,7 @@ impl AppContext {
         policies.attach_metrics(Arc::clone(&metrics));
         proxy.attach_metrics(Arc::clone(&metrics));
         let bucket_selector = Arc::new(BucketSelector::new(config.model.bucket_config.clone()));
-        let decode_gate = DecodeGate::new(config.proxy.decode_dispatch_limit);
+        let decode_gate = Arc::new(DecodeGate::new(config.proxy.decode_dispatch_limit));
         Self {
             preprocessor: Preprocessor::new(&config.model, tokenizers, Arc::clone(&metrics)),
             config,
@@ -265,7 +265,7 @@ impl AppContext {
             bucket_selector: Arc::new(BucketSelector::new(None)),
             chat_routing: ChatRouting::Legacy,
             router_inflight_load: RouterInflightLoadRegistry::with_defaults(),
-            decode_gate: DecodeGate::new(None),
+            decode_gate: Arc::new(DecodeGate::new(None)),
             metrics,
             mm_prefetch: None,
             prefix_index: None,

@@ -12,7 +12,7 @@ use crate::workers::control::{
 use crate::workers::introspect::{
     worker_client, DisaggregationRole, WorkerIntrospector, SERVER_INFO_TIMEOUT,
 };
-use crate::workers::{EngineProfile, WireProtocol, Worker, WorkerRegistry};
+use crate::workers::{DecodeGate, EngineProfile, WireProtocol, Worker, WorkerRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,6 +153,7 @@ pub async fn run_with_config(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_with_config_and_control(
     rx: mpsc::Receiver<DiscoveryEvent>,
     control_rx: mpsc::Receiver<WorkerControlCommand>,
@@ -160,6 +161,7 @@ pub async fn run_with_config_and_control(
     cfg: Option<Arc<Config>>,
     kv_index: Option<Arc<KvEventIndex>>,
     router_inflight_load: Option<Arc<RouterInflightLoadRegistry>>,
+    decode_gate: Option<Arc<DecodeGate>>,
     metrics: Option<Arc<crate::server::metrics::MetricsRegistry>>,
 ) {
     let registry = control.registry();
@@ -174,6 +176,7 @@ pub async fn run_with_config_and_control(
         cfg,
         kv_index,
         router_inflight_load,
+        decode_gate,
         Arc::new(introspector),
         RECONCILE_INTERVAL,
     )
@@ -246,6 +249,7 @@ pub async fn run_with_introspector_and_reconcile(
         cfg,
         kv_index,
         router_inflight_load,
+        None,
         introspector,
         reconcile_interval,
     )
@@ -262,6 +266,7 @@ async fn run_manager(
     cfg: Option<Arc<Config>>,
     kv_index: Option<Arc<KvEventIndex>>,
     router_inflight_load: Option<Arc<RouterInflightLoadRegistry>>,
+    decode_gate: Option<Arc<DecodeGate>>,
     introspector: Arc<WorkerIntrospector>,
     reconcile_interval: Duration,
 ) {
@@ -310,6 +315,7 @@ async fn run_manager(
                     &cfg,
                     &kv_index,
                     &router_inflight_load,
+                    &decode_gate,
                     &introspector,
                     &mut pending,
                     &mut suppressed_discovery,
@@ -330,6 +336,7 @@ async fn run_manager(
                     &cfg,
                     &kv_index,
                     &router_inflight_load,
+                    &decode_gate,
                     &introspector,
                     &mut pending,
                     &mut suppressed_discovery,
@@ -345,6 +352,7 @@ async fn run_manager(
                     &registry,
                     &cfg,
                     &kv_index,
+                    &decode_gate,
                     &introspector,
                     &mut pending,
                 ).await;
@@ -355,6 +363,7 @@ async fn run_manager(
                     &registry,
                     &cfg,
                     &kv_index,
+                    &decode_gate,
                     &introspector,
                     &mut pending,
                     |w| {
@@ -370,6 +379,7 @@ async fn run_manager(
                     &registry,
                     &cfg,
                     &kv_index,
+                    &decode_gate,
                     &introspector,
                     &mut pending,
                     Worker::awaiting_bootstrap_port,
@@ -402,6 +412,7 @@ async fn handle_control_command(
     cfg: &Option<Arc<Config>>,
     kv_index: &Option<Arc<KvEventIndex>>,
     router_inflight_load: &Option<Arc<RouterInflightLoadRegistry>>,
+    decode_gate: &Option<Arc<DecodeGate>>,
     introspector: &Arc<WorkerIntrospector>,
     pending: &mut HashMap<WorkerId, PendingRegistration>,
     suppressed_discovery: &mut HashMap<WorkerId, WorkerSpec>,
@@ -442,6 +453,7 @@ async fn handle_control_command(
             let registry = Arc::clone(registry);
             let cfg = cfg.clone();
             let kv_index = kv_index.clone();
+            let decode_gate = decode_gate.clone();
             let introspector = Arc::clone(introspector);
             let control = Arc::clone(control);
             let metrics = metrics.clone();
@@ -451,7 +463,7 @@ async fn handle_control_command(
             let failed_registry = Arc::clone(&registry);
             let restore_tx = restore_tx.clone();
             let task = tokio::spawn(async move {
-                match register_one(spec, registry, cfg, kv_index, introspector).await {
+                match register_one(spec, registry, cfg, kv_index, decode_gate, introspector).await {
                     Ok(()) => {
                         control.mark_succeeded(&operation_id);
                         record_control_metric(&metrics, kind, true, submitted_at);
@@ -484,6 +496,7 @@ async fn handle_control_command(
                 registry,
                 kv_index,
                 router_inflight_load,
+                decode_gate,
                 "control",
             )
             .await;
@@ -497,6 +510,7 @@ async fn handle_control_command(
                     registry,
                     cfg,
                     kv_index,
+                    decode_gate,
                     introspector,
                     pending,
                 )
@@ -520,6 +534,7 @@ async fn restore_suppressed_url(
     registry: &Arc<WorkerRegistry>,
     cfg: &Option<Arc<Config>>,
     kv_index: &Option<Arc<KvEventIndex>>,
+    decode_gate: &Option<Arc<DecodeGate>>,
     introspector: &Arc<WorkerIntrospector>,
     pending: &mut HashMap<WorkerId, PendingRegistration>,
 ) {
@@ -553,9 +568,10 @@ async fn restore_suppressed_url(
         let registry = Arc::clone(registry);
         let cfg = cfg.clone();
         let kv_index = kv_index.clone();
+        let decode_gate = decode_gate.clone();
         let introspector = Arc::clone(introspector);
         let handle = tokio::spawn(async move {
-            let _ = register_one(spec, registry, cfg, kv_index, introspector).await;
+            let _ = register_one(spec, registry, cfg, kv_index, decode_gate, introspector).await;
         });
         pending.insert(
             id,
@@ -592,6 +608,7 @@ async fn handle_discovery_event(
     cfg: &Option<Arc<Config>>,
     kv_index: &Option<Arc<KvEventIndex>>,
     router_inflight_load: &Option<Arc<RouterInflightLoadRegistry>>,
+    decode_gate: &Option<Arc<DecodeGate>>,
     introspector: &Arc<WorkerIntrospector>,
     pending: &mut HashMap<WorkerId, PendingRegistration>,
     suppressed_discovery: &mut HashMap<WorkerId, WorkerSpec>,
@@ -622,10 +639,19 @@ async fn handle_discovery_event(
             let registry_t = registry.clone();
             let cfg_t = cfg.clone();
             let kv_index_t = kv_index.clone();
+            let decode_gate_t = decode_gate.clone();
             let introspector_t = introspector.clone();
             let pending_url = spec.url.clone();
             let handle = tokio::spawn(async move {
-                let _ = register_one(spec, registry_t, cfg_t, kv_index_t, introspector_t).await;
+                let _ = register_one(
+                    spec,
+                    registry_t,
+                    cfg_t,
+                    kv_index_t,
+                    decode_gate_t,
+                    introspector_t,
+                )
+                .await;
             });
             pending.insert(
                 id,
@@ -645,7 +671,15 @@ async fn handle_discovery_event(
                 // worker from being resurrected after it genuinely left.
                 let _ = prev.handle.await;
             }
-            remove_worker(&id, registry, kv_index, router_inflight_load, "discovery").await;
+            remove_worker(
+                &id,
+                registry,
+                kv_index,
+                router_inflight_load,
+                decode_gate,
+                "discovery",
+            )
+            .await;
         }
         DiscoveryEvent::ServicesChanged { id, services } => {
             if let Some(spec) = suppressed_discovery.get_mut(&id) {
@@ -680,6 +714,14 @@ async fn handle_discovery_event(
                     let prev_mode = w.mode();
                     tracing::info!("discovery: ~worker {id} mode→{mode:?}");
                     w.set_mode(mode);
+                    // Evict decode-gate entries when a worker leaves the prefill
+                    // role so departed prefill ranks do not retain semaphores;
+                    // in-flight DecodeSlots keep their OwnedSemaphorePermit.
+                    if prev_mode == WorkerMode::Prefill && mode != WorkerMode::Prefill {
+                        if let Some(gate) = decode_gate {
+                            gate.remove_worker(&id);
+                        }
+                    }
                     // A flip across the Decode boundary changes what the
                     // KV-event index may consume from this worker; rebuild
                     // its subscriptions off the event loop, tracked in
@@ -747,6 +789,7 @@ fn reconcile_unresolved_workers(
     registry: &Arc<WorkerRegistry>,
     cfg: &Option<Arc<Config>>,
     kv_index: &Option<Arc<KvEventIndex>>,
+    decode_gate: &Option<Arc<DecodeGate>>,
     introspector: &Arc<WorkerIntrospector>,
     pending: &mut HashMap<WorkerId, PendingRegistration>,
     unresolved: impl Fn(&Worker) -> bool,
@@ -787,9 +830,18 @@ fn reconcile_unresolved_workers(
         );
         let cfg_t = cfg.clone();
         let kv_index_t = kv_index.clone();
+        let decode_gate_t = decode_gate.clone();
         // The upsert keeps the live load and breaker state of a routable worker.
         let handle = tokio::spawn(async move {
-            let _ = register_one(spec, registry_t, cfg_t, kv_index_t, introspector_t).await;
+            let _ = register_one(
+                spec,
+                registry_t,
+                cfg_t,
+                kv_index_t,
+                decode_gate_t,
+                introspector_t,
+            )
+            .await;
         });
         pending.insert(
             id,
@@ -864,6 +916,7 @@ async fn register_one(
     registry: Arc<WorkerRegistry>,
     cfg: Option<Arc<Config>>,
     kv_index: Option<Arc<KvEventIndex>>,
+    decode_gate: Option<Arc<DecodeGate>>,
     introspector: Arc<WorkerIntrospector>,
 ) -> Result<(), RegisterWorkerError> {
     let worker_url = spec.url.clone();
@@ -937,6 +990,7 @@ async fn register_one(
     // process. Logging only a new or changed resolution keeps the reconcile
     // path quiet, matching why its own progress message stays at `debug!`.
     let previous = registry.get(&spec.id);
+    let previous_mode = previous.as_ref().map(|w| w.mode());
     let previous_protocol = previous.as_ref().map(|w| w.protocol());
     let previous_inline_system = previous.map(|w| w.supports_inline_system());
     let cb = cfg.as_ref().and_then(|c| cb_config_for_spec(&spec, c));
@@ -952,6 +1006,8 @@ async fn register_one(
         media_url_policy: info.media_url_policy,
         server_info_missing: info.server_info_missing,
     };
+    let worker_id = spec.id.clone();
+    let resolved_mode = spec.mode;
     let subscribe_kv = spec.mode != WorkerMode::Decode;
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration
@@ -966,6 +1022,11 @@ async fn register_one(
             "worker manager: refused to register worker due to mixed PD/plain configuration",
         );
         return Err(e.into());
+    }
+    if previous_mode == Some(WorkerMode::Prefill) && resolved_mode != WorkerMode::Prefill {
+        if let Some(gate) = decode_gate {
+            gate.remove_worker(&worker_id);
+        }
     }
     // After the insert, so the log describes a worker that is actually taking
     // traffic — a spec refused above never reaches the wire at all.
@@ -1000,6 +1061,7 @@ async fn remove_worker(
     registry: &Arc<WorkerRegistry>,
     kv_index: &Option<Arc<KvEventIndex>>,
     router_inflight_load: &Option<Arc<RouterInflightLoadRegistry>>,
+    decode_gate: &Option<Arc<DecodeGate>>,
     source: &'static str,
 ) {
     let worker_url = registry.get(id).map(|worker| worker.url.clone());
@@ -1015,6 +1077,9 @@ async fn remove_worker(
     }
     if let Some(load) = router_inflight_load {
         load.forget_worker(id);
+    }
+    if let Some(gate) = decode_gate {
+        gate.remove_worker(id);
     }
 }
 
@@ -2358,5 +2423,275 @@ mod tests {
         drop(tx);
         let _ = mgr.await;
         kv.shutdown().await;
+    }
+
+    /// Discovery `Removed` and `ModeChanged(Prefill -> Decode)` must evict the
+    /// worker's per-rank entries from `DecodeGate`, while sibling workers and
+    /// same-role updates remain untouched.
+    #[tokio::test]
+    async fn manager_evicts_decode_gate_on_discovery_remove_and_role_flip() {
+        use crate::workers::DecodeSlot;
+        use tokio::time::timeout;
+
+        let (url_a, _shutdown_a) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998,
+        }))
+        .await;
+        let (url_b, _shutdown_b) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8999,
+        }))
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let decode_gate = Arc::new(DecodeGate::new(NonZeroU32::new(2)));
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(16);
+        let manager_handle = tokio::spawn(run_manager(
+            rx,
+            None,
+            None,
+            None,
+            Arc::clone(&registry),
+            None,
+            None,
+            None,
+            Some(Arc::clone(&decode_gate)),
+            fast_introspector(),
+            RECONCILE_INTERVAL,
+        ));
+
+        let id_a = WorkerId("ns/prefill-a".into());
+        let id_b = WorkerId("ns/prefill-b".into());
+        for (id, url) in [(&id_a, url_a), (&id_b, url_b)] {
+            tx.send(DiscoveryEvent::Added(WorkerSpec {
+                id: id.clone(),
+                url,
+                mode: WorkerMode::Prefill,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        }
+        timeout(Duration::from_secs(2), async {
+            while registry.get(&id_a).is_none() || registry.get(&id_b).is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both prefill workers must register");
+
+        // Populate multiple DP ranks for both workers.
+        for id in [&id_a, &id_b] {
+            for rank in [None, Some(0), Some(1)] {
+                let slot = DecodeSlot::default();
+                decode_gate.admit(id, rank, &slot).await;
+                slot.release();
+            }
+        }
+        assert_eq!(decode_gate.len(), 6);
+
+        // DiscoveryEvent::Removed evicts id_a's 3 entries, keeping id_b's 3 entries.
+        tx.send(DiscoveryEvent::Removed { id: id_a.clone() })
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), async {
+            while registry.get(&id_a).is_some() || decode_gate.len() != 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("manager must evict decode_gate entries on DiscoveryEvent::Removed");
+
+        // Idempotent Prefill -> Prefill ModeChanged must keep id_b's entries intact.
+        tx.send(DiscoveryEvent::ModeChanged {
+            id: id_b.clone(),
+            mode: WorkerMode::Prefill,
+        })
+        .await
+        .unwrap();
+        // Follow with ServicesChanged on the same event loop to observe completion
+        // of the preceding ModeChanged deterministically.
+        tx.send(DiscoveryEvent::ServicesChanged {
+            id: id_b.clone(),
+            services: ["ns/prefill-svc".into()].into(),
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !registry
+                .get(&id_b)
+                .is_some_and(|w| w.services().contains("ns/prefill-svc"))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ServicesChanged barrier must be processed");
+        assert_eq!(
+            decode_gate.len(),
+            3,
+            "idempotent Prefill -> Prefill ModeChanged must preserve decode_gate entries"
+        );
+
+        // Flipping Prefill -> Decode must evict id_b's entries.
+        tx.send(DiscoveryEvent::ModeChanged {
+            id: id_b.clone(),
+            mode: WorkerMode::Decode,
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !decode_gate.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("manager must evict decode_gate entries when leaving Prefill role");
+
+        drop(tx);
+        let _ = manager_handle.await;
+    }
+
+    /// Control API `Remove` and `Replace(Prefill -> Decode)` must evict the
+    /// worker's `DecodeGate` entries, while a metadata-only `Replace` that keeps
+    /// the `Prefill` role must preserve the existing semaphore.
+    #[tokio::test]
+    async fn manager_evicts_decode_gate_on_control_remove_and_role_replace() {
+        use crate::workers::control::{ExternalWorkerSource, OperationState, WorkerInput};
+        use crate::workers::DecodeSlot;
+        use tokio::time::timeout;
+
+        let (url_a, _shutdown_a) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+        }))
+        .await;
+        let (url_b, _shutdown_b) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+        }))
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let decode_gate = Arc::new(DecodeGate::new(NonZeroU32::new(1)));
+        let (control, control_rx) =
+            WorkerControlService::new(Arc::clone(&registry), ExternalWorkerSource::Static);
+        let (discovery_tx, discovery_rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let manager_handle = tokio::spawn(run_with_config_and_control(
+            discovery_rx,
+            control_rx,
+            Arc::clone(&control),
+            None,
+            None,
+            None,
+            Some(Arc::clone(&decode_gate)),
+            None,
+        ));
+
+        let input = |url: &str, mode: WorkerMode, version: Option<&str>| WorkerInput {
+            url: url.into(),
+            mode,
+            model_ids: Vec::new(),
+            bootstrap_port: (mode == WorkerMode::Prefill).then_some(8998),
+            version_group: version.map(str::to_owned),
+            services: Default::default(),
+        };
+
+        let created_a = control
+            .create(input(&url_a, WorkerMode::Prefill, Some("v1")))
+            .expect("create worker a");
+        let created_b = control
+            .create(input(&url_b, WorkerMode::Prefill, Some("v1")))
+            .expect("create worker b");
+        timeout(Duration::from_secs(2), async {
+            while registry.get(&created_a.worker_id).is_none()
+                || registry.get(&created_b.worker_id).is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("control workers must register");
+
+        // Hold an in-flight slot on worker_a while replacing metadata in Prefill mode;
+        // the existing semaphore must be preserved (not evicted).
+        let held_slot = DecodeSlot::default();
+        decode_gate
+            .admit(&created_a.worker_id, Some(0), &held_slot)
+            .await;
+        let b_slot = DecodeSlot::default();
+        decode_gate
+            .admit(&created_b.worker_id, Some(0), &b_slot)
+            .await;
+        b_slot.release();
+        assert_eq!(decode_gate.len(), 2);
+
+        let meta_replace = control
+            .replace(
+                &created_a.worker_id,
+                input(&url_a, WorkerMode::Prefill, Some("v2")),
+                created_a.revision,
+            )
+            .expect("metadata replace");
+        timeout(Duration::from_secs(2), async {
+            while !control.get(&created_a.worker_id).is_some_and(|v| {
+                v.revision == Some(meta_replace.revision)
+                    && v.operation
+                        .is_some_and(|op| op.state == OperationState::Succeeded)
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("metadata replace must succeed");
+        assert_eq!(
+            decode_gate.len(),
+            2,
+            "same-role Prefill replace must preserve existing decode_gate entries"
+        );
+
+        // Replacing worker_a from Prefill -> Decode must evict its gate entry.
+        let role_replace = control
+            .replace(
+                &created_a.worker_id,
+                input(&url_a, WorkerMode::Decode, Some("v2")),
+                meta_replace.revision,
+            )
+            .expect("role replace");
+        timeout(Duration::from_secs(2), async {
+            while !control.get(&created_a.worker_id).is_some_and(|v| {
+                v.revision == Some(role_replace.revision)
+                    && v.operation
+                        .is_some_and(|op| op.state == OperationState::Succeeded)
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("role replace must succeed");
+        assert_eq!(decode_gate.len(), 1);
+        held_slot.release();
+
+        // Removing worker_b via control API must evict its remaining gate entry.
+        let removed_b = control
+            .remove(&created_b.worker_id, created_b.revision)
+            .expect("control remove");
+        timeout(Duration::from_secs(2), async {
+            while !control.get(&created_b.worker_id).is_some_and(|v| {
+                v.revision == Some(removed_b.revision)
+                    && v.deleted
+                    && v.operation
+                        .is_some_and(|op| op.state == OperationState::Succeeded)
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("control remove must succeed");
+        assert!(decode_gate.is_empty());
+
+        drop(discovery_tx);
+        manager_handle.abort();
     }
 }

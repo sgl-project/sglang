@@ -289,6 +289,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         let app = build_router(Arc::new(context));
 
@@ -709,6 +710,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         let app = build_router(context);
 
@@ -782,6 +784,7 @@ mod tests {
             discovery_rx,
             control_rx,
             Arc::clone(&control),
+            None,
             None,
             None,
             None,
@@ -869,6 +872,7 @@ mod tests {
             discovery_rx,
             control_rx,
             Arc::clone(&control),
+            None,
             None,
             None,
             None,
@@ -968,6 +972,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         let app = build_router(Arc::new(context));
 
@@ -1053,6 +1058,7 @@ mod tests {
             discovery_rx,
             control_rx,
             Arc::clone(&control),
+            None,
             None,
             None,
             None,

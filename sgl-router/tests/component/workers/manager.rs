@@ -109,6 +109,7 @@ async fn manager_processes_control_create_replace_and_remove() {
         None,
         None,
         None,
+        None,
         Some(metrics.clone()),
     ));
 
@@ -202,6 +203,7 @@ async fn manager_records_control_registration_failure() {
         None,
         None,
         None,
+        None,
     ));
 
     let created = control
@@ -285,6 +287,7 @@ async fn restore_after_failed_create_defers_to_accepted_retry() {
         discovery_rx,
         control_rx,
         control.clone(),
+        None,
         None,
         None,
         None,

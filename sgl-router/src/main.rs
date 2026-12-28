@@ -161,6 +161,7 @@ async fn main() -> Result<()> {
         Some(Arc::new(config.clone())),
         Some(Arc::clone(&engine_state)),
         Some(local_inflight_requests),
+        Some(Arc::clone(&app_context.decode_gate)),
         Some(Arc::clone(&app_context.metrics)),
     ));
     let app_context = Arc::new(app_context);
