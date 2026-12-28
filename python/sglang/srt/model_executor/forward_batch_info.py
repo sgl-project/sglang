@@ -824,6 +824,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For DP attention (padding / local info)
     dp_padding_mode: Optional[DpPaddingMode] = None
+    _dp_prefill_padding_checked: bool = False
     # for extend, local start pos and num tokens is different in logits processor
     # this will be computed in get_dp_local_info
     # this will be recomputed in LogitsMetadata.from_forward_batch
@@ -2065,34 +2066,40 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # eagerly with only the rows that exist.  Off keeps the MAX_LEN path
         # used by GPU prefill on MoE-TP; turn on for EP prefill (e.g. Ascend
         # ascend_ops).
-        prefill_cg = get_exec().graph.cuda_graph_config.prefill
-        max_len_with_idle_allowed = (
-            min(global_num_tokens) > 0
-            if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
-            else True
-        )
-        if (
-            self.can_run_dp_prefill_cuda_graph
-            and self.is_extend_in_batch
-            and prefill_cg.bs
-            and max(global_num_tokens) <= max(prefill_cg.bs)
-            and max_len_with_idle_allowed
-            and not prefill_graph_tolerates_sum_len()
-        ):
-            # Keep every DP rank on the same captured token bucket. The raw
-            # global maximum can sit between buckets, while the BCG replay
-            # requires a common padded shape for MoE collectives and attention.
-            bucket = min(
-                size for size in prefill_cg.bs if size >= max(global_num_tokens)
+        if self.can_run_dp_prefill_cuda_graph and self.is_extend_in_batch:
+            prefill_cg = get_exec().graph.cuda_graph_config.prefill
+            prefill_runner = getattr(model_runner, "prefill_cuda_graph_runner", None)
+            runner_buckets = getattr(prefill_runner, "capture_num_tokens", None)
+            prefill_buckets = (
+                runner_buckets
+                if isinstance(runner_buckets, (list, tuple)) and runner_buckets
+                else prefill_cg.bs
             )
-            prefill_runner = model_runner.prefill_cuda_graph_runner
-            if prefill_runner is not None and prefill_runner.can_replay_dp_padding(
-                dp_real_rows, bucket
+            max_len_with_idle_allowed = (
+                min(global_num_tokens) > 0
+                if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
+                else True
+            )
+            if (
+                prefill_buckets
+                and max(global_num_tokens) <= max(prefill_buckets)
+                and max_len_with_idle_allowed
+                and not prefill_graph_tolerates_sum_len()
             ):
-                dp_padding_mode = DpPaddingMode.MAX_LEN
-                global_num_tokens = [bucket] * sync_group_size
-            else:
-                self.can_run_dp_prefill_cuda_graph = False
+                # Keep every DP rank on the same captured token bucket. The raw
+                # global maximum can sit between buckets, while the BCG replay
+                # requires a common padded shape for MoE collectives and attention.
+                bucket = min(
+                    size for size in prefill_buckets if size >= max(global_num_tokens)
+                )
+                if prefill_runner is not None and prefill_runner.can_replay_dp_padding(
+                    dp_real_rows, bucket
+                ):
+                    dp_padding_mode = DpPaddingMode.MAX_LEN
+                    global_num_tokens = [bucket] * sync_group_size
+                    self._dp_prefill_padding_checked = True
+                else:
+                    self.can_run_dp_prefill_cuda_graph = False
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN

@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,8 @@ class ForwardContext:
     tbo_parent_token_range: Optional[tuple[int, int]] = None
     # This DP rank's first parent row when the child's MoE sees gathered rows.
     tbo_parent_dp_offset: Optional[int] = None
+    # The active phase, including for eager forwards with prefill graphs disabled.
+    forward_mode: Optional[ForwardMode] = None
 
 
 _current: Optional[ForwardContext] = None
@@ -100,16 +103,33 @@ def forward_context(
     ctx: ForwardContext, *, forward_batch: Optional[ForwardBatch] = None
 ):
     if forward_batch is not None:
+        forward_mode = getattr(forward_batch, "forward_mode", None)
         ctx = replace(
             ctx,
             moe_num_token_non_padded=forward_batch.moe_num_token_non_padded,
             moe_dp_real_rows=forward_batch.moe_dp_real_rows,
+            forward_mode=(
+                forward_mode if forward_mode is not None else ctx.forward_mode
+            ),
         )
-    elif ctx.moe_num_token_non_padded is None and _current is not None:
+    elif _current is not None:
         ctx = replace(
             ctx,
-            moe_num_token_non_padded=_current.moe_num_token_non_padded,
-            moe_dp_real_rows=_current.moe_dp_real_rows,
+            moe_num_token_non_padded=(
+                ctx.moe_num_token_non_padded
+                if ctx.moe_num_token_non_padded is not None
+                else _current.moe_num_token_non_padded
+            ),
+            moe_dp_real_rows=(
+                ctx.moe_dp_real_rows
+                if ctx.moe_dp_real_rows is not None
+                else _current.moe_dp_real_rows
+            ),
+            forward_mode=(
+                ctx.forward_mode
+                if ctx.forward_mode is not None
+                else _current.forward_mode
+            ),
         )
     prev = set_forward_context(ctx)
     try:
