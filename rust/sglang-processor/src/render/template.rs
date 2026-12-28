@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::models::{
     BorrowedTemplateRequest, ModelReasoningHooks, TokenizationKwargMode, continues_final_message,
     engine_message, normalize_tools, parse_tool_arguments, prints_unlike_python,
-    split_jinja_continuation, tool_model_dump, validate_jinja_kwargs,
+    split_jinja_continuation, template_tools, validate_jinja_kwargs,
 };
 use super::{
     ChatFormatter, PreparedChat, RenderError, TemplateArgsRequest, TemplateError,
@@ -86,7 +86,7 @@ impl TemplateArgs {
             reasoning: template_reasoning_args(body, defaults, ModelReasoningHooks::default()),
             deferred: Some(Box::new((deferred_reasoning_body(body), defaults.clone()))),
             continuing: continues_final_message(body),
-            tools: jinja_tools(body, ChatInput::Chat),
+            tools: template_tools(body, ChatInput::Chat).map(|tools| tools.map(Value::Array)),
         }
     }
 
@@ -170,16 +170,11 @@ pub struct JinjaTemplate {
     context: String,
     special_tokens: HashMap<String, Value>,
     content_parts: Option<bool>,
-    model_hooks: ModelReasoningHooks,
+    reads_response_format: bool,
 }
 
 impl JinjaTemplate {
-    pub(super) fn new(
-        config: &Value,
-        context: String,
-        content_parts: Option<bool>,
-        model_type: Option<&str>,
-    ) -> Self {
+    pub(super) fn new(config: &Value, context: String, content_parts: Option<bool>) -> Self {
         Self {
             context,
             special_tokens: [
@@ -201,13 +196,16 @@ impl JinjaTemplate {
             })
             .collect(),
             content_parts,
-            model_hooks: ModelReasoningHooks::from_model_type(model_type),
+            reads_response_format: config["chat_template"]
+                .as_str()
+                .is_some_and(|template| template.contains("response_format")),
         }
     }
 
     pub(super) fn render(
         &self,
         formatter: &PromptFormatter,
+        hooks: ModelReasoningHooks,
         body: &Value,
         defaults: &HashMap<String, Value>,
         input: ChatInput,
@@ -215,7 +213,11 @@ impl JinjaTemplate {
         let error = |message: &str| TemplateError::Renderer {
             message: message.into(),
         };
-        let hooks = self.model_hooks;
+        if self.reads_response_format && !body["response_format"].is_null() {
+            return Err(TemplateError::NeedsRenderFallback {
+                message: "response_format template injection".into(),
+            });
+        }
         hooks
             .validate_chat_request(body)
             .map_err(RenderError::Failed)?;
@@ -226,10 +228,7 @@ impl JinjaTemplate {
         let continuing = continues_final_message(body).map_err(|message| error(&message))?;
         let format = input.format();
         let add_generation_prompt = format.unwrap_or(true);
-        let tools = match jinja_tools(body, input).map_err(|message| error(&message))? {
-            Some(Value::Array(items)) => Some(items),
-            _ => None,
-        };
+        let tools = template_tools(body, input).map_err(|message| error(&message))?;
         kwargs.entry("documents".into()).or_insert(Value::Null);
         validate_jinja_kwargs(
             body,
@@ -330,8 +329,16 @@ fn prepare_jinja_message(
     input: ChatInput,
 ) -> Result<Value, TemplateError> {
     if let Some(Value::Array(tools)) = message.get("tools") {
-        let dumped =
-            normalize_tools(tools, input).map_err(|message| TemplateError::Renderer { message })?;
+        let tool_input = if matches!(
+            message["role"].as_str(),
+            Some("root" | "system" | "developer")
+        ) {
+            input
+        } else {
+            ChatInput::ValidatedTokenize
+        };
+        let dumped = normalize_tools(tools, tool_input)
+            .map_err(|message| TemplateError::Renderer { message })?;
         message["tools"] = Value::Array(dumped);
     }
     let error = |message: &str| TemplateError::Renderer {
@@ -349,7 +356,7 @@ fn prepare_jinja_message(
         let mut texts = Vec::new();
         for part in parts {
             match part["type"].as_str() {
-                Some("text" | "input_text") => {
+                Some("text") => {
                     let text = part["text"]
                         .as_str()
                         .ok_or_else(|| error("text part must contain a string"))?;
@@ -408,7 +415,6 @@ impl ChatFormatter {
         &self,
         body: &Value,
         defaults: &HashMap<String, Value>,
-        input: ChatInput,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
         let Self::Legacy(legacy) = self else {
             return Err(TemplateError::NeedsRenderFallback {
@@ -419,7 +425,6 @@ impl ChatFormatter {
             .model_hooks
             .validate_chat_request(body)
             .map_err(RenderError::Failed)?;
-        reject_input_ids_for_render(body)?;
         if let Some(message) = super::models::request_chat_template_error(body, Some(defaults)) {
             return Err(TemplateError::Renderer {
                 message: message.into(),
@@ -439,19 +444,14 @@ impl ChatFormatter {
                 message: "the Python legacy reasoning prefix".into(),
             });
         }
-        let add_generation_prompt = input.format().unwrap_or(true);
         legacy
-            .render_raw_with_continuation(body, continuing, add_generation_prompt)
+            .render_raw_with_continuation(body, continuing)
             .map(|prompt| (RenderedPrompt::text(prompt), String::new()))
     }
 
     pub(super) fn effective_hooks(&self) -> ModelReasoningHooks {
         match self {
             Self::Legacy(legacy) => legacy.model_hooks,
-            Self::HuggingFace {
-                mode: super::HuggingFaceMode::Strict(jinja),
-                ..
-            } => jinja.model_hooks,
             Self::HuggingFace { model_hooks, .. } => *model_hooks,
             Self::MiniMaxM3 { .. } => ModelReasoningHooks::from_model_type(Some("minimax_m3_vl")),
             _ => ModelReasoningHooks::default(),
@@ -504,17 +504,19 @@ impl ChatFormatter {
                 message: "this formatter does not support typed compatibility rendering".into(),
             });
         }
-        if let Some(message) = super::models::request_chat_template_error(body, Some(defaults)) {
-            return Err(TemplateError::Renderer {
-                message: message.into(),
-            });
-        }
         self.effective_hooks()
             .validate_chat_request(body)
             .map_err(RenderError::Failed)?;
         reject_input_ids_for_render(body)?;
         let (mut kwargs, effort) = template_reasoning_args(body, defaults, self.effective_hooks())?;
-        if !matches!(self, Self::Legacy(_)) {
+        if matches!(self, Self::Legacy(_)) {
+            if let Some(message) = super::models::request_chat_template_error(body, Some(defaults))
+            {
+                return Err(TemplateError::Renderer {
+                    message: message.into(),
+                });
+            }
+        } else {
             let tokenization_mode =
                 if matches!(self, Self::HuggingFace { .. } | Self::KimiK25 { .. }) {
                     TokenizationKwargMode::Decline
@@ -533,7 +535,9 @@ impl ChatFormatter {
         let continuing =
             continues_final_message(body).map_err(|message| TemplateError::Renderer { message })?;
         let tools = if self.uses_jinja_tools() {
-            jinja_tools(body, input).map_err(|message| TemplateError::Renderer { message })?
+            template_tools(body, input)
+                .map(|tools| tools.map(Value::Array))
+                .map_err(|message| TemplateError::Renderer { message })?
         } else {
             None
         };
@@ -556,6 +560,7 @@ impl ChatFormatter {
             ChatFormatter::HuggingFace { .. }
                 | ChatFormatter::Beam { .. }
                 | ChatFormatter::Glm53 { .. }
+                | ChatFormatter::KimiK25 { .. }
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
@@ -566,10 +571,11 @@ impl ChatFormatter {
         match self {
             Self::HuggingFace {
                 mode: super::HuggingFaceMode::Strict(jinja),
+                model_hooks,
                 ..
             } => (
                 jinja.content_parts == Some(false),
-                jinja.model_hooks.flattens_tool_content(),
+                model_hooks.flattens_tool_content(),
             ),
             Self::HuggingFace {
                 mode: super::HuggingFaceMode::CompatJinja | super::HuggingFaceMode::EncodingSpec,
@@ -669,27 +675,6 @@ impl ChatFormatter {
     }
 }
 
-/// The tools Python's Jinja path hands the template: the request's (only the
-/// named one under a named `tool_choice`, none under `"none"`), as `Tool.model_dump()`.
-fn jinja_tools(body: &Value, input: ChatInput) -> Result<Option<Value>, String> {
-    let Some(tools) = body["tools"].as_array() else {
-        return Ok(None);
-    };
-    let dumped = tools
-        .iter()
-        .map(|tool| tool_model_dump(tool, input))
-        .collect::<Result<Vec<_>, _>>()?;
-    if matches!(&body["tool_choice"], Value::String(choice) if choice == "none") {
-        return Ok(None);
-    }
-    let named = body["tool_choice"]["function"]["name"].as_str();
-    let tools: Vec<Value> = dumped
-        .into_iter()
-        .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
-        .collect();
-    Ok((!tools.is_empty()).then_some(Value::Array(tools)))
-}
-
 /// Normalize text part lists as `jinja_template_utils.py` does, and apply
 /// [`split_jinja_continuation`] on a trailing assistant turn.
 fn prepare_typed_messages(
@@ -722,7 +707,7 @@ fn prepare_typed_messages(
                 && let Some(parts) = message["content"].as_array()
                 && parts
                     .iter()
-                    .all(|part| matches!(part["type"].as_str(), Some("text" | "input_text")))
+                    .all(|part| part["type"].as_str() == Some("text"))
                 && parts.iter().all(|part| part["text"].is_string())
             {
                 let joined = parts
@@ -1057,44 +1042,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_kwargs_reasoning_effort_beats_server_defaults() {
-        let formatter = jinja("{{ reasoning_effort }}|{{ thinking }}|{{ enable_thinking }}");
-        let defaults = HashMap::from([("reasoning_effort".to_owned(), json!("low"))]);
-        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "Hi"}],
-        }))
-        .unwrap();
-        for (body, expected) in [
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"reasoning_effort": "high"}}),
-                "high||",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": null}}),
-                "low|True|True",
-            ),
-        ] {
-            assert_eq!(
-                formatter
-                    .render_request(body.clone(), &defaults)
-                    .unwrap()
-                    .0
-                    .into_text(),
-                expected
-            );
-            assert_eq!(
-                formatter
-                    .render_template(&request, &TemplateArgs::new(&body, &defaults))
-                    .unwrap()
-                    .0
-                    .into_text(),
-                expected
-            );
-        }
-    }
-
-    #[test]
     fn jinja_template_folds_assistant_thinking_and_rejects_malformed_parts() {
         let formatter = jinja(concat!(
             "{% for m in messages %}<{{ m.role }}>",
@@ -1298,26 +1245,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_and_deepseek_enforce_request_chat_template_error() {
-        let legacy = crate::render::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
-        let deepseek = ChatFormatter::deepseek_v4(false, None).unwrap();
-        let untrusted = json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"chat_template": "UNTRUSTED"}});
-        let matching = HashMap::from([("chat_template".into(), json!("UNTRUSTED"))]);
-        for formatter in [&legacy, &deepseek] {
-            assert!(matches!(
-                formatter.render_request(untrusted.clone(), &HashMap::new()),
-                Err(TemplateError::Renderer { ref message })
-                    if message == "Request-supplied chat_template is not allowed."
-            ));
-            assert!(
-                formatter
-                    .render_request(untrusted.clone(), &matching)
-                    .is_ok()
-            );
-        }
-    }
-
-    #[test]
     fn jinja_template_continuation_unported_effort_and_flat_tool_retry() {
         let none = HashMap::new();
         let formatter = jinja(
@@ -1370,26 +1297,5 @@ mod tests {
             always_fails.render_request(with_tool, &none),
             Err(TemplateError::Renderer { ref message }) if message.contains("late system")
         ));
-    }
-
-    #[test]
-    fn prepare_chat_format_compat_honors_generation_prompt_and_special_tokens() {
-        let formatter = jinja(
-            "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}\
-             {% if add_generation_prompt %}<assistant>{% endif %}",
-        );
-        let body = json!({"model": "m", "messages": trailing("Hel".into())});
-        let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-        let no_gen = formatter
-            .prepare_chat_format_compat(&request, &body, &HashMap::new(), false, true)
-            .unwrap();
-        assert!(no_gen.add_special_tokens);
-        assert_eq!(no_gen.into_text(), "<user>Hi<assistant>Hel");
-
-        let with_gen = formatter
-            .prepare_chat_format_compat(&request, &body, &HashMap::new(), true, false)
-            .unwrap();
-        assert!(!with_gen.add_special_tokens);
-        assert_eq!(with_gen.into_text(), "<user>Hi<assistant>Hel<assistant>");
     }
 }

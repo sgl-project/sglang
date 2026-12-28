@@ -566,6 +566,9 @@ pub fn lower_chat_value(
             if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
                 return Err(Unsupported("invalid_request"));
             }
+            if last["content"].is_array() && parser.is_some() {
+                return Err(Unsupported("continue_final_message"));
+            }
             Some(last["content"].as_str().unwrap_or_default().to_owned())
         }
         _ => None,
