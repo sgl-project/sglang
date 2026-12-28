@@ -278,8 +278,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     # initial tracking slots); the storage binds it from the state policy.
     fresh_request_state_slots = 1
     # Bound at construction: the sizing plan, and (once the storage binds
-    # them) each window's retained tail by sub-pool.
+    # them) the KVStorage handle and each window's retained tail by sub-pool.
     plan = None
+    storage = None
     retained_windows: Optional[Dict[str, int]] = None
     # Under pipeline parallelism, every stage's geometry, which every capacity
     # question is asked of (`install_stage_capacity`); None on a single stage.

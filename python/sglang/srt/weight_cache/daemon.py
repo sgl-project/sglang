@@ -269,6 +269,7 @@ class WeightCacheDaemon:
             initialize_model_parallel,
             model_parallel_is_initialized,
         )
+        from sglang.srt.utils import monkey_patch_p2p_access_check
 
         if model_parallel_is_initialized():
             logger.info(
@@ -278,6 +279,8 @@ class WeightCacheDaemon:
             return
 
         # Group construction must use the same collective backends as the client.
+        if not get_parallel().enable_p2p_check:
+            monkey_patch_p2p_access_check()
         _set_all_reduce_flags()
 
         # Initialize distributed environment
