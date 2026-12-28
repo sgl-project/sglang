@@ -566,6 +566,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # "Borrowed" into a dedicated "Forward-resolved snapshot" group.
     # The original sequence length without being chunked. Qwen-1M related.
     orig_seq_lens: Optional[torch.Tensor] = None
+    # Original prompt lengths for reference SWA. Unlike orig_seq_lens these
+    # exclude generated tokens when a retracted request is prefetched again.
+    reference_lens_cpu: Optional[List[int]] = None
 
     # This iteration's KV ids, translated once per sub-pool (`IterationIds`).
     # Every forward of the iteration holds the same plan; `out_cache_loc` is
@@ -643,9 +646,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For two-batch overlap
     tbo_split_seq_index: Optional[int] = None
-
-    # the decode graph owns input_ids and positions until replay or eager fallback
-    input_ids_from_graph: bool = False
 
     # === Borrowed from ScheduleBatch: host metadata (CPU lists / mirrors) ===
     # Optional seq_lens on cpu (CPU mirror of seq_lens)
@@ -842,6 +842,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For Qwen2-VL
     mrope_positions: torch.Tensor = None
+
+    # Eager draft selection survives registry copies. Other batches leave it unset.
+    _qwen_mtp_last_token_only: Optional[bool] = None
 
     # For two-batch overlap
     tbo_parent_token_range: Optional[Tuple[int, int]] = None
@@ -1075,7 +1078,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         pp_loras: Optional[set[Optional[str]]] = None,
         iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
-        input_ids_from_graph: bool = False,
     ):
         # init_new must not mutate ScheduleBatch; use explicit forward overrides.
         # Speculative forwards share iteration_ids and select their write_cols;
@@ -1177,6 +1179,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 else None
             ),
             orig_seq_lens=batch.orig_seq_lens,
+            reference_lens_cpu=(
+                [len(req.origin_input_ids) for req in batch.reqs]
+                if _is_npu
+                and model_runner.prefill_aware_swa
+                and batch.forward_mode.is_extend_without_speculative()
+                else None
+            ),
             out_cache_loc_dsv4=batch.out_cache_loc_dsv4,
             engram_history=batch.engram_history,
             engram_staged_rows=batch.engram_staged_rows,
@@ -1220,7 +1229,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             tbo_split_seq_index=batch.tbo_split_seq_index,
-            input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
             input_candidate_selectors=input_candidate_selectors(batch),
@@ -1347,7 +1355,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         # Init position information
         if ret.forward_mode.is_decode() or ret.forward_mode.is_target_verify():
-            if ret.positions is None and not ret.input_ids_from_graph:
+            if ret.positions is None:
                 ret.positions = clamp_position(batch.seq_lens)
         else:
             if isinstance(extend_seq_lens, list):

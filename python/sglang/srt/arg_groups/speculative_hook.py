@@ -253,15 +253,23 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
         )
 
+    if cfg.speculative_use_rejection_sampling and cfg.device == "xpu":
+        # Speculative verify on XPU is greedy for every algorithm, so the flag
+        # would otherwise be accepted and silently ignored.
+        raise ValueError(
+            "--speculative-use-rejection-sampling is not supported on XPU; "
+            "speculative verify on XPU is greedy."
+        )
+
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
             raise ValueError(
                 "--speculative-use-block-verification only supports EAGLE / EAGLE3 / "
                 "NEXTN / DFLASH / DSPARK."
             )
-        if cfg.device != "cuda":
+        if cfg.device not in ("cuda", "npu"):
             raise ValueError(
-                "--speculative-use-block-verification only supports CUDA or ROCm."
+                "--speculative-use-block-verification only supports CUDA, ROCm, or NPU."
             )
         # Block verification needs sampled proposals and their full distributions.
         # The DFLASH family's sampled drafts always carry them.

@@ -489,7 +489,6 @@ def capture_cuda_graphs(
 
     decode_runner: Optional[BaseRunner] = None
     if capture_decode_cuda_graph:
-        model_runner.maybe_init_uocr_greedy_graph()
         if current_platform.capabilities.graph_capture:
             decode_runner = capture_decode_graph(
                 model_runner=model_runner, prefill_runner=prefill_runner

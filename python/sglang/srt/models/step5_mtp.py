@@ -26,6 +26,7 @@ from sglang.srt.models.step5 import (
     final_norm_with_pre_norm,
 )
 from sglang.srt.models.utils import keeps_no_quant_config
+from sglang.srt.platforms import current_platform
 
 _MTP_OWN_WEIGHTS = {
     "enorm.weight": "enorm.weight",
@@ -162,7 +163,7 @@ class Step5MTP(nn.Module):
     def set_embed_and_head(self, embed: torch.Tensor, head: torch.Tensor) -> None:
         del self.embed_tokens.weight
         self.embed_tokens.weight = embed
-        torch.cuda.empty_cache()
+        current_platform.empty_cache()
 
     @torch.no_grad()
     def forward(
