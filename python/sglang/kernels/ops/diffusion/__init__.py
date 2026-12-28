@@ -248,7 +248,6 @@ _EXPORTS: dict[str, str] = {
     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
     "can_use_fused_situ_softcap_mul": "activation.situ_softcap_mul_bitexact",
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
-    "can_use_fused_snake_bitexact": "activation.snake_bitexact",
     "fused_snake_bitexact": "activation.snake_bitexact",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",

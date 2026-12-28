@@ -10,6 +10,7 @@ is therefore quality-gated, so it is tested through its mount protocol in
 """
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -17,7 +18,6 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     can_use_fused_situ_softcap_mul,
-    can_use_fused_snake_bitexact,
     fused_bias_glu,
     fused_bias_silu,
     fused_packed_silu_mul_bitexact,
@@ -300,14 +300,30 @@ def test_fused_snake_bitexact_guards_and_cuda_graph():
     alpha = torch.randn(1, 16, 1, device="cuda", dtype=torch.bfloat16)
     beta = torch.randn(1, 16, 1, device="cuda", dtype=torch.bfloat16)
     with torch.enable_grad():
-        assert not can_use_fused_snake_bitexact(x, alpha)
+        inputs = [t.detach().requires_grad_() for t in (x, alpha, beta)]
+        actual = fused_snake_bitexact(*inputs, logscale=True)
+        expected = _eager_snake(*inputs, logscale=True)
+        assert torch.equal(actual, expected)
+        for grad, ref in zip(
+            torch.autograd.grad(actual.sum(), inputs),
+            torch.autograd.grad(expected.sum(), inputs),
+        ):
+            assert torch.equal(grad, ref)
+
     with torch.inference_mode():
-        assert can_use_fused_snake_bitexact(x, alpha, beta)
-        assert not can_use_fused_snake_bitexact(x.cpu(), alpha.cpu())
-        assert not can_use_fused_snake_bitexact(x, alpha.float())
-        assert not can_use_fused_snake_bitexact(x, alpha, beta.float())
-        assert not can_use_fused_snake_bitexact(x, alpha[:, :8, :])
-        assert not can_use_fused_snake_bitexact(x.squeeze(0), alpha)
+        for args in [
+            (x.cpu(), alpha.cpu()),
+            (x, alpha.float()),
+            (x, alpha, beta.float()),
+        ]:
+            assert torch.equal(fused_snake_bitexact(*args), _eager_snake(*args))
+        for args in [
+            (x, alpha[:, :8, :]),
+            (x.squeeze(0), alpha),
+            (x, alpha, beta.cpu()),
+        ]:
+            with pytest.raises(ValueError):
+                fused_snake_bitexact(*args)
 
         # Non-contiguous sliced input + CUDA Graph capture/replay parity
         sliced = torch.randn(1, 16, 256, device="cuda", dtype=torch.bfloat16)[..., ::2]
@@ -350,6 +366,26 @@ def test_fused_snake_exceeds_grid_y():
     with torch.inference_mode():
         out = fused_snake_bitexact(x, alpha)
         assert torch.equal(out, _eager_snake(sample, alpha).expand_as(x))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
+def test_fused_snake_threaded_device_guard():
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two CUDA devices")
+    x = torch.randn(2, 16, 1025, device="cuda:1", dtype=torch.bfloat16)
+    alpha = torch.ones(1, 16, 1, device=x.device, dtype=x.dtype)
+
+    @torch.inference_mode()
+    def run():
+        with torch.cuda.device(0):
+            out = fused_snake_bitexact(x, alpha)
+            assert torch.cuda.current_device() == 0
+            return out
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        actual = pool.submit(run).result()
+    assert actual.device == x.device
+    assert torch.equal(actual, _eager_snake(x, alpha))
 
 
 if __name__ == "__main__":

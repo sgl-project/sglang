@@ -22,6 +22,7 @@ import triton  # type: ignore
 import triton.language as tl  # type: ignore
 from triton.language.extra.cuda import libdevice  # type: ignore
 
+from sglang.kernels.jit.utils import device_guard
 from sglang.kernels.numerics import div_rn_f32, mul_rn_f32
 from sglang.kernels.ops.diffusion.common.platform import is_cuda
 
@@ -96,34 +97,17 @@ def _snake_bitexact_kernel(
     tl.store(out_ptr + row_base + t_offs, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def can_use_fused_snake_bitexact(
-    x: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor | None = None,
-) -> bool:
-    """Return True if ``(x, alpha, beta)`` satisfies the bit-exact CUDA contract."""
-    if not (
-        is_cuda()
-        and not torch.is_grad_enabled()
+def _can_fuse_snake(x, alpha, beta):
+    return (
+        not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
         and x.is_cuda
-        and x.ndim >= 3
+        and is_cuda()
         and x.numel() > 0
         and x.dtype in _SUPPORTED_DTYPES
-        and alpha.is_cuda
-        and alpha.device == x.device
         and alpha.dtype == x.dtype
-        and alpha.numel() == x.shape[1]
-    ):
-        return False
-    if beta is not None and not (
-        beta.is_cuda
-        and beta.device == x.device
-        and beta.dtype == x.dtype
-        and beta.numel() == x.shape[1]
-    ):
-        return False
-    return True
+        and (beta is None or beta.dtype == x.dtype)
+    )
 
 
 def fused_snake_bitexact(
@@ -134,13 +118,31 @@ def fused_snake_bitexact(
     logscale: bool = False,
     eps: float = 1e-9,
 ) -> torch.Tensor:
-    """Bit-exact fused Snake / SnakeBeta activation over ``[B, C, *spatial]``."""
-    if not can_use_fused_snake_bitexact(x, alpha, beta):
-        raise RuntimeError("invalid input for fused_snake_bitexact")
+    """Snake / SnakeBeta over [B, C, *spatial], with eager fallback outside CUDA inference."""
+    if x.ndim < 3:
+        raise ValueError(
+            "Snake expects a batch, channels and at least one spatial dimension"
+        )
+    batch, channels = x.shape[:2]
+    for param in (alpha, beta):
+        if param is not None and (
+            param.device != x.device or param.numel() != channels
+        ):
+            raise ValueError(
+                "Snake parameters must have one value per channel on the input device"
+            )
 
     orig_shape = x.shape
-    batch, channels = orig_shape[0], orig_shape[1]
-    x_flat = x.reshape(batch, channels, -1)
+    x_flat = x.flatten(2)
+    if not _can_fuse_snake(x, alpha, beta):
+        a = alpha.reshape(1, channels, 1)
+        b = a if beta is None else beta.reshape(1, channels, 1)
+        if logscale:
+            a = torch.exp(a)
+            b = a if beta is None else torch.exp(b)
+        y = x_flat + (b + eps).reciprocal() * torch.sin(a * x_flat).pow(2)
+        return y.reshape(orig_shape)
+
     t_len = x_flat.shape[2]
     alpha_1d = alpha.reshape(channels).contiguous()
     beta_1d = alpha_1d if beta is None else beta.reshape(channels).contiguous()
@@ -151,20 +153,22 @@ def fused_snake_bitexact(
     rows = batch * channels
     flat_tiles = tiles_per_row if tiles_per_row > 65535 else 0
     grid = (rows * tiles_per_row,) if flat_tiles else (rows, tiles_per_row)
-    _snake_bitexact_kernel[grid](
-        out,
-        x_flat,
-        alpha_1d,
-        beta_1d,
-        channels,
-        t_len,
-        flat_tiles,
-        x_flat.is_contiguous(),
-        *x_flat.stride(),
-        float(eps),
-        LOGSCALE=logscale,
-        DTYPE_CODE=_DTYPE_TO_CODE[x.dtype],
-        BLOCK_T=block_t,
-        enable_fp_fusion=False,
-    )
+    # DAC worker threads can start on a different device from the input.
+    with device_guard(x):
+        _snake_bitexact_kernel[grid](
+            out,
+            x_flat,
+            alpha_1d,
+            beta_1d,
+            channels,
+            t_len,
+            flat_tiles,
+            x_flat.is_contiguous(),
+            *x_flat.stride(),
+            float(eps),
+            LOGSCALE=logscale,
+            DTYPE_CODE=_DTYPE_TO_CODE[x.dtype],
+            BLOCK_T=block_t,
+            enable_fp_fusion=False,
+        )
     return out.reshape(orig_shape)

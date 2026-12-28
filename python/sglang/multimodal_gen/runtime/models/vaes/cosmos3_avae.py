@@ -24,21 +24,9 @@ class Snake1d(nn.Module):
         self.logscale = logscale
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from sglang.kernels.ops.diffusion import (
-            can_use_fused_snake_bitexact,
-            fused_snake_bitexact,
-        )
+        from sglang.kernels.ops.diffusion import fused_snake_bitexact
 
-        if can_use_fused_snake_bitexact(x, self.alpha, self.beta):
-            return fused_snake_bitexact(
-                x, self.alpha, self.beta, logscale=self.logscale
-            )
-        shape = x.shape
-        alpha = torch.exp(self.alpha) if self.logscale else self.alpha
-        beta = torch.exp(self.beta) if self.logscale else self.beta
-        x = x.reshape(shape[0], shape[1], -1)
-        x = x + (beta + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)
-        return x.reshape(shape)
+        return fused_snake_bitexact(x, self.alpha, self.beta, logscale=self.logscale)
 
 
 class OobleckResidualUnit(nn.Module):
