@@ -1,6 +1,5 @@
 import asyncio
 import unittest
-from unittest.mock import Mock
 
 from utils import (
     StreamFixture,
@@ -91,7 +90,6 @@ class CustomToolShimTestCase(CustomTestCase):
         output_items = serving._make_response_output_items(
             request,
             '[{"name": "emit_command", "parameters": {"input": "pwd"}}]',
-            tokenizer=Mock(),
             require_reasoning=False,
         )
         (item,) = output_items
@@ -119,7 +117,7 @@ class CustomToolShimTestCase(CustomTestCase):
                     )
                     raw = '[{"name":"emit_command","parameters":{"input":"pwd"}}]'
                     (item,) = serving._make_response_output_items(
-                        request, raw, tokenizer=Mock(), require_reasoning=False
+                        request, raw, require_reasoning=False
                     )
                     self.assertEqual(
                         item.type,
@@ -253,13 +251,6 @@ class CustomToolStreamTestCase(CustomTestCase):
         )
 
 
-GLM47_CALL = (
-    "<tool_call>emit_command"
-    "<arg_key>input</arg_key><arg_value>pwd</arg_value>"
-    "</tool_call>"
-)
-
-
 class ReasoningEncryptedContentTestCase(CustomTestCase):
     def test_state_survives_encode_decode(self):
         for text in ("", "step one\nstep two", "naïve 😀"):
@@ -293,7 +284,6 @@ class ReasoningEncryptedContentTestCase(CustomTestCase):
         output_items = serving._make_response_output_items(
             request,
             "because</think>answer",
-            tokenizer=Mock(),
             require_reasoning=True,
         )
         self.assertEqual(

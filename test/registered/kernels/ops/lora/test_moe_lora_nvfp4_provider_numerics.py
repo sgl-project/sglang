@@ -73,10 +73,10 @@ def _marlin_quant_info(family, w13, w2, gated):
     return MoeLoraNvFp4MarlinQuantInfo.from_layer(layer), *dequant
 
 
-# Exercise gated MXFP4 and non-gated NVFP4 intermediate padding.
+# Exercise gated MXFP4 and NVFP4 and non-gated NVFP4 intermediate padding.
 @pytest.mark.parametrize(
     "family,slices,intermediate",
-    [("mxfp4", 2, 96), ("nvfp4", 2, _I), ("nvfp4", 1, 64)],
+    [("mxfp4", 2, 96), ("nvfp4", 2, 96), ("nvfp4", 2, _I), ("nvfp4", 1, 64)],
 )
 def test_fp4_marlin_gateup_and_down_match_reference(family, slices, intermediate):
     _skip_unless_supported()
