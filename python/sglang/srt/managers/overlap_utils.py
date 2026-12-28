@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence
@@ -756,6 +757,11 @@ class FutureMap:
             return
         if self.publish_ready is not None and stream_ordered:
             self._publish_fresh = False
+            if not _is_hip:
+                # SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS: the gather runs on the
+                # calling (forward) stream; the wait orders it after a publish
+                # recorded on any stream (no host sync).
+                self.publish_ready.wait()
         elif self.publish_ready is not None:
             if _DEBUG_ASSERT:
                 # Consume-once: every event wait must be re-armed by a fresh
@@ -837,15 +843,19 @@ class FutureMap:
             self.confidence_relay.scatter(indices, confidence)
         # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream.
         if self.spec_algo.is_some():
-            if self.publish_ready is None:
-                self.publish_ready = torch.get_device_module(self.device).Event()
-            self.publish_ready.record()
-            self._publish_fresh = True
+            self.record_publish()
         if publish_confidence:
             self.confidence_relay.issue_ring_copy(
                 stream=self.fwd_prepare_d2h_stream,
                 publish_ready=self.publish_ready,
             )
+
+    def record_publish(self) -> None:
+        """The host part of a spec_v2 ``publish``: record the publish event."""
+        if self.publish_ready is None:
+            self.publish_ready = torch.get_device_module(self.device).Event()
+        self.publish_ready.record()
+        self._publish_fresh = True
 
     def stash(self, future_indices: torch.Tensor, payload: RelayPayload) -> None:
         self.flush_deferred_relay()
@@ -896,3 +906,30 @@ class FutureMap:
             self.dsa_topk_indices_buf[indices] = payload.dsa_topk_indices.to(
                 self.dsa_topk_indices_buf.dtype
             )
+
+
+def seq_lens_only_publish(on_publish) -> Optional[tuple[FutureMap, torch.Tensor]]:
+    """``(future_map, future_indices)`` when ``on_publish`` is the scheduler's
+    ``partial(future_map.publish, future_indices)`` and that publish only writes
+    ``new_seq_lens_buf`` at the indices and records the event (spec_v2, no relay
+    buffers, no confidence relay); else None.
+
+    The caller may then make the write itself (e.g. inside a CUDA graph) as
+    ``new_seq_lens_buf[future_indices] = new_seq_lens.to(new_seq_lens_buf.dtype)``
+    and call ``future_map.record_publish()`` in place of the publish.
+    """
+    if (
+        not isinstance(on_publish, functools.partial)
+        or on_publish.keywords
+        or len(on_publish.args) != 1
+        or getattr(on_publish.func, "__func__", None) is not FutureMap.publish
+    ):
+        return None
+    future_map = on_publish.func.__self__
+    if (
+        future_map._relay is not None
+        or future_map.needs_confidence_relay
+        or not future_map.spec_algo.is_some()
+    ):
+        return None
+    return future_map, on_publish.args[0]

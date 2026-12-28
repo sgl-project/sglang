@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import contextlib
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -68,6 +69,43 @@ def _gather_mamba_track_indices(
     return torch.where(track_positions >= 0, slots, 0)
 
 
+class DeferredTrackSlotGather(msgspec.Struct, frozen=True):
+    """A track-slot gather that resolve_track_slots returned unwritten."""
+
+    out: torch.Tensor
+    mapping: torch.Tensor
+    req_pool_indices: torch.Tensor
+    positions: list[int]
+
+    def run(self) -> None:
+        """Write ``out`` as resolve_track_slots would have."""
+        from sglang.kernels.ops.memory.small_copy import gather_at_host_positions
+
+        gather_at_host_positions(
+            self.mapping, self.req_pool_indices, self.positions, out=self.out
+        )
+
+
+_deferred_gathers: list[DeferredTrackSlotGather] | None = None
+
+
+@contextlib.contextmanager
+def defer_track_slot_gather() -> Iterator[list[DeferredTrackSlotGather]]:
+    """Defer the first host-position track-slot gather resolved inside the block.
+
+    With SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS, the first resolve_track_slots call
+    whose gather fits one launch returns its output tensor unwritten and appends the
+    gather to the yielded list. The caller must write that tensor, by running the
+    gather itself or inside one of its own launches, before anything reads it.
+    """
+    global _deferred_gathers
+    outer, _deferred_gathers = _deferred_gathers, []
+    try:
+        yield _deferred_gathers
+    finally:
+        _deferred_gathers = outer
+
+
 def resolve_track_slots(
     pool, req_pool_indices: torch.Tensor, positions: list[int]
 ) -> torch.Tensor:
@@ -75,8 +113,23 @@ def resolve_track_slots(
     mapping = pool.req_index_to_mamba_ping_pong_track_buffer_mapping
     if envs.SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS.get() and mapping.is_cuda:
         # The positions as kernel arguments and the gather in one launch.
-        from sglang.kernels.ops.memory.small_copy import gather_at_host_positions
+        from sglang.kernels.ops.memory.small_copy import (
+            gather_at_host_positions,
+            host_position_gather_fits,
+        )
 
+        if (
+            _deferred_gathers is not None
+            and not _deferred_gathers
+            and host_position_gather_fits(mapping, req_pool_indices, len(positions))
+        ):
+            out = torch.empty(
+                len(positions), dtype=mapping.dtype, device=mapping.device
+            )
+            _deferred_gathers.append(
+                DeferredTrackSlotGather(out, mapping, req_pool_indices, list(positions))
+            )
+            return out
         gathered = gather_at_host_positions(mapping, req_pool_indices, positions)
         if gathered is not None:
             return gathered

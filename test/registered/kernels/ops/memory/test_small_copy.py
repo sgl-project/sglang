@@ -5,7 +5,14 @@ from unittest import mock
 import torch
 
 from sglang.kernels.ops.memory import small_field_copy as small_field_copy_module
-from sglang.kernels.ops.memory.small_copy import _small_copy_kernel, try_small_copy
+from sglang.kernels.ops.memory.small_copy import (
+    _small_copy_kernel,
+    _small_copy_with_host_ints_kernel,
+    gather_at_host_positions,
+    try_small_copy,
+    try_small_copy_with_host_ints,
+    write_host_ints,
+)
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -482,6 +489,161 @@ class TestSmallFieldCopy(CustomTestCase):
                     torch.equal(dst.view(torch.int16), src.view(torch.int16))
                 )
                 self.assertTrue(torch.equal(dst_idx, idx.long()))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestSmallCopyWithHostInts(CustomTestCase):
+    """try_small_copy_with_host_ints == try_small_copy + write_host_ints (+ the
+    host-position gather), byte for byte, and refuses every overlap."""
+
+    @staticmethod
+    def _case(bs, seed):
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        srcs = [
+            torch.randint(0, 1 << 30, (bs,), device="cuda", generator=g),
+            torch.randint(
+                0, 1 << 20, (bs,), device="cuda", dtype=torch.int32, generator=g
+            ),
+            torch.randn(bs, 7, device="cuda", generator=g).bfloat16(),
+            torch.randint(0, 2, (bs * 6,), device="cuda", generator=g).bool(),
+        ]
+        mapping = torch.randint(
+            0, 1000, (16, 9), device="cuda", dtype=torch.int64, generator=g
+        )
+        rows = torch.randperm(16, device="cuda", generator=g)[:bs]
+        positions = [(-1 if i % 3 == 2 else (seed + 2 * i) % 9) for i in range(bs)]
+        return srcs, mapping, rows, positions
+
+    def test_bits(self):
+        cases = itertools.product((1, 3, 8), (False, True), (False, True))
+        for bs, with_gather, cast in cases:
+            with self.subTest(bs=bs, gather=with_gather, cast=cast):
+                srcs, mapping, rows, positions = self._case(bs, 7 * bs)
+                outs = []
+                for fused in (False, True):
+                    dsts = [torch.full_like(s, 5) for s in srcs]
+                    if cast:
+                        dsts[1] = torch.full((bs,), 5, device="cuda", dtype=torch.int64)
+                    ints = torch.full((2,), -9, device="cuda", dtype=torch.int32)
+                    g1 = torch.full((bs,), -9, device="cuda", dtype=torch.int64)
+                    g2 = torch.full((bs,), -9, device="cuda", dtype=torch.int64)
+                    if fused:
+                        gather = None
+                        if with_gather:
+                            gather = (mapping, rows, positions, (g1, g2))
+                        self.assertTrue(
+                            try_small_copy_with_host_ints(
+                                dsts, srcs, (ints,), ((3, 41),), gather
+                            )
+                        )
+                    else:
+                        self.assertTrue(try_small_copy(dsts, srcs))
+                        write_host_ints((ints,), ((3, 41),))
+                        if with_gather:
+                            gather_at_host_positions(mapping, rows, positions, out=g1)
+                            gather_at_host_positions(mapping, rows, positions, out=g2)
+                    outs.append(dsts + [ints, g1, g2])
+                for ref, got in zip(*outs):
+                    self.assertTrue(torch.equal(_as_bytes(ref), _as_bytes(got)))
+                if with_gather:
+                    pos = torch.tensor(positions, device="cuda")
+                    expect = torch.where(pos >= 0, mapping[rows, pos.clamp(min=0)], 0)
+                    self.assertTrue(torch.equal(outs[1][-1], expect))
+
+    def test_one_field_and_graph_replay(self):
+        src = torch.arange(6, device="cuda")
+        dst = torch.empty_like(src)
+        ints = torch.empty(1, device="cuda", dtype=torch.int32)
+        mapping = torch.arange(40, device="cuda").view(4, 10)
+        rows = torch.tensor([2, 0], device="cuda")
+        out = torch.empty(2, device="cuda", dtype=torch.int64)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self.assertTrue(
+                try_small_copy_with_host_ints(
+                    [dst], [src], (ints,), ((4,),), (mapping, rows, [3, 1], (out,))
+                )
+            )
+        for step in range(3):
+            src.add_(1)
+            rows.copy_(torch.tensor([step % 4, 3], device="cuda"))
+            graph.replay()
+            self.assertTrue(torch.equal(dst, src))
+            self.assertEqual(int(ints.item()), 4)
+            self.assertEqual(out.tolist(), [step % 4 * 10 + 3, 31])
+
+    def test_refusals(self):
+        x = torch.arange(32, device="cuda")
+        y = torch.zeros(32, device="cuda", dtype=torch.int64)
+        ints = torch.zeros(2, device="cuda", dtype=torch.int64)
+        mapping = torch.arange(40, device="cuda").view(4, 10)
+        rows = torch.tensor([1, 2], device="cuda")
+        out = torch.zeros(2, device="cuda", dtype=torch.int64)
+        cases = {
+            "int dst inside a copy source": ([y[:8]], [x[:8]], (x[2:4],), None),
+            "int dst inside a copy destination": ([y[:8]], [x[:8]], (y[4:6],), None),
+            "gather out inside a copy destination": (
+                [y[:8]],
+                [x[:8]],
+                (ints,),
+                (mapping, rows, [0, 1], (y[2:4],)),
+            ),
+            "gather out over the int dst": (
+                [y[:8]],
+                [x[:8]],
+                (ints,),
+                (mapping, rows, [0, 1], (ints,)),
+            ),
+            "copy writes the gather rows": (
+                [rows],
+                [x[:2]],
+                (ints,),
+                (mapping, rows, [0, 1], (out,)),
+            ),
+            "copy writes the gather mapping": (
+                [mapping.view(-1)[:8]],
+                [x[:8]],
+                (ints,),
+                (mapping, rows, [0, 1], (out,)),
+            ),
+        }
+        before = [t.clone() for t in (x, y, ints, mapping, rows, out)]
+        for name, (dsts, srcs, int_dsts, gather) in cases.items():
+            with self.subTest(name):
+                values = tuple((7,) * t.numel() for t in int_dsts)
+                self.assertFalse(
+                    try_small_copy_with_host_ints(dsts, srcs, int_dsts, values, gather)
+                )
+        torch.cuda.synchronize()
+        for a, b in zip(before, (x, y, ints, mapping, rows, out)):
+            self.assertTrue(torch.equal(a, b))
+
+    def test_one_compile_per_layout(self):
+        kernel_cache = _small_copy_with_host_ints_kernel.device_caches[
+            torch.cuda.current_device()
+        ][0]
+        mapping = torch.arange(64, device="cuda").view(8, 8)
+        sizes = []
+        for bs, value in itertools.product((2, 5), (1, 16, 33)):
+            src = torch.arange(bs, device="cuda")
+            dst = torch.empty_like(src)
+            ints = torch.empty(1, device="cuda", dtype=torch.int32)
+            rows = torch.arange(bs, device="cuda")
+            out = torch.empty(bs, device="cuda", dtype=torch.int64)
+            positions = [(value + i) % 8 for i in range(bs)]
+            self.assertTrue(
+                try_small_copy_with_host_ints(
+                    [dst],
+                    [src],
+                    (ints,),
+                    ((value,),),
+                    (mapping, rows, positions, (out,)),
+                )
+            )
+            sizes.append(len(kernel_cache))
+        # One compile per batch size, none per value.
+        self.assertEqual(len(set(sizes[:3])), 1)
+        self.assertEqual(len(set(sizes[3:])), 1)
 
 
 if __name__ == "__main__":
