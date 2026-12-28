@@ -53,16 +53,21 @@ def _default(x, wq, ws, xs=None):
 
 def _taken(nk):
     """The row counts the tables give a kernel for a bf16 input."""
-    ms = {m for top, _ in P.SHAPES.get(nk, ()) for m in range(1, top + 1)}
-    for table in (P.SHAPES_TWO_STEP, P.SHAPES_TILED):
+    ms = set()
+    for table in (P.SHAPES, P.SHAPES_TWO_STEP, P.SHAPES_TILED):
         ms |= {m for row in table.get(nk, ()) for m in range(row[0], row[1] + 1)}
     return ms
 
 
 def _edges(nk):
     """Both ends of every range in the tables, and the row counts next to them."""
-    ends = {1, 257} | {top for top, _ in P.SHAPES.get(nk, ())}
-    for table in (P.SHAPES_TWO_STEP, P.SHAPES_TILED, P.SHAPES_TILED_QUANTIZED):
+    ends = {1, 257}
+    for table in (
+        P.SHAPES,
+        P.SHAPES_TWO_STEP,
+        P.SHAPES_TILED,
+        P.SHAPES_TILED_QUANTIZED,
+    ):
         ends |= {m for row in table.get(nk, ()) for m in row[:2]}
     return sorted({m + d for m in ends for d in (-1, 0, 1)} - {0})
 
@@ -140,9 +145,13 @@ class TestSmallMFp8PrebuiltGfx942(CustomTestCase):
         self.assertTrue(torch.equal(out, _default(x.clone(), wq, ws)))
 
     def test_graph_replay(self):
-        for n, k in ((4096, 4096), (7168, 2048), (2560, 4096)):
+        for n, k, ms in (
+            (4096, 4096, (8, 70, 110)),
+            (7168, 2048, (4, 40, 200)),
+            (2560, 4096, (4, 40, 200)),
+        ):
             wq, ws = _w(n, k)
-            for m in (4, 40, 200):
+            for m in ms:
                 x = _x(m, k, "randn")
                 B.try_smallm_fp8_bs_linear(x, wq, ws)
                 graph = torch.cuda.CUDAGraph()
@@ -155,8 +164,9 @@ class TestSmallMFp8PrebuiltGfx942(CustomTestCase):
     def test_fallback(self):
         n, k = 4096, 4096
         wq, ws = _w(n, k)
-        x = _x(4, k, "randn")
-        unaligned = torch.randn(4, k + 8, device="cuda").bfloat16()[:, 8:]
+        x = _x(8, k, "randn")
+        self.assertIsNotNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
+        unaligned = torch.randn(8, k + 8, device="cuda").bfloat16()[:, 8:]
         for bad_x, bad_w, bad_ws in (
             (x.half(), wq, ws),
             (unaligned, wq, ws),
@@ -166,7 +176,7 @@ class TestSmallMFp8PrebuiltGfx942(CustomTestCase):
             (x.cpu(), wq, ws),
             (x, wq.cpu(), ws),
             (x, wq, ws.cpu()),
-            (_x(4, k, "randn"), wq[:1024], ws[:7]),
+            (x, wq[:1024], ws[:7]),
             (x[:0], wq, ws),
         ):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, bad_ws))
@@ -186,7 +196,7 @@ class TestSmallMFp8PrebuiltGfx942(CustomTestCase):
 
     def test_only_preshuffled_weight(self):
         wq, ws = _w(4096, 4096)
-        x = _x(4, 4096, "randn")
+        x = _x(8, 4096, "randn")
         with (
             mock.patch.object(
                 B, "try_smallm_fp8_bs_linear", wraps=B.try_smallm_fp8_bs_linear

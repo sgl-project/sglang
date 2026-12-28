@@ -24,12 +24,14 @@ KERNELS = {
     )
     for t in (1, 2, 4)
 }
-# (N, K) -> ((max M, tiles per workgroup), ...); bit-identical and faster on MI300X
+# (N, K) -> ((min M, max M, tiles per workgroup), ...); bit-identical and faster on
+# MI300X. For the other M of 4096 x 4096 the default path is faster, or aiter's tuned
+# table names the asm kernel, whose bits differ.
 SHAPES = {
-    (4096, 4096): ((16, 1), (32, 2), (64, 4)),
-    (2048, 4096): ((32, 1), (64, 2), (144, 4)),
-    (4096, 1536): ((16, 1), (32, 2), (69, 4)),
-    (6144, 4096): ((16, 2), (48, 4)),
+    (4096, 4096): ((2, 2, 1), (5, 16, 1)),
+    (2048, 4096): ((1, 32, 1), (33, 64, 2), (65, 144, 4)),
+    (4096, 1536): ((1, 16, 1), (17, 32, 2), (33, 69, 4)),
+    (6144, 4096): ((1, 16, 2), (17, 48, 4)),
 }
 SHAPES_TWO_STEP = {
     (4096, 4096): (
@@ -40,45 +42,15 @@ SHAPES_TWO_STEP = {
         (121, 122, "hq_e4QDVP"),
         (125, 125, "hq_e4QDVP"),
         (127, 127, "hq_e4QDVP"),
-        (129, 185, "hq_e4RQDVP"),
-        (187, 188, "hq_e4RQDVP"),
-        (190, 191, "hq_e4RQDVP"),
-        (193, 193, "hq_e4RQDVP"),
-        (195, 195, "hq_e4RQDVP"),
-        (205, 205, "hq_e4RQDVP"),
-        (207, 207, "hq_e4RQDVP"),
-        (209, 211, "hq_e4RQDVP"),
-        (213, 217, "hq_e4RQDVP"),
-        (221, 221, "hq_e4RQDVP"),
-        (223, 223, "hq_e4RQDVP"),
-        (65, 102, "hq_e5QDV"),
+        (65, 80, "hq_e5QDV"),
+        (97, 102, "hq_e5QDV"),
         (110, 110, "hq_e5QDV"),
         (112, 112, "hq_e5QDV"),
         (120, 120, "hq_e5QDV"),
         (123, 124, "hq_e5QDV"),
         (126, 126, "hq_e5QDV"),
         (128, 128, "hq_e5QDV"),
-        (186, 186, "hq_e4RQDV"),
-        (189, 189, "hq_e4RQDV"),
-        (192, 192, "hq_e4RQDV"),
-        (194, 194, "hq_e4RQDV"),
-        (196, 204, "hq_e4RQDV"),
-        (206, 206, "hq_e4RQDV"),
-        (208, 208, "hq_e4RQDV"),
-        (212, 212, "hq_e4RQDV"),
-        (218, 218, "hq_e4RQDV"),
-        (220, 220, "hq_e4RQDV"),
-        (222, 222, "hq_e4RQDV"),
-        (224, 224, "hq_e4RQDV"),
-        (226, 227, "hq_e4RQDV"),
-        (235, 235, "hq_e4RQDV"),
-        (249, 249, "hq_e4RQDV"),
-        (225, 225, "hq_e3RQD"),
-        (228, 234, "hq_e3RQD"),
-        (236, 248, "hq_e3RQD"),
-        (250, 256, "hq_e3RQD"),
-        (65, 128, "p32hq4"),
-        (129, 255, "p32h2q4"),
+        (97, 128, "p32hq4"),
     ),
     (2048, 4096): (
         (143, 144, "hq_e4QDVP"),
@@ -552,8 +524,8 @@ def _tiled(x, WQ, w_scale, x_scale, out, M, N, K, tile, stream):
     return out
 
 
-MAX_M = {nk: rows[-1][0] for nk, rows in SHAPES.items()}
-for _rows in (SHAPES_TWO_STEP, SHAPES_TILED, SHAPES_TILED_QUANTIZED):
+MAX_M = {}
+for _rows in (SHAPES, SHAPES_TWO_STEP, SHAPES_TILED, SHAPES_TILED_QUANTIZED):
     for _nk, _r in _rows.items():
         MAX_M[_nk] = max(MAX_M.get(_nk, 0), max(r[1] for r in _r))
 
@@ -572,10 +544,9 @@ def try_prebuilt(x, WQ, w_scale, x_scale=None):
         (SHAPES_TILED_QUANTIZED if quantized else SHAPES_TILED).get((N, K), ()), M
     )
     gemm = None if quantized else _find(SHAPES_TWO_STEP.get((N, K), ()), M)
-    tiers = () if quantized or gemm else SHAPES.get((N, K), ())
-    t = next((t for max_m, t in tiers if 0 < M <= max_m), None)
+    fused = None if quantized or gemm else _find(SHAPES.get((N, K), ()), M)
     if not (
-        (tile or gemm or t)
+        (tile or gemm or fused)
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
         and x.dtype == (torch.float8_e4m3fnuz if quantized else torch.bfloat16)
         and (
@@ -604,8 +575,8 @@ def try_prebuilt(x, WQ, w_scale, x_scale=None):
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
     if gemm:
         return _two_step(x, WQ, w_scale, out, M, N, K, gemm[2], stream)
-    if t:
-        return _fused(x, WQ, w_scale, out, M, N, K, t, stream)
+    if fused:
+        return _fused(x, WQ, w_scale, out, M, N, K, fused[2], stream)
     if tile.packed:
         return _packed(x, WQ, w_scale, out, M, N, K, tile, stream)
     return _tiled(x, WQ, w_scale, x_scale, out, M, N, K, tile, stream)
