@@ -9,8 +9,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+import math
 from array import array
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import (
     Any,
     Callable,
@@ -268,6 +269,39 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
 
     def is_image(self):
         return self.modality == Modality.IMAGE
+
+    def raw_vit_patch_count(self) -> int:
+        if not (self.is_image() or self.is_video()) or (
+            self.precomputed_embeddings is not None
+            or self.format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING
+        ):
+            return 0
+        keys = (
+            ("video_grid_thw",)
+            if self.is_video()
+            else ("image_grid_thw", "image_grid_hws")
+        )
+        for key in keys:
+            grid = self.model_specific_data.get(key)
+            if grid is None:
+                continue
+            if isinstance(grid, torch.Tensor):
+                grid = grid.detach().cpu().numpy()
+            grid = np.atleast_2d(grid)
+            dims = (2, 3) if key == "image_grid_hws" else (3,)
+            if (
+                grid.ndim != 2
+                or grid.shape[1] not in dims
+                or grid.size == 0
+                or not np.issubdtype(grid.dtype, np.integer)
+                or np.any(grid <= 0)
+            ):
+                raise ValueError(f"Invalid {key} for the configured ViT patch budget")
+            return sum(math.prod(map(int, row)) for row in grid)
+        raise ValueError(
+            f"The configured ViT patch budget requires a patch grid for "
+            f"each raw {self.modality.name.lower()} from the processor."
+        )
 
     def is_video(self):
         return self.modality == Modality.VIDEO
@@ -964,6 +998,34 @@ class MultimodalInputs:
     def contains_mm_input(self) -> bool:
         return any(True for item in self.mm_items if item.is_valid())
 
+    @cached_property
+    def _vit_item_costs(self) -> List[int]:
+        return [item.raw_vit_patch_count() for item in self.mm_items]
+
+    def vit_patch_tokens(self, start: int = 0, end: Optional[int] = None) -> int:
+        if end is None:
+            return sum(self._vit_item_costs)
+        if start >= end:
+            return 0
+        # The encoder's multi-span fallback may encode a whole modality together.
+        # Single-span image items are encoded independently on overlap.
+        total = 0
+        for modality in (Modality.IMAGE, Modality.VIDEO):
+            group = [
+                (item.offsets, cost)
+                for item, cost in zip(self.mm_items, self._vit_item_costs)
+                if cost and item.modality == modality
+            ]
+            touched = sum(
+                cost
+                for spans, cost in group
+                if not spans or any(a < end and b >= start for a, b in spans)
+            )
+            if touched and any(spans and len(spans) > 1 for spans, _ in group):
+                touched = sum(cost for _, cost in group)
+            total += touched
+        return total
+
     def compute_mm_token_counts(self) -> Tuple[int, int, int]:
         """Count prompt tokens consumed by each modality (image, audio, video).
 
@@ -988,6 +1050,7 @@ class MultimodalInputs:
         self.causal_media_prefix &= other.causal_media_prefix
         if other.released_mm_before_pos > self.released_mm_before_pos:
             self.released_mm_before_pos = other.released_mm_before_pos
+        self.__dict__.pop("_vit_item_costs", None)
 
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets
