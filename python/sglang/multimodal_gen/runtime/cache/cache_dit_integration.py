@@ -1007,18 +1007,22 @@ def enable_cache_on_transformer(
         )
 
         def patched_set_Bn_buffer(buffer, prefix="Bn"):
-            calibrator, _ = manager.get_calibrator()
-            state = calibrator.states.get(prefix) if calibrator is not None else None
-            derivatives = state.state.get("dY_current", ()) if state is not None else ()
-            r_hat = (
-                manager.get_Bn_buffer(prefix=prefix)
-                if derivatives
-                and derivatives[0] is not None
+            if (
+                buffer is not None
                 and torch.is_tensor(controller.last_B)
-                else None
-            )
-            if not manager.is_in_warmup():
-                controller.observe_prediction(r_hat, buffer)
+                and not manager.is_in_warmup()
+            ):
+                calibrator, _ = manager.get_calibrator()
+                state = (
+                    calibrator.states.get(prefix) if calibrator is not None else None
+                )
+                derivatives = (
+                    state.state.get("dY_current", ()) if state is not None else ()
+                )
+                if derivatives and derivatives[0] is not None:
+                    controller.observe_prediction(
+                        manager.get_Bn_buffer(prefix=prefix), buffer
+                    )
             return original_set_buffer(buffer, prefix=prefix)
 
         manager.set_Bn_buffer = patched_set_Bn_buffer
