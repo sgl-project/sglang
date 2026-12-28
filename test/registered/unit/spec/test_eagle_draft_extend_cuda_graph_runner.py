@@ -224,7 +224,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                     num_tokens=12,
                     return_rows=return_rows,
                 )
-                argmax.assert_called_once_with(logits, layout, distinct_batches=True)
+                argmax.assert_called_once_with(logits, layout)
                 stock.assert_not_called()
                 self.assertIsNone(out.next_token_logits)
                 self.assertIs(out.hidden_states, hidden)

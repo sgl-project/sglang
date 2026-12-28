@@ -146,20 +146,19 @@ def distributed_argmax(
     logits: torch.Tensor,
     layout: LogitsLayout,
     *,
-    distinct_batches: bool = False,
     group=None,
 ) -> torch.Tensor:
     """Greedy top-1 int64 ``[rows, 1]`` of ``vocab``-layout logits ``[rows, V / g]``.
 
-    Ties take the lowest token. Under ``distinct_batches`` the rows are the group's
-    rank-major gather of equal row blocks, and the result is this rank's block.
+    Ties take the lowest token. With ``layout.local_rows`` set, the logits hold one
+    row block per rank and the result is this rank's first ``local_rows`` rows.
     """
     pg = layout.process_group() if group is None else group
     pairs = softcap_row_argmax(logits, None, layout.vocab.valid, layout.vocab.start)
     tokens = merge_row_argmax_shards(
         pg.all_gather(pairs, dim=0).view(pg.world_size, -1, 2)
     ).unsqueeze(1)
-    if not distinct_batches:
+    if layout.local_rows is None:
         return tokens
-    rows = tokens.shape[0] // pg.world_size
-    return tokens[pg.rank_in_group * rows : (pg.rank_in_group + 1) * rows]
+    start = pg.rank_in_group * (tokens.shape[0] // pg.world_size)
+    return tokens[start : start + layout.local_rows]

@@ -503,9 +503,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         logits = out.next_token_logits
         if self.vocab_shard_draft:
             # The shard logits never leave the graph; keep this rank's request rows.
-            topk_index = distributed_argmax(
-                logits, out.next_token_logits_layout, distinct_batches=True
-            )
+            topk_index = distributed_argmax(logits, out.next_token_logits_layout)
             if not return_rows:
                 # The worker clones these indices after replay, before reuse.
                 self.buffers.vocab_shard_topk_index[:bs].copy_(topk_index)

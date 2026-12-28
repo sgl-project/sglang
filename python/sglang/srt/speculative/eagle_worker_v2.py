@@ -1087,9 +1087,7 @@ class EagleDraftWorker:
                 if layout is not None:
                     # vocab_shard_draft: the pair exchange runs inside this graph.
                     topk_index = distributed_argmax(
-                        logits_output.next_token_logits,
-                        layout,
-                        distinct_batches=True,
+                        logits_output.next_token_logits, layout
                     )
                     topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                     forward_batch.positions.add_(1)

@@ -2,6 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import torch
 
 from sglang.srt.layers import linear
@@ -380,8 +381,12 @@ class TestDraftVocabLayout(CustomTestCase):
                         torch.testing.assert_close(
                             logits, torch.full((2, 8), 2.0) if on_shard else full
                         )
-                        self.assertIs(
-                            out.next_token_logits_layout, layout if on_shard else None
+                        # The layout names this rank's two rows of the gathered ones.
+                        self.assertEqual(
+                            out.next_token_logits_layout,
+                            msgspec.structs.replace(layout, local_rows=2)
+                            if on_shard
+                            else None,
                         )
 
 

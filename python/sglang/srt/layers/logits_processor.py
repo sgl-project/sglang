@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 from torch import nn
@@ -1055,8 +1056,11 @@ class LogitsProcessor(nn.Module):
                 if beam_normalizer is None
                 and logits_metadata.forward_mode.is_target_verify()
                 and self.is_deferred_shard(sampled_logits)
-                else self._active_draft_vocab_layout(logits_metadata)
+                else msgspec.structs.replace(
+                    self._draft_vocab_layout, local_rows=pruned_states.shape[0]
+                )
                 if beam_normalizer is None
+                and self._keeps_draft_vocab_shard(logits_metadata)
                 else None
             )
 
@@ -1218,19 +1222,15 @@ class LogitsProcessor(nn.Module):
             valid_vocab_size=self.valid_vocab_size,
         )
 
-    def _active_draft_vocab_layout(
-        self, logits_metadata: LogitsMetadata
-    ) -> Optional[LogitsLayout]:
+    def _keeps_draft_vocab_shard(self, logits_metadata: LogitsMetadata) -> bool:
         if self._draft_vocab_layout is None:
-            return None
+            return False
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             get_is_capture_mode,
         )
 
         mode = logits_metadata.forward_mode
-        if get_is_capture_mode() and (mode.is_decode() or mode.is_draft_extend_v2()):
-            return self._draft_vocab_layout
-        return None
+        return get_is_capture_mode() and (mode.is_decode() or mode.is_draft_extend_v2())
 
     def _get_shard_logits(
         self,
@@ -1768,7 +1768,7 @@ class LogitsProcessor(nn.Module):
 
         apply_logit_scale(logits, self.logit_scale)
 
-        if self._active_draft_vocab_layout(logits_metadata) is not None:
+        if self._keeps_draft_vocab_shard(logits_metadata):
             return logits
 
         if self._can_gather_softcap_fused(

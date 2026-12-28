@@ -1,6 +1,5 @@
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 from unittest.mock import patch
 
 import torch
@@ -71,7 +70,7 @@ class TestDistributedArgmax(CustomTestCase):
             )
             for p in range(world)
         ]
-        with mock.patch.object(vocab_exchange, "softcap_row_argmax", _pair_stand_in):
+        with patch.object(vocab_exchange, "softcap_row_argmax", _pair_stand_in):
             pairs = [
                 _pair_stand_in(
                     gathered[:, p * width : (p + 1) * width], None, s.valid, s.start
@@ -79,22 +78,25 @@ class TestDistributedArgmax(CustomTestCase):
                 for p, s in enumerate(slices)
             ]
             want = gathered[:, :vocab].argmax(dim=-1, keepdim=True)
-            for distinct in (True, False):
+            # Whole blocks, blocks padded by one row, and rows every rank shares.
+            for local_rows in (rows, rows - 1, None):
                 for rank, vocab_slice in enumerate(slices):
                     layout = LogitsLayout(
                         kind="vocab",
                         group="tp",
                         vocab=vocab_slice,
+                        local_rows=local_rows,
                     )
-                    with self.subTest(distinct=distinct, rank=rank):
+                    with self.subTest(local_rows=local_rows, rank=rank):
                         got = distributed_argmax(
                             gathered[:, rank * width : (rank + 1) * width],
                             layout,
-                            distinct_batches=distinct,
                             group=_GatherGroup(rank, pairs),
                         )
                         expected = (
-                            want[rank * rows : (rank + 1) * rows] if distinct else want
+                            want
+                            if local_rows is None
+                            else want[rank * rows : rank * rows + local_rows]
                         )
                         self.assertEqual(got.tolist(), expected.tolist())
 
