@@ -28,7 +28,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
 )
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.runtime_context import get_parallel, get_serving
+from sglang.srt.runtime_context import get_context, get_parallel, get_serving
 from sglang.srt.server_args import PortArgs
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -56,9 +56,12 @@ class TestNpuPureDpControllerIsolation(CustomTestCase):
             self.assertEqual(auto_ports[i] - auto_ports[i - 1], 128)
 
     def test_launch_tensor_parallel_group_isolates_and_restores_hccl_port(self):
-        ctl = DataParallelController.__new__(DataParallelController)
+        ctl = SimpleNamespace()
         ctl.local_kv_hint_sources = []
         ctl.local_kv_event_sources = []
+        ctl._record_scheduler_init_infos = (
+            DataParallelController._record_scheduler_init_infos.__get__(ctl)
+        )
         ctl.env_lock = threading.Lock()
         ctl.attn_replica_size = 1
         ctl.prelaunched_schedulers = None
@@ -131,8 +134,12 @@ class TestNpuPureDpControllerIsolation(CustomTestCase):
             ),
             patch.dict(os.environ, {"HCCL_IF_BASE_PORT": "29000"}, clear=False),
         ):
-            ctl.launch_tensor_parallel_group(server_args, port_args, 0, 0)
-            ctl.launch_tensor_parallel_group(server_args, port_args, 2, 1)
+            DataParallelController.launch_tensor_parallel_group(
+                ctl, server_args, port_args, 0, 0
+            )
+            DataParallelController.launch_tensor_parallel_group(
+                ctl, server_args, port_args, 2, 1
+            )
             self.assertEqual(os.environ.get("HCCL_IF_BASE_PORT"), "29000")
 
         self.assertEqual(
@@ -141,7 +148,7 @@ class TestNpuPureDpControllerIsolation(CustomTestCase):
         )
 
     def test_launch_dp_schedulers_propagates_ipc_channels_and_distinct_nccl_ports(self):
-        ctl = DataParallelController.__new__(DataParallelController)
+        ctl = SimpleNamespace()
         ctl.local_kv_hint_sources = []
         ctl.local_kv_event_sources = []
         ctl.context = MagicMock()
@@ -218,7 +225,9 @@ class TestNpuPureDpControllerIsolation(CustomTestCase):
                 return_value=MagicMock(),
             ),
         ):
-            ctl.launch_dp_schedulers(server_args, parent_port_args)
+            DataParallelController.launch_dp_schedulers(
+                ctl, server_args, parent_port_args
+            )
 
         self.assertEqual(len(captured_port_args), 2)
         (_, gpu0, pa0), (_, gpu1, pa1) = sorted(captured_port_args, key=lambda x: x[0])
@@ -287,22 +296,20 @@ class TestPrefillDelayerMidChunkPiggyback(CustomTestCase):
         rank_inputs = []
 
         def _make_delayer():
-            d = PrefillDelayer.__new__(PrefillDelayer)
-            d.coalesce = False
-            d.__dict__.update(
-                _max_delay_passes=10,
-                _token_usage_low_watermark=0.15,
-                _debug_log_enabled=True,
-                _queue_min_ratio=None,
-                _max_delay_ms=5000.0,
-                _queue_trigger_enabled=False,
-                _prefill_max_requests=None,
-                attn_dp_enabled=True,
-                num_dp_ranks=4,
-                _metrics_collector=None,
-                _curr_state=None,
-                skip_first_delayer=False,
-            )
+            with (
+                get_context().override_server_args(),
+                get_parallel().override(
+                    attn_dp_enabled=True,
+                    num_dp_ranks=4,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    tp_group=SimpleNamespace(
+                        cpu_group=None, device_group=None, device="cpu"
+                    ),
+                ),
+            ):
+                d = PrefillDelayer(max_delay_passes=10, token_usage_low_watermark=0.15)
+            d.skip_first_delayer = False
             d._gather_info = lambda **_: torch.tensor(
                 [
                     [
@@ -361,13 +368,15 @@ class TestPrefillDelayerMidChunkPiggyback(CustomTestCase):
 
 class TestSchedulerDpPrefillDecodeInterval(CustomTestCase):
     def test_empty_cluster_batch_clears_remaining_interval(self):
-        scheduler = Scheduler.__new__(Scheduler)
+        scheduler = SimpleNamespace()
         scheduler.prefill_decode_interval = 6
         scheduler._prefill_decode_interval_remaining = 0
         scheduler.prefill_decode_interval_min_bs = 0
         scheduler.require_mlp_sync = True
 
-        scheduler._arm_prefill_decode_interval(SimpleNamespace(is_extend_in_batch=True))
+        Scheduler._arm_prefill_decode_interval(
+            scheduler, SimpleNamespace(is_extend_in_batch=True)
+        )
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 6)
 
         # First round defers; when mlp_sync confirms cluster-wide None batch,
@@ -375,26 +384,32 @@ class TestSchedulerDpPrefillDecodeInterval(CustomTestCase):
         empty_rb = SimpleNamespace(
             batch_size=lambda: 0, is_empty=lambda: True, is_prefill_only=False
         )
-        self.assertTrue(scheduler._should_defer_prefill(empty_rb))
+        self.assertTrue(Scheduler._should_defer_prefill(scheduler, empty_rb))
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 5)
-        scheduler._arm_prefill_decode_interval(None)
+        Scheduler._arm_prefill_decode_interval(scheduler, None)
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
-        self.assertFalse(scheduler._should_defer_prefill(empty_rb))
+        self.assertFalse(Scheduler._should_defer_prefill(scheduler, empty_rb))
 
     def test_deferring_rank_reports_running_batch_to_prefill_delayer(self):
-        delayer = MagicMock()
-        delayer.coalesce = False
-        delayer._metrics_collector = None
-        delayer._debug_log_enabled = False
-        delayer._negotiate_should_allow_prefill.return_value = SimpleNamespace(
-            output_allow=False,
-            output_reason="delay",
-            wait_forward_passes=0,
-            wait_seconds=0.0,
-            input_estimation="mixed",
-        )
+        observations = []
 
-        scheduler = Scheduler.__new__(Scheduler)
+        def negotiate(**values):
+            observations.append(values)
+            return SimpleNamespace(
+                output_allow=False,
+                output_reason="delay",
+                wait_forward_passes=0,
+                wait_seconds=0.0,
+                input_estimation="mixed",
+            )
+
+        delayer = SimpleNamespace(
+            coalesce=False,
+            _metrics_collector=None,
+            _debug_log_enabled=False,
+            _negotiate_should_allow_prefill=negotiate,
+        )
+        scheduler = SimpleNamespace()
         scheduler.require_mlp_sync = True
         scheduler.prefill_decode_interval_min_bs = 4
         scheduler.prefill_delayer = delayer
@@ -403,16 +418,21 @@ class TestSchedulerDpPrefillDecodeInterval(CustomTestCase):
         scheduler.waiting_queue = [object(), object(), object()]
 
         running_batch = SimpleNamespace(batch_size=lambda: 7)
-        scheduler._negotiate_prefill_delayer_while_deferring(running_batch)
+        Scheduler._negotiate_prefill_delayer_while_deferring(scheduler, running_batch)
 
-        delayer._negotiate_should_allow_prefill.assert_called_once_with(
-            local_prefillable=False,
-            token_usage=0.0,
-            running_batch=7,
-            max_prefill_bs=2,
-            max_running_requests=16,
-            waiting_queue_len=3,
-            local_force_extend=False,
+        self.assertEqual(
+            observations,
+            [
+                dict(
+                    local_prefillable=False,
+                    token_usage=0.0,
+                    running_batch=7,
+                    max_prefill_bs=2,
+                    max_running_requests=16,
+                    waiting_queue_len=3,
+                    local_force_extend=False,
+                )
+            ],
         )
 
 

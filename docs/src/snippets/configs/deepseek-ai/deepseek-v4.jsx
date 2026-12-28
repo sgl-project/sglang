@@ -398,6 +398,9 @@ sgl-eval run mmmu_pro \\
     // with a warning (combined support is planned upstream). No `cpStrategy`
     // knob: DeepSeek-V4 supports only interleave (the runtime rejects zigzag).
     attention: {
+      // Non-NPU DeepSeek-V4 asserts attn_dp_size == 1 for interleave prefill CP
+      // (see python/sglang/srt/arg_groups/deepseek_v4_hook.py).
+      interleaveCpRequiresDp1: (s) => !["a3", "a5"].includes(s.hw),
       knobs: [
         { id: "tp", label: "TP", values: [
           null,

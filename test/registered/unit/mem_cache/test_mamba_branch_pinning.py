@@ -6,6 +6,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 import unittest
 from collections import defaultdict
+from types import SimpleNamespace
 
 import torch
 
@@ -16,6 +17,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedTreeCore,
     UnifiedTreeNode,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -64,9 +66,18 @@ class _FakeTreeCore:
 
 def _make_mamba_component(*, enable_session_radix_cache: bool = False):
     core = _FakeTreeCore(enable_session_radix_cache=enable_session_radix_cache)
-    comp = object.__new__(MambaComponent)
+    slot = SimpleNamespace(component="MAMBA", checkpoint_interval=1)
+    params = SimpleNamespace(
+        req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+        enable_mamba_extra_buffer=False,
+        disable=False,
+        page_size=1,
+        tree_slots=(slot,),
+        eviction_policy="lru",
+    )
+    with get_context().override_server_args():
+        comp = MambaComponent(core, params, slot)
     comp.tree_core = core
-    comp.state_cost = None
     return comp, core
 
 
