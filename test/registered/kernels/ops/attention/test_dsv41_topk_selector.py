@@ -130,6 +130,16 @@ def random_page_table(rows, pages, *, seed):
     ).to(torch.int32)
 
 
+def _paged_metadata(lens, page_table, page_size, *, use_topk_v2):
+    return SimpleNamespace(
+        compressed_seq_lens=lens,
+        page_table=page_table,
+        compressed_page_size=page_size,
+        use_topk_v2=use_topk_v2,
+        topk_metadata=plan_topk_v2(lens) if use_topk_v2 else None,
+    )
+
+
 def sparse_tables(valid_lens, topk_blocks, *, seed):
     """(logical, physical) ``[rows, topk_blocks]`` block tables of a published sparse
     table: ascending logical ids, distinct physical ids, INT32_MAX past each row's
@@ -225,13 +235,7 @@ def top_k_v2_selections(selector, lens, width, k, *, seed):
     picks = {}
 
     page_table = random_page_table(rows, width // page_size, seed=seed + 1)
-    metadata = SimpleNamespace(
-        compressed_seq_lens=lens,
-        page_table=page_table,
-        compressed_page_size=page_size,
-        use_topk_v2=True,
-        topk_metadata=plan_topk_v2(lens),
-    )
+    metadata = _paged_metadata(lens, page_table, page_size, use_topk_v2=True)
     selector.paged_from_metadata(scores(), metadata, out)
     picks["paged"] = logical_picks(columns_from_slots(out, page_table, page_size))
 
@@ -307,13 +311,7 @@ class TestDSV41TopKSelector(CustomTestCase):
                 [0, 1, K - 1, K, K + 1, width], dtype=torch.int32, device=DEV
             )
             page_table = random_page_table(6, width // page_size, seed=width)
-            metadata = SimpleNamespace(
-                compressed_seq_lens=lens,
-                page_table=page_table,
-                compressed_page_size=page_size,
-                use_topk_v2=True,
-                topk_metadata=plan_topk_v2(lens),
-            )
+            metadata = _paged_metadata(lens, page_table, page_size, use_topk_v2=True)
             scores = distinct_scores(lens, width, dtype, seed=3, stride=width + 64)
             want = through_table(
                 reference_columns(scores, lens, K), page_table, page_size
@@ -481,13 +479,7 @@ class TestDSV41TopKSelector(CustomTestCase):
         lens = torch.full((rows,), valid, dtype=torch.int32, device=DEV)
         ties = torch.zeros(rows, width, dtype=torch.bfloat16, device=DEV)
         page_table = random_page_table(rows, width // 64, seed=17)
-        metadata = SimpleNamespace(
-            compressed_seq_lens=lens,
-            page_table=page_table,
-            compressed_page_size=64,
-            use_topk_v2=False,
-            topk_metadata=None,
-        )
+        metadata = _paged_metadata(lens, page_table, 64, use_topk_v2=False)
         logical, physical = sparse_tables(lens, width // BLOCK, seed=19)
         # Unsorted dense-block candidates: block 5's columns come before block 1's.
         published = torch.tensor([[5, 1, 3, -1]] * rows, dtype=torch.int32, device=DEV)
@@ -571,13 +563,7 @@ class TestDSV41TopKSelector(CustomTestCase):
         lens = torch.zeros(rows, dtype=torch.int32, device=DEV)
         valid_lens = torch.zeros_like(lens)
         page_table = random_page_table(rows, width // 64, seed=23)
-        metadata = SimpleNamespace(
-            compressed_seq_lens=lens,
-            page_table=page_table,
-            compressed_page_size=64,
-            use_topk_v2=False,
-            topk_metadata=None,
-        )
+        metadata = _paged_metadata(lens, page_table, 64, use_topk_v2=False)
         scores = torch.zeros(rows, width + 64, dtype=torch.bfloat16, device=DEV)[
             :, :width
         ]

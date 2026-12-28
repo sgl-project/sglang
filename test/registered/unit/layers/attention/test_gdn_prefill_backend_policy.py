@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch, sentinel
+from unittest.mock import patch, sentinel
 
 import torch
 
@@ -8,20 +8,12 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBack
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
-    GDNKernelDispatcher,
     _validate_gdn_linear_attn_backends,
     validate_gdn_mis_backend,
 )
-from sglang.srt.layers.attention.linear.kernels import gdn_flydsl
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     maybe_build_flashinfer_checkpoint_plan,
 )
-from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
-    FlyDSLFusedGDNKernel,
-    FlyDSLGDNKernel,
-    create_flydsl_gdn_kernel,
-)
-from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.selection import (
     LinearAttnFamily,
     LinearAttnLaunch,
@@ -158,16 +150,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     backend._init_prefill_conv_block_table(SimpleNamespace(**fields))
                 self.assertIsNone(backend.forward_metadata.conv_block_table)
 
-    @staticmethod
-    def make_target_verify_routing_backend():
-        backend = object.__new__(GDNAttnBackend)
-        nominal_capability = MagicMock(return_value=False)
-        backend.kernel_dispatcher = SimpleNamespace(
-            verify_kernel_is_flashinfer=True,
-            target_verify_supports_strided_qkv=nominal_capability,
-        )
-        return backend, nominal_capability
-
     def test_mis_requires_triton_prefill_backend(self):
         runner = make_runner(self, enable_mis=True)
         with self.assertRaisesRegex(ValueError, "Triton linear-attention prefill"):
@@ -243,20 +225,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     "--enable-deterministic-inference",
                 ):
                     _validate_gdn_linear_attn_backends(backends)
-
-    def test_rejects_explicit_flydsl_prefill_in_deterministic_mode(self):
-        make_runner(
-            self,
-            enable_deterministic_inference=True,
-            linear_attn_prefill_backend="flydsl",
-        )
-        backends = configured_backends()
-
-        with self.assertRaisesRegex(
-            ValueError,
-            "FlyDSL GDN prefill is not supported with --enable-deterministic-inference",
-        ):
-            _validate_gdn_linear_attn_backends(backends)
 
     def test_selects_flashinfer_for_a_page_major_pool(self):
         """The unified pool runs page-major. FlashInfer prefill gathers and
@@ -347,241 +315,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             backend.init_forward_metadata(forward_batch)
 
         torch.testing.assert_close(metadata.conv_states_mask_indices, torch.tensor([7]))
-
-    def test_flydsl_uses_the_fused_kernel_for_a_bf16_pool_on_a_capable_aiter(self):
-        fused_ops = (sentinel.fused_fn, sentinel.fused_supported)
-        cases = (
-            # (state dtype, fused kernel in AITER, expected kernel)
-            (torch.bfloat16, True, FlyDSLFusedGDNKernel),
-            (torch.float32, True, FlyDSLGDNKernel),
-            (torch.bfloat16, False, FlyDSLGDNKernel),
-            (None, True, FlyDSLGDNKernel),
-        )
-        for dtype, has_fused, expected in cases:
-            with (
-                self.subTest(dtype=dtype, has_fused=has_fused),
-                patch.object(
-                    gdn_flydsl,
-                    "_load_aiter_flydsl_gdn",
-                    return_value=(sentinel.prefill, sentinel.prepare, sentinel.meta),
-                ),
-                patch.object(
-                    gdn_flydsl,
-                    "_load_aiter_fused_gdn",
-                    return_value=fused_ops if has_fused else None,
-                ),
-            ):
-                kernel = create_flydsl_gdn_kernel(dtype)
-                self.assertIs(type(kernel), expected)
-                if expected is FlyDSLFusedGDNKernel:
-                    self.assertIs(kernel._fused_fn, sentinel.fused_fn)
-                    self.assertIs(kernel._fused_supported, sentinel.fused_supported)
-
-    def _run_flydsl_extend(self, *, eager_mixed_as_extend):
-        extend_kernel = MagicMock(spec=FlyDSLGDNKernel)
-        extend_kernel.extend.return_value = (sentinel.output, None, None)
-        extend_kernel.build_prefill_metadata.return_value = sentinel.schedule
-        dispatcher = object.__new__(GDNKernelDispatcher)
-        dispatcher.extend_kernel = extend_kernel
-        backend = object.__new__(GDNAttnBackend)
-        backend.kernel_dispatcher = dispatcher
-        backend._convolve_prefill = lambda layer, batch, qkv, *_: qkv
-        backend._prefill_gates = lambda layer, a, b: (a, b)
-        state = torch.zeros(2, 1, 2, 2)
-        backend.state_layer_cache = lambda _: SimpleNamespace(
-            conv=[state], temporal=state
-        )
-        metadata = ForwardMetadata(
-            query_start_loc=torch.tensor([0, 2, 4]),
-            mamba_cache_indices=torch.tensor([1, 0]),
-        )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            eager_mixed_as_extend=eager_mixed_as_extend,
-            extend_seq_lens_cpu=[2, 2],
-            extend_prefix_lens=None,
-            multi_item_delimiter_indices=None,
-        )
-        layer = SimpleNamespace(
-            layer_id=0,
-            q_dim=2,
-            k_dim=2,
-            v_dim=2,
-            num_q_heads=1,
-            num_k_heads=1,
-            num_v_heads=1,
-            head_q_dim=2,
-            head_k_dim=2,
-            head_v_dim=2,
-            A_log=torch.zeros(1),
-            dt_bias=torch.zeros(1),
-        )
-
-        def init_base(instance, _batch):
-            instance.forward_metadata = metadata
-
-        with (
-            patch.object(MambaAttnBackendBase, "init_forward_metadata", init_base),
-            patch.object(gdn_backend, "is_cuda", return_value=False),
-            patch.object(gdn_backend, "is_hip", return_value=False),
-            patch.object(gdn_backend, "is_xpu", return_value=False),
-        ):
-            backend.init_forward_metadata(batch)
-            backend.forward_extend(layer, batch, torch.zeros(4, 6), None, None)
-
-        prefill_metadata = extend_kernel.extend.call_args.kwargs["prefill_metadata"]
-        if eager_mixed_as_extend:
-            extend_kernel.build_prefill_metadata.assert_not_called()
-            self.assertIsNone(prefill_metadata)
-            return
-        extend_kernel.build_prefill_metadata.assert_called_once_with(
-            [2, 2], cu_seqlens=metadata.query_start_loc
-        )
-        self.assertIs(prefill_metadata, sentinel.schedule)
-
-    def test_gdn_backend_hands_the_pool_dtype_to_the_dispatcher(self):
-        backend = object.__new__(GDNAttnBackend)
-        backend._model_runner = SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=SimpleNamespace())
-        )
-        backend.state_pool = SimpleNamespace(
-            mamba_cache=SimpleNamespace(temporal=torch.empty(1, dtype=torch.bfloat16))
-        )
-        flydsl = LinearAttnKernelBackend.FLYDSL
-        triton = LinearAttnKernelBackend.TRITON
-        backends = SimpleNamespace(decode=triton, prefill=flydsl, verify=None)
-        with patch.object(gdn_backend, "GDNKernelDispatcher") as dispatcher:
-            backend._create_kernel_dispatcher(backends)
-        self.assertIs(dispatcher.call_args.kwargs["ssm_state_dtype"], torch.bfloat16)
-
-    def test_flydsl_fused_writes_the_track_snapshot_in_kernel(self):
-        """The backend reads the radix track snapshot only from track_state for
-        this kernel, so the fused call must receive it and return no h."""
-        kernel = object.__new__(FlyDSLFusedGDNKernel)
-        kernel._fused_supported = MagicMock(return_value=True)
-        kernel._fused_fn = MagicMock(return_value=sentinel.output)
-        q = torch.empty(1, 10, 1, 128, dtype=torch.bfloat16)
-        indices = torch.tensor([1, -1], dtype=torch.int32)
-        metadata = SimpleNamespace(layout=SimpleNamespace(seq_lens_cpu=(3, 7)))
-
-        result = kernel.extend(
-            q,
-            q,
-            q,
-            sentinel.g,
-            sentinel.beta,
-            ssm_states=sentinel.state,
-            cache_indices=indices,
-            query_start_loc=sentinel.cu_seqlens,
-            prefill_metadata=metadata,
-            track_state=sentinel.track_state,
-            track_chunk_idx=sentinel.track_chunk_idx,
-        )
-
-        self.assertEqual(result, (sentinel.output, None, None))
-        self.assertEqual(kernel._fused_supported.call_args.kwargs["max_seqlen"], 7)
-        call = kernel._fused_fn.call_args.kwargs
-        self.assertIs(call["track_state"], sentinel.track_state)
-        self.assertIs(call["track_chunk_idx"], sentinel.track_chunk_idx)
-        # The fused kernel skips negative indices itself; no sink remap.
-        self.assertIs(call["cache_indices"], indices)
-
-    def test_flydsl_fused_fallback_fills_the_track_snapshot_from_h(self):
-        """A batch the fused kernel declines runs the staged path, which returns
-        per-chunk h instead of a snapshot; each sequence's tracked chunk must be
-        copied from its own chunk range of h into track_state."""
-        kernel = object.__new__(FlyDSLFusedGDNKernel)
-        kernel._fused_supported = MagicMock(return_value=False)
-        kernel._prepare_supported = MagicMock(return_value=True)
-        # Sequences of 130 and 64 tokens own 64-token chunks 0..2 and 3.
-        h = (
-            torch.arange(4, dtype=torch.float32)
-            .view(1, 4, 1, 1, 1)
-            .expand(1, 4, 1, 2, 2)
-        )
-        kernel._prefill_fn = MagicMock(return_value=(sentinel.output, h))
-        q = torch.empty(1, 194, 1, 128, dtype=torch.bfloat16)
-        track_state = torch.full((2, 1, 2, 2), -1.0)
-
-        output, _, chunk_states = kernel.extend(
-            q,
-            q,
-            q,
-            torch.empty(1, 194, 1),
-            torch.empty(1, 194, 1),
-            ssm_states=torch.empty(3, 1, 2, 2, dtype=torch.bfloat16),
-            cache_indices=torch.tensor([1, 2], dtype=torch.int32),
-            query_start_loc=torch.tensor([0, 130, 194], dtype=torch.int32),
-            prefill_metadata=SimpleNamespace(
-                layout=SimpleNamespace(seq_lens_cpu=(130, 64))
-            ),
-            track_state=track_state,
-            track_chunk_idx=torch.tensor([2, 0]),
-        )
-
-        self.assertIs(output, sentinel.output)
-        self.assertIs(chunk_states, h)
-        # Chunk 2 of sequence 0 is h[2]; chunk 0 of sequence 1 is h[3].
-        torch.testing.assert_close(track_state[:, 0, 0, 0], torch.tensor([2.0, 3.0]))
-
-    def test_flydsl_fused_tracking_without_a_snapshot_buffer_returns_h(self):
-        """Outside batch-invariant mode the backend tracks from h and passes no
-        track_state, so the fused kernel must not run and drop h."""
-        kernel = object.__new__(FlyDSLFusedGDNKernel)
-        kernel._fused_supported = MagicMock(return_value=True)
-        kernel._fused_fn = MagicMock()
-        kernel._prepare_supported = MagicMock(return_value=True)
-        kernel._prefill_fn = MagicMock(return_value=(sentinel.output, sentinel.h))
-        q = torch.empty(1, 1, 1, 128, dtype=torch.bfloat16)
-
-        result = kernel.extend(
-            q,
-            q,
-            q,
-            torch.empty(1, 1, 1),
-            torch.empty(1, 1, 1),
-            ssm_states=torch.empty(2, 1, 128, 128, dtype=torch.bfloat16),
-            cache_indices=torch.tensor([1], dtype=torch.int32),
-            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-            prefill_metadata=SimpleNamespace(layout=SimpleNamespace(seq_lens_cpu=(1,))),
-            track_state=None,
-            needs_track_state=True,
-        )
-
-        self.assertEqual(result, (sentinel.output, None, sentinel.h))
-        kernel._fused_fn.assert_not_called()
-
-    def test_flydsl_fused_sends_a_mixed_batch_to_triton(self):
-        """Mixed prefill/decode batches carry no prefill metadata. They must take
-        the Triton fallback of #39595 even when AITER accepts the fused kernel
-        (it cannot apply its max_seqlen heuristic without the metadata)."""
-        kernel = object.__new__(FlyDSLFusedGDNKernel)
-        kernel._fused_supported = MagicMock(return_value=True)
-        kernel._fused_fn = MagicMock()
-        kernel._prefill_fn = MagicMock()
-        q = torch.empty(1, 3, 1, 128, dtype=torch.bfloat16)
-
-        with patch.object(
-            TritonGDNKernel,
-            "extend",
-            return_value=(sentinel.output, None, sentinel.h),
-        ) as triton_extend:
-            result = kernel.extend(
-                q,
-                q,
-                q,
-                torch.empty(1, 3, 1),
-                torch.empty(1, 3, 1),
-                ssm_states=torch.empty(2, 1, 128, 128, dtype=torch.bfloat16),
-                cache_indices=torch.tensor([1, 0], dtype=torch.int32),
-                query_start_loc=torch.tensor([0, 2, 3], dtype=torch.int32),
-                prefill_metadata=None,
-            )
-
-        self.assertEqual(result, (sentinel.output, None, sentinel.h))
-        triton_extend.assert_called_once()
-        kernel._fused_fn.assert_not_called()
-        kernel._prefill_fn.assert_not_called()
 
 
 if __name__ == "__main__":

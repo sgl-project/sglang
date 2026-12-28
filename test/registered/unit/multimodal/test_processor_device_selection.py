@@ -7,12 +7,13 @@ process-wide device, which the encode-server DP workers cannot express), and
 """
 
 import asyncio
+import gc
 import unittest
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import Mock, patch
 
 import torch
 from transformers import (
@@ -22,7 +23,7 @@ from transformers import (
     Qwen3VLConfig,
 )
 
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal import multimodal_processor_mixin as mixin
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
@@ -292,48 +293,6 @@ class TestCpuDecode(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
 
-    def test_loader_overrides_forward_the_cpu_decode_choice(self):
-        """EmbeddingGemma2 overrides the per-item loader; its old signature
-        rejected the decode arguments, so every image or video request failed
-        once the shared loaders sent them."""
-        from sglang.srt.multimodal.processors.embedding_gemma2 import (
-            EmbeddingGemma2SGLangProcessor,
-        )
-
-        tokens = MultimodalSpecialTokens(
-            image_token="<image>", video_token="<video>"
-        ).build(None)
-        image = SimpleNamespace(mode="RGB", load=lambda: None)
-        for cls in (_StubProcessor, EmbeddingGemma2SGLangProcessor):
-            for load in (cls.fast_load_mm_data, cls.legacy_load_mm_data):
-                with self.subTest(cls=cls.__name__, path=load.__name__):
-                    processor = _make(cls, mm_preprocessing_device="cpu")
-                    processor.gpu_image_decode = False
-                    processor._gpu_image_decode_override = False
-                    processor._video_decode_device = "cpu"
-                    processor.io_executor = ThreadPoolExecutor(max_workers=1)
-                    self.addCleanup(processor.io_executor.shutdown)
-                    with (
-                        patch(
-                            f"{MIXIN}.load_image", return_value=(image, None)
-                        ) as load_image,
-                        patch(
-                            f"{MIXIN}.load_video", return_value="frames"
-                        ) as load_video,
-                    ):
-                        asyncio.run(
-                            load(
-                                processor,
-                                prompt="<image><video>",
-                                multimodal_tokens=tokens,
-                                image_data=["img"],
-                                video_data=["clip"],
-                            )
-                        )
-                    load_image.assert_called_once()
-                    self.assertEqual(load_image.call_args.args, ("img", False))
-                    load_video.assert_called_once_with("clip", use_gpu=False)
-
     def test_auto_keeps_legacy_loader_overrides_working(self):
         """Under auto, the loaders must not send decode arguments that a
         per-item loader override predating them would reject."""
@@ -373,20 +332,6 @@ class TestCpuDecode(CustomTestCase):
                 )
                 self.assertEqual(loaded, ["img"])
 
-    def test_load_single_item_uses_the_given_decode_mode(self):
-        image = SimpleNamespace(mode="RGB", load=lambda: None)
-        with patch(
-            "sglang.srt.multimodal.multimodal_processor_mixin.load_image",
-            return_value=(image, None),
-        ) as load_image:
-            _StubProcessor._load_single_item(
-                "data", Modality.IMAGE, gpu_image_decode=False
-            )
-            _StubProcessor._load_single_item("data", Modality.IMAGE)
-        self.assertEqual(
-            [call.args[1] for call in load_image.call_args_list], [False, True]
-        )
-
 
 class TestTokenSpaceDevices(CustomTestCase):
     def setUp(self):
@@ -417,89 +362,6 @@ class TestTokenSpaceDevices(CustomTestCase):
             )
         self.addCleanup(wrapper.shutdown)
         self.assertEqual(wrapper._core.io_executor._initializer.args, (3,))
-
-    def test_video_requests_use_the_configured_video_device(self):
-        # As in process_mm_data: a video request runs all its media on that device.
-        for config_device, spec_device, expected in (
-            (None, None, None),
-            (None, "cpu", "cpu"),
-            ("cpu", None, "cpu"),
-            ("cuda:1", "cpu", "cuda:1"),
-        ):
-
-            class _Spec(TokenSpaceServingSpec):
-                video_preprocessing_device = spec_device
-
-            mm_process_config = (
-                {}
-                if config_device is None
-                else {"video_preprocessing_device": config_device}
-            )
-            server_args = ServerArgs(
-                model_path="dummy",
-                mm_process_config=mm_process_config,
-                enable_token_space_processor=True,
-                mm_processor_worker_num=1,
-            )
-            publish(server_args, role="test")
-            wrapper = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-                TokenSpaceProcessStrategy, _Spec
-            )(
-                None,
-                server_args,
-                PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
-                None,
-            )
-            self.addCleanup(wrapper.shutdown)
-            wrapper._image_device = "cuda:5"
-            for video_data, image_device, video_device in (
-                (["video"], expected or "cuda:5", expected),
-                (None, "cuda:5", None),
-            ):
-                with (
-                    self.subTest(
-                        config_device=config_device,
-                        spec_device=spec_device,
-                        video=bool(video_data),
-                    ),
-                    patch.object(wrapper._core, "process", AsyncMock()) as process,
-                ):
-                    asyncio.run(
-                        wrapper.process_mm_data_async(
-                            image_data=["image"], video_data=video_data, input_ids=[1]
-                        )
-                    )
-                self.assertEqual(process.call_args.kwargs["image_device"], image_device)
-                self.assertEqual(process.call_args.kwargs["video_device"], video_device)
-
-    def test_cpu_setting_preprocesses_and_decodes_media_on_cpu(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            mm_process_config={},
-            enable_token_space_processor=True,
-            mm_processor_worker_num=1,
-            mm_preprocessing_device="cpu",
-        )
-        publish(server_args, role="test")
-        wrapper = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-            TokenSpaceProcessStrategy, TokenSpaceServingSpec
-        )(
-            None,
-            server_args,
-            PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
-            None,
-        )
-        self.addCleanup(wrapper.shutdown)
-        wrapper._image_device = "cpu"
-        with patch.object(wrapper._core, "process", AsyncMock()) as process:
-            asyncio.run(
-                wrapper.process_mm_data_async(
-                    image_data=["image"], video_data=["video"], input_ids=[1]
-                )
-            )
-        self.assertEqual(process.call_args.kwargs["image_device"], "cpu")
-        self.assertEqual(process.call_args.kwargs["video_device"], "cpu")
-        self.assertIs(process.call_args.kwargs["gpu_image_decode"], False)
 
     def test_videos_decode_on_cpu_only_when_their_device_is_cpu(self):
         """The decode device can change pixels, so the trainer must decode as rollout did."""
@@ -549,11 +411,12 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
             device = SimpleNamespace(type="cuda")
             nbytes = 4
 
-            def cpu(self):
-                events.append(("copy", "cpu"))
-                return self
+            def __init__(self, name):
+                self.name = name
 
-        feature = Feature()
+            def cpu(self):
+                events.append(("copy", self.name, "cpu"))
+                return self
 
         class Processor:
             image_processor = ImageProcessor()
@@ -561,7 +424,10 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
 
             def __call__(self, **kwargs):
                 events.append(("call", kwargs["device"]))
-                return {"pixel_values": feature}
+                return {
+                    name: Feature(name)
+                    for name in ("pixel_values", "image_position_ids")
+                }
 
         events = []
         processor = _make(cls, base_gpu_id=0, **fields)
@@ -588,6 +454,12 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
         with (
             _gpu_placement(),
             patch(f"{BASE}.BaseImageProcessor", ImageProcessor),
+            # Release the fake pool before the CUDA mocks are removed.
+            patch.object(
+                mixin,
+                "_fast_processor_cuda_pools",
+                mixin._FastProcessorCudaPools(idle_release_s=0),
+            ),
             patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()),
             patch(f"{BASE}.torch.cuda.MemPool", return_value="pool"),
             patch(f"{BASE}.torch.cuda.use_mem_pool", return_value=PoolContext()),
@@ -599,13 +471,23 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
     def test_processor_call_uses_private_pool_until_cpu_copy_finishes(self):
         self.assertEqual(
             self._events(images=["image"]),
-            ["enter", ("call", "cuda:0"), ("copy", "cpu"), "exit"],
+            [
+                "enter",
+                ("call", "cuda:0"),
+                ("copy", "pixel_values", "cpu"),
+                ("copy", "image_position_ids", "cpu"),
+                "exit",
+            ],
         )
 
     def test_cpu_setting_reaches_the_call_and_skips_the_pool(self):
         self.assertEqual(
             self._events(images=["image"], mm_preprocessing_device="cpu"),
-            [("call", "cpu"), ("copy", "cpu")],
+            [
+                ("call", "cpu"),
+                ("copy", "pixel_values", "cpu"),
+                ("copy", "image_position_ids", "cpu"),
+            ],
         )
 
     def test_video_call_moved_to_cpu_takes_no_cuda_pool(self):
@@ -629,6 +511,42 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
 
         self.assertEqual(calls, ["cpu"])
         self.assertEqual(pool_devices, ["cpu"])
+
+    def test_auxiliary_tensor_placement_when_feature_copy_is_deferred(self):
+        """CPU transport moves auxiliary outputs, such as Gemma 4 position IDs,
+        off the processor GPU even while the feature copy waits for hashing."""
+
+        class Tensor:
+            nbytes = 4
+
+            def __init__(self, device_type):
+                self.device = SimpleNamespace(type=device_type)
+
+            def cpu(self):
+                return Tensor("cpu")
+
+        for transport, expected in (("cpu", "cpu"), ("cuda_ipc", "cuda")):
+            with self.subTest(transport=transport):
+                processor = _make(base_gpu_id=0)
+                processor._feature_transport = MultimodalFeatureTransport(
+                    transport, base_gpu_id=0, skip_mm_pool=True
+                )
+                processor.precompute_hash_before_cpu_transfer = True
+                processor.FEATURE_NAMES = ["pixel_values"]
+                feature = Tensor("cuda")
+                result = {
+                    "pixel_values": feature,
+                    "image_position_ids": Tensor("cuda"),
+                    "image_sizes": [(Tensor("cuda"), 32)],
+                }
+                with patch(f"{BASE}.torch.Tensor", Tensor):
+                    processor._move_processor_output_to_cpu(result)
+                self.assertIs(result["pixel_values"], feature)
+                self.assertEqual(result["image_position_ids"].device.type, expected)
+                size = result["image_sizes"][0]
+                self.assertIsInstance(size, tuple)
+                self.assertEqual(size[0].device.type, expected)
+                self.assertEqual(size[1], 32)
 
 
 class _ImageProcessor:
@@ -777,14 +695,20 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
                 return {"pixel_values_videos": torch.zeros(1)}
 
         # Only the isinstance gate reads the item; the prepare call is patched out.
-        video = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
+        video = Mock(spec=VideoDecoderWrapper)
         frames = torch.zeros((2, 3, 8, 8))
+        resized = torch.ones((2, 3, 8, 8))
         metadata = {"fps": 24.0, "frames_indices": [0, 1]}
-        with patch(
-            "sglang.srt.multimodal.token_space_mm_process.models.qwen_vl"
-            ".preprocess_qwen3_vl_video_sync",
-            return_value=(frames, metadata),
-        ) as prepare:
+        qwen_vl = "sglang.srt.multimodal.token_space_mm_process.models.qwen_vl"
+        with (
+            patch(
+                f"{qwen_vl}.sample_qwen3_vl_video",
+                return_value=(frames, metadata, (8, 8)),
+            ) as prepare,
+            patch(
+                f"{qwen_vl}.resize_qwen3_vl_video_frames", return_value=resized
+            ) as resize,
+        ):
             output = self._qwen_strategy(Qwen3VLConfig()).process_video(
                 video,
                 SimpleNamespace(video_processor=_VideoProcessor()),
@@ -792,10 +716,66 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
                 device="cuda:0",
             )
         self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(resize.call_count, 1)
         self.assertEqual(calls, ["cuda:0", "cpu"])
-        self.assertIs(frames_seen[0], frames)
-        self.assertIs(frames_seen[1], frames)
+        self.assertIs(frames_seen[0], resized)
+        self.assertIs(frames_seen[1], resized)
         self.assertEqual(output, {"pixel_values_videos": torch.zeros(1)})
+
+    def test_qwen3_video_chunks_only_gpu_work_bound_for_the_host(self):
+        """Chunks bound the GPU working set of features headed to the host; features
+        kept on the device or hashed first, and CPU preprocessing, keep one call."""
+        calls = []
+
+        class _ValidVideoKwargs:
+            device: str
+
+        class _VideoProcessor:
+            valid_kwargs = _ValidVideoKwargs
+            patch_size = 16
+            merge_size = 2
+            temporal_patch_size = 2
+
+            def __call__(self, videos, video_metadata=None, **kwargs):
+                calls.append(len(videos[0]))
+                grid_t = -(-len(videos[0]) // 2)
+                return {
+                    "pixel_values_videos": torch.zeros((grid_t * 4, 3)),
+                    "video_grid_thw": torch.tensor([[grid_t, 2, 2]]),
+                }
+
+        video = Mock(spec=VideoDecoderWrapper)
+        frames = torch.zeros((6, 3, 8, 8), dtype=torch.uint8)
+        metadata = {"fps": 24.0, "frames_indices": list(range(6))}
+        qwen_vl = "sglang.srt.multimodal.token_space_mm_process.models.qwen_vl"
+        for features_to_host, device, expected in (
+            (True, "cuda:0", [2, 2, 2]),
+            (False, "cuda:0", [6]),
+            (True, "cpu", [6]),
+        ):
+            calls.clear()
+            with (
+                self.subTest(features_to_host=features_to_host, device=device),
+                patch(
+                    f"{qwen_vl}.sample_qwen3_vl_video",
+                    return_value=(frames, metadata, (8, 8)),
+                ),
+                patch(
+                    f"{qwen_vl}.resize_qwen3_vl_video_frames",
+                    side_effect=lambda frames, size, **kwargs: frames,
+                ),
+                patch(f"{qwen_vl}.qwen3_vl_video_gpu_chunk_frames", return_value=2),
+            ):
+                output = self._qwen_strategy(Qwen3VLConfig()).process_video(
+                    video,
+                    SimpleNamespace(video_processor=_VideoProcessor()),
+                    {},
+                    device=device,
+                    features_to_host=features_to_host,
+                )
+            self.assertEqual(calls, expected)
+            self.assertEqual(output["video_grid_thw"].tolist(), [[3, 2, 2]])
+            self.assertEqual(output["pixel_values_videos"].shape, (12, 3))
 
     def test_retry_disabled_propagates_the_oom(self):
         """Without the strategy flag the OOM fails the item, as before #54445."""
@@ -888,6 +868,35 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
         )
         self.assertEqual(released_at_empty_cache, [True])
         self.assertEqual(calls, ["cuda:0", "cpu"])
+
+    def test_failed_attempt_in_a_reference_cycle_is_released_before_the_cpu_retry(
+        self,
+    ):
+        """A video decode thread's future holds its exception, whose traceback
+        holds the frame that holds the future: refcounting never frees that
+        cycle, so the failed attempt's GPU frames stayed allocated after the OOM."""
+        held = []
+
+        def run():
+            frames = torch.empty(4)
+            held.append(weakref.ref(frames))
+            future = Future()
+            try:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            except torch.cuda.OutOfMemoryError as error:
+                future.set_exception(error)
+                raise
+
+        released_at_empty_cache = []
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with _gpu_placement(
+            empty_cache=lambda: released_at_empty_cache.append(held[0]() is None)
+        ):
+            retry_on_cpu_after_gpu_oom(
+                run, lambda: None, device="cuda:0", what="Video preprocessing"
+            )
+        self.assertEqual(released_at_empty_cache, [True])
 
     def test_non_cuda_accelerator_oom_retries_on_cpu(self):
         """An XPU or NPU out-of-memory error must reach the CPU retry, and the

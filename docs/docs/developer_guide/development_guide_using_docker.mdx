@@ -5,7 +5,7 @@ metatags:
     description: "SGLang Docker development: VSCode dev container, remote tunnels, debugger setup, nsys profiling."
 ---
 
-The `lmsysorg/sglang:dev` image is a nightly build from `main` with additional development tools and dependencies for modifying and testing SGLang. For running models without a development environment, use the stable or nightly images described in the [Installation guide](/docs/get-started/install).
+The `lmsysorg/sglang-nightly:dev` image is a nightly build from `main` with additional development tools and dependencies for modifying and testing SGLang. For running models without a development environment, use the stable or nightly images described in the [Installation guide](/docs/get-started/install).
 
 ## Setup VSCode on a Remote Host
 (Optional - you can skip this step if you plan to run sglang dev container locally)
@@ -64,7 +64,7 @@ The following startup command is an example for internal development by the SGLa
 
 ```bash Command
 # Change the name to yours
-docker run -itd --shm-size 32g --gpus all -v <volumes-to-mount> --ipc=host --network=host --privileged --name sglang_dev lmsysorg/sglang:dev /bin/zsh
+docker run -itd --shm-size 32g --gpus all -v <volumes-to-mount> --ipc=host --network=host --privileged --name sglang_dev lmsysorg/sglang-nightly:dev /bin/zsh
 docker exec -it sglang_dev /bin/zsh
 ```
 Some useful volumes to mount are:
@@ -73,12 +73,12 @@ Some useful volumes to mount are:
 
 Example 1: Monting local cache folder `/opt/dlami/nvme/.cache` but not the SGLang repo. Use this when you prefer to manually transfer local code changes to the devcontainer.
 ```bash Command
-docker run -itd --shm-size 32g --gpus all -v /opt/dlami/nvme/.cache:/root/.cache --ipc=host --network=host --privileged --name sglang_zhyncs lmsysorg/sglang:dev /bin/zsh
+docker run -itd --shm-size 32g --gpus all -v /opt/dlami/nvme/.cache:/root/.cache --ipc=host --network=host --privileged --name sglang_zhyncs lmsysorg/sglang-nightly:dev /bin/zsh
 docker exec -it sglang_zhyncs /bin/zsh
 ```
 Example 2: Mounting both HuggingFace cache and local SGLang repo. Local code changes are automatically synced to the devcontainer as the SGLang is installed in editable mode in the dev image.
 ```bash Command
-docker run -itd --shm-size 32g --gpus all -v $HOME/.cache/huggingface/:/root/.cache/huggingface -v $HOME/src/sglang:/sgl-workspace/sglang --ipc=host --network=host --privileged --name sglang_zhyncs lmsysorg/sglang:dev /bin/zsh
+docker run -itd --shm-size 32g --gpus all -v $HOME/.cache/huggingface/:/root/.cache/huggingface -v $HOME/src/sglang:/sgl-workspace/sglang --ipc=host --network=host --privileged --name sglang_zhyncs lmsysorg/sglang-nightly:dev /bin/zsh
 docker exec -it sglang_zhyncs /bin/zsh
 ```
 ## Debug SGLang with VSCode Debugger
