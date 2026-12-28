@@ -304,6 +304,39 @@ class _KdaFp8Config(Fp8Config):
         return _KdaFp8LinearMethod(self)
 
 
+class _KdaNpuW8A8Int8Config(QuantizationConfig):
+    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation config for KDA on Ascend NPU arch22 (A2/A3)."""
+
+    def get_name(self) -> str:
+        return "kda_npu_w8a8_int8"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> List[torch.dtype]:
+        return [torch.bfloat16, torch.half]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    @staticmethod
+    def get_config_filenames() -> List[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config) -> "_KdaNpuW8A8Int8Config":
+        return cls()
+
+    def get_scaled_act_names(self) -> List[str]:
+        return []
+
+    def get_quant_method(self, layer: nn.Module, prefix: str):
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            NPUW8A8Int8OnlineDynamicLinearMethod,
+        )
+
+        return NPUW8A8Int8OnlineDynamicLinearMethod(self)
+
+
 class _KdaFp8LinearMethod(Fp8LinearMethod):
     """Online FP8 for a BF16 KDA projection."""
 
@@ -718,11 +751,7 @@ class Glm5NextLinearAttention(nn.Module):
         if not fp8_modules:
             fp8_online_config = None
         elif get_device().device == "npu":
-            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-                NPUW8A8Int8OnlineDynamicConfig,
-            )
-
-            fp8_online_config = NPUW8A8Int8OnlineDynamicConfig()
+            fp8_online_config = _KdaNpuW8A8Int8Config()
         else:
             fp8_online_config = _KdaFp8Config(is_checkpoint_fp8_serialized=False)
         if self.do_fuse_qkvbfg:

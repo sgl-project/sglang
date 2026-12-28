@@ -393,7 +393,8 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
             return q, scale.squeeze(-1)
 
         torch.manual_seed(0)
-        cfg = lm.NPUW8A8Int8OnlineDynamicConfig()
+        self.assertFalse(hasattr(lm, "NPUW8A8Int8OnlineDynamicConfig"))
+        cfg = glm5_next._KdaNpuW8A8Int8Config()
 
         # Unsupported activation dtype (float32) must be rejected before weight allocation.
         bad_method = cfg.get_quant_method(torch.nn.Linear(256, 128), "")
@@ -453,6 +454,7 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
                 ):
                     recorded["scale_dtype"] = weight_scale.dtype
                     recorded["output_dtype"] = output_dtype
+                    recorded["bias"] = bias
                     acc = (x1.to(torch.int32) @ x2.to(torch.int32)).float()
                     out = acc * weight_scale.float().unsqueeze(0)
                     if pertoken_scale is not None:
@@ -460,6 +462,9 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
                     if bias is not None:
                         out = out + bias.float()
                     return out.to(output_dtype or params_dtype)
+
+                self.assertIsInstance(method, lm.NPUW8A8Int8DynamicLinearMethod)
+                self.assertFalse(hasattr(method, "_pad"))
 
                 with (
                     patch.object(
@@ -486,13 +491,28 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
                     ).item()
                     self.assertGreater(cos, 0.999)
 
+                    bias = torch.randn(out_dim, dtype=params_dtype)
+                    y_bias = method.apply(layer, x_2d, bias=bias)
+                    if expected_pad_dim > out_dim:
+                        self.assertIsNone(recorded["bias"])
+                    else:
+                        self.assertIs(recorded["bias"], bias)
+                    self.assertEqual(tuple(y_bias.shape), (16, out_dim))
+                    ref_bias = F.linear(x_2d.float(), w.float(), bias.float())
+                    cos_bias = F.cosine_similarity(
+                        y_bias.float().flatten(), ref_bias.flatten(), dim=0
+                    ).item()
+                    self.assertGreater(cos_bias, 0.999)
+
                     if expected_pad_dim > out_dim:
                         y_3d = method.apply(
                             layer, torch.randn(2, 3, in_dim, dtype=params_dtype)
                         )
                         self.assertEqual(tuple(y_3d.shape), (2, 3, out_dim))
                         y_empty = method.apply(
-                            layer, torch.empty(0, in_dim, dtype=params_dtype)
+                            layer,
+                            torch.empty(0, in_dim, dtype=params_dtype),
+                            bias=bias,
                         )
                         self.assertEqual(tuple(y_empty.shape), (0, out_dim))
 
