@@ -1,6 +1,6 @@
 ---
 title: GLM-5.4
-description: "Deploy GLM-5.4 with SGLang — Z.ai's 744B LoopLM multimodal Mixture-of-Experts model with 1M context, dual-bank MLA + DSA sparse attention, and built-in MTP on NVIDIA Blackwell and Hopper GPUs, AMD Instinct MI350X and MI355X, Google Cloud TPU7x, and T-HEAD Zhenwu M890 and Zhenwu 810E PPUs."
+description: "Deploy GLM-5.4 with SGLang — Z.ai's 744B LoopLM multimodal Mixture-of-Experts model with 1M context, dual-bank MLA + DSA sparse attention, and built-in MTP on NVIDIA Blackwell and Hopper GPUs, AMD Instinct MI350X and MI355X, Google Cloud TPU7x, T-HEAD Zhenwu M890 and Zhenwu 810E PPUs, and Ascend 950PR/DT NPUs."
 canonical: https://cookbook.sglang.io/autoregressive/GLM/GLM-5.4
 tag: NEW
 modalities: [text]
@@ -26,6 +26,30 @@ See [Install SGLang](/docs/get-started/install) for host driver and container to
 
 </Accordion>
 
+<Accordion title="Install and prepare Ascend NPUs">
+
+Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) to prepare the environment for both 950PR and 950DT.
+
+```bash Command
+docker pull quay.io/ascend/sglang:cann9.2.0-950-glm54
+```
+
+Use a compatible SGLang checkout, CANN environment, and custom operators. Set `SGLANG_ROOT` to the checkout inside the container.
+
+```bash Command
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY ASCEND_LAUNCH_BLOCKING
+unset HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
+SGLANG_ROOT=/workspace/sglang
+export PYTHONPATH="${SGLANG_ROOT}/python:${PYTHONPATH:-}"
+```
+
+Run the generated **Python** command inside the container with your MXFP8 checkpoint path and network settings.
+
+- **950PR** — Single Node (TP8) or two-node 1P1D with the Ascend transfer backend (PD Prefill, PD Decode, and PD Router).
+- **950DT** — Multi-Node (TP16 across two nodes with eight NPUs each).
+
+</Accordion>
+
 Choose your hardware, checkpoint, deployment mode, and strategy. NVIDIA and PPU recipes use automatic parser detection. AMD and TPU7x recipes specify `glm45` for reasoning and `glm47` for tool calls.
 
 - **Low Latency** (`TP8`, `TP4`, `TP16`, or `4D TP4`) — minimizes per-token decode latency (TPOT) for interactive chat, coding, and single-agent reasoning.
@@ -39,7 +63,7 @@ import { benchmarks } from "/src/snippets/configs/zai-org/glm-5.4-benchmarks.jsx
 
 <Deployment config={config} benchmarks={benchmarks} />
 
-The selector covers **81 recipes** across 11 hardware choices. **60 Verified** and **21 Not Verified** badges reflect checks for each specific recipe and workload.
+The selector covers **86 recipes** across 13 hardware choices. **60 Verified** and **26 Not Verified** badges reflect checks for each specific recipe and workload.
 
 - **8x B300 and 4x / 2x4 GB300** passed full GSM8K (1,319 questions, 100% natural stop) and P50 throughput and latency checks on a pre-release SGLang build across all 21 MXFP8 recipes. Long Context also passed RULER2 256K and 991K three-needle recall.
 - **NVFP4 on B300 and GB300** adds 21 verified recipes and 17 benchmark cards measured on a pre-release SGLang build (`SGLang pre-release`). The four router selections share the paired workers’ results. Full GSM8K results are available for B300 TP8 and DEP8.
@@ -48,7 +72,7 @@ The selector covers **81 recipes** across 11 hardware choices. **60 Verified** a
 - **Zhenwu M890** verification covers 12 recipes on PPU SDK 2.2.2. Single-node MXFP4-FP8 DEP8 passed full GSM8K (97.42% on 1,319 questions, 100% natural stop) and AIME 2025 (30/30). Checks across the platform included 4K–1M independent-prefix NIAH, 14/14 protocol and image/MP4 video checks, clean-container smoke checks, and a 2,000-request six-node Mooncake PD soak.
 - **Zhenwu 810E** verification covers both W8A8 INT8 recipes on PPU SDK 2.2.2 with real `RadixArk/GLM-5.4-INT8` weights. `DEP16 + DeepEP + EAGLE (3/1/4)` (`1.98M` aggregate BF16 KV) passed full GSM8K (97.57% on 1,319 questions, T=1.0, 100% natural stop, 0 leaks), concurrency 24 and 32 checks, and 14/14 protocol and image/MP4 video checks. `TP16 + EP16 + Interleave CP16 + INT8 MegaMoE` (`128K` BF16 KV pool) passed 14/14 protocol/VLM checks, GSM8K-200 (99.50%), cold 64K/100K/120K prompts (`~28K` output reserve at 100K; `~8K` at 120K), and 32K–120K independent-prefix NIAH (4/4).
 
-**Not Verified** covers the B200, GB200, H100, MI350X, and MI355X recipes.
+**Not Verified** covers the B200, GB200, H100, MI350X, MI355X, and Ascend 950PR/DT recipes.
 
 ## Playground
 
@@ -87,7 +111,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
       <td><a href="https://huggingface.co/zai-org/GLM-5.4"><code>zai-org/GLM-5.4</code></a></td>
       <td>MXFP8 (<code>1x32 UE8M0</code>)</td>
       <td className="text-right">~727 GiB</td>
-      <td>Default checkpoint for NVIDIA Blackwell (B300, GB300, B200, GB200) and AMD Instinct MI350X and MI355X. Includes the NextN MTP head.</td>
+      <td>Default checkpoint for NVIDIA Blackwell (B300, GB300, B200, GB200) and AMD Instinct MI350X and MI355X. Includes the NextN MTP head. The Ascend 950PR/DT recipes also target MXFP8.</td>
     </tr>
     <tr>
       <td><a href="https://huggingface.co/RadixArk/GLM-5.4-NVFP4"><code>RadixArk/GLM-5.4-NVFP4</code></a></td>
