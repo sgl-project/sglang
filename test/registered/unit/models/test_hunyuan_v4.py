@@ -234,6 +234,10 @@ def test_hyv4_flash_expert_weight_loading(monkeypatch, precision):
             "sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a8_fp8",
             reason="Mixed INT4/FP8 loading requires compressed-tensors W4A8 FP8 support",
         )
+        monkeypatch.setattr(
+            "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors._is_cpu",
+            False,
+        )
         model = HYV4FlashForConditionalGeneration(cfg, quant_config=ct_quant)
         assert model.quant_config.ignore_unmatched_layers is True
         assert (
