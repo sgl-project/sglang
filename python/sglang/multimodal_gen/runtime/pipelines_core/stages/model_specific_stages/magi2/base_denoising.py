@@ -45,7 +45,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     REFERENCE_VIDEO_FPS,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_rollout import (
-    Magi2BaseRollout,
+    finalize_magi2_rollout,
+    prepare_magi2_rollout,
+    record_magi2_rollout_env,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.packed_sequence import (
     grid_coords,
@@ -144,13 +146,15 @@ class Magi2BasePreparationStage(PipelineStage):
         batch.raw_latent_shape = (1, arch.num_channels_latents, *grid)
         batch.raw_audio_latent_shape = (1, audio_len, arch.audio_in_channels)
         seed = _request_seed(batch)
-        batch.generator = [_generator(seed, s) for s in ("base_video", "base_audio")]
+        rngs = [_generator(seed, s) for s in ("base_video", "base_audio")]
+        # One per output, as the shared rollout controllers expect.
+        batch.generator = rngs[:1]
         batch.latents, batch.audio_latents = (
             torch.randn(shape, device="cpu", dtype=torch.float32, generator=rng)[0].to(
                 device
             )
             for shape, rng in zip(
-                (batch.raw_latent_shape, batch.raw_audio_latent_shape), batch.generator
+                (batch.raw_latent_shape, batch.raw_audio_latent_shape), rngs
             )
         )
         scheduler = Magi2EulerScheduler(
@@ -665,6 +669,9 @@ class Magi2BaseDenoisingStage(DenoisingStage):
     def _maybe_enable_cache_dit(
         self, num_inference_steps: int | tuple[int, int], batch: Req
     ) -> None:
+        if batch.rollout and self._cache_dit_requested_for_batch(batch):
+            # A skipped step returns an extrapolated velocity, which no replay matches.
+            raise ValueError("MAGI-2 does not roll out with Cache-DiT enabled")
         sp = batch.sampling_params
         if not hasattr(sp, "cache_dit_params"):
             if (
@@ -807,6 +814,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 raise ValueError("MAGI-2 first frame must match the video latent grid")
             first_frame = first_frame.to(video)
             video = torch.cat((first_frame, video[:, 1:]), dim=1)
+        sampler = prepare_magi2_rollout(batch, first_frame=first_frame)
         seconds = _clip_seconds(
             (whole or grid[0], *grid[1:]), whole_audio or len(audio), batch.fps
         )
@@ -897,6 +905,16 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             if image_rows:
                 sol_anchor_ranges.append((ref_img_start, ref_img_start + image_rows))
 
+        record_magi2_rollout_env(
+            batch,
+            text=text,
+            coords=coords,
+            modality=modality,
+            time_ids=time_ids,
+            static_rows=x[end:],
+            valid=valid,
+            pipeline_config=server_args.pipeline_config,
+        )
         times = torch.stack(
             (
                 batch.timesteps,
@@ -907,19 +925,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         )
         dim = server_args.pipeline_config.dit_config.arch_config.time_channel_dim
         features = sinusoidal_embedding_1d(dim, times.to(video.device) * 1000.0)
-        sampler = batch.scheduler
         dt_v_all = dt_a_all = None
-        if rollout:
-            seed = _request_seed(batch)
-            sampler = Magi2BaseRollout(
-                batch,
-                first_frame,
-                _generator(seed, "rollout_video", video.device),
-                _generator(seed, "rollout_audio", audio.device),
-            )
-            if batch.rollout_return_denoising_env:
-                sampler.set_env(text, coords, modality, time_ids, valid, x[end:])
-        elif isinstance(sampler, Magi2EulerScheduler):
+        if isinstance(sampler, Magi2EulerScheduler):
             dt_v_all, dt_a_all = sampler.precompute_dts(video.device)
 
         self._maybe_enable_cache_dit(len(times), batch)
@@ -1018,7 +1025,11 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         finally:
             batch.extra.pop("_magi2_sol_anchor_ranges", None)
             _release_denoising_workspaces(self.transformer)
+        finalize_magi2_rollout(
+            batch,
+            video=video,
+            audio=audio,
+            pipeline_config=server_args.pipeline_config,
+        )
         batch.latents, batch.audio_latents = video, audio
-        if rollout:
-            batch.rollout_trajectory_data = sampler.finish(video, audio)
         return batch

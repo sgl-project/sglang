@@ -1,161 +1,171 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Joint MAGI-2 Base rollout.
+"""Rollout (RL) glue for the MAGI-2 Base denoise loop.
 
-The DiT gathers the full velocity on every SP rank. One rollout state has
-shape [video_rows + audio_rows, 64], with 48 active channels in video rows.
-Append the environment's static_rows to replay the DiT input. Timesteps,
-sigmas and debug standard deviations have a final [video, audio] axis.
-Log probabilities are means over generated elements across both streams.
+The loop advances both latents through one ``step(i, video, audio, v_video, v_audio)``.
+A rollout swaps the scheduler behind that call for ``Magi2RolloutSampler``, which steps
+each stream through its shared ``FlowRolloutController``. Serving keeps the scheduler.
+
+Every rank holds the full latents: the DiT gathers its velocity.
 """
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
-import torch.nn.functional as F
 
+from sglang.multimodal_gen.configs.post_training.rl_rollout import (
+    AUDIO_STREAM,
+    PRIMARY_STREAM,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import (
-    FlowRolloutController,
+    truncate_rollout_sigmas,
 )
-from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
-    RolloutDebugTensors,
-    RolloutDenoisingEnv,
-    RolloutDitTrajectory,
-    RolloutTrajectoryData,
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+    finalize_rollout_if_enabled,
+    init_rollout_env_if_enabled,
+    prepare_rollout_if_enabled,
+    publish_rollout_if_enabled,
+    rollout_step_kwargs,
 )
 
-
-def _pack(video, audio):
-    """Match the DiT's [video rows, audio rows] layout, including channel padding."""
-    rows = video.flatten(-3).transpose(-1, -2)
-    return torch.cat((F.pad(rows, (0, audio.size(-1) - rows.size(-1))), audio), dim=-2)
+# What the loop multiplies a sigma by before the DiT's time embedding.
+_TIMESTEP_SCALE = 1000.0
 
 
-class Magi2BaseRollout:
-    def __init__(self, batch, first_frame, video_rng, audio_rng):
+def _unsharded(batch: Req, latents: torch.Tensor) -> torch.Tensor:
+    return latents
+
+
+class _StreamEuler:
+    """``Magi2EulerScheduler``'s update of one stream, with its two roundings."""
+
+    def __init__(self, sigmas: torch.Tensor):
+        self.sigmas = sigmas
+
+    def __call__(
+        self, *, model_output: torch.Tensor, sample: torch.Tensor, step_index: int
+    ) -> torch.Tensor:
+        dt = self.sigmas[step_index] - self.sigmas[step_index + 1]
+        return sample - model_output * dt.to(sample.device)
+
+
+class Magi2RolloutSampler:
+    """The loop's ``step``, each stream through its rollout controller if it has one."""
+
+    def __init__(self, batch: Req, updates: dict[str, _StreamEuler]):
         self.batch = batch
-        self.first_frame = first_frame
-        self.skip = int(first_frame is not None)
-        scheduler = batch.scheduler
-        self.sigmas = torch.stack((scheduler.video, scheduler.audio), dim=1)
-        self.steps = []
-        self.states = []
-        self.data = RolloutTrajectoryData()
-
-        kind = batch.rollout_sde_type
-        indices = batch.rollout_sde_step_indices
-        if batch.rollout_noise_level == 0:
-            kind = "ode"
-        if kind == "cps":
-            # Terminal CPS has zero variance. Its deterministic transition has
-            # no Gaussian density, so treat it like every other ODE step.
-            indices = [
-                i
-                for i in range(len(self.sigmas) - 2)
-                if indices is None or i in indices
-            ]
-
-        def controller(sigmas, sample, rng):
-            return FlowRolloutController(
-                sde_type=kind,
-                noise_level=batch.rollout_noise_level,
-                log_prob_no_const=batch.rollout_log_prob_no_const or kind == "ode",
-                debug_mode=batch.rollout_debug_mode,
-                sde_step_indices=indices,
-                generator=rng,
-                return_dit_trajectory=False,  # record the joint state once below
-                return_step_indices=None,
-                shard_for_sp=lambda _, x: x,
-                gather_for_sp=lambda _, x: x,
-                sigmas=sigmas,
-                latents_shape=(1, *sample.shape),
-            )
-
-        self.video = controller(
-            scheduler.video, batch.latents[:, self.skip :], video_rng
-        )
-        self.audio = controller(scheduler.audio, batch.audio_latents, audio_rng)
-
-    def set_env(self, text, coords, modality, time_ids, valid, static_rows):
-        # Concatenate static_rows after each recorded state to reconstruct x.
-        # Keep an explicit batch axis even for single-row conditions.
-        self.data.denoising_env = RolloutDenoisingEnv(
-            pos_cond_kwargs={
-                "text": text.detach().cpu().unsqueeze(0),
-                "coords": coords.detach().cpu().unsqueeze(0),
-                "modality": modality.cpu().unsqueeze(0),
-                "time_ids": time_ids.cpu().unsqueeze(0),
-                "valid": valid,
-                "static_rows": static_rows.detach().cpu().unsqueeze(0),
-                "video_shape": tuple(self.batch.latents.shape),
-                "audio_shape": tuple(self.batch.audio_latents.shape),
-            }
-        )
-
-    def _record(self, i, video, audio):
-        indices = self.batch.rollout_return_step_indices
-        if self.batch.rollout_return_dit_trajectory and (
-            indices is None or i in indices
-        ):
-            self.steps.append(i)
-            self.states.append(_pack(video, audio).detach().cpu())
+        self.updates = updates
 
     def step(self, i, video, audio, v_video, v_audio):
-        self._record(i, video, audio)
+        return (
+            self._advance(PRIMARY_STREAM, i, video, v_video),
+            self._advance(AUDIO_STREAM, i, audio, v_audio),
+        )
 
-        def advance(ctrl, sample, velocity):
-            return ctrl.flow_sde_sampling(
-                batch=self.batch,
-                model_output=velocity.unsqueeze(0),
-                sample=sample.unsqueeze(0),
-                current_sigma=ctrl.sigmas[i],
-                next_sigma=ctrl.sigmas[i + 1],
-                step_index=i,
-            )[0]
+    def _advance(self, stream, i, sample, velocity):
+        update = self.updates[stream]
+        transition = rollout_step_kwargs(self.batch, stream=stream).get("transition")
+        if transition is None:
+            return update(model_output=velocity, sample=sample, step_index=i)
+        sigmas = update.sigmas.to(sample.device)
+        return transition(
+            model_output=velocity[None],
+            sample=sample[None],
+            current_sigma=sigmas[i],
+            next_sigma=sigmas[i + 1],
+            dt=sigmas[i + 1] - sigmas[i],
+            generator=None,
+            step_index=i,
+            timestep=update.sigmas[i] * _TIMESTEP_SCALE,
+        )[0]
 
-        # A clamped frame is conditioning, never a sampled action. Exclude its
-        # elements from both the noise draw and the log-prob denominator.
-        video = advance(self.video, video[:, self.skip :], v_video[:, self.skip :])
-        if self.first_frame is not None:
-            video = torch.cat((self.first_frame, video), dim=1)
-        return video, advance(self.audio, audio, v_audio)
 
-    def finish(self, video, audio) -> RolloutTrajectoryData:
-        self._record(len(self.sigmas) - 1, video, audio)
-        video_sum, video_count = self.video.consume_local_rollout_log_probs()
-        audio_sum, audio_count = self.audio.consume_local_rollout_log_probs()
-        self.data.rollout_log_probs = (
-            (video_sum + audio_sum) / (video_count + audio_count)
-        ).cpu()
-        if self.states:
-            self.data.dit_trajectory = RolloutDitTrajectory(
-                latents=torch.stack(self.states).unsqueeze(0),
-                timesteps=self.sigmas[self.steps] * 1000,
-                sigmas=self.sigmas,
-            )
-        if self.batch.rollout_debug_mode:
-            v = self.video.collect_rollout_debug_tensors(self.batch)
-            a = self.audio.collect_rollout_debug_tensors(self.batch)
+def prepare_magi2_rollout(batch: Req, *, first_frame: torch.Tensor | None) -> Any:
+    """The loop's sampler: the request's scheduler, or its rollout stand-in.
 
-            def pack_debug(x, y, *, mean=False):
-                if self.first_frame is not None:
-                    frame = self.first_frame.cpu().expand(*x.shape[:2], -1, -1, -1, -1)
-                    x = torch.cat(
-                        (frame if mean else torch.zeros_like(frame), x), dim=3
-                    )
-                return _pack(x, y)
+    Call it before anything reads ``batch.timesteps``: a stop step cuts both grids.
+    """
+    if not batch.rollout:
+        return batch.scheduler
+    if first_frame is not None:
+        # Its elements are conditioning, not sampled: they have no log-prob.
+        raise ValueError("MAGI-2 does not roll out a request with a first frame")
+    updates = {}
+    for stream, sigmas, latents in (
+        (PRIMARY_STREAM, batch.scheduler.video, batch.latents),
+        (AUDIO_STREAM, batch.scheduler.audio, batch.audio_latents),
+    ):
+        stop = batch.rollout_stop_step_index
+        # The hook takes the uncut grid, which its sigma_max comes from.
+        updates[stream] = _StreamEuler(
+            sigmas
+            if stop is None
+            else truncate_rollout_sigmas(sigmas, stop_step_index=stop)
+        )
+        prepare_rollout_if_enabled(
+            batch=batch,
+            stream=stream,
+            scheduler=None,
+            sigmas=sigmas,
+            timesteps=sigmas[:-1] * _TIMESTEP_SCALE,
+            latents=latents[None],
+            shard_for_sp=_unsharded,
+            gather_for_sp=_unsharded,
+            ode_transition=updates[stream],
+        )
+    # This loop scales sigmas itself, so its timesteps stay sigmas.
+    batch.timesteps = updates[PRIMARY_STREAM].sigmas[:-1]
+    batch.paired_timesteps = updates[AUDIO_STREAM].sigmas[:-1]
+    return Magi2RolloutSampler(batch, updates)
 
-            self.data.rollout_debug_tensors = RolloutDebugTensors(
-                rollout_variance_noises=pack_debug(
-                    v.rollout_variance_noises, a.rollout_variance_noises
-                ),
-                rollout_prev_sample_means=pack_debug(
-                    v.rollout_prev_sample_means, a.rollout_prev_sample_means, mean=True
-                ),
-                rollout_noise_std_devs=torch.cat(
-                    (v.rollout_noise_std_devs, a.rollout_noise_std_devs), dim=-1
-                ),
-                rollout_model_outputs=pack_debug(
-                    v.rollout_model_outputs, a.rollout_model_outputs
-                ),
-            )
-        return self.data
+
+def record_magi2_rollout_env(
+    batch: Req,
+    *,
+    text: torch.Tensor,
+    coords: torch.Tensor,
+    modality: torch.Tensor,
+    time_ids: torch.Tensor,
+    static_rows: torch.Tensor,
+    valid: int,
+    pipeline_config: Any,
+) -> None:
+    """Record the packed sequence but for its target rows, which are the streams' latents.
+
+    ``static_rows`` are the rows after the targets. The tensors get the batch axis that
+    the response builder splits samples along.
+    """
+    if not (batch.rollout and batch.rollout_return_denoising_env):
+        return
+    packed = {
+        "text": text[None],
+        "coords": coords[None],
+        "modality": modality[None],
+        "time_ids": time_ids[None],
+        "static_rows": static_rows[None],
+        "valid": valid,
+    }
+    init_rollout_env_if_enabled(
+        batch=batch,
+        pos_cond_kwargs={"magi2_packed_sequence": packed},
+        neg_cond_kwargs=None,
+        pipeline_config=pipeline_config,
+    )
+
+
+def finalize_magi2_rollout(
+    batch: Req, *, video: torch.Tensor, audio: torch.Tensor, pipeline_config: Any
+) -> None:
+    if not batch.rollout:
+        return
+    for stream, latents in ((PRIMARY_STREAM, video), (AUDIO_STREAM, audio)):
+        finalize_rollout_if_enabled(
+            batch=batch,
+            stream=stream,
+            latents=latents[None],
+            num_inference_steps=len(batch.timesteps),
+            final_timestep=torch.zeros(()),
+        )
+    publish_rollout_if_enabled(batch=batch, pipeline_config=pipeline_config)

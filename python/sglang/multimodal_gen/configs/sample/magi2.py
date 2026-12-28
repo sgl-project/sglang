@@ -382,6 +382,8 @@ class Magi2BaseSamplingParams(SamplingParams):
 
         return expand_request_outputs(req)
 
+    prepare_rollout_request_for_queue = prepare_video_request_for_queue
+
     def prepare_synthetic_warmup_request_for_queue(self, req, server_args):
         self.prepare_video_request_for_queue(req)
         if self._quantized_tier() is not None:

@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
@@ -418,6 +419,19 @@ def _serialize_extra_streams(
     return serialized or None
 
 
+def _batch_av_pairs(result: OutputBatch) -> OutputBatch:
+    """A joint decoder returns one (THWC frames, waveform) pair per sample; a response is
+    built from batched tensors, the video as [B, C, T, H, W]."""
+    if not isinstance(result.output, list):
+        return result
+    frames, waveforms = zip(*result.output)
+    return dataclasses.replace(
+        result,
+        output=torch.from_numpy(np.stack(frames)).movedim(-1, 1),
+        audio=torch.from_numpy(np.stack(waveforms)),
+    )
+
+
 def _build_response(
     request_id: str,
     prompt: str,
@@ -433,8 +447,8 @@ def _build_response(
     stored: collects the batched tensors to put in the output store, or None to inline them
     num_outputs: the response count when the batch carries no decoded output
     """
-    # AV decoders can return one (frames, waveform) pair per sample.
-    batch_size = len(result.output) if result.output is not None else num_outputs
+    result = _batch_av_pairs(result)
+    batch_size = result.output.shape[0] if result.output is not None else num_outputs
     inference_time_s = (
         result.metrics.total_duration_s
         if result.metrics and result.metrics.total_duration_s > 0

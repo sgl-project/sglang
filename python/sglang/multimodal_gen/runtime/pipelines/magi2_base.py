@@ -2,6 +2,7 @@
 """Single-stage MAGI-2 audio-video generation with optional first frame and references."""
 
 from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2BasePipelineConfig
+from sglang.multimodal_gen.configs.post_training.rl_rollout import AUDIO_STREAM
 from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_text import (
     Magi2BaseProcessorLoader,
@@ -39,6 +40,7 @@ class Magi2BasePipeline(ComposedPipelineBase):
     is_video_pipeline = True
     pipeline_config_cls = Magi2BasePipelineConfig
     sampling_params_cls = Magi2BaseSamplingParams
+    supported_rollout_extra_streams = frozenset({AUDIO_STREAM})
 
     component_loaders = {
         "tokenizer": Magi2BaseProcessorLoader,

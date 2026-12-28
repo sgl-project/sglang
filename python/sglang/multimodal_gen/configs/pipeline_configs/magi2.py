@@ -18,6 +18,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
+from sglang.multimodal_gen.configs.post_training.denoising_env import (
+    register_denoising_env_args,
+)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
@@ -255,6 +258,7 @@ class Magi2PipelineConfig(PipelineConfig):
                 )
 
 
+@register_denoising_env_args(["magi2_packed_sequence"])
 @dataclass
 class Magi2BasePipelineConfig(PipelineConfig):
     """Single-stage MAGI-2 joint audio-video generation with optional media conditioning."""
