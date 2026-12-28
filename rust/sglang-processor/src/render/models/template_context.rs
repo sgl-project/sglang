@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::pydantic_dump::normalize_tools;
 use crate::chat_protocol::pydantic_bool;
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
 
 /// `apply_chat_template` arguments SGLang passes itself.
 pub(super) const RESERVED_KWARGS: &[&str] = &[
@@ -74,11 +74,12 @@ pub(super) fn prepare_model_jinja_args_with_normalizer(
             .entry("enable_thinking".into())
             .or_insert(thinking.into());
     }
+    let request_effort = normalized_request_effort(request)?;
     // `_convert_to_internal_request`: the kwargs effort replaces the request's.
     let mut effort = kwargs
         .remove("reasoning_effort")
         .filter(|effort| !effort.is_null())
-        .or_else(|| requested_effort(request).cloned());
+        .or(request_effort);
     normalize_kwargs(&mut kwargs, &mut effort);
     if !defaults.is_empty() {
         // `_process_messages`: the defaults fill in the kwargs, and a default effort
@@ -182,6 +183,46 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
+/// Whether messages or tools contain `-0` or `>64-bit` JSON numbers that
+/// `serde_json` cannot match with Python.
+pub(super) fn has_unrepresentable_raw_numbers(messages: &[Value], tools: Option<&[Value]>) -> bool {
+    messages
+        .iter()
+        .chain(tools.into_iter().flatten())
+        .any(has_negative_zero_or_huge_int_float)
+}
+
+/// Decline when raw numbers or parsed tool-argument `-0` values cannot match Python.
+pub(super) fn decline_unrepresentable_numbers(
+    had_raw: bool,
+    messages: &[Value],
+) -> Result<(), RenderError> {
+    if had_raw || messages.iter().any(has_negative_zero) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
+    }
+    Ok(())
+}
+
+/// Whether `value` from the raw request body holds a number `serde_json` cannot
+/// match with Python's Pydantic model: `-0` (parsed as `-0.0` where Python reads
+/// `0`) or an `f64` outside `i64::MIN..=u64::MAX` (where `serde_json` coerces
+/// >64-bit JSON integers to floats, while Python keeps arbitrary-precision `int`).
+pub(super) fn has_negative_zero_or_huge_int_float(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            number.is_f64()
+                && number.as_f64().is_some_and(|f| {
+                    (f == 0.0 && f.is_sign_negative())
+                        || f <= -9_223_372_036_854_775_808.0
+                        || f >= 18_446_744_073_709_551_616.0
+                })
+        }
+        Value::Array(items) => items.iter().any(has_negative_zero_or_huge_int_float),
+        Value::Object(fields) => fields.values().any(has_negative_zero_or_huge_int_float),
+        _ => false,
+    }
+}
+
 /// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
 /// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
 /// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
@@ -278,5 +319,46 @@ impl OAIChatLikeRequest for TemplateRequest {
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(&self.args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::{has_negative_zero, has_negative_zero_or_huge_int_float};
+
+    #[test]
+    fn huge_int_float_guard_catches_out_of_64bit_range_without_rejecting_normal_floats() {
+        for declined in [
+            "-0",
+            "-0.0",
+            r#"{"default": 18446744073709551616}"#,
+            r#"{"default": -9223372036854775809}"#,
+            "-9223372036854775808.0",
+            "18446744073709551615.0",
+            "1e20",
+        ] {
+            let value: Value = serde_json::from_str(declined).unwrap();
+            assert!(
+                has_negative_zero_or_huge_int_float(&value),
+                "expected decline for {declined}"
+            );
+        }
+        for accepted in [
+            "0",
+            "0.0",
+            "1e-06",
+            "1e+16",
+            "-9223372036854775808",
+            "18446744073709551615",
+        ] {
+            let value: Value = serde_json::from_str(accepted).unwrap();
+            assert!(
+                !has_negative_zero_or_huge_int_float(&value),
+                "expected accept for {accepted}"
+            );
+            assert!(!has_negative_zero(&value));
+        }
     }
 }
