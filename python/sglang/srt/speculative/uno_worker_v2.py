@@ -3,7 +3,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
-import time
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -20,6 +19,7 @@ from sglang.srt.model_executor.forward_context import (
     forward_context,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.eagle_info import EagleDraftInput
@@ -42,7 +42,6 @@ from sglang.srt.speculative.uno_utils import (
     sample_uno_candidates,
     sample_uno_clean_root,
 )
-from sglang.srt.utils.device import get_available_gpu_memory
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -153,48 +152,34 @@ class UnoWorkerV2(BaseSpecWorker):
 
         self._uno_draft_cuda_graph_runner = None
         if not self.tree_mode or self.model_runner.decode_cuda_graph_runner is None:
-            return None
+            return
         if self._uno_draft_attn_backend is None:
             raise RuntimeError(
                 "UNO tree draft graph capture requires its attention backend."
             )
 
-        tic = time.perf_counter()
-        before_mem = get_available_gpu_memory(
-            self.device,
-            self.gpu_id,
-            empty_cache=False,
-        )
-        log_info_on_rank0(
-            logger,
-            "Capture UNO tree draft CUDA graph begin. "
-            f"num_tokens_per_req={self.forward_width}, "
-            f"avail mem={before_mem:.2f} GB",
-        )
-        with self._bind_uno_draft_runtime():
-            self._uno_draft_cuda_graph_runner = UnoDecodeCudaGraphRunner(
-                self.model_runner,
-                tree_draft_attn_backend=self._uno_draft_attn_backend,
-                tree_draft_width=self.forward_width,
+        with measure_graph_capture("draft_decode", self.device, self.gpu_id) as capture:
+            log_info_on_rank0(
+                logger,
+                "Capture UNO tree draft CUDA graph begin. "
+                f"num_tokens_per_req={self.forward_width}, "
+                f"avail mem={capture.before_mem_gb:.2f} GB",
             )
+            with self._bind_uno_draft_runtime():
+                self._uno_draft_cuda_graph_runner = UnoDecodeCudaGraphRunner(
+                    self.model_runner,
+                    tree_draft_attn_backend=self._uno_draft_attn_backend,
+                    tree_draft_width=self.forward_width,
+                )
 
-        after_mem = get_available_gpu_memory(
-            self.device,
-            self.gpu_id,
-            empty_cache=False,
-        )
-        capture_time = time.perf_counter() - tic
-        self._additional_graph_memory_usage["draft_decode"] = before_mem - after_mem
-        self._additional_graph_time_usage["draft_decode"] = capture_time
+        self._uno_draft_cuda_graph_runner.capture_usage = capture.usage
         log_info_on_rank0(
             logger,
             "Capture UNO tree draft CUDA graph end. "
-            f"elapsed={capture_time:.2f} s, "
-            f"mem usage={(before_mem - after_mem):.2f} GB, "
-            f"avail mem={after_mem:.2f} GB.",
+            f"elapsed={capture.usage.time_s:.2f} s, "
+            f"mem usage={capture.usage.memory_gb:.2f} GB, "
+            f"avail mem={capture.after_mem_gb:.2f} GB.",
         )
-
-        return None
 
     def cuda_graph_runners(self) -> list:
         return [self._uno_draft_cuda_graph_runner]

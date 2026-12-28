@@ -168,6 +168,7 @@ class TestAllPPLoras(CustomTestCase):
             schedule_planner=mock.Mock(
                 spec=SchedulePlanner,
                 bounded_lpm_active=bounded_active,
+                needs_consensus_clock=False,
                 calc_priority=lambda waiting, *args, **kwargs: list(waiting),
                 admission_candidates=mock.Mock(side_effect=iter),
                 allows_admission=mock.Mock(return_value=True),
@@ -176,7 +177,7 @@ class TestAllPPLoras(CustomTestCase):
             disagg_prefill_bootstrap_queue=None,
             disagg_prefill_transfer_queue=None,
             get_num_allocatable_reqs=lambda *args, **kwargs: 1,
-            get_prefill_adder_class=lambda: lambda *args, **kwargs: adder,
+            _create_prefill_adder=lambda **kwargs: adder,
             request_retirer=None,
             page_size=1,
             tree_cache=tree_cache,
