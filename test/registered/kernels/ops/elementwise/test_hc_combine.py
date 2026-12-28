@@ -137,6 +137,127 @@ def test_hc_combine_3d_input():
     torch.testing.assert_close(out, expected, **_TOLERANCES[dtype])
 
 
+def _reference_hc_combine_norm(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    hc: int,
+    hs: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    combined = _reference_hc_combine(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        hc,
+        hs,
+        compute_dtype=torch.float64,
+    ).to(dtype)
+    c64 = combined.to(torch.float64).unflatten(-1, (hc, hs))
+    inv_rms = torch.rsqrt(c64.pow(2).mean(dim=-1, keepdim=True) + eps)
+    nw64 = norm_weight.to(torch.float64).unflatten(-1, (hc, hs))
+    normed = (c64 * inv_rms * (1.0 + nw64)).flatten(-2).to(dtype)
+    return combined, normed
+
+
+_NORM_TOLERANCES = {
+    torch.bfloat16: dict(rtol=1e-2, atol=5e-3),
+    torch.float16: dict(rtol=2e-3, atol=4e-3),
+}
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="hc_combine_norm_cuda is CUDA-only",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("hidden_size", [2048, 4096])
+@pytest.mark.parametrize("num_tokens", [1, 7, 128, 512])
+def test_hc_combine_norm_cuda_correctness(dtype, hidden_size, num_tokens):
+    from sglang.kernels.ops.elementwise.hc_combine import hc_combine_norm_cuda
+
+    block_output, residual, normed_residual, inject_weight = _make_inputs(
+        num_tokens, dtype, hc=HC_COUNT, hs=hidden_size
+    )
+    norm_weight = torch.randn(HC_COUNT * hidden_size, dtype=dtype, device="cuda") * 0.05
+    eps = 1e-6
+
+    out, normed_out = hc_combine_norm_cuda(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        norm_weight,
+        eps,
+        HC_COUNT,
+        hidden_size,
+    )
+    exp_out, exp_normed = _reference_hc_combine_norm(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        norm_weight,
+        eps,
+        HC_COUNT,
+        hidden_size,
+        dtype,
+    )
+
+    torch.testing.assert_close(out, exp_out, **_TOLERANCES[dtype])
+    torch.testing.assert_close(normed_out, exp_normed, **_NORM_TOLERANCES[dtype])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="hc_combine_norm_cuda is CUDA-only",
+)
+def test_hc_combine_norm_cuda_3d_input():
+    from sglang.kernels.ops.elementwise.hc_combine import hc_combine_norm_cuda
+
+    dtype = torch.bfloat16
+    hidden_size = 2048
+    block_output, residual, normed_residual, inject_weight = _make_inputs(
+        32, dtype, hc=HC_COUNT, hs=hidden_size
+    )
+    norm_weight = torch.randn(HC_COUNT * hidden_size, dtype=dtype, device="cuda") * 0.05
+    block_output = block_output.reshape(4, 8, hidden_size)
+    residual = residual.reshape(4, 8, HC_COUNT * hidden_size)
+    normed_residual = normed_residual.reshape(4, 8, HC_COUNT * hidden_size)
+    eps = 1e-6
+
+    out, normed_out = hc_combine_norm_cuda(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        norm_weight,
+        eps,
+        HC_COUNT,
+        hidden_size,
+    )
+    exp_out, exp_normed = _reference_hc_combine_norm(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        norm_weight,
+        eps,
+        HC_COUNT,
+        hidden_size,
+        dtype,
+    )
+
+    assert out.shape == residual.shape
+    assert normed_out.shape == residual.shape
+    torch.testing.assert_close(out, exp_out, **_TOLERANCES[dtype])
+    torch.testing.assert_close(normed_out, exp_normed, **_TOLERANCES[dtype])
+
+
 if __name__ == "__main__":
     import sys
 

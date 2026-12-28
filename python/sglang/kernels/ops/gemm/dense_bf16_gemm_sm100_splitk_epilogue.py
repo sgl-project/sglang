@@ -1276,13 +1276,15 @@ def run_splitk_dense_gate(
     tactic: SplitKTactic,
     scale: float,
     group: int,
+    *,
+    max_m: int = _MAX_M,
 ):
     """Fused ``logits = A @ B`` (B pre-permuted so ``n = j*group + g``) with
     ``out[m, j] = bf16(scale * sum_g sigmoid(logits[m, j*group+g]) *
     fp32(x[m, g*hs+j]))``; the logits matrix is never materialized and ``x``
     doubles as its shape anchor."""
     m, n, k = _validate_runtime_tensors(a, b, None, x)
-    validate_tactic(tactic, m, n, k)
+    validate_tactic(tactic, m, n, k, max_m=max_m)
     if n % group:
         raise ValueError(f"N={n} must be divisible by group={group}")
     if n % tactic.mma_m:

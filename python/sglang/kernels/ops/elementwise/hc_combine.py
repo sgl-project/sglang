@@ -133,3 +133,48 @@ def hc_combine_split(
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)
     module.hc_combine_split(y, r, n, inject_weight, out, partials)
     return out.reshape(residual.shape)
+
+
+@cache_once
+def _jit_hc_combine_norm_module(
+    hc_count: int, hidden_size: int, dtype: torch.dtype
+) -> Module:
+    if dtype not in (torch.bfloat16, torch.float16):
+        raise RuntimeError(f"Unsupported dtype {dtype}. Supported: bfloat16, float16")
+    if hidden_size <= 0 or hidden_size % 2048 != 0:
+        raise RuntimeError(
+            f"Unsupported hidden_size {hidden_size}. Must be a multiple of 2048."
+        )
+    if hc_count <= 0:
+        raise RuntimeError(f"Unsupported hc_count {hc_count}.")
+    args = make_cpp_args(hc_count, hidden_size, is_arch_support_pdl(), dtype)
+    return load_jit(
+        "hc_combine_norm",
+        *args,
+        cuda_files=["elementwise/hc_combine.cuh"],
+        cuda_wrappers=[
+            ("hc_combine_norm", f"HcCombineNormKernel<{args}>::run"),
+        ],
+    )
+
+
+def hc_combine_norm_cuda(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+    hidden_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    y = block_output.reshape(-1, hidden_size)
+    r = residual.reshape(-1, hc_count * hidden_size)
+    n = normed_residual.reshape(-1, hc_count * hidden_size)
+    out = torch.empty_like(r)
+    normed_out = torch.empty_like(r)
+    module = _jit_hc_combine_norm_module(hc_count, hidden_size, residual.dtype)
+    module.hc_combine_norm(
+        y, r, n, inject_weight, norm_weight, out, normed_out, float(eps)
+    )
+    return out.reshape(residual.shape), normed_out.reshape(residual.shape)

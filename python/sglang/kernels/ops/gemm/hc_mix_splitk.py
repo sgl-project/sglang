@@ -27,11 +27,13 @@ _scratch_cache = {}
 _tactic_cache = {}
 
 
-def _get_scratch(lowrank: int, dtype: torch.dtype, device: torch.device):
+def _get_scratch(rows: int, lowrank: int, dtype: torch.dtype, device: torch.device):
     key = (device, lowrank, dtype)
     buf = _scratch_cache.get(key)
-    if buf is None:
-        buf = torch.zeros((_MAX_ROWS, pad_lowrank(lowrank)), dtype=dtype, device=device)
+    if buf is None or buf.shape[0] < rows:
+        buf = torch.zeros(
+            (max(rows, _MAX_ROWS), pad_lowrank(lowrank)), dtype=dtype, device=device
+        )
         _scratch_cache[key] = buf
     return buf
 
@@ -46,16 +48,65 @@ def _get_tactic(m: int, n: int, k: int):
             validate_tactic,
         )
 
-        if n <= 512 and k % (128 * 16) == 0:
-            tactic = SplitKTactic(mma_m=64, mma_n=8, split_k=16, ab_stages=6)
-            try:
-                validate_tactic(tactic, m, n, k)
-            except ValueError:
-                tactic = default_tactic(m, n, k)
+        max_m = max(m, _MAX_ROWS)
+        if n <= 512:
+            if m <= 64 and k % (128 * 4) == 0:
+                tactic = SplitKTactic(mma_m=64, mma_n=8, split_k=4, ab_stages=6)
+            elif m <= 128 and k % (128 * 4) == 0:
+                tactic = SplitKTactic(mma_m=64, mma_n=16, split_k=4, ab_stages=4)
+            elif m <= 256 and k % (128 * 4) == 0:
+                tactic = SplitKTactic(mma_m=64, mma_n=32, split_k=4, ab_stages=6)
+            elif k % (128 * 2) == 0:
+                tactic = SplitKTactic(mma_m=64, mma_n=32, split_k=2, ab_stages=6)
+            else:
+                tactic = default_tactic(min(m, _MAX_ROWS), n, k)
+        elif k <= 4 * 128:
+            if m <= 8:
+                tactic = SplitKTactic(mma_m=64, mma_n=8, split_k=1, ab_stages=2)
+            elif m <= 16:
+                tactic = SplitKTactic(mma_m=64, mma_n=16, split_k=1, ab_stages=2)
+            elif m <= 32:
+                tactic = SplitKTactic(mma_m=64, mma_n=32, split_k=1, ab_stages=2)
+            else:
+                tactic = SplitKTactic(mma_m=128, mma_n=32, split_k=1, ab_stages=2)
         else:
-            tactic = default_tactic(m, n, k)
+            tactic = default_tactic(min(m, _MAX_ROWS), n, k)
+        try:
+            validate_tactic(tactic, m, n, k, max_m=max_m)
+        except ValueError:
+            tactic = default_tactic(min(m, _MAX_ROWS), n, k)
         _tactic_cache[key] = tactic
     return tactic
+
+
+def hc_mix_down_silu(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    hc_count: int,
+) -> torch.Tensor:
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        run_splitk_dense_silu,
+    )
+
+    rows, k = hyper_input_normed.shape
+    lowrank = w_down.shape[0]
+    out = torch.empty(
+        (rows, lowrank),
+        dtype=hyper_input_normed.dtype,
+        device=hyper_input_normed.device,
+    )
+    if rows == 0:
+        return out
+    run_splitk_dense_silu(
+        hyper_input_normed,
+        w_down.T,
+        out,
+        True,
+        _get_tactic(rows, lowrank, k),
+        1.0 / hc_count,
+        max_m=max(rows, _MAX_ROWS),
+    )
+    return out
 
 
 # Not fused_hc_mix: fixed split-K order vs its device-scope atomics, so the bits differ.
@@ -82,27 +133,28 @@ def hc_mix(
     if rows == 0:
         return out
     inv_hc = 1.0 / hc_count
-    t_pad = _get_scratch(lowrank, hyper_input_normed.dtype, hyper_input_normed.device)
-    for row_start in range(0, rows, _MAX_ROWS):
-        row_end = min(row_start + _MAX_ROWS, rows)
-        m = row_end - row_start
-        chunk = hyper_input_normed[row_start:row_end]
-        run_splitk_dense_silu(
-            chunk,
-            w_down.T,
-            t_pad[:m, :lowrank],
-            True,
-            _get_tactic(m, lowrank, k),
-            inv_hc,
-        )
-        run_splitk_dense_gate(
-            t_pad[:m],
-            w_up_permuted_padded.T,
-            chunk,
-            out[row_start:row_end],
-            True,
-            _get_tactic(m, k, kpad),
-            inv_hc,
-            hc_count,
-        )
+    t_pad = _get_scratch(
+        rows, lowrank, hyper_input_normed.dtype, hyper_input_normed.device
+    )
+    max_m = max(rows, _MAX_ROWS)
+    run_splitk_dense_silu(
+        hyper_input_normed,
+        w_down.T,
+        t_pad[:rows, :lowrank],
+        True,
+        _get_tactic(rows, lowrank, k),
+        inv_hc,
+        max_m=max_m,
+    )
+    run_splitk_dense_gate(
+        t_pad[:rows],
+        w_up_permuted_padded.T,
+        hyper_input_normed,
+        out,
+        True,
+        _get_tactic(rows, k, kpad),
+        inv_hc,
+        hc_count,
+        max_m=max_m,
+    )
     return out

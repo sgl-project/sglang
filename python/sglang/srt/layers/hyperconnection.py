@@ -360,6 +360,20 @@ class GatedResidual(nn.Module):
             ).mean(dim=-2)
             return output
 
+        def _mix_up_compute(
+            hyper_input_normed: torch.Tensor,
+            down_act: torch.Tensor,
+            input_mix_weight_up: torch.Tensor,
+            hc: int,
+            hs: int,
+        ) -> torch.Tensor:
+            input_mix_weight = F.linear(down_act, input_mix_weight_up)
+            input_mix_weight = torch.sigmoid(input_mix_weight)
+            input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
+            return (input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))).mean(
+                dim=-2
+            )
+
         def _combine_compute(
             block_output: torch.Tensor,
             residual: torch.Tensor,
@@ -384,6 +398,7 @@ class GatedResidual(nn.Module):
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
+        self._mix_up_compute = torch.compile(_mix_up_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
 
     def _flydsl_mix_ok(self) -> bool:
@@ -681,7 +696,7 @@ class GatedResidual(nn.Module):
             self._jit_mix_ok
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
-            and hyper_input_normed.shape[0] <= 24
+            and hyper_input_normed.shape[0] <= 32
         ):
             from sglang.kernels.ops.gemm.hc_mix_splitk import (
                 hc_mix,
@@ -696,6 +711,26 @@ class GatedResidual(nn.Module):
                 hyper_input_normed,
                 self.input_mix_weight_down.weight.data,
                 self._mix_up_weight_padded,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
+        elif (
+            self._jit_mix_ok
+            and hyper_input_normed.is_cuda
+            and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
+            and hyper_input_normed.shape[0] <= 512
+        ):
+            from sglang.kernels.ops.gemm.hc_mix_splitk import hc_mix_down_silu
+
+            down_act = hc_mix_down_silu(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight.data,
+                self.hc_count,
+            )
+            mixed_input = self._mix_up_compute(
+                hyper_input_normed,
+                down_act,
+                self.input_mix_weight_up.weight,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
@@ -821,6 +856,34 @@ class GatedResidual(nn.Module):
                 next_norm.variance_epsilon,
             )
         hyper_input_normed = residuals[1]
+        if (
+            not _is_hip
+            and not _is_npu
+            and self._jit_combine_ok
+            and self.hidden_size % 2048 == 0
+            and partials is None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and block_output.is_cuda
+            and block_output.shape[0] > 0
+            and block_output.dtype in (torch.bfloat16, torch.float16)
+            and hyper_input.dtype == block_output.dtype
+            and hyper_input_normed.dtype == block_output.dtype
+            and self.block_inject_weight.weight.dtype == block_output.dtype
+            and next_norm.weight.dtype == block_output.dtype
+        ):
+            from sglang.kernels.ops.elementwise.hc_combine import hc_combine_norm_cuda
+
+            return hc_combine_norm_cuda(
+                block_output.contiguous(),
+                hyper_input.contiguous(),
+                hyper_input_normed.contiguous(),
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+                self.hc_count,
+                self.hidden_size,
+            )
         if (
             _is_hip
             and partials is None
