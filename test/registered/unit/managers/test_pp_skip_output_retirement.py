@@ -45,6 +45,9 @@ class _Stream:
     def wait_event(self, event):
         self.waited.append(event)
 
+    def wait_stream(self, stream):
+        self.waited.append(stream)
+
 
 class _Event:
     def __init__(self):
@@ -223,7 +226,6 @@ def _local_stage(is_last_rank):
     stage._pp_pd_local_result_on = True
     stage.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
     copy_stream = _Stream("copy")
-    copy_stream.wait_stream = lambda stream: None
     stage.copy_stream = copy_stream
     stage.copy_stream_ctx = stage.device_module.stream(copy_stream)
     stage.schedule_stream = _Stream("schedule")
@@ -289,7 +291,6 @@ def _run_loop(
     stage.model_config.hf_config = hf_config or SimpleNamespace()
     device = stage.device_module = _Device()
     forward_stream, copy_stream = _Stream("forward"), _Stream("copy")
-    copy_stream.wait_stream = mock.Mock()
     stage.forward_stream_ctx = device.stream(forward_stream)
     stage.copy_stream, stage.copy_stream_ctx = copy_stream, device.stream(copy_stream)
     stage.pp_comm_stream_ctx = contextlib.nullcontext()
@@ -393,9 +394,6 @@ class TestLocalResult(CustomTestCase):
             return SimpleNamespace(logits_output=None, next_token_ids=torch.tensor([7]))
 
         stage._pp_prep_batch_result = prep
-        # The schedule stream may already wait for the forward launched last: behind it
-        # the host would get this result only when that later forward ends.
-        stage.copy_stream.wait_stream = mock.Mock()
         ready, forward_done = object(), object()
         meta = PPBatchMetadata(
             can_run_cuda_graph=False, forward_done=forward_done, pd_local_result=True
@@ -412,10 +410,10 @@ class TestLocalResult(CustomTestCase):
         self.assertEqual(prepared, [kept])
         self.assertEqual(result.next_token_ids.tolist(), [7])
         self.assertEqual(stage._pp_local_outputs, {})
-        # Behind the copy out of the forward's buffers and the forward itself.
+        # Behind the copy out of the forward's buffers and the forward itself. Not the
+        # schedule stream, which may already wait for the forward launched last.
         self.assertIs(completion.stream, stage.copy_stream)
         self.assertEqual(completion.after, [ready, forward_done])
-        stage.copy_stream.wait_stream.assert_not_called()
 
     def test_kept_outputs_wait_for_the_schedule_stream_where_sends_copy_late(self):
         """A send that copies its page indices after its result queues them behind the
@@ -426,8 +424,7 @@ class TestLocalResult(CustomTestCase):
                     True, [], enable_staging=staging, all_cp_ranks=all_cp_ranks
                 )
                 self.assertEqual(
-                    mock.call(stage.schedule_stream)
-                    in stage.copy_stream.wait_stream.mock_calls,
+                    stage.schedule_stream in stage.copy_stream.waited,
                     staging or all_cp_ranks,
                 )
 
