@@ -73,6 +73,7 @@ logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
+_DSA_QFP8_ON_ALT = envs.SGLANG_OPT_DSA_QFP8_ON_ALT.get()
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -248,6 +249,8 @@ class DeepseekMLAForwardMixin:
     # DSA decode capture: run q_b_proj, the absorbed q and the KV write on
     # alt_stream under the indexer instead of only q_b_proj before it.
     dsa_decode_absorb_under_indexer = False
+    # Also in captured draft-extend graphs (the GLM-5 NextN layer).
+    dsa_absorb_under_indexer_draft_extend = False
     save_kv_cache: bool = True
     _kv_cache_saved_early = False
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
@@ -399,14 +402,29 @@ class DeepseekMLAForwardMixin:
         *,
         w_kc: torch.Tensor,
         save_kv_early: bool,
+        cast_q_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """(q_nope, q_pe, k_pe, q_nope_out) by the default bf16 absorb, run ahead of
-        the attention call; save_kv_early also stores this layer's KV now."""
+        the attention call; save_kv_early also stores this layer's KV now.
+        cast_q_fp8: a no-RoPE raw-FP8 layer also returns q_nope_out in E4M3, the
+        same element-wise cast the backend would apply."""
         q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
         if uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend):
             # The raw-FP8 DSA route concats and casts q itself;
             # a bf16 [nope | rope] buffer adds a q_pe copy.
             q_nope_out = a16w16_bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
+            if (
+                cast_q_fp8
+                and k_pe.shape[-1] == 0
+                and get_attn_backend().kv_cache_dtype == torch.float8_e4m3fn
+            ):
+                q_fp8 = torch.empty(
+                    q_nope_out.shape,
+                    dtype=torch.float8_e4m3fn,
+                    device=q_nope_out.device,
+                )
+                q_fp8.copy_(q_nope_out)
+                q_nope_out = q_fp8
         else:
             q_all = q_nope.new_empty(
                 q_nope.shape[:2] + (self.kv_lora_rank + self.qk_rope_head_dim,)
@@ -696,7 +714,13 @@ class DeepseekMLAForwardMixin:
                     forward_batch.forward_mode.is_decode_or_idle()
                     or (
                         self.dsa_decode_absorb_under_indexer
-                        and forward_batch.forward_mode.is_target_verify()
+                        and (
+                            forward_batch.forward_mode.is_target_verify()
+                            or (
+                                self.dsa_absorb_under_indexer_draft_extend
+                                and forward_batch.forward_mode.is_draft_extend_v2()
+                            )
+                        )
                     )
                 )
                 and q_lora is not None
@@ -736,6 +760,7 @@ class DeepseekMLAForwardMixin:
                                     self.w_kc_qrep if q_replicate_active else self.w_kc
                                 ),
                                 save_kv_early=self.rotary_emb is None,
+                                cast_q_fp8=_DSA_QFP8_ON_ALT and self.rotary_emb is None,
                             )
                 else:
                     # Issued after the indexer so the join stays on the main lane at graph replay.
