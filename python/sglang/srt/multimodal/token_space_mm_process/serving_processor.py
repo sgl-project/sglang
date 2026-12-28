@@ -82,6 +82,7 @@ class TokenSpaceSGLangProcessor:
     prefer_tokenized_input = True
     generates_input_ids_from_raw_prompt = True
     string_content_media_placeholders: Optional[dict[str, str]] = None
+    chat_text_media_tokens: tuple[str, ...] = ()
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 
@@ -175,6 +176,9 @@ class TokenSpaceSGLangProcessor:
         self.hash_executor = MultimodalHashExecutor()
         # Request validation reads the prompt's media markers through it.
         self.mm_tokens = self._serving_spec.build_mm_tokens(_processor)
+        self.chat_text_media_tokens = self._serving_spec.chat_text_media_tokens(
+            _processor
+        )
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
 

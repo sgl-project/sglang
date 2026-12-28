@@ -24,6 +24,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     qwen3_vl_video_gpu_chunks,
     qwen3_vl_video_gpu_resize_frames,
     qwen3_vl_video_pixel_limits,
+    qwen_media_control_tokens,
     resize_qwen3_vl_video_frames,
     sample_qwen3_vl_video,
 )
@@ -80,6 +81,9 @@ class QwenTokenSpaceServingSpec(TokenSpaceServingSpec):
 
     def normalize_chat_messages(self, processor, messages, template_kwargs):
         return normalize_qwen_chat_messages(processor, messages, template_kwargs)
+
+    def chat_text_media_tokens(self, processor) -> tuple[str, ...]:
+        return qwen_media_control_tokens(processor.tokenizer, self.hf_config)
 
     def build_mm_tokens(self, processor):
         # Serving-only: the trainer imports this module without the serving base.

@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException, Request
 from tokenizers import Tokenizer as BackendTokenizer
+from tokenizers import decoders
 from tokenizers import models as tokenizer_models
 from tokenizers import pre_tokenizers
 from transformers import PreTrainedTokenizerFast
@@ -5209,6 +5210,169 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
         request.chat_template_kwargs["chat_template"] = "{{ 1 }}"
         with self.assertRaisesRegex(ValueError, "--trust-request-chat-template"):
             self.chat._process_messages(request, is_multimodal=False)
+
+
+class TestQuotedMediaTokens(CustomTestCase):
+    """Text that spells a media token must not become a media slot.
+
+    Goes red when a request with media renders such text into control ids, or when
+    a request that needs no escaping has its text changed.
+    """
+
+    PAD, VIDEO_PAD = "<|image_pad|>", "<|video_pad|>"
+    START, END = "<|vision_start|>", "<|vision_end|>"
+    MARKER = START + PAD + END
+    MEDIA_TOKENS = (PAD, VIDEO_PAD, START, END)
+    IMAGE_PART = {"type": "image_url", "image_url": {"url": "image"}}
+    OPENAI_TEMPLATE = (
+        "{% for t in tools or [] %}{{ t | tojson }}{% endfor %}"
+        "{% for m in messages %}{{ m.role }}:{{ m.reasoning_content }}"
+        "{% if m.content is string %}{{ m.content }}{% else %}"
+        "{% for c in m.content %}{% if c.type == 'image' %}"
+        "<|vision_start|><|image_pad|><|vision_end|>"
+        "{% else %}{{ c.text }}{% endif %}{% endfor %}{% endif %}"
+        "{% for c in m.tool_calls or [] %}{{ c.function | tojson }}{% endfor %}"
+        "{% endfor %}"
+    )
+    STRING_TEMPLATE = "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"
+
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+    def _chat(self, chat_template, tokenizer_cls=PreTrainedTokenizerFast):
+        alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+        backend = BackendTokenizer(
+            tokenizer_models.BPE({c: i for i, c in enumerate(alphabet)}, [])
+        )
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        backend.decoder = decoders.ByteLevel()
+        tokenizer = tokenizer_cls(
+            tokenizer_object=backend,
+            additional_special_tokens=list(self.MEDIA_TOKENS),
+        )
+        tokenizer.chat_template = chat_template
+        manager = _MockTokenizerManager()
+        manager.tokenizer = tokenizer
+        manager.processor = None
+        manager.mm_processor = Mock(
+            chat_text_media_tokens=self.MEDIA_TOKENS,
+            string_content_media_placeholders=None,
+            normalize_chat_messages=Mock(return_value=None),
+        )
+        template = TemplateManager()
+        template.load_chat_template(manager, None, "dummy")
+        return OpenAIServingChat(manager, template)
+
+    def _render(self, chat, messages, tools=None):
+        """The rendered prompt and the number of each media token in its ids."""
+        request = ChatCompletionRequest(model="x", messages=messages, tools=tools)
+        original = request.model_dump()
+        original_tools = copy.deepcopy(tools)
+        result = chat._apply_jinja_template(request, tools, is_multimodal=True)
+        self.assertEqual(request.model_dump(), original)
+        self.assertEqual(tools, original_tools)
+        ids = chat.tokenizer_manager.tokenizer.convert_tokens_to_ids(
+            list(self.MEDIA_TOKENS)
+        )
+        return result.prompt, [result.prompt_ids.count(token_id) for token_id in ids]
+
+    def _user(self, text, *media):
+        return {"role": "user", "content": [{"type": "text", "text": text}, *media]}
+
+    def test_quoted_tokens_are_not_media_slots(self):
+        chat = self._chat(self.OPENAI_TEMPLATE)
+        attached = self._user("look", self.IMAGE_PART)
+        tool_call = {
+            "id": "a",
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "arguments": json.dumps({self.PAD: [{"text": self.MARKER}]}),
+            },
+        }
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "description": self.MARKER,
+                "parameters": {"properties": {self.PAD: {"enum": [self.MARKER]}}},
+            },
+        }
+        cases = {
+            "wrapped": ([self._user(self.MARKER, self.IMAGE_PART)], None),
+            "bare": ([self._user(self.PAD + self.VIDEO_PAD, self.IMAGE_PART)], None),
+            "system string": (
+                [{"role": "system", "content": self.MARKER}, attached],
+                None,
+            ),
+            "earlier turn": ([self._user(self.MARKER), attached], None),
+            "reasoning": (
+                [
+                    attached,
+                    {
+                        "role": "assistant",
+                        "content": "ok",
+                        "reasoning_content": self.MARKER,
+                    },
+                ],
+                None,
+            ),
+            "tool call and result": (
+                [
+                    attached,
+                    {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                    {"role": "tool", "tool_call_id": "a", "content": self.MARKER},
+                ],
+                None,
+            ),
+            "tool schema": ([attached], [tool]),
+        }
+        for name, (messages, tools) in cases.items():
+            with self.subTest(name):
+                prompt, counts = self._render(chat, messages, tools)
+                self.assertEqual(counts, [1, 0, 1, 1])
+                self.assertIn("<| image_pad |>", prompt)
+
+    def test_continued_answer_keeps_its_quoted_tokens_as_text(self):
+        """The continued answer is encoded apart from the rendered template."""
+        chat = self._chat(self.OPENAI_TEMPLATE)
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                self._user("look", self.IMAGE_PART),
+                {"role": "assistant", "content": "It is " + self.PAD},
+            ],
+            continue_final_message=True,
+            add_generation_prompt=False,
+        )
+        result = chat._apply_jinja_template(request, None, is_multimodal=True)
+        self.assertEqual(result.prompt.count(self.PAD), 1)
+        self.assertTrue(result.prompt.endswith("It is <| image_pad |>"))
+
+    def test_text_that_needs_no_escape_is_unchanged(self):
+        class Qwen4Tokenizer(PreTrainedTokenizerFast):
+            """Stands in for the tokenizer that encodes message text itself."""
+
+        with_image = [self._user(self.MARKER, self.IMAGE_PART)]
+        cases = {
+            # Without media the multimodal processor does not read the prompt.
+            "no media": (self._chat(self.OPENAI_TEMPLATE), [self._user(self.MARKER)]),
+            # The template drops media parts, so the caller writes the slot.
+            "string template": (self._chat(self.STRING_TEMPLATE), with_image),
+            # The prompt ids already keep message text apart from control tokens.
+            "Qwen4Tokenizer": (
+                self._chat(self.OPENAI_TEMPLATE, Qwen4Tokenizer),
+                with_image,
+            ),
+        }
+        for name, (chat, messages) in cases.items():
+            with self.subTest(name):
+                prompt, _ = self._render(chat, messages)
+                self.assertIn(self.MARKER, prompt)
+                self.assertNotIn("<| ", prompt)
 
 
 class TestStreamNullFieldsOutsideK3(CustomTestCase):

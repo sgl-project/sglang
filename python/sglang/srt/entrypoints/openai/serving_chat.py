@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai import (
     chat_encoding_adapters,
     encoding_dsv32,
 )
+from sglang.srt.entrypoints.openai.media_token_text import escape_media_tokens
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
@@ -3649,6 +3650,22 @@ class OpenAIServingChat(OpenAIServingBase):
             return None
         return mm_processor.string_content_media_placeholders
 
+    def _quoted_media_tokens(
+        self, content_format: Optional[str], is_multimodal: bool
+    ) -> tuple[str, ...]:
+        """Media tokens to escape in the text of a request that carries media."""
+        # Qwen4Tokenizer already encodes message text without control tokens. A
+        # 'string' template drops media parts, so there the caller's own
+        # placeholders are the only media slots.
+        if (
+            not is_multimodal
+            or self.is_qwen4_tokenizer
+            or content_format != "openai"
+            or self.tokenizer_manager.mm_processor is None
+        ):
+            return ()
+        return self.tokenizer_manager.mm_processor.chat_text_media_tokens
+
     def _apply_jinja_template(
         self,
         request: ChatCompletionRequest,
@@ -3812,6 +3829,18 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 openai_compatible_messages.append(processed_msg)
 
+            # Without media the multimodal processor does not run,
+            # so quoted tokens are harmless and stay as the caller wrote them.
+            quoted_media_tokens = (
+                self._quoted_media_tokens(template_content_format, is_multimodal)
+                if image_data or video_data or audio_data
+                else ()
+            )
+            openai_compatible_messages = escape_media_tokens(
+                openai_compatible_messages, quoted_media_tokens
+            )
+            tools = escape_media_tokens(tools, quoted_media_tokens)
+
             # Handle continue_final_message: separate final assistant message
             add_generation_prompt = request._format_add_generation_prompt
             assistant_prefix = None
@@ -3826,7 +3855,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
             template_response_format = self._template_response_format(request)
             if template_response_format is not None:
-                extra_template_kwargs["response_format"] = template_response_format
+                extra_template_kwargs["response_format"] = escape_media_tokens(
+                    template_response_format, quoted_media_tokens
+                )
             extra_template_kwargs.update(template_kwargs)
             uses_image_placeholders = uses_mistral_common_image_placeholders(
                 uses_mistral_common=self._uses_mistral_common_tokenizer,

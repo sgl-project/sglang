@@ -10,6 +10,10 @@ One row per test: what it pins, then the test.
             -> test_selected_token_space_processor_keeps_the_scheduler_mrope_hook
     serving served output and core mm_spans == the legacy processor's
             -> test_serving_output_matches_legacy_processor
+            quoted media tokens, once escaped, take no media slot on either route
+            -> test_escaped_media_tokens_take_no_media_slot
+            a processor that takes ids counts media in the ids, not the decoded text
+            -> test_prompt_ids_decide_the_media_slots_of_a_processor_that_takes_ids
     image   BatchFeature == processor(text, images)
             -> test_token_space_batch_feature_matches_hf_processor
             partial expansion, offsets and shared source views
@@ -73,6 +77,7 @@ from transformers import (
     WhisperFeatureExtractor,
 )
 
+from sglang.srt.entrypoints.openai.media_token_text import escape_media_tokens
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.multimodal_processor import get_mm_processor
 from sglang.srt.multimodal.modality import Modality
@@ -507,6 +512,83 @@ class TestQwenTokenizedMedia(CustomTestCase):
                 for item in legacy.mm_items
             ],
         )
+
+    def test_escaped_media_tokens_take_no_media_slot(self):
+        """Text that quotes media tokens beside a real image must not be rejected.
+
+        Goes red when a route stops naming a media token of its config, because the
+        chat API then leaves that token in the caller's text.
+        """
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        config = _qwen3_vl_config()
+        server_args = self._token_space_args()
+        reset_context()
+        publish(server_args, role="test")
+        slot = "<|vision_start|><|image_pad|><|vision_end|>"
+        quoted = f"{slot} <|image_pad|> <|video_pad|>"
+        for processor_cls in (QwenVLImageProcessor, QwenVLTokenSpaceProcessor):
+            with self.subTest(processor_cls.__name__):
+                processor = processor_cls(config, server_args, hf_processor, None)
+                self.addCleanup(processor.shutdown)
+                text = escape_media_tokens(quoted, processor.chat_text_media_tokens)
+                served = self._legacy_image_output(
+                    processor, [Image.new("RGB", (64, 64))], f"{text} {slot}"
+                )
+                self.assertEqual(len(served.mm_items), 1)
+                (start, end), *rest = served.mm_items[0].offsets
+                self.assertEqual(rest, [])
+                self.assertEqual(served.input_ids.count(IMAGE), end - start + 1)
+                self.assertNotIn(VIDEO, served.input_ids)
+
+    def test_prompt_ids_decide_the_media_slots_of_a_processor_that_takes_ids(self):
+        """Qwen4 prompt ids keep quoted media tokens as text, so the decoded prompt,
+        where a quoted token looks like a slot, must not be used to count them."""
+
+        class Qwen4VLProcessor(Qwen3VLProcessor):
+            """Expands the placeholders of the ids it is given, like Qwen4's."""
+
+            def __call__(self, *args, text=None, input_ids=None, **kwargs):
+                if input_ids is None:
+                    return super().__call__(*args, text=text, **kwargs)
+                media = super().__call__(*args, text=[slot], **kwargs)
+                pads = media["input_ids"][0].tolist().count(IMAGE)
+                media["input_ids"] = torch.tensor(
+                    [expand_token_placeholders(input_ids, {IMAGE: [[IMAGE] * pads]})]
+                )
+                return media
+
+        slot = "<|vision_start|><|image_pad|><|vision_end|>"
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        tokenizer = hf_processor.tokenizer
+        hf_processor = Qwen4VLProcessor(
+            tokenizer=tokenizer,
+            image_processor=hf_processor.image_processor,
+            video_processor=hf_processor.video_processor,
+        )
+        server_args = self._token_space_args()
+        reset_context()
+        publish(server_args, role="test")
+        config = _qwen3_vl_config()
+        config.model_type = "qwen4_exp"
+        processor = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(processor.shutdown)
+        # As Qwen4Tokenizer encodes it: ordinary ids that decode to the marker.
+        quoted_id = 5
+        slot_ids = tokenizer.encode(slot, add_special_tokens=False)
+        prompt_ids = [quoted_id] + slot_ids
+        decode = type(tokenizer).decode
+
+        def decode_quoted(self, ids, **kwargs):
+            return decode(self, ids, **kwargs).replace("unused_5", slot)
+
+        images = [Image.new("RGB", (64, 64))]
+        with patch.object(type(tokenizer), "decode", decode_quoted):
+            served = self._legacy_image_output(processor, images, prompt_ids)
+            self.assertEqual(served.input_ids[0], quoted_id)
+            self.assertEqual(len(served.mm_items), 1)
+            # A slot in the ids without its image is still refused.
+            with self.assertRaisesRegex(ValueError, "placeholders but 1 image"):
+                self._legacy_image_output(processor, images, prompt_ids + slot_ids)
 
     def test_served_pixels_travel_in_the_model_dtype_as_legacy(self):
         """Built by the server's factory, the token-space route hands the scheduler

@@ -1,10 +1,12 @@
 import logging
 import re
 import time
+from collections import Counter
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import groupby
 from typing import Any, List, Optional, Union
 
 import torch
@@ -67,6 +69,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     is_qwen4_vl_processor,
     normalize_qwen_chat_messages,
     preprocess_video_sync,
+    qwen_media_control_tokens,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as smart_nframes,
@@ -401,6 +404,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+        self.chat_text_media_tokens = qwen_media_control_tokens(
+            self._tokenizer, hf_config
+        )
         self._init_media_decode_slots()
 
     def normalize_chat_messages(self, messages, template_kwargs):
@@ -1398,6 +1404,53 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             ),
         )
 
+    def _prompt_ids_place_all_media(
+        self, input_ids, image_data, video_data, audio_data
+    ) -> bool:
+        """Whether each medium has its own placeholder in a pre-tokenized prompt."""
+        # A run of one placeholder is one medium, as in `mm_tokens.image_token_regex`.
+        slots = Counter(token_id for token_id, _ in groupby(input_ids))
+        return all(
+            slots[token_id] == len(media or ())
+            for token_id, media in (
+                (self.IM_TOKEN_ID, image_data),
+                (self.VIDEO_TOKEN_ID, video_data),
+                (self.audio_token_id, audio_data),
+            )
+        )
+
+    async def _load_request_media(self, image_data, input_text, request_obj):
+        video_data, audio_data = request_obj.video_data, request_obj.audio_data
+        if (
+            self._hf_processor_takes_input_ids
+            and isinstance(input_text, list)
+            and not self.skip_tokenizer_init
+            and not self._all_mm_data_is_preprocessed(
+                image_data, video_data, audio_data
+            )
+            and self._prompt_ids_place_all_media(
+                input_text, image_data, video_data, audio_data
+            )
+        ):
+            # The ids tell a placeholder from message text that spells one.
+            # load_mm_data counts them in the decoded prompt, where both look alike.
+            self.validate_mm_data(image_data, video_data, audio_data)
+            return await self.fast_load_mm_data(
+                prompt=input_text,
+                multimodal_tokens=self.mm_tokens,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+                input_ids=input_text,
+            )
+        return await self.load_mm_data(
+            prompt=input_text,
+            image_data=image_data,
+            video_data=video_data,
+            audio_data=audio_data,
+            multimodal_tokens=self.mm_tokens,
+        )
+
     async def _process_mm_data_uncached(
         self,
         image_data: List[Union[str, bytes]],
@@ -1407,12 +1460,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         **kwargs,
     ):
         entry_time = time.perf_counter()
-        base_output = await self.load_mm_data(
-            prompt=input_text,
-            image_data=image_data,
-            video_data=request_obj.video_data,
-            audio_data=request_obj.audio_data,
-            multimodal_tokens=self.mm_tokens,
+        base_output = await self._load_request_media(
+            image_data, input_text, request_obj
         )
         load_time = time.perf_counter()
         rid = getattr(request_obj, "rid", "anonymous_rid")
