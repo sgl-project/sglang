@@ -141,7 +141,7 @@ class UpdateWeightsFromDiskBase:
             )
 
     def _get_model_info(self):
-        return self._get_json("/get_model_info")["model_path"]
+        return self._get_json("/model_info")["model_path"]
 
     def _run_update_weights(
         self,
