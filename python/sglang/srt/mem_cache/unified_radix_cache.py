@@ -29,6 +29,7 @@ import torch
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import isend_outside_profiler
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
@@ -485,8 +486,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self.pp_size = params.pp_size
         # Rounds of PP-sync sends to keep un-waited: the PP loop's own run-ahead,
         # since a gloo send only completes once the next rank posts its recv.
-        self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
-        self.work_rounds: deque[list[torch.distributed.Work]] = deque([[]])
+        self.pp_sync_send_window = PPSyncSendWindow(
+            params.pp_size + params.pp_async_batch_depth
+        )
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -551,20 +553,6 @@ class UnifiedRadixCache(BasePrefixCache):
         if not reduced and self.tp_world_size > 1:
             torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
 
-    def _bound_async_work(self) -> None:
-        self.work_rounds.append([])
-        # wait() returns when the receiver has posted its recv; waiting on anything
-        # younger than the window would tie this rank's round to the next rank's.
-        while len(self.work_rounds) > self.pp_sync_window:
-            for work in self.work_rounds.popleft():
-                work.wait()
-
-    def drain_pp_sync_work(self) -> None:
-        while self.work_rounds:
-            for work in self.work_rounds.popleft():
-                work.wait()
-        self.work_rounds.append([])
-
     def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp):
         """
         Synchronize data across all TP and PP ranks.
@@ -601,7 +589,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 group=self.pp_group,
                 tag=tag,
             )
-            self.work_rounds[-1].append(send_work)
+            self.pp_sync_send_window.add((send_work,))
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
@@ -6232,7 +6220,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if self.enable_storage:
             self._raise_if_storage_workers_died()
-        self._bound_async_work()
+        self.pp_sync_send_window.begin_round()
         if self.enable_storage:
             self._open_pp_ready_store()
         # Backups queued outside process_batch_result: the chunked-prefill stash
@@ -6301,7 +6289,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def _commit_pp_linker_offloads(self) -> None:
         # PP0 commits the offloads every rank of every stage acked and sends the
         # decision down the pipeline, so all stages unlock the same nodes.
-        self._bound_async_work()
+        self.pp_sync_send_window.begin_round()
         linker = self.linker
         linker.publish_completed_offloads()
         decision = torch.zeros(2, dtype=torch.int64, device="cpu")
