@@ -14,8 +14,10 @@
 
 import logging
 
+from sglang.srt.environ import envs
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
@@ -99,6 +101,13 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             prefix=prefix,
         )
         self.visual = None
+        if envs.SGLANG_OPT_DSA_ABSORB_DRAFT.get():
+            # The draft DSA layer runs q_b, the absorbed bmm and the no-RoPE KV
+            # write under its indexer in draft decode and draft extend graphs.
+            for module in self.modules():
+                if isinstance(module, DeepseekV2AttentionMLA) and module.use_dsa:
+                    module.dsa_decode_absorb_under_indexer = True
+                    module.dsa_absorb_under_indexer_draft_extend = True
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

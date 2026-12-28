@@ -5,6 +5,8 @@ import torch
 
 import sglang.kernels.ops.attention.dsa.transform_index as transform_index_module
 from sglang.kernels.ops.attention.dsa.transform_index import (
+    pad_trtllm_nope_sparse_page_table,
+    prepare_trtllm_nope_sparse_metadata,
     transform_index_page_table_decode,
     transform_index_page_table_prefill,
 )
@@ -335,6 +337,34 @@ class TestDSATransformIndex(CustomTestCase):
                     page_table_is_expanded=False,
                     topk_width=topk_width,
                 )
+
+    def test_pad_nope_sparse_page_table_matches_cat_and_metadata(self):
+        padded = (KPOOL_TOPK + 3) // 4 * 4
+        for rows in (1, 6, 7, 16):
+            for trial in range(4):
+                with self.subTest(rows=rows, trial=trial):
+                    page_table = torch.randint(
+                        0, 1 << 20, (rows, KPOOL_TOPK), dtype=torch.int32
+                    ).to(self.device)
+                    # Packed valid entries, then -1; some rows fully empty.
+                    for row in range(rows):
+                        page_table[
+                            row, [0, 1, 17, KPOOL_TOPK][(row + trial) % 4] :
+                        ] = -1
+                    fill = torch.full(
+                        (rows, padded - KPOOL_TOPK), -1, dtype=torch.int32
+                    ).to(self.device)
+                    expected = torch.cat([page_table, fill], dim=1)
+                    expected_lens = prepare_trtllm_nope_sparse_metadata(expected)
+                    source = page_table.clone()
+                    actual, actual_lens = pad_trtllm_nope_sparse_page_table(
+                        source, padded
+                    )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        actual_lens, expected_lens, rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(source, page_table, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -1137,6 +1137,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 skip_rope=True,
             )
+            if not is_nextn and envs.SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER.get():
+                self.self_attn.dsa_decode_absorb_under_indexer = True
 
         if config.q_lora_rank is None and envs.SGLANG_USE_AG_AFTER_QLORA.get():
             raise ValueError(

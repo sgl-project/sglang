@@ -49,6 +49,7 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 from sglang.kernels.ops.attention.dsa.metadata import gather_physical_token_table
 from sglang.kernels.ops.attention.dsa.shard_q_layout import swap_leading_dims
 from sglang.kernels.ops.attention.dsa.transform_index import (
+    pad_trtllm_nope_sparse_page_table,
     prepare_trtllm_nope_sparse_metadata,
     transform_index_page_table_decode,
     transform_index_page_table_prefill,
@@ -656,6 +657,9 @@ def _supports_mha_one_shot(
 def _padded_sparse_top_k(top_k: int) -> int:
     """The top-k width the raw-FP8 sparse MLA kernels read: a multiple of 4."""
     return (top_k + 3) // 4 * 4
+
+
+_DSA_NOPE_PT_FUSED = envs.SGLANG_OPT_DSA_NOPE_PT_FUSED.get()
 
 
 def _prims_ts_prefill_max_rows(max_context_len: int) -> int:
@@ -5087,6 +5091,16 @@ class DeepseekSparseAttnBackend(
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
             merge_query = False
+        elif (
+            self.kv_cache_dtype == torch.float8_e4m3fn
+            and q.dtype == torch.float8_e4m3fn
+            and not save_kv_cache
+            and cos_sin_cache is None
+            and self.qk_rope_head_dim == 0
+        ):
+            # SGLANG_OPT_DSA_QFP8_ON_ALT: the no-RoPE q was cast to FP8 under the
+            # indexer and the KV row is already written; nothing to quantize.
+            merge_query = False
         elif self.kv_cache_dtype == torch.float8_e4m3fn:
             # For FP8 path, we quantize the query and rope parts and merge them into a single tensor
             # Note: rope application in deepseek_v2.py:forward_absorb_prepare is skipped for FP8 decode path of this trtllm_mla backend
@@ -5243,9 +5257,23 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 page_size=1,
             )
-        page_table_1, sparse_mla_top_k = self._pad_trtllm_sparse_page_table(
-            page_table_1
-        )
+        sparse_mla_top_k_lens = None
+        if (
+            _DSA_NOPE_PT_FUSED
+            and self.qk_rope_head_dim == 0
+            and not dcp_partial
+            and not replicated_dcp
+            and page_table_1.dtype == torch.int32
+            and page_table_1.stride(-1) == 1
+        ):
+            sparse_mla_top_k = _padded_sparse_top_k(page_table_1.shape[1])
+            page_table_1, sparse_mla_top_k_lens = pad_trtllm_nope_sparse_page_table(
+                page_table_1, sparse_mla_top_k
+            )
+        else:
+            page_table_1, sparse_mla_top_k = self._pad_trtllm_sparse_page_table(
+                page_table_1
+            )
         if dcp_partial:
             # The sharded indexer already returns this rank's compacted slots and
             # their counts; remapping them as global slots selects the wrong KV.
@@ -5263,8 +5291,7 @@ class DeepseekSparseAttnBackend(
                 dcp_size=self.attn_dcp_size,
                 dcp_rank=self.attn_dcp_rank,
             )
-        sparse_mla_top_k_lens = None
-        if self.qk_rope_head_dim == 0:
+        if self.qk_rope_head_dim == 0 and sparse_mla_top_k_lens is None:
             sparse_mla_top_k_lens = prepare_trtllm_nope_sparse_metadata(page_table_1)
 
         q_scale = 1.0
