@@ -964,7 +964,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     def get_index_k(self, layer_id: int) -> torch.Tensor:
         """The layer's indexer-K payload buffer (PA_ND, packed fp4/fp8).
 
-        On A5 this is a strided view into the layer's combined index pages.
+        V4.1 on A5 returns a strided view into the layer's combined index pages.
         """
         self.wait_layer_transfer(layer_id)
         item = self.layer_mapping[layer_id]
@@ -1000,14 +1000,14 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         if from_indexer:
             indexer_pool = self._indexer_pool(item.compress_ratio)
             kv = indexer_pool.get_index_k(item.compress_layer_id)
+            if loc is not None and indexer_pool.index_k_with_scale_buffer is not None:
+                # Flattening the V4.1 key view would copy every packed page.
+                return kv[loc // kv.size(1), loc % kv.size(1)]
         else:
             compress_pool = item.compress_kv_pool
             assert compress_pool is not None, "Missing compressed KV pool"
             kv = compress_pool.kv_buffer[item.compress_layer_id]
         if loc is not None:
-            if from_indexer and not kv.is_contiguous():
-                # Read only the requested rows from packed V4.1 index pages.
-                return kv[loc // kv.size(1), loc % kv.size(1)]
             kv = kv.flatten(0, 1)[loc]
         return kv
 

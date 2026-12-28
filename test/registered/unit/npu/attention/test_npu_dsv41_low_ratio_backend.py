@@ -1753,8 +1753,6 @@ class TestIndexerRopeSource(CustomTestCase):
         self, *, ratio, seq_lens, n_heads=4, index_head_dim=128, packed=64, topk=3
     ):
         """Run ``_dsv41_index_full_topk`` against stubbed ops; return what QLI saw."""
-        import sglang.srt.hardware_backend.npu.dsv4.dsv4_rope as rope_mod
-
         seen = {}
         sentinel = torch.zeros(8, 2)
 
@@ -1825,7 +1823,7 @@ class TestIndexerRopeSource(CustomTestCase):
                 ),
                 create=True,
             ),
-            patch.object(rope_mod, "Dsv4NpuRoPE", _RopeStub),
+            patch.object(dsv4_backend, "Dsv4NpuRoPE", _RopeStub),
             patch.object(DS41, "quant_lightning_indexer_dsl", _QLI()),
         ):
             # The non-candidate path returns ``(scored, None)``.
@@ -2168,9 +2166,10 @@ class TestIndexStepGuards(CustomTestCase):
                 owns_k=False, is_candidate_source=False, uses_candidates=True
             ),
         )
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
         with self.assertRaisesRegex(RuntimeError, "no published candidate blocks"):
             backend._low_ratio_index_topk(
-                layer, None, torch.zeros(1), torch.zeros(1), torch.zeros(1), None
+                layer, None, torch.zeros(1), torch.zeros(1), torch.zeros(1), batch
             )
 
     def test_index_k_store_requires_the_latent(self):
@@ -2737,9 +2736,11 @@ class TestKernelMetadataBuilders(CustomTestCase):
         return backend, metadata
 
     def _batch(self):
-        return _batch(
+        batch = _batch(
             positions=[1, 2], out_cache_loc=[201, 202], seq_lens=[5, 6], batch_size=2
         )
+        batch.forward_mode = ForwardMode.EXTEND
+        return batch
 
     def test_mqsmla_metadata_is_one_table_per_ratio_from_the_config(self):
         backend, fm = self._backend()
