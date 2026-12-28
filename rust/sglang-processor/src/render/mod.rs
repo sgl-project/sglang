@@ -867,31 +867,19 @@ impl ChatFormatter {
             .map_err(TemplateError::Tokenize)
     }
 
-    /// Select `KimiK31` vs `KimiK3` matching `dynamo_renderer::kimi_k3_formatter_for`:
-    /// `model_type` is authoritative; fall back to display name only when absent.
+    /// Select `KimiK31` vs `KimiK3` matching `dynamo_renderer::kimi_k3::KimiVersion::detect`:
+    /// `model_type` is authoritative; fall back to display-name basename only when absent.
     pub fn kimi_k3_for(model_type: Option<&str>, display_name: &str) -> Self {
-        let is_k31 = match model_type {
-            Some(model_type) => model_type.eq_ignore_ascii_case("kimi_k31"),
-            None => {
-                let lower = display_name
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                [
-                    "kimi-k3.1",
-                    "kimi_k3.1",
-                    "kimik3.1",
-                    "kimi-k31",
-                    "kimi_k31",
-                    "kimik31",
-                ]
-                .iter()
-                .any(|needle| lower.contains(needle))
-            }
-        };
-        if is_k31 { Self::KimiK31 } else { Self::KimiK3 }
+        let model_type = model_type.map(str::to_ascii_lowercase);
+        let trimmed = display_name.trim_end_matches('/');
+        let basename = trimmed
+            .rsplit_once('/')
+            .map_or(trimmed, |(_, base)| base)
+            .to_ascii_lowercase();
+        match dynamo_renderer::kimi_k3::KimiVersion::detect(model_type.as_deref(), &basename) {
+            Some(dynamo_renderer::kimi_k3::KimiVersion::K31) => Self::KimiK31,
+            _ => Self::KimiK3,
+        }
     }
 
     /// DeepSeek-V4 or V4.1 through deepseek-recipe; `tokenizer_json`, the
