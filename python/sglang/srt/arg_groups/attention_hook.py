@@ -339,6 +339,14 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _cutedsl_prefill_backend_fill)
 
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
+    if "qsa" in (prefill_backend, decode_backend):
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        if not is_qwen_qsa(model_config.hf_config):
+            raise ValueError(
+                "The qsa backend requires a model with Qwen sparse attention."
+            )
+
     if "trtllm_mha" in (prefill_backend, decode_backend):
         if prefill_backend == "trtllm_mha" and not (
             get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
