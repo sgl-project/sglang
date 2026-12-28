@@ -240,7 +240,8 @@ kpool_expand(uint32_t num_pools, uint32_t topk, int32_t* out, const PageTransfor
     const uint32_t per_thread_max = (n_cols + kBlockSize - 1) / kBlockSize;  // block-uniform
     const uint32_t n_bits = 32u - static_cast<uint32_t>(__clz(static_cast<int>(per_thread_max)));
     uint32_t total = 0;
-    for (uint32_t b = 0; b < n_bits; ++b) total += static_cast<uint32_t>(__syncthreads_count((n_valid >> b) & 1u)) << b;
+    for (uint32_t b = 0; b < n_bits; ++b)
+      total += static_cast<uint32_t>(__syncthreads_count((n_valid >> b) & 1u)) << b;
     if (threadIdx.x == 0) {
       if (total == 0) out[0] = 0;
       *t.lens_out = total > 0 ? static_cast<int32_t>(total) : 1;

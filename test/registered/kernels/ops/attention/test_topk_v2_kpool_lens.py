@@ -10,6 +10,8 @@ multiset of what they select: a pool token by its pool's logit, any other entry
 output are compared exactly; untied ("rand") rows must also hold the same tokens.
 """
 
+import sys
+
 import pytest
 import torch
 
@@ -103,4 +105,4 @@ def test_lens_matches_topk_then_pad(pools: int, kind: str) -> None:
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    sys.exit(pytest.main([__file__, "-v"]))
