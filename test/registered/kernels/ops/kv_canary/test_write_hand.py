@@ -1226,9 +1226,9 @@ class TestMisc:
 
         assert len(module.calls) == 1
         call = module.calls[0]
-        assert call[8] == 0
-        assert call[9] is None
-        assert call[10] is None
+        assert call[10] == 0
+        assert call[11] is None
+        assert call[12] is None
 
 
 class TestBoundarySweep:

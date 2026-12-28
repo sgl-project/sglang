@@ -29,6 +29,7 @@ struct VerifyKernelParams {
   const void* verify_slot_indices;
   const int64_t* offsets;
   const int64_t* row_layout;
+  int64_t* observations;
   int64_t first_slot;
   int64_t sink_tokens;
   int64_t storage_size;
@@ -103,6 +104,18 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
       const int64_t gap = row[4];
       expected_position = row[3] + local + (local >= p.sink_tokens ? gap : 0);
       slot_idx = read_physical_slot(p, row, local);
+      if constexpr (CHECK_FINGERPRINT) {
+        // Borrowed IDs may now name a different, internally consistent prefix.
+        // Only the terminal thread owns this lane's observation before sealing.
+        if (p.observations && entry_idx + 1 == p.offsets[lane + 1]) {
+          auto* result = p.observations + 2 * lane;
+          if (result[0] == kObsStamped &&
+              (slot_idx == kUnboundRow || compute_slot_hash(p.labels, slot_idx) != static_cast<uint64_t>(result[1]))) {
+            result[0] = kObsIncomplete;
+            result[1] = 0;
+          }
+        }
+      }
       // The first token of a cropped window or a disjoint suffix has no
       // visible predecessor. Only logical position zero uses the anchor.
       const bool adjacent = local > 0 && !(gap && local == p.sink_tokens);
@@ -221,6 +234,7 @@ struct CanaryVerifyKernel {
       tvm::ffi::Optional<tvm::ffi::TensorView> history_offsets,
       int32_t token_shift,
       tvm::ffi::Optional<tvm::ffi::TensorView> row_layout,
+      tvm::ffi::Optional<tvm::ffi::TensorView> observations,
       int64_t first_slot,
       int64_t sink_tokens,
       int32_t address_page_size,
@@ -256,6 +270,9 @@ struct CanaryVerifyKernel {
       RuntimeCheck(row_layout.has_value(), "missing row layout");
       RuntimeCheck(address_page_size > 0 && first_slot > 0 && reference_limit > 0, "invalid physical read bounds");
       TensorMatcher({lanes, 5}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(row_layout.value());
+      if (observations.has_value()) {
+        TensorMatcher({lanes, 2}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(observations.value());
+      }
       if (wide_ids) {
         TensorMatcher({N_verify}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(verify_slot_indices);
       } else {
@@ -310,6 +327,7 @@ struct CanaryVerifyKernel {
       p.token_shift = token_shift;
       p.history_size = verify_expected_tokens.shape()[0];
       p.row_layout = static_cast<const int64_t*>(row_layout.value().data_ptr());
+      p.observations = observations.has_value() ? static_cast<int64_t*>(observations.value().data_ptr()) : nullptr;
       p.first_slot = first_slot;
       p.sink_tokens = sink_tokens;
       p.storage_size = N_verify.unwrap();

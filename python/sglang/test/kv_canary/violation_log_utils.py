@@ -29,7 +29,7 @@ def find_violation_in_log(
 
 
 def assert_no_violation_in_log(log_text: str) -> None:
-    if "kv_canary violation:" in log_text:
+    if "kv_canary violation:" in log_text or "kv-canary: prefix error" in log_text:
         raise AssertionError(
             f"Unexpected canary violation found. Log tail:\n{log_text[-2000:]}"
         )

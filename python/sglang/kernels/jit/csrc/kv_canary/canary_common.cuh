@@ -21,13 +21,13 @@ struct RealKvSourceHandle {
   int32_t num_segments;
 };
 
-SGL_DEVICE uint64_t splitmix64(uint64_t x) {
+SGL_DEVICE_HOST uint64_t splitmix64(uint64_t x) {
   x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
   x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
   return x ^ (x >> 31);
 }
 
-SGL_DEVICE uint64_t splitmix64_mix3(uint64_t a, uint64_t b, uint64_t c) {
+SGL_DEVICE_HOST uint64_t splitmix64_mix3(uint64_t a, uint64_t b, uint64_t c) {
   uint64_t h = splitmix64(a);
   h = splitmix64(h ^ b);
   h = splitmix64(h ^ c);
