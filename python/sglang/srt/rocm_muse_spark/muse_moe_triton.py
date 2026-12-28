@@ -538,7 +538,9 @@ def moe_align_block_size_small(
     return sorted_ids, expert_ids, num_post
 
 
-@triton.jit
+# Prefill meets every row count: neither kernel below is compiled per row count (a plain int argument would be, for
+# 1 and for multiples of 16, and a compile-time block count for every power of two).
+@triton.jit(do_not_specialize=["n"])
 def _align_count_kernel(
     ids_ptr, counts_ptr, n, local_start, E: tl.constexpr, BLOCK: tl.constexpr
 ):
@@ -555,7 +557,7 @@ def _align_count_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "num_blocks"])
 def _align_scatter_kernel(
     ids_ptr,
     counts_ptr,
@@ -572,7 +574,8 @@ def _align_scatter_kernel(
 ):
     # counts_ptr: [E] local slot counts (from _align_count_kernel), then [E] zeroed cursors. Each local slot takes
     # the next free position of its expert's BLOCK_M-padded segment (any order within the segment: the GEMM's rows
-    # are independent and land at their token slot). Program 0 also pads the segments and labels the blocks.
+    # are independent and land at their token slot). Program 0 also pads the segments; every program labels the next
+    # NB_BLOCK blocks.
     e_offs = tl.arange(0, E)
     counts = tl.load(counts_ptr + e_offs)
     padded = (counts + BLOCK_M - 1) // BLOCK_M * BLOCK_M
@@ -593,10 +596,10 @@ def _align_scatter_kernel(
             tl.full((E, BLOCK_M), 0, tl.int32) + n,
             mask=j[None, :] < (padded - counts)[:, None],
         )
-        b = tl.arange(0, NB_BLOCK)
-        owner = tl.sum((cum[None, :] <= (b * BLOCK_M)[:, None]).to(tl.int32), axis=1)
-        tl.store(expert_ptr + b, tl.minimum(owner, E - 1), mask=b < num_blocks)
         tl.store(num_post_ptr, tl.sum(padded, axis=0))
+    b = tl.program_id(0) * NB_BLOCK + tl.arange(0, NB_BLOCK)
+    owner = tl.sum((cum[None, :] <= (b * BLOCK_M)[:, None]).to(tl.int32), axis=1)
+    tl.store(expert_ptr + b, tl.minimum(owner, E - 1), mask=b < num_blocks)
 
 
 ALIGN_TRITON_MIN = 16384  # routed slots (2048 tokens x top-8: the SP prefill widths) from which the Triton align runs
@@ -617,13 +620,14 @@ def moe_align_block_size_triton(
     expert_ids = torch.empty((num_blocks,), dtype=torch.int32, device=dev)
     num_post = torch.empty((1,), dtype=torch.int32, device=dev)
     ids = topk_ids.reshape(-1)
-    block = 1024
+    block = 256
     _align_count_kernel[(triton.cdiv(n, block),)](
         ids, counts, n, local_start, E, block, num_warps=4
     )
-    _align_scatter_kernel[(triton.cdiv(n, block),)](
-        ids, counts, sorted_ids, expert_ids, num_post, n, local_start, num_blocks, E, block_m, block,
-        triton.next_power_of_2(num_blocks), num_warps=4,
+    nb_block = 64
+    _align_scatter_kernel[(max(triton.cdiv(n, block), triton.cdiv(num_blocks, nb_block)),)](
+        ids, counts, sorted_ids, expert_ids, num_post, n, local_start, num_blocks, E, block_m, block, nb_block,
+        num_warps=4,
     )  # fmt: skip
     return sorted_ids, expert_ids, num_post
 
