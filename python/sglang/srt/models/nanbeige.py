@@ -5,6 +5,7 @@ from typing import Iterable, List, Optional, Tuple, Union
 import torch
 from torch import nn
 
+from sglang.srt.configs.loop_plan import build_nanbeige_loop_plan
 from sglang.srt.configs.nanbeige import NanbeigeConfig
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -29,6 +30,7 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
+from sglang.srt.layers.utils.looped_layers import BoundLoop, SequentialExecution
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -142,8 +144,7 @@ class NanbeigeAttention(nn.Module):
         self.rope_theta = config.rope_theta
         self.is_causal = True
         self.scaling = self.head_dim**-0.5
-        self.total_layers = config.num_hidden_layers
-        self.num_loops = config.num_loops
+        plan = build_nanbeige_loop_plan(config)
 
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
@@ -165,16 +166,14 @@ class NanbeigeAttention(nn.Module):
         )
 
         self.attn = nn.ModuleList()
-        base_layer_id = layer_id
-        for loop_idx in range(self.num_loops):
-            layer_id = base_layer_id + loop_idx * self.total_layers
+        for pass_idx in range(plan.num_passes):
             self.attn.append(
                 RadixAttention(
                     self.num_heads,
                     self.head_dim,
                     self.scaling,
                     num_kv_heads=self.num_kv_heads,
-                    layer_id=layer_id,
+                    layer_id=plan.state_slot(layer_id, pass_idx),
                     quant_config=quant_config,
                     prefix=add_prefix("attn", prefix),
                 )
@@ -193,12 +192,12 @@ class NanbeigeAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        loop_idx: int,
+        pass_idx: int,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn[loop_idx](q, k, v, forward_batch)
+        attn_output = self.attn[pass_idx](q, k, v, forward_batch)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -255,7 +254,7 @@ class NanbeigeDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        loop_idx: int,
+        pass_idx: int,
         capture_output=None,
     ) -> torch.Tensor:
         hidden_states = self.attn_boundary.prepare(
@@ -265,7 +264,7 @@ class NanbeigeDecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
-            loop_idx=loop_idx,
+            pass_idx=pass_idx,
         )
 
         # Fully Connected
@@ -306,6 +305,8 @@ class NanbeigeModel(nn.Module):
 
         # Use the provided decoder layer type or default to NanbeigeDecoderLayer
         decoder_layer_type = decoder_layer_type or NanbeigeDecoderLayer
+        self.loop_plan = build_nanbeige_loop_plan(config)
+        norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: decoder_layer_type(
@@ -317,12 +318,17 @@ class NanbeigeModel(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(decoder_layer_type.stage_facts, config),
+            loop=BoundLoop(
+                self.loop_plan,
+                SequentialExecution(
+                    between_passes=partial(
+                        residual_batch.restart_pass,
+                        norm=None if config.skip_loop_final_norm else norm,
+                    )
+                ),
+            ),
         )
-        if self.pp_group.is_last_rank:
-            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        else:
-            self.norm = PPMissingLayer(return_tuple=True)
-
+        self.norm = norm
         # For EAGLE3 / DFLASH: capture *before* unrolled layer id (ids already +1'd).
         self.layers_to_capture = []
 
@@ -347,40 +353,33 @@ class NanbeigeModel(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        # Draft target_layer_ids are in unrolled depth space:
-        #   logical_id = loop_idx * num_hidden_layers + physical_i
-        # e.g. num_hidden_layers=22, num_loops=2 → ids in [0, 44).
-        # DFLASH style: setter stores k+1; we capture before that unrolled step.
-        num_physical_layers = self.config.num_hidden_layers
-        for loop_idx in range(self.config.num_loops):
-            for i in range(self.start_layer, self.end_layer):
-                logical_id = loop_idx * num_physical_layers + i
-                hidden_states = self.layers[i](
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    loop_idx,
-                    capture_output=aux_hidden_states.capture
-                    if logical_id in self.layers_to_capture
-                    else None,
-                )
 
-            # Match the reference HF semantics for Nanbeige "loop models":
-            # - At the end of each full loop (except the last), convert the
-            #   (hidden_states, residual) representation into real hidden_states
-            #   by applying the missing residual addition.
-            # - If skip_loop_final_norm=False, HF applies RMSNorm after each loop
-            #   (including intermediate loops) before entering the next loop.
-            if loop_idx != self.config.num_loops - 1:
-                hidden_states = residual_batch.fold(hidden_states, forward_batch)
-                if not self.config.skip_loop_final_norm:
-                    hidden_states = self.norm(hidden_states)
-                residual_batch.start(forward_batch)
+        def run_layer(layer, step, hidden_states):
+            return layer(
+                positions,
+                hidden_states,
+                forward_batch,
+                step.pass_idx,
+                capture_output=aux_hidden_states.capture
+                if step.step_id in self.layers_to_capture
+                else None,
+            )
+
+        hidden_states = self.layers.run_loop(
+            hidden_states, forward_batch=forward_batch, run_layer=run_layer
+        )
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
+        # The final step has no successor to capture its output on entry.
         hidden_states = residual_batch.final_norm(
-            hidden_states, forward_batch, self.norm, skip_empty=True
+            hidden_states,
+            forward_batch,
+            self.norm,
+            capture=aux_hidden_states.capture
+            if self.loop_plan.num_steps in self.layers_to_capture
+            else None,
+            skip_empty=True,
         )
 
         if len(aux_hidden_states) == 0:
