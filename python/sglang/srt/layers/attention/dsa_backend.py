@@ -2654,6 +2654,13 @@ class DeepseekSparseAttnBackend(
             self._build_forward_metadata_cuda_graph(bs, seq_lens, forward_mode)
             return
 
+        from sglang.srt.layers.attention.dsa import stage_metadata_kernel
+
+        if stage_metadata_kernel.enabled() and stage_metadata_kernel.stage_meta_apply(
+            self, bs, req_pool_indices, seq_lens, forward_mode, spec_info
+        ):
+            return
+
         metadata: DSAMetadata = self.decode_cuda_graph_metadata[bs]
 
         self.set_dsa_prefill_impl(forward_batch=None)
@@ -6138,6 +6145,16 @@ class DeepseekSparseAttnMultiStepBackend:
                     backend.init_kernel_metadata(inner_fb)
 
     def _init_forward_metadata_replay(self, forward_batch: ForwardBatch) -> None:
+        from sglang.srt.layers.attention.dsa import stage_metadata_kernel
+
+        if (
+            stage_metadata_kernel.enabled()
+            and stage_metadata_kernel.stage_meta_decode_multi(self, forward_batch)
+        ):
+            return
+        self._init_forward_metadata_replay_stock(forward_batch)
+
+    def _init_forward_metadata_replay_stock(self, forward_batch: ForwardBatch) -> None:
         bs = forward_batch.batch_size
         # Chain steps have different KV lengths and cannot share replay metadata.
         if self.attn_backends[0].draft_decode_len:

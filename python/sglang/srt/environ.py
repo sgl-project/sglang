@@ -1580,6 +1580,9 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # DSA EAGLE topk-1 spec step: one kernel per stage (draft decode, target verify,
+    # draft extend) writes the stage's replay metadata instead of the stock chain.
+    SGLANG_DSA_STAGE_METADATA_KERNEL = EnvBool(False)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
