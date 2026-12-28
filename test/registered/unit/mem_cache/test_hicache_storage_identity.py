@@ -11,6 +11,7 @@ import torch
 
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
+    MHAGeometry,
     MLAGeometry,
     StateGeometry,
     WindowLifetime,
@@ -20,9 +21,7 @@ from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
-    MLADraftRegion,
 )
 from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.runtime_context import get_parallel
@@ -60,20 +59,19 @@ def _storage_and_host(band, *, mla_draft=False):
         if band is None
         else FusedDraftPlacement.from_counts(
             counts={band: [1]},
-            regions={
+            geometries={
                 band: (
-                    MLADraftRegion(
-                        lane_num=1,
+                    MLAGeometry(
                         kv_lora_rank=8,
                         qk_rope_head_dim=8,
-                        store_dtype=torch.bfloat16,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                     if mla_draft
-                    else DenseDraftRegion(
-                        lane_num=1,
+                    else MHAGeometry(
                         head_num=1,
                         head_dim=8,
-                        store_dtype=torch.bfloat16,
+                        v_head_dim=8,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 )
             },

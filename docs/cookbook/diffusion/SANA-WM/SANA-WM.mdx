@@ -6,11 +6,10 @@ metatags:
 modalities: [video]
 use_cases: [robotics]
 capabilities: [world-model, i2v]
+highlights: ["720p video", "minute-scale", "6-DoF camera control", "realtime"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["world model", "720p video", "minute-scale", "6-DoF camera control", "realtime"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><a href="/cookbook/browse/by-modality?tag=world-model">World Model</a><span>720p video</span><span>minute-scale</span><span>6-DoF camera control</span><span>realtime</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SANA/sana-wm.jsx';

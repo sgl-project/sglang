@@ -321,10 +321,13 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         if self.prune_draft_extend_logits:
             spec_info.select_index = buffers.select_index[:bs]
 
-        capture_mode = (
-            CaptureHiddenMode.NULL
-            if self.model_runner.spec_algorithm.is_standalone()
-            else CaptureHiddenMode.FULL
+        capture_mode = self.eagle_worker._draft_step_capture_mode(
+            self.step,
+            (
+                CaptureHiddenMode.NULL
+                if self.model_runner.spec_algorithm.is_standalone()
+                else CaptureHiddenMode.FULL
+            ),
         )
 
         # Forward batch
@@ -1008,7 +1011,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
 class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
     MultiLayerEagleMultiStepDraftExtendCudaGraphRunner
 ):
-    """Single-CG variant (SGLANG_ENABLE_SINGLE_CG_DRAFT): captures all draft steps'
+    """Capture all draft steps'
     forwards + the inter-step input_ids rotation in ONE graph per bucket, instead
     of one graph per step. The worker drops its per-step rotation (rotates_in_graph).
 

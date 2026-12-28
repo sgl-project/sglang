@@ -25,6 +25,7 @@ import torch
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import (
     FlowRolloutController,
 )
@@ -36,7 +37,6 @@ from sglang.multimodal_gen.runtime.realtime.session import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 
@@ -377,6 +377,7 @@ class Req:
         self.suppress_logs = True
         self.metrics.suppress_stage_breakdown = True
         self.extra["cache_dit_num_inference_steps"] = self.num_inference_steps
+        self.extra["warmup_target_num_inference_steps"] = self.num_inference_steps
         floor = getattr(type(self.sampling_params), "min_num_inference_steps", 1)
         self.num_inference_steps = max(warmup_steps, floor)
 
@@ -384,6 +385,11 @@ class Req:
         req = deepcopy(self)
         req.set_as_warmup(warmup_steps)
         return req
+
+    def warmup_target_num_inference_steps(self) -> int:
+        """Step count of the request this warmup stands in for."""
+        target = self.extra.get("warmup_target_num_inference_steps")
+        return int(self.num_inference_steps if target is None else target)
 
     def validate(self):
         """Initialize dependent fields after dataclass initialization."""
@@ -451,7 +457,7 @@ class Req:
                   flow_shift: {effective_flow_shift}
                  save_output: {self.save_output}"""  # type: ignore[attr-defined]
         if server_args.log_requests:
-            from sglang.multimodal_gen.runtime.utils.request_logger import (
+            from sglang.multimodal_gen.runtime.observability.request_logger import (
                 sampling_log_details,
             )
 
@@ -489,6 +495,8 @@ class OutputBatch:
     error: str | None = None
     # the client cancelled the request; error tells which one
     cancelled: bool = False
+    # the scheduler dropped the request after its deadline; error tells which one
+    deadline_expired: bool = False
     # the workers cannot serve another request after this error: the HTTP
     # server turns unhealthy with it until the server is restarted
     fatal_error: str | None = None
