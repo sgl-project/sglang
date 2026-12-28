@@ -40,7 +40,7 @@ Notes on the scoring inputs:
 Some policies take parameters. Pass them as a json object to `--radix-eviction-policy-config`; the keys are the policy's own, so they are only valid for the policy you selected.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path MODEL_PATH \
   --radix-eviction-policy slru \
   --radix-eviction-policy-config '{"protected_threshold": 4}'
@@ -89,7 +89,7 @@ Only the ratio of `d` to `e` affects the order. The defaults are the GLM-5.3-Fla
 Both keys are required in practice: `threshold` must be greater than `next_prompt_estimate` (only the difference affects behaviour), and values at or above it reduce T-LRU to plain LRU, which startup rejects.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path MODEL_PATH \
   --radix-eviction-policy tlru \
   --radix-eviction-policy-config '{"threshold": 4096, "next_prompt_estimate": 512}'
