@@ -229,6 +229,18 @@ Please consult the documentation below and [server_args.py](https://github.com/s
 `--host` defaults to `127.0.0.1`. Before binding to `0.0.0.0` or exposing the port beyond a trusted network, set `--api-key`: without it, anyone who can reach the port can send requests. Set `--admin-api-key` only if you need the control endpoints it unlocks (weight updates, LoRA loading, profiling), and keep it separate from `--api-key`.
 </Warning>
 
+On the Rust frontend `--port` is always plaintext, and every `--ssl-*` flag configures the `--ssl-port` listener:
+
+| Flags | `--port` | `--ssl-port` |
+|---|---|---|
+| no `--ssl-*` flag | plaintext | not served |
+| `--ssl-port` with `--ssl-certfile` and `--ssl-keyfile` (`--ssl-client-auth none`, the default) | plaintext | HTTPS, no client certificate requested |
+| plus `--ssl-client-auth required`, `--ssl-ca-certs` and `--ssl-allowed-client-identities` | plaintext | HTTPS; the client certificate must chain to the CA and carry an allowed identity (`*` alone: any certificate from the CA) |
+| plus `--plaintext-listener-routes probe` | to other hosts only probes, `/metrics`, the PD bootstrap registry and the DP relay; this host keeps every route | as above |
+| `--ssl-certfile` without `--ssl-port` | refused at startup | not served |
+
+The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--ssl-keyfile` serve HTTPS on `--port`, and it refuses `--ssl-port` and `--ssl-client-auth required`.
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "25%"}} />
@@ -328,6 +340,30 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable automatic SSL certificate hot-reloading when cert/key files change on disk. Requires `--ssl-certfile` and `--ssl-keyfile`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-port`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Serve every route over TLS on this port, beside `--port`, which stays plaintext. Every `--ssl-*` flag configures this listener: `--ssl-certfile` and `--ssl-keyfile` (which may name one PEM holding both), `--enable-ssl-refresh`, and `--ssl-client-auth` with `--ssl-ca-certs` and `--ssl-allowed-client-identities`. Like `--port`, a DP rank's listener adds its port offset. Rust frontend (SGLANG_RUST_SERVER=1) only for now: the Python frontend keeps its legacy TLS on `--port` from `--ssl-certfile` and `--ssl-keyfile`, and the Rust frontend refuses those without `--ssl-port`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-client-auth`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The client certificate `--ssl-port` asks for. 'none': plain HTTPS, no client certificate requested. 'required': every client must present a certificate that chains to `--ssl-ca-certs` and carries one of `--ssl-allowed-client-identities`. Rust frontend only for now.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>required</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-allowed-client-identities`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The client identities `--ssl-client-auth` required accepts, compared exactly, and needs. By default a client certificate's identities are its URI SANs without their query; a model package may read them its own way. Engines that call each other's TLS listeners present their own `--ssl-certfile`, so list their identities too. The single value '*' accepts any client certificate that chains to `--ssl-ca-certs`: use it only with a private CA that signs nothing but your serving fleet, since with a company-wide CA it admits any holder of a certificate.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: List[str]</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--plaintext-listener-routes`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>What the plaintext `--port` listener serves to peers on other hosts. 'all': every route. 'probe' (requires `--ssl-port` with `--ssl-client-auth` required, refuses `--grpc-port`): only health probes, /metrics, the PD bootstrap registry and the DP relay; every other route answers 403 and is served on `--ssl-port`. Peers on this host (loopback) get every route either way.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`all`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>all</code>, <code>probe</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-http-worker-reuseport`</td>
@@ -532,6 +568,12 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-chunk-share-min-tokens`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>While a prompt is prefilled in chunks, waiting requests whose uncached prefill fits share each prefill batch with it, in queue order, passing over longer ones; the chunked prompt keeps at least this many tokens of each batch. Cuts the wait of short requests behind a long uncached prompt. Not for `--schedule-policy uniboost`, which reserves room for shorter prefills itself. With `--schedule-policy shortest-prefill-first` it only sets the chunked prompt's floor, and only when `--shortest-prefill-small-bypass-tokens` or `--shortest-prefill-age-cap-s` is set; that policy reserves room for shorter prefills itself. 0 disables.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-dynamic-chunking`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
@@ -577,6 +619,24 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--shortest-prefill-aging-factor`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--schedule-policy` shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0.0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--shortest-prefill-small-bypass-tokens`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--schedule-policy shortest-prefill-first`, requests with at most this many uncached tokens form a small class that is admitted shortest first ahead of the rest, behind only requests waiting at least the hard age cap; a prompt prefilled in chunks also leaves them room in each batch. 0 disables.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--shortest-prefill-age-cap-s`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--schedule-policy shortest-prefill-first`, requests that waited in the prefill queue at least this many seconds go oldest first, after the small class (`--shortest-prefill-small-bypass-tokens`) and ahead of the other requests, so no request waits unboundedly. The wait is measured on a clock every rank of the attention group agrees on. Unset: 240 with shortest-prefill-first (at most `--shortest-prefill-hard-age-cap-s`), and off with `--shortest-prefill-aging-factor`, pipeline parallelism or `--dllm-algorithm`, or with another policy. 0 disables.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--shortest-prefill-hard-age-cap-s`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--shortest-prefill-age-cap-s`, requests that waited at least this many seconds go oldest first ahead of every other request, the small class included. Once one is prefilled in chunks, small requests share each batch with it only beyond `--prefill-chunk-share-min-tokens`, or beyond half the batch when that is 0. Unset: twice `--shortest-prefill-age-cap-s`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
     </tr>
         <tr>
@@ -814,6 +874,12 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The async batch depth of pipeline parallelism.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--pp-transport-backend`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How a pipeline stage sends its hidden states to the next. <code>auto</code> is currently <code>nccl</code>. <code>copy_engine</code> uses copy engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 when every pipeline rank reaches the others over NVLink, and NCCL otherwise. It takes a staging buffer the size of the largest prefill chunk's stage message on every rank, before the KV cache is sized, so the KV cache is slightly smaller. It can raise prefill throughput on long prompts and lower it on short ones, so measure it on your workload.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>nccl</code>, <code>copy_engine</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--stream-interval`</td>
@@ -1445,7 +1511,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--preferred-sampling-params`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>json-formatted sampling settings that will be returned in /get_model_info</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>json-formatted sampling settings that will be returned in /model_info</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
@@ -2059,13 +2125,13 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-a2a-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Select the backend for all-to-all communication for expert parallelism. <code>flashinfer_nvlink_one_sided</code> is FlashInfer's NVLink one-sided all-to-all.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>deepep</code>, <code>mooncake</code>, <code>nixl</code>, <code>mori</code>, <code>ascend_fuseep</code>, <code>flashinfer_nvlink_one_sided</code>, <code>megamoe</code>, <code>deepep_v2</code>, <code>pplx</code>, <code>ascend_ops</code>, <code>flashinfer_megamoe</code>, <code>mscclpp</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>deepep</code>, <code>mooncake</code>, <code>nixl</code>, <code>mori</code>, <code>ascend_fuseep</code>, <code>flashinfer_nvlink_one_sided</code>, <code>megamoe</code>, <code>deepep_v2</code>, <code>pplx</code>, <code>ascend_ops</code>, <code>flashinfer_megamoe</code>, <code>mscclpp</code>, <code>mlu</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-runner-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose the runner backend for MoE.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>deep_gemm</code>, <code>triton</code>, <code>flashinfer_trtllm</code>, <code>experimental_sgl_trtllm</code>, <code>flashinfer_trtllm_routed</code>, <code>flashinfer_cutlass</code>, <code>flashinfer_mxfp4</code>, <code>flashinfer_cutedsl</code>, <code>flashinfer_batch_invariant</code>, <code>flashinfer_megamoe</code>, <code>cutlass</code>, <code>aiter</code>, <code>marlin</code>, <code>humming</code>, <code>experimental_sgl_marlin</code>, <code>lora_cutedsl</code>, <code>lora_triton</code>, <code>lora_marlin</code>, <code>hpc_ops</code>, <code>gluon</code>, <code>megamoe</code>, <code>intel_xpu</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>deep_gemm</code>, <code>triton</code>, <code>flashinfer_trtllm</code>, <code>experimental_sgl_trtllm</code>, <code>flashinfer_trtllm_routed</code>, <code>flashinfer_cutlass</code>, <code>flashinfer_mxfp4</code>, <code>flashinfer_cutedsl</code>, <code>flashinfer_batch_invariant</code>, <code>flashinfer_megamoe</code>, <code>cutlass</code>, <code>aiter</code>, <code>marlin</code>, <code>humming</code>, <code>experimental_sgl_marlin</code>, <code>lora_cutedsl</code>, <code>lora_triton</code>, <code>lora_marlin</code>, <code>hpc_ops</code>, <code>gluon</code>, <code>megamoe</code>, <code>intel_xpu</code>, <code>mlu</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--flashinfer-mxfp4-moe-precision`</td>
@@ -2439,7 +2505,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-storage-key-scheme`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How L3 storage object keys encode what an object holds. 'rank-suffix' (legacy): keys carry the writer's tp/pp/cp rank, so only a bit-identical topology can reuse the cache. 'unified': keys carry topology-free chunk coordinates. Implies `--hicache-mem-layout` page_unified and `--hicache-io-backend` kernel. For a single dense MHA/MLA pool, the file and mooncake backends store one object per chunk. A page is a cache hit when all its chunks are present. To share these chunks, set the same `--hicache-storage-head-partition` and `--hicache-storage-layer-partition` on all instances so each local shard tiles the shared chunk grid. Ordinary DSA KV + indexer pools (including GLM-5.2) and DeepSeek V4/V4.1 native pools require the file backend. They store complete pages per global owner/source layer and require both partitions to be unset or 1. Pool role, geometry, dtype and encoding define the namespace. DSA keeps its real MLA KV anchor; DeepSeek V4/V4.1 uses a zero-byte KV marker. Readers reassemble their own local layers, allowing cache data reuse across TP and PP splits supported by the model. DSA pooled or compressed index keys are unsupported. V4.1 model execution currently rejects PP&gt;1. Other composite caches, draft sidecars and DCP remain unsupported; DSA and DeepSeek native pools also require CP=1.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How L3 storage object keys encode what an object holds. 'rank-suffix' (legacy): keys carry the writer's tp/pp/cp rank, so only a bit-identical topology can reuse the cache. 'unified': keys carry topology-free chunk coordinates. With HiCache, this implies `--hicache-mem-layout` page_unified and `--hicache-io-backend` kernel. For a single dense MHA/MLA pool, the file and mooncake backends store one object per chunk. A page is a cache hit when all its chunks are present. To share these chunks, set the same `--hicache-storage-head-partition` and `--hicache-storage-layer-partition` on all instances so each local shard tiles the shared chunk grid. Ordinary DSA KV + indexer pools (including GLM-5.2) and DeepSeek V4/V4.1 native pools require the file backend. They store complete pages per global owner/source layer and require both partitions to be unset or 1. Pool role, geometry, dtype and encoding define the namespace. DSA keeps its real MLA KV anchor; DeepSeek V4/V4.1 uses a zero-byte KV marker. Readers reassemble their own local layers, allowing cache data reuse across TP and PP splits supported by the model. DSA pooled or compressed index keys are unsupported. V4.1 model execution currently rejects PP&gt;1. Other composite caches, draft sidecars and DCP remain unsupported; DSA and DeepSeek native pools also require CP=1. Direct Mooncake and Mori linkers support unified keys for dense MHA and MLA with PP, attention CP, and DCP sizes of 1 and the layer partition unset. Only Mooncake supports multiple MHA head groups per rank.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`rank-suffix`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>rank-suffix</code>, <code>unified</code></td>
     </tr>
@@ -3174,6 +3240,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`auto`, `cpu`, `cuda`</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-feature-transport`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Transport multimodal features through CPU memory, a bounded CUDA IPC pool, or a bounded CUDA VMM pool. Unset uses `cpu` except for validated multi-node GB200/GB300 MNNVL models (which use `cuda_vmm` when an IMEX channel is available) and Qwen3-VL on large single-node Hopper GPUs with the VLM embedding cache disabled (which auto-selects `cuda_ipc` and defaults `SGLANG_MM_FEATURE_CACHE_MB` to `3072` MiB at `--max-running-requests >= 400`). Select `cuda_ipc` explicitly for single-node GPU transport on other models. GPU transports reserve `SGLANG_MM_FEATURE_CACHE_MB` (default `1024` MiB) on the base GPU, fall back to CPU transport when the pool is full, bound scheduler receive-time GPU copies by staging queued overflow in pinned host memory, and cannot be combined with `--enable-broadcast-mm-inputs-process`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`cpu`, `cuda_ipc`, `cuda_vmm`</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-return-hidden-states`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable returning hidden states with responses.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
@@ -3558,6 +3630,18 @@ This option does not disable required attention or MoE collectives, including ex
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The interval to poll requests in decode server. Can be set to &gt;1 to reduce the overhead of this.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`1`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disaggregation-decode-admission-cap`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On a PD decode server, keep transferred requests in the waiting queue while this many unfinished requests run; never admits past `--max-running-requests`. A smaller decode batch speeds up each decode step, at the cost of a longer TTFT for the held requests. Health checks at the head of the queue and requests resumed after a retraction are never held. <code>0</code> (default) admits as usual. Not supported with pipeline parallelism or with `--disaggregation-decode-host-receive-threshold` below 1.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disaggregation-decode-admission-max-wait-ms`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--disaggregation-decode-admission-cap`, admit the head of the waiting queue anyway once it has waited this many milliseconds. Default: <code>None</code>, a held request waits until the running batch is below the cap.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disaggregation-decode-enable-radix-cache`</td>

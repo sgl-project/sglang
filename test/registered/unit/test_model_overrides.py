@@ -319,6 +319,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "hicache_host_memory_mode",
                     "hicache_size",
                     "shared_experts_tp_size",
+                    "shortest_prefill_age_cap_s",
                 }
             ),
         )
@@ -528,7 +529,7 @@ class TestInkling2DataParallelism(_IsolatedPublish):
         from sglang.test.test_utils import published_topology
 
         config = SimpleNamespace(
-            text_config=SimpleNamespace(hidden_size=64, num_layer_visits=1),
+            text_config=SimpleNamespace(hidden_size=64, num_layer_steps=1),
             vision_config=SimpleNamespace(),
         )
         with (
@@ -2391,6 +2392,38 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestUnlimitedOCRAscendOverrides(CustomTestCase):
+    def test_npu_declarations_pass_publish_gate_without_mutating_inputs(self):
+        from sglang.srt.arg_groups.model_overrides import unlimited_ocr
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(model_path="dummy")
+        hf_config = SimpleNamespace(architectures=["UnlimitedOCRForCausalLM"])
+        for is_npu in (False, True):
+            with (
+                self.subTest(is_npu=is_npu),
+                patch.object(
+                    unlimited_ocr,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_npu=is_npu),
+                ),
+            ):
+                declarations = collect_model_override_declarations(
+                    "UnlimitedOCRForCausalLM", args, hf_config
+                )
+                # Returning a computed graph config here previously rejected
+                # every startup before the model could load its weights.
+                validate_declarations(args, declarations)
+                updates = dict(
+                    field
+                    for _, declaration in declarations
+                    for field in declaration.items()
+                )
+                self.assertEqual(updates, {})
+        self.assertFalse(args.disable_hybrid_swa_memory)
+        self.assertFalse(args.disable_radix_cache)
 
 
 class TestStep5Overrides(CustomTestCase):
