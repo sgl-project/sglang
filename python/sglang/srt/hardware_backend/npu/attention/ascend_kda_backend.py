@@ -9,15 +9,12 @@ from sgl_kernel_npu.operators.attention.kda import (
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
-from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
-    fused_sigmoid_gating_delta_rule_update,
-)
 from sglang.kernels.ops.attention.linear.kda_decode_arch35 import kda_decode_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -100,8 +97,8 @@ class _AscendKDAExtendKernel:
 class _AscendKDADecodeKernel:
     """Ascend 950 state-contiguous KDA decode (``kda_decode_arch35``).
 
-    Covers plain decode only (T=1, committed-state update); verify and the
-    lossless tuple ring stay on the shared recurrent kernel. See
+    Covers plain decode only (committed-state update). Target verify and other
+    modes keep their existing dispatch paths. See
     ``kernels/ops/attention/linear/kda_decode_arch35.py``.
     """
 
@@ -125,16 +122,6 @@ class _AscendKDADecodeKernel:
         lower_bound: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
-        # The shared backend feeds the varlen layout [1, total_tokens, H, K]
-        # (per-sequence offsets live in query_start_loc); the dedicated kernel
-        # takes [num_seqs, T=1, H, K]. The flat memory is identical, so a
-        # plain view adapts — see the kernel module docstring and the
-        # upstream regression test (test_npu_kda_state_contig_decode.py).
-        lead = q.shape[:2]
-        if q.dim() == 4 and q.shape[0] == 1 and q.shape[1] != 1:
-            q = q.reshape(q.shape[1], 1, *q.shape[-2:])
-            k = k.reshape(k.shape[1], 1, *k.shape[-2:])
-            v = v.reshape(v.shape[1], 1, *v.shape[-2:])
         o = kda_decode_arch35(
             q,
             k,
@@ -149,10 +136,6 @@ class _AscendKDADecodeKernel:
             lower_bound=lower_bound,
             **kwargs,
         )
-        # Mirror the caller's leading layout ([1, total_tokens, HV, V]) — the
-        # same shape the shared Triton decode returns for varlen inputs.
-        if tuple(o.shape[:2]) != tuple(lead):
-            o = o.reshape(*lead, o.shape[-2], o.shape[-1])
         return o
 
     def target_verify(self, *args, **kwargs):
@@ -196,9 +179,8 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             )
         )
         self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel()
-        # Arch35 (Ascend 950) plain decode takes the dedicated
-        # state-contiguous kernel; the shared Triton kernel keeps serving
-        # verify, other SoCs, and any fallback shape.
+        # Arch35 (Ascend 950) plain decode uses the dedicated state-contiguous
+        # kernel; target verify is selected separately by the dispatcher.
         if is_npu_arch35():
             self.kernel_dispatcher.decode_kernel = _AscendKDADecodeKernel()
 

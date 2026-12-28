@@ -143,6 +143,7 @@ for _mod, _fn in (
     ("linear.seg_la", "seg_la_fwd"),
     ("linear.lightning_attn", "lightning_attention"),
     ("linear.lightning_attn", "linear_decode_forward_triton"),
+    ("linear.kda_decode_arch35", "kda_decode_arch35"),
     ("minimax_sparse.decode.flash_with_topk_idx", "flash_decode_with_topk_idx"),
     ("minimax_sparse.prefill.flash_with_topk_idx", "flash_prefill_with_topk_index"),
     # DeepSeek DSA

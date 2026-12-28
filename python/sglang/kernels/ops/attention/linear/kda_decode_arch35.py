@@ -17,10 +17,9 @@ instead of threading NPU branches through the shared
   program count does not hurt latency.
 
 K-axis reductions flip axis 0 -> axis 1 relative to the shared kernel, so
-outputs are ~1 ulp fp32 from the default orientation, not bit-exact. The
-MTP verify path stays on the shared kernel untouched (its decode branch
-is excluded by ``not target_verify`` there, and this kernel is never
-selected for verify).
+outputs are ~1 ulp fp32 from the default orientation, not bit-exact. Target
+verify remains on its existing path; this decode-only kernel is never selected
+for verify.
 
 Numerics mirror the shared kernel's plain decode path: sigmoid gating
 ``g = -exp(A_log) * softplus(a + dt_bias)`` (or the safe gate
@@ -194,15 +193,25 @@ def kda_decode_arch35(
 ) -> torch.Tensor:
     """Ascend 950 state-contiguous KDA decode (one token per sequence).
 
-    Mirrors ``TritonKDAKernel.decode``'s contract for the arguments the
-    shared backend passes; the remaining ``**kwargs`` (verify-only ones)
-    are accepted and ignored because this kernel is only selected for
-    plain decode.
+    Accepts either the standard varlen ``[1, total_tokens, ...]`` layout or
+    the equivalent ``[num_sequences, 1, ...]`` layout. The latter is retained
+    for direct callers; the SGLang backend normally passes the former.
+    The remaining ``**kwargs`` (verify-only ones) are accepted and ignored
+    because this kernel is only selected for plain decode.
     """
     B, T, H, K = k.shape
     V = v.shape[-1]
     HV = v.shape[2]
-    assert T == 1, "arch35 KDA decode requires one token per sequence (T=1)"
+    if B != 1 and T != 1:
+        raise ValueError(
+            "arch35 KDA decode expects [1, total_tokens, ...] or "
+            "[num_sequences, 1, ...] input"
+        )
+
+    # In varlen layout dim 1 is the token dimension. In the direct packed
+    # layout dim 0 is the token dimension because dim 1 is always size one.
+    def token_stride(x: torch.Tensor) -> int:
+        return x.stride(1) if x.shape[0] == 1 else x.stride(0)
 
     # BV floor: below n ~ 16 the halved program count hurts latency, so the
     # tile stays at the narrow default. V < 64 caps at its power of two.
@@ -232,16 +241,11 @@ def kda_decode_arch35(
         K**-0.5,
         lower_bound if lower_bound is not None else 0.0,
         B * T,
-        a.stride(1) if a.ndim == 4 else a.stride(-2),
-        # T==1 is asserted, so tokens always live on dim 0. A varlen caller
-        # may hand us a [total, 1, H, K] view of a split qkv buffer: PyTorch
-        # then gives the size-1 dim a contiguous-like stride (H*K), NOT the
-        # token stride (the full q_dim+k_dim+v_dim pitch). stride()[1] would
-        # silently read wrong rows for every sequence but the first.
-        q.stride(0),
-        k.stride(0),
-        v.stride(0),
-        b.stride()[-2],
+        token_stride(a),
+        token_stride(q),
+        token_stride(k),
+        token_stride(v),
+        token_stride(b),
         ssm_states.stride(0),
         H=H,
         HV=HV,
