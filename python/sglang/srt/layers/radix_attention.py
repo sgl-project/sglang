@@ -205,21 +205,13 @@ class RadixAttention(nn.Module):
         **kwargs,
     ):
         if positions is not None:
-            # Deferred: the fused-store module imports quantization, which imports this one.
+            # Deferred: fused_set_kv_buffer and cp.utils transitively import quantization -> radix_attention.
             from sglang.srt.layers.attention.fused_set_kv_buffer import (
                 create_fused_set_kv_buffer_arg,
                 enable_fused_set_kv_buffer,
             )
+            from sglang.srt.layers.cp.utils import is_cp_active
 
-            can_fuse_kv = (
-                self.allow_fused_kv_store
-                and save_kv_cache
-                and self.k_scale is None
-                and self.v_scale is None
-                and self.rotary_emb.can_fuse_kv_store(self.head_dim)
-                and enable_fused_set_kv_buffer(forward_batch)
-                and get_fused_op_backend() is None
-            )
             if self.q_norm is not None and self.k_norm is not None:
                 from sglang.kernels.ops.attention.qknorm_rope_store import (
                     apply_qknorm_rope_inplace,
@@ -241,13 +233,31 @@ class RadixAttention(nn.Module):
                     q_3d = q.view(batch_size, -1, self.head_dim)
                     k_3d = k.view(batch_size, -1, self.head_dim)
                     kv_dim = k_3d.shape[1] * self.head_dim
-                    fused_arg = None
-                    if (
-                        can_fuse_kv
+                    backend = get_attn_backend()
+                    resolve = getattr(backend, "resolve", None)
+                    if resolve is not None:
+                        backend = resolve(forward_batch.forward_mode)
+                    can_fuse_store = (
+                        self.allow_fused_kv_store
+                        and save_kv_cache
                         and self.rope_output_dtype is None
                         and v is not None
                         and forward_batch.out_cache_loc is not None
+                        and not getattr(backend, "fa_skip_kv_cache", False)
+                        and getattr(backend, "_kv_shard_pool", None) is None
+                        and self.rotary_emb.can_fuse_kv_store(self.head_dim)
+                    )
+                    cp_active = is_cp_active(forward_batch) if can_fuse_store else False
+                    fused_arg = None
+                    if (
+                        can_fuse_store
+                        and not cp_active
+                        and self.k_scale is None
+                        and self.v_scale is None
                         and self.qk_head_dim == self.head_dim == self.v_head_dim
+                        and enable_fused_set_kv_buffer(
+                            forward_batch, cp_active=cp_active
+                        )
                     ):
                         cand = create_fused_set_kv_buffer_arg(v, self, forward_batch)
                         if (
@@ -277,13 +287,9 @@ class RadixAttention(nn.Module):
                     else:
                         fp8_target = None
                         if (
-                            self.allow_fused_kv_store
-                            and save_kv_cache
-                            and self.rope_output_dtype is None
-                            and v is not None
-                            and forward_batch.out_cache_loc is not None
+                            can_fuse_store
+                            and not cp_active
                             and forward_batch.dcp_kv_mask is None
-                            and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                             and not (
                                 forward_batch.forward_mode.is_extend()
                                 and (
@@ -302,14 +308,13 @@ class RadixAttention(nn.Module):
                                 )
                             )
                         ):
-                            backend = get_attn_backend()
-                            resolve = getattr(backend, "resolve", None)
-                            if resolve is not None:
-                                backend = resolve(forward_batch.forward_mode)
                             get_target = getattr(backend, "fused_kv_write_target", None)
                             if get_target is not None:
                                 fp8_target = get_target(
-                                    self, forward_batch, allow_extend=True
+                                    self,
+                                    forward_batch,
+                                    allow_extend=True,
+                                    cp_active=cp_active,
                                 )
                         if fp8_target is not None:
                             q = apply_qknorm_rope_with_fp8_kvcache(
@@ -356,19 +361,18 @@ class RadixAttention(nn.Module):
                             self.q_norm, self.k_norm
                         ),
                     )
-                    if can_fuse_kv:
-                        q, k = self.rotary_emb(
-                            positions,
-                            q,
-                            k,
-                            fused_set_kv_buffer_arg=create_fused_set_kv_buffer_arg(
-                                v, self, forward_batch
-                            ),
-                        )
-                        save_kv_cache = False
-                    else:
-                        q, k = self.rotary_emb(positions, q, k)
-            elif can_fuse_kv:
+                    # Leave KV store to the backend: torch.compile switches RoPE to
+                    # forward_native, which rejects fused_set_kv_buffer_arg.
+                    q, k = self.rotary_emb(positions, q, k)
+            elif (
+                self.allow_fused_kv_store
+                and save_kv_cache
+                and self.k_scale is None
+                and self.v_scale is None
+                and self.rotary_emb.can_fuse_kv_store(self.head_dim)
+                and enable_fused_set_kv_buffer(forward_batch)
+                and get_fused_op_backend() is None
+            ):
                 q, k = self.rotary_emb(
                     positions,
                     q,

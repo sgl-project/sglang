@@ -1622,6 +1622,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         forward_batch: ForwardBatch,
         *,
         allow_extend: bool = False,
+        cp_active: Optional[bool] = None,
     ) -> Optional[FusedKVWriteTarget]:
         mode = forward_batch.forward_mode
         if not (
@@ -1630,14 +1631,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             or (allow_extend and mode.is_extend())
         ):
             return None
+        # Reject non-FP8 layers before scanning extend lengths in is_cp_active().
         # A fused writer stores every token at its global slot; DCP stores only
         # this rank's tokens, at slot // dcp_size (see the store path).
         if (
-            self.dcp_size > 1
-            or is_cp_active(forward_batch)
-            or forward_batch.out_cache_loc is None
-            or self.is_nvfp4_kvcache
+            self.is_nvfp4_kvcache
             or self._layer_kv_dtype(layer) != torch.float8_e4m3fn
+            or self.dcp_size > 1
+            or forward_batch.out_cache_loc is None
+            or (is_cp_active(forward_batch) if cp_active is None else cp_active)
         ):
             return None
         kv_dim = layer.tp_k_head_num * layer.head_dim
