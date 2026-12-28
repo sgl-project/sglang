@@ -404,7 +404,12 @@ class TestGlm45Detector(CustomTestCase):
             "<tool_call>write<arg_key>text</arg_key>"
             "<arg_value>x<think>y</think>z</arg_value></tool_call>"
         )
-        for detector in (Glm45Detector, Ling3Detector):
+        for detector in (
+            Glm45Detector,
+            Ling3Detector,
+            Qwen3Detector,
+            Nemotron3Detector,
+        ):
             with self.subTest(detector=detector):
                 result = detector().detect_and_parse("answer" + call)
                 self.assertEqual(result.normal_text, "answer" + call)
@@ -466,7 +471,7 @@ class TestGlm45Detector(CustomTestCase):
             "<tool_call>write<arg_key>text</arg_key>"
             "<arg_value>x<think>y</think>z</arg_value></tool_call>"
         )
-        for cls in (Glm45Detector, Ling3Detector):
+        for cls in (Glm45Detector, Ling3Detector, Qwen3Detector, Nemotron3Detector):
             for prefix in ("plan</think>", "plan", ""):
                 for chunks in (
                     [prefix + call],

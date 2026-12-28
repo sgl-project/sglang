@@ -607,7 +607,35 @@ class Step5Detector(BaseReasoningFormatDetector):
         return super()._parse_streaming_increment_impl(new_text)
 
 
-class Qwen3Detector(BaseReasoningFormatDetector):
+class _ThinkToolCallDetector(BaseReasoningFormatDetector):
+    """In these formats a tool call ends thinking for the rest of this turn."""
+
+    _tool_start_tail = ""
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        # A first opener after the tool boundary belongs to the call. It
+        # cannot retroactively turn the answer before the call into reasoning.
+        if not self._in_reasoning:
+            opener = text.find(self.think_start_token)
+            if opener > 0 and 0 <= self._find_tool_start(text) < opener:
+                return StreamingParseResult(normal_text=text)
+        return super()._detect_and_parse_impl(text)
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        # A template-opened block has no generated <think>. Once the call
+        # starts, a literal opener in an argument must stay in the call.
+        if self.tool_start_token and not self.stripped_think_start:
+            # The base buffer can already have emitted a partial tool marker
+            # alongside the end of reasoning. Keep a bounded lookbehind.
+            pending = self._tool_start_tail + new_text
+            self._tool_start_tail = pending[1 - len(self.tool_start_token) :]
+            tool = self._find_tool_start(pending)
+            if tool != -1 and self.think_start_token not in pending[:tool]:
+                self.stripped_think_start = True
+        return super()._parse_streaming_increment_impl(new_text)
+
+
+class Qwen3Detector(_ThinkToolCallDetector):
     """
     Detector for Qwen3 models (e.g., Qwen/Qwen3-235B-A22B).
     Assumes reasoning format:
@@ -1218,7 +1246,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         return emit
 
 
-class Glm45Detector(BaseReasoningFormatDetector):
+class Glm45Detector(_ThinkToolCallDetector):
     """
     Detector for GLM-4.5 models.
     Assumes reasoning format:
@@ -1230,15 +1258,6 @@ class Glm45Detector(BaseReasoningFormatDetector):
         stream_reasoning (bool): If False, accumulates reasoning content until the end tag.
             If True, streams reasoning content as it arrives.
     """
-
-    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
-        # A first opener after the tool boundary belongs to the call. It
-        # cannot retroactively turn the answer before the call into reasoning.
-        if not self._in_reasoning:
-            opener = text.find(self.think_start_token)
-            if opener > 0 and 0 <= self._find_tool_start(text) < opener:
-                return StreamingParseResult(normal_text=text)
-        return super()._detect_and_parse_impl(text)
 
     def __init__(
         self,
@@ -1269,20 +1288,6 @@ class Glm45Detector(BaseReasoningFormatDetector):
             continue_final_message=continue_final_message,
             previous_content=previous_content,
         )
-        self._tool_start_tail = ""
-
-    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
-        # A template-opened block has no generated <think>. Once the call
-        # starts, a literal opener in an argument must stay in the call.
-        if self.tool_start_token and not self.stripped_think_start:
-            # The base buffer can already have emitted a partial tool marker
-            # alongside the end of reasoning. Keep a bounded lookbehind.
-            pending = self._tool_start_tail + new_text
-            self._tool_start_tail = pending[1 - len(self.tool_start_token) :]
-            tool = self._find_tool_start(pending)
-            if tool != -1 and self.think_start_token not in pending[:tool]:
-                self.stripped_think_start = True
-        return super()._parse_streaming_increment_impl(new_text)
 
 
 class Ling3Detector(Glm45Detector):
@@ -1434,7 +1439,7 @@ class MiniMaxAppendThinkDetector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=self.think_start_token + text)
 
 
-class Nemotron3Detector(BaseReasoningFormatDetector):
+class Nemotron3Detector(_ThinkToolCallDetector):
     """
     Detector for Nemotron3 model.
     Uses the same reasoning format as DeepSeek-R1: (<think>)*(.*)</think>
