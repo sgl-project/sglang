@@ -2198,6 +2198,50 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     "flashinfer_batch_invariant",
                     quant_name,
                 )
+            # 128x128 block FP8 whose TP shard splits 128-wide blocks (e.g.
+            # moe_intermediate_size=1536 at tp_size=8 -> shard=192) stays on
+            # Triton under auto, while 128-aligned tp_size=4 (shard=384) uses BI.
+            blk_fp8_1536 = {
+                **moe_extra,
+                "moe_intermediate_size": 1536,
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
+            }
+            tp4_aligned = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=4,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(tp4_aligned, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+            tp8_unaligned = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=8,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(tp8_unaligned, "moe_runner_backend"), "triton"
+            )
+            glm4_tp8_unaligned = self._construct(
+                "Glm4MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=8,
+                enable_deterministic_inference=True,
+            )
+            self.assertNotEqual(
+                self._resolved(glm4_tp8_unaligned, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+
             # Per-tensor static FP8 and modelopt_fp8 resolve auto -> triton, and
             # accept explicit flashinfer_batch_invariant.
             pt_fp8_extra = {

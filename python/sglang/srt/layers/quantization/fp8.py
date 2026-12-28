@@ -1876,7 +1876,14 @@ def _tp_refined_moe_block_sizes(
         return None
     w13_block_n = math.gcd(block_n, shard)
     w2_block_k = math.gcd(block_k, shard)
-    if runner_backend.is_triton():
+    from sglang.srt.layers.moe.utils import is_moe_runner_backend_explicit
+
+    if runner_backend.is_triton() or (
+        runner_backend.is_flashinfer_batch_invariant()
+        and not is_moe_runner_backend_explicit(
+            MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+        )
+    ):
         # Block sizes are runtime arguments; FP8 MMA needs K >= 32.
         if w2_block_k < 32:
             return None
@@ -3591,7 +3598,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         if self._bi_state is not None:
             self._bi_state.prepare_after_loading(layer, self.moe_runner_config)
-            if "dispatcher" in layer._modules and layer.dispatcher is not None:
+            if "dispatcher" in layer.__dict__ and layer.dispatcher is not None:
                 layer.dispatcher.set_quant_config({})
             return
 

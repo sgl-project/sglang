@@ -205,7 +205,20 @@ On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.4 or later, deterministic infe
 
 ## Batch-invariant MoE
 
-On SM100 / SM103 / SM107 GPUs, deterministic inference with `--moe-runner-backend auto` (with `--moe-a2a-backend none` and `--ep-size 1`) automatically runs BF16 (FlashInfer 0.7.7+), DeepSeek 128x128 block FP8, MXFP8, and ModelOpt NVFP4 (FlashInfer 0.7.8+) MoE layers on FlashInfer's batch-invariant unified `MoELayer`. Static per-tensor FP8 (`fp8` / `modelopt_fp8`, which stays on the faster pinned Triton MoE runner under `auto`) and MXFP4 (`--flashinfer-mxfp4-moe-precision default|fp8|fp4` for MXFP4 x MXFP8 and MXFP4 x MXFP4, including fused compressed-tensors MXFP4 checkpoints such as Kimi-K3) also run on FlashInfer's batch-invariant `MoELayer` when `--moe-runner-backend flashinfer_batch_invariant` is passed explicitly. On NVFP4 layers, GEMM1 inputs are quantized per token rather than with static `w13_input_scale` (`static` vs `per_token` applies to the intermediate activation, and `W4A16_NVFP4` checkpoints use per-token intermediate quantization), so numerical outputs differ slightly from non-batch-invariant NVFP4 runners. Shared-expert fusion is turned off automatically for this runner. `--rl-on-policy-target` keeps `auto` on the Triton MoE runner so rollout numerics continue to match Triton-based trainers unless `--moe-runner-backend flashinfer_batch_invariant` is passed explicitly. Layers outside the class's contract raise at startup when `--moe-runner-backend flashinfer_batch_invariant` is passed explicitly or when CUDA has no other batch-invariant runner for that format (MXFP8, NVFP4, or dynamic per-tensor FP8), and fall back to Triton otherwise. Set `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` (or `--moe-runner-backend triton`) to keep the Triton MoE runner.
+On SM100 / SM103 / SM107 GPUs (with `--moe-a2a-backend none` and `--ep-size 1`), deterministic inference supports FlashInfer's batch-invariant unified `MoELayer` (`--moe-runner-backend auto` or `flashinfer_batch_invariant`):
+
+| MoE format | `--moe-runner-backend auto` | Min FlashInfer | Unsupported layer under `auto` |
+| --- | --- | --- | --- |
+| Unquantized BF16 | `flashinfer_batch_invariant` | `0.7.7` | Falls back to Triton |
+| `128x128` block FP8 | `flashinfer_batch_invariant` (when TP shard is 128-aligned; Triton otherwise) | `0.7.8` | Falls back to Triton |
+| `MXFP8` | `flashinfer_batch_invariant` | `0.7.8` | Raises at startup (no other BI CUDA runner) |
+| ModelOpt `NVFP4` | `flashinfer_batch_invariant` | `0.7.8` | Raises at startup (no other BI CUDA runner) |
+| Static per-tensor FP8 (`fp8` / `modelopt_fp8`) | Stays on Triton (explicit opt-in via `flashinfer_batch_invariant`) | `0.7.8` | Falls back to Triton |
+| `MXFP4` (`--flashinfer-mxfp4-moe-precision default\|fp8\|fp4`, including Kimi-K3) | Keeps configured runner (explicit opt-in via `flashinfer_batch_invariant`) | `0.7.8` | N/A (explicit raises at startup) |
+
+- **NVFP4 numerics**: GEMM1 inputs are quantized per token rather than with static `w13_input_scale` (`static` vs `per_token` applies to the intermediate activation, and `W4A16_NVFP4` checkpoints use per-token intermediate quantization), so outputs differ slightly from non-batch-invariant NVFP4 runners.
+- **Shared experts & RL**: Shared-expert fusion is disabled automatically when `flashinfer_batch_invariant` is active. `--rl-on-policy-target` keeps `auto` on the Triton MoE runner unless `--moe-runner-backend flashinfer_batch_invariant` is passed explicitly.
+- **Opt-out**: Set `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` (or `--moe-runner-backend triton`) to keep the Triton MoE runner; unsupported layers always raise at startup when `--moe-runner-backend flashinfer_batch_invariant` is passed explicitly, or for dynamic per-tensor FP8 where Triton is not batch-invariant.
 
 ## Quantization
 

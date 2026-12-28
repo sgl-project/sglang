@@ -961,10 +961,23 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
             for bi_m in SUPPORTED_BI_MOE_MODES:
                 _check_static_shape(bi_m, arch, e, topk, hidden, inter, True)
 
+        from sglang.srt.layers.quantization.fp8 import _tp_refined_moe_block_sizes
+
         with get_flags().moe.override(
             runner_backend=MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT,
             runner_backend_explicit=False,
         ):
+            self.assertEqual(
+                _tp_refined_moe_block_sizes(
+                    weight_block_size=[128, 128],
+                    intermediate_size_per_partition=192,
+                    moe_tp_size=8,
+                    hidden_size=2048,
+                    runner_backend=MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT,
+                    activation="silu",
+                ),
+                ([64, 128], [128, 64]),
+            )
             with self.assertRaisesRegex(
                 ValueError, "no other batch-invariant MoE runner"
             ):

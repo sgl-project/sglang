@@ -1579,6 +1579,34 @@ _AUTO_BI_MOE_QUANTIZATIONS: tuple[Optional[str], ...] = (
 )
 
 
+def _block_fp8_tp_shard_aligned(
+    view: Any, model_config: Any, block_size: list[int] | tuple[int, int]
+) -> bool:
+    from sglang.srt.runtime_context import moe_tp_size_of
+
+    block_n, block_k = int(block_size[0]), int(block_size[1])
+    moe_tp = max(1, int(moe_tp_size_of(view)))
+    cfg_vars = vars(model_config.hf_text_config)
+    moe_inter = None
+    for key in ("moe_intermediate_size", "ffn_dim", "intermediate_size"):
+        val = cfg_vars.get(key)
+        if val is not None:
+            moe_inter = val
+            break
+    if moe_inter is None:
+        return True
+    inter_list = moe_inter if isinstance(moe_inter, (list, tuple)) else (moe_inter,)
+    for inter in inter_list:
+        if not isinstance(inter, int) or inter <= 0:
+            continue
+        if inter % moe_tp != 0:
+            return False
+        shard = inter // moe_tp
+        if shard % block_n != 0 or (moe_tp > 1 and shard % block_k != 0):
+            return False
+    return True
+
+
 def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
     import torch
 
@@ -1605,12 +1633,16 @@ def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
         qcfg = model_config.hf_quant_config
         wbs = qcfg.get("weight_block_size")
         is_mxfp8_ckpt = bool(qcfg.get("use_mxfp8")) or qcfg.get("scale_fmt") == "ue8m0"
-        if wbs not in ([128, 128], (128, 128)) and not is_mxfp8_ckpt:
+        if is_mxfp8_ckpt:
+            return True
+        if wbs not in ([128, 128], (128, 128)):
+            return False
+        if not _block_fp8_tp_shard_aligned(view, model_config, wbs):
             return False
     return True
 
 
-def _is_static_per_tensor_fp8_moe_model(view: Any) -> bool:
+def _needs_triton_det_fp8_fallback(view: Any) -> bool:
     from sglang.srt.arg_groups.lora_hook import _has_routed_experts
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
@@ -1629,13 +1661,16 @@ def _is_static_per_tensor_fp8_moe_model(view: Any) -> bool:
     if effective_quant == "modelopt_fp8":
         return True
     qcfg = mc.hf_quant_config
-    return (
-        qcfg.get("quant_method") == "fp8"
-        and qcfg.get("weight_block_size") is None
-        and not qcfg.get("use_mxfp8")
-        and qcfg.get("scale_fmt") != "ue8m0"
-        and qcfg.get("activation_scheme") == "static"
-    )
+    if qcfg.get("quant_method") != "fp8":
+        return False
+    if qcfg.get("use_mxfp8") or qcfg.get("scale_fmt") == "ue8m0":
+        return False
+    wbs = qcfg.get("weight_block_size")
+    if wbs is None:
+        return qcfg.get("activation_scheme") == "static"
+    if wbs in ([128, 128], (128, 128)):
+        return not _block_fp8_tp_shard_aligned(view, mc, wbs)
+    return False
 
 
 @register_post_process
@@ -1679,7 +1714,7 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
         return {"moe_runner_backend": "flashinfer_batch_invariant"}
 
     if view.moe_runner_backend == "flashinfer_trtllm" and (
-        effective_quant is None or _is_static_per_tensor_fp8_moe_model(view)
+        effective_quant is None or _needs_triton_det_fp8_fallback(view)
     ):
         logger.warning(
             "MoE runner backend is set to triton for %s MoE because "
