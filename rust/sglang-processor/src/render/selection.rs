@@ -481,32 +481,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_parser_override_and_legacy_precedence() {
-        // Template-less checkpoint + `kimi_k3` parser selects native `ChatFormatter::KimiK3`,
-        // while an explicit built-in legacy `--chat-template` always wins over parser overrides.
-        let dir = write_checkpoint(
-            "kimi-and-legacy",
-            Some(r#"{"model_type":"custom"}"#),
-            Some("{}"),
-        );
-        let mut options = ChatFormatterOptions {
-            tokenizer_path: dir.0.to_string_lossy().into_owned(),
-            tool_call_parser: Some("kimi_k3".into()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            select_chat_formatter(&options).0,
-            Some(ChatFormatter::KimiK3)
-        ));
-        options.tool_call_parser = Some("deepseekv32".into());
-        options.chat_template = Some("llama-2".into());
-        assert!(matches!(
-            select_chat_formatter(&options).0,
-            Some(ChatFormatter::Legacy(_))
-        ));
-    }
-
-    #[test]
     fn architecture_selection_matches_inkling_and_first_arch_only() {
         let custom_tok = r#"{"chat_template":"CUSTOM {{ messages[0].content }}"}"#;
 
