@@ -309,11 +309,10 @@ class TestReceiverControlMessages(CustomTestCase):
             return self.mori_legacy.parse_register(frames[1:])
 
     def test_a_refused_registration_tells_every_waiting_prefill(self):
-        """The prefill is already waiting on the room, so the decode aborts
-        while it still holds the endpoints. The cached route answer carried the
-        refused version, and every room of the batch is bound to the address
-        while each is refused, so the room that clears last is the one that
-        drops it."""
+        """A prefill that has bound the room is told while the decode still
+        holds the endpoints. The cached route answer carried the refused
+        version, and every room of the batch is bound to the address while each
+        is refused, so the last of them to clear is the one that drops it."""
         receiver, sent = self._make_receiver("mooncake")
         mgr = receiver.kv_mgr
         mgr.prefill_info_table["prefill:8998"] = object()
@@ -339,6 +338,9 @@ class TestReceiverControlMessages(CustomTestCase):
         # of them clears, so both refusals see a sibling still bound.
         self.assertFalse(sibling._register_kv_args())
         self.assertIn("prefill:8998", mgr.prefill_info_table)
+        # A request that binds the address after the refusal does not hold the
+        # refused answer: under steady traffic it would never be dropped.
+        CommonKVReceiver(mgr, "prefill:8998", 19)
         receiver.clear()
         self.assertIn("prefill:8998", mgr.prefill_info_table)
 

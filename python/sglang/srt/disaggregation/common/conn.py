@@ -392,9 +392,9 @@ class CommonKVManager(BaseKVManager):
     # Room -> perf_counter() when its transfer finished (Success with no staging
     # chunk outstanding); None when this manager does not time its transfers.
     _success_times: Optional[Dict[int, float]] = None
-    # Bootstrap addresses whose cached /route answer named a version this decode
-    # refused; the last room bound to one drops the entry. Created on first use.
-    _refused_route_addrs: Optional[Set[str]] = None
+    # Bootstrap address -> the rooms refused against its cached /route answer;
+    # the last of them to clear drops the entry. Created on first use.
+    _refused_route_rooms: Optional[Dict[str, Set[int]]] = None
 
     transfer_backend: Optional[str] = None
     kv_layout: Optional[str] = None
@@ -4078,15 +4078,18 @@ class CommonKVReceiver(BaseKVReceiver):
         reason = self.kv_mgr.registration_unsupported_reason(self.wire_version)
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
-            # The prefill is already waiting on this room and never hears from
-            # it otherwise, so it would sit in bootstrap until its timeout.
+            # Tell a prefill that has already bound the room, which otherwise
+            # waits out its bootstrap timeout. One that binds it later ignores
+            # the abort under `early` and waits anyway; only it can fix that.
             self.ensure_abort_notified()
             # Dropping the refused /route answer here would fail the siblings
-            # of this batch in init(), which are all still bound to the
-            # address, so the room that clears last is the one that drops it.
-            if self.kv_mgr._refused_route_addrs is None:
-                self.kv_mgr._refused_route_addrs = set()
-            self.kv_mgr._refused_route_addrs.add(self.bootstrap_addr)
+            # of this batch in init(), so _clear() drops it once every room
+            # refused against it has left; a later arrival does not hold it.
+            if self.kv_mgr._refused_route_rooms is None:
+                self.kv_mgr._refused_route_rooms = {}
+            self.kv_mgr._refused_route_rooms.setdefault(self.bootstrap_addr, set()).add(
+                self.bootstrap_room
+            )
             self.conclude_state = KVPoll.Failed
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             return False
@@ -4237,17 +4240,16 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )
-        # The refused route outlives the room that refused it; the last room to
-        # leave the address is the one that can drop it without failing a
-        # sibling still in init().
-        refused = self.kv_mgr._refused_route_addrs
-        if (
-            refused
-            and self.bootstrap_addr in refused
-            and not self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr]
-        ):
-            refused.discard(self.bootstrap_addr)
-            self.kv_mgr.prefill_info_table.pop(self.bootstrap_addr, None)
+        # The refused route outlives the room that refused it. Only its own
+        # cohort decides when it goes: a request that binds the address later
+        # would otherwise keep the refused version cached under steady traffic.
+        refused = self.kv_mgr._refused_route_rooms
+        cohort = refused.get(self.bootstrap_addr) if refused else None
+        if cohort is not None:
+            cohort.discard(self.bootstrap_room)
+            if not cohort:
+                refused.pop(self.bootstrap_addr, None)
+                self.kv_mgr.prefill_info_table.pop(self.bootstrap_addr, None)
         self._sent_metadata = None  # the KV indices: the room is not bound again
         if self.kv_mgr.defer_decode_allocation:
             self._owns_bootstrap_room = False

@@ -307,16 +307,19 @@ class TestGatherOrdering(CustomTestCase):
     caller already ordered it, as the PD transfer worker does by synchronizing
     TransferKVChunk.wait_event before it reads the source KV."""
 
-    def _gather_stream(self, **kwargs) -> Mock:
+    def _waited_streams(self, **kwargs) -> list:
         pack = torch.zeros(64, dtype=torch.uint8)
-        gather_stream = Mock()
+        waited = []
+        gather_stream = SimpleNamespace(
+            wait_stream=waited.append, synchronize=lambda: None
+        )
         buf = SimpleNamespace(
             buffer=pack,
             fits=lambda n: n <= pack.numel(),
             get_ptr=lambda: 0x1000,
             get_size=lambda: pack.numel(),
             get_gather_stream=lambda: gather_stream,
-            producer_stream=lambda: Mock(),
+            producer_stream=lambda: "producer",
         )
         with (
             patch(
@@ -332,13 +335,13 @@ class TestGatherOrdering(CustomTestCase):
                 token_item_lens=[8],
                 **kwargs,
             )
-        return gather_stream
+        return waited
 
     def test_the_gather_waits_on_the_producer_by_default(self):
-        self._gather_stream().wait_stream.assert_called_once()
+        self.assertEqual(self._waited_streams(), ["producer"])
 
     def test_a_src_ready_caller_skips_the_wait(self):
-        self._gather_stream(src_ready=True).wait_stream.assert_not_called()
+        self.assertEqual(self._waited_streams(src_ready=True), [])
 
 
 class TestGatherStreamPriority(CustomTestCase):
