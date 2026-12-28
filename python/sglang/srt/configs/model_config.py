@@ -1101,6 +1101,24 @@ class ModelConfig:
             if self.is_fp4_experts:
                 logger.info("Detected HYV4 MXFP4 routed experts (expert_dtype).")
 
+        def probe_dsv4_expert_layout():
+            self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
+            if (
+                not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
+                or envs.SGLANG_DSV4_FP4_DEQUANT.is_set()
+            ):
+                from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
+
+                detected = try_detect_fp4_experts(self.model_path)
+                if detected is not None:
+                    self.is_fp4_experts = detected
+                    logger.info(
+                        "Auto-detected DSV4 routed-expert layout: is_fp4_experts=%s",
+                        self.is_fp4_experts,
+                    )
+            if envs.SGLANG_DSV4_FP4_DEQUANT.get():
+                envs.SGLANG_DSV4_FP4_DEQUANT.set(self.is_fp4_experts is not None)
+
         infer_dsv4_layout = (
             is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None
         )
@@ -1255,22 +1273,7 @@ class ModelConfig:
             expert_dtype == "int8"
             or (not expert_dtype and self.quantization == "w8a8_int8")
         ):
-            self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
-            if (
-                not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
-                or envs.SGLANG_DSV4_FP4_DEQUANT.is_set()
-            ):
-                from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
-
-                detected = try_detect_fp4_experts(self.model_path)
-                if detected is not None:
-                    self.is_fp4_experts = detected
-                    logger.info(
-                        "Auto-detected DSV4 routed-expert layout: is_fp4_experts=%s",
-                        self.is_fp4_experts,
-                    )
-            if envs.SGLANG_DSV4_FP4_DEQUANT.get():
-                envs.SGLANG_DSV4_FP4_DEQUANT.set(self.is_fp4_experts is not None)
+            probe_dsv4_expert_layout()
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(

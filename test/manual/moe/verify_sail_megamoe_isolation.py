@@ -535,9 +535,15 @@ class ExpandSharedHelpers(ast.NodeTransformer):
                     )
                     assert not probe.orelse
                     gate.test = stmt.value
-                    gate.body[:0] = probe.body
+                    helper = node.body[i - 1]
+                    assert helper.name == "probe_dsv4_expert_layout"
+                    assert not helper.decorator_list and not ast.unparse(helper.args)
+                    assert [ast.unparse(n) for n in probe.body] == [
+                        "probe_dsv4_expert_layout()"
+                    ]
+                    gate.body[:0] = helper.body
                     del node.body[pos + 1 : pos + 3]
-                    del node.body[i]
+                    del node.body[i - 1 : i + 1]
                     break
                 if (
                     isinstance(stmt, ast.If)

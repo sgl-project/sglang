@@ -2049,7 +2049,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             events.append("resolve")
             config.quantization = quant
 
-        def probe(path):
+        def probe(path, weights_path=None):
             events.append("probe")
             return True
 
