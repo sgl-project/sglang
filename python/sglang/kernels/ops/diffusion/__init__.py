@@ -187,6 +187,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_residual_gate_add2_cuda": "modulate.residual_gate_add2_jit",
     "residual_gate_add2": "modulate.residual_gate_add2_jit",
     "residual_gate_add2_cuda": "modulate.residual_gate_add2_jit",
+    "residual_ada_rmsnorm": "norm.residual_ada_rmsnorm_jit",
+    "build_residual_ada_rmsnorm": "norm.residual_ada_rmsnorm_jit",
     "fuse_layernorm_scale_shift_gate_select01_kernel": "modulate.scale_shift_triton",
     "fuse_residual_layernorm_scale_shift_gate_select01_kernel": "modulate.scale_shift_triton",
     "fuse_scale_shift_kernel": "modulate.scale_shift_triton",
@@ -519,6 +521,7 @@ _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
 _register("residual_gate_add", KernelBackend.KDA)
 _register("residual_gate_add2", KernelBackend.JIT)
+_register("residual_ada_rmsnorm", KernelBackend.JIT)
 for _op, _symbol in (
     ("flux3_fp8_linear", "flux3_clustered_fp8_linear"),
     ("flux3_fp8_linear_swiglu", "flux3_fused_mlp_up"),

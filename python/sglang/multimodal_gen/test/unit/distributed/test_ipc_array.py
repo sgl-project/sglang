@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import errno
+import os
+import pickle
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,6 +20,11 @@ from sglang.multimodal_gen.runtime.ipc.array import (
     is_local_endpoint,
     materialize_file_refs,
     spill_large_arrays_to_file_refs,
+)
+from sglang.multimodal_gen.runtime.ipc.shared_frames import (
+    FrameWriter,
+    frame_digest,
+    frames_attached,
 )
 
 
@@ -215,3 +223,48 @@ def test_request_directory_failure_and_remote_endpoint_stay_inline(
     for endpoint in ("ipc://test", "tcp://10.0.0.2:30000"):
         with array_ipc_request(endpoint) as identity:
             assert identity is None
+
+
+def test_shared_frames_outlive_their_owner_but_not_their_descriptor():
+    """A receiver keeps valid pixels after release and never maps a reused fd."""
+    pixels = np.arange(72, dtype=np.uint8).reshape(4, 6, 3)
+    source = [pixels + value for value in (1, 2)]
+    writer = FrameWriter()
+    owned = writer.write([source[0], None, source[1]])
+    payload = pickle.dumps(owned)
+    received = pickle.loads(payload)
+    # a frame appended later is visible through the existing mapping
+    (appended,) = pickle.loads(pickle.dumps(writer.write([source[0] + 7])))
+    assert appended.segment is received[0].segment
+    np.testing.assert_array_equal(appended, source[0] + 7)
+    fd = owned[0].segment.fd
+    del owned, writer, appended
+
+    np.testing.assert_array_equal(received[0], source[0])
+    np.testing.assert_array_equal(received[2], source[1])
+    assert received[1] is None
+    # a slice covers other bytes, so it must not forward the full frame
+    np.testing.assert_array_equal(
+        pickle.loads(pickle.dumps(received[2][2:])), source[1][2:]
+    )
+
+    del received
+    unrelated = FrameWriter().write(source)
+    if unrelated[0].segment.fd != fd:
+        os.dup2(unrelated[0].segment.fd, fd)
+    late = pickle.loads(payload)
+    assert not frames_attached([late[0]], group=None)
+
+
+def test_frames_travel_inline_when_shared_memory_is_full(monkeypatch):
+    def full(*_args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "pwrite", full)
+    source = np.full((4, 6, 3), 5, dtype=np.uint8)
+    (kept,) = FrameWriter().write([source], with_digest=True)
+    monkeypatch.undo()
+
+    received = pickle.loads(pickle.dumps(kept))
+    np.testing.assert_array_equal(received, source)
+    assert frame_digest(received) == frame_digest(FrameWriter().write([source])[0])

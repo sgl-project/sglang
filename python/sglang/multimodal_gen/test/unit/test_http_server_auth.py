@@ -5,18 +5,22 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
+from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
+    DM1FlashPipelineConfig,
+)
 from sglang.multimodal_gen.runtime.entrypoints.http_server import create_app
 from sglang.srt.utils.auth import undeclared_routes
 
 
-def _app(api_key=None, admin_api_key=None):
-    # Both optional routers mounted, so every route the server can serve is here.
+def _app(api_key=None, admin_api_key=None, pipeline_config=None):
+    # Both optional routers mounted, a custom action router replaces the first one.
     args = SimpleNamespace(
         enable_metrics=False,
         media_gateway_key_file=None,
         api_key=api_key,
         admin_api_key=admin_api_key,
-        pipeline_config=SimpleNamespace(
+        pipeline_config=pipeline_config
+        or SimpleNamespace(
             supports_action_endpoint=lambda: True,
             supports_openpi_endpoint=lambda: True,
         ),
@@ -26,6 +30,7 @@ def _app(api_key=None, admin_api_key=None):
 
 def test_every_route_declares_its_level():
     assert undeclared_routes(_app()) == []
+    assert undeclared_routes(_app(pipeline_config=DM1FlashPipelineConfig())) == []
 
 
 def test_admin_route_needs_the_admin_key():

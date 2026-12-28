@@ -1612,6 +1612,8 @@ class Scheduler(
             self.worker.defer_cache_release = True
 
         while self._running:
+            # loop variables would keep the inputs of a finished request mapped while idle
+            item = req = req_or_group = None
             self._reap_finalizes()
 
             # Update queue depth for metrics

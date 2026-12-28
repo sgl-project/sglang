@@ -20,6 +20,14 @@ namespace device::ptx {
 
 // ---- TMA (PTX ISA 9.7.9.25) ------------------------------------------------
 
+// PTX ISA 8.6 (CUDA 12.7) added `.shared::cta` as a TMA destination. Its window lies within `.shared::cluster`, the
+// only spelling that older compilers accept.
+#if __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1207
+#define SGL_TMA_DST ".shared::cta"
+#else
+#define SGL_TMA_DST ".shared::cluster"
+#endif
+
 /// Prefetches the tensor-map descriptor, so the first TMA does not pay its fetch.
 SGL_DEVICE void prefetch_tensormap(const void* tmap) {
   asm volatile("prefetch.tensormap [%0];" ::"l"(tmap) : "memory");
@@ -28,45 +36,49 @@ SGL_DEVICE void prefetch_tensormap(const void* tmap) {
 /// One 2D tile of `tmap` into `dst`, completing on `bar`. `x` is the stride-1 (innermost) coordinate.
 template <SmemAddress Addr, MBarAddress Bar>
 SGL_DEVICE void cp_async_bulk_tensor_2d(Addr dst, const CUtensorMap* tmap, int32_t x, int32_t y, Bar bar) {
-  asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"  //
-      ::"r"(to_shared(dst)),
-      "l"(tmap),
-      "r"(x),
-      "r"(y),
-      "r"(to_shared(bar))
-      : "memory");
+  asm volatile("cp.async.bulk.tensor.2d" SGL_TMA_DST
+               ".global.tile.mbarrier::complete_tx::bytes "
+               "[%0], [%1, {%2, %3}], [%4];"  //
+               ::"r"(to_shared(dst)),
+               "l"(tmap),
+               "r"(x),
+               "r"(y),
+               "r"(to_shared(bar))
+               : "memory");
 }
 
 /// One 3D tile at coordinates (x, y, z), innermost first, of `tmap` into `dst`, completing on `bar`.
 template <SmemAddress Addr, MBarAddress Bar>
 SGL_DEVICE void cp_async_bulk_tensor_3d(Addr dst, const CUtensorMap* tmap, int32_t x, int32_t y, int32_t z, Bar bar) {
-  asm volatile(
-      "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"  //
-      ::"r"(to_shared(dst)),
-      "l"(tmap),
-      "r"(x),
-      "r"(y),
-      "r"(z),
-      "r"(to_shared(bar))
-      : "memory");
+  asm volatile("cp.async.bulk.tensor.3d" SGL_TMA_DST
+               ".global.tile.mbarrier::complete_tx::bytes "
+               "[%0], [%1, {%2, %3, %4}], [%5];"  //
+               ::"r"(to_shared(dst)),
+               "l"(tmap),
+               "r"(x),
+               "r"(y),
+               "r"(z),
+               "r"(to_shared(bar))
+               : "memory");
 }
 
 /// The same 2D tile with an L2 cache-policy hint (`policy` from `createpolicy_evict_first` or similar).
 template <SmemAddress Addr, MBarAddress Bar>
 SGL_DEVICE void
 cp_async_bulk_tensor_2d_hint(Addr dst, const CUtensorMap* tmap, int32_t x, int32_t y, Bar bar, uint64_t policy) {
-  asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
-      "[%0], [%1, {%2, %3}], [%4], %5;"  //
-      ::"r"(to_shared(dst)),
-      "l"(tmap),
-      "r"(x),
-      "r"(y),
-      "r"(to_shared(bar)),
-      "l"(policy)
-      : "memory");
+  asm volatile("cp.async.bulk.tensor.2d" SGL_TMA_DST
+               ".global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+               "[%0], [%1, {%2, %3}], [%4], %5;"  //
+               ::"r"(to_shared(dst)),
+               "l"(tmap),
+               "r"(x),
+               "r"(y),
+               "r"(to_shared(bar)),
+               "l"(policy)
+               : "memory");
 }
+
+#undef SGL_TMA_DST
 
 /// 1D bulk copy global -> shared, completing on `bar` (16-byte aligned, `bytes % 16 == 0`).
 template <SmemAddress Addr, MBarAddress Bar>
@@ -145,7 +157,7 @@ SGL_DEVICE uint64_t createpolicy_evict_first() {
 
 // ---- proxy fence -----------------------------------------------------------
 
-/// Orders this thread's generic-proxy smem accesses before its later async-proxy (TMA / UMMA / tcgen05.cp) ones.
+/// Orders this thread's generic-proxy smem accesses before its later async-proxy ones (TMA, wgmma, UMMA, tcgen05.cp).
 SGL_DEVICE void fence_proxy_async_shared() {
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
@@ -207,7 +219,11 @@ inline decltype(&cuTensorMapEncodeTiled) encode_tiled_fn() {
   static const auto fn = [] {
     void* sym = nullptr;
     cudaDriverEntryPointQueryResult status;
+#if CUDART_VERSION >= 12050
     CHECK_CUDA(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &status));
+#else  // CUDA headers before 12.5 have only the unversioned query
+    CHECK_CUDA(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &sym, cudaEnableDefault, &status));
+#endif
     CHECK_HOST(status == cudaDriverEntryPointSuccess && sym != nullptr) << "cuTensorMapEncodeTiled unavailable";
     return reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(sym);
   }();

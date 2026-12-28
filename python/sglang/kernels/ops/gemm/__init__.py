@@ -525,6 +525,15 @@ for _op in (
 ):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="dsv4_wo_a")
 del _op
+for _name in ("hopper_small_m_gemm", "hopper_small_m_swiglu_gemm"):
+    register_op(
+        f"gemm.{_name}",
+        KernelBackend.JIT,
+        spec.CUDA_SM90_ONLY,
+        module="hopper_small_m_gemm",
+    )
+del _name
+
 register_op(
     "gemm.wo_a_einsum_mxfp8_sm103",
     KernelBackend.JIT,
@@ -536,6 +545,13 @@ register_op(
     KernelBackend.JIT,
     capabilities=spec.CUDA_SM90_ONLY | spec.CUDA_SM12X,
 )
+for _op in (
+    "gemm.bf16_stream_gemv",
+    "gemm.residual_rmsnorm_stream_gemv",
+    "gemm.bf16_stream_gemv_residual_norm",
+):
+    register_op(_op, KernelBackend.JIT, spec.CUDA_SM90_ONLY, module="bf16_stream_gemv")
+del _op
 register_op(
     "gemm.sm12x_bf16_gemv",
     KernelBackend.FLASHINFER,

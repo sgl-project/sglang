@@ -77,7 +77,9 @@ for _mod, _fn in _TRITON_KERNELS:
 del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("attention.gdn_prefill_inputs", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("attention.hopper_prefix_attention", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 register_op(
@@ -460,6 +462,8 @@ for _mod, _fn in [
 ]:
     register_op(f"attention.{_fn}", KernelBackend.HELION, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
+register_op("attention.gdn_decode_step", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("attention.gqa_gated_decode", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op(
     "attention.fused_qkv_gating_gdn_prefill",
     KernelBackend.TRITON,

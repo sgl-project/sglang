@@ -1711,6 +1711,13 @@
                     ]
                   },
                   {
+                    "group": "Dexmal",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/Dexmal/DM1-Flash"
+                    ]
+                  },
+                  {
                     "group": "FireRedTeam",
                     "pages": [
                       "cookbook/diffusion/FireRed/FireRed-Image-Edit"
