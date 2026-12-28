@@ -428,5 +428,135 @@ class TestFlashMLASparseFwd(CustomTestCase):
         )
 
 
+class TestDequantizeKCachePagedDsa(CustomTestCase):
+    def _run_case(
+        self,
+        S: int,
+        num_tokens: int,
+        d_nope: int,
+        d_rope: int,
+        idx_dtype: torch.dtype = torch.int32,
+        layout: str = "3d",
+        block_size: int = 64,
+    ):
+        torch.manual_seed(123)
+        kv_bf16 = torch.randn(S, 1, d_nope + d_rope, dtype=torch.bfloat16)
+        packed, ref_bf16 = _pack_dsa_fp8_kv(kv_bf16, d_nope, d_rope)
+        dim_quant = packed.shape[-1]
+
+        if num_tokens > 0:
+            page_table = torch.randint(0, S, (num_tokens,), dtype=idx_dtype)
+        else:
+            page_table = torch.empty((0,), dtype=idx_dtype)
+
+        if layout == "2d":
+            kv_in = packed.squeeze(1)
+        elif layout == "3d":
+            kv_in = packed
+        elif layout == "4d_contiguous":
+            assert S % block_size == 0
+            kv_in = packed.view(S // block_size, block_size, 1, dim_quant)
+        elif layout == "4d_strided":
+            assert S % block_size == 0
+            num_blocks = S // block_size
+            # Non-packed page_stride matching paged_layout (e.g. interleaved pool)
+            page_stride = (block_size + 7) * dim_quant
+            raw = torch.zeros(num_blocks * page_stride, dtype=torch.uint8)
+            kv_u8 = torch.as_strided(
+                raw,
+                (num_blocks, block_size, 1, dim_quant),
+                (page_stride, dim_quant, dim_quant, 1),
+            )
+            kv_u8.copy_(
+                packed.view(torch.uint8).view(num_blocks, block_size, 1, dim_quant)
+            )
+            kv_in = kv_u8.view(torch.float8_e4m3fn)
+        else:
+            raise ValueError(f"Unknown layout: {layout}")
+
+        actual = torch.ops.sgl_kernel.dequantize_k_cache_paged_dsa_cpu(
+            kv_in, page_table, 128
+        )
+        expected = ref_bf16[page_table.long()]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_dsa_shapes_and_layouts(self):
+        cases = [
+            # GLM-5-Next NoPE MLA (256+0 -> 264B, 512+0 -> 528B)
+            (512, 16, 256, 0, torch.int32, "3d", 64),  # small-T single-thread
+            (512, 1024, 256, 0, torch.int32, "3d", 64),  # prefix sharing (T > S)
+            (512, 256, 512, 0, torch.int64, "2d", 64),
+            # DeepSeek-V3.2 MLA (512+64 -> 656B)
+            (512, 2048, 512, 64, torch.int32, "3d", 64),
+            (512, 300, 512, 64, torch.int32, "4d_contiguous", 64),
+            (512, 300, 512, 64, torch.int32, "4d_strided", 64),  # pow2 page_size
+            (480, 300, 256, 0, torch.int32, "4d_strided", 48),  # non-pow2 page_size
+        ]
+        for S, num_tokens, d_nope, d_rope, idx_dtype, layout, block_size in cases:
+            with self.subTest(
+                S=S,
+                num_tokens=num_tokens,
+                d_nope=d_nope,
+                d_rope=d_rope,
+                idx_dtype=idx_dtype,
+                layout=layout,
+                block_size=block_size,
+            ):
+                self._run_case(
+                    S=S,
+                    num_tokens=num_tokens,
+                    d_nope=d_nope,
+                    d_rope=d_rope,
+                    idx_dtype=idx_dtype,
+                    layout=layout,
+                    block_size=block_size,
+                )
+
+    def test_fp8_all_finite_values_bit_exact(self):
+        # Verify bit-exact conversion across all 254 finite FP8 E4M3 codes (normals, subnormals, +/-0)
+        d_nope, d_rope, group_size = 256, 0, 128
+        num_tiles = d_nope // group_size
+        all_bytes = torch.arange(256, dtype=torch.uint8)
+        # Replace NaN encodings (0x7F, 0xFF) with 0x00, 0x80
+        all_bytes[0x7F] = 0x00
+        all_bytes[0xFF] = 0x80
+        scales = torch.tensor([[0.375, 3.25]], dtype=torch.float32)
+
+        packed_u8 = torch.empty((1, d_nope + num_tiles * 4), dtype=torch.uint8)
+        packed_u8[0, :d_nope] = all_bytes
+        packed_u8[0, d_nope:] = scales.view(torch.uint8).reshape(-1)
+        kv_in = packed_u8.view(torch.float8_e4m3fn).unsqueeze(1)
+        idx = torch.tensor([0], dtype=torch.int32)
+
+        actual = torch.ops.sgl_kernel.dequantize_k_cache_paged_dsa_cpu(kv_in, idx, 128)
+        ref = (
+            (
+                all_bytes.view(torch.float8_e4m3fn)
+                .float()
+                .view(1, num_tiles, group_size)
+                * scales.unsqueeze(-1)
+            )
+            .to(torch.bfloat16)
+            .view(1, 1, d_nope)
+        )
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        # Also verify +/-0 sign bit preservation
+        self.assertTrue(torch.equal(actual.view(torch.uint16), ref.view(torch.uint16)))
+
+    def test_edge_cases_and_bounds(self):
+        # Empty page_table
+        self._run_case(S=64, num_tokens=0, d_nope=256, d_rope=0)
+        self._run_case(S=64, num_tokens=0, d_nope=512, d_rope=64)
+
+        # Out-of-bounds index raises RuntimeError
+        kv_bf16 = torch.randn(16, 1, 256, dtype=torch.bfloat16)
+        packed, _ = _pack_dsa_fp8_kv(kv_bf16, 256, 0)
+        for bad_idx in (-1, 16):
+            with self.assertRaises(RuntimeError):
+                torch.ops.sgl_kernel.dequantize_k_cache_paged_dsa_cpu(
+                    packed, torch.tensor([bad_idx], dtype=torch.int32), 128
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@
 //  * Routing kernels take runtime num_experts (no switch/template explosion)
 //    and dispatch stack scratch capacity across tiers (256 / 512 / 1024, with
 //    per-thread heap fallback for E > 1024).
-//  * parallel_for(..., threshold) skips OpenMP fork/join on small decode
+//  * parallel_for(n, threshold, ...) skips OpenMP fork/join on small decode
 //    batches without throttling thread count on larger batches.
 //  * Small top-k (k <= 16) uses AVX-512 threshold-filtered insertion instead of
 //    constructing pair queues + std::partial_sort; sigmoid_with_bias and
@@ -289,97 +289,92 @@ void grouped_topk_kernel_impl(
   const int64_t num_experts_per_group = num_experts / num_groups;
   const int64_t threshold = div_up(kTopkParallelThreshold, num_experts);
 
-  parallel_for(
-      num_tokens,
-      [&](int64_t begin, int64_t end) {
-        ScratchBuf<float, kMaxStackE> scores_buf;
-        ScratchBuf<elem_t, kMaxStackE> queue_buf;
-        float* scores = scores_buf.get(num_experts);
-        elem_t* queue = queue_buf.get(num_experts);
+  parallel_for(num_tokens, threshold, [&](int64_t begin, int64_t end) {
+    ScratchBuf<float, kMaxStackE> scores_buf;
+    ScratchBuf<elem_t, kMaxStackE> queue_buf;
+    float* scores = scores_buf.get(num_experts);
+    elem_t* queue = queue_buf.get(num_experts);
 
-        for (int64_t i = begin; i < end; ++i) {
-          softmax<scalar_t>(scores, gating_output + i * row_stride, num_experts);
+    for (int64_t i = begin; i < end; ++i) {
+      softmax<scalar_t>(scores, gating_output + i * row_stride, num_experts);
 
-          int32_t* out_ids = topk_ids + i * topk;
-          float* out_weights = topk_weights + i * topk;
+      int32_t* out_ids = topk_ids + i * topk;
+      float* out_weights = topk_weights + i * topk;
 
-          if (num_groups == 1) {
-            select_topk_ids(out_ids, scores, num_experts, topk, queue);
-          } else {
-            int32_t selected_groups_stack[SmallTopK::kMaxK];
-            const int32_t* selected_groups = selected_groups_stack;
-            if (topk_group <= SmallTopK::kMaxK) {
-              SmallTopK gsel;
-              gsel.init(topk_group);
-              for (int64_t g = 0; g < num_groups; ++g) {
-                gsel.insert(
-                    group_max(scores + g * num_experts_per_group, num_experts_per_group), static_cast<int32_t>(g));
-              }
-              for (int64_t g = 0; g < topk_group; ++g) {
-                selected_groups_stack[g] = gsel.ids[g];
-              }
-            } else {
-              for (int64_t g = 0; g < num_groups; ++g) {
-                queue[g] = {
-                    group_max(scores + g * num_experts_per_group, num_experts_per_group), static_cast<int32_t>(g)};
-              }
-              std::partial_sort(
-                  queue, queue + topk_group, queue + num_groups, [](const elem_t& x, const elem_t& y) -> bool {
-                    return x.first > y.first;
-                  });
-            }
-
-            if (topk <= SmallTopK::kMaxK) {
-              SmallTopK sel;
-              sel.init(topk);
-              for (int64_t g = 0; g < topk_group; ++g) {
-                const int32_t gidx = (topk_group <= SmallTopK::kMaxK) ? selected_groups[g] : queue[g].second;
-                const int32_t base = gidx * static_cast<int32_t>(num_experts_per_group);
-                sel.scan_contiguous(scores + base, num_experts_per_group, base);
-              }
-              for (int64_t j = 0; j < topk; ++j) {
-                out_ids[j] = sel.ids[j];
-              }
-            } else {
-              const int64_t cand = topk_group * num_experts_per_group;
-              std::vector<int32_t> gids;
-              if (topk_group > SmallTopK::kMaxK) {
-                gids.resize(topk_group);
-                for (int64_t g = 0; g < topk_group; ++g) {
-                  gids[g] = queue[g].second;
-                }
-                selected_groups = gids.data();
-              }
-              for (int64_t g = 0; g < topk_group; ++g) {
-                const int32_t base = selected_groups[g] * static_cast<int32_t>(num_experts_per_group);
-                for (int64_t e = 0; e < num_experts_per_group; ++e) {
-                  queue[g * num_experts_per_group + e] = {scores[base + e], base + static_cast<int32_t>(e)};
-                }
-              }
-              std::partial_sort(queue, queue + topk, queue + cand, [](const elem_t& x, const elem_t& y) -> bool {
+      if (num_groups == 1) {
+        select_topk_ids(out_ids, scores, num_experts, topk, queue);
+      } else {
+        int32_t selected_groups_stack[SmallTopK::kMaxK];
+        const int32_t* selected_groups = selected_groups_stack;
+        if (topk_group <= SmallTopK::kMaxK) {
+          SmallTopK gsel;
+          gsel.init(topk_group);
+          for (int64_t g = 0; g < num_groups; ++g) {
+            gsel.insert(group_max(scores + g * num_experts_per_group, num_experts_per_group), static_cast<int32_t>(g));
+          }
+          for (int64_t g = 0; g < topk_group; ++g) {
+            selected_groups_stack[g] = gsel.ids[g];
+          }
+        } else {
+          for (int64_t g = 0; g < num_groups; ++g) {
+            queue[g] = {group_max(scores + g * num_experts_per_group, num_experts_per_group), static_cast<int32_t>(g)};
+          }
+          std::partial_sort(
+              queue, queue + topk_group, queue + num_groups, [](const elem_t& x, const elem_t& y) -> bool {
                 return x.first > y.first;
               });
-              for (int64_t j = 0; j < topk; ++j) {
-                out_ids[j] = queue[j].second;
-              }
-            }
-          }
+        }
 
-          float sum = 0.f;
-          for (int64_t j = 0; j < topk; ++j) {
-            const float w = scores[out_ids[j]];
-            out_weights[j] = w;
-            sum += w;
+        if (topk <= SmallTopK::kMaxK) {
+          SmallTopK sel;
+          sel.init(topk);
+          for (int64_t g = 0; g < topk_group; ++g) {
+            const int32_t gidx = (topk_group <= SmallTopK::kMaxK) ? selected_groups[g] : queue[g].second;
+            const int32_t base = gidx * static_cast<int32_t>(num_experts_per_group);
+            sel.scan_contiguous(scores + base, num_experts_per_group, base);
           }
-          if (renormalize) {
-            const float scale = 1.f / sum;
-            for (int64_t j = 0; j < topk; ++j) {
-              out_weights[j] *= scale;
+          for (int64_t j = 0; j < topk; ++j) {
+            out_ids[j] = sel.ids[j];
+          }
+        } else {
+          const int64_t cand = topk_group * num_experts_per_group;
+          std::vector<int32_t> gids;
+          if (topk_group > SmallTopK::kMaxK) {
+            gids.resize(topk_group);
+            for (int64_t g = 0; g < topk_group; ++g) {
+              gids[g] = queue[g].second;
             }
+            selected_groups = gids.data();
+          }
+          for (int64_t g = 0; g < topk_group; ++g) {
+            const int32_t base = selected_groups[g] * static_cast<int32_t>(num_experts_per_group);
+            for (int64_t e = 0; e < num_experts_per_group; ++e) {
+              queue[g * num_experts_per_group + e] = {scores[base + e], base + static_cast<int32_t>(e)};
+            }
+          }
+          std::partial_sort(queue, queue + topk, queue + cand, [](const elem_t& x, const elem_t& y) -> bool {
+            return x.first > y.first;
+          });
+          for (int64_t j = 0; j < topk; ++j) {
+            out_ids[j] = queue[j].second;
           }
         }
-      },
-      threshold);
+      }
+
+      float sum = 0.f;
+      for (int64_t j = 0; j < topk; ++j) {
+        const float w = scores[out_ids[j]];
+        out_weights[j] = w;
+        sum += w;
+      }
+      if (renormalize) {
+        const float scale = 1.f / sum;
+        for (int64_t j = 0; j < topk; ++j) {
+          out_weights[j] *= scale;
+        }
+      }
+    }
+  });
 }
 
 template <typename scalar_t, typename param_t>
@@ -426,55 +421,52 @@ void topk_sigmoid_kernel_impl(
   const bool use_bias = correction_bias != nullptr;
   const int64_t threshold = div_up(kTopkParallelThreshold, num_experts);
 
-  parallel_for(
-      num_tokens,
-      [&](int64_t begin, int64_t end) {
-        ScratchBuf<float, kMaxStackE> scores_buf;
-        ScratchBuf<float, kMaxStackE> scores2_buf;
-        ScratchBuf<elem_t, kMaxStackE> queue_buf;
-        float* scores = scores_buf.get(num_experts);
-        float* scores2 = use_bias ? scores2_buf.get(num_experts) : nullptr;
-        elem_t* queue = (topk > SmallTopK::kMaxK) ? queue_buf.get(num_experts) : nullptr;
+  parallel_for(num_tokens, threshold, [&](int64_t begin, int64_t end) {
+    ScratchBuf<float, kMaxStackE> scores_buf;
+    ScratchBuf<float, kMaxStackE> scores2_buf;
+    ScratchBuf<elem_t, kMaxStackE> queue_buf;
+    float* scores = scores_buf.get(num_experts);
+    float* scores2 = use_bias ? scores2_buf.get(num_experts) : nullptr;
+    elem_t* queue = (topk > SmallTopK::kMaxK) ? queue_buf.get(num_experts) : nullptr;
 
-        for (int64_t i = begin; i < end; ++i) {
-          const scalar_t* token_logits = gating_output + i * row_stride;
-          int32_t* out_ids = topk_ids + i * topk;
-          float* out_weights = topk_weights + i * topk;
+    for (int64_t i = begin; i < end; ++i) {
+      const scalar_t* token_logits = gating_output + i * row_stride;
+      int32_t* out_ids = topk_ids + i * topk;
+      float* out_weights = topk_weights + i * topk;
 
-          if (!use_bias) {
-            at::vec::convert<scalar_t, float>(token_logits, scores, num_experts);
-            select_topk_ids(out_ids, scores, num_experts, topk, queue);
-            float sum = 0.f;
-            for (int64_t j = 0; j < topk; ++j) {
-              const float w = 1.f / (1.f + std::exp(-scores[out_ids[j]]));
-              out_weights[j] = w;
-              sum += w;
-            }
-            if (renormalize) {
-              const float scale = 1.f / sum;
-              for (int64_t j = 0; j < topk; ++j) {
-                out_weights[j] *= scale;
-              }
-            }
-          } else {
-            sigmoid_with_bias<scalar_t, float>(scores, scores2, token_logits, correction_bias, num_experts);
-            select_topk_ids(out_ids, scores2, num_experts, topk, queue);
-            float sum = 0.f;
-            for (int64_t j = 0; j < topk; ++j) {
-              const float w = scores[out_ids[j]];
-              out_weights[j] = w;
-              sum += w;
-            }
-            if (renormalize) {
-              const float scale = 1.f / sum;
-              for (int64_t j = 0; j < topk; ++j) {
-                out_weights[j] *= scale;
-              }
-            }
+      if (!use_bias) {
+        at::vec::convert<scalar_t, float>(token_logits, scores, num_experts);
+        select_topk_ids(out_ids, scores, num_experts, topk, queue);
+        float sum = 0.f;
+        for (int64_t j = 0; j < topk; ++j) {
+          const float w = 1.f / (1.f + std::exp(-scores[out_ids[j]]));
+          out_weights[j] = w;
+          sum += w;
+        }
+        if (renormalize) {
+          const float scale = 1.f / sum;
+          for (int64_t j = 0; j < topk; ++j) {
+            out_weights[j] *= scale;
           }
         }
-      },
-      threshold);
+      } else {
+        sigmoid_with_bias<scalar_t, float>(scores, scores2, token_logits, correction_bias, num_experts);
+        select_topk_ids(out_ids, scores2, num_experts, topk, queue);
+        float sum = 0.f;
+        for (int64_t j = 0; j < topk; ++j) {
+          const float w = scores[out_ids[j]];
+          out_weights[j] = w;
+          sum += w;
+        }
+        if (renormalize) {
+          const float scale = 1.f / sum;
+          for (int64_t j = 0; j < topk; ++j) {
+            out_weights[j] *= scale;
+          }
+        }
+      }
+    }
+  });
 }
 
 template <typename scalar_t, int64_t kMaxStackE>
@@ -492,7 +484,8 @@ void topk_softmax_kernel_impl(
   const int64_t threshold = div_up(kTopkParallelThreshold, num_experts);
 
   parallel_for(
-      num_tokens,
+      num_tokennum_tokens,
+      threshold,
       [&](int64_t begin, int64_t end) {
         ScratchBuf<float, kMaxStackE> scores_buf;
         ScratchBuf<float, kMaxStackE> scores2_buf;
@@ -502,8 +495,6 @@ void topk_softmax_kernel_impl(
         elem_t* queue = (topk > SmallTopK::kMaxK) ? queue_buf.get(num_experts) : nullptr;
 
         for (int64_t i = begin; i < end; ++i) {
-          softmax<scalar_t>(scores, gating_output + i * row_stride, num_experts);
-
           const float* choice_scores = scores;
           if (use_bias) {
             using fVec = at::vec::Vectorized<float>;
@@ -540,7 +531,6 @@ void topk_softmax_kernel_impl(
       },
       threshold);
 }
-
 template <typename scalar_t>
 void topk_sqrtsoftplus_kernel_impl(
     float* __restrict__ topk_weights,
@@ -811,9 +801,9 @@ void fused_moe_router_kernel_impl(
   const int64_t threshold = div_up(kRouterParallelThreshold, num_experts * hidden_dim);
 
   parallel_for(
-      num_tokens,
+      num_tokennum_tokens,
+      threshold,
       [&](int64_t begin, int64_t end) {
-        alignas(64) float logits_blk[kTokenBlock * kMaxExperts];
         alignas(64) elem_t queue[kMaxExperts];
 
         for (int64_t t = begin; t < end; t += kTokenBlock) {
@@ -867,23 +857,22 @@ void fused_moe_router_kernel_impl(
       },
       threshold);
 }
-
-template <typename scalar_t, typename param_t, int64_t kMaxStackE>
-void biased_grouped_topk_kernel_impl(
-    float* __restrict__ topk_weights,
-    int32_t* __restrict__ topk_ids,
-    const scalar_t* __restrict__ gating_output,
-    const param_t* __restrict__ bias,
-    float scaling_factor_value,
-    int64_t num_tokens,
-    int64_t num_experts,
-    int64_t row_stride,
-    int64_t num_groups,
-    int64_t topk_group,
-    int64_t topk,
-    int64_t num_fused_shared_experts,
-    float shared_expert_weight,
-    bool renormalize) {
+ame scalar_t, typename param_t,
+    int64_t kMaxStackE > void biased_grouped_topk_kernel_impl(
+                             float* __restrict__ topk_weights,
+                             int32_t* __restrict__ topk_ids,
+                             const scalar_t* __restrict__ gating_output,
+                             const param_t* __restrict__ bias,
+                             float scaling_factor_value,
+                             int64_t num_tokens,
+                             int64_t num_experts,
+                             int64_t row_stride,
+                             int64_t num_groups,
+                             int64_t topk_group,
+                             int64_t topk,
+                             int64_t num_fused_shared_experts,
+                             float shared_expert_weight,
+                             bool renormalize) {
   const bool apply_scaling_factor = scaling_factor_value != 1.0f;
   const int64_t num_experts_per_group = num_experts / num_groups;
   // The fused shared expert (id == num_experts) is appended as the last slot below
@@ -894,107 +883,101 @@ void biased_grouped_topk_kernel_impl(
   parallel_for(
       num_tokens,
       [&](int64_t begin, int64_t end) {
-        ScratchBuf<float, kMaxStackE> scores_buf;
-        ScratchBuf<float, kMaxStackE> scores2_buf;
-        ScratchBuf<elem_t, kMaxStackE> queue_buf;
-        float* scores = scores_buf.get(num_experts);
-        float* scores2 = scores2_buf.get(num_experts);
-        elem_t* queue = queue_buf.get(num_experts);
+        Scratchnum_tokens, threshold, [&](int64_t begin, int64_t end) {
+      float* scores = scores_buf.get(num_experts);
+      float* scores2 = scores2_buf.get(num_experts);
+      elem_t* queue = queue_buf.get(num_experts);
 
-        for (int64_t i = begin; i < end; ++i) {
-          // Single-pass fused sigmoid + bias
-          sigmoid_with_bias<scalar_t, param_t>(scores, scores2, gating_output + i * row_stride, bias, num_experts);
+      for (int64_t i = begin; i < end; ++i) {
+        // Single-pass fused sigmoid + bias
+        sigmoid_with_bias<scalar_t, param_t>(scores, scores2, gating_output + i * row_stride, bias, num_experts);
 
-          int32_t* out_ids = topk_ids + i * topk;
-          float* out_weights = topk_weights + i * topk;
+        int32_t* out_ids = topk_ids + i * topk;
+        float* out_weights = topk_weights + i * topk;
 
-          if (num_groups == 1) {
-            select_topk_ids(out_ids, scores2, num_experts, routed_count, queue);
+        if (num_groups == 1) {
+          select_topk_ids(out_ids, scores2, num_experts, routed_count, queue);
+        } else {
+          int32_t selected_groups_stack[SmallTopK::kMaxK];
+          const int32_t* selected_groups = selected_groups_stack;
+          if (topk_group <= SmallTopK::kMaxK) {
+            SmallTopK gsel;
+            gsel.init(topk_group);
+            for (int64_t g = 0; g < num_groups; ++g) {
+              gsel.insert(
+                  group_top2_sum(scores2 + g * num_experts_per_group, num_experts_per_group), static_cast<int32_t>(g));
+            }
+            for (int64_t g = 0; g < topk_group; ++g) {
+              selected_groups_stack[g] = gsel.ids[g];
+            }
           } else {
-            int32_t selected_groups_stack[SmallTopK::kMaxK];
-            const int32_t* selected_groups = selected_groups_stack;
-            if (topk_group <= SmallTopK::kMaxK) {
-              SmallTopK gsel;
-              gsel.init(topk_group);
-              for (int64_t g = 0; g < num_groups; ++g) {
-                gsel.insert(
-                    group_top2_sum(scores2 + g * num_experts_per_group, num_experts_per_group),
-                    static_cast<int32_t>(g));
-              }
-              for (int64_t g = 0; g < topk_group; ++g) {
-                selected_groups_stack[g] = gsel.ids[g];
-              }
-            } else {
-              for (int64_t g = 0; g < num_groups; ++g) {
-                queue[g] = {
-                    group_top2_sum(scores2 + g * num_experts_per_group, num_experts_per_group),
-                    static_cast<int32_t>(g)};
-              }
-              std::partial_sort(
-                  queue, queue + topk_group, queue + num_groups, [](const elem_t& x, const elem_t& y) -> bool {
-                    return x.first > y.first;
-                  });
+            for (int64_t g = 0; g < num_groups; ++g) {
+              queue[g] = {
+                  group_top2_sum(scores2 + g * num_experts_per_group, num_experts_per_group), static_cast<int32_t>(g)};
             }
-
-            if (routed_count <= SmallTopK::kMaxK) {
-              SmallTopK sel;
-              sel.init(routed_count);
-              for (int64_t g = 0; g < topk_group; ++g) {
-                const int32_t gidx = (topk_group <= SmallTopK::kMaxK) ? selected_groups[g] : queue[g].second;
-                const int32_t base = gidx * static_cast<int32_t>(num_experts_per_group);
-                sel.scan_contiguous(scores2 + base, num_experts_per_group, base);
-              }
-              for (int64_t j = 0; j < routed_count; ++j) {
-                out_ids[j] = sel.ids[j];
-              }
-            } else {
-              const int64_t cand = topk_group * num_experts_per_group;
-              std::vector<int32_t> gids;
-              if (topk_group > SmallTopK::kMaxK) {
-                gids.resize(topk_group);
-                for (int64_t g = 0; g < topk_group; ++g) {
-                  gids[g] = queue[g].second;
-                }
-                selected_groups = gids.data();
-              }
-              for (int64_t g = 0; g < topk_group; ++g) {
-                const int32_t base = selected_groups[g] * static_cast<int32_t>(num_experts_per_group);
-                for (int64_t e = 0; e < num_experts_per_group; ++e) {
-                  queue[g * num_experts_per_group + e] = {scores2[base + e], base + static_cast<int32_t>(e)};
-                }
-              }
-              std::partial_sort(
-                  queue, queue + routed_count, queue + cand, [](const elem_t& x, const elem_t& y) -> bool {
-                    return x.first > y.first;
-                  });
-              for (int64_t j = 0; j < routed_count; ++j) {
-                out_ids[j] = queue[j].second;
-              }
-            }
+            std::partial_sort(
+                queue, queue + topk_group, queue + num_groups, [](const elem_t& x, const elem_t& y) -> bool {
+                  return x.first > y.first;
+                });
           }
 
-          float sum = 0.f;
-          for (int64_t j = 0; j < routed_count; ++j) {
-            const float w = scores[out_ids[j]];
-            out_weights[j] = w;
-            sum += w;
-          }
-          if (renormalize || apply_scaling_factor) {
-            const float scale = renormalize ? (scaling_factor_value / sum) : scaling_factor_value;
+          if (routed_count <= SmallTopK::kMaxK) {
+            SmallTopK sel;
+            sel.init(routed_count);
+            for (int64_t g = 0; g < topk_group; ++g) {
+              const int32_t gidx = (topk_group <= SmallTopK::kMaxK) ? selected_groups[g] : queue[g].second;
+              const int32_t base = gidx * static_cast<int32_t>(num_experts_per_group);
+              sel.scan_contiguous(scores2 + base, num_experts_per_group, base);
+            }
             for (int64_t j = 0; j < routed_count; ++j) {
-              out_weights[j] *= scale;
+              out_ids[j] = sel.ids[j];
             }
-          }
-          if (num_fused_shared_experts > 0) {
-            out_ids[topk - 1] = static_cast<int32_t>(num_experts);
-            out_weights[topk - 1] = shared_expert_weight;
+          } else {
+            const int64_t cand = topk_group * num_experts_per_group;
+            std::vector<int32_t> gids;
+            if (topk_group > SmallTopK::kMaxK) {
+              gids.resize(topk_group);
+              for (int64_t g = 0; g < topk_group; ++g) {
+                gids[g] = queue[g].second;
+              }
+              selected_groups = gids.data();
+            }
+            for (int64_t g = 0; g < topk_group; ++g) {
+              const int32_t base = selected_groups[g] * static_cast<int32_t>(num_experts_per_group);
+              for (int64_t e = 0; e < num_experts_per_group; ++e) {
+                queue[g * num_experts_per_group + e] = {scores2[base + e], base + static_cast<int32_t>(e)};
+              }
+            }
+            std::partial_sort(queue, queue + routed_count, queue + cand, [](const elem_t& x, const elem_t& y) -> bool {
+              return x.first > y.first;
+            });
+            for (int64_t j = 0; j < routed_count; ++j) {
+              out_ids[j] = queue[j].second;
+            }
           }
         }
+
+        float sum = 0.f;
+        for (int64_t j = 0; j < routed_count; ++j) {
+          const float w = scores[out_ids[j]];
+          out_weights[j] = w;
+          sum += w;
+        }
+        if (renormalize || apply_scaling_factor) {
+          const float scale = renormalize ? (scaling_factor_value / sum) : scaling_factor_value;
+          for (int64_t j = 0; j < routed_count; ++j) {
+            out_weights[j] *= scale;
+          }
+        }
+        if (num_fused_shared_experts > 0) {
+          out_ids[topk - 1] = static_cast<int32_t>(num_experts);
+          out_weights[topk - 1] = shared_expert_weight;
+        }
+      }
       },
       threshold);
 }
-
-}  // anonymous namespace
+ namespace
 
 std::tuple<at::Tensor, at::Tensor> topk_sigmoid_cpu(
     at::Tensor& hidden_states,
@@ -1002,42 +985,42 @@ std::tuple<at::Tensor, at::Tensor> topk_sigmoid_cpu(
     int64_t topk,
     bool renormalize,
     const std::optional<at::Tensor>& correction_bias) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
-  CHECK_DIM(2, gating_output);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
+    CHECK_DIM(2, gating_output);
 
-  const auto st = gating_output.scalar_type();
+    const auto st = gating_output.scalar_type();
 
-  int64_t num_tokens = hidden_states.size(0);
-  int64_t num_experts = gating_output.size(1);
-  TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
-  TORCH_CHECK(topk > 0 && topk <= num_experts, "topk must satisfy 0 < topk <= num_experts");
-  const float* correction_bias_ptr = nullptr;
-  if (correction_bias.has_value()) {
-    const auto& correction_bias_tensor = correction_bias.value();
-    CHECK_INPUT_SHAPE_DTYPE<false>(correction_bias_tensor, {num_experts}, at::kFloat);
-    correction_bias_ptr = correction_bias_tensor.data_ptr<float>();
-  }
-  at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
-  at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
-  if (num_tokens == 0) {
-    return std::make_tuple(topk_weights, topk_ids);
-  }
+    int64_t num_tokens = hidden_states.size(0);
+    int64_t num_experts = gating_output.size(1);
+    TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
+    TORCH_CHECK(topk > 0 && topk <= num_experts, "topk must satisfy 0 < topk <= num_experts");
+    const float* correction_bias_ptr = nullptr;
+    if (correction_bias.has_value()) {
+      const auto& correction_bias_tensor = correction_bias.value();
+      CHECK_INPUT_SHAPE_DTYPE<false>(correction_bias_tensor, {num_experts}, at::kFloat);
+      correction_bias_ptr = correction_bias_tensor.data_ptr<float>();
+    }
+    at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
+    at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
+    if (num_tokens == 0) {
+      return std::make_tuple(topk_weights, topk_ids);
+    }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, st, "topk_sigmoid_kernel", [&] {
-    DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
-      topk_sigmoid_kernel_impl<scalar_t, kMaxStackE>(
-          topk_weights.data_ptr<float>(),
-          topk_ids.data_ptr<int32_t>(),
-          gating_output.const_data_ptr<scalar_t>(),
-          correction_bias_ptr,
-          num_tokens,
-          num_experts,
-          gating_output.stride(0),
-          topk,
-          renormalize);
+    AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, st, "topk_sigmoid_kernel", [&] {
+      DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
+        topk_sigmoid_kernel_impl<scalar_t, kMaxStackE>(
+            topk_weights.data_ptr<float>(),
+            topk_ids.data_ptr<int32_t>(),
+            gating_output.const_data_ptr<scalar_t>(),
+            correction_bias_ptr,
+            num_tokens,
+            num_experts,
+            gating_output.stride(0),
+            topk,
+            renormalize);
+      });
     });
-  });
-  return std::make_tuple(topk_weights, topk_ids);
+    return std::make_tuple(topk_weights, topk_ids);
 }
 
 std::tuple<at::Tensor, at::Tensor> topk_softmax_cpu(
@@ -1046,43 +1029,43 @@ std::tuple<at::Tensor, at::Tensor> topk_softmax_cpu(
     int64_t topk,
     bool renormalize,
     const std::optional<at::Tensor>& correction_bias) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
-  CHECK_DIM(2, gating_output);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
+    CHECK_DIM(2, gating_output);
 
-  const auto st = gating_output.scalar_type();
+    const auto st = gating_output.scalar_type();
 
-  int64_t num_tokens = hidden_states.size(0);
-  int64_t num_experts = gating_output.size(1);
-  TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
-  TORCH_CHECK(topk > 0 && topk <= num_experts, "topk must satisfy 0 < topk <= num_experts");
-  const float* correction_bias_ptr = nullptr;
-  if (correction_bias.has_value()) {
-    const auto& correction_bias_tensor = correction_bias.value();
-    CHECK_INPUT_SHAPE_DTYPE<false>(correction_bias_tensor, {num_experts}, at::kFloat);
-    correction_bias_ptr = correction_bias_tensor.data_ptr<float>();
-  }
+    int64_t num_tokens = hidden_states.size(0);
+    int64_t num_experts = gating_output.size(1);
+    TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
+    TORCH_CHECK(topk > 0 && topk <= num_experts, "topk must satisfy 0 < topk <= num_experts");
+    const float* correction_bias_ptr = nullptr;
+    if (correction_bias.has_value()) {
+      const auto& correction_bias_tensor = correction_bias.value();
+      CHECK_INPUT_SHAPE_DTYPE<false>(correction_bias_tensor, {num_experts}, at::kFloat);
+      correction_bias_ptr = correction_bias_tensor.data_ptr<float>();
+    }
 
-  at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
-  at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
-  if (num_tokens == 0) {
-    return std::make_tuple(topk_weights, topk_ids);
-  }
+    at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
+    at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
+    if (num_tokens == 0) {
+      return std::make_tuple(topk_weights, topk_ids);
+    }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, st, "topk_softmax_cpu", [&] {
-    DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
-      topk_softmax_kernel_impl<scalar_t, kMaxStackE>(
-          topk_weights.data_ptr<float>(),
-          topk_ids.data_ptr<int32_t>(),
-          gating_output.const_data_ptr<scalar_t>(),
-          correction_bias_ptr,
-          num_tokens,
-          num_experts,
-          gating_output.stride(0),
-          topk,
-          renormalize);
+    AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, st, "topk_softmax_cpu", [&] {
+      DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
+        topk_softmax_kernel_impl<scalar_t, kMaxStackE>(
+            topk_weights.data_ptr<float>(),
+            topk_ids.data_ptr<int32_t>(),
+            gating_output.const_data_ptr<scalar_t>(),
+            correction_bias_ptr,
+            num_tokens,
+            num_experts,
+            gating_output.stride(0),
+            topk,
+            renormalize);
+      });
     });
-  });
-  return std::make_tuple(topk_weights, topk_ids);
+    return std::make_tuple(topk_weights, topk_ids);
 }
 
 std::tuple<at::Tensor, at::Tensor> fused_moe_router_cpu(
@@ -1092,48 +1075,48 @@ std::tuple<at::Tensor, at::Tensor> fused_moe_router_cpu(
     int64_t topk,
     bool renormalize,
     const std::optional<at::Tensor>& correction_bias) {
-  TORCH_CHECK(!renormalize, "fused_moe_router_cpu: renormalize is not supported");
-  CHECK_INPUT(hidden_states);
-  CHECK_INPUT(gating_output);
+    TORCH_CHECK(!renormalize, "fused_moe_router_cpu: renormalize is not supported");
+    CHECK_INPUT(hidden_states);
+    CHECK_INPUT(gating_output);
 
-  CHECK_DIM(2, hidden_states);
-  CHECK_DIM(2, gating_output);
-  TORCH_CHECK(gating_output.scalar_type() == at::kFloat, "fused_moe_router_cpu: gating_output must be float32");
+    CHECK_DIM(2, hidden_states);
+    CHECK_DIM(2, gating_output);
+    TORCH_CHECK(gating_output.scalar_type() == at::kFloat, "fused_moe_router_cpu: gating_output must be float32");
 
-  const auto st = hidden_states.scalar_type();
-  const int64_t num_tokens = hidden_states.size(0);
-  const int64_t hidden_dim = hidden_states.size(1);
-  const int64_t num_experts = gating_output.size(0);
-  TORCH_CHECK(gating_output.size(1) == hidden_dim, "fused_moe_router_cpu: hidden dimension mismatch");
-  TORCH_CHECK(topk > 0 && topk <= num_experts, "fused_moe_router_cpu: topk must satisfy 0 < topk <= num_experts");
+    const auto st = hidden_states.scalar_type();
+    const int64_t num_tokens = hidden_states.size(0);
+    const int64_t hidden_dim = hidden_states.size(1);
+    const int64_t num_experts = gating_output.size(0);
+    TORCH_CHECK(gating_output.size(1) == hidden_dim, "fused_moe_router_cpu: hidden dimension mismatch");
+    TORCH_CHECK(topk > 0 && topk <= num_experts, "fused_moe_router_cpu: topk must satisfy 0 < topk <= num_experts");
 
-  const float* correction_bias_ptr = nullptr;
-  if (correction_bias.has_value()) {
-    const auto& correction_bias_tensor = correction_bias.value();
-    CHECK_INPUT_SHAPE_DTYPE<false>(correction_bias_tensor, {num_experts}, at::kFloat);
-    correction_bias_ptr = correction_bias_tensor.data_ptr<float>();
-  }
+    const float* correction_bias_ptr = nullptr;
+    if (correction_bias.has_value()) {
+      const auto& correction_bias_tensor = correction_bias.value();
+      CHECK_INPUT_SHAPE_DTYPE<false>(correction_bias_tensor, {num_experts}, at::kFloat);
+      correction_bias_ptr = correction_bias_tensor.data_ptr<float>();
+    }
 
-  at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
-  at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
-  if (num_tokens == 0) {
+    at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
+    at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
+    if (num_tokens == 0) {
+      return std::make_tuple(topk_weights, topk_ids);
+    }
+
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_moe_router_cpu", [&] {
+      fused_moe_router_kernel_impl<scalar_t>(
+          topk_weights.data_ptr<float>(),
+          topk_ids.data_ptr<int32_t>(),
+          hidden_states.const_data_ptr<scalar_t>(),
+          gating_output.const_data_ptr<float>(),
+          correction_bias_ptr,
+          num_tokens,
+          hidden_dim,
+          num_experts,
+          topk,
+          static_cast<float>(moe_softcapping));
+    });
     return std::make_tuple(topk_weights, topk_ids);
-  }
-
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_moe_router_cpu", [&] {
-    fused_moe_router_kernel_impl<scalar_t>(
-        topk_weights.data_ptr<float>(),
-        topk_ids.data_ptr<int32_t>(),
-        hidden_states.const_data_ptr<scalar_t>(),
-        gating_output.const_data_ptr<float>(),
-        correction_bias_ptr,
-        num_tokens,
-        hidden_dim,
-        num_experts,
-        topk,
-        static_cast<float>(moe_softcapping));
-  });
-  return std::make_tuple(topk_weights, topk_ids);
 }
 
 // grouped topk for DeepSeek V2
@@ -1147,58 +1130,59 @@ std::tuple<at::Tensor, at::Tensor> grouped_topk_cpu(
     int64_t num_fused_shared_experts,
     std::optional<double> routed_scaling_factor,
     std::optional<at::Tensor> num_token_non_padded) {
-  // TODO: Will support num_fused_shared_experts, routed_scaling_factor and num_token_non_padded.
-  // For now, we just check them as default value.
-  TORCH_CHECK(
-      num_fused_shared_experts == 0,
-      "num_fused_shared_experts must be 0 default value, got: ",
-      num_fused_shared_experts);
-  TORCH_CHECK(
-      !routed_scaling_factor.has_value() || routed_scaling_factor.value() == 1.0f,
-      "routed_scaling_factor must be None or 1.0f default value, got: ",
-      routed_scaling_factor.value());
-  TORCH_CHECK(
-      !num_token_non_padded.has_value(),
-      "num_token_non_padded must be None default value, got: ",
-      num_token_non_padded.value());
+    // TODO: Will support num_fused_shared_experts, routed_scaling_factor and num_token_non_padded.
+    // For now, we just check them as default value.
+    TORCH_CHECK(
+        num_fused_shared_experts == 0,
+        "num_fused_shared_experts must be 0 default value, got: ",
+        num_fused_shared_experts);
+    TORCH_CHECK(
+        !routed_scaling_factor.has_value() || routed_scaling_factor.value() == 1.0f,
+        "routed_scaling_factor must be None or 1.0f default value, got: ",
+        routed_scaling_factor.value());
+    TORCH_CHECK(
+        !num_token_non_padded.has_value(),
+        "num_token_non_padded must be None default value, got: ",
+        num_token_non_padded.value());
 
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
-  CHECK_DIM(2, gating_output);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
+    CHECK_DIM(2, gating_output);
 
-  const auto st = hidden_states.scalar_type();
-  CHECK_EQ(gating_output.scalar_type(), st);
+    const auto st = hidden_states.scalar_type();
+    CHECK_EQ(gating_output.scalar_type(), st);
 
-  int64_t num_tokens = hidden_states.size(0);
-  int64_t num_experts = gating_output.size(1);
-  TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
-  TORCH_CHECK(num_expert_group > 0 && num_experts % num_expert_group == 0, "num_expert_group must divide num_experts");
-  TORCH_CHECK(
-      topk_group > 0 && topk_group <= num_expert_group, "topk_group must satisfy 0 < topk_group <= num_expert_group");
-  TORCH_CHECK(
-      topk > 0 && topk <= topk_group * (num_experts / num_expert_group),
-      "topk must satisfy 0 < topk <= topk_group * (num_experts / num_expert_group)");
-  at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
-  at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
-  if (num_tokens == 0) {
-    return std::make_tuple(topk_weights, topk_ids);
-  }
+    int64_t num_tokens = hidden_states.size(0);
+    int64_t num_experts = gating_output.size(1);
+    TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
+    TORCH_CHECK(
+        num_expert_group > 0 && num_experts % num_expert_group == 0, "num_expert_group must divide num_experts");
+    TORCH_CHECK(
+        topk_group > 0 && topk_group <= num_expert_group, "topk_group must satisfy 0 < topk_group <= num_expert_group");
+    TORCH_CHECK(
+        topk > 0 && topk <= topk_group * (num_experts / num_expert_group),
+        "topk must satisfy 0 < topk <= topk_group * (num_experts / num_expert_group)");
+    at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
+    at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
+    if (num_tokens == 0) {
+      return std::make_tuple(topk_weights, topk_ids);
+    }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "grouped_topk_kernel", [&] {
-    DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
-      grouped_topk_kernel_impl<scalar_t, kMaxStackE>(
-          topk_weights.data_ptr<float>(),
-          topk_ids.data_ptr<int32_t>(),
-          gating_output.const_data_ptr<scalar_t>(),
-          num_tokens,
-          num_experts,
-          gating_output.stride(0),
-          topk,
-          num_expert_group,
-          topk_group,
-          renormalize);
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "grouped_topk_kernel", [&] {
+      DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
+        grouped_topk_kernel_impl<scalar_t, kMaxStackE>(
+            topk_weights.data_ptr<float>(),
+            topk_ids.data_ptr<int32_t>(),
+            gating_output.const_data_ptr<scalar_t>(),
+            num_tokens,
+            num_experts,
+            gating_output.stride(0),
+            topk,
+            num_expert_group,
+            topk_group,
+            renormalize);
+      });
     });
-  });
-  return std::make_tuple(topk_weights, topk_ids);
+    return std::make_tuple(topk_weights, topk_ids);
 }
 
 // biased grouped topk DeepSeek V3/R1, GLM-4.5, GLM-5-Next
@@ -1214,61 +1198,61 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
     std::optional<double> routed_scaling_factor,
     std::optional<at::Tensor> num_token_non_padded,
     double shared_expert_weight) {
-  // TODO: Will support num_token_non_padded.
-  TORCH_CHECK(
-      num_fused_shared_experts == 0 || num_fused_shared_experts == 1,
-      "num_fused_shared_experts must be 0 or 1, got: ",
-      num_fused_shared_experts);
-  TORCH_CHECK(
-      !num_token_non_padded.has_value(),
-      "num_token_non_padded must be None default value, got: ",
-      num_token_non_padded.value());
+    // TODO: Will support num_token_non_padded.
+    TORCH_CHECK(
+        num_fused_shared_experts == 0 || num_fused_shared_experts == 1,
+        "num_fused_shared_experts must be 0 or 1, got: ",
+        num_fused_shared_experts);
+    TORCH_CHECK(
+        !num_token_non_padded.has_value(),
+        "num_token_non_padded must be None default value, got: ",
+        num_token_non_padded.value());
 
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
-  CHECK_DIM(2, gating_output);
-  CHECK_INPUT(correction_bias);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
+    CHECK_DIM(2, gating_output);
+    CHECK_INPUT(correction_bias);
 
-  const auto st = gating_output.scalar_type();
-  int64_t num_tokens = hidden_states.size(0);
-  int64_t num_experts = gating_output.size(1);
-  TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
-  TORCH_CHECK(correction_bias.numel() == num_experts, "Bias shape mismatch");
-  TORCH_CHECK(
-      num_expert_group > 0 && num_experts % num_expert_group == 0 && num_experts / num_expert_group >= 2,
-      "num_expert_group must divide num_experts with at least two experts per group");
-  TORCH_CHECK(
-      topk_group > 0 && topk_group <= num_expert_group, "topk_group must satisfy 0 < topk_group <= num_expert_group");
-  TORCH_CHECK(topk > num_fused_shared_experts, "topk must be greater than num_fused_shared_experts");
-  TORCH_CHECK(
-      topk - num_fused_shared_experts <= topk_group * (num_experts / num_expert_group),
-      "routed topk exceeds the number of experts in the selected groups");
-  at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
-  at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
-  if (num_tokens == 0) {
-    return std::make_tuple(topk_weights, topk_ids);
-  }
-  float scaling_factor_value = routed_scaling_factor.has_value() ? routed_scaling_factor.value() : 1.0f;
+    const auto st = gating_output.scalar_type();
+    int64_t num_tokens = hidden_states.size(0);
+    int64_t num_experts = gating_output.size(1);
+    TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
+    TORCH_CHECK(correction_bias.numel() == num_experts, "Bias shape mismatch");
+    TORCH_CHECK(
+        num_expert_group > 0 && num_experts % num_expert_group == 0 && num_experts / num_expert_group >= 2,
+        "num_expert_group must divide num_experts with at least two experts per group");
+    TORCH_CHECK(
+        topk_group > 0 && topk_group <= num_expert_group, "topk_group must satisfy 0 < topk_group <= num_expert_group");
+    TORCH_CHECK(topk > num_fused_shared_experts, "topk must be greater than num_fused_shared_experts");
+    TORCH_CHECK(
+        topk - num_fused_shared_experts <= topk_group * (num_experts / num_expert_group),
+        "routed topk exceeds the number of experts in the selected groups");
+    at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
+    at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
+    if (num_tokens == 0) {
+      return std::make_tuple(topk_weights, topk_ids);
+    }
+    float scaling_factor_value = routed_scaling_factor.has_value() ? routed_scaling_factor.value() : 1.0f;
 
-  CPU_DISPATCH_FLOATING_TYPES_EXT(st, correction_bias.scalar_type(), "biased_grouped_topk_kernel", [&] {
-    DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
-      biased_grouped_topk_kernel_impl<scalar_t, param_t, kMaxStackE>(
-          topk_weights.data_ptr<float>(),
-          topk_ids.data_ptr<int32_t>(),
-          gating_output.const_data_ptr<scalar_t>(),
-          correction_bias.const_data_ptr<param_t>(),
-          scaling_factor_value,
-          num_tokens,
-          num_experts,
-          gating_output.stride(0),
-          num_expert_group,
-          topk_group,
-          topk,
-          num_fused_shared_experts,
-          static_cast<float>(shared_expert_weight),
-          renormalize);
+    CPU_DISPATCH_FLOATING_TYPES_EXT(st, correction_bias.scalar_type(), "biased_grouped_topk_kernel", [&] {
+      DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
+        biased_grouped_topk_kernel_impl<scalar_t, param_t, kMaxStackE>(
+            topk_weights.data_ptr<float>(),
+            topk_ids.data_ptr<int32_t>(),
+            gating_output.const_data_ptr<scalar_t>(),
+            correction_bias.const_data_ptr<param_t>(),
+            scaling_factor_value,
+            num_tokens,
+            num_experts,
+            gating_output.stride(0),
+            num_expert_group,
+            topk_group,
+            topk,
+            num_fused_shared_experts,
+            static_cast<float>(shared_expert_weight),
+            renormalize);
+      });
     });
-  });
-  return std::make_tuple(topk_weights, topk_ids);
+    return std::make_tuple(topk_weights, topk_ids);
 }
 
 std::tuple<at::Tensor, at::Tensor> topk_sqrtsoftplus_cpu(
@@ -1277,36 +1261,36 @@ std::tuple<at::Tensor, at::Tensor> topk_sqrtsoftplus_cpu(
     int64_t topk,
     bool renormalize,
     const std::optional<at::Tensor>& correction_bias) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
-  CHECK_DIM(2, gating_output);
-  const int64_t num_tokens = hidden_states.size(0);
-  const int64_t num_experts = gating_output.size(1);
-  TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
-  TORCH_CHECK(topk > 0 && topk <= num_experts, "topk must satisfy 0 < topk <= num_experts");
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
+    CHECK_DIM(2, gating_output);
+    const int64_t num_tokens = hidden_states.size(0);
+    const int64_t num_experts = gating_output.size(1);
+    TORCH_CHECK(gating_output.size(0) == num_tokens, "Number of tokens mismatch");
+    TORCH_CHECK(topk > 0 && topk <= num_experts, "topk must satisfy 0 < topk <= num_experts");
 
-  at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
-  at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
+    at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
+    at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
 
-  at::Tensor correction_bias_f;
-  const float* correction_bias_ptr = nullptr;
-  if (correction_bias.has_value()) {
-    CHECK_EQ(correction_bias->numel(), num_experts);
-    correction_bias_f = correction_bias->to(at::kFloat).contiguous();
-    correction_bias_ptr = correction_bias_f.const_data_ptr<float>();
-  }
+    at::Tensor correction_bias_f;
+    const float* correction_bias_ptr = nullptr;
+    if (correction_bias.has_value()) {
+      CHECK_EQ(correction_bias->numel(), num_experts);
+      correction_bias_f = correction_bias->to(at::kFloat).contiguous();
+      correction_bias_ptr = correction_bias_f.const_data_ptr<float>();
+    }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, gating_output.scalar_type(), "topk_sqrtsoftplus_cpu", [&] {
-    topk_sqrtsoftplus_kernel_impl<scalar_t>(
-        topk_weights.data_ptr<float>(),
-        topk_ids.data_ptr<int32_t>(),
-        gating_output.const_data_ptr<scalar_t>(),
-        correction_bias_ptr,
-        num_tokens,
-        num_experts,
-        gating_output.stride(0),
-        topk,
-        renormalize);
-  });
+    AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, gating_output.scalar_type(), "topk_sqrtsoftplus_cpu", [&] {
+      topk_sqrtsoftplus_kernel_impl<scalar_t>(
+          topk_weights.data_ptr<float>(),
+          topk_ids.data_ptr<int32_t>(),
+          gating_output.const_data_ptr<scalar_t>(),
+          correction_bias_ptr,
+          num_tokens,
+          num_experts,
+          gating_output.stride(0),
+          topk,
+          renormalize);
+    });
 
-  return std::make_tuple(topk_weights, topk_ids);
+    return std::make_tuple(topk_weights, topk_ids);
 }

@@ -404,6 +404,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_mla_sparse_fwd_cpu(
     const std::optional<at::Tensor>& attn_sink,
     const std::optional<at::Tensor>& topk_length);
 
+at::Tensor dequantize_k_cache_paged_dsa_cpu(
+    const at::Tensor& quant_k_cache, const at::Tensor& page_table_1_flattened, int64_t group_size);
+
 // linear attention
 at::Tensor chunk_gated_delta_rule_cpu(
     const at::Tensor& query,
@@ -1160,6 +1163,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "flash_mla_sparse_fwd_cpu(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v=512, "
       "Tensor? attn_sink=None, Tensor? topk_length=None) -> (Tensor, Tensor, Tensor)");
   m.impl("flash_mla_sparse_fwd_cpu", torch::kCPU, &flash_mla_sparse_fwd_cpu);
+
+  m.def(
+      "dequantize_k_cache_paged_dsa_cpu(Tensor quant_k_cache, Tensor page_table_1_flattened, "
+      "int group_size=128) -> Tensor");
+  m.impl("dequantize_k_cache_paged_dsa_cpu", torch::kCPU, &dequantize_k_cache_paged_dsa_cpu);
 
   // linear attn
   m.def(

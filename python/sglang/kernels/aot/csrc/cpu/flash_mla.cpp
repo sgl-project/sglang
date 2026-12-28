@@ -64,6 +64,14 @@
 //
 //  * Online softmax reuses `flash_attn_softmax<at::BFloat16>` (4-way AVX-512 vscalefps exp2),
 //    with optional learnable `attn_sink` applied in the epilogue (natural-log LSE).
+//
+// [NB]: CPU Paged FP8 DSA KV Cache Dequantization (`dequantize_k_cache_paged_dsa_cpu`)
+//
+//  * Gathers packed FP8 DSA KV rows via `page_table_1_flattened` (supporting 2D/3D flat,
+//    4D contiguous, and 4D non-packed `paged_layout` via caller-supplied row-offset lambda).
+//  * Reuses `mm512_load_vec` (`vec_pack.h` / `CVT_FP8_TO_BF16_EXACT`) for bit-exact FP8 E4M3 -> BF16
+//    dequantization, ahead-by-4 cacheline prefetching, and `common.h` `parallel_for` with
+//    `kDequantParallelThreshold = 81920` elements to skip OpenMP fork/join on small T.
 
 #if defined(CPU_CAPABILITY_AVX512)
 
@@ -779,8 +787,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_mla_sparse_fwd_cpu(
     int64_t d_v,
     const std::optional<at::Tensor>& attn_sink,
     const std::optional<at::Tensor>& topk_length) {
-  RECORD_FUNCTION("sgl-kernel::flash_mla_sparse_fwd_cpu", std::vector<c10::IValue>({q, kv, indices}));
-
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
   CHECK_DIM(3, q);
   TORCH_CHECK(q.scalar_type() == at::kBFloat16, "flash_mla_sparse_fwd_cpu: q must be bfloat16, got ", q.scalar_type());
@@ -1010,6 +1016,223 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_mla_sparse_fwd_cpu(
   return std::make_tuple(out, max_logits, lse);
 }
 
+namespace {
+
+constexpr int64_t kDequantParallelThreshold = 81920;
+
+inline std::pair<int64_t, int64_t> infer_dsa_dims(int64_t dim_quant, int64_t group_size) {
+  for (int64_t dim_rope : {int64_t{0}, int64_t{64}}) {
+    const int64_t rem = dim_quant - 2 * dim_rope;
+    if (rem <= 0) {
+      continue;
+    }
+    const int64_t scaled_width = rem * group_size;
+    if (scaled_width % (group_size + 4) != 0) {
+      continue;
+    }
+    const int64_t dim_nope = scaled_width / (group_size + 4);
+    if (dim_nope > 0 && dim_nope % group_size == 0) {
+      return {dim_nope, dim_rope};
+    }
+  }
+  TORCH_CHECK(
+      false,
+      "dequantize_k_cache_paged_dsa_cpu: unsupported packed DSA KV row width ",
+      dim_quant,
+      " for group_size=",
+      group_size);
+}
+
+template <typename index_t, typename OffsetFn>
+void dequantize_k_cache_paged_dsa_impl(
+    at::BFloat16* __restrict__ out,
+    const at::Float8_e4m3fn* __restrict__ src,
+    const index_t* __restrict__ page_table,
+    int64_t num_tokens,
+    int64_t max_tokens,
+    int64_t dim_nope,
+    int64_t dim_rope,
+    int64_t dim_quant,
+    int64_t group_size,
+    OffsetFn&& compute_offset) {
+  const int64_t out_dim = dim_nope + dim_rope;
+  const int64_t num_tiles = dim_nope / group_size;
+  const int64_t rope_byte_off = dim_nope + num_tiles * 4;
+  constexpr int64_t kPrefetchDist = 4;
+
+  const int64_t threshold = div_up<int64_t>(kDequantParallelThreshold, out_dim);
+  parallel_for(num_tokens, threshold, [&](int64_t begin, int64_t end) {
+    for (int64_t t = begin; t < end; ++t) {
+      if (t + kPrefetchDist < end) {
+        const int64_t pf_tok = static_cast<int64_t>(page_table[t + kPrefetchDist]);
+        if (pf_tok >= 0 && pf_tok < max_tokens) {
+          const char* pf_ptr = reinterpret_cast<const char*>(src + compute_offset(pf_tok));
+          for (int64_t b = 0; b < dim_quant; b += 64) {
+            _mm_prefetch(pf_ptr + b, _MM_HINT_T0);
+          }
+        }
+      }
+
+      const int64_t tok = static_cast<int64_t>(page_table[t]);
+      TORCH_CHECK(
+          tok >= 0 && tok < max_tokens,
+          "dequantize_k_cache_paged_dsa_cpu: token index ",
+          tok,
+          " out of bounds [0, ",
+          max_tokens,
+          ")");
+      const at::Float8_e4m3fn* __restrict__ src_row = src + compute_offset(tok);
+      const uint8_t* __restrict__ src_bytes = reinterpret_cast<const uint8_t*>(src_row);
+      at::BFloat16* __restrict__ dst_row = out + t * out_dim;
+
+      // Dequantize NoPE per group_size tile via vec_pack.h mm512_load_vec (bit-exact FP8 -> BF16).
+      for (int64_t g = 0; g < num_tiles; ++g) {
+        float scale = 0.f;
+        std::memcpy(&scale, src_bytes + dim_nope + g * 4, sizeof(float));
+        const int64_t base = g * group_size;
+
+#pragma GCC unroll 4
+        for (int64_t d = 0; d < group_size; d += 32) {
+          __m512i out_bf16;
+          mm512_load_vec(src_row + base + d, &scale, 0, 0, 32, out_bf16);
+          _mm512_storeu_si512(dst_row + base + d, out_bf16);
+        }
+      }
+
+      // Copy unquantized BF16 RoPE tail directly.
+      if (dim_rope > 0) {
+        const uint8_t* __restrict__ rope_src = src_bytes + rope_byte_off;
+        at::BFloat16* __restrict__ rope_dst = dst_row + dim_nope;
+        int64_t r = 0;
+        for (; r <= dim_rope - 32; r += 32) {
+          _mm512_storeu_si512(rope_dst + r, _mm512_loadu_si512(rope_src + r * 2));
+        }
+        if (r < dim_rope) {
+          std::memcpy(rope_dst + r, rope_src + r * 2, static_cast<size_t>((dim_rope - r) * 2));
+        }
+      }
+    }
+  });
+}
+
+}  // namespace
+
+// Paged FP8 DSA KV cache dequantization:
+//   quant_k_cache          : [S, dim_quant], [S, 1, dim_quant], or [num_blocks, block_size, 1, dim_quant]
+//                            float8_e4m3fn (supports non-packed 4D page_stride matching paged_layout)
+//   page_table_1_flattened : [num_tokens], int32 or int64
+//   group_size             : per-group FP8 scale tile size (default 128, multiple of 32)
+// Returns: [num_tokens, 1, dim_nope + dim_rope], bfloat16
+at::Tensor dequantize_k_cache_paged_dsa_cpu(
+    const at::Tensor& quant_k_cache, const at::Tensor& page_table_1_flattened, int64_t group_size) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(quant_k_cache);
+  TORCH_CHECK(
+      quant_k_cache.scalar_type() == at::kFloat8_e4m3fn,
+      "dequantize_k_cache_paged_dsa_cpu: quant_k_cache must be float8_e4m3fn, got ",
+      quant_k_cache.scalar_type());
+  TORCH_CHECK(
+      group_size > 0 && group_size % 32 == 0,
+      "dequantize_k_cache_paged_dsa_cpu: group_size must be a positive multiple of 32, got ",
+      group_size);
+
+  CHECK_DIM(1, page_table_1_flattened);
+  CHECK_CONTIGUOUS(page_table_1_flattened);
+  TORCH_CHECK(
+      page_table_1_flattened.scalar_type() == at::kInt || page_table_1_flattened.scalar_type() == at::kLong,
+      "dequantize_k_cache_paged_dsa_cpu: page_table_1_flattened must be int32 or int64, got ",
+      page_table_1_flattened.scalar_type());
+
+  const int64_t dim_quant = quant_k_cache.size(-1);
+  const auto [dim_nope, dim_rope] = infer_dsa_dims(dim_quant, group_size);
+
+  int64_t max_tokens = 0;
+  int64_t page_size = 1;
+  int64_t kv_strideP = 0;
+  int64_t kv_strideS = 0;
+  bool is_paged = false;
+
+  if (quant_k_cache.dim() == 2) {
+    max_tokens = quant_k_cache.size(0);
+    kv_strideS = quant_k_cache.stride(0);
+  } else if (quant_k_cache.dim() == 3) {
+    CHECK_EQ(quant_k_cache.size(1), 1);
+    max_tokens = quant_k_cache.size(0);
+    kv_strideS = quant_k_cache.stride(0);
+  } else if (quant_k_cache.dim() == 4) {
+    CHECK_EQ(quant_k_cache.size(2), 1);
+    const int64_t num_blocks = quant_k_cache.size(0);
+    const int64_t block_size = quant_k_cache.size(1);
+    max_tokens = num_blocks * block_size;
+    if (block_size == 1) {
+      kv_strideS = quant_k_cache.stride(0);
+    } else if (quant_k_cache.stride(0) == block_size * quant_k_cache.stride(1)) {
+      kv_strideS = quant_k_cache.stride(1);
+    } else {
+      is_paged = true;
+      page_size = block_size;
+      kv_strideP = quant_k_cache.stride(0);
+      kv_strideS = quant_k_cache.stride(1);
+    }
+  } else {
+    TORCH_CHECK(
+        false, "dequantize_k_cache_paged_dsa_cpu: quant_k_cache must be 2D, 3D, or 4D, got ", quant_k_cache.dim(), "D");
+  }
+
+  const int64_t num_tokens = page_table_1_flattened.size(0);
+  auto output = at::empty({num_tokens, 1, dim_nope + dim_rope}, quant_k_cache.options().dtype(at::kBFloat16));
+  if (num_tokens == 0) {
+    return output;
+  }
+
+  const at::Float8_e4m3fn* src_ptr = quant_k_cache.data_ptr<at::Float8_e4m3fn>();
+  at::BFloat16* out_ptr = output.data_ptr<at::BFloat16>();
+
+  AT_DISPATCH_INDEX_TYPES(page_table_1_flattened.scalar_type(), "dequantize_k_cache_paged_dsa_cpu", [&] {
+    const index_t* idx_ptr = page_table_1_flattened.data_ptr<index_t>();
+    if (!is_paged) {
+      dequantize_k_cache_paged_dsa_impl(
+          out_ptr,
+          src_ptr,
+          idx_ptr,
+          num_tokens,
+          max_tokens,
+          dim_nope,
+          dim_rope,
+          dim_quant,
+          group_size,
+          [=](int64_t tok) { return tok * kv_strideS; });
+    } else if ((page_size & (page_size - 1)) == 0) {
+      const int page_shift = __builtin_ctzll(static_cast<unsigned long long>(page_size));
+      const int64_t page_mask = page_size - 1;
+      dequantize_k_cache_paged_dsa_impl(
+          out_ptr,
+          src_ptr,
+          idx_ptr,
+          num_tokens,
+          max_tokens,
+          dim_nope,
+          dim_rope,
+          dim_quant,
+          group_size,
+          [=](int64_t tok) { return (tok >> page_shift) * kv_strideP + (tok & page_mask) * kv_strideS; });
+    } else {
+      dequantize_k_cache_paged_dsa_impl(
+          out_ptr,
+          src_ptr,
+          idx_ptr,
+          num_tokens,
+          max_tokens,
+          dim_nope,
+          dim_rope,
+          dim_quant,
+          group_size,
+          [=](int64_t tok) { return (tok / page_size) * kv_strideP + (tok % page_size) * kv_strideS; });
+    }
+  });
+
+  return output;
+}
+
 #else
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_mla_sparse_fwd_cpu(
@@ -1021,6 +1244,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_mla_sparse_fwd_cpu(
     const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&) {
   TORCH_CHECK(false, "flash_mla_sparse_fwd_cpu: requires CPU_CAPABILITY_AVX512!");
+}
+
+at::Tensor dequantize_k_cache_paged_dsa_cpu(const at::Tensor&, const at::Tensor&, int64_t) {
+  TORCH_CHECK(false, "dequantize_k_cache_paged_dsa_cpu: requires CPU_CAPABILITY_AVX512!");
 }
 
 #endif

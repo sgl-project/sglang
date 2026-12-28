@@ -290,7 +290,7 @@ inline void balance211(T n, T nth, T ith, T& n_start, T& n_end) {
 }
 
 template <typename func_t>
-inline void parallel_for(int64_t n, const func_t& f, int64_t threshold = 2) {
+inline void parallel_for(int64_t n, int64_t threshold, const func_t& f) {
   if (n <= 0) {
     return;
   }
@@ -312,6 +312,11 @@ inline void parallel_for(int64_t n, const func_t& f, int64_t threshold = 2) {
 #else
   f(0, n);
 #endif
+}
+
+template <typename func_t>
+inline void parallel_for(int64_t n, const func_t& f) {
+  parallel_for(n, 2, f);
 }
 
 // Adaptive 2D/1D partition over [0, m) x [0, n) using the full OpenMP team
