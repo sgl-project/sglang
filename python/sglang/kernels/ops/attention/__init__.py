@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 # (module, public_fn) migrated from layers/attention/triton_ops + model_executor.
 _TRITON_KERNELS = [
     ("decode_attention", "decode_attention_fwd"),
+    ("fp4_block16_attention", "decode_attention_fp4_block16_fwd"),
+    ("fp4_block16_attention", "gather_dequant_fp4_block16_kv"),
     ("extend_attention", "extend_attention_fwd"),
     ("extend_attention", "build_unified_kv_indices"),
     ("prefill_attention", "context_attention_fwd"),
@@ -76,6 +78,7 @@ del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",
@@ -147,6 +150,10 @@ for _mod, _fn in (
     ("minimax_sparse.prefill.flash_with_topk_idx", "flash_prefill_with_topk_index"),
     # DeepSeek DSA
     ("dsa.triton_sparse_mla", "triton_sparse_mla_fwd"),
+    ("dsa.sparse_mqa_indexer", "quantize_sparse_mqa_queries"),
+    ("dsa.sparse_mqa_indexer", "store_sparse_mqa_keys"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fwd"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fp8_fwd"),
     ("dsa.transform_index", "transform_index_page_table_prefill"),
     ("dsa.transform_index", "transform_index_page_table_decode"),
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
@@ -234,6 +241,19 @@ register_op(
     KernelBackend.TRITON,
     spec.HIP_ONLY,
     module="dspark_ring_window_hip",
+)
+# gfx950 DeepSeek-V4 attention block (srt/layers/attention/dsv4/hip_attn_block.py).
+register_op(
+    "attention.dsv4_fused_qkv_a_reduce_q_norm_quant",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.q_front_fused_hip:fused_qkv_a_reduce_q_norm_quant",
+)
+register_op(
+    "attention.dsv4_compress_forward_bf16in",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
 )
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
@@ -601,6 +621,12 @@ register_op(
 for _op in ("attention.indexer_q_quant_head_gate", "attention.indexer_head_gate"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_SM89_PLUS, module="dsa.head_gate")
 del _op
+register_op(
+    "attention.indexer_fp4_front_prenorm",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dsa.fp4_index_hip",
+)
 for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
@@ -608,6 +634,18 @@ for _mod, _fn in (
     ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _mod, _fn
+
+for _mod, _fn in (
+    ("verify_prepare", "prepare_verify_members"),
+    ("verify_commit", "commit_verify_pending_cuda"),
+):
+    register_op(
+        f"attention.ling_csa_{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.attention.ling.csa_{_mod}:{_fn}",
+    )
 del _mod, _fn
 
 register_op("attention.ssmax_scale_q", KernelBackend.TRITON, module="ssmax")

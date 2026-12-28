@@ -78,6 +78,10 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     Mxfp4FlashinferTrtllmMoEMethod,
 )
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
@@ -104,6 +108,7 @@ from sglang.srt.models.mimo_audio import AudioEncoderMixin, MiMoAudioEncoderConf
 from sglang.srt.models.mimo_vl import MiMoVisionTransformer, MiMoVLVisionConfig
 from sglang.srt.models.utils import configure_dflash_capture
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -1331,7 +1336,10 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
             self.visual = MiMoVisionTransformer(
                 MiMoVLVisionConfig.from_dict(vision_config),
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-                quant_config=None,
+                quant_config=resolve_vision_quant_config(
+                    quant_config,
+                    vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+                ),
                 prefix=add_prefix("visual", prefix),
             )
             self.build_audio_encoder(MiMoAudioEncoderConfig(**audio_config))
@@ -1821,8 +1829,8 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def load_kv_cache_scales(self, quantization_param_path: str) -> None:
         if self.model is not None:

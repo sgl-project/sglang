@@ -104,6 +104,9 @@ def find_steady_state_window(
 
 
 def _token_timestamps(output: RequestFuncOutput) -> List[float]:
+    # The fallback length may be a request cap, not a reported token count.
+    if output.ttft == 0.0 and not output.itl and output.output_len_reported:
+        return [output.start_time + output.latency]
     timestamps = [output.start_time + output.ttft]
     for inter_token_latency in output.itl:
         timestamps.append(timestamps[-1] + inter_token_latency)
