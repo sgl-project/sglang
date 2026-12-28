@@ -81,6 +81,7 @@ from sglang.srt.models.utils import (
     vision_window_index,
 )
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
 from sglang.srt.multimodal.vision_geometry_cache import (
     BoundedVisionGeometryCache,
     tensor_version_token,
@@ -778,8 +779,8 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
         # in qwen-vl, last dim is the same
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+        pixel_values = materialize_pixel_features(
+            items, device=self.visual.device, dtype=self.visual.dtype
         )
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
 
