@@ -151,7 +151,7 @@ def _band(
     kv_token_id_vs_position_offset: int,
 ) -> CanaryBand:
     window = sub_pool == IdSpaceKind.SLIDING_WINDOW
-    num_slots, sources = _slots_and_sources(
+    num_slots, sources, fingerprints_v = _slots_and_sources(
         pool, sub_pool=sub_pool, view=view, read_bytes=read_bytes, fold_v=fold_v
     )
     swa_lut = None
@@ -166,6 +166,7 @@ def _band(
         kind=PoolKind.SWA if window else PoolKind.FULL,
         labels=alloc_canary_buf(num_slots=num_slots, device=device),
         real_kv_sources=sources,
+        fingerprints_v=fingerprints_v,
         first_slot=view.page_size,
         swa_index_lut=swa_lut,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
@@ -175,7 +176,7 @@ def _band(
 
 def _slots_and_sources(
     pool: KVCache, *, sub_pool: str, view: object, read_bytes: int, fold_v: bool
-) -> tuple[int, tuple[RealKvSource, ...]]:
+) -> tuple[int, tuple[RealKvSource, ...], bool]:
     """A view's slot count and the bytes its labels fingerprint: the first
     layer's K (and V when folded) of an MHA view, the first layer's latent rows
     of an MLA view, and a DSA view's index keys too."""
@@ -188,15 +189,16 @@ def _slots_and_sources(
     # The pool's slots: an HND or vectorized_5d buffer's leading dim counts pages.
     num_slots = view.size + view.page_size
     if spec.rows == "separate_kv":
-        return num_slots, _mha_sources(view, read_bytes=read_bytes, fold_v=fold_v)
+        sources = _mha_sources(view, read_bytes=read_bytes, fold_v=fold_v)
+        return num_slots, sources, fold_v and read_bytes > 0
     if read_bytes == 0:
-        return num_slots, ()
+        return num_slots, (), False
     sources = make_row_source(
         layer_buffer=_first_kept_layer(view.kv_buffer), read_bytes=read_bytes
     )
     if spec.rows == "indexed_latent":
         sources += _index_key_source(view, read_bytes=read_bytes)
-    return num_slots, sources
+    return num_slots, sources, False
 
 
 def _mha_sources(
