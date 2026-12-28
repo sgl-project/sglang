@@ -17,23 +17,6 @@ def lora_compatible_layout_enabled() -> bool:
     return get_lora().enable_lora
 
 
-def use_inkling_shared_fused_moe(
-    *,
-    inference_moe_w13_interleaved: bool = True,
-    shared_sink_serves_fp4: bool = False,
-) -> bool:
-    """Return whether shared experts should use the fused MoE sink."""
-    from sglang.srt.environ import envs
-
-    if not inference_moe_w13_interleaved or shared_sink_serves_fp4:
-        return True
-    if lora_compatible_layout_enabled():
-        return False
-    if envs.SGLANG_OPT_USE_INKLING_SHARED_FUSED_MOE.is_set():
-        return envs.SGLANG_OPT_USE_INKLING_SHARED_FUSED_MOE.get()
-    return False
-
-
 def bf16_routed_uses_stock_fused_moe(
     quant_config: QuantizationConfig | None,
 ) -> bool:

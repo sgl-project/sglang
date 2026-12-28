@@ -52,15 +52,10 @@ def aiter_can_use_preshuffle_paged_mqa() -> bool:
       * whether ``GetKAndS.execute`` uses the aiter or the triton implementation
 
     The result is cached so the cost is paid once per process.
-
-    Set ``SGLANG_DSA_HIP_DISABLE_PRESHUFFLE=1`` to force the legacy path even when
-    the gluon kernel would otherwise be available (useful for CI bisection).
     """
     if not is_hip():
         return False
     if not use_aiter():
-        return False
-    if envs.SGLANG_DSA_HIP_DISABLE_PRESHUFFLE.get():
         return False
     if get_bool_env_var("AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS"):
         return True
@@ -186,6 +181,12 @@ def kv_balanced_row_bounds(
     batch, balanced by each row's KV length (what the indexer logits and top-k
     cost scale with); host-only math."""
     row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, num_rows)
+    return _kv_balanced_row_bounds(row_kv, num_rows, parts)
+
+
+def _kv_balanced_row_bounds(
+    row_kv: Optional[torch.Tensor], num_rows: int, parts: int
+) -> list[int]:
     if row_kv is not None:
         cum = torch.cumsum(row_kv, 0)
         targets = cum[-1] * torch.arange(1, parts, dtype=torch.int64) // parts
@@ -212,11 +213,44 @@ def sparse_attention_balanced(
     row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
     if row_kv is None:
         return False
-    cum = torch.cat(
-        [row_kv.new_zeros(1), torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)]
-    )
+    return _sparse_work_balanced(bounds, _sparse_work_prefix(row_kv, top_k), tolerance)
+
+
+def _sparse_work_prefix(row_kv: torch.Tensor, top_k: int) -> torch.Tensor:
+    work = row_kv.clamp(max=top_k) + top_k
+    return torch.cat([work.new_zeros(1), work.cumsum(0)])
+
+
+def _sparse_work_balanced(
+    bounds: list[int], cum: torch.Tensor, tolerance: float = 1.1
+) -> bool:
     block = torch.diff(cum[torch.tensor(bounds, dtype=torch.int64)])
     return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
+
+
+def shard_q_row_bounds(
+    seq_lens_cpu: torch.Tensor,
+    extend_lens: list[int],
+    num_rows: int,
+    parts: int,
+    top_k: int,
+    *,
+    try_even: bool,
+) -> Optional[list[int]]:
+    """Prefer KV-balanced cuts, then optionally try equal rows on the same work prefix."""
+    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, num_rows)
+    if row_kv is None:
+        return None
+    bounds = _kv_balanced_row_bounds(row_kv, num_rows, parts)
+    work = _sparse_work_prefix(row_kv, top_k)
+    if _sparse_work_balanced(bounds, work):
+        return bounds
+    if try_even:
+        per = -(-num_rows // parts)
+        bounds = [min(r * per, num_rows) for r in range(parts + 1)]
+        if _sparse_work_balanced(bounds, work):
+            return bounds
+    return None
 
 
 def compute_dsa_seqlens(original_seq_lens, dsa_index_topk: int, index_kpool: int = 1):
