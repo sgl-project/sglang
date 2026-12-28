@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
@@ -637,7 +638,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             self.assertEqual(len(backend.submit_lookup.call_args.args[1][0].keys), 2)
             backend.prefetch_futures[-1].set_result(True)
             cache.linker.check_prefetch_events()
-            req.init_next_round_input(cache, cow_mamba=False)
+            req.init_next_round_input(cache, match_mode=PrefixMatchMode.PROBE)
             self.assertEqual(req.prefix_len, 4)
         self._assert_balanced(cache, allocator)
 
