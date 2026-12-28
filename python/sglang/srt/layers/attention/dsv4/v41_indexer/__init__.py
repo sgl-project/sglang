@@ -96,8 +96,12 @@ def make_full_topk_indexer(
     req_to_token: torch.Tensor,
     index_heads: int,
     index_topk: int,
+    candidate_topk_blocks: int,
+    candidate_block_size: int,
     selector: TopKSelector,
 ) -> FullTopKIndexer:
+    from . import verify_sm90
+
     # Prefill top-k from the sampled-threshold fp4 indexer (kernels/ops/attention/dsa/litetopk_prefill) where it
     # reproduces and beats the DeepGEMM + DeepSelect path: bf16 head weights, 32 index heads, a supported top-k.
     # 64 heads remains supported by the kernel but is disabled here until it beats dense DeepGEMM + DeepSelect at long context.
@@ -118,6 +122,12 @@ def make_full_topk_indexer(
         use_deep_gemm_decode=is_sm100_or_newer(),
         selector=selector,
         use_prefill_lite_topk=use_prefill_lite_topk,
+        verify_rows_per_request=verify_sm90.prepare(
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
+            req_to_token=req_to_token,
+            selector=selector,
+        ),
     )
 
 
@@ -132,8 +142,15 @@ def make_candidate_indexer(
 ) -> Tuple[PrefillCandidates, DecodeCandidates]:
     from sglang.srt.runtime_context import get_parallel
 
+    from . import verify_sm90
     from .dense_blocks import DenseBlocksBackend
 
+    verify_rows_per_request = verify_sm90.prepare(
+        candidate_topk_blocks=candidate_topk_blocks,
+        candidate_block_size=candidate_block_size,
+        req_to_token=req_to_token,
+        selector=selector,
+    )
     use_deep_gemm_prefill = _use_deep_gemm_prefill()
     use_sm90_prefill_scores = not use_deep_gemm_prefill and _use_sm90_prefill_scores()
     dense_blocks = DenseBlocksBackend(
@@ -149,6 +166,7 @@ def make_candidate_indexer(
             and envs.SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL.get()
         ),
         selector=selector,
+        verify_rows_per_request=verify_rows_per_request,
     )
     # Without candidate blocks no layer is a candidate source or consumer.
     # Stays strict SM100 on purpose: the sparse-table path needs DeepGEMM's

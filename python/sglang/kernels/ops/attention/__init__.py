@@ -267,6 +267,15 @@ register_op(
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
+# DeepSeek-V4.1 verify-step index layers; sm_90a WGMMA.
+for _fn in ("full", "source", "consume"):
+    register_op(
+        f"attention.dsv41_indexer_decode_{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_SM90_ONLY,
+        module="dsv4.indexer_decode_sm90",
+    )
+del _fn
 register_op(
     "attention.cute_sparse_mla_h16_fwd",
     KernelBackend.CUTE_DSL,

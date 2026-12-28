@@ -27,6 +27,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALI
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, get_platform
 
+from . import verify_sm90
 from .scoring import (
     CandidateRows,
     DeepGEMMPrefillData,
@@ -125,6 +126,7 @@ class DenseBlocksBackend:
         use_deep_gemm_consume: bool,
         selector: TopKSelector,
         use_sm90_deep_gemm_consume: bool = False,
+        verify_rows_per_request: Optional[int] = None,
     ) -> None:
         self.token_to_kv_pool = token_to_kv_pool
         self.req_to_token = req_to_token
@@ -139,6 +141,8 @@ class DenseBlocksBackend:
         if candidate_topk_blocks > 0 and (platform.is_sm90 or platform.is_sm120):
             # Paged decode selects, masks and maps blocks of this size only.
             assert candidate_block_size == CANDIDATE_BLOCK_SIZE
+        # verify_sm90.prepare: the verify batches the SM90 kernels take
+        self.verify_rows_per_request = verify_rows_per_request
 
     def publish_prefill(self, inputs: PrefillInputs):
         if self.use_deep_gemm_publish:
@@ -172,6 +176,14 @@ class DenseBlocksBackend:
         self._torch_consume_prefill(inputs, published)
 
     def publish_decode(self, inputs: DecodeInputs):
+        published = verify_sm90.source(
+            inputs,
+            rows_per_request=self.verify_rows_per_request,
+            pool=self.token_to_kv_pool,
+            req_to_token=self.req_to_token,
+        )
+        if published is not None:
+            return published
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -224,6 +236,15 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        if isinstance(published, verify_sm90.Published):
+            verify_sm90.consume(
+                inputs,
+                published,
+                rows_per_request=self.verify_rows_per_request,
+                pool=self.token_to_kv_pool,
+                req_to_token=self.req_to_token,
+            )
+            return
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,

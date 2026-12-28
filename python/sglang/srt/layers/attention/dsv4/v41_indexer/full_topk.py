@@ -3,7 +3,7 @@ DeepGEMM prefill on SM90 and SM100+, DeepGEMM decode on SM100+, torch elsewhere.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -19,6 +19,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
 
+from . import verify_sm90
 from .scoring import (
     decode_scores,
     dense_prefill_topk,
@@ -58,6 +59,7 @@ class FullTopKIndexer:
         use_deep_gemm_decode: bool,
         selector: TopKSelector,
         use_prefill_lite_topk: bool = False,
+        verify_rows_per_request: Optional[int] = None,
     ):
         self.token_to_kv_pool = token_to_kv_pool
         self.req_to_token = req_to_token
@@ -65,6 +67,8 @@ class FullTopKIndexer:
         self.use_prefill_lite_topk = use_prefill_lite_topk
         self.use_deep_gemm_decode = use_deep_gemm_decode
         self.selector = selector
+        # verify_sm90.prepare: the verify batches the SM90 kernels take
+        self.verify_rows_per_request = verify_rows_per_request
         # DeepSelect's paged decode fuses its own selection, so FlashInfer skips it.
         self.use_deep_select_decode = (
             selector.backend.is_sgl_kernel()
@@ -79,6 +83,13 @@ class FullTopKIndexer:
             self._torch_prefill(inputs)
 
     def topk_decode(self, inputs: DecodeInputs) -> None:
+        if verify_sm90.full(
+            inputs,
+            rows_per_request=self.verify_rows_per_request,
+            pool=self.token_to_kv_pool,
+            req_to_token=self.req_to_token,
+        ):
+            return
         if self.use_deep_gemm_decode:
             self._deep_gemm_decode(inputs)
         else:
