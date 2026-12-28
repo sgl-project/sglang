@@ -20,6 +20,11 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.vla.observation import (
     collate_vla_observation_batches,
 )
+from sglang.multimodal_gen.runtime.vla.overlap import (
+    finalize_actions,
+    second_stage,
+    stage_timer,
+)
 from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_prefix_context,
     broadcast_tensor_from_rank,
@@ -186,6 +191,10 @@ class VLAPrefixEncodingStage(PipelineStage):
         self.policy_model = policy_model
         self.prefix_cache = prefix_cache
 
+    def _encode_prefix(self, batches, observation, **kwargs):
+        with stage_timer(map(vla_state, batches), "prefix_ms"):
+            return self.policy_model.encode_prefix(observation, **kwargs)
+
     def run_grouped_requests(
         self,
         batches: list[Req],
@@ -207,7 +216,8 @@ class VLAPrefixEncodingStage(PipelineStage):
                 vla_state(batch)["observation_batch"] for batch in group_batches
             ]
             grouped_observation = collate_vla_observation_batches(observations)
-            prefix_context = self.policy_model.encode_prefix(
+            prefix_context = self._encode_prefix(
+                group_batches,
                 grouped_observation,
                 use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
             )
@@ -337,7 +347,8 @@ class VLAPrefixEncodingStage(PipelineStage):
 
         # 3. run encoding
         cuda_graph_enabled = _cuda_graph_enabled(batch)
-        prefix_context = self.policy_model.encode_prefix(
+        prefix_context = self._encode_prefix(
+            [batch],
             observation,
             use_cuda_graph=cuda_graph_enabled and not cache_enabled,
             bucket_prompt=cuda_graph_enabled,
@@ -411,29 +422,9 @@ class VLAActionDenoisingStage(PipelineStage):
                 raise ValueError("pi0.5 RTC guidance does not support grouped requests")
 
             start = time.perf_counter()
-            options = vla_options(group_batches[0])
             observation = vla_state(group_batches[0])["observation_group"]
-            if self.policy_model.ragged_actions_supported(prefix_context):
-                actions = self.policy_model.sample_actions_ragged(
-                    prefix_context,
-                    noise=observation.noise,
-                    num_steps=group_batches[0].num_inference_steps,
-                    use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
-                )
-            else:
-                actions = self.policy_model.sample_actions(
-                    observation,
-                    prefix_context,
-                    noise=observation.noise,
-                    num_steps=group_batches[0].num_inference_steps,
-                    use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
-                    generator=None,
-                )
-            synchronize_vla_action_tensor(actions)
-            actions_out = materialize_vla_action_batch(
-                actions,
-                server_args.pipeline_config.output_action_dim,
-                str(options.get("output_format") or "list"),
+            actions_out = self._run_actions(
+                group_batches, observation, prefix_context, server_args
             )
             action_ms = (time.perf_counter() - start) * 1000
             parallel_info = self.policy_model.action_parallel_info(prefix_context)
@@ -446,6 +437,47 @@ class VLAActionDenoisingStage(PipelineStage):
                 results[index] = batch
 
         return [result for result in results if result is not None]
+
+    def _sample_actions(self, batches, observation, prefix_context):
+        batch = batches[0]
+        kwargs = dict(
+            noise=observation.noise if observation is not None else None,
+            num_steps=batch.num_inference_steps,
+            use_cuda_graph=_cuda_graph_enabled(batch),
+        )
+        if len(batches) > 1 and self.policy_model.ragged_actions_supported(
+            prefix_context
+        ):
+            return self.policy_model.sample_actions_ragged(prefix_context, **kwargs)
+        guidance = rtc_guidance(batch)
+        if guidance is not None:
+            kwargs["rtc_guidance"] = guidance
+        return self.policy_model.sample_actions(
+            observation,
+            prefix_context,
+            generator=batch.generator if len(batches) == 1 else None,
+            **kwargs,
+        )
+
+    def _run_actions(self, batches, observation, prefix_context, server_args):
+        with second_stage(observation, prefix_context) as overlap:
+            with stage_timer(map(vla_state, batches), "action_denoise_ms"):
+                actions = self._sample_actions(batches, observation, prefix_context)
+            if overlap is not None:
+                host = finalize_actions(actions)[
+                    ..., : server_args.pipeline_config.output_action_dim
+                ]
+                if len(batches) == 1:
+                    vla_state(batches[0])["actions_output"] = host[0]
+                return host
+        synchronize_vla_action_tensor(actions)
+        if len(batches) == 1:
+            return actions
+        return materialize_vla_action_batch(
+            actions,
+            server_args.pipeline_config.output_action_dim,
+            str(vla_options(batches[0]).get("output_format") or "list"),
+        )
 
     def _run_segmented_requests(
         self, batches: list[Req], server_args: ServerArgs
@@ -554,19 +586,9 @@ class VLAActionDenoisingStage(PipelineStage):
             )
         elif should_run_action:
             # broadcast PrefixContext from action root rank to action ranks
-            noise = observation.noise if observation is not None else None
-            # Only guided requests pass the keyword, so other calls stay unchanged.
-            rtc_kwargs = {} if guidance is None else {"rtc_guidance": guidance}
-            actions = self.policy_model.sample_actions(
-                observation,
-                prefix_context,
-                noise=noise,
-                num_steps=batch.num_inference_steps,
-                use_cuda_graph=_cuda_graph_enabled(batch),
-                generator=batch.generator,
-                **rtc_kwargs,
+            actions = self._run_actions(
+                [batch], observation, prefix_context, server_args
             )
-            synchronize_vla_action_tensor(actions)
         else:
             actions = None
 

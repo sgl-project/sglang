@@ -147,6 +147,7 @@ class Scheduler(
 
     # instances built without __init__ (tests) still get a lock for the socket
     _socket_lock = threading.Lock()
+    _batch_overlap = None
 
     metrics: DiffusionMetrics | None = None
 
@@ -283,6 +284,9 @@ class Scheduler(
                 max_workers=1, thread_name_prefix="sgl-diffusion-finalize"
             )
 
+        self._batch_overlap = worker.pipeline.build_batch_overlap(
+            self, local_rank, gpus_per_replica
+        )
         self._init_disagg_state(server_args, local_rank)
 
         if self._batch_metrics_enabled:
@@ -1604,6 +1608,15 @@ class Scheduler(
             self._disagg_event_loop()
             return
 
+        if self._batch_overlap is not None:
+            return self._batch_overlap.run_loop()
+        self._monolithic_event_loop()
+
+    def _monolithic_event_loop(self) -> None:
+        overlap = self._batch_overlap
+        next_batch = (
+            self.get_next_batch_to_run if overlap is None else overlap.next_batch
+        )
         if self.receiver is not None:
             logger.debug("Driver scheduler of dp replica %d listening", self.dp_replica)
 
@@ -1654,8 +1667,10 @@ class Scheduler(
                 continue
 
             # 2: execute, make sure a reply is always sent
-            items = self.get_next_batch_to_run()
+            items = next_batch()
             if not items:
+                if overlap is not None and overlap.wait_for_completion():
+                    continue
                 release_wait_s = None
                 if (
                     release_cache_if_idle is not None
@@ -1701,6 +1716,8 @@ class Scheduler(
                         and get_first_generation_req(req) is not None
                     ):
                         self.metrics.observe_batch(1, "request_group")
+            if overlap is not None and overlap.try_dispatch(items):
+                continue
             if self._pi05_segments_enabled() and all(
                 self._is_pi05_segment_request(req) for _, req in items
             ):
@@ -1774,6 +1791,8 @@ class Scheduler(
                     for _, req in items:
                         self.metrics.finish(id(req), error=True)
 
+        if overlap is not None:
+            overlap.drain()
         self._drain_deferred_replies()
         self._log_batch_metrics_summary()
 

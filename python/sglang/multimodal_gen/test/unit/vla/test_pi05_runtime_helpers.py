@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -32,10 +33,15 @@ from sglang.multimodal_gen.runtime.vla.cuda_graph import (
     VLADenoiseGraphRunner,
     VLADenoiseGraphSignature,
     VLAPrefixGraphRunner,
+    VLAPrefixGraphSignature,
     _BoundedCaptureCache,
     _CapturedDenoiseGraph,
 )
 from sglang.multimodal_gen.runtime.vla.observation import VLAObservationBatch
+from sglang.multimodal_gen.runtime.vla.overlap import (
+    batch_overlap,
+    configure_overlap_graphs,
+)
 from sglang.multimodal_gen.runtime.vla.parallel import VLASplitGroup
 from sglang.multimodal_gen.runtime.vla.pi05.prompt_bucketing import (
     bucket_prompt_tokens,
@@ -121,6 +127,49 @@ def test_denoise_graph_copies_mutable_prefix_graph_output():
         captured.static_prefix_context.prefix_pad_masks,
         current_context.prefix_pad_masks,
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph replay",
+)
+def test_overlapping_actions_keep_their_own_prefix_after_replay():
+    runner = VLAPrefixGraphRunner(max_entries=1, evict_on_miss=True)
+    configure_overlap_graphs(torch.device("cuda"), prefix_runner=runner)
+
+    def encode(inputs):
+        (tokens,) = inputs
+        return PrefixContext(
+            past_key_values=VLADensePrefixCache(((tokens + 1, tokens + 2, None),)),
+            prefix_pad_masks=tokens > 0,
+            prefix_len=tokens.shape[1],
+        )
+
+    outputs = []
+    first = Mock(
+        capture_stream=torch.cuda.Stream(), graph_pool=torch.cuda.graph_pool_handle()
+    )
+    for value, length in enumerate((2, 2, 3)):
+        tokens = torch.full((1, length), float(value), device="cuda")
+        sig = VLAPrefixGraphSignature(
+            1, (tuple(tokens.shape),), ("float32",), (), "single"
+        )
+        if value == 0:
+            # Serial warmup must leave room for the first Green Context capture.
+            runner.capture_or_run(sig, encode, (tokens,))
+            assert runner.cache_info().size == 0
+        with batch_overlap(torch.cuda.current_stream(), first):
+            outputs.append(runner.capture_or_run(sig, encode, (tokens,)))
+
+    info = runner.cache_info()
+    assert (
+        info.captures == 2 and info.hits == info.evictions == 1 and info.failures == 0
+    )
+    for i, output in enumerate(outputs):
+        keys, values, _ = output.past_key_values[0]
+        assert keys.eq(i + 1).all()
+        assert values.eq(i + 2).all()
+        assert output.prefix_pad_masks.eq(bool(i)).all()
 
 
 def test_denoise_graph_copies_a_new_prefix_at_a_recycled_address(monkeypatch):
@@ -210,16 +259,44 @@ def test_graph_cache_evicts_lru_and_releases_graph():
     assert third.graph.reset_calls == 1
 
 
-def test_graph_cache_releases_lru_before_new_capture():
+@pytest.mark.parametrize("overlap", [False, True])
+def test_graph_cache_releases_lru_before_new_capture(monkeypatch, overlap):
+    prefix = VLAPrefixGraphRunner(max_entries=1, evict_on_miss=True)
+    action = VLADenoiseGraphRunner(max_entries=1, evict_on_miss=True)
+    device = torch.device("cuda:0")
+    if overlap:
+        configure_overlap_graphs(device, action, prefix_runner=prefix)
+
+    events = []
+    monkeypatch.setattr(torch.cuda, "synchronize", events.append)
+    for cache in (prefix._cache, action._cache):
+        events.clear()
+        graph = SimpleNamespace(reset=lambda: events.append("reset"))
+        cache.put("first", SimpleNamespace(graph=graph))
+        cache.prepare_admission("first")
+        assert not events
+        cache.prepare_admission("second")
+        assert events == ([device, "reset"] if overlap else ["reset"])
+        assert not cache.entries
+        assert cache.info().evictions == 1
+
+
+def test_overlap_replay_failure_preserves_inflight_buffers(monkeypatch):
     cache = _BoundedCaptureCache("test", max_entries=1, evict_on_miss=True)
-    first = _fake_capture()
-    cache.put("first", first)
+    cache.sync_device_on_release = torch.device("cuda:0")
+    entry = _fake_capture()
+    cache.put("A", entry)
+    waits = []
+    monkeypatch.setattr(torch.cuda, "synchronize", waits.append)
 
-    cache.prepare_admission("second")
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        cache.discard("A", RuntimeError("CUDA error: illegal memory access"))
+    assert cache.get("A") is entry
+    assert not waits and entry.graph.reset_calls == 0
 
-    assert not cache.entries
-    assert first.graph.reset_calls == 1
-    assert cache.info().evictions == 1
+    cache.discard("A", RuntimeError("recoverable"))
+    assert waits == [cache.sync_device_on_release]
+    assert not cache.entries and entry.graph.reset_calls == 1
 
 
 def test_non_evicting_graph_cache_rejects_new_signature_at_capacity():
@@ -336,6 +413,10 @@ def test_pi05_graph_config_validation():
         ({"prompt_token_buckets": [32, 256]}, "max_token_len"),
         ({"prefix_cuda_graph_max_entries": -1}, "prefix_cuda_graph"),
         ({"action_cuda_graph_max_entries": -1}, "action_cuda_graph"),
+        (
+            {"enable_context_action_overlap": True, "enable_segmented_actions": True},
+            "mutually exclusive",
+        ),
     )
     for overrides, match in invalid_configs:
         with pytest.raises(ValueError, match=match):

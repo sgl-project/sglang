@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints import launch_server as ls
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
@@ -195,6 +196,7 @@ class TestLaunchServerShutdown(unittest.TestCase):
         for timeout in (None, 0, 30):
             with self.subTest(timeout=timeout):
                 server_args = SimpleNamespace(
+                    pipeline_config=PipelineConfig(),
                     log_level="info",
                     host="127.0.0.1",
                     port=30000,

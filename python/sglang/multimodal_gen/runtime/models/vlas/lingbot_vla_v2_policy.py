@@ -33,6 +33,10 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
     ExpertConfig,
     PrefixModel,
 )
+from sglang.multimodal_gen.runtime.vla.overlap import (
+    finalize_actions,
+    second_stage,
+)
 
 
 def _raw_name(name: str) -> str:
@@ -325,18 +329,18 @@ class LingbotVlaV2Policy(nn.Module):
             }
             state = obs.pop("state")
             prefix = self.prefix_model(**obs, quality=quality)
-            if graph is not None and num_steps == 10:
-                kv, mask, offset = prefix
-                inputs = (
-                    state,
-                    noise,
-                    mask,
-                    offset,
-                    *(t for pair in kv for t in pair),
-                )
-                denoise = partial(self._denoise_ten_steps, quality=quality)
-                # Graph replay overwrites its output. Own the returned action chunk.
-                actions = graph.run(denoise, inputs, key=quality)[0].clone()
-            else:
+            with second_stage(state, noise, prefix):
+                if graph is not None and num_steps == 10:
+                    kv, mask, offset = prefix
+                    inputs = (
+                        state,
+                        noise,
+                        mask,
+                        offset,
+                        *(t for pair in kv for t in pair),
+                    )
+                    denoise = partial(self._denoise_ten_steps, quality=quality)
+                    actions = graph.run(denoise, inputs, key=quality)[0]
+                    return finalize_actions(actions, graph_output=True)
                 actions = self.action_model(state, noise, prefix, num_steps, quality)
-        return actions
+                return finalize_actions(actions)

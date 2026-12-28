@@ -24,6 +24,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.precision import precision_to_dtype
+from sglang.multimodal_gen.runtime.vla.overlap import (
+    configure_overlap_graphs,
+    current_overlap,
+)
 
 
 class LingBotActionStage(PipelineStage):
@@ -44,7 +48,7 @@ class LingBotActionStage(PipelineStage):
             quality=batch.quality,
             enable_cuda_graph=options.get("enable_cuda_graph", True),
         )
-        return self._output(batch, self.processor.decode(canonical).numpy(), start)
+        return self._output(batch, canonical, start)
 
     def run_grouped_requests(self, batches, server_args):
         results = [None] * len(batches)
@@ -67,13 +71,23 @@ class LingBotActionStage(PipelineStage):
                     s["options"].get("enable_cuda_graph", True) for s in states
                 ),
             )
-            actions = self.processor.decode(canonical).numpy()
-            for (index, req), row in zip(group, actions, strict=True):
+            if current_overlap() is None:
+                canonical = self.processor.decode(canonical).numpy()
+            for (index, req), row in zip(group, canonical, strict=True):
                 results[index] = self._output(req, row, start)
         return results
 
-    @staticmethod
-    def _output(batch, actions, start):
+    def _output(self, batch, actions, start):
+        output = OutputBatch(output=[(actions, start)], metrics=batch.metrics)
+        if current_overlap() is None:
+            self.finish(batch, output)
+        return output
+
+    def finish(self, batch: Req, output: OutputBatch) -> None:
+        # In overlap mode, calibration and validation must wait for the host copy.
+        actions, start = output.output[0]
+        if torch.is_tensor(actions):
+            actions = self.processor.decode(actions).numpy()
         options = batch.extra["vla"]["options"]
         payload = {
             "request_id": batch.request_id,
@@ -87,7 +101,7 @@ class LingBotActionStage(PipelineStage):
                 "policy_ms": vla_timings(batch)["preprocess_ms"]
                 + (perf_counter() - start) * 1000
             }
-        return OutputBatch(output=[payload], metrics=batch.metrics)
+        output.output = [payload]
 
 
 class LingBotVLA2Pipeline(ComposedPipelineBase):
@@ -97,6 +111,27 @@ class LingBotVLA2Pipeline(ComposedPipelineBase):
     pipeline_config_cls = LingBotVLA2PipelineConfig
     sampling_params_cls = LingBotVLA2SamplingParams
     _required_config_modules: ClassVar[list[str]] = []
+
+    def build_batch_overlap(self, scheduler, local_rank: int, gpus_per_replica: int):
+        if not self.server_args.pipeline_config.enable_context_action_overlap:
+            return None
+
+        from sglang.multimodal_gen.runtime.managers.scheduler_components.vla_overlap_scheduler import (
+            VLAOverlapScheduler,
+        )
+
+        return VLAOverlapScheduler.create(
+            scheduler,
+            local_rank,
+            gpus_per_replica,
+            first_stage_sms={
+                ("NVIDIA RTX PRO 6000 Blackwell Server Edition", 188): 176,
+            },
+            can_overlap=lambda req: isinstance(
+                req.sampling_params, LingBotVLA2SamplingParams
+            ),
+            finish=self.get_stage("action_policy").finish,
+        )
 
     def validate_disagg_role(self, role: RoleType) -> None:
         if role != RoleType.MONOLITHIC:
@@ -122,6 +157,11 @@ class LingBotVLA2Pipeline(ComposedPipelineBase):
 
     def initialize_pipeline(self, server_args: ServerArgs) -> None:
         config = server_args.pipeline_config
+        if config.enable_context_action_overlap:
+            model = self.get_module("policy")
+            configure_overlap_graphs(
+                model.device, model.action_graph, model.grouped_action_graph
+            )
         self.processor = LingBotVLA2Processor.from_pretrained(
             robotwin=not config.inputs_normalized, image_size=config.image_size[0]
         )

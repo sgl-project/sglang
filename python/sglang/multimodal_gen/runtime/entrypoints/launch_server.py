@@ -514,6 +514,10 @@ def launch_http_server_only(
     set_global_server_args(server_args)
     configure_media_url_policy(server_args)
     app = create_app(server_args, worker_pids=worker_pids, disagg_server=disagg_server)
+    if server_args.pipeline_config.supports_action_endpoint():
+        from sglang.srt.utils.gc_utils import freeze_gc
+
+        freeze_gc("VLA HTTP server")
     uvicorn.run(
         app,
         use_colors=True,

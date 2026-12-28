@@ -52,6 +52,7 @@ from sglang.multimodal_gen.runtime.vla.observation import (
     VLAObservationBatch,
     tensor_fingerprint,
 )
+from sglang.multimodal_gen.runtime.vla.overlap import configure_overlap_graphs
 from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
@@ -228,6 +229,10 @@ class Pi05PolicyModel(nn.Module):
             # eager denoise adds ~33 ms to every request whose prefix length missed.
             evict_on_miss=True,
         )
+        if config.enable_context_action_overlap:
+            configure_overlap_graphs(
+                device, self.graph_runner, prefix_runner=self.prefix_graph_runner
+            )
         self._ragged_runner: VLARaggedDenoiseRunner | None = None
 
     def _supports_resident_quantization(
@@ -1521,6 +1526,9 @@ class Pi05PolicyModel(nn.Module):
     def _ragged_denoise_runner(self, batch_size: int) -> VLARaggedDenoiseRunner:
         runner = self._ragged_runner
         if runner is None or runner.max_batch_size < batch_size:
+            if runner is not None and self.config.enable_context_action_overlap:
+                # The previous action can still be reading the old runner's arena.
+                torch.cuda.current_stream(self.device).synchronize()
             vision = (
                 self.core_model.paligemma_with_expert.paligemma.config.vision_config
             )

@@ -87,6 +87,7 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
     dit_precision: str = "bf16"
     supports_auto_residency: bool = False
     enable_action_cuda_graph: bool = True
+    enable_context_action_overlap: bool = False
     inputs_normalized: bool | None = None
     image_keys: tuple[str, ...] = field(init=False, default=())
     image_size: tuple[int, int] = field(init=False, default=(0, 0))

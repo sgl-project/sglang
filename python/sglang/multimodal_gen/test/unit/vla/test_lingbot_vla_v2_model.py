@@ -493,6 +493,10 @@ def test_action_graph_refreshes_inputs_and_preserves_previous_result(
     tiny_policy, observation
 ):
     from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
+    from sglang.multimodal_gen.runtime.vla.overlap import (
+        batch_overlap,
+        configure_overlap_graphs,
+    )
 
     model = tiny_policy.cuda()
     model.device = torch.device("cuda")
@@ -549,6 +553,21 @@ def test_action_graph_refreshes_inputs_and_preserves_previous_result(
     assert (grouped.captures, grouped.hits, grouped.evictions) == (2, 1, 0)
     torch.testing.assert_close(predict(cases[-1]), expected[-1], rtol=0, atol=0)
     assert model.action_graph.cache_info().captures == info.captures
+
+    # Submit multiple graph replays and an eager call before reading any result.
+    stream = torch.cuda.Stream()
+    configure_overlap_graphs(
+        model.device, model.action_graph, model.grouped_action_graph
+    )
+    with batch_overlap(stream, object()):
+        pending = [predict(case) for case in cases]
+        pending.append(model.predict_grouped(*args))
+        stream.synchronize()
+    assert model.action_graph.cache_info().failures == 0
+    assert model.grouped_action_graph.cache_info().failures == 0
+    for result, reference in zip(pending, [*expected, eager], strict=True):
+        assert result.is_pinned()
+        torch.testing.assert_close(result, reference.float().cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("requested", [None, "release", "1" * 40])

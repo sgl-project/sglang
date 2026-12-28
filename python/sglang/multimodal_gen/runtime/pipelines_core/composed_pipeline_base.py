@@ -202,6 +202,10 @@ class ComposedPipelineBase(ABC):
 
         self.__post_init__()
 
+    def build_batch_overlap(self, scheduler, local_rank: int, gpus_per_replica: int):
+        """Optionally dispatch an admitted batch while its predecessor is still in flight."""
+        return None
+
     def build_executor(self, server_args: ServerArgs):
         if server_args.num_gpus == 1:
             from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
