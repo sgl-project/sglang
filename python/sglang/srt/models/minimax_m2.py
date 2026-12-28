@@ -132,7 +132,8 @@ def rmsnorm_sumsq_kernel_serial(
     BLOCK_SIZE1: tl.constexpr,
     BLOCK_SIZE2: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
+    # 64-bit row offsets: (B - 1) * stride overflows signed int32 at large B.
+    row_id = tl.program_id(0).to(tl.int64)
     x1_row = x1_ptr + row_id * stride_x1
     x2_row = x2_ptr + row_id * stride_x2
 
@@ -168,16 +169,19 @@ def rmsnorm_apply_kernel_serial(
     D2,  # int
     stride_x1,  # int
     stride_x2,  # int
+    stride_out1,  # int
+    stride_out2,  # int
     tp_world,  # int
     eps,  # float
     BLOCK_SIZE1: tl.constexpr,
     BLOCK_SIZE2: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
+    # 64-bit row offsets: (B - 1) * stride overflows signed int32 at large B.
+    row_id = tl.program_id(0).to(tl.int64)
     x1_row = x1_ptr + row_id * stride_x1
     x2_row = x2_ptr + row_id * stride_x2
-    out1_row = out1_ptr + row_id * stride_x1
-    out2_row = out2_ptr + row_id * stride_x2
+    out1_row = out1_ptr + row_id * stride_out1
+    out2_row = out2_ptr + row_id * stride_out2
 
     sum_sq1 = tl.load(sum_sq_ptr + row_id)
     sum_sq2 = tl.load(sum_sq_ptr + row_id + B)
@@ -279,6 +283,8 @@ def rms_apply_serial(
         D2,
         stride_x1,
         stride_x2,
+        out1.stride(0),
+        out2.stride(0),
         tp_world,
         eps,
         BLOCK_SIZE1,
