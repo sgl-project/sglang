@@ -413,7 +413,7 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
         from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-            MultiLayerEagleWorkerV2,
+            compute_draft_window_reaches,
         )
 
         for draft_window in (8, 32):
@@ -442,11 +442,7 @@ class TestDeclaredParts(CustomTestCase):
                         )
                         for depth in range(2)
                     ]
-                    worker = object.__new__(MultiLayerEagleWorkerV2)
-                    worker._draft_worker = SimpleNamespace(
-                        draft_runner_list=runners, draft_extend_num_front_tokens=front
-                    )
-                    reaches = worker.draft_window_reaches
+                    reaches = compute_draft_window_reaches(runners, front)
                     self.assertEqual(reaches, {"draft_swa": draft_window + front})
                     storage.bind_window_retention(16, reaches)
                     cache = _radix_cache(storage)
@@ -573,7 +569,7 @@ class TestDeclaredParts(CustomTestCase):
                 KVCacheConfigurator, "_unified_pre_alloc_rows", return_value=0
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.get_req_to_token_row_width",
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator.get_req_to_token_row_width",
                 side_effect=lambda context_len: context_len,
             ),
             patch.object(
@@ -2134,11 +2130,8 @@ class TestDeclaredParts(CustomTestCase):
         )
         # PD must admit against reclaimable space without consuming another
         # request's reservation, and realize that credit before allocating.
-        from sglang.srt.disaggregation.decode import DecodePreallocQueue
+        from sglang.srt.mem_cache.capacity import reclaim_for_prealloc
 
-        queue = object.__new__(DecodePreallocQueue)
-        queue.tree_cache = cache
-        queue.token_to_kv_pool_allocator = a
         full_budget = (
             largest_take(a, a.full_attn_allocator.sub_pool_name)
             + cache.full_evictable_size()
@@ -2182,15 +2175,11 @@ class TestDeclaredParts(CustomTestCase):
             pending = create_prefill_budget(a, cache)
             pending.hold_at_least(full_budget - full, {target: swa_budget - swa})
             self.assertEqual(
-                queue._prealloc_reservation_fits(
-                    token_demand(a, need, need), budget=pending
-                ),
+                pending.admits(token_demand(a, need, need)),
                 jointly(full, swa),
             )
         self.assertTrue(jointly(full_budget, swa_budget))
-        self.assertIsNone(
-            queue._reclaim_prealloc_capacity(token_demand(a, need, need), "resume")
-        )
+        self.assertIsNone(reclaim_for_prealloc(cache, a, token_demand(a, need, need)))
         fresh = a.alloc(need)
         self.assertIsNotNone(fresh)
         a.free(fresh)

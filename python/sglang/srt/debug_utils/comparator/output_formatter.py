@@ -33,7 +33,6 @@ if TYPE_CHECKING:
         ConfigRecord,
         ErrorLog,
         InfoLog,
-        LogRecord,
         SummaryRecord,
         _OutputRecord,
         _TableRecord,
@@ -105,9 +104,7 @@ def _format_config_body(record: ConfigRecord) -> str:
     return f"Config: {record.config}"
 
 
-def _format_config_rich_body(
-    record: ConfigRecord, verbosity: Verbosity = "normal"
-) -> RenderableType:
+def _format_config_rich_body(record: ConfigRecord) -> RenderableType:
     lines: list[str] = [f"  [bold]{k}[/] : {v}" for k, v in record.config.items()]
     return Panel("\n".join(lines), title="Comparator Config", border_style="cyan")
 
@@ -222,9 +219,7 @@ def _format_table_body(record: _TableRecord) -> str:
     )
 
 
-def _format_table_rich_body(
-    record: _TableRecord, verbosity: Verbosity = "normal"
-) -> RenderableType:
+def _format_table_rich_body(record: _TableRecord) -> RenderableType:
     import polars as pl
 
     from sglang.srt.debug_utils.comparator.display import (
@@ -274,9 +269,7 @@ def _format_non_tensor_body(record: ComparisonNonTensorRecord) -> str:
     )
 
 
-def _format_non_tensor_rich_body(
-    record: ComparisonNonTensorRecord, verbosity: Verbosity = "normal"
-) -> RenderableType:
+def _format_non_tensor_rich_body(record: ComparisonNonTensorRecord) -> RenderableType:
     suffix: str = record._format_location_suffix()
     name: str = escape(record.name)
     baseline_val: str = escape(record.baseline_value)
@@ -304,9 +297,7 @@ def _format_summary_body(record: SummaryRecord) -> str:
     return text
 
 
-def _format_summary_rich_body(
-    record: SummaryRecord, verbosity: Verbosity = "normal"
-) -> RenderableType:
+def _format_summary_rich_body(record: SummaryRecord) -> RenderableType:
     text: str = (
         f"[bold green]{record.passed} passed[/] │ "
         f"[bold red]{record.failed} failed[/] │ "
@@ -316,13 +307,6 @@ def _format_summary_rich_body(
     if record.errored > 0:
         text += f" │ [bold red]{record.errored} errored[/]"
     return Panel(text, title="SUMMARY", border_style="bold")
-
-
-# ── LogRecord ────────────────────────────────────────────────────────
-
-
-def _format_log_body(record: LogRecord) -> str:
-    return ""
 
 
 # ── Standalone helpers ───────────────────────────────────────────────
