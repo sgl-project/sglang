@@ -472,6 +472,7 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         V_SCALE_IS_TENSOR=v_scale_is_tensor,
         PAGE=page_size,
         HEAD_ELEMS=head_dim,
+        IS_GFX1250=is_gfx1250_supported(),
         num_warps=num_warps,
         num_stages=2,
     )
