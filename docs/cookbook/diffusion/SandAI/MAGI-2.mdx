@@ -15,33 +15,33 @@ import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
 
 ## 1. Quick start
 
-Install MAGI-2 from [SGLang PR #62561](https://github.com/sgl-project/sglang/pull/62561). Check the [SGLang Diffusion prerequisites](/docs/sglang-diffusion/installation) and have Git, Rust (Cargo), FFmpeg and jq available on Linux. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
-
-```bash Fetch the MAGI-2 implementation
-git init sglang-magi2
-cd sglang-magi2
-git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62561/head
-git checkout --detach FETCH_HEAD
-export MODEL_PATH=/data/MAGI-2
-```
+Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
 
 <Tabs>
 <Tab title="NVIDIA CUDA">
 Use `uv` and a driver compatible with CUDA 13.4. The default BF16 configuration on four B300s streams part of the DiT from host memory. Budget about **1 TiB of host RAM**.
 
-```bash Install from the PR checkout
+```bash Install directly from PR #62561
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install -e "python[diffusion]" --prerelease=allow
+uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@refs/pull/62561/head#subdirectory=python'
+export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="AMD ROCm">
-Start with [ROCm](/docs/hardware-platforms/amd_gpu) and matching PyTorch and AITER builds. Use the HIP package configuration in this checkout.
+Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Fetch the same PR to build the HIP kernels for MI350X and MI355X.
 
-```bash Install from the PR checkout
-(cd python/sglang/kernels/aot && python setup_rocm.py install)
+```bash Build from PR #62561
+git init sglang-magi2
+cd sglang-magi2
+git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62561/head
+git checkout --detach FETCH_HEAD
+python -c 'import torch; assert torch.version.hip, "ROCm PyTorch required"'
+(cd python/sglang/kernels/aot && AMDGPU_TARGET=gfx950 python setup_rocm.py install)
 cp python/pyproject_other.toml python/pyproject.toml
-python -m pip install -e "python[all_hip]"
+python -m pip list --format=freeze | grep -E '^(torch|triton)' > rocm-constraints.txt
+python -m pip install -c rocm-constraints.txt -e "python[all_hip]"
+export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 </Tabs>
