@@ -456,8 +456,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.use_flashinfer = get_moe_runner_backend().is_flashinfer_mxfp4()
         self.use_marlin = get_moe_runner_backend().is_marlin()
         self.use_cutedsl = get_moe_runner_backend().is_flashinfer_cutedsl()
-        # MXFP4 Marlin and CuTe-DSL sum routes without applying an output scale.
-        self.fuse_routed_scaling_factor_in_topk = self.use_marlin or self.use_cutedsl
         # Weight layout, post-load processing and apply() must agree with the
         # runner create_moe_runner() builds: an explicit --moe-runner-backend
         # wins over SGLANG_USE_AITER, which only applies in auto mode.
@@ -481,6 +479,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
         self.use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        # MXFP4 Marlin and CuTe-DSL sum routes without applying an output scale,
+        # and neither FlashInfer MXFP4 runner applies one, so top-k folds the
+        # factor in. MegaMoE scales in its own gate.
+        self.fuse_routed_scaling_factor_in_topk = (
+            self.use_marlin
+            or self.use_cutedsl
+            or (self.use_flashinfer and not self.use_mega_moe)
+        )
         (
             self.use_deepgemm_mxfp4_w4a16_valu,
             self.use_deepgemm_mxfp4_w4a16_mma,
@@ -2308,7 +2314,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 use_mxfp4_w4a16=True,
                 w1_scale=layer.w13_weight_scale,
                 w2_scale=layer.w2_weight_scale,
-                activation=moe_runner_config.activation,
+                activation=(
+                    "gelu"
+                    if moe_runner_config.activation == "gelu_tanh"
+                    else moe_runner_config.activation
+                ),
                 routed_scaling_factor=moe_runner_config.routed_scaling_factor,
                 # GPT-OSS clamped swiglu: gate*sigmoid(gate*alpha)*(up+1). Passing
                 # gemm1_alpha selects it, and gemm1_limit is required with it.

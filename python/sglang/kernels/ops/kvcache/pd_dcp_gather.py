@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+
 
 @triton.jit
 def _copy_mla_rows_into_pack_kernel(
@@ -60,7 +62,8 @@ def copy_mla_rows_into_pack(
         metadata.extend((int(ptr), item_len, offset, int(src_item_len)))
         offset += n * item_len
 
-    src_metadata = torch.tensor(metadata, dtype=torch.int64, device=pack.device)
+    # Pack through uint64: an XPU USM pointer sets bit 63, which int64 rejects.
+    src_metadata = make_ptr_table(metadata, device=pack.device)
     max_item_len = max(int(item_len) for item_len in token_item_lens)
     grid = (len(kv_data_ptrs), triton.cdiv(n * max_item_len, 1024))
     _copy_mla_rows_into_pack_kernel[grid](
