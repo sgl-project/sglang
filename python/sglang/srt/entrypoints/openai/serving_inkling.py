@@ -224,7 +224,7 @@ class InklingChatEncodingAdapter:
             parser=parser,
             token_ids=output_ids,
             finish_reason=finish_reason,
-            keep_matched_stop=False,
+            keep_matched_stop=bool(request.no_stop_trim),
         )
         return delta.reasoning, delta.content, _tool_call_items(delta)
 
@@ -239,6 +239,7 @@ class InklingChatEncodingAdapter:
         return InklingResponsesStream(
             separate_reasoning=separate_reasoning,
             parse_tool_calls=parse_tool_calls,
+            keep_matched_stop=bool(request.no_stop_trim),
             spec=self._spec,
         )
 
@@ -274,6 +275,7 @@ class InklingResponsesStream:
         *,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        keep_matched_stop: bool,
         spec: str = "inkling",
     ):
         self._parser = InklingOutputParser(
@@ -282,6 +284,7 @@ class InklingResponsesStream:
             spec=spec,
         )
         self._incremental = get_serving().incremental_streaming_output
+        self._keep_matched_stop = keep_matched_stop
 
     def step(
         self, chunk: dict[str, Any], finish_reason: dict[str, Any] | None
@@ -300,7 +303,7 @@ class InklingResponsesStream:
                 parser=self._parser,
                 token_ids=new_output_ids,
                 finish_reason=finish_reason,
-                keep_matched_stop=False,
+                keep_matched_stop=self._keep_matched_stop,
             )
         return delta.reasoning, delta.content, _tool_call_items(delta)
 

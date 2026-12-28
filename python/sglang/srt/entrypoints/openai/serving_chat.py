@@ -3177,11 +3177,7 @@ class OpenAIServingChat(OpenAIServingBase):
             trim = detector.open_call_closer(output[: -len(closer)]) is None
         else:
             trim = request._response_parser_grammar_start == GRAMMAR_FROM_START
-        if (
-            not closer
-            or not text.endswith(closer)
-            or (isinstance(request, ChatCompletionRequest) and request.no_stop_trim)
-        ):
+        if not closer or not text.endswith(closer) or request.no_stop_trim:
             return text
         if not request._response_parser_tool_grammar and not trim:
             # Check the whole output: an earlier streamed chunk may open JSON.

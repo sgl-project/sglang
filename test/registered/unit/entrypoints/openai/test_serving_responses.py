@@ -680,12 +680,21 @@ class InputMessageConstructionTestCase(CustomTestCase):
         dtok = SimpleNamespace(control_protocol=proto, eos_token_id=101, decode=_dec)
         kw_a = dict(tokenizer=dtok, reasoning_parser="ergo", tool_call_parser="ergo")
         adp = serving_ergo.ErgoChatEncodingAdapter(**kw_a, chat_hooks=None)
-        kw_p = dict(request=None, require_reasoning=False, parse_tool_calls=True)
+        rr = lambda **k: ResponsesRequest(model="m", input="x", **k)
+        kw_p = dict(request=rr(), require_reasoning=False, parse_tool_calls=True)
         fr_s, lps = {"type": "stop", "matched": "STOP"}, [f"lp{i}" for i in range(5)]
         ps_kw = {**kw_p, "output_ids": [3, 10, 11, 12, 13], "finish_reason": fr_s}
         segs = adp.parse_responses_segments(**ps_kw, output_logprobs=lps)
         raw_arg = '{"name":"f","arguments":{"a":"hi'
         eq(segs, (("content", raw_arg, ["lp1", "lp2"]),))
+        for keep, text in ((None, "hi"), (True, "hi a")):
+            r = rr(stop="a", no_stop_trim=keep)
+            kw_s = dict(request=r, require_reasoning=False, parse_tool_calls=False)
+            fr_a, out = {"type": "stop", "matched": "a"}, dict(output_ids=[16, 17])
+            got = adp.parse_responses_output(**kw_s, **out, finish_reason=fr_a)[1]
+            stream = adp.new_responses_stream(**kw_s)
+            chunk = {**out, "meta_info": {"completion_tokens": 2}}
+            eq((got.strip(), stream.step(chunk, fr_a)[1].strip()), (text, text))
         kw_o = dict(starts_in_reasoning=False, parse_tool_calls=True)
         p_u8 = serving_ergo.ErgoOutputParser(dtok, **kw_o, stop=("é",))
         eq(p_u8.feed([3, 10, 11, 14]).segments, ())
@@ -723,6 +732,50 @@ class InputMessageConstructionTestCase(CustomTestCase):
             oreq = op.OllamaChatRequest(model="m", messages=ms, stream=False, think=tk)
             res = asyncio.run(os.handle_chat(oreq, None))
             eq((res.message.content, seen_ids[-1][-len(tail) :]), ("ok", tail))
+
+
+class InklingResponsesStopTestCase(CustomTestCase):
+    def test_no_stop_trim_keeps_the_matched_stop(self):
+        """As in Chat, `no_stop_trim` keeps the matched stop, streamed or not."""
+        from sglang.srt.entrypoints.openai.serving_inkling import (
+            InklingChatEncodingAdapter,
+        )
+        from sglang.srt.parser.inkling_renderer import load_tml_renderers
+
+        make_serving()
+        adapter = InklingChatEncodingAdapter(
+            tokenizer=None,
+            reasoning_parser="inkling",
+            tool_call_parser="inkling",
+            chat_hooks=None,
+        )
+        tokenizer = load_tml_renderers().tokenizer
+        output_ids = [
+            tokenizer.encode_special("message_model"),
+            tokenizer.encode_special("content_text"),
+            *tokenizer.encode_ordinary("Hello X"),
+        ]
+        finish_reason = {"type": "stop", "matched": "X"}
+        for no_stop_trim, text in ((None, "Hello "), (True, "Hello X")):
+            with self.subTest(no_stop_trim=no_stop_trim):
+                fields = {
+                    "request": ResponsesRequest(
+                        model="x", input="Hi", stop=["X"], no_stop_trim=no_stop_trim
+                    ),
+                    "require_reasoning": False,
+                    "separate_reasoning": True,
+                    "parse_tool_calls": False,
+                }
+                _, content, _ = adapter.parse_responses_output(
+                    **fields, output_ids=output_ids, finish_reason=finish_reason
+                )
+                self.assertEqual(content, text)
+                stream = adapter.new_responses_stream(**fields)
+                chunk = {
+                    "output_ids": output_ids,
+                    "meta_info": {"completion_tokens": len(output_ids)},
+                }
+                self.assertEqual(stream.step(chunk, finish_reason)[1], text)
 
 
 class Hy4DFlyResponsesSamplingTestCase(CustomTestCase):
@@ -953,6 +1006,23 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
         message = response["output"][-1]
         self.assertEqual(message["type"], "message")
         self.assertEqual(message["content"][0]["text"], '{"a": 1}')
+
+    def test_no_stop_trim_keeps_the_tool_closer_after_an_answer(self):
+        """As in Chat, `no_stop_trim` keeps the closer that stopped an answer."""
+        output = self._output(
+            '<think>Check the forecast.</think><answer>{"a": 1}</call>', matched=7
+        )
+        for no_stop_trim, text in ((None, '{"a": 1}'), (True, '{"a": 1}</call>')):
+            for stream in (False, True):
+                with self.subTest(no_stop_trim=no_stop_trim, stream=stream):
+                    response = self._respond(
+                        stream,
+                        output=output,
+                        **self._BEAM,
+                        text={"format": {"type": "json_object"}},
+                        no_stop_trim=no_stop_trim,
+                    )
+                    self.assertEqual(response["output"][-1]["content"][0]["text"], text)
 
     def test_flat_tool_with_a_stray_function_field_is_served(self):
         """A tool field the parser does not read must not fail the response."""

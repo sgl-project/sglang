@@ -260,7 +260,8 @@ class ErgoChatEncodingAdapter:
     def parse_responses_segments(self, *, request, output_ids, finish_reason, **kw):
         lp = kw.pop("output_logprobs", None)
         p = self._resp_parser(track_spans=lp is not None, **kw)
-        d, out = p.finish(output_ids, finish_reason, keep_matched_stop=False), []
+        keep = bool(request.no_stop_trim)
+        d, out = p.finish(output_ids, finish_reason, keep_matched_stop=keep), []
         for (k, v), sp in zip(d.segments, p._spans):
             ok = k == "content" and lp is not None
             slp = [lp[i] for _, i in sp if i < len(lp)] if ok else None
@@ -273,8 +274,8 @@ class ErgoChatEncodingAdapter:
         return j("reasoning"), j("content"), [v for k, v, _ in segs if k == "tool_call"]
 
     def new_responses_stream(self, *, request, **kw) -> ErgoResponsesStream:
-        s = _request_stops(request)
-        return ErgoResponsesStream(self._resp_parser(stop=s, track_spans=False, **kw))
+        p = self._resp_parser(stop=_request_stops(request), track_spans=False, **kw)
+        return ErgoResponsesStream(p, keep_matched_stop=bool(request.no_stop_trim))
 
     def _no_text(self, *_, **__):
         raise HTTPException(HTTPStatus.BAD_REQUEST, _TEXT_PARSING_ERROR)
@@ -303,8 +304,9 @@ class ErgoChatEncodingAdapter:
 
 
 class ErgoResponsesStream:
-    def __init__(self, parser: ErgoOutputParser):
+    def __init__(self, parser: ErgoOutputParser, *, keep_matched_stop: bool):
         self._parser, self._inc = parser, get_serving().incremental_streaming_output
+        self._keep = keep_matched_stop
 
     def _step_delta(self, chunk: dict[str, Any], fr: Optional[dict[str, Any]]):
         m, p = chunk["meta_info"], self._parser
@@ -313,7 +315,11 @@ class ErgoResponsesStream:
         kw |= {"num_consumed_tokens": p.num_consumed_tokens, "finish_reason_type": f}
         kw["completion_tokens"] = m["completion_tokens"]
         ids = _cea.select_new_output_ids(**kw)
-        return p.feed(ids) if fr is None else p.finish(ids, fr, keep_matched_stop=False)
+        return (
+            p.feed(ids)
+            if fr is None
+            else p.finish(ids, fr, keep_matched_stop=self._keep)
+        )
 
     def step(self, chunk: dict[str, Any], fr: Optional[dict[str, Any]]):
         d = self._step_delta(chunk, fr)
