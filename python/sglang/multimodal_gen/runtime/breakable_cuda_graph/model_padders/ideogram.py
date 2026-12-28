@@ -23,23 +23,15 @@ _DYNAMIC_MASK_META_ATTR = "_sglang_bcg_ideogram_attn_mask_meta"
 def is_ideogram_transformer(current_model: Any, call_kwargs: dict) -> bool:
     return (
         bcg_utils.transformer_class_name_matches(current_model, "ideogram")
-        and "llm_features" in call_kwargs
+        and ("llm_features" in call_kwargs or "llm_cond" in call_kwargs)
         and "x" in call_kwargs
         and "indicator" in call_kwargs
         and "position_ids" in call_kwargs
     )
 
 
-def _unwrap_model(current_model: Any) -> Any:
-    for attr in ("module", "_orig_mod"):
-        wrapped = getattr(current_model, attr, None)
-        if wrapped is not None:
-            current_model = wrapped
-    return current_model
-
-
 def _dynamic_mask_meta(current_model: Any) -> DynamicVarlenMaskMeta:
-    model = _unwrap_model(current_model)
+    model = bcg_utils.unwrap_model(current_model)
     meta = getattr(model, _DYNAMIC_MASK_META_ATTR, None)
     if not isinstance(meta, DynamicVarlenMaskMeta):
         meta = DynamicVarlenMaskMeta()
@@ -97,7 +89,7 @@ def pad_ideogram_prompt_kwargs(
     out = dict(call_kwargs)
 
     if source_total < target_total:
-        for key in ("llm_features", "x"):
+        for key in ("llm_features", "llm_cond", "x"):
             if key in out and out[key] is not None:
                 out[key] = _pad_total_dim(
                     out[key], source=source_total, target=target_total

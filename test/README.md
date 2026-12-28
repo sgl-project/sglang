@@ -2,18 +2,22 @@
 
 This page covers principles and essentials: folder layout, how to run tests, registration, and suite selection. For complete references, see the skill guides:
 
-- **Writing tests** — templates, fixtures, model selection, complete suite tables, checklist: [`.claude/skills/write-sglang-test/SKILL.md`](../.claude/skills/write-sglang-test/SKILL.md)
-- **CI pipeline internals** — stage flow diagrams, fast-fail layers, gating, partitioning, execution modes, debugging failures: [`.claude/skills/ci-workflow-guide/SKILL.md`](../.claude/skills/ci-workflow-guide/SKILL.md)
+- **Unit test admission** -- whether to add a unit test at all (default: no): [`.claude/rules/unit-test-admission.md`](../.claude/rules/unit-test-admission.md)
+- **Writing tests** — templates, fixtures, model selection, complete suite tables, checklist: [`.agents/skills/write-sglang-test/SKILL.md`](../.agents/skills/write-sglang-test/SKILL.md)
+- **CI pipeline internals** — stage flow diagrams, fail-fast layers, gating, partitioning, execution modes, debugging failures: [`.agents/skills/ci-workflow-guide/SKILL.md`](../.agents/skills/ci-workflow-guide/SKILL.md)
 
 ## CI Pipeline Overview
 
-The CI pipeline runs in three sequential stages: **A** (pre-flight, ~3 min) → **B** (basic, ~30 min) → **C** (advanced, ~30 min). Kernel and multimodal-gen tests run in parallel with stage B. For details on stage gating, fast-fail mechanisms, execution modes (PR vs scheduled vs manual dispatch), and debugging CI failures, see the [CI workflow guide](../.claude/skills/ci-workflow-guide/SKILL.md).
+The CI pipeline runs in three sequential stages: **A** (pre-flight, ~3 min) → **B** (basic, ~30 min) → **C** (advanced, ~30 min). Kernel and multimodal-gen tests run in parallel with stage B. For details on stage gating, fail-fast mechanisms, execution modes (PR vs scheduled vs manual dispatch), and debugging CI failures, see the [CI workflow guide](../.agents/skills/ci-workflow-guide/SKILL.md).
 
 ## Folder Organization
 
-- `registered/`: CI test files, auto-discovered by `run_suite.py`. Most tests live here. JIT kernel tests are an exception (see below).
+- `registered/`: CI test files, including kernel tests and benchmarks, auto-discovered by `run_suite.py`.
 - `manual/`: Non-CI tests for local debugging or special setups.
-- `run_suite.py`: CI runner — scans `registered/` and JIT kernel directories.
+- `run_suite.py`: CI runner — scans `registered/` recursively.
+
+`test/srt/` is retired. Put CI tests under `registered/` and local-only tests
+under `manual/`; lint rejects files in the retired directory.
 
 The system supports both [unittest](https://docs.python.org/3/library/unittest.html) and [pytest](https://docs.pytest.org/en/stable/). The launcher runs `python filename.py -f` with **failfast enabled by default**.
 
@@ -44,7 +48,7 @@ python3 test/registered/core/test_srt_endpoint.py
 python3 test/registered/core/test_srt_endpoint.py TestSRTEndpoint.test_simple_decode
 
 # Single JIT kernel test
-python3 test/registered/jit/test_add_constant.py
+python3 test/registered/kernels/ops/elementwise/test_add_constant.py
 
 # Run a suite
 python3 test/run_suite.py --hw cpu --suite base-a-test-cpu
@@ -68,50 +72,53 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=80, stage="base-b", runner_config="1-gpu-small")
 ```
 
-Parameters: `est_time` (seconds), `stage` + `runner_config` (target stage and runner pool from `scripts/ci/runner_configs.yml`), `nightly=True` (nightly-only), `disabled="reason"` (temporarily disable).
+Parameters: `est_time` (seconds), `stage` + `runner_config` (target stage and runner pool from `scripts/ci/runner_configs.yml`), `disabled="reason"` (temporarily disable).
 
 Keep `est_time`, `stage`, `runner_config` as **literal values** — `run_suite.py` collects them by AST parsing.
 
-New and renamed tests use this layout:
+CI prefetches the Hugging Face models each test file needs, found by a static scan of the repo ids and `DEFAULT_*` model constants the file names (`scripts/ci/hf_repo_scan.py`). A model id built at runtime is not found: write it into the file as a literal. A model the file names but does not load on CUDA is dropped next to the registration with `declare_models(skip_models=[...])`, whose items are repo id literals or model constants, e.g. `declare_models(skip_models=[DEFAULT_ENABLE_THINKING_MODEL_NAME_FOR_TEST])`.
 
-```text
-test/registered/<kind>/<subsystem>/test_*.py
-```
-
-`<kind>` is one of `unit`, `kernel`, `e2e`, `accuracy`, `perf`, or `stress`.
-Hardware is expressed by one or more `register_*_ci` calls, never by creating a
-new top-level hardware directory. The admission checker applies the layout and
-kind/suite contract incrementally while legacy paths are migrated.
+Directories under `test/registered/` group tests by topic and are free-form
+(`lora/`, `hicache/`, `disaggregation/`, `perf/`, ...); unit tests cover one srt
+module, so they mirror the source tree under `unit/`. What a test costs, which
+stage gates it and which runner it needs are declared by its `register_*_ci`
+call -- including hardware, which is expressed by one or more `register_*_ci`
+calls and never by a new top-level directory. Kernel tests use
+`test/registered/kernels/{ops,benchmark}/<group>/`, retaining the established
+plural `kernels` root.
 
 Diffusion workflows also enter through `test/run_suite.py`; registered bridge
 files preserve their case-level pytest partitioning until the remaining
 diffusion cases are moved out of the package test-support tree.
 
-New JIT kernel correctness tests and benchmarks live under
-`test/registered/kernel/jit/`; legacy `test/registered/jit/` files are migrated
-incrementally. Helpers stay alongside the kernel source under
-`python/sglang/kernels/jit/` and are imported by absolute path:
+Kernel correctness tests and benchmarks use the established plural `kernels`
+root and mirror the operator group under `python/sglang/kernels/ops/`. Helpers
+stay alongside the kernel source under `python/sglang/kernels/jit/` and are
+imported by absolute path:
 
-- Correctness tests: `test/registered/kernel/jit/test_*.py` → `base-b-kernel-unit-test-1-gpu-large`
-- Benchmarks: `test/registered/kernel/jit/benchmark/bench_*.py` → `base-b-kernel-benchmark-test-1-gpu-large`
+- Correctness tests: `test/registered/kernels/ops/<group>/test_*.py` → `base-b-kernel-unit-test-1-gpu-small` (SM120), plus `-1-gpu-large` (H100) or `-4-gpu-b200` (SM100) only for code paths specific to that architecture
+- Benchmarks: `test/registered/kernels/benchmark/<group>/bench_*.py` → `base-b-kernel-benchmark-test-1-gpu-large`
 
 ## Choosing a Suite
 
-Use the lightest suite that meets your test's needs. Full suite tables are in the [write-sglang-test skill](../.claude/skills/write-sglang-test/SKILL.md#all-ci-suites).
+Use the lightest suite that meets your test's needs. Full suite tables are in the [write-sglang-test skill](../.agents/skills/write-sglang-test/SKILL.md#all-ci-suites).
 
 | Need | Suite |
 |------|-------|
-| No GPU required | `base-a-test-cpu` |
+| Hardware-agnostic CPU component contract (meets [unit-test-admission](../.claude/rules/unit-test-admission.md)) | `base-a-test-cpu` |
 | Small GPU (fits 5090, 32GB) | `base-b-test-1-gpu-small` (most tests go here) |
 | Large GPU memory or Hopper features | `base-b-test-1-gpu-large` |
-| JIT kernel correctness | `base-b-kernel-unit-test-1-gpu-large` |
+| JIT kernel correctness | `base-b-kernel-unit-test-1-gpu-small`; `base-b-kernel-unit-test-1-gpu-large` only for SM90-specific code or more than 32 GB |
 | JIT kernel benchmarks | `base-b-kernel-benchmark-test-1-gpu-large` |
 | Multi-GPU (2/4/8) | `base-b-test-2-gpu-large`, `base-c-test-*` |
-| Long-running or experimental | `nightly-*` suites |
+| Off the core default path | `extra-*`, `nightly-*`, or `weekly-*` suites; see [Choosing a Tier](../.agents/skills/write-sglang-test/SKILL.md#choosing-a-tier) |
 
 ## Steps for Adding a Test
 
-See the [write-sglang-test skill](../.claude/skills/write-sglang-test/SKILL.md) for templates, fixtures, model selection, and a complete checklist.
+**Default to no new unit test.** Read
+[`.claude/rules/unit-test-admission.md`](../.claude/rules/unit-test-admission.md)
+first; see the [write-sglang-test skill](../.agents/skills/write-sglang-test/SKILL.md)
+for templates, fixtures, model selection, and a complete checklist.
 
 Before adding a registered test, identify the production change that would make
 it fail. Prefer extending an existing fixture/server launch over adding another
@@ -133,12 +140,13 @@ This README mostly describes the NVIDIA GPU CI pipeline. Other hardware backends
 
 ## Tips
 
-- Learn from existing examples in [test/registered](https://github.com/sgl-project/sglang/tree/main/test/registered).
+- Do not copy arbitrary older files under `test/registered/` as templates -- many predate current admission rules. For clean CPU unit-test examples, see `test/registered/unit/elastic_ep/test_fan_out_straggler.py` and `test/registered/unit/constrained/test_llguidance_accept_token.py`.
 - Reuse servers — launching is expensive. Share one server across many test methods via `setUpClass`.
 - Use as few GPUs as possible. Prefer 1-GPU runners.
 - Each test file should take < 500 seconds; split if longer.
 - Each GitHub Actions job should take < 30 minutes; split if longer.
-- If tests are too slow for per-commit, consider nightly suites.
+- If tests are too slow for per-commit, move them to a later tier ([Choosing a Tier](../.agents/skills/write-sglang-test/SKILL.md#choosing-a-tier)); `/rerun-test` still runs them on a PR.
+- New GSM8K or MMLU accuracy checks should use sgl-eval (`sglang.test.sgl_eval_utils.run_sgl_eval` or `sgl-eval run`) instead of adding another dataset or evaluator copy.
 
 ## Other Notes
 

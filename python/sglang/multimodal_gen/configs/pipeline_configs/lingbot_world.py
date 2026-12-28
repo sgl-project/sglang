@@ -18,12 +18,12 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_I2V_A14B_Config
-from sglang.multimodal_gen.runtime.realtime.session import (
-    BaseRealtimeState,
-)
-from sglang.multimodal_gen.runtime.utils.camera_geometry import (
+from sglang.multimodal_gen.runtime.geometry.camera import (
     camera_poses_to_plucker,
     compute_relative_poses,
+)
+from sglang.multimodal_gen.runtime.realtime.session import (
+    BaseRealtimeState,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -206,7 +206,7 @@ def _build_camera_condition(
         width=width,
         height=height,
         device=device,
-        dtype=dtype,
+        dtype=torch.float32,
     )
     c2ws_prefix = compute_relative_poses(c2ws_prefix, framewise=True)
     c2ws_prefix = c2ws_prefix[-tail_chunk_size:]
@@ -448,4 +448,27 @@ class LingBotWorldV2CausalDMDConfig(LingBotWorldCausalDMDConfig):
     flow_shift: float | None = 5.0
     dmd_denoising_steps: list[int] | None = field(
         default_factory=lambda: [1000, 750, 500, 250]
+    )
+
+
+def register():
+    from sglang.multimodal_gen.configs.sample.lingbot_world import (
+        LingBotWorldSamplingParams,
+    )
+    from sglang.multimodal_gen.registry import register_configs
+
+    register_configs(
+        sampling_param_cls=LingBotWorldSamplingParams,
+        pipeline_config_cls=LingBotWorldCausalDMDConfig,
+        hf_model_paths=[
+            "IPostYellow/lingbot-world-fast-diffusers",
+            "robbyant/lingbot-world-fast-diffusers",
+        ],
+    )
+    register_configs(
+        sampling_param_cls=LingBotWorldSamplingParams,
+        pipeline_config_cls=LingBotWorldV2CausalDMDConfig,
+        hf_model_paths=[
+            "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
+        ],
     )

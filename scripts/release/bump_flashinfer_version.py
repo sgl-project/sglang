@@ -11,7 +11,6 @@ FILES_TO_UPDATE = [
     Path("python/pyproject.toml"),
     Path("docker/Dockerfile"),
     Path("python/sglang/srt/entrypoints/engine.py"),
-    Path("python/sglang/srt/utils/common.py"),
 ]
 
 
@@ -48,7 +47,7 @@ def replace_flashinfer_version(
         new_content = new_content.replace(
             f"flashinfer_cubin=={old_version}", f"flashinfer_cubin=={new_version}"
         )
-    elif name == "Dockerfile":
+    elif name.startswith("Dockerfile"):
         new_content = re.sub(
             rf"(ARG FLASHINFER_VERSION=){re.escape(old_version)}",
             rf"\g<1>{new_version}",
@@ -62,11 +61,6 @@ def replace_flashinfer_version(
             r'\g<1>"' + new_version + '"',
             new_content,
             flags=re.DOTALL,
-        )
-    elif name == "common.py":
-        new_content = new_content.replace(
-            f'e.g., "{old_version}"',
-            f'e.g., "{new_version}"',
         )
 
     if content == new_content:

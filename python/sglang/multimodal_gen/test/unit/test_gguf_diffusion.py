@@ -17,6 +17,10 @@ import numpy as np
 import torch
 from gguf import GGMLQuantizationType as WeightType
 
+from sglang.multimodal_gen.configs.models.dits.qwenimage21 import (
+    QwenImage21ArchConfig,
+    QwenImage21DitConfig,
+)
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -35,8 +39,18 @@ from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     read_gguf_tensor_meta,
     remap_gguf_tensor_meta,
 )
+from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
+    _resolve_gguf_quant_load_spec,
+)
+from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import (
+    QwenImage21Attention,
+    QwenImage21Transformer2DModel,
+)
+from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
+    MiniMaxH3Qwen3VLEncoder,
+)
+from sglang.srt.hf_transformers import check_gguf_file
 from sglang.srt.layers.quantization.gguf import UNQUANTIZED_TYPES
-from sglang.srt.utils.hf_transformers import check_gguf_file
 
 _F32 = WeightType.F32
 _BF16 = WeightType.BF16
@@ -100,6 +114,97 @@ def _write_gguf(
         padded = (len(payload) + alignment - 1) // alignment * alignment
         body += payload + b"\0" * (padded - len(payload))
     path.write_bytes(body)
+
+
+class TestMiniMaxH3GGUFPatchEmbedding(unittest.TestCase):
+    @staticmethod
+    def _encoder(dtype=torch.float32):
+        encoder = MiniMaxH3Qwen3VLEncoder.__new__(MiniMaxH3Qwen3VLEncoder)
+        torch.nn.Module.__init__(encoder)
+        encoder.selected_lm_layer = 50
+        encoder.model = torch.nn.Module()
+        encoder.model.visual = torch.nn.Module()
+        encoder.model.visual.patch_embed = torch.nn.Module()
+        encoder.model.visual.patch_embed.proj = torch.nn.Conv3d(
+            3, 4, (2, 2, 2), bias=False, dtype=dtype
+        )
+        return encoder
+
+    def test_folded_patch_weight_from_gguf_matches_conv3d(self):
+        # H3 GGUF stores (out * in, temporal, height, width), without an
+        # original-shape field. Distinct channel values catch axis mixups.
+        source = torch.arange(96, dtype=torch.float32).reshape(4, 3, 2, 2, 2)
+        source = source.sub(48).div(32).to(torch.bfloat16)
+        name = "visual.patch_embed.proj.weight"
+        target_name = f"model.{name}"
+        inputs = torch.arange(3 * 4 * 5 * 6).reshape(1, 3, 4, 5, 6).float() / 100
+        expected = torch.nn.functional.conv3d(inputs, source.float())
+
+        for original_shape in (False, True):
+            with self.subTest(original_shape=original_shape):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "patch.gguf"
+                    metadata = (
+                        (
+                            _kv_u64_array(
+                                f"comfy.gguf.orig_shape.{name}", list(source.shape)
+                            ),
+                        )
+                        if original_shape
+                        else ()
+                    )
+                    _write_gguf(
+                        path,
+                        [
+                            (
+                                name,
+                                [2, 2, 2, 12],
+                                _BF16,
+                                source.view(torch.int16).numpy().tobytes(),
+                            )
+                        ],
+                        metadata=metadata,
+                    )
+                    meta = read_gguf_tensor_meta(str(path))
+                    self.assertEqual(
+                        meta[name].logical_shape,
+                        tuple(source.shape) if original_shape else (12, 2, 2, 2),
+                    )
+                    encoder = self._encoder()
+                    loaded = encoder.load_weights(
+                        gguf_weights_iterator(str(path), meta)
+                    )
+
+                self.assertEqual(loaded, {target_name})
+                projection = encoder.model.visual.patch_embed.proj
+                torch.testing.assert_close(
+                    projection.weight, source.float(), rtol=0, atol=0
+                )
+                torch.testing.assert_close(projection(inputs), expected, rtol=0, atol=0)
+
+    def test_folded_patch_weight_keeps_checkpoint_mapping(self):
+        encoder = self._encoder(torch.bfloat16)
+        encoder._keep_checkpoint_mapping = True
+        source = torch.arange(96).to(torch.bfloat16).reshape(12, 2, 2, 2)
+        encoder.load_weights([("model.visual.patch_embed.proj.weight", source)])
+        weight = encoder.model.visual.patch_embed.proj.weight
+        self.assertEqual(weight.data_ptr(), source.data_ptr())
+        torch.testing.assert_close(weight, source.reshape(4, 3, 2, 2, 2))
+
+    def test_other_equal_size_shapes_are_rejected(self):
+        for shape in ((4, 6, 2, 2), (12, 2, 4), (96,)):
+            with self.subTest(shape=shape):
+                encoder = self._encoder()
+                with self.assertRaisesRegex(RuntimeError, "checkpoint=.*parameter="):
+                    encoder.load_weights(
+                        [("visual.patch_embed.proj.weight", torch.ones(shape))]
+                    )
+
+    def test_other_conv3d_weights_are_not_reshaped(self):
+        encoder = self._encoder()
+        encoder.model.visual.other = torch.nn.Conv3d(3, 4, (2, 2, 2), bias=False)
+        with self.assertRaisesRegex(RuntimeError, "checkpoint=.*parameter="):
+            encoder.load_weights([("visual.other.weight", torch.ones(12, 2, 2, 2))])
 
 
 class TestGGUFTensorMeta(unittest.TestCase):
@@ -508,7 +613,11 @@ class TestGGUFIncompatibleOptions(unittest.TestCase):
             return _resolve_gguf_quant_load_spec(
                 gguf_file=str(self.gguf),
                 server_args=server_args,
-                model_cls=Mock(packed_modules_mapping=None),
+                model_cls=type(
+                    "Model",
+                    (),
+                    {"packed_modules_mapping": None, "param_names_mapping": {}},
+                ),
             )
 
     def test_accepts_tp_without_fsdp(self):
@@ -576,7 +685,11 @@ class TestGGUFIncompatibleOptions(unittest.TestCase):
             spec = _resolve_gguf_quant_load_spec(
                 gguf_file=str(self.gguf),
                 server_args=server_args,
-                model_cls=Mock(packed_modules_mapping=None),
+                model_cls=type(
+                    "Model",
+                    (),
+                    {"packed_modules_mapping": None, "param_names_mapping": {}},
+                ),
                 component_name="transformer",
             )
         self.assertEqual(spec.gguf_file, str(self.gguf))
@@ -854,6 +967,392 @@ class TestGGUFRejectsLoraConversion(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "LoRA is not supported"):
             pipeline.set_lora("n", lora_path="p")
         entered.assert_not_called()
+
+
+class TestQwenImage21GGUF(unittest.TestCase):
+    """Community Qwen-Image 2.1 GGUFs also quantize the DiT's plain nn.Linear layers."""
+
+    def test_plain_linears_dequantize_while_block_linears_stay_packed(self):
+        """A packed `modulation.1.qweight` has no nn.Linear to land in and failed the load."""
+        payload = bytes(4 * 512 // _Q4_K_BLOCK * _Q4_K_TYPE_SIZE)
+        server_args = Mock(
+            use_fsdp_inference=False,
+            lora_path=None,
+            minimax_h3_adaln_online=False,
+            minimax_h3_adaln_cache_path=None,
+            quantization=None,
+            nunchaku_config=None,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch(
+                "sglang.multimodal_gen.runtime.loader.transformer_load_utils.current_platform"
+            ) as platform,
+        ):
+            path = str(Path(tmp) / "qwen21.gguf")
+            _write_gguf(
+                Path(path),
+                [
+                    ("modulation.1.weight", [512, 4], _Q4_K, payload),
+                    ("transformer_blocks.0.attn.to_q.weight", [512, 4], _Q4_K, payload),
+                ],
+            )
+            platform.is_cuda.return_value = True
+            spec = _resolve_gguf_quant_load_spec(
+                gguf_file=path,
+                server_args=server_args,
+                model_cls=QwenImage21Transformer2DModel,
+            )
+            loaded = dict(gguf_weights_iterator(path, spec.quant_config.tensor_meta))
+
+        self.assertEqual(loaded["modulation.1.weight"].dtype, torch.bfloat16)
+        self.assertIn("transformer_blocks.0.attn.to_q.qweight", loaded)
+
+    def test_every_plain_linear_is_covered_by_dequantize_prefixes(self):
+        """A new nn.Linear outside the blocks must also join gguf_dequantize_prefixes."""
+        config = QwenImage21DitConfig(arch_config=QwenImage21ArchConfig(num_layers=0))
+        with torch.device("meta"):
+            model = QwenImage21Transformer2DModel(config, {})
+        prefixes = QwenImage21Transformer2DModel.gguf_dequantize_prefixes
+
+        for name, module in model.named_modules():
+            if type(module) is torch.nn.Linear:
+                self.assertTrue(f"{name}.weight".startswith(prefixes), name)
+
+    def test_qkv_packing_skips_gguf_projections(self):
+        """GGUF projections register only `qweight`; reading `.weight` crashed post-load."""
+        meta = GGUFTensorMeta(
+            ggml_type=int(_Q4_K),
+            logical_shape=(4, 512),
+            stored_shape=(4, 288),
+            stored_dtype=torch.uint8,
+            param_name="w.qweight",
+        )
+        config = GGUFConfig("/dev/null", {"w.weight": meta})
+        projection = ReplicatedLinear(
+            512, 4, bias=False, quant_config=config, prefix="w"
+        )
+        attention = SimpleNamespace(to_q=projection, to_k=projection, to_v=projection)
+
+        self.assertIsNone(QwenImage21Attention.packed_qkv_weight(attention))
+
+
+def _quantized(rows: torch.Tensor, ggml_type) -> bytes:
+    import gguf
+
+    return gguf.quantize(rows.float().numpy(), ggml_type).tobytes()
+
+
+def _matrix_entry(name, rows: torch.Tensor, ggml_type):
+    out_features, in_features = rows.shape
+    if ggml_type == _F32:
+        payload = rows.float().numpy().tobytes()
+    else:
+        payload = _quantized(rows, ggml_type)
+    return (name, [in_features, out_features], int(ggml_type), payload)
+
+
+def _decoded(rows: torch.Tensor, ggml_type) -> torch.Tensor:
+    import gguf
+
+    packed = np.frombuffer(_quantized(rows, ggml_type), dtype=np.uint8)
+    return torch.from_numpy(
+        gguf.dequantize(packed.reshape(rows.shape[0], -1), ggml_type)
+    )
+
+
+def _cpu_dequantize(qweight, weight_type, dtype):
+    import gguf
+
+    return torch.from_numpy(gguf.dequantize(qweight.numpy(), weight_type)).to(dtype)
+
+
+class TestGGUFCommunityLayouts(unittest.TestCase):
+    """Community GGUFs keep the tensor names of the checkpoint they came from."""
+
+    _Q8_0 = WeightType.Q8_0
+    _Q4_0 = WeightType.Q4_0
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        generator = torch.Generator().manual_seed(0)
+        self.rand = lambda *shape: torch.randn(*shape, generator=generator)
+
+    def _file(self, tensors):
+        path = Path(self.tmp.name) / "model.gguf"
+        _write_gguf(path, tensors)
+        return str(path)
+
+    def test_original_wan_names_reach_runtime_parameters(self):
+        from sglang.multimodal_gen.configs.models.dits.wanvideo import (
+            WanVideoArchConfig,
+        )
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+        )
+
+        modulation = self.rand(1, 6, 32)
+        path = self._file(
+            [
+                _matrix_entry(
+                    "blocks.0.self_attn.q.weight", self.rand(32, 32), self._Q8_0
+                ),
+                _matrix_entry(
+                    "blocks.0.cross_attn.o.weight", self.rand(32, 32), self._Q8_0
+                ),
+                _matrix_entry("time_projection.1.weight", self.rand(64, 32), _F32),
+                _matrix_entry("head.head.weight", self.rand(16, 32), _F32),
+                (
+                    "blocks.0.modulation",
+                    [32, 6, 1],
+                    int(_F32),
+                    modulation.numpy().tobytes(),
+                ),
+            ]
+        )
+        layout = build_gguf_runtime_layout(
+            path, WanVideoArchConfig().param_names_mapping
+        )
+
+        self.assertEqual(
+            layout.tensor_meta["blocks.0.to_q.weight"].param_name,
+            "blocks.0.to_q.qweight",
+        )
+        self.assertIn("blocks.0.attn2.to_out.weight", layout.tensor_meta)
+        self.assertIn(
+            "condition_embedder.time_modulation.linear.weight", layout.tensor_meta
+        )
+        self.assertIn("proj_out.weight", layout.tensor_meta)
+        self.assertEqual(
+            layout.tensor_meta["blocks.0.scale_shift_table"].logical_shape, (1, 6, 32)
+        )
+
+    def test_fused_bfl_qkv_splits_into_packed_rows(self):
+        """FLUX.1 keeps q/k/v separate; GGUF packs whole rows, so rows split."""
+        from sglang.multimodal_gen.configs.models.dits.flux import FluxConfig
+        from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec import (
+            effective_param_names_mapping,
+            find_gguf_naming_spec,
+        )
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+            gguf_runtime_weights,
+        )
+
+        arch = FluxConfig().arch_config
+        arch.num_attention_heads, arch.attention_head_dim = 1, 32
+        arch.guidance_embeds = True
+        qkv = self.rand(96, 32)
+        path = self._file(
+            [_matrix_entry("double_blocks.0.img_attn.qkv.weight", qkv, self._Q8_0)]
+        )
+        names = read_gguf_tensor_meta(path).keys()
+        self.assertIsNone(find_gguf_naming_spec("Flux2Transformer2DModel", names))
+        spec = find_gguf_naming_spec("FluxTransformer2DModel", names)
+        layout = build_gguf_runtime_layout(
+            path,
+            effective_param_names_mapping(spec, arch.param_names_mapping),
+            convert=spec.gguf_convert_weights,
+            convert_context=SimpleNamespace(arch_config=arch),
+        )
+
+        for index, name in enumerate(("to_q", "to_k", "to_v")):
+            metadata = layout.tensor_meta[f"transformer_blocks.0.attn.{name}.weight"]
+            self.assertEqual(metadata.logical_shape, (32, 32))
+        selected = {"transformer_blocks.0.attn.to_q", "transformer_blocks.0.attn.to_k"}
+        loaded = dict(gguf_runtime_weights(layout, selected))
+        packed = np.frombuffer(_quantized(qkv, self._Q8_0), dtype=np.uint8)
+        packed = torch.from_numpy(packed.reshape(96, -1).copy())
+        torch.testing.assert_close(
+            loaded["transformer_blocks.0.attn.to_k.qweight"], packed[32:64]
+        )
+        # A layer the model builds without GGUF gets decoded rows instead.
+        torch.testing.assert_close(
+            loaded["transformer_blocks.0.attn.to_v.weight"].float(),
+            _decoded(qkv, self._Q8_0)[64:].bfloat16().float(),
+        )
+
+    def test_sequential_wrapped_linear_is_found_by_its_parent_prefix(self):
+        """Qwen-Image builds img_mod.1 with prefix img_mod."""
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+            gguf_runtime_weights,
+        )
+
+        path = self._file(
+            [
+                _matrix_entry(
+                    "blocks.0.img_mod.1.weight", self.rand(64, 32), self._Q8_0
+                ),
+                _matrix_entry("blocks.0.ffn.0.weight", self.rand(32, 32), self._Q8_0),
+                _matrix_entry("blocks.0.ffn.2.weight", self.rand(32, 32), self._Q8_0),
+            ]
+        )
+        layout = build_gguf_runtime_layout(path, {})
+        config = GGUFConfig("unused.gguf", layout.tensor_meta)
+        layer = ReplicatedLinear(
+            32, 64, bias=False, quant_config=config, prefix="blocks.0.img_mod"
+        )
+        self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
+        self.assertNotIn("blocks.0.ffn.weight", layout.tensor_meta)
+        names = dict(gguf_runtime_weights(layout, config.selected))
+        self.assertIn("blocks.0.img_mod.1.qweight", names)
+
+    def test_model_name_prefix_is_ignored_in_lookup(self):
+        """HunyuanVideo builds its layers under "Hunyuan."."""
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+        )
+
+        path = self._file(
+            [
+                _matrix_entry(
+                    "double_blocks.0.img_attn_qkv.weight", self.rand(96, 32), self._Q8_0
+                )
+            ]
+        )
+        config = GGUFConfig(
+            "unused.gguf", build_gguf_runtime_layout(path, {}).tensor_meta
+        )
+        layer = ReplicatedLinear(
+            32,
+            96,
+            bias=False,
+            quant_config=config,
+            prefix="Hunyuan.double_blocks.0.img_attn_qkv",
+        )
+        self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
+        self.assertIn("double_blocks.0.img_attn_qkv", config.selected)
+
+    def test_converter_may_not_change_packed_row_width(self):
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+        )
+
+        path = self._file([_matrix_entry("w.weight", self.rand(4, 64), self._Q8_0)])
+
+        def transpose(weights, _):
+            for name, tensor in weights:
+                yield name, tensor.T
+
+        with self.assertRaisesRegex(ValueError, "packed row width"):
+            build_gguf_runtime_layout(path, {}, convert=transpose)
+
+    def _mixed_ffn(self, w3_type):
+        from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+        )
+
+        w1, w3 = self.rand(64, 64), self.rand(64, 64)
+        path = self._file(
+            [
+                _matrix_entry("layers.0.feed_forward.w1.weight", w1, self._Q8_0),
+                _matrix_entry("layers.0.feed_forward.w3.weight", w3, w3_type),
+            ]
+        )
+        mapping = ZImageDitConfig().arch_config.param_names_mapping
+        return w1, w3, build_gguf_runtime_layout(path, mapping)
+
+    @patch(
+        "sglang.multimodal_gen.runtime.layers.quantization.gguf.dequantize_gguf_weight",
+        side_effect=_cpu_dequantize,
+    )
+    def test_fused_shards_of_different_types_stay_packed(self, _):
+        """Per-tensor quant mixes (e.g. Q5_K w1 with Q4_K w3) still fuse."""
+        from sglang.multimodal_gen.runtime.layers.quantization.gguf import (
+            GGUFMixedLinearMethod,
+        )
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            gguf_runtime_weights,
+        )
+
+        w1, w3, layout = self._mixed_ffn(self._Q4_0)
+        fused = layout.tensor_meta["layers.0.feed_forward.w13.weight"]
+        self.assertEqual(
+            [shard.weight_type for shard in fused.shards], [self._Q8_0, self._Q4_0]
+        )
+        config = GGUFConfig("unused.gguf", layout.tensor_meta)
+        reference = torch.cat([_decoded(w1, self._Q8_0), _decoded(w3, self._Q4_0)])
+        x = self.rand(3, 64)
+        for tp_rank in (None, 0, 1):
+            with self.subTest(tp_rank=tp_rank):
+                group = (
+                    SimpleNamespace(world_size=1, rank_in_group=0)
+                    if tp_rank is None
+                    else SimpleNamespace(world_size=2, rank_in_group=tp_rank)
+                )
+                layer = MergedColumnParallelLinear(
+                    64,
+                    [64, 64],
+                    bias=False,
+                    quant_config=config,
+                    prefix="layers.0.feed_forward.w13",
+                    tp_group=group,
+                )
+                self.assertIsInstance(layer.quant_method, GGUFMixedLinearMethod)
+                ((name, flat),) = gguf_runtime_weights(layout, config.selected)
+                self.assertEqual(name, "layers.0.feed_forward.w13.qweight")
+                layer.qweight.weight_loader(layer.qweight, flat)
+                rows = (
+                    reference
+                    if tp_rank is None
+                    else torch.cat(
+                        [
+                            reference[32 * tp_rank : 32 * tp_rank + 32],
+                            reference[64 + 32 * tp_rank : 64 + 32 * tp_rank + 32],
+                        ]
+                    )
+                )
+                output, _ = layer(x)
+                torch.testing.assert_close(output, x @ rows.T)
+
+    def test_shards_of_an_unquantized_fused_layer_load_one_by_one(self):
+        """Packed with plain shards: the layer runs unquantized; the generic
+        loader merges the decoded shards through the model's own mapping."""
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            gguf_runtime_weights,
+        )
+
+        w1, w3, layout = self._mixed_ffn(_F32)
+        fused = layout.tensor_meta["layers.0.feed_forward.w13.weight"]
+        self.assertFalse(fused.is_packed)
+        loaded = dict(gguf_runtime_weights(layout, set()))
+        torch.testing.assert_close(
+            loaded["layers.0.feed_forward.w1.weight"].float(),
+            _decoded(w1, self._Q8_0).bfloat16().float(),
+        )
+        torch.testing.assert_close(loaded["layers.0.feed_forward.w3.weight"], w3)
+
+    def test_shards_stay_apart_when_the_model_keeps_separate_layers(self):
+        """Qwen-Image builds add_q/k/v_proj separately once quantized."""
+        from sglang.multimodal_gen.configs.models.dits.qwenimage import (
+            QwenImageDitConfig,
+        )
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+            gguf_runtime_weights,
+        )
+
+        path = self._file(
+            [
+                _matrix_entry(
+                    f"transformer_blocks.0.attn.add_{p}_proj.weight",
+                    self.rand(32, 32),
+                    self._Q8_0,
+                )
+                for p in "qkv"
+            ]
+        )
+        layout = build_gguf_runtime_layout(
+            path, QwenImageDitConfig().arch_config.param_names_mapping
+        )
+        selected = {f"transformer_blocks.0.attn.add_{p}_proj" for p in "qkv"}
+        names = [name for name, _ in gguf_runtime_weights(layout, selected)]
+        self.assertEqual(
+            names, [f"transformer_blocks.0.attn.add_{p}_proj.qweight" for p in "qkv"]
+        )
 
 
 if __name__ == "__main__":

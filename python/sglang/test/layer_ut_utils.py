@@ -7,6 +7,8 @@ import os
 
 import torch
 
+from sglang.test.test_utils import publish_build_topology
+
 
 def init_single_process_dist(master_port: int = 29632, backend: str = "gloo"):
     """world=1 dist + model-parallel groups; srt layers require them even
@@ -29,12 +31,33 @@ def init_single_process_dist(master_port: int = 29632, backend: str = "gloo"):
     if not model_parallel_is_initialized():
         # kwargs only: a positional backend would land in the
         # attention_data_parallel_size slot and explode on int // str.
-        initialize_model_parallel(
-            tensor_model_parallel_size=1,
-            expert_model_parallel_size=1,
-            pipeline_model_parallel_size=1,
-            backend=backend,
-        )
+        publish_build_topology(tp_size=1, ep_size=1, pp_size=1)
+        initialize_model_parallel(backend=backend)
+
+
+def setup_single_process_dist(cls):
+    """Scope a local process group to a unittest class without taking over existing groups."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from sglang.srt.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        model_parallel_is_initialized,
+    )
+    from sglang.srt.runtime_context import ParallelContext, RuntimeContext, use_context
+    from sglang.srt.utils.network import get_free_port
+
+    if model_parallel_is_initialized():
+        return
+    stack = ExitStack()
+    cls.addClassCleanup(stack.close)
+    stack.enter_context(use_context(RuntimeContext(ParallelContext())))
+    if not torch.distributed.is_initialized():
+        stack.callback(destroy_distributed_environment)
+    stack.callback(destroy_model_parallel)
+    with patch.dict(os.environ, MASTER_PORT=str(get_free_port())):
+        init_single_process_dist()
 
 
 def make_tp1_column_parallel_linear(
@@ -49,8 +72,7 @@ def make_tp1_column_parallel_linear(
         params_dtype=torch.bfloat16,
         quant_config=quant_config,
         prefix=prefix,
-        tp_rank=0,
-        tp_size=1,
+        parallel_group="replicated",
         **kwargs,
     ).cuda()
 

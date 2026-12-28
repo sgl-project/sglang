@@ -16,6 +16,8 @@ limitations under the License.
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <torch/library.h>
 
+#include <string>
+
 #include "sgl_kernel_ops.h"
 #include "torch_musa/csrc/aten/musa/MUSAContext.h"
 
@@ -81,9 +83,6 @@ TORCH_LIBRARY_EXPAND(sgl_kernel, m) {
   /*
    * From csrc/gemm
    */
-  m.def("awq_dequantize(Tensor qweight, Tensor scales, Tensor qzeros) -> Tensor");
-  m.impl("awq_dequantize", torch::kMUSA, &awq_dequantize);
-
   m.def(
       "sgl_per_token_group_quant_8bit(Tensor input, Tensor output_q, Tensor output_s, int group_size,"
       " float eps, float fp8_min, float fp8_max, bool scale_ue8m0) -> ()");
@@ -116,6 +115,9 @@ TORCH_LIBRARY_EXPAND(sgl_kernel, m) {
 
   m.def("moe_sum(Tensor input, Tensor! output) -> ()");
   m.impl("moe_sum", torch::kMUSA, &moe_sum);
+
+  m.def("apply_gguf_moe_weights(Tensor! outputs, Tensor weights, Tensor ids) -> ()");
+  m.impl("apply_gguf_moe_weights", torch::kMUSA, &apply_gguf_moe_weights);
 
   // moe_fused_gate / kimi_k2_moe_fused_gate (AOT gate kernels) retired: gate/topk
   // is consolidated onto the unified Triton router (sglang issue #26771). sglang's
@@ -174,12 +176,13 @@ TORCH_LIBRARY_EXPAND(sgl_kernel, m) {
   m.def("ggml_mul_mat_a8(Tensor W, Tensor X, int type, SymInt row) -> Tensor");
   m.impl("ggml_mul_mat_a8", torch::kMUSA, &ggml_mul_mat_a8);
 
-  m.def(
-      "ggml_moe_a8(Tensor X, Tensor W, "
-      "Tensor sorted_token_ids, Tensor expert_ids, Tensor "
-      "num_tokens_post_padded, "
-      "int type, SymInt row, SymInt top_k, SymInt tokens) -> Tensor");
-  m.impl("ggml_moe_a8", torch::kMUSA, &ggml_moe_a8);
+  for (const char* name : {"ggml_moe_a8", "ggml_moe_a8.wide_expert_offsets"}) {
+    auto schema = std::string(name) +
+                  "(Tensor X, Tensor W, Tensor sorted_token_ids, Tensor expert_ids, Tensor num_tokens_post_padded, "
+                  "int type, SymInt row, SymInt top_k, SymInt tokens) -> Tensor";
+    m.def(schema.c_str());
+    m.impl(name, torch::kMUSA, &ggml_moe_a8);
+  }
 
   m.def(
       "ggml_moe_a8_vec(Tensor X, Tensor W, "
@@ -286,7 +289,7 @@ TORCH_LIBRARY_EXPAND(sgl_kernel, m) {
       "musa_fused_moe_gemv(Tensor! A, Tensor! B, Tensor! C, Tensor? A_scale, Tensor? B_scale,"
       "Tensor! topk_weights, Tensor! topk_ids, bool mul_routed_weight, int topk, bool use_int4_w4a16,"
       "bool use_swigelu) -> ()");
-  m.impl("fused_moe_gemv", torch::kMUSA, &fused_moe_gemv);
+  m.impl("musa_fused_moe_gemv", torch::kMUSA, &fused_moe_gemv);
 
   m.def(
       "musa_fused_gemv(Tensor! A, Tensor! B, Tensor! C, Tensor? A_scale, Tensor? B_scale,"

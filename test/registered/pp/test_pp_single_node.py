@@ -15,11 +15,10 @@ from types import SimpleNamespace
 
 import requests
 
-from sglang.bench_one_batch_server import BenchArgs as OneBatchBenchArgs
+from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_MLA_MODEL_NAME_FOR_TEST,
     DEFAULT_MODEL_NAME_FOR_TEST,
@@ -28,17 +27,18 @@ from sglang.test.test_utils import (
     CustomTestCase,
     is_in_amd_ci,
     popen_launch_server,
-    run_bench_one_batch_server,
+    run_bench_server_batch,
+    terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=295, stage="base-c", runner_config="4-gpu-h100")
-register_amd_ci(est_time=500, suite="stage-c-test-4-gpu-amd")
+register_cuda_ci(est_time=258, stage="base-c", runner_config="4-gpu-h100")
+register_amd_ci(est_time=500, suite="base-c-test-4-gpu-amd")
 
 
 class TestPPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.base_url = "http://127.0.0.1:23333"
+        cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(
             DEFAULT_MODEL_NAME_FOR_TEST,
             cls.base_url,
@@ -55,19 +55,18 @@ class TestPPAccuracy(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
         args = SimpleNamespace(
             base_url=self.base_url,
             model=DEFAULT_MODEL_NAME_FOR_TEST,
             eval_name="gsm8k",
-            api="completion",
             max_tokens=512,
             num_examples=200,
             num_threads=128,
         )
-        metrics = run_eval(args)
+        metrics = run_sgl_eval(args)
         print(f"{metrics=}")
 
         if is_in_amd_ci():
@@ -118,15 +117,14 @@ class TestDPAttentionDP2PP2(CustomTestCase):
                 "2",
                 "--pp-size",
                 "2",
-                "--enable-dp-attention",
-                "--dp",
+                "--attn-dp-size",
                 "2",
             ],
         )
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
         args = SimpleNamespace(
@@ -137,7 +135,7 @@ class TestDPAttentionDP2PP2(CustomTestCase):
             num_threads=1024,
         )
 
-        metrics = run_eval(args)
+        metrics = run_sgl_eval(args)
         print(f"{metrics=}")
         self.assertGreater(metrics["score"], 0.8)
 
@@ -146,7 +144,7 @@ class TestPPMixedChunk(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST
-        cls.base_url = "http://127.0.0.1:23338"
+        cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
@@ -165,19 +163,18 @@ class TestPPMixedChunk(CustomTestCase):
     @classmethod
     def tearDownClass(cls):
         if hasattr(cls, "process"):
-            kill_process_tree(cls.process.pid)
+            terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
         args = SimpleNamespace(
             base_url=self.base_url,
             model=self.model,
             eval_name="gsm8k",
-            api="completion",
             max_tokens=512,
             num_examples=200,
             num_threads=128,
         )
-        metrics = run_eval(args)
+        metrics = run_sgl_eval(args)
         print(f"{metrics=}")
 
         if is_in_amd_ci():
@@ -193,7 +190,7 @@ class TestFixedBugs(unittest.TestCase):
     def test_chunked_prefill_with_small_bs(self):
         model = DEFAULT_MODEL_NAME_FOR_TEST
         server_args = ServerArgs(model_path=model)
-        bench_args = OneBatchBenchArgs(
+        bench_args = ServerBatchArgs(
             batch_size=(1,),
             input_len=(1,),
             output_len=(1,),
@@ -209,7 +206,7 @@ class TestFixedBugs(unittest.TestCase):
             "--max-running-requests",
             2,
         ]
-        run_bench_one_batch_server(
+        run_bench_server_batch(
             model,
             DEFAULT_URL_FOR_TEST,
             server_args,
