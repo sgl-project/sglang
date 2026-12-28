@@ -5471,7 +5471,7 @@ class Scheduler(
             return
         abort_reason = self._pending_chunked_abort_reason
         self._pending_chunked_abort_reason = None
-        if self.chunked_req is not req:
+        if req not in self.chunked_reqs:
             # Already past chunked prefill; the running-batch abort path handles
             # it. Drop the marker once the request is actually gone.
             if req.finished() or not req.kv.holds_kv:
@@ -5581,18 +5581,18 @@ class Scheduler(
         for req in staged:
             self.finish_dllm_forward(req)
 
-        if self.chunked_req is not None:
-            # Move the chunked request out of the batch so that we can merge
+        for chunked_req in list(self.chunked_reqs):
+            # Move chunked requests out of the batch so that we can merge
             # only finished requests to running_batch.
-            reqs_to_exclude.add(self.chunked_req)
+            reqs_to_exclude.add(chunked_req)
 
             # A chunk that waited or was skipped leaves extend_end at
             # prefix_len: it computed no new KV, so nothing to stash.
             if (
-                not self.chunked_req.pp_linker_verdict_pending
-                and self.chunked_req.extend_end > self.chunked_req.prefix_len
+                not chunked_req.pp_linker_verdict_pending
+                and chunked_req.extend_end > chunked_req.prefix_len
             ):
-                self.stash_chunked_request(self.chunked_req)
+                self.stash_chunked_request(chunked_req)
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
@@ -8359,12 +8359,8 @@ class Scheduler(
         # TODO(disagg-prefill-retract): tear the sender down (abort + release metadata
         # buffer + reset pending_bootstrap) before freeing KV, then retract for real.
         # Until then a weight-update pause leaves stale-weight prefix KV (off-policy).
-        if (
-            self.chunked_req is not None
-            and not self.chunked_req.finished()
-            and self.disaggregation_mode != DisaggregationMode.PREFILL
-        ):
-            retract_reqs.append(self.chunked_req)
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            retract_reqs.extend(r for r in self.chunked_reqs if not r.finished())
 
         if self.hisparse_coordinator is not None:
             # Only a running loop moves a staged request on;
