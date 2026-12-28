@@ -90,7 +90,7 @@ class RecordedClusterRouter:
     """Replay explicit replica placement by request id."""
 
     policy: Optional[str] = None
-    end_times = {}
+    end_times: Optional[dict] = None
 
     def __init__(self, routes: dict[str, int]):
         self.routes = dict(routes)
@@ -190,7 +190,7 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
         uses_load_feedback = (
             end_times is None
             and len(self.runners) > 1
-            and self.router.policy != "round_robin"
+            and self.router.policy not in (None, "round_robin")
         )
         rounds = self.routing_rounds if uses_load_feedback else 1
 
