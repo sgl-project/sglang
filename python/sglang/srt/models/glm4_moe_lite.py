@@ -59,7 +59,6 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.topk import (
     TopK,
     TopKOutputFormat,
@@ -357,12 +356,7 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
             final_hidden_states = self.experts(hidden_states, topk_output)
-            if isinstance(self.experts, FusedMoE) and (
-                not _is_cuda
-                or isinstance(
-                    getattr(self.experts, "quant_method", None), KTEPWrapperMethod
-                )
-            ):
+            if isinstance(self.experts, FusedMoE) and not _is_cuda:
                 final_hidden_states *= self.routed_scaling_factor
 
         current_stream.wait_stream(self.alt_stream)
@@ -388,6 +382,7 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
             and not _is_cuda
             and not _is_xpu
             and not _use_aiter
+            and not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
         ):
             final_hidden_states *= self.routed_scaling_factor
         if shared_output is not None:

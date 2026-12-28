@@ -65,7 +65,6 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
@@ -618,12 +617,7 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             final_hidden_states = self.experts(hidden_states, topk_output)
             if (
                 isinstance(self.experts, FusedMoE)
-                and (
-                    not _is_cuda
-                    or isinstance(
-                        getattr(self.experts, "quant_method", None), KTEPWrapperMethod
-                    )
-                )
+                and not _is_cuda
                 and not self.routed_scaling_fused_in_topk
             ):
                 final_hidden_states *= self.routed_scaling_factor
