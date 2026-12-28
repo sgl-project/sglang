@@ -467,6 +467,7 @@ class KVCacheConfigurator:
     # The mamba state pool is a VA reservation backed after capture, its slot
     # count split from the post-capture budget with the KV pool's.
     post_capture_mamba_active: bool = field(init=False, default=False)
+    runtime_reserve_gb: float = field(init=False, default=0.0)
 
     @property
     def use_combined_kv_buffer(self) -> bool:
@@ -693,7 +694,7 @@ class KVCacheConfigurator:
             memory_pool_config=config,
             loc_space_scale=self.loc_space_scale,
             modelslim_cache_layout=self.modelslim_cache_layout,
-            runtime_reserve_gb=getattr(self, "runtime_reserve_gb", 0.0),
+            runtime_reserve_gb=self.runtime_reserve_gb,
         )
 
     @property
