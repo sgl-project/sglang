@@ -82,9 +82,9 @@ lifecycle.
 ## Prepared AMD operators
 
 A provider registers [standalone factories](amd/operators.py) from its
-existing `sglang.srt.plugins` entry point. Qualify each public operation by
-model and family. A factory binds the model's local state once. New kernel
-variants behind that factory need no SGLang registration.
+existing `sglang.srt.plugins` entry point. Mono names each operation as
+`<model>.<op>` and defines `prepare` in the corresponding operator file. The
+factory binds local state once. New variants use the same registration.
 
 ```python
 # In the provider's plugin entry point
@@ -92,8 +92,8 @@ from sgl_amd_mono.common.operators import API
 from sglang.kernels.plugin_kernels.amd import operators
 
 operators.register(
-    name="example.gemm.linear",
-    path="sgl_amd_mono.example.ops.gemm:prepare_linear",
+    name="example.linear",
+    path="sgl_amd_mono.example.ops.linear:prepare",
     devices=SUPPORTED_ISAS,
     api_version=API,
 )
@@ -106,7 +106,7 @@ physical rows. Only communication needs a group.
 
 ```python
 # At model load, for an independent projection
-linear = operators.prepare("example.gemm.linear", weight, scales, max_rows=max_rows)
+linear = operators.prepare("example.linear", weight, scales, max_rows=max_rows)
 if isinstance(linear, str):
     linear = original_linear
 else:
