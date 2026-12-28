@@ -10,8 +10,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    decline_reserved_kwargs, decline_unrepresentable_numbers, has_unrepresentable_raw_numbers,
-    join_text_parts, prepare_model_jinja_args, render_model_jinja, template_tools,
+    decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
+    template_tools,
 };
 use crate::render::RenderError;
 
@@ -35,28 +35,26 @@ pub(crate) fn is_glm53(template: &str) -> bool {
 pub(crate) fn render(
     formatter: &PromptFormatter,
     message_context: &str,
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
-    let tools = template_tools(&request)?;
-    // Read before `messages` is taken out of the request.
-    let continuing = continues_final_message(&request)?;
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    let args = prepare_model_jinja_args(request, defaults, Default::default(), false)?;
+    let tools = template_tools(request)?;
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
-    let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     let mut messages = messages
-        .into_iter()
+        .iter()
         .map(template_message)
         .collect::<Result<Vec<_>, _>>()?;
+    let continuing = continues_final_message(request)?;
     let prefix = split_continuation(&mut messages, continuing);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
+    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
     let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
     Ok((prompt, prefix))
 }
@@ -64,8 +62,8 @@ pub(crate) fn render(
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
-fn template_message(message: Value) -> Result<Value, RenderError> {
-    let mut message = engine_message(&message)?;
+fn template_message(message: &Value) -> Result<Value, RenderError> {
+    let mut message = engine_message(message)?;
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
@@ -74,11 +72,13 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
     if let Some(parts) = message["content"].as_array() {
         let parts = parts
             .iter()
-            .filter(|part| !matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
             .map(|part| match part["type"].as_str() {
                 Some("text") => Ok(json!({"type": "text", "text": part["text"]})),
                 Some("tool_reference") => {
                     Ok(json!({"type": "tool_reference", "name": part["name"]}))
+                }
+                Some("thinking" | "reasoning") => {
+                    Err(RenderError::Declined("thinking content parts".into()))
                 }
                 _ => Err(RenderError::Declined("GLM-5.3 media".into())),
             })
@@ -190,5 +190,28 @@ mod tests {
             formatter.unwrap(),
             ChatFormatter::HuggingFace { .. }
         ));
+    }
+
+    #[test]
+    fn stripped_extra_fields_with_unrepresentable_numbers_do_not_decline() {
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": concat!(
+            "{#- [gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value> -#}",
+            "{%- for m in messages -%}{{ m.role }}:{{ m.content }};{% endfor -%}"
+        )}))
+        .unwrap();
+        assert!(matches!(formatter, ChatFormatter::Glm53 { .. }));
+        let (prompt, prefix) = formatter
+            .render_request(
+                json!({
+                    "model": "test",
+                    "messages": [
+                        {"role": "user", "content": "Hi", "extra_neg_zero": -0.0, "extra_huge": 1e20}
+                    ]
+                }),
+                &std::collections::HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(prompt.as_str(), "user:Hi;");
+        assert!(prefix.is_empty());
     }
 }

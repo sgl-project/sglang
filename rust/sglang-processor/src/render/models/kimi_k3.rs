@@ -211,6 +211,12 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
         {
             return Err(RenderError::Declined("Kimi K3 media".into()));
         }
+        if parts
+            .iter()
+            .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+        {
+            return Err(RenderError::Declined("thinking content parts".into()));
+        }
         parts.retain(|part| part["type"] == "text");
     }
     neutralize(&mut message["content"]);

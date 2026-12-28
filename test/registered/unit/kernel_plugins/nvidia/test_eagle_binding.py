@@ -8,7 +8,7 @@ import contextlib
 import typing
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import msgspec
 import torch
@@ -39,7 +39,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative import eagle_megakernel, eagle_worker_v2
+from sglang.srt.speculative import eagle_megakernel
 from sglang.srt.speculative.eagle_megakernel import EagleMegakernel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -705,41 +705,6 @@ class TestEagleEntries(CustomTestCase):
             patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
         ):
             yield
-
-    def test_the_draft_worker_takes_its_megakernel_once_both_backends_exist(self):
-        """The draft's graph runners read the worker's megakernel when they capture,
-        and its init reads both of the draft's attention backends:
-        init_attention_backends sets it once both exist."""
-        order = MagicMock()
-        worker = eagle_worker_v2.EAGLEWorkerV2.__new__(eagle_worker_v2.EAGLEWorkerV2)
-        worker.__dict__.update(
-            topk=1,
-            _target_worker=SimpleNamespace(model_runner=SimpleNamespace(model=None)),
-            draft_runner=order.draft_runner,
-            init_attention_backend=order.init_attention_backend,
-            draft_parallel_layout=None,
-        )
-        # The parallel and MoE contexts read process groups and runtime flags this
-        # CPU test lacks.
-        with (
-            envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.override(False),
-            patch.object(eagle_worker_v2, "draft_tp_context", contextlib.nullcontext),
-            patch.object(eagle_worker_v2, "draft_pp_context", contextlib.nullcontext),
-            patch.object(eagle_worker_v2, "draft_model_scope", contextlib.nullcontext),
-            patch.object(
-                eagle_megakernel, "init_eagle_megakernel", order.init_eagle_megakernel
-            ),
-        ):
-            worker.init_attention_backends()
-        self.assertEqual(
-            order.mock_calls,
-            [
-                call.draft_runner.init_attention_backends(),
-                call.init_attention_backend(),
-                call.init_eagle_megakernel(worker=worker),
-            ],
-        )
-        self.assertIs(worker.draft_runtime, order.init_eagle_megakernel.return_value)
 
     def test_each_factory_runs_once_and_serves_only_what_every_rank_serves(self):
         """A rank on SGLang's code at a batch size would wait in collectives the

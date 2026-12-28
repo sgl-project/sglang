@@ -180,6 +180,7 @@ class _EagleWorkerHarness:
         self.model_config = fixture.runner.model_config
         self.speculative_algorithm = SpeculativeAlgorithm.EAGLE
         self.hot_token_id = None
+        self.target_vocab_size = self.model_config.vocab_size
         self.draft_probs_need_vocab_scatter = False
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
         self._bf16_draft_logits_processor = None
