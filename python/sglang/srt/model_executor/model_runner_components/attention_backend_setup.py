@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import msgspec
 
+from sglang.srt.configs.speculators import required_dspark_aux_hidden_stream
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
 from sglang.srt.layers.attention.attention_registry import (
     ATTENTION_BACKENDS,
     attn_backend_wrapper,
@@ -38,6 +40,31 @@ class AttentionBackends(msgspec.Struct, frozen=True, kw_only=True):
     attn_backend: AttentionBackend
     prefill_attention_backend_str: str
     decode_attention_backend_str: str
+
+
+@runtime_checkable
+class _SupportsDSparkAuxStream(Protocol):
+    def set_dspark_aux_hidden_stream(self, draft_hf_config) -> None: ...
+
+
+def configure_dspark_aux_stream(
+    *, model, dflash_use_aux_hidden_state: bool, is_dspark: bool, draft_hf_config
+) -> None:
+    if not (dflash_use_aux_hidden_state and is_dspark) or draft_hf_config is None:
+        return
+    if isinstance(model, _SupportsDSparkAuxStream):
+        model.set_dspark_aux_hidden_stream(draft_hf_config)
+        return
+    # Targets without a setter capture layer outputs, the prefix stream; only another
+    # required stream (an explicit attn_res) goes unserved.
+    stream = required_dspark_aux_hidden_stream(draft_hf_config.to_dict())
+    if stream is not None and stream != "prefix":
+        logger.warning(
+            "Model %s cannot select a DSPARK aux hidden stream; the draft requires "
+            "the %r stream, so its hidden states may not match what it was trained on",
+            model.__class__.__name__,
+            stream,
+        )
 
 
 def configure_aux_hidden_state_capture(
@@ -73,6 +100,8 @@ def configure_aux_hidden_state_capture(
                 "set_dspark_layers_to_capture nor set_dflash_layers_to_capture, "
                 "one of which is required for DFLASH/DSPARK."
             )
+    if dflash_use_aux_hidden_state:
+        configure_megakernel_aux(model, dflash_target_layer_ids)
 
 
 def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:

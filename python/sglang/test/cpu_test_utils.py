@@ -206,6 +206,8 @@ def _activation_fn(activation):
     if activation == "gelu":
         # matches the erf gelu the kernel computes
         return functools.partial(GeluAndMul, approximate="none")
+    if activation == "relu2":
+        return lambda x: F.relu(x).square()
     raise ValueError(f"Unsupported activation: {activation}")
 
 
@@ -447,7 +449,6 @@ class MXFP4QuantizeUtil:
             return new_data
 
         original_shape = input.shape
-        original_dtype = input.dtype
         input = input.view(-1, cls.block_size)
         # get scales
         input_amax = input.abs().max(dim=-1, keepdim=True).values
@@ -670,3 +671,23 @@ def unpack_and_dequant_gptq(qweight, qzeros, scales):
     unpacked_qweight = (unpacked_qweight - unpacked_qzeros) * scales
 
     return unpacked_qweight.T
+
+
+# Common server args shared by CPU nightly model tests.
+CPU_BASE_ARGS = [
+    "--device",
+    "cpu",
+    "--trust-remote-code",
+    "--disable-radix-cache",
+    "--disable-overlap-schedule",
+    "--mem-fraction-static",
+    "0.8",
+    "--enable-torch-compile",
+    "--torch-compile-max-bs",
+    "1",
+]
+
+# Server launch timeout for CPU nightly tests.
+# --enable-torch-compile triggers batch-capture on startup (~38s/batch × 24 batches).
+# Allow 40 minutes to cover compile + model load for the largest models.
+CPU_LAUNCH_TIMEOUT = 2400

@@ -8,16 +8,16 @@ from sglang.test.test_utils import (
     DEFAULT_MOE_MODEL_NAME_FOR_TEST,
     CustomTestCase,
     is_in_amd_ci,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 
 register_cuda_ci(est_time=319, stage="nightly", runner_config="2-gpu-large")
-register_amd_ci(est_time=1030, suite="nightly-amd-2-gpu", nightly=True)
+register_amd_ci(est_time=1030, suite="nightly-test-2-gpu-amd", nightly=True)
 
 
 class TestPPThroughput(CustomTestCase):
     def test_pp_offline_throughput_default_decode(self):
-        res = run_bench_serving(
+        res = run_bench_server_traffic(
             model=DEFAULT_MOE_MODEL_NAME_FOR_TEST,
             num_prompts=1000,
             request_rate=float("inf"),
@@ -36,7 +36,7 @@ class TestPPThroughput(CustomTestCase):
         )
 
     def test_pp_long_context_prefill(self):
-        res = run_bench_serving(
+        res = run_bench_server_traffic(
             model="meta-llama/Llama-3.3-70B-Instruct",
             num_prompts=4,
             request_rate=float("inf"),

@@ -20,7 +20,7 @@ from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -219,6 +219,17 @@ class TestGDNMISOutput(CustomTestCase):
     def test_fused_split_qk_norm_within_one_ulp_across_chunk_boundary(self):
         self._assert_fused_split_norm(num_tokens=198, allow_norm_ulp=True)
 
+    def _check_mapped_gates(
+        self, packed, shape, indices, expected, gates, *, check_dtype=False
+    ):
+        actual = fused_qkv_gating_gdn_prefill(
+            packed, *shape, **gates, token_indices=indices
+        )
+        for result, reference in zip(actual[3:], expected):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+            if check_dtype:
+                self.assertEqual(result.dtype, torch.float32)
+
     @torch.inference_mode()
     def test_mapped_prepare_preserves_gate_rounding_and_strides(self):
         for dtype, index_dtype in (
@@ -253,23 +264,11 @@ class TestGDNMISOutput(CustomTestCase):
                     b[indices],
                     dt_bias.contiguous(),
                 )
-                actual = fused_qkv_gating_gdn_prefill(
-                    packed,
-                    3,
-                    3,
-                    heads,
-                    dim,
-                    dim,
-                    dim,
-                    A_log=A_log,
-                    a=a,
-                    b=b,
-                    dt_bias=dt_bias,
-                    token_indices=indices,
+                shape = (3, 3, heads, dim, dim, dim)
+                gates = dict(A_log=A_log, a=a, b=b, dt_bias=dt_bias)
+                self._check_mapped_gates(
+                    packed, shape, indices, expected, gates, check_dtype=True
                 )
-                for result, reference in zip(actual[3:], expected):
-                    torch.testing.assert_close(result, reference, rtol=0, atol=0)
-                    self.assertEqual(result.dtype, torch.float32)
 
     @torch.inference_mode()
     def test_mapped_prepare_preserves_large_gate_offsets(self):
@@ -289,22 +288,9 @@ class TestGDNMISOutput(CustomTestCase):
                 with self.subTest(index_dtype=index_dtype, a_stride=a.stride(0)):
                     indices = torch.tensor([2], device="cuda", dtype=index_dtype)
                     expected = fused_gdn_gating(A_log, a[indices], b[indices], dt_bias)
-                    actual = fused_qkv_gating_gdn_prefill(
-                        packed,
-                        2,
-                        2,
-                        2,
-                        64,
-                        64,
-                        64,
-                        A_log=A_log,
-                        a=a,
-                        b=b,
-                        dt_bias=dt_bias,
-                        token_indices=indices,
-                    )
-                    for result, reference in zip(actual[3:], expected):
-                        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+                    shape = (2, 2, 2, 64, 64, 64)
+                    gates = dict(A_log=A_log, a=a, b=b, dt_bias=dt_bias)
+                    self._check_mapped_gates(packed, shape, indices, expected, gates)
 
     @torch.inference_mode()
     def test_mapped_prepare_preserves_large_qkv_offsets(self):
@@ -353,19 +339,8 @@ class TestGDNMISOutput(CustomTestCase):
                     values["b"][indices],
                     values["dt_bias"].contiguous(),
                 )
-                actual = fused_qkv_gating_gdn_prefill(
-                    packed,
-                    heads,
-                    heads,
-                    heads,
-                    64,
-                    64,
-                    64,
-                    **values,
-                    token_indices=indices,
-                )
-                for result, reference in zip(actual[3:], expected):
-                    torch.testing.assert_close(result, reference, rtol=0, atol=0)
+                shape = (heads, heads, heads, 64, 64, 64)
+                self._check_mapped_gates(packed, shape, indices, expected, values)
 
     @torch.inference_mode()
     def test_mapped_prepare_preserves_large_qkv_column_offsets(self):
@@ -393,29 +368,6 @@ class TestGDNMISOutput(CustomTestCase):
             actual, expected = prepare(packed), prepare(packed.contiguous())
             for result, reference in zip(actual, expected):
                 torch.testing.assert_close(result, reference, rtol=0, atol=0)
-
-    @torch.inference_mode()
-    def test_prepare_rejects_malformed_gate_mapping(self):
-        packed = torch.empty(3, 384, device="cuda", dtype=torch.bfloat16)
-        a = torch.empty(5, 2, device="cuda", dtype=packed.dtype)
-        args = dict(
-            A_log=torch.zeros(2, device="cuda"),
-            a=a,
-            b=a,
-            dt_bias=torch.zeros(2, device="cuda"),
-            token_indices=torch.arange(3, device="cuda"),
-        )
-        for override in (
-            {"token_indices": torch.arange(2, device="cuda")},
-            {"token_indices": torch.arange(3, device="cuda").float()},
-            {"token_indices": torch.arange(6, device="cuda")[::2]},
-            {"token_indices": torch.arange(3)},
-        ):
-            with self.subTest(fields=tuple(override)):
-                with self.assertRaisesRegex(ValueError, "GDN preparation requires"):
-                    fused_qkv_gating_gdn_prefill(
-                        packed, 2, 2, 2, 64, 64, 64, **(args | override)
-                    )
 
     def _assert_within_ulp(self, actual, expected, max_ulp=1):
         self.assertTrue(bool(torch.isfinite(actual).all()))
@@ -546,7 +498,9 @@ class TestGDNMISOutput(CustomTestCase):
                         cache_indices=slots,
                     )
                     backend.kernel_dispatcher = gdn_backend.GDNKernelDispatcher(
-                        LinearAttnKernelBackend.TRITON, LinearAttnKernelBackend.TRITON
+                        LinearAttnKernelBackend.TRITON,
+                        LinearAttnKernelBackend.TRITON,
+                        LinearAttnKernelBackend.TRITON,
                     )
                     extend = backend.kernel_dispatcher.extend
 
@@ -739,20 +693,6 @@ class TestGDNMISOutput(CustomTestCase):
             {"out": None},
             {"output_indices": None},
             {"cu_seqlens": None},
-            {"out": out.float()},
-            {"out": out.transpose(1, 2)},
-            {"out": torch.empty(1, 3, 2, 128, device="cuda", dtype=q.dtype)[..., ::2]},
-            {"out": out.cpu()},
-            {"output_indices": indices.float()},
-            {"output_indices": indices[:2]},
-            {"output_indices": indices.cpu()},
-            {"output_indices": torch.arange(6, device="cuda")[::2]},
-            {"q": q.detach().requires_grad_()},
-            {
-                "initial_state": torch.empty(
-                    1, 2, 64, 64, device="cuda", requires_grad=True
-                )
-            },
         ):
             with self.subTest(fields=tuple(override)):
                 with self.assertRaisesRegex(

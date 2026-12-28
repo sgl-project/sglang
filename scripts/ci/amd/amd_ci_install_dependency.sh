@@ -154,6 +154,14 @@ ensure_httpx() {
   install_with_retry docker exec "$CI_CONTAINER_NAME" pip install --cache-dir=/sgl-data/pip-cache --upgrade 'httpx>=0.25.0'
 }
 
+# What this job runs on: every pip package, with the commit of the ones
+# installed from git. Never fails the job.
+print_env() {
+  echo "::group::pip freeze"
+  docker exec "$CI_CONTAINER_NAME" pip freeze || true
+  echo "::endgroup::"
+}
+
 # shellcheck source=scripts/ci/utils/git_clone_with_retry.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../utils/git_clone_with_retry.sh"
 
@@ -227,9 +235,9 @@ else
   git_clone_with_retry https://github.com/EvolvingLMMs-Lab/lmms-eval.git lmms-eval "--branch v0.4.1"
   docker cp lmms-eval "$CI_CONTAINER_NAME":/
   docker exec "$CI_CONTAINER_NAME" git config --global --add safe.directory /lmms-eval
-  # pyarrow 26 needs NumPy 2 at import, but lmms-eval pins numpy 1.26.4;
-  # drop the cap once lmms-eval allows NumPy 2.
-  install_with_retry docker exec -w /lmms-eval "$CI_CONTAINER_NAME" pip install --cache-dir=/sgl-data/pip-cache -e . "pyarrow<26"
+  # pyarrow 26 and ml-dtypes 0.6 need NumPy 2 at import, but lmms-eval pins
+  # numpy 1.26.4; drop the caps once lmms-eval allows NumPy 2.
+  install_with_retry docker exec -w /lmms-eval "$CI_CONTAINER_NAME" pip install --cache-dir=/sgl-data/pip-cache -e . "pyarrow<26" "ml-dtypes<0.6"
 
   # lmms-eval v0.4.1 pulls latex2sympy2, which pins antlr4-python3-runtime==4.7.2
   # and uninstalls the 4.9.3 that sgl-eval's latex2sympy2_extended requires, so
@@ -350,6 +358,7 @@ fi
 
 if [[ -n "${SKIP_AITER_BUILD}" ]]; then
   ensure_httpx
+  print_env
   exit 0
 fi
 
@@ -529,6 +538,8 @@ echo "[CI-AITER-CHECK] === AITER VERSION CHECK END ==="
 # Must be the final pip operation: force httpx>=0.25.0 so the anthropic SDK can
 # construct its httpx transport (see ensure_httpx definition above).
 ensure_httpx
+
+print_env
 
 
 # # Clear pre-built AITER kernels from Docker image to avoid segfaults

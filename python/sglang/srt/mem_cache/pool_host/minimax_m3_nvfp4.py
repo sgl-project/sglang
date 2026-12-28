@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.pool_host.base import (
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
+    make_kernel_ptr_table,
 )
 from sglang.srt.utils import is_cuda, is_hip
 
@@ -175,10 +176,10 @@ class MiniMaxM3Nvfp4IndexKPoolHost(HostKVCache):
 
         # The kernel IO backend has no fallback; fail at construction, not mid-serving.
         warmup_page_row_transfer()
-        host_table = torch.tensor(
-            [self._host_layer_pages(i).data_ptr() for i in range(self.layer_num)],
-            dtype=torch.uint64,
-            device=device,
+        host_table = make_kernel_ptr_table(
+            [self._host_layer_pages(i) for i in range(self.layer_num)],
+            device,
+            host_memory_registered=self.pin_memory,
         )
         device_table = torch.tensor(
             [rows.data_ptr() for rows in self.device_rows],

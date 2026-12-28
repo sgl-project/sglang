@@ -20,6 +20,15 @@ def _make_name(*args):
     return "kimi_k3_attn_res_" + "_".join(str(a) for a in args)
 
 
+def _require_sm100(op_name: str) -> None:
+    cuda = current_arch().cuda
+    major, minor = cuda.capability if cuda is not None else (0, 0)
+    if major < 10 or major == 12:
+        raise RuntimeError(
+            f"{op_name} requires SM100+ excluding SM12x; SM{major}{minor} is unsupported"
+        )
+
+
 @cache_once
 def _jit_fused_tma_module(
     chunk_rows: int, occupancy: int, consumer_regs: int
@@ -28,13 +37,7 @@ def _jit_fused_tma_module(
     bulk copies into chunk slots; chunk_rows / occupancy / consumer_regs are
     tuning knobs). The smem ring is frozen at 2 chunk slots and PDL is always
     on: the kernel targets SM100+ except SM12x."""
-    cuda = current_arch().cuda
-    major, minor = cuda.capability if cuda is not None else (0, 0)
-    if major < 10 or major == 12:
-        raise RuntimeError(
-            "attn_res_fused_tma requires SM100+ excluding SM12x; "
-            f"SM{major}{minor} is unsupported"
-        )
+    _require_sm100("attn_res_fused_tma")
     args = make_cpp_args(
         _DIM,
         _MAX_BANK_ROWS,
@@ -51,6 +54,30 @@ def _jit_fused_tma_module(
             ("run_pull_rs", f"AttnResFusedTmaKernel<{args}>::run_pull_rs"),
             ("run_direct_ag", f"AttnResFusedTmaKernel<{args}>::run_direct_ag"),
         ],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
+@cache_once
+def _jit_fused_lamport_module(
+    world_size: int,
+    two_shot: bool,
+    cluster_size: int,
+) -> Module:
+    """Compile and cache the cluster-per-token Lamport-AR + attn_res + RMSNorm kernel."""
+    _require_sm100("attn_res_fused_lamport")
+    args = make_cpp_args(
+        _DIM,
+        _MAX_BANK_ROWS,
+        cluster_size,
+        world_size,
+        two_shot,
+    )
+    return load_jit(
+        _make_name("fused_lamport"),
+        *args,
+        cuda_files=["kimi_k3/attn_res/fused_tma.cuh"],
+        cuda_wrappers=[("run", f"AttnResFusedLamportKernel<{args}>::run")],
         extra_cuda_cflags=["-O3", "--use_fast_math"],
     )
 
