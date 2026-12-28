@@ -99,10 +99,10 @@ operators.register(
 )
 ```
 
-The standalone API starts at `(3, 0)` and is independent of the whole-layer
-API. SGLang checks for the same major, a sufficient minor and a supported
-ISA before importing the factory. Mono dispatches on local tensors and
-physical rows. Only communication needs a group.
+The standalone operator API starts at **1.0** (`(1, 0)` in Python). It is
+independent of the whole-layer API. SGLang checks for the same major, a
+sufficient minor and a supported ISA before importing the factory. Mono
+dispatches on local tensors and physical rows. Only communication needs a group.
 
 ```python
 # At model load, for an independent projection
