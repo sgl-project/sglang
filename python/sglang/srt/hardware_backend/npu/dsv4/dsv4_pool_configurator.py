@@ -8,7 +8,9 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     pa_nd_num_pages,
     resolve_v41_kv_layout,
 )
-from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
+    DSV4PoolConfigurator,
+)
 from sglang.srt.runtime_context import get_exec, max_speculative_num_draft_tokens
 
 if TYPE_CHECKING:

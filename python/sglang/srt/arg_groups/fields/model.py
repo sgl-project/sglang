@@ -295,11 +295,12 @@ class Model(msgspec.Struct):
                 "FP4 E2M1 recipe with E4M3 scales and no global scale (Qwen4-Exp QSA "
                 'on Blackwell only; "auto" selects it for Qwen4 checkpoints there). '
                 "All require CUDA 12.8+ and PyTorch 2.8.0+. "
-                '"int8" stores the DSA MLA KV as a packed INT8 record and is '
-                "supported for DSA models on Ascend A2 NPUs only, or for "
-                "DeepSeek-V4.1 as 608-byte C8 rows on Ascend A3 NPUs. Out-of-tree "
-                "platform plugins can register further values for KV cache formats "
-                "that only their KV pool implements; in-tree platforms reject them."
+                'On Ascend NPUs, "int8" stores packed DSA MLA records on A2 '
+                "or 608-byte DeepSeek-V4.1 KV rows on A3. "
+                'On Cambricon MLUs, "int8" is supported for MHA, GQA, and dense MLA. '
+                "Out-of-tree platform plugins can register further values for KV "
+                "cache formats that only their KV pool implements; in-tree platforms "
+                "reject them."
             ),
             choices=KV_CACHE_DTYPE_CHOICES,
             resolvable=True,

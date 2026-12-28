@@ -257,6 +257,9 @@ class _LoopStage(mock.Mock):
     """A stage in the PD prefill loop: the launch and the output exchange are the
     real ones, every other step is a no-op."""
 
+    gracefully_exit = False
+    _pp_may_launch = SchedulerPPMixin._pp_may_launch
+    _pp_should_exit = SchedulerPPMixin._pp_should_exit
     event_loop_pp_disagg_prefill = SchedulerPPMixin.event_loop_pp_disagg_prefill
     _pp_launch_batch = SchedulerPPMixin._pp_launch_batch
     _pp_commit_send_output_work_and_preprocess_output_tensors = (

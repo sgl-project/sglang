@@ -1,7 +1,7 @@
 ---
 title: "Quantized KV Cache"
 metatags:
-    description: "SGLang quantized KV cache: FP8 E4M3/E5M2, FP4 E2M1 and Ascend INT8 formats, memory savings up to 3.56x, scaling factors, accuracy benchmarks."
+    description: "SGLang quantized KV cache: FP8 E4M3/E5M2, FP4 E2M1 and Ascend/Cambricon INT8 formats, memory savings up to 3.56x, scaling factors, accuracy benchmarks."
 ---
 Quantized KV cache reduces the memory footprint of key-value cache storage by using lower-precision data types (FP8, FP4 or INT8) instead of the default model precision in BF16. During autoregressive generation, LLMs cache previously computed key-value pairs to avoid redundant calculations. The KV cache typically consumes a significant portion of GPU memory, especially for long sequences.
 
@@ -70,16 +70,21 @@ with candidate selection and sparse rescoring. For two-level indexing, the
 source produces 2048 candidate blocks of 8 compressed keys each. The same
 indexer option works with BF16 main KV or with `--kv-cache-dtype int8`.
 
-`--kv-cache-dtype int8` is rejected at startup on other platforms, for models
-other than DSA (on A2) and DeepSeek-V4.1 (on A3), and on arch35 NPUs (use
-`fp8_e4m3` there). The DSA kernel reading the record takes a 64-wide RoPE, and
-the record keeps its RoPE in BF16 next to a BF16 query, so a DSA model with
-another `qk_rope_head_dim` and a `--dtype` other than `bfloat16` are rejected
-as well.
-For DSA models it is also rejected
+On Ascend, INT8 KV caching is limited to DSA on A2 and DeepSeek-V4.1 on A3.
+Use `fp8_e4m3` on arch35. The DSA reader requires BF16 queries and a
+`qk_rope_head_dim` of 0 or 64. For DSA, INT8 is also rejected
 with `--dcp-size` above 1 (the DCP read of the packed record is wired for
 `fp8_e4m3` on arch35 only), with `--enable-dsa-cache-layer-split` and, like
 `fp8_e4m3` on arch35, with sparse KV offload, which has no packed-record path.
+
+### INT8 Format (Cambricon MLU)
+
+Use `--attention-backend mlu --kv-cache-dtype int8` with FP16 or BF16 models.
+
+- **MHA/GQA** requires matching K and V head dimensions. Each token stores one
+  FP32 scale per local KV head for K and another for V.
+- **Dense MLA** stores the compressed KV vector and its RoPE component together
+  with one FP32 scale per token.
 
 ### Platform-registered formats
 

@@ -195,15 +195,24 @@ def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
 
 
 def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
-    """Validate packed INT8 readers before the NPU pool selects a row layout."""
+    """Validate Ascend DSA and V4.1 packed INT8 caches before pool creation.
+
+    On Cambricon MLUs, MHA and GQA use separate FP32 scales for K and V per
+    token and local KV head. MLA uses one FP32 scale per token for the
+    combined latent and RoPE row. The MLU attention backend and KV pool
+    validate the cache layout.
+    """
     cfg = resolving_view(server_args)
     if cfg.kv_cache_dtype != "int8":
         return
-    if not get_platform().is_npu:
+    platform = get_platform()
+    if platform.is_mlu and cfg.device == "mlu":
+        return
+    if not platform.is_npu:
         raise ValueError(
-            "--kv-cache-dtype int8 is supported on Ascend NPUs only; no other "
-            "platform has kernels that read an INT8 KV cache."
+            "--kv-cache-dtype int8 requires an Ascend NPU or Cambricon MLU."
         )
+
     import torch
 
     from sglang.srt.configs.deepseek_v41 import DeepseekV41Config
@@ -814,6 +823,8 @@ def handle_cache_compatibility(server_args: Any) -> None:
             )
         if cfg.disable_radix_cache:
             raise ValueError("--enable-lmcache requires radix cache to be enabled")
+        if get_platform().is_mlu and cfg.kv_cache_dtype == "int8":
+            raise ValueError("--enable-lmcache does not support int8 kv cache on MLU.")
 
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
