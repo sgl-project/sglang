@@ -1397,32 +1397,12 @@ async fn generate_batch(
 }
 
 /// Only native SSE replaces a terminal frame with the abort's custom `error_frame`.
-pub(super) fn generation_event_stream(
+fn generation_event_stream(
     calls: Vec<(CoreCall, RequestState)>,
     incremental: bool,
     with_index: bool,
 ) -> impl futures::Stream<Item = String> {
     let frames = generation_frame_stream(calls, incremental, with_index);
-    render_event_stream(frames, stream_error_json, true)
-}
-
-/// [`generation_event_stream`], writing a failed call's frame with
-/// `error_frame`, and an abort's terminal frame as the frame.
-pub(super) fn generation_event_stream_with(
-    calls: Vec<(CoreCall, RequestState)>,
-    incremental: bool,
-    with_index: bool,
-    error_frame: impl Fn(&CoreError, Option<u32>) -> String,
-) -> impl futures::Stream<Item = String> {
-    let frames = generation_frame_stream(calls, incremental, with_index);
-    render_event_stream(frames, error_frame, false)
-}
-
-fn render_event_stream(
-    frames: impl futures::Stream<Item = GenerationEvent>,
-    error_frame: impl Fn(&CoreError, Option<u32>) -> String,
-    abort_frames: bool,
-) -> impl futures::Stream<Item = String> {
     async_stream::stream! {
         use futures::StreamExt;
 
@@ -1431,15 +1411,13 @@ fn render_event_stream(
             let data = match event {
                 GenerationEvent::Frame(frame) => frame_json(frame).await,
                 GenerationEvent::Abort { terminal, reason } => {
-                    if abort_frames
-                        && let Some(error) = abort_error_frame_from_reason(&reason, terminal.frame.index)
-                    {
+                    if let Some(error) = abort_error_frame_from_reason(&reason, terminal.frame.index) {
                         json_string(&error)
                     } else {
                         frame_json(terminal).await
                     }
                 }
-                GenerationEvent::Error { error, index } => error_frame(&error, index),
+                GenerationEvent::Error { error, index } => stream_error_json(&error, index),
             };
             yield data;
         }
@@ -1458,6 +1436,35 @@ pub(super) enum GenerationEvent {
         error: CoreError,
         index: Option<u32>,
     },
+}
+
+impl GenerationEvent {
+    pub(super) fn into_chat_response(
+        self,
+    ) -> Result<api::GenerateResponse, api::GenerateStreamError> {
+        match self {
+            Self::Frame(frame) => Ok(frame.into_chat_response()),
+            Self::Error { error, index } => Err(error.stream_error(index)),
+            Self::Abort { terminal, reason } => {
+                let mut response = terminal.into_chat_response();
+                // Native frames keep aborts with extra keys as Unknown. Chat needs a typed abort
+                // to report its status even when the native stream uses a custom error frame.
+                if !reason.extra.is_empty()
+                    && let Some(meta) = &mut response.meta_info
+                {
+                    let abort = api::FinishAbort {
+                        message: reason.message,
+                        status_code: reason.status_code.map(u32::from),
+                        err_type: reason.err_type,
+                    };
+                    meta.finish_reason = Some(api::FinishReason {
+                        kind: Some(api::finish_reason::Kind::Abort(Box::new(abort))),
+                    });
+                }
+                Ok(response)
+            }
+        }
+    }
 }
 
 /// Errors end one batch item. Dropping the stream cancels all unfinished calls.

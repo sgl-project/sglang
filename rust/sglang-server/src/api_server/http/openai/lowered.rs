@@ -11,7 +11,6 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
@@ -26,8 +25,8 @@ use super::template::RenderedChat;
 use super::{AppState, ChatFormatter, batch_n_error};
 use crate::api_server::core::{CoreError, OpenAiRequest, ReceivedAs};
 use crate::api_server::http::native_api::{
-    NativeFrame, RequestState, RequestTiming, drain_unary_frame, generate_requests,
-    generation_event_stream_with,
+    GenerationEvent, NativeFrame, RequestState, RequestTiming, drain_unary_frame,
+    generate_requests, generation_frame_stream,
 };
 use crate::message::config::ServerArgs;
 use crate::message::request::{check_prompt_copies, max_batch_reqs_per_http_req};
@@ -239,15 +238,11 @@ pub(super) async fn chat(
     }
 
     let incremental = state.server_args.incremental_streaming_output;
-    let frames = generation_event_stream_with(calls, incremental, is_batch, python_error_frame);
-    let mut frames = Box::pin(frames);
+    let mut frames = Box::pin(generation_frame_stream(calls, incremental, is_batch));
     // An error before the first frame answers the whole request, as on Python.
     let mut first = Vec::new();
     while first.is_empty() && !responder.done() {
-        let Some(data) = frames.next().await else {
-            break;
-        };
-        match stream_data(&mut responder, &data) {
+        match stream_data(&mut responder, frames.next().await) {
             Ok(events) => first = events,
             Err(reply) => return Some(reply_response(reply)),
         }
@@ -257,10 +252,7 @@ pub(super) async fn chat(
             yield Ok::<_, Infallible>(event);
         }
         while !responder.done() {
-            let Some(data) = frames.next().await else {
-                break;
-            };
-            for event in stream_data(&mut responder, &data).unwrap_or_default() {
+            for event in stream_data(&mut responder, frames.next().await).unwrap_or_default() {
                 yield Ok(event);
             }
         }
@@ -274,25 +266,13 @@ pub(super) async fn chat(
     )
 }
 
-/// A `/generate` item as the processor reads it: a frame, or its error body.
-fn generate_result(
-    value: Value,
-) -> serde_json::Result<Result<GenerateResponse, GenerateStreamError>> {
-    if value.get("error").is_some() {
-        serde_json::from_value(value).map(Err)
-    } else {
-        serde_json::from_value(value).map(Ok)
-    }
-}
-
-/// One `/generate` stream event, through to the `[DONE]` that ends it.
-fn stream_data(responder: &mut ChatResponder, data: &str) -> Result<Vec<String>, Reply> {
-    if data == "[DONE]" {
-        return Ok(responder.stream_end());
-    }
-    match serde_json::from_str(data).and_then(generate_result) {
-        Ok(output) => responder.stream_data(output),
-        Err(_) => Ok(Vec::new()),
+fn stream_data(
+    responder: &mut ChatResponder,
+    event: Option<GenerationEvent>,
+) -> Result<Vec<String>, Reply> {
+    match event {
+        Some(event) => responder.stream_data(event.into_chat_response()),
+        None => Ok(responder.stream_end()),
     }
 }
 
@@ -390,31 +370,6 @@ fn copy_prompt_per_choice(generate: &mut Value) -> Result<(), Error> {
         generate["rid"] = rids.remove(0);
     }
     Ok(())
-}
-
-/// Python's `/generate` streams a scheduler abort as a frame whose
-/// `finish_reason` carries its status, which its chat layer answers as an error event.
-fn python_error_frame(error: &CoreError, index: Option<u32>) -> String {
-    let CoreError::RuntimeRejected {
-        message,
-        legacy_http_status,
-        ..
-    } = error
-    else {
-        return serde_json::to_string(&error.stream_error(index))
-            .expect("api.v1 types serialize to JSON");
-    };
-    let finish_reason = serde_json::json!({
-        "type": "abort",
-        "message": message,
-        "status_code": legacy_http_status,
-    });
-    serde_json::json!({
-        "text": "",
-        "index": index,
-        "meta_info": {"finish_reason": finish_reason},
-    })
-    .to_string()
 }
 
 /// `OpenAIServingBase.create_error_response`: a 400 is a `BadRequestError`;
