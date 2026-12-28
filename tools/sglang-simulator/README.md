@@ -482,7 +482,11 @@ optionally combined with `--hicache-write-policy write_through` and
 `--hicache-storage-key-scheme unified`. Processes sharing
 `SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH` coordinate through one persistent
 SQLite WAL key store without materializing KV payloads, preserving SGLang's
-`rank-suffix` and `unified` key scoping across folded TP/CP/DCP lanes.
+`rank-suffix` and `unified` key scoping across folded TP/CP/DCP lanes. When
+sharing `unified` keys across deployments with different TP or PP widths, pass
+matching `--hicache-storage-head-partition` /
+`--hicache-storage-layer-partition` values so every deployment targets the
+same chunk grid.
 
 Supported predictors:
 

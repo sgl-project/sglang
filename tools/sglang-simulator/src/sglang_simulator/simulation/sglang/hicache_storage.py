@@ -6,13 +6,16 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Iterable, Iterator, List, Optional, Sequence
 
 import torch
 from sglang_simulator.hook import BaseHook
+from sglang_simulator.simulation.manager import StateManager
 from sglang_simulator.simulation.manager.env import Envs
+from sglang_simulator.simulation.sglang.parallel import is_pp_rank_zero
 from sglang_simulator.utils.logger import get_logger
 
 from sglang.srt.mem_cache.hicache_storage import (
@@ -196,6 +199,9 @@ class MockHiCacheStorage(HiCacheStorage):
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
 
+        self._instance_id = os.path.realpath(Envs.output_dir())
+        self._offline_coord_active = False
+        self._last_published_clock = -1.0
         self._connections_lock = threading.Lock()
         self._conns_by_tid: dict[int, sqlite3.Connection] = {}
         self._ensure_db_initialized()
@@ -255,7 +261,18 @@ class MockHiCacheStorage(HiCacheStorage):
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS hicache_entries (storage_key TEXT PRIMARY KEY)"
+            "CREATE TABLE IF NOT EXISTS hicache_entries ("
+            "storage_key TEXT PRIMARY KEY, "
+            "ready_at REAL NOT NULL DEFAULT 0.0"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS hicache_clock_frontier ("
+            "instance_id TEXT PRIMARY KEY, "
+            "clock REAL NOT NULL, "
+            "finished INTEGER NOT NULL DEFAULT 0, "
+            "owner_pid INTEGER NOT NULL DEFAULT 0"
+            ")"
         )
         return conn
 
@@ -272,7 +289,10 @@ class MockHiCacheStorage(HiCacheStorage):
             conn = sqlite3.connect(tmp_path, timeout=30.0, isolation_level=None)
             try:
                 conn.execute(
-                    "CREATE TABLE IF NOT EXISTS hicache_entries (storage_key TEXT PRIMARY KEY)"
+                    "CREATE TABLE IF NOT EXISTS hicache_entries ("
+                    "storage_key TEXT PRIMARY KEY, "
+                    "ready_at REAL NOT NULL DEFAULT 0.0"
+                    ")"
                 )
                 if legacy_keys:
                     with _write_tx(conn):
@@ -339,7 +359,21 @@ class MockHiCacheStorage(HiCacheStorage):
                             )
                         self._stage_legacy_sqlite_db(legacy_keys)
 
-                self._open_configured_connection().close()
+                conn = self._open_configured_connection()
+                try:
+                    cols = {
+                        r[1]
+                        for r in conn.execute(
+                            "PRAGMA table_info(hicache_entries)"
+                        ).fetchall()
+                    }
+                    if "ready_at" not in cols:
+                        conn.execute(
+                            "ALTER TABLE hicache_entries "
+                            "ADD COLUMN ready_at REAL NOT NULL DEFAULT 0.0"
+                        )
+                finally:
+                    conn.close()
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -357,18 +391,161 @@ class MockHiCacheStorage(HiCacheStorage):
             self._conns_by_tid[tid] = conn
             return conn
 
+    @staticmethod
+    def _pid_is_alive(pid: int) -> bool:
+        if pid <= 0:
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def on_offline_clock(
+        self,
+        clock: float,
+        *,
+        starting: bool = False,
+        finished: bool = False,
+    ) -> None:
+        if Envs.simulation_mode() != "OFFLINE" or not is_pp_rank_zero():
+            return
+        if starting:
+            self._last_published_clock = -1.0
+            conn = self._conn()
+            with _write_tx(conn):
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM hicache_clock_frontier"
+                ).fetchone()[0]
+                row = conn.execute(
+                    "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
+                    (self._instance_id,),
+                ).fetchone()
+                if total >= 2 and row is not None:
+                    conn.execute(
+                        "UPDATE hicache_clock_frontier "
+                        "SET clock = MAX(clock, ?), owner_pid = ?, finished = 0 "
+                        "WHERE instance_id = ?",
+                        (clock, os.getpid(), self._instance_id),
+                    )
+                    self._offline_coord_active = True
+                    self._last_published_clock = max(float(row[0]), clock)
+                else:
+                    self._offline_coord_active = False
+            return
+        if not self._offline_coord_active:
+            return
+        if finished:
+            self._offline_coord_active = False
+            self._last_published_clock = -1.0
+            with _write_tx(self._conn()) as conn:
+                conn.execute(
+                    "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?), finished = 1 "
+                    "WHERE instance_id = ?",
+                    (clock, self._instance_id),
+                )
+                active = conn.execute(
+                    "SELECT COUNT(*) FROM hicache_clock_frontier WHERE finished = 0"
+                ).fetchone()[0]
+                if active == 0:
+                    conn.execute(
+                        "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
+                    )
+            return
+        if clock <= self._last_published_clock:
+            return
+        with _write_tx(self._conn()) as conn:
+            conn.execute(
+                "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?), owner_pid = ? "
+                "WHERE instance_id = ?",
+                (clock, os.getpid(), self._instance_id),
+            )
+        self._last_published_clock = clock
+
+    def _active_offline_clock(self, conn: sqlite3.Connection) -> Optional[float]:
+        if Envs.simulation_mode() != "OFFLINE":
+            return None
+        if is_pp_rank_zero():
+            return (
+                StateManager.get_global_clock() if self._offline_coord_active else None
+            )
+        row = conn.execute(
+            "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ? AND finished = 0",
+            (self._instance_id,),
+        ).fetchone()
+        return float(row[0]) if row is not None else None
+
+    def _wait_offline_frontier(
+        self, conn: sqlite3.Connection, query_clock: float, timeout_s: float = 60.0
+    ) -> None:
+        if not self._offline_coord_active or not is_pp_rank_zero():
+            return
+        self.on_offline_clock(query_clock)
+        wait_start = time.time()
+        slept = False
+        sleep_s = 0.0005
+        try:
+            while True:
+                rows = conn.execute(
+                    "SELECT instance_id, clock, owner_pid FROM hicache_clock_frontier "
+                    "WHERE instance_id != ? AND finished = 0",
+                    (self._instance_id,),
+                ).fetchall()
+                if not rows:
+                    return
+                dead_ids = [
+                    inst_id
+                    for inst_id, _, pid in rows
+                    if int(pid) > 0 and not self._pid_is_alive(int(pid))
+                ]
+                if dead_ids:
+                    with _write_tx(conn):
+                        conn.executemany(
+                            "UPDATE hicache_clock_frontier SET finished = 1 "
+                            "WHERE instance_id = ?",
+                            [(inst_id,) for inst_id in dead_ids],
+                        )
+                    dead_set = set(dead_ids)
+                    rows = [r for r in rows if r[0] not in dead_set]
+                if all(float(r[1]) >= query_clock - 1e-9 for r in rows):
+                    return
+                if time.time() - wait_start > timeout_s:
+                    logger.warning(
+                        "Timed out waiting for sibling OFFLINE L3 clock frontier at %.6fs.",
+                        query_clock,
+                    )
+                    return
+                slept = True
+                time.sleep(sleep_s)
+                sleep_s = min(sleep_s * 1.5, 0.005)
+        finally:
+            if slept:
+                StateManager.record_prediction_time(time.time() - wait_start)
+
     def _existing_raw_keys(self, raw_keys: Iterable[str]) -> set[str]:
         unique = list(dict.fromkeys(raw_keys))
         if not unique:
             return set()
         conn = self._conn()
+        now = self._active_offline_clock(conn)
+        if now is not None:
+            self._wait_offline_frontier(conn, now)
         found: set[str] = set()
         for chunk in _iter_chunks(unique):
             placeholders = ",".join("?" * len(chunk))
-            rows = conn.execute(
-                f"SELECT storage_key FROM hicache_entries WHERE storage_key IN ({placeholders})",
-                chunk,
-            ).fetchall()
+            if now is None:
+                rows = conn.execute(
+                    f"SELECT storage_key FROM hicache_entries WHERE storage_key IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT storage_key FROM hicache_entries "
+                    f"WHERE storage_key IN ({placeholders}) AND ready_at <= ?",
+                    [*chunk, now + 1e-12],
+                ).fetchall()
             found.update(row[0] for row in rows)
         return found
 
@@ -376,10 +553,14 @@ class MockHiCacheStorage(HiCacheStorage):
         unique = list(dict.fromkeys(raw_keys))
         if not unique:
             return
-        with _write_tx(self._conn()) as conn:
+        conn = self._conn()
+        ready_at = self._active_offline_clock(conn) or 0.0
+        with _write_tx(conn):
             conn.executemany(
-                "INSERT OR IGNORE INTO hicache_entries (storage_key) VALUES (?)",
-                [(k,) for k in unique],
+                "INSERT INTO hicache_entries (storage_key, ready_at) VALUES (?, ?) "
+                "ON CONFLICT(storage_key) DO UPDATE SET "
+                "ready_at = MIN(hicache_entries.ready_at, excluded.ready_at)",
+                [(k, ready_at) for k in unique],
             )
 
     def _lookup_hits(self, keys: Sequence[str]) -> list[bool]:

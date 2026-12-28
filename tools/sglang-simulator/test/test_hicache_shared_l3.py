@@ -16,7 +16,7 @@ import sglang_simulator.simulation.sglang.hicache_storage as storage_mod
 import torch
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
-from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.simulation.manager import ConfigManager, StateManager
 from sglang_simulator.simulation.sglang.hicache_storage import (
     C_StorageBackendFactory,
     MockHiCacheStorage,
@@ -193,6 +193,38 @@ def test_cross_process_live_visibility_and_clear(tmp_path: Path):
         cmd_q.put(("clear", None))
         assert reply_q.get(timeout=10) == ("ok", True)
         assert parent_store.batch_exists(["p0", "p1", "p2"]) == 0
+
+        # Causal OFFLINE clock frontier: a reader at t=1.0s does not see a key
+        # written by a sibling replica at t=5.0s, sees it once its own clock
+        # reaches t=6.0s, and ready_at settles to 0.0 when all replicas finish.
+        conn = parent_store._conn()
+        with _write_tx(conn):
+            conn.executemany(
+                "INSERT OR REPLACE INTO hicache_clock_frontier "
+                "(instance_id, clock, finished, owner_pid) VALUES (?, ?, 0, 0)",
+                [("/tmp/rep_a", 0.0), ("/tmp/rep_b", 5.0)],
+            )
+        parent_store._instance_id = "/tmp/rep_a"
+        peer_store = MockHiCacheStorage(storage_config=cfg, storage_path=storage_path)
+        peer_store._instance_id = "/tmp/rep_b"
+        try:
+            parent_store.on_offline_clock(0.0, starting=True)
+            peer_store.on_offline_clock(0.0, starting=True)
+            StateManager.set_global_clock(5.0)
+            assert peer_store.set("future_page")
+            peer_store.on_offline_clock(5.0, finished=True)
+
+            StateManager.set_global_clock(1.0)
+            assert not parent_store.exists("future_page")
+            StateManager.set_global_clock(6.0)
+            assert parent_store.exists("future_page")
+            parent_store.on_offline_clock(6.0, finished=True)
+            StateManager.reset()
+            assert parent_store.exists("future_page")
+        finally:
+            StateManager.reset()
+            conn.execute("DELETE FROM hicache_clock_frontier")
+            peer_store.close()
     finally:
         cmd_q.put(("stop", None))
         reply_q.get(timeout=10)
