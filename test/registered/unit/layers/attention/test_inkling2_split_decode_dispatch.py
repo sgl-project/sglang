@@ -72,7 +72,9 @@ def _init_backend(arch, backend_fields=None, **runner_dtypes):
     backend = SimpleNamespace(**fields | (backend_fields or {}))
     runner = SimpleNamespace(
         is_draft_worker=False,
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch])),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[arch]), context_len=4096
+        ),
         **runner_dtypes,
     )
     with patch.object(triton_backend_hip, "is_gfx95_supported", return_value=True):
