@@ -462,7 +462,7 @@ class TestFp4IndexKHip(CustomTestCase):
 class TestFp8PrefillLogitsHip(CustomTestCase):
     def test_a_partial_row_block_of_a_later_request_keeps_its_scores(self):
         """Every row's logits are those of the same rows in whole blocks, bit for bit,
-        whether or not the last block's missing rows are filled in."""
+        and the kernel gets whole blocks unless a real row needs the early keys."""
         if not dsa_indexer_hip._is_gfx95:
             self.skipTest("gfx950 only")
         gen = torch.Generator(device="cuda").manual_seed(0)
@@ -476,16 +476,26 @@ class TestFp8PrefillLogitsHip(CustomTestCase):
         ke = keys - whole + 1 + torch.arange(whole, dtype=torch.int32, device="cuda")
         indexer = SimpleNamespace(fp4_index_k=False)
 
-        def logits(rows):
-            return dsa_indexer_hip.ragged_mqa_logits(
-                indexer,
-                q[:rows],
-                weights[:rows],
-                (kv, scale),
-                ks[:rows],
-                ke[:rows],
-                ks_cpu=ks[:rows].cpu(),
-            )
+        kernel = dsa_indexer_hip._prefill_mqa_logits_fn()
+        launched = []
+
+        def spy(q, *args, **kwargs):
+            launched.append(q.shape[0])
+            return kernel(q, *args, **kwargs)
+
+        def logits(rows, ks=ks):
+            with patch.object(
+                dsa_indexer_hip, "_prefill_mqa_logits_fn", return_value=spy
+            ):
+                return dsa_indexer_hip.ragged_mqa_logits(
+                    indexer,
+                    q[:rows],
+                    weights[:rows],
+                    (kv, scale),
+                    ks[:rows],
+                    ke[:rows],
+                    ks_cpu=ks[:rows].cpu(),
+                )
 
         ref = logits(whole)
         col = torch.arange(keys, device="cuda")
@@ -494,6 +504,11 @@ class TestFp8PrefillLogitsHip(CustomTestCase):
             self.assertEqual(out.shape, (rows, keys))
             window = (col >= ks[:rows, None]) & (col < ke[:rows, None])
             self.assertTrue(torch.equal(out[window], ref[:rows][window]), rows)
+        self.assertEqual(launched, [whole] * 4)
+        early = ks.clone()
+        early[:21] = 0  # row 20 shares the last block with row 21
+        logits(22, early)
+        self.assertEqual(launched[-1], 22)
 
 
 class TestDsaDecodeFusionsGfx950(CustomTestCase):

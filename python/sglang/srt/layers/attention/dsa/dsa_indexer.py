@@ -2544,6 +2544,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
             max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
             max_rows = min(max_rows, q_offset)
+            if _is_gfx95_supported and max_rows > dsa_indexer_hip.FLYDSL_BLOCK_ROWS:
+                # Whole row blocks, so padding never takes a chunk over the budget
+                max_rows -= max_rows % dsa_indexer_hip.FLYDSL_BLOCK_ROWS
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
