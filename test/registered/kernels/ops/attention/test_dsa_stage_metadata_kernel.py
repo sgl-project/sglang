@@ -59,12 +59,16 @@ def _calls():
     return {m: tuple(v) for m, v in smk._stats.items()}
 
 
+class _MultiStep(DeepseekSparseAttnMultiStepBackend):
+    # Wraps prebuilt step backends; the real __init__ needs a ModelRunner.
+    def __init__(self, backends):
+        self.attn_backends = backends
+        self.speculative_num_steps = _STEPS
+        self.topk = 1
+
+
 def _multi(backends):
-    multi = object.__new__(DeepseekSparseAttnMultiStepBackend)
-    multi.attn_backends = backends
-    multi.speculative_num_steps = _STEPS
-    multi.topk = 1
-    return multi
+    return _MultiStep(backends)
 
 
 def _decode_backends(seq, req, chain, drop_wide):
@@ -117,7 +121,11 @@ class TestDSAStageMetadataKernel(CustomTestCase):
                     if count is not None:
                         diff = (t.reshape(-1)[:count] != ref.reshape(-1)[:count]).sum()
                     elif key in ("pt1", "rpt", "prpt"):
-                        div = 1 if key == "pt1" else (pps if key == "rpt" else pps * kpool)
+                        div = (
+                            1
+                            if key == "pt1"
+                            else (pps if key == "rpt" else pps * kpool)
+                        )
                         cols = torch.div(live + div - 1, div, rounding_mode="floor")
                         if key == "prpt":
                             cols = cols.clamp(max=t.shape[1])
@@ -132,7 +140,9 @@ class TestDSAStageMetadataKernel(CustomTestCase):
                         diff = (t != ref).sum()
                     diff = int(diff.item())
                     if diff:
-                        print(f"STAGE_META_SHADOW mismatch {pl.mode} {key} ({name}): {diff}")
+                        print(
+                            f"STAGE_META_SHADOW mismatch {pl.mode} {key} ({name}): {diff}"
+                        )
                     mismatches += diff
         return mismatches
 
