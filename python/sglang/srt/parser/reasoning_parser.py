@@ -1260,6 +1260,20 @@ class Glm45Detector(BaseReasoningFormatDetector):
             continue_final_message=continue_final_message,
             previous_content=previous_content,
         )
+        self._tool_start_tail = ""
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        # A template-opened block has no generated <think>. Once the call
+        # starts, a literal opener in an argument must stay in the call.
+        if self.tool_start_token and not self.stripped_think_start:
+            # The base buffer can already have emitted a partial tool marker
+            # alongside the end of reasoning. Keep a bounded lookbehind.
+            pending = self._tool_start_tail + new_text
+            self._tool_start_tail = pending[1 - len(self.tool_start_token) :]
+            tool = self._find_tool_start(pending)
+            if tool != -1 and self.think_start_token not in pending[:tool]:
+                self.stripped_think_start = True
+        return super()._parse_streaming_increment_impl(new_text)
 
 
 class Ling3Detector(Glm45Detector):
