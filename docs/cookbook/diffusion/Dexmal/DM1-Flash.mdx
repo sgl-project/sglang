@@ -40,87 +40,87 @@ Use `no_cot` for low-latency reactive control and `cot` for grounded chain-of-th
   <tbody>
     <tr>
       <td style={{padding: "9px 12px"}}>1x H200 BF16 <code>no_cot</code> TCP (0 hist)</td>
-      <td style={{padding: "9px 12px"}}>35.94 ms</td>
-      <td style={{padding: "9px 12px"}}>38.63 ms</td>
-      <td style={{padding: "9px 12px"}}>5.98 / 13.84 / 5.88 ms</td>
-      <td style={{padding: "9px 12px"}}>13,805 MiB</td>
+      <td style={{padding: "9px 12px"}}>35.39 ms</td>
+      <td style={{padding: "9px 12px"}}>36.00 ms</td>
+      <td style={{padding: "9px 12px"}}>5.94 / 13.69 / 5.88 ms</td>
+      <td style={{padding: "9px 12px"}}>13,687 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>1x H200 BF16 <code>no_cot</code> Joint + IK</td>
-      <td style={{padding: "9px 12px"}}>37.26 ms</td>
-      <td style={{padding: "9px 12px"}}>37.59 ms</td>
-      <td style={{padding: "9px 12px"}}>5.98 / 13.82 / 5.88 ms (+0.88 IK)</td>
-      <td style={{padding: "9px 12px"}}>13,805 MiB</td>
+      <td style={{padding: "9px 12px"}}>36.53 ms</td>
+      <td style={{padding: "9px 12px"}}>36.86 ms</td>
+      <td style={{padding: "9px 12px"}}>5.93 / 13.68 / 5.88 ms (+0.76 IK)</td>
+      <td style={{padding: "9px 12px"}}>13,687 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>1x H200 BF16 <code>no_cot</code> TCP (16 hist, all new)</td>
-      <td style={{padding: "9px 12px"}}>63.94 ms</td>
-      <td style={{padding: "9px 12px"}}>103.93 ms</td>
-      <td style={{padding: "9px 12px"}}>13.23 / 30.74 / 6.46 ms</td>
-      <td style={{padding: "9px 12px"}}>13,805 MiB</td>
+      <td style={{padding: "9px 12px"}}>59.01 ms</td>
+      <td style={{padding: "9px 12px"}}>74.89 ms</td>
+      <td style={{padding: "9px 12px"}}>9.27 / 30.48 / 6.50 ms</td>
+      <td style={{padding: "9px 12px"}}>13,687 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>1x H200 BF16 <code>no_cot</code> TCP (16 hist, sliding)</td>
-      <td style={{padding: "9px 12px"}}>58.57 ms</td>
-      <td style={{padding: "9px 12px"}}>79.06 ms</td>
-      <td style={{padding: "9px 12px"}}>7.97 / 31.02 / 6.54 ms</td>
-      <td style={{padding: "9px 12px"}}>13,805 MiB</td>
+      <td style={{padding: "9px 12px"}}>56.27 ms</td>
+      <td style={{padding: "9px 12px"}}>57.72 ms</td>
+      <td style={{padding: "9px 12px"}}>6.27 / 30.91 / 6.48 ms</td>
+      <td style={{padding: "9px 12px"}}>13,687 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>1x H200 BF16 <code>cot</code> TCP (349 tok)</td>
-      <td style={{padding: "9px 12px"}}>918.42 ms</td>
-      <td style={{padding: "9px 12px"}}>920.25 ms</td>
-      <td style={{padding: "9px 12px"}}>6.03 / 895.43 / 6.02 ms</td>
-      <td style={{padding: "9px 12px"}}>13,805 MiB</td>
+      <td style={{padding: "9px 12px"}}>918.15 ms</td>
+      <td style={{padding: "9px 12px"}}>919.36 ms</td>
+      <td style={{padding: "9px 12px"}}>6.00 / 895.26 / 6.02 ms</td>
+      <td style={{padding: "9px 12px"}}>13,687 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>2x H200 TP 2 BF16 <code>no_cot</code> / <code>cot</code></td>
-      <td style={{padding: "9px 12px"}}>29.71 / 662.69 ms</td>
-      <td style={{padding: "9px 12px"}}>36.21 / 663.19 ms</td>
-      <td style={{padding: "9px 12px"}}>4.39 / 9.29 / 4.86 ms (0 hist)</td>
-      <td style={{padding: "9px 12px"}}>10,925 MiB</td>
+      <td style={{padding: "9px 12px"}}>29.35 / 662.78 ms</td>
+      <td style={{padding: "9px 12px"}}>32.42 / 662.93 ms</td>
+      <td style={{padding: "9px 12px"}}>4.46 / 9.19 / 4.86 ms (0 hist)</td>
+      <td style={{padding: "9px 12px"}}>10,659 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 TP 4 BF16 <code>no_cot</code> / <code>cot</code></td>
-      <td style={{padding: "9px 12px"}}>25.65 / 424.67 ms</td>
-      <td style={{padding: "9px 12px"}}>27.20 / 425.07 ms</td>
-      <td style={{padding: "9px 12px"}}>2.76 / 7.04 / 4.05 ms (0 hist)</td>
-      <td style={{padding: "9px 12px"}}>8,795 MiB</td>
+      <td style={{padding: "9px 12px"}}>24.35 / 425.66 ms</td>
+      <td style={{padding: "9px 12px"}}>25.56 / 425.82 ms</td>
+      <td style={{padding: "9px 12px"}}>2.79 / 6.92 / 4.05 ms (0 hist)</td>
+      <td style={{padding: "9px 12px"}}>8,675 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 TP 4 BF16 <code>no_cot</code> (16 hist, all new)</td>
-      <td style={{padding: "9px 12px"}}>39.70 ms</td>
-      <td style={{padding: "9px 12px"}}>68.06 ms</td>
-      <td style={{padding: "9px 12px"}}>5.77 / 14.59 / 4.37 ms</td>
-      <td style={{padding: "9px 12px"}}>8,795 MiB</td>
+      <td style={{padding: "9px 12px"}}>37.22 ms</td>
+      <td style={{padding: "9px 12px"}}>55.12 ms</td>
+      <td style={{padding: "9px 12px"}}>4.56 / 14.28 / 4.37 ms</td>
+      <td style={{padding: "9px 12px"}}>8,675 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 TP 4 BF16 <code>no_cot</code> (16 hist, sliding)</td>
-      <td style={{padding: "9px 12px"}}>38.20 ms</td>
-      <td style={{padding: "9px 12px"}}>60.82 ms</td>
-      <td style={{padding: "9px 12px"}}>4.69 / 14.59 / 4.37 ms</td>
-      <td style={{padding: "9px 12px"}}>8,795 MiB</td>
+      <td style={{padding: "9px 12px"}}>36.45 ms</td>
+      <td style={{padding: "9px 12px"}}>37.84 ms</td>
+      <td style={{padding: "9px 12px"}}>3.24 / 14.28 / 4.38 ms</td>
+      <td style={{padding: "9px 12px"}}>8,675 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>1x H200 FP32 <code>no_cot</code> / <code>cot</code></td>
-      <td style={{padding: "9px 12px"}}>340.84 / 3,596.61 ms</td>
-      <td style={{padding: "9px 12px"}}>341.82 / 3,596.76 ms</td>
-      <td style={{padding: "9px 12px"}}>71.84 / 207.04 / 51.29 ms (0 hist)</td>
-      <td style={{padding: "9px 12px"}}>24,179 MiB</td>
+      <td style={{padding: "9px 12px"}}>339.62 / 3,601.56 ms</td>
+      <td style={{padding: "9px 12px"}}>340.11 / 3,602.04 ms</td>
+      <td style={{padding: "9px 12px"}}>71.73 / 206.05 / 51.26 ms (0 hist)</td>
+      <td style={{padding: "9px 12px"}}>23,177 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>2x H200 TP 2 FP32 <code>no_cot</code> / <code>cot</code></td>
-      <td style={{padding: "9px 12px"}}>233.28 / 2,723.61 ms</td>
-      <td style={{padding: "9px 12px"}}>234.89 / 2,724.52 ms</td>
-      <td style={{padding: "9px 12px"}}>54.41 / 126.44 / 40.11 ms (0 hist)</td>
-      <td style={{padding: "9px 12px"}}>16,895 MiB</td>
+      <td style={{padding: "9px 12px"}}>230.87 / 2,731.00 ms</td>
+      <td style={{padding: "9px 12px"}}>231.46 / 2,731.52 ms</td>
+      <td style={{padding: "9px 12px"}}>54.38 / 125.90 / 40.03 ms (0 hist)</td>
+      <td style={{padding: "9px 12px"}}>16,405 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 TP 4 FP32 <code>no_cot</code> / <code>cot</code></td>
-      <td style={{padding: "9px 12px"}}>184.31 / 2,199.82 ms</td>
-      <td style={{padding: "9px 12px"}}>186.52 / 2,200.74 ms</td>
-      <td style={{padding: "9px 12px"}}>31.21 / 107.34 / 34.58 ms (0 hist)</td>
-      <td style={{padding: "9px 12px"}}>12,461 MiB</td>
+      <td style={{padding: "9px 12px"}}>183.10 / 2,201.25 ms</td>
+      <td style={{padding: "9px 12px"}}>184.00 / 2,205.05 ms</td>
+      <td style={{padding: "9px 12px"}}>31.32 / 106.32 / 34.61 ms (0 hist)</td>
+      <td style={{padding: "9px 12px"}}>12,229 MiB</td>
     </tr>
   </tbody>
 </table>
@@ -138,52 +138,52 @@ Use `no_cot` for low-latency reactive control and `cot` for grounded chain-of-th
   <tbody>
     <tr>
       <td style={{padding: "9px 12px"}}>2x H200 DP 2 BF16 (c=2) <code>no_cot</code> / <code>cot</code></td>
-      <td style={{padding: "9px 12px"}}>36.99 / 925.05 ms</td>
-      <td style={{padding: "9px 12px"}}>40.58 / 1,099.08 ms</td>
-      <td style={{padding: "9px 12px"}}>52.84 / 2.07 req/s</td>
-      <td style={{padding: "9px 12px"}}>14,245 MiB</td>
+      <td style={{padding: "9px 12px"}}>36.74 / 926.27 ms</td>
+      <td style={{padding: "9px 12px"}}>42.76 / 928.35 ms</td>
+      <td style={{padding: "9px 12px"}}>46.86 / 2.15 req/s</td>
+      <td style={{padding: "9px 12px"}}>14,237 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 DP 4 BF16 (c=4) <code>no_cot</code> TCP</td>
-      <td style={{padding: "9px 12px"}}>42.32 ms</td>
-      <td style={{padding: "9px 12px"}}>50.41 ms</td>
-      <td style={{padding: "9px 12px"}}>91.35 req/s</td>
-      <td style={{padding: "9px 12px"}}>14,245 MiB</td>
+      <td style={{padding: "9px 12px"}}>38.33 ms</td>
+      <td style={{padding: "9px 12px"}}>45.69 ms</td>
+      <td style={{padding: "9px 12px"}}>89.70 req/s</td>
+      <td style={{padding: "9px 12px"}}>14,237 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 DP 4 BF16 (c=4) <code>no_cot</code> Joint + IK</td>
-      <td style={{padding: "9px 12px"}}>44.53 ms</td>
-      <td style={{padding: "9px 12px"}}>48.89 ms</td>
-      <td style={{padding: "9px 12px"}}>88.00 req/s</td>
-      <td style={{padding: "9px 12px"}}>14,245 MiB</td>
+      <td style={{padding: "9px 12px"}}>42.04 ms</td>
+      <td style={{padding: "9px 12px"}}>49.30 ms</td>
+      <td style={{padding: "9px 12px"}}>83.79 req/s</td>
+      <td style={{padding: "9px 12px"}}>14,237 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 DP 4 BF16 (c=4) <code>cot</code> TCP</td>
-      <td style={{padding: "9px 12px"}}>931.10 ms</td>
-      <td style={{padding: "9px 12px"}}>934.31 ms</td>
-      <td style={{padding: "9px 12px"}}>4.29 req/s</td>
-      <td style={{padding: "9px 12px"}}>14,245 MiB</td>
+      <td style={{padding: "9px 12px"}}>931.11 ms</td>
+      <td style={{padding: "9px 12px"}}>934.90 ms</td>
+      <td style={{padding: "9px 12px"}}>4.26 req/s</td>
+      <td style={{padding: "9px 12px"}}>14,237 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 DP 2 x TP 2 BF16 (c=2) <code>no_cot</code> / <code>cot</code></td>
-      <td style={{padding: "9px 12px"}}>31.38 / 663.04 ms</td>
-      <td style={{padding: "9px 12px"}}>37.10 / 837.07 ms</td>
-      <td style={{padding: "9px 12px"}}>62.09 / 2.83 req/s</td>
-      <td style={{padding: "9px 12px"}}>10,865 MiB</td>
+      <td style={{padding: "9px 12px"}}>30.65 / 663.37 ms</td>
+      <td style={{padding: "9px 12px"}}>37.46 / 666.72 ms</td>
+      <td style={{padding: "9px 12px"}}>55.62 / 2.99 req/s</td>
+      <td style={{padding: "9px 12px"}}>10,857 MiB</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>4x H200 DP 4 FP32 (c=4) <code>no_cot</code> / <code>cot</code></td>
-      <td style={{padding: "9px 12px"}}>349.23 / 3,605.26 ms</td>
-      <td style={{padding: "9px 12px"}}>352.40 / 3,610.78 ms</td>
-      <td style={{padding: "9px 12px"}}>11.44 / 1.11 req/s</td>
+      <td style={{padding: "9px 12px"}}>345.75 / 3,613.61 ms</td>
+      <td style={{padding: "9px 12px"}}>352.84 / 3,619.45 ms</td>
+      <td style={{padding: "9px 12px"}}>11.36 / 1.10 req/s</td>
       <td style={{padding: "9px 12px"}}>23,967 MiB</td>
     </tr>
   </tbody>
 </table>
 
-Measured on NVIDIA H200 with PyTorch 2.16.0, 10 Flow Matching steps, and 3-view 480x640 PiperX PNGs. The `cot` rows generated 348 to 349 tokens in BF16 (388 in FP32). Sliding rows move the history window by one second and reuse vision features. The first two requests with new history set the P95.
+Measured on NVIDIA H200 with 10 Flow Matching steps and the bundled solid-color 3-view 480x640 PiperX PNGs. Photographic PNGs add 6 to 7 ms of decode time. The `cot` rows generated 348 to 349 tokens in BF16 (388 in FP32). Sliding rows move the history window by one second and reuse vision features.
 
-Startup with `--tp-size` 1 to 4 takes 31 to 35 s. The first start on a host compiles GPU kernels and takes 146 to 179 s.
+Warm startup takes 32 to 38 s across 1x to 4x H200 layouts. The first start on a host compiles GPU kernels.
 
 ## 4. Request examples
 
@@ -219,8 +219,8 @@ python3 /path/to/DM1-Flash/infer.py \
   "actions": ["... 50 x 14 joint target rows ..."],
   "response": ["... 50 x 14 joint target rows ..."],
   "metadata": {
-    "latency_ms": 1094.62,
-    "model_ms": 1083.44,
+    "latency_ms": 917.19,
+    "model_ms": 906.99,
     "mode": "cot",
     "robot_type": "piperx",
     "output": "joint",
@@ -228,11 +228,11 @@ python3 /path/to/DM1-Flash/infer.py \
     "tensor_parallel_size": 1
   },
   "timings": {
-    "vision_ms": 7.46,
-    "vlm_ms": 1069.95,
-    "action_expert_ms": 6.04,
-    "ik_ms": 1.44,
-    "total_ms": 1083.44
+    "vision_ms": 6.03,
+    "vlm_ms": 894.93,
+    "action_expert_ms": 6.02,
+    "ik_ms": 1.27,
+    "total_ms": 906.99
   }
 }
 ```
@@ -242,8 +242,8 @@ python3 /path/to/DM1-Flash/infer.py \
 
 ## 5. Limitations
 
-- Supported multi-GPU parallelism covers tensor parallelism (`--tp-size` in `{1, 2, 4, 8, 16}`), data parallelism (`--dp-size`), and hybrid `DP x TP` on one node. Sequence parallelism, pipeline parallelism, CFG parallelism, quantization, CPU offload, `torch.compile`, and `--webui` are rejected at startup.
-- Python serving was verified end to end on 1x to 4x NVIDIA H200 (all nine robot profiles in BF16 `no_cot` and `cot`, plus PiperX across multi-GPU TP, DP, hybrid `DP x TP`, and FP32). Docker container end-to-end serving and 8-GPU or 16-GPU TP topologies are unverified.
+- Verified multi-GPU parallelism covers tensor parallelism (`--tp-size` 1, 2, or 4), data parallelism (`--dp-size`), and hybrid `DP x TP` on one node (`--tp-size` 8 and 16 are unverified). Sequence parallelism, pipeline parallelism, CFG parallelism, quantization, CPU offload, `torch.compile`, and `--webui` are rejected at startup.
+- Python serving was verified end to end on 1x to 4x NVIDIA H200 (all nine robot profiles in BF16 `no_cot` and `cot`, plus PiperX across multi-GPU TP, DP, hybrid `DP x TP`, and FP32). Docker container end-to-end serving is unverified.
 - Each request uses up to 16 history frames at 1 Hz (30 Hz logical clock). The session store keeps frames from the last 485 steps within a 2 GiB per-session limit and requires matching image resolutions unless the session is reset.
 
 ## 6. Run in ComfyUI
