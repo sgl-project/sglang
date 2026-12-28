@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 
 import torch
 
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
+from sglang.multimodal_gen.configs.cfg_policy import (
     CFGPolicy,
     _apply_cfg_normalization,
 )
