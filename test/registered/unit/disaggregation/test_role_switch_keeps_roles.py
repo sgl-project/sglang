@@ -39,6 +39,7 @@ class KeptTree(unittest.TestCase):
             disaggregation_mode="decode",
             disaggregation_decode_host_receive_threshold=1.0,
             enable_pd_role_switch=True,
+            moe_a2a_backend="none",
         )
         sa = ServerArgs(model_path="dummy", **{**base, **more})
         handle_pd_disaggregation(sa)
@@ -191,8 +192,16 @@ class KeptTree(unittest.TestCase):
                 speculative_algorithm="NGRAM",
                 **more,
             )
-            # NGRAM's own handler needs a resolved launch; the check is before it.
-            with mock.patch("sglang.srt.arg_groups.speculative_hook._handle_ngram"):
+            # NGRAM's own handler needs a resolved launch; the check is before it,
+            # and after the platform's, which is not what is tested here.
+            with (
+                mock.patch("sglang.srt.arg_groups.speculative_hook._handle_ngram"),
+                mock.patch(
+                    "sglang.srt.arg_groups.speculative_hook.current_platform"
+                    ".supports_speculative_algorithm",
+                    return_value=True,
+                ),
+            ):
                 handle_speculative_decoding(sa)
 
         def eagle(**more):  # rejection sampling over a reduced draft vocabulary
@@ -211,6 +220,7 @@ class KeptTree(unittest.TestCase):
             w.target_worker = NS(model_config=NS(vocab_size=16))
             with mock.patch.multiple(
                 eagle_worker_v2,
+                alloc_draft_runner_memory_pool=mock.DEFAULT,
                 check_draft_branch_tail_copy=mock.DEFAULT,
                 use_fused_draft_sample=mock.DEFAULT,
             ):
