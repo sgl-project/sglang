@@ -530,10 +530,17 @@ class SchedulerPPMixin:
             elif not ready.query():
                 return
             pending.popleft()
-            for i, req in reqs:
-                # Aborted since launch: its result retires it instead.
-                if not is_aborted(req):
-                    self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
+            # The host saw this forward end, so its rows need no stream order; the
+            # schedule stream already holds later forwards' work.
+            with self.copy_stream_ctx:
+                for i, req in reqs:
+                    # Aborted since launch: its result retires it instead.
+                    if not is_aborted(req):
+                        self._pp_pd_send_last_chunk_early(
+                            req, None, int(first_tokens[i])
+                        )
+            # Processing the result may rewrite the rows these copies read.
+            self.schedule_stream.wait_stream(self.copy_stream)
 
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]

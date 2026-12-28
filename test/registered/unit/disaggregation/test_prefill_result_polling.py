@@ -1077,6 +1077,20 @@ class _ForwardEvent:
         self.ready = True
 
 
+class _CurrentStream:
+    def __init__(self, scheduler, stream):
+        self.scheduler, self.stream = scheduler, stream
+
+    def __enter__(self):
+        self.outer, self.scheduler.current_stream = (
+            self.scheduler.current_stream,
+            self.stream,
+        )
+
+    def __exit__(self, *exc):
+        self.scheduler.current_stream = self.outer
+
+
 class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     def __init__(self, is_last_rank):
         self.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
@@ -1089,8 +1103,14 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixi
         self.disagg_prefill_early_send_pending = deque()
         self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
         self.sent = []
+        self.copy_stream, self.copy_stream_ctx = "copy", _CurrentStream(self, "copy")
+        self.current_stream, self.stream_ops = "schedule", []
+        self.schedule_stream = SimpleNamespace(
+            wait_stream=lambda stream: self.stream_ops.append(("wait for", stream))
+        )
 
         def send(req, end_idx, **kwargs):
+            self.stream_ops.append((f"send {req.rid} on", self.current_stream))
             # The forward's event rides on the sender to the transfer worker,
             # which consumes it with the first chunk.
             sender = req.disagg_kv_sender
@@ -1212,6 +1232,28 @@ class TestPPPrefillEarlySend(CustomTestCase):
         last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
         self.assertEqual([s[0] for s in last.sent], ["done"])
         self.assertEqual(last.sent[0][2], dict(first_output_id=3, send_aux=True))
+
+    def test_only_the_last_stages_early_send_leaves_the_schedule_stream(self):
+        # The schedule stream already waits for forwards launched later: page numbers
+        # copied there would reach the sender only when those end. A send made with
+        # the result follows a checkpoint's row writes, so it stays behind them.
+        self.enterContext(published_topology(pp_size=4))
+        last = _PPEarlySendScheduler(is_last_rank=True)
+        early, late = _early_req("early", 1), _early_req("late", 2, return_logprob=True)
+        last._pp_pd_early_send_last_chunks(
+            _launched([early, late], 5), _sampled(3, 4), _ForwardEvent()
+        )
+        last._pp_pd_flush_early_sends(block_upto_forward_iter=5)
+        for req in (early, late):
+            last.send_kv(req, end_idx=len(req.origin_input_ids))
+        self.assertEqual(
+            last.stream_ops,
+            [
+                ("send early on", "copy"),
+                ("wait for", "copy"),
+                ("send late on", "schedule"),
+            ],
+        )
 
     def test_last_stage_keeps_auxiliary_output_on_the_result_path(self):
         self.enterContext(published_topology(pp_size=2))
