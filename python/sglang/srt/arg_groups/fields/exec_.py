@@ -1385,6 +1385,9 @@ class ExecOffload(msgspec.Struct):
             "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
             "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
             "discovers contributors. Omit 'pool' to use a node-local pool. "
+            "On Ascend 950, set 'pool.offload_scales' to true to store FP8 "
+            "scales in the node-local MTE pool instead of on every device. "
+            "This saves device memory at the cost of wider host reads. "
             "On Ascend A2, 'host_uva': true maps each rank's INT8 shard directly "
             "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
             "See docs/advanced_features/engram.",

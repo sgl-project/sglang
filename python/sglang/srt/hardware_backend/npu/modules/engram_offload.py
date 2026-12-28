@@ -1,7 +1,7 @@
 """NPU Engram offload through MemFabric SHARED DRAM pools.
 
 Owners pack layer chunks into one slot. A3 reads packed codes/scales directly;
-A5 uses MTE or AICPU/URMA entry_gather with device-resident scales. MemFabric
+A5 uses entry_gather with device scales or packed node-local MTE rows. MemFabric
 assigns pool ranks, discovers contributors and synchronizes loading through its
 ConfigStore.
 """
@@ -32,6 +32,7 @@ from sglang.srt.utils.device import is_device_stream_capturing
 logger = logging.getLogger(__name__)
 
 _GIB = 1 << 30
+_MTE_ROW_ALIGNMENT = 32
 # OFFLOAD_ENTRY_GATHER_MAX_ENTRY_BYTES in acc_offload.h.
 _MAX_ENTRY_BYTES = 64 * 1024
 
@@ -67,7 +68,7 @@ class EngramOffloadTable:
     rows: int
     # chunk start inside every slot
     block_offset: int
-    # row pitch in bytes (head_dim for arch35 fp8)
+    # Row pitch includes any inline scales and MTE padding.
     entry_bytes: int
 
 
@@ -198,10 +199,16 @@ def _create_pool_tables(chunks, slot_base: int, entry_bytes: int, rank: int):
     return tables
 
 
-def _plan_pool_layout(layout: EngramLayout, owner_count: int):
+def _plan_pool_layout(layout: EngramLayout, owner_count: int, *, offload_scales: bool):
     entry_bytes = layout.head_dim
     if is_npu_arch22():
         entry_bytes += layout.head_dim // FP8_BLOCK_SIZE
+    elif offload_scales:
+        # MTE copies complete rows. Keep each code payload and its E8M0
+        # exponents in the same transfer, with padding after the exponents.
+        entry_bytes = _align_up(
+            entry_bytes + layout.head_dim // FP8_BLOCK_SIZE, _MTE_ROW_ALIGNMENT
+        )
     assert 1 <= entry_bytes <= _MAX_ENTRY_BYTES, (
         f"engram row {entry_bytes}B exceeds the {_MAX_ENTRY_BYTES}B entry_gather limit"
     )
@@ -273,7 +280,9 @@ def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
     config.store_url = pool.store_url or "tcp://127.0.0.1:8500"
     try:
         rank, owner_ranks = entity.join(config, pool.contribute, pool.timeout_seconds)
-        entry_bytes, chunks, used, slot = _plan_pool_layout(layout, len(owner_ranks))
+        entry_bytes, chunks, used, slot = _plan_pool_layout(
+            layout, len(owner_ranks), offload_scales=pool.offload_scales
+        )
         config.reserve_size = slot
         config.alloc_size = slot if pool.contribute else 0
         slot_base = _allocate_pool(entity, config, entry_bytes, used // entry_bytes)
@@ -342,9 +351,9 @@ class NpuEngramOffloadBackend:
         self._dim = dim
         self._n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self._code_dtype = weight_dtype
-        self._packed = is_npu_arch22()
         self._manager = get_engram_offload_manager(layout)
         self._table = self._manager.table(layer_hash_index)
+        self._packed = self._table.entry_bytes > dim
         # Chunk ownership follows owner_ranks, not the physical pool rank.
         self.rows = self._table.rows if self._manager.owner_index is not None else 0
         self.row_start = (self._manager.owner_index or 0) * self._table.rows
@@ -378,7 +387,8 @@ class NpuEngramOffloadBackend:
         )
         embed.scale.weight_loader = self._load_scale_rows
         self._scale = embed.scale
-        if self._packed:
+        self._device = device
+        if is_npu_arch22():
             self._init_mapped_bases(device)
         logger.info(
             "[engram_offload] rank %d: layer %d OFFLOAD mode engaged "
@@ -390,7 +400,7 @@ class NpuEngramOffloadBackend:
             self.rows,
             self._table.entry_bytes,
             self._table.block_offset,
-            self._packed,
+            self._mapped_bases is not None,
             self._code_dtype,
         )
 
@@ -441,7 +451,7 @@ class NpuEngramOffloadBackend:
         scales = loaded_weight.view(torch.uint8)
         if self._packed:
             rows = scales[self.row_start : self.row_start + self.rows]
-            target = self._table.pool_weight[:, self._dim :]
+            target = self._table.pool_weight.narrow(1, self._dim, scales.shape[1])
             target[: rows.shape[0]].copy_(rows)
             target[rows.shape[0] :].zero_()
         else:
@@ -465,7 +475,7 @@ class NpuEngramOffloadBackend:
         )
         if self._mapped_bases is not None:
             return
-        self._manager.prepare_owners(self._scale.device)
+        self._manager.prepare_owners(self._device)
         # Captured graphs retain these addresses; include expanded MTP batches.
         chunked_prefill = get_schedule().chunked_prefill_size or 0
         decode_bs = get_exec().graph.cuda_graph_config.decode.max_bs or 0
@@ -475,7 +485,7 @@ class NpuEngramOffloadBackend:
             self._buffers = self._manager.make_buffers(
                 max_tokens * self._n_hash_cols,
                 self._table.entry_bytes,
-                self._scale.device,
+                self._device,
             )
             logger.info(
                 "[engram_offload] rank %d: %s forward buffers pre-sized and "
@@ -572,12 +582,14 @@ class NpuEngramOffloadBackend:
         if ret != 0:
             raise RuntimeError(f"[engram_offload] entry_gather failed with code {ret}")
         staged = buffers.staging[: count * self._table.entry_bytes]
-        # A5 has no E8M0 cast; use the device-table path's byte decoder.
-        rows = (
-            staged.view(self._code_dtype)
-            .reshape(num_tokens, num_cols, self._dim)
-            .float()
-            .unflatten(-1, (-1, FP8_BLOCK_SIZE))
-        )
-        scales = _e8m0_to_float(self._scale.view(torch.uint8)[indices]).unsqueeze(-1)
+        entries = staged.view(num_tokens, num_cols, self._table.entry_bytes)
+        if self._packed:
+            scale_bytes = entries.narrow(-1, self._dim, self._dim // FP8_BLOCK_SIZE)
+            codes = entries[..., : self._dim]
+        else:
+            scale_bytes = self._scale.view(torch.uint8)[indices]
+            codes = entries
+
+        rows = codes.view(self._code_dtype).float().unflatten(-1, (-1, FP8_BLOCK_SIZE))
+        scales = _e8m0_to_float(scale_bytes).unsqueeze(-1)
         return (rows * scales).flatten(-2).to(torch.bfloat16)

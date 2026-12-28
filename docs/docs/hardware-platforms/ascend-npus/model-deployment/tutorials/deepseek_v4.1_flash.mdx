@@ -1095,6 +1095,20 @@ tokens do not guarantee a smaller graph or lower end-to-end latency.
 Use the Ascend [optimization and parameter tuning guide](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning)
 to understand the launch parameters and tune them for your workload.
 
+### Reduce Engram device memory on Ascend 950
+
+If you use a node-local MemFabric MTE pool for FP8 Engram tables, you can keep the E8M0 scales
+in host memory alongside the codes. Pass the same option to all workers when starting the server.
+
+```bash
+--engram-config '{"placement":"cpu","replication":"per_node","pool":{"offload_scales":true}}'
+```
+
+By default, each Ascend 950 device keeps a full copy of the scales. Offloading them saves device
+memory but increases host memory use and lookup traffic. For a 256-byte code row, the pool stores
+8 bytes of scales and pads the row to 288 bytes. Check for `row=288B` and `executor=mte` in the
+pool initialization log for this layout. Leave the option off for cross-instance pools or AICPU.
+
 ## FAQ
 
 For common Ascend environment, installation, and runtime issues, see the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).

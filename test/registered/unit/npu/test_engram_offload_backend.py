@@ -771,6 +771,30 @@ class TestGatherEquivalence(CustomTestCase):
                 backend.gather(ids), weight[ids].to(torch.bfloat16), rtol=0, atol=0
             )
 
+    def test_mte_gathers_scales_without_row_padding(self):
+        pool = EngramPoolConfig.from_dict({"offload_scales": True})
+        with _OffloadHarness(pool=pool, parallel=_default_parallel(tp_size=1)):
+            holder = nn.Module()
+            backend = _make_backend(holder, layer_id=9)
+            n = backend.rows
+            codes = torch.ones(n, _HEAD_DIM).to(torch.float8_e4m3fn)
+            exponents = torch.arange(n * (_HEAD_DIM // FP8_BLOCK_SIZE)).reshape(n, -1)
+            scales = (exponents % 7 + 124).to(torch.uint8)
+            holder.weight.weight_loader(holder.weight, codes)
+            holder.scale.weight_loader(holder.scale, scales)
+            backend.finish_load("layer 9")
+
+            self.assertTrue(holder.scale.is_meta)
+            # 64 FP8 codes and two E8M0 bytes occupy three 32-byte blocks.
+            self.assertEqual(backend._table.entry_bytes, 96)
+            ids = torch.tensor([[n - 1, 0, 1, 1]])
+            expected = torch.exp2(scales[ids].float() - 127).repeat_interleave(
+                FP8_BLOCK_SIZE, dim=-1
+            )
+            torch.testing.assert_close(
+                backend.gather(ids), expected.bfloat16(), rtol=0, atol=0
+            )
+
     def test_gather_matches_device_path_bitwise(self):
         with _OffloadHarness(joined_rank=1):
             holder = nn.Module()
