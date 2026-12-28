@@ -210,6 +210,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self._encode_graphs = OrderedDict()
         self._encode_shapes = set()
         self._encode_graphs_failed = False
+        self._encode_graph_weights = None
         self._fast_encode_graphs = OrderedDict()
         self._fast_encode_shapes = set()
         self._fast_encode_pool = None
@@ -246,8 +247,31 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self.decoder.reset_causal_decode_state()
         self.fast_decoder.reset_causal_decode_state()
 
+    def _encode_graphs_usable(self) -> bool:
+        if (
+            self._encode_graphs_failed
+            or self.layerwise_offload_managers
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        tensors = [
+            *self.encoder.parameters(),
+            self.encoder_mean,
+            self.encoder_inv_std,
+        ]
+        if not all(t.is_cuda for t in tensors):
+            return False
+        # graphs read weights by address; offload, reload or replacement moves them
+        weights = tuple(t.data_ptr() for t in tensors)
+        if weights != self._encode_graph_weights:
+            self._encode_graphs.clear()
+            self._encode_shapes.clear()
+            self._encode_graph_weights = weights
+        return True
+
     def _encode_tile(self, pixels):
-        if pixels.is_cuda and pixels.size(2) > 1 and not self._encode_graphs_failed:
+        if pixels.is_cuda and pixels.size(2) > 1 and self._encode_graphs_usable():
             return self._graphed_encode_tile(pixels)
         posterior = self.encoder.encode(pixels.contiguous())
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
@@ -265,7 +289,8 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         four-frame group, so a narrow edge tile spends most of its time on
         the CPU. A graph replays the same kernels on the same values, so the
         latents are bit-identical. A shape is captured the second time it
-        appears, keeping one-off resolutions eager.
+        appears, keeping one-off resolutions eager; moved or replaced weights
+        drop every graph.
         """
         key = (tuple(pixels.shape), pixels.dtype, pixels.device)
         entry = self._encode_graphs.get(key)

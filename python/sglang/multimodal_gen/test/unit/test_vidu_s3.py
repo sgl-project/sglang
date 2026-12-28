@@ -910,3 +910,94 @@ def test_vidu_s3_visual_encoding_stage_routes_quality_and_cache_keys(monkeypatch
     assert torch.equal(b_exact.latents, src)
     assert torch.equal(b_lossless.latents, src + 1.0)
     assert torch.equal(b_lossless2.latents, src + 1.0)
+
+
+def _tiny_vidu_video_codec():
+    """A ViduS3VideoCodec instance with a tiny CUDA encoder, without loading weights."""
+    from collections import OrderedDict
+
+    from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import ViduS3VideoCodec
+
+    class _TinyEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv3d(3, 4, kernel_size=1, bias=False)
+            with torch.no_grad():
+                self.conv.weight.fill_(1.0)
+
+        def forward(self, x):
+            return self.conv(x)
+
+        def encode(self, x):
+            # The eager fallback in _encode_tile reads posterior.mode().
+            return SimpleNamespace(mode=lambda: self.conv(x))
+
+        encode.__wrapped__ = encode
+
+    codec = ViduS3VideoCodec.__new__(ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.encoder = _TinyEncoder().to(device="cuda", dtype=torch.bfloat16)
+    codec.register_buffer(
+        "encoder_mean", torch.zeros(1, 4, 1, 1, 1, device="cuda", dtype=torch.bfloat16)
+    )
+    codec.register_buffer(
+        "encoder_inv_std",
+        torch.ones(1, 4, 1, 1, 1, device="cuda", dtype=torch.bfloat16),
+    )
+    codec._encode_graphs = OrderedDict()
+    codec._encode_shapes = set()
+    codec._encode_graphs_failed = False
+    codec._encode_graph_weights = None
+    codec.layerwise_offload_managers = []
+    return codec
+
+
+def _capture_tiny_vidu_video_graph(codec, pixels):
+    # The first call records the shape; the second captures the graph.
+    codec._encode_tile(pixels)
+    codec._encode_tile(pixels)
+    assert len(codec._encode_graphs) == 1
+
+
+@torch.inference_mode()
+def test_vidu_s3_video_encode_graph_drops_replaced_weights(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from sglang.multimodal_gen.runtime.models.vaes import vidu_s3
+
+    monkeypatch.setattr(vidu_s3, "_ENCODE_GRAPH_MIN_FREE", 0)
+    codec = _tiny_vidu_video_codec()
+    pixels = torch.ones(1, 3, 2, 8, 8, device="cuda", dtype=torch.bfloat16)
+    _capture_tiny_vidu_video_graph(codec, pixels)
+    assert torch.equal(codec._encode_tile(pixels), codec._encode_tile_uncached(pixels))
+
+    # Replacing the weight moves it, as a CPU offload and reload does. Keep the
+    # old storage alive so the stale graph still reads the previous address.
+    old_weight = codec.encoder.conv.weight
+    codec.encoder.conv.weight = torch.nn.Parameter(old_weight.detach().clone())
+    assert codec.encoder.conv.weight.data_ptr() != old_weight.data_ptr()
+
+    got = codec._encode_tile(pixels)
+    assert torch.equal(got, codec._encode_tile_uncached(pixels))
+    # The stale graph is dropped; the shape is seen again before a recapture.
+    assert len(codec._encode_graphs) == 0
+    del old_weight
+
+
+@torch.inference_mode()
+def test_vidu_s3_video_encode_graph_skips_layerwise_offload(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from sglang.multimodal_gen.runtime.models.vaes import vidu_s3
+
+    monkeypatch.setattr(vidu_s3, "_ENCODE_GRAPH_MIN_FREE", 0)
+    codec = _tiny_vidu_video_codec()
+    codec.layerwise_offload_managers = [object()]
+    pixels = torch.ones(1, 3, 2, 8, 8, device="cuda", dtype=torch.bfloat16)
+
+    for _ in range(2):
+        assert torch.equal(
+            codec._encode_tile(pixels), codec._encode_tile_uncached(pixels)
+        )
+    assert len(codec._encode_graphs) == 0
+    assert not codec._encode_shapes
