@@ -472,7 +472,8 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     monkeypatch.setattr(
         ConfigManager, "get_scheduler_config", classmethod(lambda cls: None)
     )
-    assert ctrl._generate_storage_config().attn_cp_size == 1
+    with get_parallel().override(tp_rank=0):
+        assert ctrl._generate_storage_config().attn_cp_size == 1
 
     topology = SimpleNamespace(
         tp_size=4,
