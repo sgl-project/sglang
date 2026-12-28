@@ -542,6 +542,7 @@ struct TopKCandidatesFP32Impl {
         ptx::mbar_wait_parity(&smem.full_bar[buf], phase);
         hist_stage(buf, s);
         if (s + kNumStages < num_stages) {
+          ptx::fence_proxy_async_shared();
           __syncthreads();
           if (warp_id == 0 && warp::elect_one_lane()) load_stage(buf, s + kNumStages);
         }
@@ -567,6 +568,7 @@ struct TopKCandidatesFP32Impl {
         const uint32_t buf = res_s % kNumStages;
         emit_stage(buf, res_s);
         if (i < extra) {
+          ptx::fence_proxy_async_shared();
           __syncthreads();
           if (warp_id == 0 && warp::elect_one_lane()) load_stage(buf, i);
         }
