@@ -12,7 +12,9 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.layers import offloader  # noqa: E402
-from sglang.srt.layers.moe.host_backed_experts import UnshardedExpertLoader  # noqa: E402
+from sglang.srt.layers.moe.host_backed_experts import (  # noqa: E402
+    UnshardedExpertLoader,
+)
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
