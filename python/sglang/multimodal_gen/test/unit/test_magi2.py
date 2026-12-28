@@ -1363,32 +1363,6 @@ class TestDecodedFps(_StageArgsTestCase):
                 self.assertEqual(stage.forward(batch, self.server_args).fps, want)
 
 
-class TestSSA2Backend(unittest.TestCase):
-    def test_cute_without_cake(self):
-        """SM120 can select CuTe with LSE when the optional CAKE module is absent."""
-        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2 import (
-            _sm120_ops,
-        )
-
-        sparse = "flashinfer.cute_dsl.sparse"
-        modules = {
-            "flashinfer.cake_sage_block_sparse_attention_backend": None,
-            f"{sparse}.bsa_attn_sm120": SimpleNamespace(
-                bsa_attn_sm120_blk64_sage_fwd=mock.sentinel.cute
-            ),
-            f"{sparse}.bsa_utils.sage_quant_sm120": SimpleNamespace(
-                quantize_sage_q_sm120=mock.sentinel.q,
-                quantize_sage_kv_sm120=mock.sentinel.kv,
-            ),
-        }
-        # Probe the installed feature set without reading or populating the cache.
-        with mock.patch.dict("sys.modules", modules):
-            self.assertEqual(
-                _sm120_ops.__wrapped__(),
-                (mock.sentinel.q, mock.sentinel.kv, mock.sentinel.cute, False),
-            )
-
-
 class TestDenoisingStageContract(_StageArgsTestCase):
     def test_ssa2_video_schedule(self):
         """The dense prefix counts steps, never individual guidance calls."""

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import inspect
 import math
 from functools import lru_cache
 
@@ -40,30 +39,16 @@ def _pack(
 
 @lru_cache(maxsize=1)
 def _sm120_ops():
-    # A centered output alone cannot be merged with the two other partitions.
-    # Use the CuTe path when the installed CAKE kernel lacks FP32 LSE.
     from flashinfer.cute_dsl.sparse.bsa_attn_sm120 import bsa_attn_sm120_blk64_sage_fwd
     from flashinfer.cute_dsl.sparse.bsa_utils.sage_quant_sm120 import (
         quantize_sage_kv_sm120,
         quantize_sage_q_sm120,
     )
 
-    try:
-        from flashinfer.cake_sage_block_sparse_attention_backend import (
-            bsa_attn_sm120_blk64_sage_fwd_cake,
-        )
-    except ImportError:
-        cake_lse = False
-    else:
-        cake_lse = (
-            "return_lse"
-            in inspect.signature(bsa_attn_sm120_blk64_sage_fwd_cake).parameters
-        )
     return (
         quantize_sage_q_sm120,
         quantize_sage_kv_sm120,
         bsa_attn_sm120_blk64_sage_fwd,
-        cake_lse,
     )
 
 
@@ -73,18 +58,12 @@ def _selected(plan):
     keep = ids.shape[-1]
     sm = torch.cuda.get_device_capability(q.device)
     if sm == (12, 0):
-        quantize_q, quantize_kv, attention, cake = _sm120_ops()
+        quantize_q, quantize_kv, attention = _sm120_ops()
         qi, qs = quantize_q(q.unsqueeze(0))
         ki, vf, ks, vs, mean = quantize_kv(
             k.unsqueeze(0), v.unsqueeze(0), return_k_mean=True
         )
-        options = {}
-        if cake:
-            options.update(
-                out=torch.empty_like(q).unsqueeze(0),
-                uniform_block_count=True,
-                contiguous_block_indices=False,
-            )
+        # Merging the three partitions requires the per-query FP32 log normalizer.
         out, lse = attention(
             qi,
             ki,
@@ -97,8 +76,7 @@ def _selected(plan):
             block_sizes=_cached_block_sizes(q.shape[1], q.device),
             softmax_scale=_SCALE,
             return_lse=True,
-            backend="cake" if cake else "cute_dsl",
-            **options,
+            backend="cute_dsl",
         )
         return out[0], lse[0], (qi, qs, mean)
 

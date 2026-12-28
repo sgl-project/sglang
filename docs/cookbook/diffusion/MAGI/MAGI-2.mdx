@@ -421,16 +421,31 @@ sparsity is **75%**. Leave the attention backend on FlashAttention for dense
 steps, audio, text, reference images and the refiner. Requests at `exact` or
 `lossless` keep dense attention.
 
+The following command uses the `06_basketball_drive` prompt from the
+[ten-prompt SSA2 evaluation](https://github.com/sgl-project/sglang/pull/61263).
+For each prompt, reset the seed to **42** for the dense reference and again
+for every sparse method. On eight GPUs, set `ep_size` to 4 and disable the
+refiner in the pipeline configuration.
+
 ```bash
+printf '%s\n' '{"ep_size": 4, "enable_refiner": false}' > ssa2-preview.json
 sglang generate \
   --model-path sand-ai/MAGI-2-preview \
-  --num-gpus 4 --ulysses-degree 4 \
+  --num-gpus 8 --ulysses-degree 8 \
+  --pipeline-config-path ssa2-preview.json \
   --width 896 --height 512 --num-inference-steps 100 \
   --quality high --attention-backend fa \
   --attention-backend-config '{"ssa2":true,"sparsity":0.75}' \
-  --prompt "The camera follows a basketball player weaving through a busy gym." \
+  --prompt "A sideline camera pans quickly across an indoor basketball court as one player dribbles past a defender and makes a layup. Bright overhead lights reflect on the polished floor. Hear the individual bounces, quick sneaker squeaks, and the swish of the net as the ball goes through. The empty gym adds a short echo. No commentary or music." \
   --seed 42 --save-output
 ```
+
+The video benchmarks ran on eight RTX 6000D GPUs with driver 580.95.05,
+Python 3.12.16, PyTorch 2.14.1+cu130, CUDA 13.0 and Triton 3.8.0. The
+SM120 SSA2 video runs used FlashInfer 0.7.4 with a CAKE extension that
+returns FP32 log-sum-exp values. The separate attention replay used stock
+FlashInfer 0.7.8. SSA2 uses CuTe DSL by default on SM120, which returns the
+required log-sum-exp values without the local CAKE extension.
 
 Both guidance branches use dense attention for the first ten denoising steps.
 On subsequent steps SSA2 fits a shared pair of Ritz projections for each local
