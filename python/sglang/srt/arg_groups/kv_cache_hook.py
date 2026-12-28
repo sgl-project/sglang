@@ -594,7 +594,7 @@ def _validate_swa_kv_dtype(server_args: Any) -> None:
             )
         if cfg.quantization_param_path is not None:
             raise ValueError(
-                f"{flag} uses NVFP4 checkpoint scales and does not support "
+                f"{flag} uses checkpoint KV scales and does not support "
                 "--quantization-param-path."
             )
         if skip_layers:

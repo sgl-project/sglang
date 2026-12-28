@@ -1104,19 +1104,16 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     ) -> tuple[float | torch.Tensor, float]:
         """Return FlashInfer TRT-LLM MHA BMM scales.
 
-        The FP8 paths store Q/K/V as values divided by their per-tensor scales.
-        FlashInfer applies bmm1_scale to QK and bmm2_scale to PV, so FP8 reads
-        need Q and K descales in BMM1 and V descale in BMM2. Non-FP8 KV cache
-        entries are already in model dtype.
+        NVFP4 and its FP8 windows share the per-layer scale table.
+        Ordinary FP8 uses the layer's checkpoint scales directly.
         """
-        if kv_dtype is None:
-            kv_dtype = self._layer_kv_dtype(layer)
-        if kv_dtype != torch.float8_e4m3fn:
-            return layer.scaling, 1.0
-
-        if self._swa_kv_dtype == torch.float8_e4m3fn:
-            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
+        if self.is_nvfp4_kvcache:
+            k_scale, v_scale = self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
         else:
+            if kv_dtype is None:
+                kv_dtype = self._layer_kv_dtype(layer)
+            if kv_dtype != torch.float8_e4m3fn:
+                return layer.scaling, 1.0
             k_scale = self._get_scalar_scale(layer, "k_scale_float", "k_scale")
             v_scale = self._get_scalar_scale(layer, "v_scale_float", "v_scale")
         return q_scale * k_scale * layer.scaling, v_scale
@@ -1577,17 +1574,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and kv_dtype == torch.float8_e4m3fn
         )
 
-    def _fp8_write_scales(self, layer: RadixAttention):
-        if self._swa_kv_dtype == torch.float8_e4m3fn:
-            # The NVFP4 loader already converted checkpoint scales to amax / 448
-            # for every layer, including windows. Match the BMM descales.
-            method = self.kv_cache_quant_method
-            i = layer.layer_id
-            return method.k_scales_gpu[i : i + 1], method.v_scales_gpu[i : i + 1]
-        return (
-            layer.k_scale if layer.k_scale is not None else self._default_kv_scale,
-            layer.v_scale if layer.v_scale is not None else self._default_kv_scale,
-        )
+    def _fp8_window_write_scales(self, layer: RadixAttention):
+        # Use the same calibrated scales as the BMM descales.
+        method = self.kv_cache_quant_method
+        i = layer.layer_id
+        return method.k_scales_gpu[i : i + 1], method.v_scales_gpu[i : i + 1]
 
     def _fused_fp8_qkv_kv_cache(
         self,
@@ -1606,7 +1597,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # Layers without checkpoint KV scales fall back to the backend-owned
         # float32 ones tensor; letting the op synthesize one costs a fill
         # kernel per layer per forward, baked into the captured graph.
-        k_scale, v_scale = self._fp8_write_scales(layer)
+        if self._swa_kv_dtype is torch.float8_e4m3fn:
+            k_scale, v_scale = self._fp8_window_write_scales(layer)
+        else:
+            k_scale = (
+                layer.k_scale if layer.k_scale is not None else self._default_kv_scale
+            )
+            v_scale = (
+                layer.v_scale if layer.v_scale is not None else self._default_kv_scale
+            )
         return fused_fp8_qkv_kv_cache(
             q=q,
             k=k,
@@ -1649,7 +1648,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     return None
             elif cache.dim() != 2 or cache.shape[1] != kv_dim:
                 return None
-        k_scale, v_scale = self._fp8_write_scales(layer)
+        if self._swa_kv_dtype is torch.float8_e4m3fn:
+            k_scale, v_scale = self._fp8_window_write_scales(layer)
+        else:
+            k_scale = (
+                layer.k_scale if layer.k_scale is not None else self._default_kv_scale
+            )
+            v_scale = (
+                layer.v_scale if layer.v_scale is not None else self._default_kv_scale
+            )
         if k_scale.numel() != 1 or v_scale.numel() != 1:
             return None
         return FusedKVWriteTarget(
@@ -2093,10 +2100,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             v_cache = canonicalize_stride(v_cache)
         return k_cache, v_cache
 
-    def _get_nvfp4_bmm_scales(self, layer: RadixAttention) -> tuple[float, float]:
-        assert self.is_nvfp4_kvcache
-        return self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
-
     def _run_fixed_q_len_decode(
         self,
         query: torch.Tensor,
@@ -2349,16 +2352,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if is_nvfp4:
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
-            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
-            bmm1_scale = q_scale * k_scale * layer.scaling
-            bmm2_scale = v_scale
         else:
             k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
             kv_cache = self._reshape_paged_kv_cache(
                 k_cache, v_cache, layer, layer.head_dim
             )
             kv_cache_block_scales = None
-            bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale, kv_dtype)
+        bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale, kv_dtype)
         attention_sink = kwargs.get("sinks", None)
 
         page_table = self._get_layer_page_table(layer, forward_batch)
@@ -2526,12 +2526,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             kv_cache_block_scales = None
         # sink: additional value per head in the denominator of the softmax.
         attention_sink = kwargs.get("sinks", None)
-        if uses_native_fp4:
-            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
-            bmm1_scale = q_scale * k_scale * layer.scaling
-            bmm2_scale = v_scale
-        else:
-            bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale, kv_dtype)
+        bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale, kv_dtype)
 
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None

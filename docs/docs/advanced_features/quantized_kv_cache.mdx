@@ -155,7 +155,7 @@ With the hybrid SWA pool enabled, SGLang rejects these configurations at startup
 
 To store sliding-window layers in FP8 E4M3 while keeping full-attention layers in NVFP4, add `--swa-kv-cache-dtype fp8_e4m3`. This requires a separate sliding-window pool. Leave `--disable-hybrid-swa-memory` and `--enable-unified-memory` off. A speculative draft that inherits NVFP4 also inherits FP8 windows. An explicit BF16 or FP8 draft keeps its own dtype throughout.
 
-SGLang converts calibrated NVFP4 checkpoint scales for the FP8 windows and uses 1.0 when the checkpoint omits them. Mixed mode does not support `--quantization-param-path`.
+For FP8 windows, SGLang converts NVFP4 KV scales, uses FP8 KV scales unchanged, and defaults to 1.0 when the checkpoint omits scales. Mixed mode does not support `--quantization-param-path`.
 
 FP8 window rows use more memory than NVFP4 rows. A smaller `--swa-full-tokens-ratio` leaves more room for full-attention tokens. Choose a ratio that still covers the windows of concurrent requests and check accuracy on your workload.
 
