@@ -142,41 +142,28 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         with aligned global layer_ids; otherwise PD disaggregation drops the scales
         silently for MXFP8 (e.g. Qwen3.5 --kv-cache-dtype mxfp8)."""
         layer_ids = [3, 7, 3, 7]
-        scale_ptrs = [0xA000, 0xA100, 0xB000, 0xB100]
-        scale_lens = [4096] * 4
-        scale_item_lens = [256] * 4
+        pool_kwargs = dict(
+            size=32,
+            page_size=16,
+            head_num=2,
+            head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            enable_alt_stream=False,
+        )
+        mxfp8_pool = MHATokenToKVPoolMXFP8(dtype=torch.bfloat16, **pool_kwargs)
+        fp4_pool = MHATokenToKVPool(dtype=torch.uint8, **pool_kwargs)
+        fp4_pool.k_scale_buffer = [
+            torch.zeros((48, 2, 4), dtype=torch.uint8) for _ in range(2)
+        ]
+        fp4_pool.v_scale_buffer = [
+            torch.zeros((48, 2, 4), dtype=torch.uint8) for _ in range(2)
+        ]
 
-        from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
-
-        for pool_cls, extra_attrs in (
-            (
-                MHATokenToKVPoolMXFP8,
-                {
-                    "_mha_buffer_info": lambda: SimpleNamespace(
-                        scales=SimpleNamespace(layout=KVScaleLayout.MXFP8_INTERLEAVED)
-                    ),
-                },
-            ),
-            (
-                MHATokenToKVPool,
-                {
-                    "k_scale_buffer": [object(), object()],
-                    "_mha_buffer_info": lambda: SimpleNamespace(
-                        scales=SimpleNamespace(layout=KVScaleLayout.TOKEN)
-                    ),
-                },
-            ),
-        ):
-            with self.subTest(full_pool=pool_cls.__name__):
-                full_pool = object.__new__(pool_cls)
-                full_pool.get_kv_scale_buf_infos = lambda: (
-                    list(scale_ptrs),
-                    list(scale_lens),
-                    list(scale_item_lens),
-                )
-                for attr, val in extra_attrs.items():
-                    setattr(full_pool, attr, val)
-
+        for full_pool in (mxfp8_pool, fp4_pool):
+            with self.subTest(full_pool=type(full_pool).__name__):
+                expected_scales = full_pool.k_scale_buffer + full_pool.v_scale_buffer
                 hybrid = _hybrid_pool(full_pool, use_dsa=False)
                 hybrid.get_kv_layer_ids = lambda: list(layer_ids)
                 allocator = SimpleNamespace(
@@ -189,9 +176,18 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
                 self.assertEqual(
                     kv_args.state_types, [StateType.MAMBA, StateType.BLOCK_SCALE]
                 )
-                self.assertEqual(kv_args.state_data_ptrs[1], scale_ptrs)
-                self.assertEqual(kv_args.state_data_lens[1], scale_lens)
-                self.assertEqual(kv_args.state_item_lens[1], scale_item_lens)
+                self.assertEqual(
+                    kv_args.state_data_ptrs[1],
+                    [t.data_ptr() for t in expected_scales],
+                )
+                self.assertEqual(
+                    kv_args.state_data_lens[1],
+                    [t.nbytes for t in expected_scales],
+                )
+                self.assertEqual(
+                    kv_args.state_item_lens[1],
+                    [t[0].nbytes * 16 for t in expected_scales],
+                )
                 self.assertEqual(kv_args.state_layer_ids[1], layer_ids)
 
 
