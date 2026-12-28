@@ -16,6 +16,7 @@ greedy, compact top-k and dense sampled, at batch sizes up to 64, and the graphs
 still match eager sampling. A round's outputs must survive the next round's replay,
 and the async host copy must read the round it was handed."""
 
+import gc
 import os
 import unittest
 from contextlib import contextmanager
@@ -40,10 +41,9 @@ from sglang.srt.speculative import (
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import eagle_sample
 from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cuda_ci(est_time=60, stage="extra-a", runner_config="1-gpu-small")
 
 TOKENS = 7
@@ -197,6 +197,10 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
 
 
 class TestPostVerifyGraphs(CustomTestCase):
+    def setUp(self):
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
     def test_the_pool_is_presized_for_the_largest_batch_when_memory_allows(self):
         """Two fp32 sampling buffers of the largest batch plus the margin, and only with
         that much plus the spare free: otherwise 0 and the pool grows per key as on main."""
@@ -401,6 +405,38 @@ class TestPostVerifyGraphs(CustomTestCase):
             ],
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+    def test_automatic_gc_stays_off_through_both_captures(self):
+        """Automatic GC is off while the main and the commit graph capture, since a
+        collection can destroy an older graph mid-capture, and is back as it was after."""
+        seen = []
+        graphs = eagle_post_verify_graphs._PostVerifyGraphs(
+            body=lambda slot: seen.append(gc.isenabled()) or (slot.outputs[0] + 1,),
+            commit=lambda slot, outputs: seen.append(gc.isenabled()),
+            sim_rng=torch.Generator(),
+        )
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        with (
+            torch.cuda.stream(torch.cuda.Stream()),
+            patch(
+                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
+            ),
+        ):
+            for enabled in (True, False):
+                (gc.enable if enabled else gc.disable)()
+                seen.clear()
+                slot = SimpleNamespace(
+                    num_requests=1,
+                    facts=SamplingFacts(all_greedy=True),
+                    max_top_k=None,
+                    sampled_vocab=0,
+                    device="cuda",
+                    outputs=(torch.zeros(1, device="cuda"),),
+                )
+                graphs._capture(slot)
+                self.assertEqual(seen, [False, False])
+                self.assertEqual(gc.isenabled(), enabled)
+
     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
         """With the post-verify graphs on, they and the eager verify draw each round's
         forced length from the worker's one generator, seeded from the server seed:
@@ -499,6 +535,32 @@ class TestPostVerifyGraphs(CustomTestCase):
                 for name, src in inputs.items():
                     self.assertTrue(torch.equal(staged[name], src), name)
                 self.assertEqual(int(staged["sim_accept_len"]), 3)
+
+
+class TestCompactVerifyDefault(CustomTestCase):
+    def test_aiter_rejection_sampling_takes_the_top_k_support_unless_switched_off(
+        self,
+    ):
+        """Rejection sampling verifies on the top-k support by default on the AITER
+        path, and keeps the dense branch off it or with the switch set off."""
+        reqs = [
+            SimpleNamespace(sampling_params=SimpleNamespace(top_k=k)) for k in (20, 64)
+        ]
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, reqs=reqs)
+        spec = SimpleNamespace(speculative_use_rejection_sampling=True)
+        limit = SimpleNamespace(_SPARSE_TOP_K_LIMIT=128)
+        with (
+            patch.dict("sys.modules", {"sglang.srt.speculative.uno_utils": limit}),
+            patch.object(eagle_utils, "get_spec", return_value=spec),
+            patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING", False),
+            patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING_SET", False),
+        ):
+            with patch.object(eagle_utils, "_use_aiter", False):
+                self.assertIsNone(eagle_utils.compact_verify_max_top_k(batch))
+            with patch.object(eagle_utils, "_use_aiter", True):
+                self.assertEqual(eagle_utils.compact_verify_max_top_k(batch), 64)
+                with patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING_SET", True):
+                    self.assertIsNone(eagle_utils.compact_verify_max_top_k(batch))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")

@@ -9,14 +9,14 @@ from unittest.mock import MagicMock
 
 import torch
 
-from sglang.srt.disaggregation.decode import (
-    alloc_for_decode_prealloc,
-    alloc_for_decode_prealloc_hisparse,
-)
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+from sglang.srt.mem_cache.decode_allocation import (
+    alloc_for_decode_prealloc,
+    alloc_for_decode_prealloc_hisparse,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
