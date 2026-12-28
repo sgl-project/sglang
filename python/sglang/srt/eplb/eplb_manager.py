@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Callable, List
 
 import torch.cuda
@@ -20,7 +21,7 @@ from sglang.srt.eplb.expert_location import (
     get_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+from sglang.srt.runtime_context import get_device, get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -73,12 +74,15 @@ class EPLBManager:
             f"[EPLBManager] system started, will rebalance per {self._rebalance_num_iterations} iterations."
         )
 
+        self._planner: ThreadPoolExecutor | None = None
+        self._copy_stream: torch.cuda.Stream | None = None
         self._main_generator = self._entrypoint()
 
     def on_forward_pass_end(self):
         next(self._main_generator)
 
     def reset_generator(self):
+        self._main_generator.close()
         self._main_generator = self._entrypoint()
 
     def disable_rebalance(self, reason: str):
@@ -91,13 +95,18 @@ class EPLBManager:
         self._rebalance_disabled_logged = False
         self.reset_generator()
 
-    # can be more complex if needed
     def _entrypoint(self):
-        while True:
-            for _ in range(self._rebalance_num_iterations):
-                yield
+        try:
+            while True:
+                for _ in range(self._rebalance_num_iterations):
+                    yield
 
-            yield from self.rebalance()
+                yield from self.rebalance()
+        finally:
+            if self._planner is not None:
+                self._planner.shutdown()
+                self._planner = None
+            self._copy_stream = None
 
     def rebalance(self):
         if self._rebalance_disabled_reason is not None:
@@ -124,7 +133,12 @@ class EPLBManager:
 
         logger.info("[EPLBManager] rebalance start")
 
-        enable_timing = self._rebalance_layers_per_chunk is None
+        async_rebalance = (
+            elastic_state is None
+            and get_device().device == "cuda"
+            and torch.version.hip is None
+        )
+        enable_timing = not async_rebalance and self._rebalance_layers_per_chunk is None
 
         if enable_timing:
             torch.get_device_module().synchronize()
@@ -142,10 +156,13 @@ class EPLBManager:
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
 
-        expert_location_metadata = self._compute_expert_location_metadata(
-            logical_count,
-            broadcast_over_world=is_post_scale_rebalance,
-        )
+        if async_rebalance:
+            expert_location_metadata = yield from self._plan_async(logical_count)
+        else:
+            expert_location_metadata = self._compute_expert_location_metadata(
+                logical_count,
+                broadcast_over_world=is_post_scale_rebalance,
+            )
 
         from sglang.srt.elastic_ep.elastic_ep import (
             cohort_vote_via_store,
@@ -163,6 +180,23 @@ class EPLBManager:
             expert_location_metadata,
             update_layer_ids=all_update_layer_ids,
         )
+        if async_rebalance and get_parallel().nnodes == 1:
+            committed = yield from self._get_expert_location_updater().update_async(
+                self._get_model().routed_experts_weights_of_layer,
+                expert_location_metadata,
+                update_layer_ids=all_update_layer_ids,
+                nnodes=get_parallel().nnodes,
+                rank=get_parallel().tp_rank,
+                max_layers_per_batch=self._rebalance_layers_per_chunk,
+                on_batch_committed=(
+                    (lambda _: init_lplb_solvers(model_config=self._model_config))
+                    if get_exec().moe.ep_dispatch_algorithm == "lp"
+                    else None
+                ),
+            )
+            if committed:
+                update_layer_ids_chunks = []
+
         # Deferred: raising mid-loop would skip the chunk barrier and strand the peers.
         failure = None
         for chunk_layer_ids in update_layer_ids_chunks:
@@ -194,12 +228,86 @@ class EPLBManager:
 
         self._log_rebalance_layout_after_update(update_layer_ids=all_update_layer_ids)
 
-        msg = f"[EPLBManager] rebalance end"
+        msg = "[EPLBManager] rebalance end"
         if enable_timing:
             torch.get_device_module().synchronize()
             time_end = time.time()
             msg += f" time={time_end - time_start:.3f}s"
         logger.info(msg)
+
+    def _plan_async(self, logical_count):
+        from sglang.srt.eplb import eplb_algorithms
+
+        common = ExpertLocationMetadata._init_common(self._model_config)
+        groups = common["model_config_for_expert_location"].num_groups
+        nodes = get_parallel().nnodes
+        algorithm = eplb_algorithms.compute_algorithm(
+            raw_algorithm=get_exec().moe.eplb_algorithm,
+            num_groups=groups,
+            num_nodes=nodes,
+        )
+        # Only these policies are pure CPU with host counts. Others may use collectives.
+        if algorithm not in (
+            eplb_algorithms.EplbAlgorithm.deepseek,
+            eplb_algorithms.EplbAlgorithm.deepseek_hierarchical,
+            eplb_algorithms.EplbAlgorithm.deepseek_vec,
+            eplb_algorithms.EplbAlgorithm.deepseek_vec_hierarchical,
+        ):
+            return self._compute_expert_location_metadata(
+                logical_count, broadcast_over_world=False
+            )
+
+        if self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream()
+        host = torch.empty_like(
+            logical_count, device="cpu", pin_memory=logical_count.is_cuda
+        )
+        self._copy_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._copy_stream):
+            host.copy_(logical_count, non_blocking=True)
+            done = self._copy_stream.record_event()
+        try:
+            yield
+        finally:
+            done.synchronize()
+
+        if self._planner is None:
+            self._planner = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="eplb-plan"
+            )
+        future = self._planner.submit(
+            eplb_algorithms.rebalance_experts,
+            tokens_per_expert=host.unsqueeze(0) if host.ndim == 2 else host,
+            num_physical_experts=common["num_physical_experts"],
+            num_local_physical_experts=common["num_local_physical_experts"],
+            num_groups=groups,
+            num_nodes=nodes,
+            algorithm=algorithm,
+        )
+        # Polling readiness would let ranks enter collectives on different forwards.
+        yield
+        physical, logical, _ = future.result()
+        # Build the CPU mirrors before uploading to avoid a device round trip.
+        metadata = ExpertLocationMetadata._init_raw(
+            ep_size=common["ep_size"],
+            physical_to_logical_map=physical,
+            logical_to_all_physical_map=logical,
+            physical_capacity=common["physical_capacity"],
+        )
+        device = logical_count.device
+        metadata.physical_to_logical_map = physical.to(device, non_blocking=True)
+        metadata.logical_to_all_physical_map = (
+            metadata.logical_to_all_physical_map_cpu.to(device, non_blocking=True)
+        )
+        metadata.logical_to_all_physical_map_num_valid = (
+            metadata.logical_to_all_physical_map_num_valid.to(device, non_blocking=True)
+        )
+        dispatch = metadata.logical_to_rank_dispatch_physical_map
+        if dispatch is not None:
+            metadata.logical_to_rank_dispatch_physical_map = dispatch.to(
+                device, non_blocking=True
+            )
+        return metadata
 
     def snapshot_logical_count(self):
         """Dump logical counts while the pre-scale map is installed: the recorder

@@ -44,6 +44,9 @@ _LOG_INPUT = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_INPUT")
 class ExpertLocationUpdater:
     def __init__(self):
         self._first_execution = True
+        self._symm_checked = False
+        self._symm_comm = None
+        self._transfer_stream: torch.cuda.Stream | None = None
 
     def update(
         self,
@@ -84,9 +87,107 @@ class ExpertLocationUpdater:
 
         return missing_logical_experts_by_layers
 
+    def update_async(
+        self,
+        routed_experts_weights_of_layer,
+        new_expert_location_metadata,
+        update_layer_ids,
+        nnodes,
+        rank,
+        use_flat_topology=False,
+        *,
+        max_layers_per_batch=None,
+        on_batch_committed=None,
+    ):
+        """Return False before any movement to request the stock chunk loop."""
+        from sglang.srt.eplb.flash_rebalance import _storage_rows, _validate_transfer
+        from sglang.srt.eplb.symm_mem_transfer import (
+            SymmMemPackedCommunicator,
+            plan_all_packed_transfers,
+        )
+
+        assert_weight_cache_inactive("moving experts")
+        if (
+            nnodes != 1
+            or use_flat_topology
+            or ElasticEPStateManager.instance() is not None
+        ):
+            return False
+        if self._symm_checked and self._symm_comm is None:
+            return False
+
+        old = get_global_expert_location_metadata()
+        new = new_expert_location_metadata
+        weights = routed_experts_weights_of_layer
+        agreed = _validate_transfer(
+            weights,
+            old,
+            new,
+            update_layer_ids,
+            nnodes,
+            rank,
+            enabled=_is_flash_rebalance_enabled() and not _canary_enabled(),
+            log_metrics=_log_metrics(),
+            max_layers_per_batch=max_layers_per_batch,
+        )
+        if agreed is None:
+            return False
+        vote, fmt, changed = agreed
+        if not changed:
+            return True
+        expanded = {layer: _storage_rows(weights[layer]) for layer, _, _ in changed}
+        if not self._symm_checked:
+            self._symm_comm = SymmMemPackedCommunicator.try_create(
+                expanded[changed[0][0]], fmt, vote
+            )
+            self._symm_checked = True
+        comm = self._symm_comm
+        if comm is None or comm.fmt != fmt:
+            return False
+        batches = plan_all_packed_transfers(
+            old.physical_to_logical_map_cpu,
+            new.physical_to_logical_map_cpu,
+            expanded,
+            rank,
+            old.num_local_physical_experts,
+            max_layers_per_batch,
+        )
+        if self._transfer_stream is None:
+            self._transfer_stream = torch.cuda.Stream()
+        transfer = self._transfer_stream
+        for i, batch in enumerate(batches):
+            transfer.wait_stream(torch.cuda.current_stream())
+            try:
+                with torch.cuda.stream(transfer):
+                    if i:
+                        # All peers must finish reading the shared buffer before reuse.
+                        comm.barrier(channel=1)
+                    pointers = batch.prepare_indices(expanded, comm)
+                    comm.push_packed(batch.sends, pointers, transfer.cuda_stream)
+                yield
+            finally:
+                # On close, drain local pushes before the next collective layout check.
+                compute = torch.cuda.current_stream()
+                compute.wait_stream(transfer)
+            comm.barrier(channel=0)
+            batch.commit(expanded, comm.local_views, compute.cuda_stream)
+            layer_ids = batch.layer_ids
+            old.update(new, update_layer_ids=layer_ids)
+            if on_batch_committed is not None:
+                on_batch_committed(layer_ids)
+        return True
+
+
+def _canary_enabled():
+    return get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_CANARY")
+
+
+def _log_metrics():
+    return get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS")
+
 
 def _update_expert_weights(**kwargs):
-    if get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_CANARY"):
+    if _canary_enabled():
         return _update_expert_weights_with_canary(**kwargs)
     else:
         return _update_expert_weights_raw(**kwargs)
@@ -156,7 +257,7 @@ def _update_expert_weights_raw(
     nnodes: int,
     rank: int,
 ):
-    log_metrics = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS")
+    log_metrics = _log_metrics()
 
     if _is_npu:
         return migrate_expert_weights(
