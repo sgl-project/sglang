@@ -13,6 +13,10 @@ Computes ``out[M, N] = x[M, K] @ weight[N, K].T (+ bias[N])`` for bf16 inputs,
 fp32 accumulation, bf16 or fp32 output. SGLang picks the tactic per shape
 (``_pick_tactic``, model M ranges); FlashInfer's ``mm_bf16(backend="tgv")``
 runs it.
+
+``tgv_push_build`` / ``tgv_push_gemm`` run the same GEMM with an epilogue that
+pushes each output row into its owner rank's reduce-scatter slot instead of
+storing it (``tgv_row_push_kernel``).
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from typing import Optional
 
 import torch
 from flashinfer import mm_bf16
+from flashinfer.gemm.kernels import tgv_gemm_cute_ext
 from flashinfer.gemm.kernels.tgv_gemm_cute_ext import get_tgv_cute_ext_valid_tactics
 
 from sglang.kernels.arch import current_arch
@@ -403,3 +408,191 @@ def cutedsl_bf16_gemm_out(
     """Write the BF16 GEMM directly into a caller-owned contiguous tensor."""
     torch.ops.sglang.cutedsl_tgv_bf16_gemm_out(x, weight, out, bias)
     return out
+
+
+# =====================================================================
+# Row push: the GEMM's epilogue pushes each output row into its owner rank's
+# reduce-scatter slot (TgvRowPushKernel); the receive (a fused reduce-scatter
+# that only sums the slots) is the caller's.
+# =====================================================================
+# (device index, tactic, use_pdl, (a, b, c)_leading, world_size) -> compiled
+_TGV_PUSH_COMPILE_CACHE: dict = {}
+
+
+def tgv_push_tactic(tactic: int) -> Optional[int]:
+    """``tactic`` (a FlashInfer ``mm_bf16(backend="tgv")`` tactic id) when the row push
+    runs it, else None: every tactic sized for SM100 shared memory. The deeper
+    SM107-only ones are untested and left out."""
+    tgv_gemm_cute_ext._resolve_tactic(tactic)  # raises for an unknown id
+    sm107_only = tactic >= tgv_gemm_cute_ext._TGV_CUTE_EXT_FIRST_SM107_TACTIC
+    return None if sm107_only else tactic
+
+
+def _push_operand_layout(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> tuple[int, int, int]:
+    """The (a, b, c)_leading tuple _to_cute_swap detects for x @ weight.T -> out,
+    from the strides alone."""
+    a_pt, b_pt, out_pt = x.unsqueeze(0), weight.t().unsqueeze(0), out.unsqueeze(0)
+    return tuple(
+        tgv_gemm_cute_ext._detect_leading_dim(t.transpose(-2, -1))
+        for t in (b_pt, a_pt, out_pt)
+    )
+
+
+def tgv_push_build(
+    weight: torch.Tensor,
+    m: int,
+    tactic: int,
+    world_size: int,
+    *,
+    use_pdl: bool = True,
+) -> None:
+    """Compile (once) the row-push TGV GEMM for a contiguous BF16 call
+    ``x[m, k] @ weight.T`` (``weight`` [n, k] row-major) at ``tactic``, pushing to
+    the slots of ``world_size`` owner ranks. A launch (``tgv_push_gemm``) never
+    compiles, so build before CUDA graph capture; raises during capture, for a
+    tactic ``tgv_push_tactic`` rejects, and for a non-BF16 or non-row-major
+    weight."""
+    if tgv_push_tactic(tactic) is None:
+        raise ValueError(f"the row-push TGV GEMM cannot run tactic {tactic}")
+    if weight.dim() != 2 or weight.dtype != torch.bfloat16:
+        raise ValueError(
+            f"tgv_push_build takes a 2-D BF16 weight, got {weight.dtype} "
+            f"of shape {tuple(weight.shape)}"
+        )
+    n, k = weight.shape
+    if weight.stride() != (k, 1):
+        raise ValueError(
+            f"tgv_push_build takes a row-major weight, got stride {weight.stride()}"
+        )
+    if m <= 0 or world_size <= 0:
+        raise ValueError(f"tgv_push_build: m={m} and world_size={world_size}")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "tgv_push_build compiles a kernel; call it before CUDA graph capture"
+        )
+    leading = _push_operand_layout(
+        weight.new_empty((m, k)), weight, weight.new_empty((m, n))
+    )
+    device_index = weight.device.index
+    key = (device_index, tactic, bool(use_pdl), leading, world_size)
+    if key in _TGV_PUSH_COMPILE_CACHE:
+        return
+    import cutlass
+    from cutlass.cute import experimental as cute_ext
+    from cutlass.cute.runtime import from_dlpack, make_fake_stream
+
+    from sglang.kernels.ops.gemm.tgv_row_push_kernel import TgvRowPushKernel
+
+    cta_m, cta_n, num_ab_stage, use_2cta = tgv_gemm_cute_ext._resolve_tactic(tactic)
+    with torch.cuda.device(device_index):
+        gemm = TgvRowPushKernel(
+            cta_m=cta_m,
+            cta_n=cta_n,
+            num_ab_stage=num_ab_stage,
+            use_2cta=use_2cta,
+            use_pdl=bool(use_pdl),
+        )
+        a_, b_, c_, _ = tgv_gemm_cute_ext._make_compile_repr_tensors(
+            torch.bfloat16, torch.bfloat16, False, *leading
+        )
+        bases_ = from_dlpack(
+            torch.zeros(world_size, dtype=torch.int64, device="cuda"),
+            assumed_align=16,
+        )
+        _TGV_PUSH_COMPILE_CACHE[key] = cute_ext.compile(
+            tgv_gemm_cute_ext._bmm_no_bias,
+            gemm,
+            a_,
+            b_,
+            c_,
+            make_fake_stream(),
+            (bases_, cutlass.Int64(0), cutlass.Int64(0), cutlass.Int32(1)),
+        )
+
+
+@debug_kernel_api
+def tgv_push_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    tactic: int,
+    owner_bases: torch.Tensor,
+    epoch_ptr: int,
+    phase_stride: int,
+    shard_rows: int,
+    use_pdl: bool = True,
+) -> None:
+    """Push ``x @ weight.T`` (x [m, k], weight [n, k], BF16, contiguous) row by row
+    on the current stream, through the kernel ``tgv_push_build`` compiled: token
+    row r goes to owner ``r // shard_rows``, at ``owner_bases[owner] + phase *
+    phase_stride + (r % shard_rows) * n * 2``, the phase being bit 0 of the high
+    32-bit half of the int64 epoch word at ``epoch_ptr``, read after the PDL wait.
+    Each 32-bit word of 0 is stored as 0x00008000 (BF16 -0.0, +0.0), every store
+    ``st.relaxed.sys``. The values are ``cutedsl_bf16_gemm(x, weight)`` at
+    ``tactic`` bit for bit.
+
+    ``owner_bases``: int64 [world] device addresses of this rank's phase-0 slot in
+    each owner's workspace; ``phase_stride``: bytes between a slot's phase 0 and 1
+    (world * slot bytes). ``out`` [m, n] only fixes the layout and is never
+    written. Never commits the phase or clears a slot. Raises when the call was
+    not built."""
+    if x.dim() != 2 or weight.dim() != 2 or out.dim() != 2:
+        raise ValueError("tgv_push_gemm takes 2-D x, weight and out")
+    m, k = x.shape
+    n = weight.shape[0]
+    if not x.dtype == weight.dtype == out.dtype == torch.bfloat16:
+        raise ValueError("tgv_push_gemm takes BF16 x, weight and out")
+    if weight.shape[1] != k or tuple(out.shape) != (m, n) or n % 8:
+        raise ValueError(
+            f"tgv_push_gemm: x {tuple(x.shape)}, weight {tuple(weight.shape)}, "
+            f"out {tuple(out.shape)} (n must be a multiple of 8)"
+        )
+    if x.stride() != (k, 1) or weight.stride() != (k, 1) or not out.is_contiguous():
+        raise ValueError("tgv_push_gemm takes row-major x, weight and out")
+    if (
+        owner_bases.dtype != torch.int64
+        or owner_bases.dim() != 1
+        or owner_bases.device != x.device
+    ):
+        raise ValueError("owner_bases is a 1-D int64 tensor on x's device")
+    world = owner_bases.numel()
+    if shard_rows <= 0 or m != shard_rows * world:
+        raise ValueError(
+            f"tgv_push_gemm: {m} rows are not {world} owners x {shard_rows} rows"
+        )
+    if phase_stride % world or shard_rows * n * 2 > phase_stride // world:
+        raise ValueError(
+            f"a slot of {phase_stride // world} B does not hold {shard_rows} "
+            f"rows of {n} BF16 values"
+        )
+    leading = _push_operand_layout(x, weight, out)
+    compiled = _TGV_PUSH_COMPILE_CACHE.get(
+        (x.device.index, tactic, bool(use_pdl), leading, world)
+    )
+    if compiled is None:
+        raise RuntimeError(
+            f"the row-push TGV GEMM was not built for tactic {tactic}, "
+            f"use_pdl={bool(use_pdl)}, layout {leading} and {world} owners "
+            "(tgv_push_build)"
+        )
+    import cuda.bindings.driver as cuda
+    import cutlass
+    from cutlass.cute.runtime import from_dlpack
+
+    a_, b_, c_, _, _ = tgv_gemm_cute_ext._to_cute_swap(x, weight.t(), out, None)
+    with torch.cuda.device(x.device):
+        compiled(
+            a_,
+            b_,
+            c_,
+            cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream),
+            (
+                from_dlpack(owner_bases, assumed_align=16),
+                cutlass.Int64(epoch_ptr),
+                cutlass.Int64(phase_stride),
+                cutlass.Int32(shard_rows),
+            ),
+        )
