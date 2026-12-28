@@ -231,8 +231,10 @@ class QSAIndexer(MultiPlatformOp):
                 return q, token_k, True
             q_raw = qk[:, :q_width]
 
+        q = None
         if _is_npu:
             from sglang.srt.hardware_backend.npu.attention.qsa import (
+                cast_indexer_input,
                 try_fused_norm_rope,
             )
 
@@ -243,16 +245,14 @@ class QSAIndexer(MultiPlatformOp):
                 self.q_layernorm,
                 self.rotary_emb,
             )
-            if q is not None:
-                if pool is not None:
-                    q = q.to(pool.qsa_compressed_dtype)
-                return q if query_slice is None else q[query_slice], token_k, False
-        q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
-            -1, self.index_n_heads, self.index_head_dim
-        )
-        q = self.apply_rope(positions, q)
+        if q is None:
+            q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
+                -1, self.index_n_heads, self.index_head_dim
+            )
+            q = self.apply_rope(positions, q)
         if pool is not None:
-            q = q.to(pool.qsa_compressed_dtype)
+            dtype = pool.qsa_compressed_dtype
+            q = cast_indexer_input(q, dtype) if _is_npu else q.to(dtype)
         return q if query_slice is None else q[query_slice], token_k, False
 
     def normalize_compressed_keys(

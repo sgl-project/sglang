@@ -581,11 +581,20 @@ class NPUQSAIndexerMetadata:
             )
 
 
+def cast_indexer_input(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Match the CUDA QSA kernel's saturating E4M3 cast with unit descales."""
+    if dtype == torch.float8_e4m3fn and x.dtype != dtype:
+        # A direct NPU cast can turn finite outliers into NaNs.
+        limit = torch.finfo(dtype).max
+        x = x.clamp(-limit, limit)
+    return x.to(dtype)
+
+
 def store_compressed_keys(cache, slots, keys):
     """Write compressed keys without asking Triton to cast masked zeros to FP8."""
     from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
 
-    rows = keys.to(cache.dtype)
+    rows = cast_indexer_input(keys, cache.dtype)
     if cache.dtype == torch.float8_e4m3fn:
         # Each E4M3 element occupies one byte. Preserve its bits on both sides.
         cache = cache.view(torch.uint8)

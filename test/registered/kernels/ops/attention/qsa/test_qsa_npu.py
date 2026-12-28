@@ -433,6 +433,7 @@ def test_qwen38_fp8_indexer(runtime_context):
 
     from sglang.srt.hardware_backend.npu.attention.qsa import (
         NPUQSAIndexerMetadata,
+        cast_indexer_input,
         select_blocks,
         store_compressed_keys,
     )
@@ -445,10 +446,24 @@ def test_qwen38_fp8_indexer(runtime_context):
     keys[0].zero_()
     cache = pool.get_qsa_compressed_k_buffer(0)
     assert cache.dtype == torch.float8_e4m3fn
+    # Exercise positive and negative overflow without changing the top-k cutoff.
+    values = torch.tensor([-1000, -448, -100, 0, 100, 448, 1000], dtype=torch.bfloat16)
+    expected_row = torch.tensor([-448, -448, -96, 0, 96, 448, 448]).float()
+    keys[1, 0, :7] = values.npu()
     store_compressed_keys(cache, slots, keys)
     stored = cache.view(torch.uint8).index_select(0, slots.long())
-    torch.testing.assert_close(stored.cpu(), keys.cpu().to(cache.dtype).view(torch.uint8))
-    q = torch.ones(2, 4, 128, device="npu", dtype=torch.bfloat16).to(cache.dtype)
+    expected_keys = keys.cpu()
+    expected_keys[1, 0, :7] = expected_row
+    expected_bytes = expected_keys.to(cache.dtype).view(torch.uint8)
+    torch.testing.assert_close(stored.cpu(), expected_bytes)
+    pool.set_qsa_compressed_k_buffer(0, slots[2:3], keys[1:2])
+    fallback = cache.view(torch.uint8).index_select(0, slots[2:3].long())
+    torch.testing.assert_close(fallback.cpu(), expected_bytes[1:2])
+    q = torch.ones(2, 4, 128, device="npu", dtype=torch.bfloat16)
+    q[0, 0, :7] = values.npu()
+    q = cast_indexer_input(q, cache.dtype)
+    actual = q[0, 0, :7].view(torch.uint8).cpu().view(cache.dtype).float()
+    torch.testing.assert_close(actual, expected_row)
     visible = torch.tensor([2051, 2052], device="npu", dtype=torch.int32)
     meta = NPUQSAIndexerMetadata(
         False, ForwardMode.EXTEND, None, k_descale=pool.qsa_k_descale

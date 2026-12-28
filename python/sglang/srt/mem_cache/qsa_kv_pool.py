@@ -322,6 +322,12 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor
     ) -> None:
         buffer = self.get_qsa_compressed_k_buffer(layer_id)
+        if _is_npu and buffer.dtype == torch.float8_e4m3fn:
+            from sglang.srt.hardware_backend.npu.attention.qsa import cast_indexer_input
+
+            rows = cast_indexer_input(compressed_k, buffer.dtype)
+            buffer.view(torch.uint8)[loc.long()] = rows.view(torch.uint8)
+            return
         buffer[loc.long()] = compressed_k.to(buffer.dtype)
 
     @staticmethod
