@@ -50,14 +50,18 @@ Under lock, recheck identity, mounts, code, selected devices and memory using st
 
 ## Minimal service
 
-Use the [service example](../assets/README.md#service) as syntax. Verify the deployed model precision, KV and index cache storage, and actual attention compute dtype separately. Keep required quantization and operators. Disable optional graphs, speculation, overlap and fusions for smoke. Never execute unapproved model code.
+Adapt [serve.sh](../assets/serve/serve.sh) under `scripts/<full-model-name>/serve/mix/` in a private trial. Keep variants separate. Use `bash -n` and verify the synced copy's digest before launching with Bash and no arguments. Under `static-only`, stop at inspection and syntax checks.
+
+- Adapt the tuned A3 example for smoke testing. Disable decode graphs, speculation and overlap. Remove the decode batch list and optional fused MoE configuration. Use the simplest compatible backend. Omit MoE-only flags and EP on dense models. Remove `--trust-remote-code` unless reviewed and authorized.
+- Verify model precision, KV and index cache storage, and Attention compute dtype separately. Preserve required quantization and operators. Check context, page size, memory, head and expert partitioning. The example uses 16 logical devices on 8 physical packages with equal TP, EP and Attention DP. Do not also set `--dp-size` to that count.
+- Use the installed CANN setup path and put mounted drivers ahead of development stubs. New A5 containers set `ASCEND_USE_FIA=1`. The loopback interfaces assume one host. Check CPU affinity and measure AIV, HCCL buffers, streams and allocator settings against the baseline.
 
 Resolve absolute paths before `cd`. Record PID, group, port, argv, startup log and real exit status. Stop polling when the process exits or a scheduler fails; inspect the first failing rank. Verify `/health`, `/server_info` and [one real answer](gates.md#one-real-answer-s2s3) reusable in S3. Report a live service to PM; retain it for S3 only within scope. At a stop boundary drain and verify cleanup unless the user requested a live handoff.
 
-When a later trial will use [native profiling](../assets/README.md#native-profiling), prepare authorized admin access before launch. Keep the profiler off during formal measurements.
+When a later trial will use [native profiling](performance-tuning.md#native-profiling), prepare authorized admin access before launch. Keep the profiler off during formal measurements.
 
 ## S3 acceptance and baseline
 
 Reuse an uninstrumented S2 service only when its owner, serving revision, patch, weights, topology and flags match. Recheck health and effective configuration. If restarting, drain only the owned service and follow [device ownership](#device-ownership). Reuse matching [G1](gates.md#g1-loader--config), [G3](gates.md#g3-state-graph-speculation) and [G4](gates.md#g4-serving-end-to-end) evidence. Fill missing checks before timing. Send failures to the owner for [triage](#failure-triage).
 
-Run the [AISBench cases](../assets/README.md#aisbench) under the [measurement rules](gates.md#tuning-checks-s3s5). Preserve both reports. Keep the verified owner for [baseline diagnosis](performance-tuning.md#s35-baseline-diagnosis) if in scope, otherwise drain or complete an explicit handoff.
+Run the [AISBench cases](measurement.md#aisbench) under the [measurement rules](gates.md#tuning-checks-s3s5). Preserve both reports. Keep the verified owner for [baseline diagnosis](performance-tuning.md#s35-baseline-diagnosis) if in scope, otherwise drain or complete an explicit handoff.

@@ -10,7 +10,7 @@ URL=http://127.0.0.1:30000
 export NO_PROXY=127.0.0.1,localhost
 export no_proxy="$NO_PROXY"
 
-# On Ascend, SGLang maps --gpu to the NPU activity. The server stops after five steps.
+# SGLang maps --gpu to NPU on Ascend. Only the capture stops after five steps.
 exec python3 -m sglang.profiler \
     --url "$URL" \
     --output-dir "$SGLANG_TORCH_PROFILER_DIR" \

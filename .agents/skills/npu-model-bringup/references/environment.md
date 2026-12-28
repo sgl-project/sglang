@@ -4,7 +4,7 @@ Use only the assigned scope and private coordinator directory. No delegation, in
 
 ## Prepare
 
-Set `$SKILL` to the parent of this guide's `references/` directory. Copy [the example](../assets/config/e0.example.json) to `e0.json` beside the run receipts. Set the authorized SSH alias and route, platform, `target.npu_mode` (default `static-only`), exact model directory and fresh absolute container-local work root. Set `target.alias` to the alias or hostname alone, with `target.user` and `target.port` separate. `target.host` overrides the SSH destination, so omit it when using an alias unless the override and its route are authorized. No credentials in JSON. See [optional settings](../assets/README.md#bootstrap).
+Use Python 3.11+ on the coordinator. Set `$SKILL` to the parent of this guide's `references/` directory. Copy [the example](../assets/config/e0.example.json) to `e0.json` beside the run receipts. Set `target.machine_type` to `A3` or `A5`, `target.npu_mode` to the approved mode (default `static-only`), and specify the exact model directory and a fresh absolute container-local work root. Use `target.alias` for the SSH alias or hostname alone. See [configuration options](#configuration-options). Never put credentials in JSON.
 
 For an approved existing container replace `image` and `privileged` with `name`. For creation require the trusted image and explicit approval for privileged mode, host networking and IPC. Never invent a name, replace a container or mount a parent directory. Check missing inputs with PM.
 
@@ -20,7 +20,9 @@ python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --apply --json
 
 ## Handoff
 
-Check the actual exit and printed status. For a full setup or inspection, verify these fields against the saved receipt and the approved assignment. Record missing context separately and preserve the receipt.
+Check the exit and printed status. A full setup or inspection writes `E0_RESULT.json`. For troubleshooting, `--phase <step>` runs the named [recovery step](#recovery) with its prerequisites and writes `E0_RESULT.<step>.json`. A failed step exits 1. Configuration errors exit 2 without a new receipt.
+
+Verify these fields against the full receipt and approved assignment. Record missing context separately and preserve the receipt.
 
 - MindIE-Agent version, CLI path, healthy client integration and successful doctor result. Record any privacy remediation. A CLI fallback for KB queries still requires a healthy integration.
 - Verified SSH destination, host fingerprint and authentication method without secrets. Check `npu-smi` health, occupancy, physical packages and logical IDs. E0 checks the full host device mapping. Later jobs may use only authorized IDs.
@@ -31,13 +33,27 @@ Only a full `--apply` with exit 0, `phase=all, status=ok` permits initialization
 
 Return status, exit, receipt path and `sha256sum E0_RESULT.json` when produced, run path and context digest if initialized, and any blocker or next action. Keep installer logs and inventories private. PM verifies the handoff separately.
 
+## Configuration options
+
+- Set `target.user`, `target.port`, `target.ssh_config` and `target.identity_file` separately as needed. `target.host` overrides the alias as the SSH destination. Verify the effective endpoint and route.
+- Codex can auto-detect the client. Otherwise set `mindie.client` to the integration ID, e.g. `cc`. Use `mindie.bin`, a trusted offline `mindie.bundle_dir` containing `install.py`, or `mindie.auto_install=false` as needed.
+- For an existing container, optional `container.image` checks its image ID. List only reviewed extra mounts in `container.approved_mounts` as `source:destination:ro|rw`. Keep `work_root` separate from all mounts.
+- Set `model.served_model_name` and `aisbench.host_ip`, `aisbench.host_port`, `aisbench.pod_info` to configure the benchmark client. The `work_root/aisbench/bin/ais_bench` launcher uses the image Python and private wheels under `aisbench/lib`. E0 checks GSM8K and streaming imports and the model-level stream setting.
+- Set `kb.root` on the coordinator. Use `{ "url": "...", "ref": "..." }` overrides for `repos.sglang`, `repos.sgl-kernel-npu`, `repos.ops-transformer`, `aisbench.benchmark`, `aisbench.tools`, `kb.repos.sglang-kb` or `kb.repos.cannbot-knowledge`. Use absolute `file:///...` mirrors on the cloning machine. Preserve clean pins. `ops-transformer` prefers the matching CANN branch and falls back to `master` if unavailable. Retain the original repository receipt for offline checks or specify the verified ref explicitly.
+
+### Accuracy preparation
+
+E0 checks the bound image's EvalScope client, rule judge, report API and offline adapter. `--phase accuracy` rechecks the host and existing container. With `--apply`, E0 can stage the pinned [GPQA-Diamond train.jsonl](https://www.modelscope.cn/datasets/AI-ModelScope/gpqa_diamond) from the coordinator. For offline setup pre-stage it under `accuracy/gpqa_diamond/` beside `e0.json`. Never overwrite conflicting data.
+
+If the image client is missing or incompatible, setup can install `evalscope==1.16.0` in the private coordinator `accuracy/venv`. For offline installation use a trusted wheelhouse via `PIP_NO_INDEX=1` and `PIP_FIND_LINKS`. Without `--apply`, missing image data can trigger a check of an existing coordinator installation. This alone says nothing about compatibility of the image client.
+
 ## Recovery
 
 For bootstrap failures, use `blockers[].step` from the printed result. The numbered rows match script diagnostics. Configuration errors have no new receipt. Preserve the original error, exit and evidence on the coordinator before retrying. The same phase writes the same filename. Keep the target, image, weights and work root bound to this run. Changes require a fresh authorized setup in a separate directory. A phase check cannot replace the full receipt.
 
 | Step | Failure | Recovery |
 | --- | --- | --- |
-| E0.1 `local` | Missing Python, installer or client | Use a real Python 3.11+ with Git, Bash, tar, curl and SSH. Codex is auto-detected; `mindie.client` is an integration ID, not a hostname. For offline install set `mindie.bundle_dir` to a trusted release containing `install.py`. Never install other clients to fix one missing integration. |
+| E0.1 `local` | Missing Python, installer or client | Verify Python 3.11+, Git, Bash, tar, curl and SSH. Check the [client and installer settings](#configuration-options). Never install other clients to fix one missing integration. |
 | E0.1 `local` | Doctor reports a misconfigured integration or privacy failure | Inspect only the failed doctor check. Repair the selected client with permission. A new installation handles `consent_schema_invalid` as local-only. Do not change existing consent or share data. If MCP needs a restart, use the CLI after doctor passes. |
 | E0.2 `host` | SSH or native inventory fails | Check the approved SSH alias, fingerprint, user and proxy route (`target.ssh_config`). Compare `npu-smi info -l`, health and process rows in `npu-smi info`, and `/dev/davinci*` nodes. If output differs, fix parsing before compute. Never disable host-key checks, log credentials, modify host Python or assume unknown devices are idle. |
 | E0.3 `container` | Missing image, weights or permissions | New: confirm a trusted image and privileged host networking/IPC. Existing: use the approved running name. Missing weights require an approved destination plus source and revision, free-space and manifest checks. Mount only the exact model directory read-only. Never broaden a mount. |
@@ -45,9 +61,9 @@ For bootstrap failures, use `blockers[].step` from the printed result. The numbe
 | E0.3 `container` | Creation reply lost or identity conflict | Retain `E0_CONTAINER.json` and retry in place; reconcile label, ID and image. Native Docker only. Never remove, rename, replace or restart another container. A different host Toolkit alone is not a creation failure. |
 | E0.3 `container` | Device count mismatch, `-8020` or Alarm | Compare host, mapped and runtime counts. Check `hal_library` in the receipt: `devlib/device` can shadow the mounted driver. Test library order per process, preserving CANN paths. Never dump the environment, write host debug files, patch system libraries or add symlinks. Preserve the first error. No reset or NPU jobs while blocked. |
 | E0.4 `repos` | Missing ref, dirty checkout or network failure | Preserve dirty work and pins. Use an approved mirror and explicit ref. Match CANN inside the container. Offline checkouts can omit LFS diagrams. |
-| E0.5 `benchmark` | Missing dependencies or CLI flags | Check the private launcher, GSM8K and stream client imports, both CLIs and `config.py`. Use compatible wheels only under the private benchmark directory. Preserve changed templates. See [AISBench instructions](../assets/README.md#aisbench). |
+| E0.5 `benchmark` | Missing dependencies or CLI flags | Check the private launcher, GSM8K and stream client imports, both CLIs and `config.py`. Use compatible wheels only under the private benchmark directory. Preserve changed templates. See [AISBench instructions](measurement.md#aisbench). |
 | E0.6 `kb` | Missing KB or checkout failure | Check both coordinator repositories and pins. Preserve dirty work and use an approved mirror and explicit ref if needed. |
-| E0.7 `accuracy` | Missing EvalScope or wrong GPQA data | Follow [runtime selection](../assets/README.md#accuracy). Distinguish an absent client, missing data, conflicting files and SSH failures. With authorization, retry the affected step in the verified container and rerun the full command. Never substitute a dataset, change inference dependencies or score during E0. |
+| E0.7 `accuracy` | Missing EvalScope or wrong GPQA data | Follow [accuracy preparation](#accuracy-preparation). Distinguish an absent client, missing data, conflicting files and SSH failures. With authorization, retry the affected step in the verified container and rerun the full command. Never substitute a dataset, change inference dependencies or score during E0. |
 
 ### Handoff failure
 

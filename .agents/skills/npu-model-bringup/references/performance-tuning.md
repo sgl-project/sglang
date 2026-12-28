@@ -4,9 +4,51 @@ Before S3.5–S5, including resume, check the verified control with PM. Require 
 
 ## Native profiling
 
-1. **Capture through SGLang first.** The [service owner](adaptation.md#device-ownership) checks the deployed version's Ascend guide and uses the [native capture case](../assets/README.md#native-profiling) with existing AISBench traffic. Use `python3 -m sglang.profiler` or the server's `/start_profile` API. Verify actual NPU events, phase, rank coverage and export completion. Keep [formal timing](gates.md#tuning-checks-s3s5) separate.
-2. **Analyze with Ascend tools first.** Read the official per-rank exports, step and kernel summaries and timeline. Use MindStudio Insight or a compatible official CLI such as msprof-analyze for the relevant format. Use `llm-torch-profiler-analysis` from the checkout only as a reference after checking format support. CUDA examples and their accuracy checks do not define this workflow.
-3. **If blocked**, record the command, version, error or missing evidence. Resolve authentication, configuration and export issues first. If native capture is unsupported, use the installed Ascend `msprof` workflow for the owned job. Do not inject scheduler hooks or build custom collectors, load generators or database analyzers. If the official tools still cannot answer a specific question, report the gap and get explicit user approval before any minimal supplemental instrumentation. Continue independent work.
+The [service owner](adaptation.md#device-ownership) chooses **one** SGLang entry point per diagnostic window. Both trigger the same server profiler. Check the [deployed version's Ascend guide](#official-sources) for supported modes, stage filters and authentication. Use a private output directory visible to the server. Provide `SGLANG_ADMIN_API_KEY` securely to the server and the authorized profiling client. Never print the key or pass it in command arguments.
+
+Replay the matching [AISBench case](measurement.md#aisbench) separately from [formal timing](gates.md#tuning-checks-s3s5). Profile warmed P chunks or sustained D steps after native prefix warmup. Keep enough traffic running to cover the window. Neither entry point generates inference requests.
+
+### Fixed forward steps in the serving environment
+
+Use [profile.sh](../assets/profile/profile.sh) when the client shares the server's SGLang environment and output path. The script runs `exec python3 -m sglang.profiler` with `--num-steps 5`. Capture ends automatically after five forward steps. The service keeps running. Do not send `/stop_profile`.
+
+Check `python3 -m sglang.profiler --help` on that build. Copy the script to `scripts/<full-model-name>/profile/` in the private trial and verify the loopback URL. From `scripts/<full-model-name>/` in a second terminal, use a fresh absolute `TRIAL` path and separate `P` and `D` directories.
+
+```bash
+export SGLANG_TORCH_PROFILER_DIR="${TRIAL:?}/profiles/P"
+bash profile/profile.sh
+```
+
+### Direct HTTP control
+
+Use HTTP to coordinate with existing traffic, set fields the module omits or control a verified service without the matching Python client. Use loopback or an authorized loopback tunnel. The example uses `SGLANG_TORCH_PROFILER_DIR` set **on the server before launch**. To separate windows on an existing service, pass a fresh absolute server-side `output_dir` in each start request. On Ascend, SGLang maps the `GPU` activity to the NPU.
+
+For an event-bounded window, confirm this build supports manual stop. In a separate control terminal, start once when the target phase is active. End the window after the event, even if the diagnostic workload fails. Stop only a capture you started. For a fixed window add `"num_steps": 5` to the start body and **omit the stop request**.
+
+```bash
+set +x
+set -eo pipefail
+url=http://127.0.0.1:30000
+: "${SGLANG_ADMIN_API_KEY:?}"
+printf 'Authorization: Bearer %s\n' "$SGLANG_ADMIN_API_KEY" |
+    curl -qfsS --noproxy '*' -H @- -H 'Content-Type: application/json' \
+        --data '{"activities":["CPU","GPU"],"record_shapes":true,"with_stack":false}' \
+        "$url/start_profile"
+```
+
+**Manual mode only.** End the capture in the same shell after the target interval.
+
+```bash
+: "${SGLANG_ADMIN_API_KEY:?}"
+printf 'Authorization: Bearer %s\n' "$SGLANG_ADMIN_API_KEY" |
+    curl -qfsS --noproxy '*' -H @- -X POST "$url/stop_profile"
+```
+
+### Verify and analyze
+
+A successful response does not prove export completion. Wait for parsing, check server logs and verify per-rank `*_ascend_pt/ASCEND_PROFILER_OUTPUT/` results for the requested phase and actual NPU events. Check the slow rank and its communication peers. Open `trace_view.json` locally in MindStudio Insight and inspect available `kernel_details.csv`, `operator_details.csv` and `step_trace_time.csv`. Use compatible official Ascend tools such as msprof-analyze for offline analysis. Reparse incomplete exports on a copy only. Use `llm-torch-profiler-analysis` only as a reference after checking format support. Its CUDA examples and accuracy checks do not define this workflow.
+
+If blocked, record the sanitized command, version, error or missing evidence. Fix authentication, configuration and export issues first. If native capture is unsupported, use the installed Ascend `msprof` workflow for the owned job. Do not inject scheduler hooks or build custom collectors, load generators or database analyzers. If official tools cannot answer a specific question, report the gap and obtain explicit user approval before minimal supplemental instrumentation. Continue independent work.
 
 ## Official sources
 
@@ -55,6 +97,8 @@ Use profiling to guide the next change. Investigate a tie or regression in each 
 | 5. Speculation | Check draft weights and positions. Inspect draft decode, target verify and draft extension separately. Compare fixed vs compact verification where supported and check safe reuse of shared computations. | Check commit/rollback, actual verified vs padded rows, acceptance length/rate, TPOT and throughput against non-speculative decode at target load. |
 | 6. Multi-stream and overlap | Isolate scheduling, transfers, communication and shared-expert overlap. Test shared-expert fusion separately in S5. Speculation is optional. | Compare overlap off/on. Check stream joins during capture, buffer lifetime, concurrent outputs and replay. |
 | 7. Communication and MoE | Compare collectives and dispatch/combine, including padded buffer capacity. Test EPLB or redundant experts only on measured routing skew. | Same EP topology off/on. Check routing weights, packed storage and graph addresses after migration. Include migration cost and tail latency. |
+
+When adapting [serve.sh](../assets/serve/serve.sh), check effective sizes after partitioning. Its 30,720-token chunk splits into 1,920 per attention group. Use `fused_op_max_tokens_per_rank` only on compatible revisions. Size `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` for actual fused decode rows including speculative verification and graph padding. Test `SGLANG_NPU_USE_MULTI_STREAM` only on a path that consumes it and try `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` separately.
 
 ## S5: improve and confirm the operating point
 

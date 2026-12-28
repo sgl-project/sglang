@@ -24,7 +24,7 @@ Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.m
 
 **S6 only, before shutdown.** During S3–S5, keep `G2=pending` and use the [G4 answer check](#one-real-answer-s2s3). A run that stops before S6 has no formal accuracy result.
 
-**Only EvalScope on the full served model decides accuracy.** Follow the [S6 script instructions](../assets/README.md#s6-evaluation) with the exact tool and data prepared by E0. Use `gpqa_diamond` (evaluation split `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading and primary metric `accuracy/mean`. No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
+**Only EvalScope on the full served model decides accuracy.** Follow the [S6 script instructions](measurement.md#s6-evaluation) with the exact tool and data prepared by E0. Use `gpqa_diamond` (evaluation split `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading and primary metric `accuracy/mean`. No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
 
 1. Lock the served model, quantization, topology, template and sampling. Use `eval_batch_size=16` and `max_tokens=65536` (an output cap, not a forced length). Default to `temperature=1.0`, `top_p=0.95` and omit `top_k`. Check `/server_info`, the served ID and room for the longest rendered prompt **plus** 65,536 output tokens. Confirm a real request reaches a final answer. Resolve insufficient context or silent clamping before evaluation.
 2. Run once on the full, uninstrumented service, separately from load tests. Require the correct model and dataset, 198 requested, successful and scored, no execution errors or truncation, and a finite native accuracy. Keep incorrect and unparseable completed answers in the native score. Never remove difficult questions. Check `execution_summary`, the primary metric, predictions and reviews, not shell success alone.
@@ -66,7 +66,7 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, request a
 
 ## Tuning checks (S3–S5)
 
-Use the [official AISBench examples](../assets/README.md#aisbench) with GSM8K, C32/N64 and request rate 0 by default. Freeze the JSONL and ordered prompt hashes. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k_details.jsonl`, timing data, server counter deltas, warmup and compile audit. Exclude profiled, compiling, incomplete, timed-out or mismatched runs. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
+Use the [official AISBench examples](measurement.md#aisbench) with GSM8K, C32/N64 and request rate 0 by default. Freeze the JSONL and ordered prompt hashes. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k_details.jsonl`, timing data, server counter deltas, warmup and compile audit. Exclude profiled, compiling, incomplete, timed-out or mismatched runs. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
 
 | Phase | Default workload | Eligibility | Maximize |
 | --- | --- | --- | --- |
