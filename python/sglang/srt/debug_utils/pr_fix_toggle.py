@@ -33,9 +33,26 @@ patches:
         replacement: |
           draft_probs_list.append(probs)
       - match: |
+          topk_index = distributed_argmax(
+              logits_output.next_token_logits, layout
+          )
           topk_p = torch.ones_like(topk_index, dtype=torch.float32)
           forward_batch.positions.add_(1)
         replacement: |
+          topk_index = distributed_argmax(
+              logits_output.next_token_logits, layout
+          )
+          topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+      - match: |
+          topk_index = torch.argmax(
+              logits_output.next_token_logits, dim=-1, keepdim=True
+          )
+          topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+          forward_batch.positions.add_(1)
+        replacement: |
+          topk_index = torch.argmax(
+              logits_output.next_token_logits, dim=-1, keepdim=True
+          )
           topk_p = torch.ones_like(topk_index, dtype=torch.float32)
       - match: |
           topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
