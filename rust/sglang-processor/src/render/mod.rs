@@ -206,15 +206,6 @@ impl PreparedChat {
 pub struct ValidatedChat(Value);
 
 impl ValidatedChat {
-    pub fn new(
-        body: Value,
-        defaults: &HashMap<String, Value>,
-        options: ChatPrepareOptions,
-    ) -> Result<Self, TemplateError> {
-        ChatFormatter::validate_chat_request(&body, Some(defaults), options)?;
-        Ok(Self(body))
-    }
-
     pub fn with_tools(
         body: Value,
         defaults: &HashMap<String, Value>,
@@ -592,9 +583,8 @@ impl ChatFormatter {
             )));
         };
         reject_input_ids_for_render(&request)?;
-        if let Some(messages) = request["messages"].as_array() {
-            self::models::validate_tools_only(&request, messages, false)?;
-        }
+        let messages = Self::validate_chat_fields(&request, Some(default_kwargs))?;
+        self::models::validate_tools_only(&request, messages, false)?;
         let mut media = Vec::new();
         let (prompt, prefix) = render_minimax_m3(
             formatter,
@@ -674,10 +664,11 @@ impl ChatFormatter {
         add_special_tokens: bool,
         options: ChatPrepareOptions,
     ) -> Result<PreparedChat, TemplateError> {
-        Self::validate_chat_request(request, Some(defaults), options)?;
-        self.validate_chat_format_mode(request, add_generation_prompt, false)?;
+        let request = Self::with_normalized_tokenize_effort(request)?;
+        Self::validate_chat_request(&request, Some(defaults), options)?;
+        self.validate_chat_format_mode(&request, add_generation_prompt, false)?;
         let mut prepared = self.render_chat_request(
-            request,
+            &request,
             defaults,
             ChatInput::Tokenize(add_generation_prompt),
             false,
@@ -694,8 +685,24 @@ impl ChatFormatter {
         add_generation_prompt: bool,
         options: ChatPrepareOptions,
     ) -> Result<(), TemplateError> {
-        Self::validate_chat_request(request, Some(defaults), options)?;
-        self.validate_chat_format_mode(request, add_generation_prompt, false)
+        let request = Self::with_normalized_tokenize_effort(request)?;
+        Self::validate_chat_request(&request, Some(defaults), options)?;
+        self.validate_chat_format_mode(&request, add_generation_prompt, true)
+    }
+
+    pub(super) fn with_normalized_tokenize_effort<'a>(
+        request: &'a Value,
+    ) -> Result<std::borrow::Cow<'a, Value>, TemplateError> {
+        if request
+            .get("reasoning_effort")
+            .is_some_and(Value::is_boolean)
+        {
+            let mut owned = request.clone();
+            Self::normalize_tokenize_effort(&mut owned)?;
+            Ok(std::borrow::Cow::Owned(owned))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(request))
+        }
     }
 
     fn validate_chat_request(
@@ -778,6 +785,10 @@ impl ChatFormatter {
         }
         if let Some(formatter) = formatter {
             formatter.validate_model_request(request)?;
+        } else if model_type.is_some_and(|t| {
+            t.eq_ignore_ascii_case("kimi_k3") || t.eq_ignore_ascii_case("kimi_k31")
+        }) {
+            models::validate_kimi_request(request).map_err(RenderError::Failed)?;
         }
         let hooks = formatter.map_or_else(
             || ModelReasoningHooks::from_model_type(model_type),
