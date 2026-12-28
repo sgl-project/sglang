@@ -37,13 +37,21 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.arrivals.append((body["messages"][0]["content"], arrival))
+        prompt = body["prompt"] if "prompt" in body else body["messages"][0]["content"]
+        self.server.arrivals.append((prompt, arrival))
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
         usage = {"completion_tokens": 1, "prompt_tokens": 1}
-        payload = json.dumps({"choices": [choice], "usage": usage}).encode()
+        reply = self.server.replies.get(prompt, {"choices": [choice], "usage": usage})
+        if body.get("stream"):
+            content_type = "text/event-stream"
+            payload = b"".join(f"data: {json.dumps(c)}\n\n".encode() for c in reply)
+            payload += b"data: [DONE]\n\n"
+        else:
+            content_type = "application/json"
+            payload = json.dumps(reply).encode()
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -64,6 +72,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ServerHandler)
         self.server.arrivals = []
+        self.server.replies = {}
         self.server.flushes = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -87,15 +96,17 @@ class _BenchmarkRunTestCase(CustomTestCase):
         return self._benchmark(rows, args)
 
     def _benchmark(self, rows, args):
+        backend = args.backend if args else "vllm-chat"
+        extra_body = args.extra_request_body if args else None
         base_url = f"http://127.0.0.1:{self.server.server_port}"
         return asyncio.run(
             benchmark(
-                api_url=base_url + "/v1/chat/completions",
+                api_url=base_url + traffic_requests.BACKEND_API_PATHS[backend],
                 base_url=base_url,
                 model_id="dummy-model",
                 tokenizer=_Tokenizer(),
                 input_requests=rows,
-                extra_request_body={},
+                extra_request_body=json.loads(extra_body) if extra_body else {},
                 args=args,
             )
         )
@@ -156,6 +167,76 @@ class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
         with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
             records = [json.loads(line) for line in f]
         self.assertEqual(records[-1]["steady_state"], steady_state)
+
+
+class TestServerTrafficSpecTokens(_BenchmarkRunTestCase):
+    def test_spec_details_follow_requests(self):
+        single = {"spec_verify_ct": 3, "spec_correct_drafts_histogram": [1, 2]}
+        multiple = [single, {"spec_verify_ct": 0}]
+        extension = {
+            "spec_tokens_details": single,
+            "cached_tokens_details": {"device": 1},
+        }
+        trailer = {"choices": [], "sglext": extension}
+        rows = [
+            DatasetRow("stream", 1, 1, extra_request_body={"stream": True}),
+            DatasetRow("missing", 1, 1),
+            DatasetRow("failed", 1, 1, extra_request_body={"stream": True}),
+            DatasetRow(
+                "off", 1, 1, extra_request_body={"return_spec_tokens_details": False}
+            ),
+            DatasetRow("multi", 1, 1, extra_request_body={"n": 2}),
+        ]
+        for backend in ("sglang-oai", "sglang-oai-chat"):
+            with self.subTest(backend=backend):
+                chat = backend == "sglang-oai-chat"
+                chunk = {"delta": {"content": "hi"}} if chat else {"text": "hi"}
+                choice = {"message": {"content": "hi"}} if chat else {"text": "hi"}
+                first = {"choices": [chunk]}
+                self.server.replies = {
+                    "stream": [
+                        first,
+                        trailer,
+                        {"choices": [], "usage": {"completion_tokens": 1}},
+                    ],
+                    "missing": {"choices": [choice]},
+                    "failed": [first, trailer, {"error": {"message": "failed"}}],
+                    "off": {"choices": [choice], "sglext": extension},
+                    "multi": {
+                        "choices": [dict(choice, index=i) for i in range(2)],
+                        "sglext": {"spec_tokens_details": multiple},
+                    },
+                }
+                result = self._run(
+                    rows,
+                    backend,
+                    output_details=True,
+                    cache_report=chat,
+                    extra_request_body='{"return_spec_tokens_details":true}',
+                )
+                self.assertEqual(result["completed"], 4, result["errors"])
+                self.assertIn("failed", result["errors"][2])
+                with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+                    saved = json.loads(f.readlines()[-1])
+                self.assertEqual(
+                    saved["spec_tokens_details"], [single, None, None, None, multiple]
+                )
+                if chat:
+                    self.assertEqual(saved["cached_tokens"][0], 1)
+                else:
+                    self.assertNotIn("cached_tokens", saved)
+
+    def test_spec_details_are_opt_in(self):
+        row = DatasetRow("p", 1, 1)
+        result = self._run([row], "sglang-oai-chat", output_details=True)
+        self.assertNotIn("spec_tokens_details", result)
+
+        row.extra_request_body["return_spec_tokens_details"] = True
+        result = self._run([row], "sglang-oai-chat")
+        self.assertEqual(result["spec_tokens_details"], [None])
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            for line in f:
+                self.assertNotIn("spec_tokens_details", json.loads(line))
 
 
 class TestServerAcceptLength(CustomTestCase):

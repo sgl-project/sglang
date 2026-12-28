@@ -409,6 +409,7 @@ async def benchmark(
     sampled_lora_names = args.sample_lora_names() if args.lora_name else None
     pbar = None if args.disable_tqdm else tqdm(total=pbar_total)
     benchmark_requests: List[DatasetRow] = []
+    spec_details_requested = False
     async for request in request_generator:
         benchmark_requests.append(request)
         lora_name = next(sampled_lora_names) if sampled_lora_names is not None else None
@@ -416,6 +417,8 @@ async def benchmark(
         # Merge global extra_request_body with per-request extras
         # Per-request parameters take precedence over global ones
         merged_extra_body = {**extra_request_body, **request.extra_request_body}
+        if merged_extra_body.get("return_spec_tokens_details"):
+            spec_details_requested = True
 
         request_func_input = RequestFuncInput(
             model=model_id,
@@ -600,6 +603,11 @@ async def benchmark(
         result_details["cached_tokens"] = [o.cached_tokens for o in outputs]
         result_details["cached_tokens_details"] = [
             o.cached_tokens_details for o in outputs
+        ]
+
+    if spec_details_requested and args.backend in ("sglang-oai", "sglang-oai-chat"):
+        result_details["spec_tokens_details"] = [
+            o.spec_tokens_details if o.success else None for o in outputs
         ]
 
     # Append results to a JSONL file

@@ -116,6 +116,7 @@ class RequestFuncOutput:
     # multi-turn replay is unchanged while fallback retokenization encodes
     # each segment independently.
     extra_generated_texts: List[str] = field(default_factory=list)
+    spec_tokens_details: Optional[Union[Dict[str, Any], List[Dict[str, Any]]]] = None
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
@@ -352,10 +353,14 @@ async def async_request_trt_llm(
         return output
 
 
-def _extract_cache_from_sglext(data, output):
-    """Extract cache hit details from sglext in OAI-compatible responses."""
-    sglext = data.get("sglext") or {}
-    details = sglext.get("cached_tokens_details")
+def _extract_sglext(sglext, output, args, payload):
+    """Record requested extensions, including those in a choices=[] chunk."""
+    if payload.get("return_spec_tokens_details"):
+        spec = sglext.get("spec_tokens_details")
+        if spec is not None:
+            output.spec_tokens_details = spec
+
+    details = sglext.get("cached_tokens_details") if args.cache_report else None
     if details:
         output.cached_tokens = (
             (details.get("device") or 0)
@@ -544,8 +549,8 @@ async def async_request_openai_completions(
                         data = json.loads(payload_bytes)
                         _record_server_prompt_len(data, output)
 
-                        if args.cache_report:
-                            _extract_cache_from_sglext(data, output)
+                        if sglext := data.get("sglext"):
+                            _extract_sglext(sglext, output, args, payload)
 
                         if data.get("error"):
                             raise RuntimeError(
@@ -769,8 +774,8 @@ async def async_request_openai_chat_completions(
                         output.spec_cap_lens_histogram = (
                             _meta_info.get("spec_cap_lens_histogram", []) or []
                         )
-                        if args.cache_report:
-                            _extract_cache_from_sglext(response_json, output)
+                        if sglext := response_json.get("sglext"):
+                            _extract_sglext(sglext, output, args, payload)
                     else:
                         # Streaming response
                         received_frame = False
@@ -805,8 +810,8 @@ async def async_request_openai_chat_completions(
                             output_len = usage_tracker.record(data, choices)
                             _record_server_prompt_len(data, output)
 
-                            if args.cache_report:
-                                _extract_cache_from_sglext(data, output)
+                            if sglext := data.get("sglext"):
+                                _extract_sglext(sglext, output, args, payload)
 
                             if not choices:
                                 continue
