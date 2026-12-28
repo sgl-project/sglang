@@ -135,6 +135,7 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
         batch = SimpleNamespace(input_ids=torch.zeros(4096, dtype=torch.int64))
         backend = SimpleNamespace(
             dsa_prefill_impl="triton",
+            _triton_kpool_tail_supported=True,
             dsa_shards_index_k=False,
             _kv_shard_pool=None,
             hisparse_coordinator=None,
@@ -164,6 +165,8 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
 
         self.assertTrue(refused(input_ids=torch.zeros(1023, dtype=torch.int64)))
         self.assertTrue(refused(dsa_prefill_impl="tilelang"))
+        # Models outside the GLM-5.3 K-pool shape never take the window.
+        self.assertTrue(refused(_triton_kpool_tail_supported=False))
         self.assertTrue(refused(dcp_gathered_prefill=True))
         self.assertTrue(refused(prefill_cp_sharded=True))
         self.assertTrue(refused(dsa_shards_index_k=True))

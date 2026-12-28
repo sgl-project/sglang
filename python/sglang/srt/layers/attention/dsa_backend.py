@@ -1704,8 +1704,9 @@ class DeepseekSparseAttnBackend(
         page table, so its extremes bound them. gfx950's Triton prefill kernel
         uses the bounds to read a KV pool above 2 GiB through a window below it
         (SGLANG_ROCM_SPARSE_MLA_KV_WINDOW). One host sync per forward, so only
-        the batches that kernel takes ask: long gfx950 prefill (the caller checks
-        the device and the mode) off a CUDA graph that reads the pool's own rows.
+        the batches that kernel takes ask: long gfx950 prefill of the GLM-5.3 K-pool
+        shape (the caller checks the device and the mode) off a CUDA graph that
+        reads the pool's own rows.
         None leaves the kernel on the whole pool.
         """
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
@@ -1716,6 +1717,7 @@ class DeepseekSparseAttnBackend(
         if not (
             envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW.get()
             and self.dsa_prefill_impl == "triton"
+            and self._triton_kpool_tail_supported
             and forward_batch.input_ids.shape[0] >= GLM53_KV_WINDOW_MIN_ROWS
             and not metadata.dcp_gathered_prefill
             and not metadata.prefill_cp_sharded
