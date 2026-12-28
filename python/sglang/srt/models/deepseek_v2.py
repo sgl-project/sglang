@@ -2074,10 +2074,6 @@ class DeepseekV2MoE(nn.Module):
             topk_output=topk_output,
         )
 
-        # Idle ranks must still participate in the expert collective above.
-        if hidden_states.shape[0] == 0:
-            return final_hidden_states
-
         if shared_event is not None:
             torch.cuda.current_stream().wait_event(shared_event)
 
