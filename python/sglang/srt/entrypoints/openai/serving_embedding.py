@@ -300,7 +300,7 @@ class OpenAIServingEmbedding(OpenAIServingBase):
 
         return EmbeddingResponse(
             data=embedding_objects,
-            model=self.tokenizer_manager.model_path,
+            model=self.tokenizer_manager.served_model_name,
             usage=UsageInfo(
                 prompt_tokens=prompt_tokens,
                 total_tokens=prompt_tokens,
