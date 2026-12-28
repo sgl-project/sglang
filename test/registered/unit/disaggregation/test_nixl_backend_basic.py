@@ -926,6 +926,79 @@ class TestNixlTransferWorker(CustomTestCase):
                 self.assertEqual(ready, [28] if failed == "stage" else [27, 28])
                 self.assertIs(buffers[1], spare if failed == "stage" else original)
 
+    def test_staging_fanout_defer_skips_completed_peer(self):
+        room = 28
+        peers = [
+            self._worker_peer(
+                f"agent{i}",
+                staging=0x8000 + i * 0x1000,
+                attn_tp_size=2,
+                tp_rank=i,
+                staging_total_size=0x1000,
+            )
+            for i in range(2)
+        ]
+        mgr = self._make_manager(room, peers[0])
+        mgr._peers = {peer.agent_name: peer for peer in peers}
+        mgr.transfer_infos[room] = {
+            peer: _transfer_info(
+                room,
+                peer.agent_name,
+                port=5555 + i,
+                kv_index=100 + i,
+                required=2,
+            )
+            for i, peer in enumerate(peers)
+        }
+        mgr.enable_staging = True
+        mgr._staging_ctx = PrefillStagingContext(
+            buffers=[SimpleNamespace(nixl_poisoned=False)]
+        )
+        ready_calls = defaultdict(int)
+
+        def ready(req, page_start, num_pages, session_id):
+            ready_calls[session_id] += 1
+            ready = not (session_id == "agent1" and ready_calls[session_id] == 1)
+            return ready, 0, 0, 0, 0
+
+        strategy = SimpleNamespace(
+            staging_buffer=mgr._staging_ctx.buffers[0],
+            check_ready=MagicMock(side_effect=ready),
+        )
+        mgr._try_create_staging_strategy = MagicMock(return_value=strategy)
+        mgr.transport.status = MagicMock(return_value="DONE")
+        mgr.send_kvcache_staged = MagicMock()
+        mgr.send_aux = MagicMock()
+        mgr._deferred_ack_targets = {}
+        mgr._deferred_ack_poisoned_rooms = set()
+        mgr.send_chunk_ready = MagicMock()
+        chunk = self._make_chunk(room, [1], is_last_chunk=True)
+        self._run_staging_worker(mgr, [chunk])
+
+        self.assertEqual(
+            [
+                call.args[0].agent_name
+                for call in mgr.send_kvcache_staged.call_args_list
+            ],
+            ["agent0", "agent1"],
+        )
+        self.assertEqual(mgr.send_chunk_ready.call_count, 2)
+        self.assertEqual(mgr.send_aux.call_count, 2)
+        self.assertEqual(mgr.request_status[room], KVPoll.Success)
+
+    def test_non_staging_chunk_does_not_allocate_completed_peers(self):
+        room = 29
+        mgr = self._make_manager(room)
+        mgr.send_kvcache = MagicMock(return_value=["kv"])
+        mgr.send_aux = MagicMock(return_value=["aux"])
+        mgr._cp_slice_pack_buffers = []
+        chunk = self._make_chunk(room, [1], is_last_chunk=True)
+
+        self._run_worker_once(mgr, chunk)
+
+        self.assertIsNone(chunk.completed_peers)
+        self.assertEqual(mgr.send_kvcache.call_count, 1)
+
     def test_early_send_wait_event_is_synchronized_before_the_staging_gather(self):
         """With staging on, the wait precedes the staging strategy build.
 

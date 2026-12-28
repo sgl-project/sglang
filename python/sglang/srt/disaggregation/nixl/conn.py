@@ -1548,10 +1548,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 dcp_reqs = []
 
                 staging_deferred = False
+                # Peers that completed on this pass are recorded only if the
+                # chunk actually defers, so a non-staging chunk allocates nothing.
+                staging_tracks_peers = (
+                    self.enable_staging and staging_strategy is not None
+                )
+                sent_peer_ids = [] if staging_tracks_peers else None
 
                 for peer, req in list(room_transfer_infos.items()):
                     assert room == req.room
                     if req.is_dummy:
+                        continue
+                    peer_id = req.agent_name
+                    if (
+                        kv_chunk.completed_peers is not None
+                        and peer_id in kv_chunk.completed_peers
+                    ):
                         continue
 
                     self.validate_aux_buffers_by_count(
@@ -1560,6 +1572,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if peer.layout_rejection:
                         raise ValueError(peer.layout_rejection)
                     decode_tp_size = peer.layout.attn_tp_size
+                    dcp_pending = False
                     if self.kv_shard_state_peer_only:
                         # Every prefill rank checks, not only the state peer:
                         # a decode that cannot pair would otherwise finish
@@ -1610,9 +1623,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 staging_strategy, kv_chunk, req, peer
                             )
                             if staging_deferred:
+                                if sent_peer_ids:
+                                    if kv_chunk.completed_peers is None:
+                                        kv_chunk.completed_peers = set(sent_peer_ids)
+                                    else:
+                                        kv_chunk.completed_peers.update(sent_peer_ids)
                                 break
                         elif is_dcp_transfer:
                             dcp_reqs.append((peer, req))
+                            dcp_pending = True
                         elif (
                             self.is_mla_backend
                             or self.is_hybrid_mla_backend
@@ -1668,6 +1687,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             peer.layout.tp_rank
                         ):
                             # KV pages only; the peer sends state and aux.
+                            if not dcp_pending and sent_peer_ids is not None:
+                                sent_peer_ids.append(peer_id)
                             continue
                         if kv_chunk.state_indices:
                             self.maybe_send_extra(
@@ -1687,6 +1708,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 kv_chunk.prefill_aux_index,
                                 req.dst_aux_index,
                             )
+
+                    if not dcp_pending and sent_peer_ids is not None:
+                        sent_peer_ids.append(peer_id)
 
                 if dcp_reqs and not staging_deferred:
                     self._send_kvcache_dcp_windows(kv_chunk, dcp_reqs, worker_index)

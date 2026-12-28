@@ -3704,8 +3704,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
+                # Peers that completed on this pass are recorded only if the
+                # chunk actually defers, so a non-staging chunk allocates nothing.
+                staging_tracks_peers = (
+                    self.enable_staging and staging_strategy is not None
+                )
+                sent_peer_ids = [] if staging_tracks_peers else None
+                sent_peer_polls = (
+                    {} if staging_tracks_peers and kv_chunk.is_last_chunk else None
+                )
                 for peer, req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
+                    peer_id = req.mooncake_session_id
+                    if (
+                        not req.is_dummy
+                        and kv_chunk.completed_peers is not None
+                        and peer_id in kv_chunk.completed_peers
+                    ):
+                        continue
                     if not req.is_dummy:
                         # Early exit if the request has failed
                         with self.session_lock:
@@ -3865,7 +3881,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             )
                             if deferred:
                                 staging_deferred = True
-                                # Chunk re-enqueued; stop processing remaining reqs for this chunk
+                                # Chunk re-enqueued; remember the peers already
+                                # sent so the retry skips them.
+                                if sent_peer_ids:
+                                    if kv_chunk.completed_peers is None:
+                                        kv_chunk.completed_peers = set(sent_peer_ids)
+                                    else:
+                                        kv_chunk.completed_peers.update(sent_peer_ids)
+                                if sent_peer_polls:
+                                    if kv_chunk.peer_polls is None:
+                                        kv_chunk.peer_polls = dict(sent_peer_polls)
+                                    else:
+                                        kv_chunk.peer_polls.update(sent_peer_polls)
                                 break
                         else:
                             ret = self.send_kvcache_slice(
@@ -3955,22 +3982,49 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 # The aux write targets decode's metadata
                                 # slot, which the deferred release also frees.
                                 self._poison_unsettled_send(req.room)
-                            polls.append(True if ret == 0 else False)
-                            dst_ranks_infos.append((req.endpoint, req.dst_port))
-
-                            # Only sync status when all the dst ranks have received the kvcache
-                            if len(polls) == req.required_dst_info_num:
-                                status = KVPoll.Success if all(polls) else KVPoll.Failed
-                                self.conclude_transfer(
-                                    bootstrap_room=req.room,
-                                    status=status,
-                                    targets=dst_ranks_infos,
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
                                     failure_reason=(
-                                        None
-                                        if status == KVPoll.Success
-                                        else f"Failed to send aux data of {req.room}"
+                                        "Failed to send aux data of "
+                                        f"{kv_chunk.room} to "
+                                        f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
                                     ),
                                 )
+                                break
+                            target = (req.endpoint, req.dst_port)
+                            if sent_peer_polls is not None:
+                                sent_peer_polls[peer_id] = (True, target)
+                                peer_polls = list(
+                                    (kv_chunk.peer_polls or {}).values()
+                                ) + list(sent_peer_polls.values())
+                                # Only sync status when all the dst ranks have
+                                # received the kvcache.
+                                if len(peer_polls) == req.required_dst_info_num:
+                                    self.conclude_transfer(
+                                        bootstrap_room=req.room,
+                                        status=KVPoll.Success,
+                                        targets=[t for _, t in peer_polls],
+                                        failure_reason=None,
+                                    )
+                            else:
+                                polls.append(True)
+                                dst_ranks_infos.append(target)
+
+                                # Only sync status when all the dst ranks have received the kvcache
+                                if len(polls) == req.required_dst_info_num:
+                                    status = (
+                                        KVPoll.Success if all(polls) else KVPoll.Failed
+                                    )
+                                    self.conclude_transfer(
+                                        bootstrap_room=req.room,
+                                        status=status,
+                                        targets=dst_ranks_infos,
+                                        failure_reason=(
+                                            None
+                                            if status == KVPoll.Success
+                                            else f"Failed to send aux data of {req.room}"
+                                        ),
+                                    )
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint
@@ -3983,6 +4037,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND_SESSION,
                             start_ts,
                         )
+
+                    if sent_peer_ids is not None and not req.is_dummy:
+                        sent_peer_ids.append(peer_id)
 
                 if self.enable_trace:
                     kv_chunk.trace_ctx.trace_slice_end(
