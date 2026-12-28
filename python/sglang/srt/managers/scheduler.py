@@ -5198,7 +5198,9 @@ class Scheduler(
             return False
         return True
 
-    def _abort_unavailable(self, req: Req, *, message: str) -> None:
+    def _abort_unavailable(
+        self, req: Req, *, message: str, defer_release: bool = False
+    ) -> None:
         self.request_retirer.abort(
             req,
             reason=FINISH_ABORT(message, HTTPStatus.SERVICE_UNAVAILABLE),
@@ -5207,6 +5209,7 @@ class Scheduler(
                 "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
                 "message": message,
             },
+            defer_release=defer_release,
         )
         req.time_stats.trace_ctx.abort(abort_info={"reason": message})
 
@@ -5486,11 +5489,14 @@ class Scheduler(
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.clear_requested_finish()
+        defer_source_release = False
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.release_prefill_sender(req, abort_sender=True)
+            defer_source_release = self.release_prefill_sender(req, abort_sender=True)
         # A client abort leaves the message to the tokenizer.
         self.request_retirer.abort(
-            req, finished_reason=sent_reason and reason.to_json()
+            req,
+            finished_reason=sent_reason and reason.to_json(),
+            defer_release=defer_source_release,
         )
 
         self._pending_chunked_abort_req = None
@@ -6290,9 +6296,12 @@ class Scheduler(
                     break
 
         for req in unschedulable:
+            defer_source_release = False
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # As a queued abort: the sender goes before the KV it reads.
-                self.release_prefill_sender(req, abort_sender=True)
+                defer_source_release = self.release_prefill_sender(
+                    req, abort_sender=True
+                )
             self._abort_unavailable(
                 req,
                 message=(
@@ -6300,12 +6309,15 @@ class Scheduler(
                     "pool only once memory held elsewhere is freed, and "
                     "nothing that holds memory will free it."
                 ),
+                defer_release=defer_source_release,
             )
 
         if uncovered_released_mm is not None:
             for req in uncovered_released_mm:
-                if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                    self.release_prefill_sender(req, abort_sender=True)
+                defer_source_release = (
+                    self.disaggregation_mode == DisaggregationMode.PREFILL
+                    and self.release_prefill_sender(req, abort_sender=True)
+                )
                 self._abort_unavailable(
                     req,
                     message=(
@@ -6313,6 +6325,7 @@ class Scheduler(
                         "prefix no longer covers historical media whose features "
                         "were released."
                     ),
+                    defer_release=defer_source_release,
                 )
 
     def _compatible_prefill_candidate(
@@ -7599,10 +7612,14 @@ class Scheduler(
             # The acknowledgement is the probe's final output.
             record_send(probe, "health_check")
             # Released as _abort_waiting does, without an abort to the tokenizer.
-            if is_prefill:
-                self.release_prefill_sender(probe, abort_sender=True)
+            defer_source_release = is_prefill and self.release_prefill_sender(
+                probe, abort_sender=True
+            )
             probe.finish_outside_step(FINISH_ABORT())
-            self.request_retirer.release(probe, checkpoint=False)
+            if defer_source_release:
+                probe._deferred_abort_output_sent = True
+            else:
+                self.request_retirer.release(probe, checkpoint=False)
 
     def maybe_send_health_check_signal(self):
         if self.return_health_check_ipcs:
@@ -8244,14 +8261,20 @@ class Scheduler(
         is_decode = self.disaggregation_mode == DisaggregationMode.DECODE
         is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
         for req in [r for r in self.waiting_queue if recv_req.matches(r.rid)]:
+            defer_source_release = False
             if is_prefill:
                 # A PD prefill request may hold KV its sender still reads; abort
                 # the sender before that KV is freed.
-                self.release_prefill_sender(req, abort_sender=True)
+                defer_source_release = self.release_prefill_sender(
+                    req, abort_sender=True
+                )
             # Without the initiator's reason the tokenizer falls back to a
             # generic abort message.
             self.request_retirer.abort(
-                req, finished_reason=recv_req.finished_reason, checkpoint=is_decode
+                req,
+                finished_reason=recv_req.finished_reason,
+                checkpoint=is_decode,
+                defer_release=defer_source_release,
             )
             logger.debug(f"Abort queued request. {req.rid=}")
 

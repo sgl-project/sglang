@@ -18,3 +18,4 @@ class MooncakePeer(Peer, frozen=True, eq=False):
     has_elided_kv: bool
     # Registration cleared the state strides; skip the per-transfer check.
     state_strides_validated: bool
+    kvserve: dict | None = None

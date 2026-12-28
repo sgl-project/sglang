@@ -46,6 +46,7 @@ class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
     keys: BufferKeys
     desc: MooncakeBufferDesc
     layout: PeerLayout
+    kvserve: Optional[dict] = None
 
     @property
     def addr(self) -> Tuple[str, int]:
