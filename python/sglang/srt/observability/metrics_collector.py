@@ -1050,6 +1050,19 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["category", "forward_overlap"],
         )
+        self.engine_breakdown_seconds_total = Counter(
+            name="sglang:engine_breakdown_seconds_total",
+            documentation=(
+                "Total PD prefill engine wall time by exclusive category: forward"
+                " (timed device forwards), idle (the scheduler idle latch),"
+                " resume_from_idle (prefill work waits, no forward in flight),"
+                " wrapup_before_idle (no prefill work waits, no forward in flight,"
+                " not idle) and other (a forward in flight outside its device time);"
+                " the categories add up to settled wall time. Attention TP and CP rank"
+                " 0 of each attention-DP shard of a non-PP PD prefill engine reports it."
+            ),
+            labelnames=list(labels.keys()) + ["category"],
+        )
         self.scheduler_idle_seconds_total.labels(**labels)
         self.scheduler_process_cpu_seconds_total.labels(**labels)
         for category in SCHEDULER_STAGE_CATEGORIES:
@@ -1581,6 +1594,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
     ) -> None:
         self.scheduler_stage_seconds_total.labels(
             **self.labels, category=stage, forward_overlap=forward_overlap
+        ).inc(seconds)
+
+    def increment_engine_breakdown_seconds(self, category: str, seconds: float) -> None:
+        self.engine_breakdown_seconds_total.labels(
+            **self.labels, category=category
         ).inc(seconds)
 
     def increment_estimated_perf(

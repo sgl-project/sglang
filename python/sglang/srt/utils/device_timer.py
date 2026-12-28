@@ -1,3 +1,4 @@
+import time
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -26,11 +27,21 @@ class TimingObserver(Protocol):
 
 
 class DeviceTimer:
-    def __init__(self, reporter: Optional[Callable] = None):
+    def __init__(
+        self,
+        reporter: Optional[Callable] = None,
+        interval_listener: Optional[Callable] = None,
+    ):
         self._intervals: Deque[_TimingInterval] = deque()
         self._reporters: List[Callable] = [] if reporter is None else [reporter]
+        # Receives each completed interval with its elapsed seconds.
+        self._interval_listener = interval_listener
         self._in_wrap = False
         self._observer: Optional[TimingObserver] = None
+
+    def oldest_pending_record_ns(self) -> Optional[int]:
+        """Host time the oldest unreported interval was recorded, if one is pending."""
+        return self._intervals[0].record_ns if self._intervals else None
 
     @contextmanager
     def capture(self, observer: TimingObserver):
@@ -78,10 +89,12 @@ class DeviceTimer:
                 break
 
             self._intervals.popleft()
-            if self._reporters:
+            if self._reporters or self._interval_listener is not None:
                 elapsed = interval.elapsed_time() / 1000.0
                 for reporter in self._reporters:
                     reporter(t=elapsed, **interval.metadata)
+                if self._interval_listener is not None:
+                    self._interval_listener(interval, elapsed)
             if interval.observer is not None:
                 # Observers can retain intervals; break the back-reference first.
                 observer, interval.observer = interval.observer, None
@@ -95,6 +108,8 @@ class _TimingInterval:
     metadata: Optional[Dict] = None
     observer: Optional[TimingObserver] = None
     stream: Optional[torch.Stream] = None
+    # Host monotonic time just before the start event was recorded.
+    record_ns: int = 0
     _started: bool = False
     _completed: bool = False
 
@@ -117,8 +132,11 @@ class _TimingInterval:
         device_module = torch.get_device_module()
         stream = device_module.current_stream() if track_stream else None
         start_event = device_module.Event(enable_timing=True)
+        record_ns = time.monotonic_ns()
         start_event.record()
-        return _TimingInterval(start_event=start_event, stream=stream)
+        return _TimingInterval(
+            start_event=start_event, stream=stream, record_ns=record_ns
+        )
 
     def end(self, metadata: Dict):
         device_module = torch.get_device_module()

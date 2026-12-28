@@ -464,6 +464,7 @@ from sglang.srt.multimodal.transport.receive_budget import (
     ReceiveFeatureBudget,
     resolve_receive_feature_gpu_budget_bytes,
 )
+from sglang.srt.observability.engine_breakdown import BREAKDOWN_OTHER
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
@@ -817,6 +818,7 @@ class Scheduler(
 
         self.init_metrics_reporter()
         self.scheduler_stage_metrics = self.metrics_reporter.scheduler_stage_metrics
+        self.engine_breakdown = self.metrics_reporter.engine_breakdown
 
         # The Rust frontend snapshots local KV-event discovery metadata while it
         # builds its typed server info, so the publisher must exist before the
@@ -2858,6 +2860,9 @@ class Scheduler(
         self._last_dispatched_req_ids = set() if track_held_pp_relay else None
         try:
             self.process_input_requests(recv_reqs)
+            if recv_reqs and self.engine_breakdown is not None:
+                # The received work's category holds from the start of its receive.
+                self._mark_engine_breakdown(recv_start_ns)
             if track_held_pp_relay:
                 return self._prepare_held_pp_relay_requests(
                     received_reqs, self._last_dispatched_req_ids
@@ -6630,7 +6635,13 @@ class Scheduler(
         """The bookkeeping of every step launch, before its forward is issued.
         Returns the unified pool's launch record, which the step's result
         carries to `_on_step_processed`."""
-        self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
+        now_ns = time.monotonic_ns()
+        self.metrics_reporter.record_scheduler_active(now_ns)
+        if self.engine_breakdown is not None:
+            # The forward is in flight until its result is processed (marked no later than now).
+            self.engine_breakdown.mark(
+                BREAKDOWN_OTHER, min(now_ns, time.monotonic_ns())
+            )
         self.forward_ct += 1
         if self.gc_controller is not None:
             self.gc_controller.on_batch(self.forward_ct)
@@ -6693,6 +6704,8 @@ class Scheduler(
         )
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
+        if self.engine_breakdown is not None:
+            self._mark_engine_breakdown()
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose step in flight commits their last output by length."""
@@ -7783,6 +7796,13 @@ class Scheduler(
         # Paused loops skip on_idle; publish here so a pause-time flush_cache
         # (weight update) reaches KV-event routers before resume.
         self.kv_events_publisher.publish_kv_events()
+
+    def reports_engine_breakdown(self) -> bool:
+        """Whether this scheduler's loop drives the engine breakdown: a PD prefill loop that launches every forward through run_batch and keeps its role."""
+        return (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and not get_disagg().enable_pd_role_switch
+        )
 
     def _pending_results(self, ignore_idle_batches: bool) -> int:
         """Results still to process, optionally excluding request-free batches."""

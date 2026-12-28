@@ -119,6 +119,12 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.observability.engine_breakdown import (
+    BREAKDOWN_OTHER,
+    BREAKDOWN_RESUME,
+    BREAKDOWN_WRAPUP,
+    EngineBreakdownClock,
+)
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
@@ -1159,6 +1165,9 @@ class SchedulerDisaggregationPrefillMixin:
     Mixin for Scheduler to handle disaggregation prefill
     """
 
+    # The engine breakdown clock on the rank that reports it; None elsewhere.
+    engine_breakdown: Optional[EngineBreakdownClock] = None
+
     # Rids whose last KV chunk this stage sent when its forward ended
     # (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND); the PP prefill loop sets a real set.
     disagg_prefill_early_sent_rids: frozenset = frozenset()
@@ -1470,6 +1479,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_transfer_queue()
+            self._mark_engine_breakdown()
 
             # Update last_batch
             self.last_batch = batch
@@ -1545,6 +1555,27 @@ class SchedulerDisaggregationPrefillMixin:
             # No collective parks this thread at shard size 1. A bounded sleep lets
             # bootstrap, transfer and cache workers reacquire the GIL.
             time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
+
+    def _mark_engine_breakdown(self: Scheduler, at_ns: Optional[int] = None) -> None:
+        """Mark the engine breakdown category of the scheduler's state: a forward in flight, then prefill work waiting, else wrapup."""
+        clock = self.engine_breakdown
+        if clock is None:
+            return
+        if self.inflight_steps:
+            category = BREAKDOWN_OTHER
+        else:
+            bootstrap_queue = self.disagg_prefill_bootstrap_queue
+            waiting = (
+                bootstrap_queue.queue
+                or bootstrap_queue.room_waiters
+                or self.waiting_queue
+                or self.chunked_reqs
+                or self.grammar_manager.grammar_queue
+            )
+            category = BREAKDOWN_RESUME if waiting else BREAKDOWN_WRAPUP
+        now_ns = time.monotonic_ns()
+        # A back-dated mark stays at or before now, which a clock reset can move back.
+        clock.mark(category, now_ns if at_ns is None else min(at_ns, now_ns))
 
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
@@ -1702,6 +1733,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_transfer_queue()
+            self._mark_engine_breakdown()
 
             if war_barrier_pending:
                 self._apply_war_barrier()
