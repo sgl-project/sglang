@@ -435,6 +435,9 @@ def gemm_nt_f8f8bf16(
 
 
 def use_rowwise_torch_scaled_mm():
+    if _is_gfx1250_supported:
+        # hipBLASLt has no rowwise-scaled FP8 GEMM there; drop once it does.
+        return False
     if _is_hip:
         # The condition to determine if it is on a platform that supports
         # torch._scaled_mm rowwise feature.

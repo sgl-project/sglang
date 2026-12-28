@@ -35,7 +35,7 @@ from sglang.srt.layers.quantization.utils import (
     swap_w13_to_w31,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_sail, is_xpu
+from sglang.srt.utils import is_gfx1250_supported, is_sail, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
@@ -49,7 +49,8 @@ __all__ = ["CompressedTensorsW8A8Fp8MoE"]
 
 _is_xpu = is_xpu()
 _is_sail = is_sail()
-_use_aiter = use_aiter()
+# aiter has no FP8 MoE kernel on gfx1250
+_use_aiter = use_aiter() and not is_gfx1250_supported()
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
