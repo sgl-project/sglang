@@ -856,18 +856,25 @@ class Sampler(nn.Module):
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
         if SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars:
-            # Off by default to save an all-reduce; correct only while the last all-reduce,
+            # Off by default to save a broadcast; correct only while the last all-reduce,
             # the lm_head matmul and every sampling kernel agree across ranks (the top-p /
             # top-k renorm kernels run deterministically whenever tp_size > 1, see
             # sampling_renorm.py). Enable this when TP ranks still desynchronize. Grammar
             # always syncs: xgrammar makes it likely.
 
-            # A 1-rank all-reduce is the identity, but its first call lazily creates
+            # A 1-rank broadcast is the identity, but its first call lazily creates
             # the communicator, which stalls the first grammar batch after startup.
             if dist.get_world_size(self.tp_sync_group) > 1:
-                torch.distributed.all_reduce(
+                src = (
+                    0
+                    if self.tp_sync_group is None
+                    else dist.get_global_rank(self.tp_sync_group, 0)
+                )
+                # Broadcast rank 0 instead of MIN-reducing to avoid biasing
+                # non-greedy draws toward lower token IDs.
+                dist.broadcast(
                     batch_next_token_ids,
-                    op=dist.ReduceOp.MIN,
+                    src=src,
                     group=self.tp_sync_group,
                 )
 
