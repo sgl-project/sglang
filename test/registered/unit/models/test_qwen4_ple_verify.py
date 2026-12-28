@@ -1,21 +1,32 @@
-"""Qwen4 PLE verify padding must not overwrite live request state."""
+"""Qwen4 PLE verify padding must not overwrite live request state, and a
+BF16/FP16 PLE table must not keep a leftover FP8 weight_scale after load."""
 
+import logging
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from torch import nn
 
+from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models import qwen4_exp
+from sglang.srt.models import qwen3_vl, qwen4_exp
+from sglang.srt.models.qwen4_exp import (
+    Qwen4ExpForConditionalGeneration,
+    Qwen4ExpNGramEmbedding,
+)
+from sglang.srt.runtime_context import get_parallel, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 class TestQwen4QSAIdle(CustomTestCase):
@@ -246,6 +257,184 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                     untouched = [1, 2, 3, 5] if pp_spec else [3, 4, 5, 6]
                     self.assertTrue(scratch[untouched].eq(-99).all())
                     torch.testing.assert_close(case.ngram.context, before)
+
+
+_STALE_FP8_PLE_SCALE = 0.005126953125
+_PLE_PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+
+
+class _PleTextModel(nn.Module):
+    """Language-model stand-in that still owns a real Qwen4 PLE n-gram table."""
+
+    last_hc_hidden_states = None
+    start_layer = 0
+    end_layer = 2
+
+    def __init__(self, config, quant_config=None, prefix=""):
+        super().__init__()
+        self.config = config
+        ple_layer = nn.Module()
+        ple_layer.ple_embedding = Qwen4ExpNGramEmbedding(
+            config,
+            config.ple_embed_dim,
+            ple_layer_index=0,
+            prefix="model.layers.1.ple.ple_embedding",
+        )
+        layer1 = nn.Module()
+        layer1.ple = ple_layer
+        self.layers = nn.ModuleList([nn.Module(), layer1])
+
+
+class _LogitsProcessorStub:
+    def __init__(self, *args, **kwargs):
+        pass
+
+
+class TestQwen4ExpStalePleWeightScale(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", device="cpu", tp_size=1), role="test")
+        get_parallel().override_permanently(
+            pp_group=SimpleNamespace(
+                is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
+            )
+        )
+        self.enterContext(
+            patch.object(qwen3_vl, "ParallelLMHead", return_value=nn.Identity())
+        )
+        self.enterContext(
+            patch.object(qwen3_vl, "LogitsProcessor", _LogitsProcessorStub)
+        )
+
+    def _build_model(self, dtype: torch.dtype) -> Qwen4ExpForConditionalGeneration:
+        text_kwargs = dict(
+            vocab_size=64,
+            hidden_size=8,
+            hc_count=2,
+            ple_embed_dim=8,
+            ngram_size=3,
+            heads_per_ngram=2,
+            ngram_vocab_size_base=16,
+            eos_token_id=1,
+            num_hidden_layers=2,
+            split_ngram_parts=1,
+        )
+        if dtype == torch.float8_e4m3fn:
+            text_kwargs["ple_embedding_dtype"] = "float8_e4m3fn"
+        config = SimpleNamespace(
+            architectures=None,
+            language_model_only=True,
+            tie_word_embeddings=False,
+            vision_config=SimpleNamespace(deepstack_visual_indexes=[]),
+            text_config=Qwen4ExpTextConfig(**text_kwargs),
+        )
+        model = Qwen4ExpForConditionalGeneration(
+            config, language_model_cls=_PleTextModel
+        )
+        embedding = self._embedding(model)
+        if dtype == torch.float16:
+            embedding.weight = nn.Parameter(
+                embedding.weight.data.to(torch.float16), requires_grad=False
+            )
+        self.assertEqual(embedding.weight.dtype, dtype)
+        return model
+
+    @staticmethod
+    def _embedding(model):
+        return model.model.layers[1].ple.ple_embedding.ngram_embedding
+
+    def _load_ple_shards(self, model, dtype, scale, *, scale_first: bool):
+        embedding = self._embedding(model)
+        if dtype == torch.float8_e4m3fn:
+            weight = torch.zeros(embedding.weight.shape, dtype=torch.bfloat16).to(dtype)
+        else:
+            weight = torch.zeros(embedding.weight.shape, dtype=dtype)
+        scale_item = (
+            f"{_PLE_PREFIX}.weight_scale",
+            torch.tensor([scale], dtype=torch.float32),
+        )
+        weight_item = (f"{_PLE_PREFIX}.shard_0.weight", weight)
+        weights = (
+            [scale_item, weight_item] if scale_first else [weight_item, scale_item]
+        )
+        return model.load_weights(weights)
+
+    @contextmanager
+    def _capture_warnings(self):
+        records = []
+
+        class _Handler(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = _Handler(level=logging.WARNING)
+        qwen4_exp.logger.addHandler(handler)
+        try:
+            yield records
+        finally:
+            qwen4_exp.logger.removeHandler(handler)
+
+    def test_bf16_and_fp16_stale_fp8_scale_reset_to_one_with_warning(self):
+        # Issue #57838: leftover FP8 scale ~0.005127 silently attenuates
+        # BF16/FP16 lookups by ~1/195x unless load_weights resets it to 1.0.
+        for dtype in (torch.bfloat16, torch.float16):
+            for scale_first in (True, False):
+                with self.subTest(dtype=dtype, scale_first=scale_first):
+                    model = self._build_model(dtype)
+                    embedding = self._embedding(model)
+                    with self._capture_warnings() as records:
+                        self._load_ple_shards(
+                            model,
+                            dtype,
+                            _STALE_FP8_PLE_SCALE,
+                            scale_first=scale_first,
+                        )
+                    loaded_scale = float(embedding.weight_scale.detach().float())
+                    self.assertEqual(
+                        loaded_scale,
+                        1.0,
+                        msg=(
+                            f"{dtype} PLE weight_scale stayed {loaded_scale} "
+                            f"after load_weights; expected 1.0"
+                        ),
+                    )
+                    warning_text = [
+                        record.getMessage()
+                        for record in records
+                        if record.levelno >= logging.WARNING
+                    ]
+                    self.assertTrue(
+                        any("weight_scale" in message for message in warning_text),
+                        msg=warning_text,
+                    )
+
+    def test_fp8_table_keeps_valid_weight_scale_without_warning(self):
+        for scale_first in (True, False):
+            with self.subTest(scale_first=scale_first):
+                model = self._build_model(torch.float8_e4m3fn)
+                embedding = self._embedding(model)
+                with self.assertNoLogs(qwen4_exp.logger, level="WARNING"):
+                    self._load_ple_shards(
+                        model,
+                        torch.float8_e4m3fn,
+                        _STALE_FP8_PLE_SCALE,
+                        scale_first=scale_first,
+                    )
+                expected = torch.tensor([_STALE_FP8_PLE_SCALE], dtype=torch.bfloat16)
+                torch.testing.assert_close(embedding.weight_scale, expected)
+
+    def test_bf16_unit_weight_scale_is_unchanged_without_warning(self):
+        for scale_first in (True, False):
+            with self.subTest(scale_first=scale_first):
+                model = self._build_model(torch.bfloat16)
+                embedding = self._embedding(model)
+                with self.assertNoLogs(qwen4_exp.logger, level="WARNING"):
+                    self._load_ple_shards(
+                        model, torch.bfloat16, 1.0, scale_first=scale_first
+                    )
+                self.assertTrue(torch.all(embedding.weight_scale == 1.0))
 
 
 if __name__ == "__main__":

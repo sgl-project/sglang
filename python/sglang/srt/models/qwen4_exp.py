@@ -2712,6 +2712,38 @@ def _expert_mapping_matcher(expert_params_mapping):
     return match
 
 
+def _reset_stale_ple_weight_scale(ngram_embedding: nn.Module) -> None:
+    """Drop a leftover FP8 scale on a BF16/FP16 PLE table.
+
+    Shard loading can replace an FP8 PLE table with BF16/FP16 weights after
+    `weight_scale` has already been copied. Runtime lookups always multiply by
+    that buffer, so a stale FP8 scale (~0.005127) silently attenuates every
+    BF16/FP16 embedding by ~1/195x.
+    """
+    weight = getattr(ngram_embedding, "weight", None)
+    weight_scale = getattr(ngram_embedding, "weight_scale", None)
+    if weight is None or weight_scale is None:
+        return
+    if weight.dtype not in (torch.bfloat16, torch.float16):
+        return
+    if bool(torch.all(weight_scale == 1.0)):
+        return
+    logger.warning(
+        "Qwen4-Exp PLE table is stored as %s but ngram_embedding.weight_scale=%s; "
+        "resetting the scale to 1.0 so BF16/FP16 lookups are not silently scaled",
+        weight.dtype,
+        weight_scale.detach().to(dtype=torch.float32).reshape(-1).tolist(),
+    )
+    weight_scale.fill_(1.0)
+
+
+def _reset_stale_ple_weight_scales(ple_modules) -> None:
+    for ple_mod in ple_modules.values():
+        ngram_embedding = getattr(ple_mod, "ngram_embedding", None)
+        if ngram_embedding is not None:
+            _reset_stale_ple_weight_scale(ngram_embedding)
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -3218,6 +3250,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             loaded_params.update(
                 f"pooler.head.{name}" for name, _ in self.pooler.head.named_parameters()
             )
+
+        # After every shard is loaded: a BF16/FP16 table must not keep a leftover
+        # FP8 weight_scale from a mixed checkpoint.
+        _reset_stale_ple_weight_scales(ple_modules)
 
         return loaded_params
 
