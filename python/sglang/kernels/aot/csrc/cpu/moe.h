@@ -259,6 +259,127 @@ inline int64_t moe_btmp_elems_per_thread(int64_t N, int64_t K) {
       int64_t(get_cache_blocks<T>(BLOCK_N * N)) * BLOCK_N * N);
 }
 
+// Cap Stage 2 pre-unpacked w2 buffer in B_tmp for W4A8 MoE (INT4 / MXFP4); returns 0 if exceeding the cap.
+constexpr int64_t kMaxW4A8MoePreunpackBytes = 512LL * 1024 * 1024;
+
+inline int64_t moe_w4a8_b2_unpacked_bytes(int64_t E, int64_t N, int64_t K) {
+  constexpr int64_t BLOCK_N = block_size_n();
+  const int64_t bytes = E * div_up(K, BLOCK_N) * BLOCK_N * N;
+  return bytes <= kMaxW4A8MoePreunpackBytes ? bytes : 0;
+}
+
+struct MoeExpertRange {
+  int32_t mb0;
+  int32_t mb1;
+};
+
+// [NB]: Build load-balanced expert block ranges [mb0, mb1) from expert_ids[0..MB).
+//
+//  * Fast path (decode): if every active expert has 1 block, return raw order.
+//  * Hot-expert split: only split skewed experts exceeding max_blocks into equal
+//    chunks to prevent single-thread stragglers without extra unpacks on uniform routing.
+//  * LPT snake-fold: sort descending by token count and snake-fold into P thread
+//    buckets so every contiguous parallel_2d slice has balanced total work.
+//  * Heavy/light interleaving: alternate heavy-first / light-first across adjacent
+//    buckets so compute-bound (large M) and BW-bound (small M) cores overlap.
+inline std::vector<MoeExpertRange> moe_build_expert_ranges(
+    const int32_t* __restrict__ expert_ids, const int32_t* __restrict__ offsets, int64_t MB, int64_t E) {
+  std::vector<MoeExpertRange> raw;
+  raw.reserve(E);
+  int32_t max_len = 0;
+  for (int64_t mb = 0; mb < MB;) {
+    const int32_t eid = expert_ids[mb];
+    int64_t mb_end = mb + 1;
+    while (mb_end < MB && expert_ids[mb_end] == eid) {
+      ++mb_end;
+    }
+    max_len = std::max(max_len, static_cast<int32_t>(mb_end - mb));
+    raw.push_back({static_cast<int32_t>(mb), static_cast<int32_t>(mb_end)});
+    mb = mb_end;
+  }
+
+  // Small-M decode: every active expert has 1 block; keep original order with zero overhead.
+  if (max_len <= 1 || raw.size() <= 1) {
+    return raw;
+  }
+
+  // Split only genuinely skewed mega-hot experts into equal chunks of ~avg_len blocks
+  // (zero splitting on uniform routing where max_len <= 2 * avg_len).
+  const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+  const int64_t num_raw = static_cast<int64_t>(raw.size());
+  const int32_t avg_blocks = static_cast<int32_t>(div_up(MB, num_raw));
+  const int32_t chunk_target = std::max<int32_t>(4, avg_blocks);
+  const int32_t split_thresh = std::max<int32_t>(8, 2 * avg_blocks);
+  std::vector<MoeExpertRange> ranges;
+  ranges.reserve(raw.size() + MB / chunk_target);
+  for (const auto& r : raw) {
+    const int32_t len = r.mb1 - r.mb0;
+    const int32_t parts = len > split_thresh ? div_up(len, chunk_target) : 1;
+    const int32_t q = len / parts;
+    const int32_t rem = len % parts;
+    int32_t b = r.mb0;
+    for (int32_t i = 0; i < parts; ++i) {
+      const int32_t step = q + (i < rem ? 1 : 0);
+      ranges.push_back({b, b + step});
+      b += step;
+    }
+  }
+
+  const int64_t n = static_cast<int64_t>(ranges.size());
+  const int64_t P = std::min<int64_t>(n, num_threads);
+  if (n <= P) {
+    return ranges;
+  }
+
+  // Sort descending by token count, then LPT snake-fold into P contiguous buckets.
+  // Alternate heavy-first / light-first across adjacent buckets to overlap compute-bound and BW-bound cores.
+  std::sort(ranges.begin(), ranges.end(), [&](const MoeExpertRange& a, const MoeExpertRange& b) {
+    return (offsets[a.mb1] - offsets[a.mb0]) > (offsets[b.mb1] - offsets[b.mb0]);
+  });
+
+  std::vector<MoeExpertRange> balanced;
+  balanced.reserve(n);
+  const int64_t rounds = div_up(n, P);
+  for (int64_t p = 0; p < P; ++p) {
+    const bool reverse_bucket = (p & 1) != 0;
+    for (int64_t r_idx = 0; r_idx < rounds; ++r_idx) {
+      const int64_t r = reverse_bucket ? (rounds - 1 - r_idx) : r_idx;
+      const int64_t col = (r & 1) ? (P - 1 - p) : p;
+      const int64_t idx = r * P + col;
+      if (idx < n) {
+        balanced.push_back(ranges[idx]);
+      }
+    }
+  }
+  return balanced;
+}
+
+// Expert-grouped 2D loop for MoE: keeps all blocks of an expert range together per N cache-block chunk
+// so parallel_2d(num_ranges, NB) never splits a range's weight unpacking across threads.
+template <typename T, typename func_t>
+inline void loop_2d_experts(
+    int64_t ei0,
+    int64_t ei1,
+    int64_t nb0,
+    int64_t nb1,
+    int64_t chunk_size,
+    const std::vector<MoeExpertRange>& exp_ranges,
+    const func_t& f) {
+  const int64_t cache_blocks_nb = get_cache_blocks<T>(chunk_size);
+  for (int64_t ei = ei0; ei < ei1; ++ei) {
+    const int64_t e_mb0 = exp_ranges[ei].mb0;
+    const int64_t e_mb1 = exp_ranges[ei].mb1;
+    for (int64_t nbb = nb0; nbb < nb1; nbb += cache_blocks_nb) {
+      const int64_t nbb_end = std::min(nbb + cache_blocks_nb, nb1);
+      for (int64_t mb = e_mb0; mb < e_mb1; ++mb) {
+        for (int64_t nb = nbb; nb < nbb_end; ++nb) {
+          f(mb, nb, nb - nbb, mb == e_mb0);
+        }
+      }
+    }
+  }
+}
+
 // Applies gated activation on paired Stage 1 output tiles (C0, C1) and writes into ic1_base [m_size, N].
 template <typename scalar_t, typename input_t>
 inline void apply_moe_activation_tile(

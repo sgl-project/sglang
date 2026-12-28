@@ -5,6 +5,19 @@
 #include "gemm.h"
 #include "moe.h"
 
+// [NB]: CPU INT4 W4A8 Fused MoE Kernel (AMX-INT8 BRGEMM + AVX-512 VNNI)
+//
+//  * Stage 0/1.5: grouped asymmetric uint8 activation quantization (K-block=512),
+//    serial on small-M decode when M * K <= kActQuantParallelThreshold.
+//  * Stage 1: parallel_2d(num_ranges, NB) + loop_2d_experts keeps each expert's
+//    blocks intact per L2 N-chunk so w1 is unpacked once and reused across all
+//    blocks (including partial tail blocks m_size in [5..8]).
+//  * Stage 2: on prefill (M * topk >= 8 * E), reuses dqB_tmp to pre-unpack
+//    active BRGEMM w2 experts into a read-only buffer, avoiding repeated
+//    AVX-512 store -> AMX tileload stalls in per-thread scratch.
+//  * Epilogue: accum_int4_w4a8_C_tile hoists Bcomp/Bs loads out of M and writes
+//    C0/C1/C2 in-place (skipping Ctmp entirely when KB == 1, e.g., Stage 2).
+
 template <typename scalar_t>
 void fused_experts_int4_w4a8_kernel_impl(
     scalar_t* __restrict__ output,
@@ -66,8 +79,13 @@ void fused_experts_int4_w4a8_kernel_impl(
   const int64_t scale_stride_e1 = 2 * NB * scale_stride_nc1;
   const int64_t cache_size_per_thread = moe_btmp_elems_per_thread<int8_t>(N, K);
 
+  // Group contiguous MB blocks by expert (with hot-expert chunking & LPT snake balancing)
+  // so parallel_2d balances compute-bound and bandwidth-bound experts without splitting unpacks.
+  const auto exp_ranges = moe_build_expert_ranges(expert_ids, offsets, MB, E);
+  const int64_t num_ranges = static_cast<int64_t>(exp_ranges.size());
+
   AT_DISPATCH_BOOL(w1_is_sym, is_sym1, [&] {
-    parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
+    parallel_2d(num_ranges, NB, [&](int64_t ei0, int64_t ei_end, int64_t nb0, int64_t nb_end) {
       int tid = get_thread_num();
       int8_t* thread_weight_cache = dqB_tmp + tid * cache_size_per_thread;
       uint8_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
@@ -88,72 +106,80 @@ void fused_experts_int4_w4a8_kernel_impl(
       }
       bool is_brgemm_used = false;
 
-      loop_2d<int8_t>(mb0, mb_end, nb0, nb_end, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-        const int64_t nb1 = nb + NB;
-        const int32_t expert_id = expert_ids[mb];
-        const int64_t m_size = offsets[mb + 1] - offsets[mb];
-        const bool use_brgemm = int4_w4a8_moe_use_brgemm(m_size);
-        is_brgemm_used = is_brgemm_used || use_brgemm;
-        const bool do_unpack = use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1]);
+      loop_2d_experts<int8_t>(
+          ei0,
+          ei_end,
+          nb0,
+          nb_end,
+          2 * BLOCK_N * K,
+          exp_ranges,
+          [&](int64_t mb, int64_t nb, int64_t nb_offset, bool is_first_mb) {
+            const int64_t nb1 = nb + NB;
+            const int32_t expert_id = expert_ids[mb];
+            const int64_t m_size = offsets[mb + 1] - offsets[mb];
+            // Full blocks (m_size == BLOCK_M) precede any partial tail block, so is_first_mb == false implies unpacked.
+            const bool use_brgemm = is_first_mb ? int4_w4a8_moe_use_brgemm(m_size) : can_use_brgemm<int8_t>(m_size);
+            is_brgemm_used = is_brgemm_used || use_brgemm;
+            const bool do_unpack = use_brgemm && is_first_mb;
 
-        if (nb_offset == 0) {
-          const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-          for (int64_t m = 0; m < m_size; ++m) {
-            int32_t index = A_ids[m] / topk;
-            copy_stub(A + m * K, Aq_tmp + index * K, K);
-            std::memcpy(As + m * KB1, As_tmp + index * KB1, KB1 * sizeof(float));
-            std::memcpy(Azp + m * KB1, Azp_tmp + index * KB1, KB1 * sizeof(int32_t));
-          }
-        }
+            if (nb_offset == 0) {
+              const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+              for (int64_t m = 0; m < m_size; ++m) {
+                int32_t index = A_ids[m] / topk;
+                copy_stub(A + m * K, Aq_tmp + index * K, K);
+                std::memcpy(As + m * KB1, As_tmp + index * KB1, KB1 * sizeof(float));
+                std::memcpy(Azp + m * KB1, Azp_tmp + index * KB1, KB1 * sizeof(int32_t));
+              }
+            }
 
-        const uint8_t* __restrict__ B_e = packed_w1 + expert_id * stride_e1;
-        const int8_t* __restrict__ Bmeta_e = w1z + expert_id * meta_stride_e1;
-        const float* __restrict__ Bs_e = w1s + expert_id * scale_stride_e1;
+            const uint8_t* __restrict__ B_e = packed_w1 + expert_id * stride_e1;
+            const int8_t* __restrict__ Bmeta_e = w1z + expert_id * meta_stride_e1;
+            const float* __restrict__ Bs_e = w1s + expert_id * scale_stride_e1;
 
-        int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * 2 * K * BLOCK_N;
-        int8_t* dqB_tmp2 = dqB_tmp1 + K * BLOCK_N;
+            int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * 2 * K * BLOCK_N;
+            int8_t* dqB_tmp2 = dqB_tmp1 + K * BLOCK_N;
 
-        tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
-            A,
-            B_e + nb * nc_bytes1,
-            C0,
-            dqB_tmp1,
-            C32,
-            As,
-            Azp,
-            Bs_e + nb * scale_stride_nc1,
-            Bmeta_e + nb * meta_stride_nc1,
-            nullptr,
-            m_size,
-            BLOCK_N,
-            K,
-            group_size,
-            K,
-            BLOCK_N,
-            use_brgemm,
-            do_unpack);
-        tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
-            A,
-            B_e + nb1 * nc_bytes1,
-            C1,
-            dqB_tmp2,
-            C32,
-            As,
-            Azp,
-            Bs_e + nb1 * scale_stride_nc1,
-            Bmeta_e + nb1 * meta_stride_nc1,
-            nullptr,
-            m_size,
-            BLOCK_N,
-            K,
-            group_size,
-            K,
-            BLOCK_N,
-            use_brgemm,
-            do_unpack);
+            tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
+                A,
+                B_e + nb * nc_bytes1,
+                C0,
+                dqB_tmp1,
+                C32,
+                As,
+                Azp,
+                Bs_e + nb * scale_stride_nc1,
+                Bmeta_e + nb * meta_stride_nc1,
+                nullptr,
+                m_size,
+                BLOCK_N,
+                K,
+                group_size,
+                K,
+                BLOCK_N,
+                use_brgemm,
+                do_unpack);
+            tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
+                A,
+                B_e + nb1 * nc_bytes1,
+                C1,
+                dqB_tmp2,
+                C32,
+                As,
+                Azp,
+                Bs_e + nb1 * scale_stride_nc1,
+                Bmeta_e + nb1 * meta_stride_nc1,
+                nullptr,
+                m_size,
+                BLOCK_N,
+                K,
+                group_size,
+                K,
+                BLOCK_N,
+                use_brgemm,
+                do_unpack);
 
-        apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, activation);
-      });
+            apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, activation);
+          });
 
       if (is_brgemm_used) {
         at::native::cpublas::brgemm_release();
@@ -184,8 +210,48 @@ void fused_experts_int4_w4a8_kernel_impl(
   const int64_t meta_stride_e2 = NB2 * meta_stride_nc2;
   const int64_t scale_stride_nc2 = KB2 * BLOCK_N;
   const int64_t scale_stride_e2 = NB2 * scale_stride_nc2;
+  const int64_t b2_nc_elems = IC * BLOCK_N;
+  const int64_t b2_e_elems = NB2 * b2_nc_elems;
+
+  // On prefill, reuse dqB_tmp (Stage 1 is complete) to pre-unpack active BRGEMM w2 experts
+  // once into a read-only buffer, avoiding repeated store-to-AMX-load stalls in per-thread cache.
+  std::vector<int32_t> active_brg_experts;
+  std::vector<int32_t> expert_to_b2_slot;
+  bool use_preunpack_s2 = false;
+  if (M * topk >= 8 * E && moe_w4a8_b2_unpacked_bytes(E, N, K) > 0) {
+    active_brg_experts.reserve(E);
+    expert_to_b2_slot.assign(E, -1);
+    for (int64_t mb = 0; mb < MB; ++mb) {
+      if (mb == 0 || expert_ids[mb] != expert_ids[mb - 1]) {
+        // Full BLOCK_M blocks precede any tail block, so the first block has the expert's maximum m_size.
+        if (int4_w4a8_moe_use_brgemm(offsets[mb + 1] - offsets[mb])) {
+          const int32_t eid = expert_ids[mb];
+          expert_to_b2_slot[eid] = static_cast<int32_t>(active_brg_experts.size());
+          active_brg_experts.push_back(eid);
+        }
+      }
+    }
+    use_preunpack_s2 = !active_brg_experts.empty();
+  }
 
   AT_DISPATCH_BOOL(w2_is_sym, is_sym2, [&] {
+    if (use_preunpack_s2) {
+      const int64_t num_active = static_cast<int64_t>(active_brg_experts.size());
+      at::parallel_for(0, num_active * NB2, 0, [&](int64_t begin, int64_t end) {
+        for (int64_t idx = begin; idx < end; ++idx) {
+          const int64_t slot = idx / NB2;
+          const int64_t nb = idx % NB2;
+          const int32_t eid = active_brg_experts[slot];
+          unpack_int4_to_int8<is_sym2>(
+              dqB_tmp + slot * b2_e_elems + nb * b2_nc_elems,
+              packed_w2 + eid * stride_e2 + nb * nc_bytes2,
+              w2z + eid * meta_stride_e2 + nb * meta_stride_nc2,
+              IC,
+              group_size);
+        }
+      });
+    }
+
     parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
       int tid = get_thread_num();
       int8_t* thread_weight_cache = dqB_tmp + tid * cache_size_per_thread;
@@ -196,13 +262,15 @@ void fused_experts_int4_w4a8_kernel_impl(
       loop_2d<int8_t>(mb0, mb_end, nb0, nb_end, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         const int64_t m_size = offsets[mb + 1] - offsets[mb];
         const int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
-        const bool use_brgemm = int4_w4a8_moe_use_brgemm(m_size);
-        is_brgemm_used = is_brgemm_used || use_brgemm;
         const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-
         const int32_t expert_id = expert_ids[mb];
-        const bool do_unpack = use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1]);
-        int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * IC * BLOCK_N;
+        const int32_t b2_slot = use_preunpack_s2 ? expert_to_b2_slot[expert_id] : -1;
+        const bool use_brgemm = b2_slot >= 0 ? can_use_brgemm<int8_t>(m_size) : int4_w4a8_moe_use_brgemm(m_size);
+        is_brgemm_used = is_brgemm_used || use_brgemm;
+        const bool do_unpack = (b2_slot < 0) && use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1]);
+        int8_t* dqB_tmp1 = b2_slot >= 0
+                               ? (dqB_tmp + b2_slot * b2_e_elems + nb * b2_nc_elems)
+                               : (use_preunpack_s2 ? nullptr : (thread_weight_cache + nb_offset * IC * BLOCK_N));
 
         const uint8_t* __restrict__ B_e = packed_w2 + expert_id * stride_e2;
         const int8_t* __restrict__ Bmeta_e = w2z + expert_id * meta_stride_e2;
