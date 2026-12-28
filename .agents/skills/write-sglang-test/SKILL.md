@@ -1,6 +1,6 @@
 ---
 name: write-sglang-test
-description: Guide for writing SGLang CI/UT tests. Covers CustomTestCase, CI registration, which tier (base, extra, nightly, weekly) and runner a test belongs to, server fixtures, model selection, mock testing, and test placement. Always read test/README.md for the full CI layout, how to run tests, and extra tips. Use when creating new tests, adding CI test cases, writing unit tests, moving a test between tiers, or when the user asks to add tests for SGLang features.
+description: Write SGLang CI/unit tests (CustomTestCase, tier/runner registration, fixtures, mocks; test/README.md).
 ---
 
 # Writing SGLang CI / UT Tests
@@ -268,6 +268,7 @@ and run the enabled file on its intended runner. Check the reported cases and
 skips even when the process exits successfully.
 
 ```bash
+python3 scripts/lint/check_test_anti_patterns.py "$f"
 python3 - "$f" <<'PYTHON'
 import sys
 from sglang.test.ci.ci_register import collect_tests
