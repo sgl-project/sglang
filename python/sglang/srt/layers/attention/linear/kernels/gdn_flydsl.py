@@ -1,5 +1,6 @@
 """AITER FlyDSL prefill kernels for GDN linear attention."""
 
+import importlib
 from collections.abc import Sequence
 
 import torch
@@ -191,20 +192,25 @@ class FlyDSLGDNKernel(TritonGDNKernel):
             cu_seqlens=query_start_loc,
             prefill_metadata=prefill_metadata,
         )
+        # Every backend caller reads the snapshot instead of h once it passes one.
+        if kwargs.get("track_state") is not None:
+            _fill_track_state_from_h(
+                h,
+                kwargs["track_state"],
+                kwargs["track_chunk_idx"],
+                query_start_loc,
+                kwargs.get("track_state_indices"),
+            )
         return output, None, h
 
 
-def _load_aiter_fused_gdn():
-    """The fused kernel and its support check, or None on an AITER without it
-    (it landed in ROCm/aiter#6496)."""
+def _load_aiter_fused_gdn(entry: str):
+    """The fused kernel and its support check, or None on an AITER without them."""
     try:
-        from aiter.ops.flydsl.gdn_fused_prefill import (
-            gdn_fused_prefill_fwd,
-            gdn_fused_prefill_supported,
-        )
+        module = importlib.import_module(f"aiter.ops.flydsl.{entry}")
     except ImportError:
         return None
-    return gdn_fused_prefill_fwd, gdn_fused_prefill_supported
+    return getattr(module, f"{entry}_fwd"), getattr(module, f"{entry}_supported")
 
 
 def _fill_track_state_from_h(
@@ -212,38 +218,48 @@ def _fill_track_state_from_h(
     track_state: torch.Tensor,
     track_chunk_idx: torch.Tensor,
     query_start_loc: torch.Tensor,
+    track_state_indices: torch.Tensor | None = None,
 ) -> None:
-    """Copy each sequence's tracked chunk-start state out of the per-chunk ``h``.
+    """Copy each sequence's tracked chunk-start state out of the per-chunk ``h``,
+    to row n of ``track_state`` or, if it is the state pool, to the given slot.
 
     ``h`` is [1, total_chunks, H, V, K] with each sequence's 64-token chunks
-    contiguous, as both the staged FlyDSL and the Triton paths return it; rows
-    with ``track_chunk_idx < 0`` receive an arbitrary chunk and are never read.
+    contiguous. Rows with ``track_chunk_idx < 0`` receive an arbitrary chunk and
+    are never read; in the pool, that is the reserved slot 0.
     Index math stays on the device so the copy does not sync the stream.
     """
     seq_lens = query_start_loc[1:] - query_start_loc[:-1]
     num_chunks = (seq_lens + 63) // 64
     first_chunk = torch.cumsum(num_chunks, 0) - num_chunks
     src = (first_chunk + track_chunk_idx.clamp(min=0)).clamp(max=h.shape[1] - 1)
-    track_state.copy_(h[0].index_select(0, src.long()))
+    rows = h[0].index_select(0, src.long())
+    if track_state_indices is None:
+        track_state.copy_(rows)
+    else:
+        slots = torch.where(track_chunk_idx >= 0, track_state_indices, 0)
+        track_state.index_copy_(0, slots.long(), rows.to(track_state.dtype))
 
 
 class FlyDSLFusedGDNKernel(FlyDSLGDNKernel):
-    """GDN prefill as one AITER FlyDSL kernel per batch: the chunk loop keeps
-    the state on chip, and q/k l2norm and the fp32 radix track snapshot run
-    in-kernel. Batches it declines take the staged FlyDSL path."""
+    """GDN prefill in one of AITER's fused FlyDSL kernels: the chunk loop keeps the
+    state on chip, and q/k l2norm and the radix track snapshot run in-kernel.
+    Batches it declines take the staged FlyDSL path."""
 
     supports_track_state_snapshot = True
     _logged_staged_fallback = False
     _max_seqlen_batch = None
 
-    def __init__(self, fused_fn, fused_supported):
+    def __init__(self, fused_fn, fused_supported, *, two_pass: bool = False):
         super().__init__()
+        # Only gdn_two_pass_prefill writes snapshots straight into pool slots.
+        self.supports_direct_pool_track_state = two_pass
         self._fused_fn = fused_fn
         self._fused_supported = fused_supported
 
     def _batch_max_seqlen(self, prefill_metadata) -> int | None:
-        # AITER's speed heuristic: it declines long sequences with few heads,
-        # where the staged path is faster. Cached once per batch.
+        # AITER's speed heuristics: gdn_fused_prefill declines long sequences with few
+        # heads, where the staged path is faster; gdn_two_pass_prefill picks the width
+        # of its chunk loop. Cached once per batch.
         if prefill_metadata is None:
             return None
         if self._max_seqlen_batch is not prefill_metadata:
@@ -272,15 +288,17 @@ class FlyDSLFusedGDNKernel(FlyDSLGDNKernel):
         # The fused kernel returns no h, so tracking without a snapshot buffer
         # (batch-invariant mode off) needs the staged path.
         needs_h = track_state is None and kwargs.get("needs_track_state", False)
+        gate_args, fused_args = {"max_seqlen": max_seqlen}, {}
+        if self.supports_direct_pool_track_state:
+            gate_args, fused_args = {}, gate_args
+            fused_args["track_state_indices"] = kwargs.get("track_state_indices")
         # Mixed prefill/decode batches (--enable-mixed-chunk) carry no prefill
         # metadata; the staged path sends them to Triton.
         if (
             prefill_metadata is not None
             and inplace_update
             and not needs_h
-            and self._fused_supported(
-                q, k, v, g, beta, ssm_states, max_seqlen=max_seqlen
-            )
+            and self._fused_supported(q, k, v, g, beta, ssm_states, **gate_args)
         ):
             # The kernel skips negative (padded) cache indices itself.
             output = self._fused_fn(
@@ -294,6 +312,7 @@ class FlyDSLFusedGDNKernel(FlyDSLGDNKernel):
                 cu_seqlens=query_start_loc,
                 track_state=track_state,
                 track_chunk_idx=track_chunk_idx,
+                **fused_args,
             )
             return output, None, None
 
@@ -304,7 +323,7 @@ class FlyDSLFusedGDNKernel(FlyDSLGDNKernel):
                 f"FlyDSL path (inplace={inplace_update}, needs_h={needs_h}, "
                 f"max_seqlen={max_seqlen})."
             )
-        output, final_state, h = super().extend(
+        return super().extend(
             q,
             k,
             v,
@@ -316,23 +335,24 @@ class FlyDSLFusedGDNKernel(FlyDSLGDNKernel):
             inplace_update=inplace_update,
             **kwargs,
         )
-        # The backend reads the snapshot instead of h for every snapshot kernel.
-        if track_state is not None:
-            _fill_track_state_from_h(h, track_state, track_chunk_idx, query_start_loc)
-        return output, final_state, h
 
 
 def create_flydsl_gdn_kernel(ssm_state_dtype: torch.dtype | None) -> FlyDSLGDNKernel:
-    """The fused kernel when the state pool is bf16 and AITER ships it, else the
-    staged kernels."""
-    if ssm_state_dtype != torch.bfloat16:
-        reason = f"it needs a bfloat16 SSM state, got {ssm_state_dtype}"
-    elif (fused := _load_aiter_fused_gdn()) is None:
-        reason = "the installed AITER lacks aiter.ops.flydsl.gdn_fused_prefill"
-    else:
-        rank0_log("FlyDSL GDN prefill: using the fused kernel.")
-        return FlyDSLFusedGDNKernel(*fused)
+    """The first of AITER's fused kernels that is installed and takes the state pool's
+    dtype, else the staged kernels."""
+    entries = {
+        torch.bfloat16: ("gdn_two_pass_prefill", "gdn_fused_prefill"),
+        torch.float32: ("gdn_two_pass_prefill",),
+    }.get(ssm_state_dtype, ())
+    for entry in entries:
+        fused = _load_aiter_fused_gdn(entry)
+        if fused is not None:
+            rank0_log(f"FlyDSL GDN prefill: using the fused kernel ({entry}).")
+            return FlyDSLFusedGDNKernel(
+                *fused, two_pass=entry == "gdn_two_pass_prefill"
+            )
     rank0_log(
-        f"FlyDSL GDN prefill: using the staged kernels; the fused one is off ({reason})."
+        "FlyDSL GDN prefill: using the staged kernels; the installed AITER has no "
+        f"fused one for a {ssm_state_dtype} SSM state."
     )
     return FlyDSLGDNKernel()
