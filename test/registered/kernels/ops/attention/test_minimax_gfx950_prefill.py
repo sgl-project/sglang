@@ -584,25 +584,39 @@ def _kv_caches(kind: str, num_slots: int, slots: torch.Tensor, k, v):
     gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
 )
 @pytest.mark.parametrize(
-    "kind,pair_min_tokens,out_quant",
+    "kind,pair_min_tokens,out_quant,patches",
     [
-        ("fp8", 1 << 30, ""),
-        ("fp8", 1, ""),
+        ("fp8", 1 << 30, "", {}),
+        ("fp8", 1, "", {}),
         # only the pair kernel hands the o_proj its fp8 O; NVFP4 heads return bf16
-        ("fp8", 1, "fp8"),
-        ("nvfp4", 1 << 30, ""),
-        ("nvfp4", 1, ""),
+        ("fp8", 1, "fp8", {}),
+        # head slices past the pair kernel's 32-bit offsets are copied out per head
+        ("fp8", 1, "", {"_pair_views_fit": lambda q: False}),
+        ("nvfp4", 1 << 30, "", {}),
+        ("nvfp4", 1, "", {}),
+        # the 19- and 2-block requests share a scratch, the 40-block one runs apart
+        ("nvfp4", 1, "", {"_MAX_SCRATCH_PAGES": 45 * gluon_prefill.PAGES_PER_BLOCK}),
     ],
-    ids=["fp8-decode", "fp8-pair", "fp8-pair-fp8out", "nvfp4-decode", "nvfp4-pair"],
+    ids=[
+        "fp8-decode",
+        "fp8-pair",
+        "fp8-pair-fp8out",
+        "fp8-pair-copied",
+        "nvfp4-decode",
+        "nvfp4-pair",
+        "nvfp4-pair-split",
+    ],
 )
 def test_gluon_prefill_several_kv_heads_equal_one_head_runs(
-    monkeypatch, kind, pair_min_tokens, out_quant
+    monkeypatch, kind, pair_min_tokens, out_quant, patches
 ):
     """A rank with several KV heads (TP below 4, or attention DP) must take Gluon, not
     raise on NVFP4 or fall back to Triton on fp8, and each KV head's q heads must equal
     a one-KV-head run on that head's own pool, bit for bit."""
     for name in ("PAIR_MIN_TOKENS_FP8", "PAIR_MIN_TOKENS_BF16"):
         monkeypatch.setattr(gluon_prefill_pair_gfx950, name, pair_min_tokens)
+    for name, value in patches.items():
+        monkeypatch.setattr(gluon_prefill, name, value)
     gen = torch.Generator(device=DEVICE).manual_seed(0)
     b = _paged_batch([(300, 2100), (0, 200), (5000, 33)])
     rows, group = b["pos"].numel(), NUM_Q_HEADS
