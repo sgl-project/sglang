@@ -118,8 +118,6 @@ class TestDisaggregationPPPrefillAborts(PDDisaggregationServerBase):
             "2",
             "--chunked-prefill-size",
             "1024",
-            "--pp-transport-backend",
-            "copy_engine",
         ]
         prefill_args += cls.transfer_backend + cls.rdma_devices_for(range(2))
         cls.process_prefill = popen_launch_pd_server(
@@ -127,6 +125,7 @@ class TestDisaggregationPPPrefillAborts(PDDisaggregationServerBase):
             cls.prefill_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=prefill_args,
+            return_stdout_stderr=(cls._prefill_stdout_buf, cls._prefill_stderr_buf),
         )
 
     def _reference_outputs(self):
@@ -182,6 +181,10 @@ class TestDisaggregationPPPrefillAborts(PDDisaggregationServerBase):
         return set(_TRANSFER_ABORT.findall(log))
 
     def test_aborts_mid_transfer_keep_servers_healthy_and_outputs_stable(self):
+        prefill_log = (
+            self._prefill_stdout_buf.getvalue() + self._prefill_stderr_buf.getvalue()
+        )
+        self.assertIn("PP transport: copy_engine", prefill_log)
         before = self._reference_outputs()
 
         all_aborted, in_transfer = set(), set()
