@@ -3737,6 +3737,34 @@ class TestCumulativeSamplingMaskStreaming(CustomTestCase):
                     )
                     self._assert_json_roundtrip(packet)
 
+    def test_batch_stream_keeps_empty_sampling_masks_empty(self):
+        """A later token must not populate an earlier zero-length batch frame."""
+        tm = self._make_tm()
+        states = [
+            self._make_state("empty-a", mode="selected"),
+            self._make_state("empty-b", mode="support"),
+        ]
+
+        async def drive():
+            for state in states:
+                tm.rid_to_state[state.obj.rid] = state
+                await self._produce(tm, state, None)
+            gens = [tm._stream_one_response(s.obj, s) for s in states]
+            batch = tm._stream_batch_responses(gens, [s.obj.rid for s in states])
+            try:
+                first = await anext(batch)
+                for state in states:
+                    await self._produce(tm, state, self._ROWS[0])
+                return first, await anext(batch)
+            finally:
+                await batch.aclose()
+
+        for packet in asyncio.run(drive()):
+            meta = packet["meta_info"]
+            self.assertEqual(meta["output_token_sampling_mask_length"], 0)
+            self.assertEqual(meta["output_token_sampling_mask"], [])
+            self.assertEqual(meta["output_token_sampling_logprobs"], [])
+
     def test_batch_stream_stabilizes_sampling_mask_across_lane_interleaving(self):
         for mode in ("selected", "support"):
             for with_text in (False, True):
