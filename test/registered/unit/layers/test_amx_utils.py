@@ -44,8 +44,9 @@ class TestPackWeightMethod(CustomTestCase):
         with (
             patch("sglang.srt.layers.amx_utils.cpu_has_amx_support", return_value=True),
             patch(
-                "sglang.kernels.ops.quantization.fp8_linear_prepack_cpu",
+                "torch.ops.sgl_kernel.fp8_linear_prepack_cpu",
                 side_effect=prepack,
+                create=True,
             ),
         ):
             PackWeightMethod(
@@ -81,8 +82,9 @@ class TestPackWeightMethod(CustomTestCase):
                         return_value=has_amx,
                     ),
                     patch(
-                        "sglang.kernels.ops.quantization.fp8_linear_prepack_cpu",
+                        "torch.ops.sgl_kernel.fp8_linear_prepack_cpu",
                         side_effect=fallback,
+                        create=True,
                     ) as prepack,
                 ):
                     PackWeightMethod(
@@ -106,7 +108,9 @@ class TestPackWeightMethod(CustomTestCase):
         module.w_scale = torch.tensor(0.25)
         with (
             patch("sglang.srt.layers.amx_utils.cpu_has_amx_support", return_value=True),
-            patch("sglang.kernels.ops.quantization.fp8_linear_prepack_cpu") as prepack,
+            patch(
+                "torch.ops.sgl_kernel.fp8_linear_prepack_cpu", create=True
+            ) as prepack,
         ):
             PackWeightMethod(
                 weight_names=["w_kc", "w_vc"],
