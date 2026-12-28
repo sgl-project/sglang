@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
 logger = init_logger(__name__)
 
@@ -270,7 +271,7 @@ class AscendSparseAttentionImpl(AttentionImpl):
     ):
         self.softmax_scale = softmax_scale
         self.causal = causal
-        self._is_a5 = torch.npu.get_soc_version() >= 260
+        self._is_a5 = is_ascend_950()
         self.inner_precise = 4 if self._is_a5 else 0
         self.packed_trailing_padding = extra_impl_args.get(
             "packed_trailing_padding", False
@@ -327,9 +328,17 @@ class AscendSparseAttentionImpl(AttentionImpl):
             self._dense_metadata = dense_metadata
             self._dense_config_key = config_key
             logger.info_once(
-                "Ascend sparse dense attention: backend=%s, precision=%s.",
+                "Using dense attention: backend=%s, precision=%s.",
                 self._dense_backend.__name__,
                 config["precision"],
+            )
+        if self._dense_uses_laser:
+            return self._dense_impl.forward(
+                query,
+                key,
+                value,
+                self._dense_metadata,
+                preserve_bf16_range=self.packed_trailing_padding,
             )
         return self._dense_impl.forward(query, key, value, self._dense_metadata)
 

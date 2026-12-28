@@ -1,6 +1,6 @@
 """Config-time override declarations for beam.
 
-Architectures: BeamForCausalLM.
+Architectures: BeamForCausalLM, BeamForTokenClassification.
 """
 
 import logging
@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import get_platform
 logger = logging.getLogger(__name__)
 
 
-@_register_for("BeamForCausalLM")
+@_register_for("BeamForCausalLM", "BeamForTokenClassification")
 def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     overrides: Dict[str, Any] = {}

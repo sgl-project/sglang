@@ -4,7 +4,6 @@ const START_ANCHOR: &str = "<|start|>assistant";
 
 pub(crate) const THINK_OPEN: &str = "<|channel|>analysis<|message|>";
 pub(crate) const THINK_CLOSES: &[&str] = &["<|end|><|start|>assistant"];
-#[cfg(feature = "openai")]
 pub(crate) const THINK_END: &str = "<|end|><|start|>assistant";
 pub(crate) const CONTENT_OPEN: &str = "<|channel|>final<|message|>";
 pub(crate) const CONTENT_CLOSES: &[&str] = &["<|return|>", "<|end|>", "<|call|>"];

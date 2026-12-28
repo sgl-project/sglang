@@ -119,6 +119,7 @@ def triton_sparse_mla_decode_splitk(
     expected_topk: int | None = None,
     natural_lse: bool = False,
     kv_format: str = "auto",
+    attn_sink: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Split-K Triton sparse MLA decode (DSv4 pattern).
 
@@ -135,8 +136,13 @@ def triton_sparse_mla_decode_splitk(
     natural_lse: return the LSE in natural log, -inf for a row with no key
     kv_format: "auto" (BF16/FP8) or "mxfp4" (BF16 Q + uint8 [pages,1,400] packed
         rows with BF16-aligned stride >= 400 and bounded [-30, 30] E8M0 scales).
+    attn_sink: optional [H] fp32 per-head sink logits added to the softmax
+               denominator (the returned LSE excludes them)
     returns: [1, bs, H, d_v] bf16, plus a [bs, H] fp32 base-2 LSE if return_lse
     """
+    if attn_sink is not None:
+        assert attn_sink.shape == (q_nope.shape[1],)
+        assert attn_sink.dtype == torch.float32
     kv, kv_scaled, is_fp8, kv_row_stride, mxfp4_hw_unpack = _prepare_mla_kv_format(
         q_nope, q_rope, kv, d_v, kv_format
     )
@@ -263,6 +269,8 @@ def triton_sparse_mla_decode_splitk(
                 lse_out_ptr=lse,
                 STORE_LSE=return_lse,
                 NATURAL_LSE=natural_lse,
+                sink_ptr=attn_sink,
+                HAS_SINK=attn_sink is not None,
                 num_warps=fused_num_warps,
                 num_stages=2,
             )
@@ -343,6 +351,8 @@ def triton_sparse_mla_decode_splitk(
         lse_out_ptr=lse,
         STORE_LSE=return_lse,
         NATURAL_LSE=natural_lse,
+        sink_ptr=attn_sink,
+        HAS_SINK=attn_sink is not None,
         num_warps=4,
     )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)

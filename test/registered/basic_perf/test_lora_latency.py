@@ -109,7 +109,7 @@ class TestLoRALatency(CustomTestCase):
             request_rate=8,
             other_server_args=[
                 "--enable-lora",
-                "--max-loras-per-batch",
+                "--max-device-loras",
                 "1",
                 "--disable-radix-cache",
                 "--random-seed",
