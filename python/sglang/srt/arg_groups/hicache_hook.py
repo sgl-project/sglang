@@ -154,7 +154,7 @@ def handle_hicache_ratio_default(server_args: Any):
     buffer_only stages in flight rather than retaining, so it needs only
     enough to cover the write backlog plus parked prefetches.
 
-    A decode server keeps the ratio unset here: kv_cache_builder resolves
+    A decode server keeps the ratio unset here: tree_cache_builder resolves
     it against the retraction-backup backend: a host_pool used only as the
     retraction backup gets 0.2 (raised, when --hicache-size is unset, to fit
     one maximum-length request, or two when
@@ -477,7 +477,7 @@ def validate_hicache_host_memory_mode(server_args: Any):
         )
 
     # Both modes are defaulted upstream (a decode server resolves the
-    # ratio later, in kv_cache_builder), so this fires only if that
+    # ratio later, in tree_cache_builder), so this fires only if that
     # defaulting regresses -- never build an unsized host pool.
     if (
         cfg.hicache_size <= 0
