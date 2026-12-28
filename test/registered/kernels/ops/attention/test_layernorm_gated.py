@@ -101,6 +101,20 @@ def test_fixed_rows_per_block_compiles_one_level(compiled_variants, monkeypatch)
     weight = torch.randn(_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
     _check_norm(x, z, weight, "swish")
     assert len(compiled_variants()) == 1
+    # The same variant's next launch without the mode still compiles the others.
+    monkeypatch.setattr(
+        layernorm_gated, "is_batch_invariant_mode_enabled", lambda: False
+    )
+    rows = 4 * layernorm_gated._get_sm_count(x.device) + 1
+    assert layernorm_gated.calc_rows_per_block(rows, x.device) == (
+        layernorm_gated.MAX_ROWS_PER_BLOCK
+    )
+    x, z = torch.randn(2, rows, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    _check_norm(x, z, weight, "swish")
+    variants = len(compiled_variants())
+    assert variants > 1
+    _check_norm(x[:16], z[:16], weight, "swish")
+    assert len(compiled_variants()) == variants, "16 rows compiled a level"
 
 
 if __name__ == "__main__":

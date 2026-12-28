@@ -417,9 +417,9 @@ _kernels_with_every_level = set()
 def _compile_every_level(kernel, args, kwargs):
     # ROWS_PER_BLOCK follows the row count, so e.g. a long prefill after the short
     # warm-up prefill would compile and load another level while serving.
-    _kernels_with_every_level.add(kernel)
     if _rows_per_block_is_fixed():
         return
+    _kernels_with_every_level.add(kernel)
     level = 1
     while level <= MAX_ROWS_PER_BLOCK:
         compiled = _layer_norm_fwd_1pass_kernel.warmup(
