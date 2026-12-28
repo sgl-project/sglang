@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
@@ -79,6 +79,11 @@ from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
+from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
+    build_draft_model_runner,
+    collect_cuda_graph_runners,
+)
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
@@ -247,24 +252,14 @@ class EagleDraftWorker:
         # Only the last target PP stage loads the draft. Capture its TP group
         # before draft_pp_context hides the target's pipeline topology.
         load_group = get_pp_stage_load_group()
-        with (
-            draft_tp_context(self.parallel_layout),
-            draft_pp_context(),
-            draft_model_scope(),
-        ):
-            self.draft_worker = TpModelWorker(
+        with draft_tp_context(self.parallel_layout), draft_pp_context():
+            self.draft_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
-                is_draft_worker=True,
-                # The draft runs at absolute target positions.
-                context_length=target_worker.model_runner.model_config.context_len,
-                random_seed=target_worker.random_seed,
+                target_model_config=target_worker.model_runner.model_config,
                 load_group=load_group,
             )
-
-        # Alias for better readability
-        self.draft_runner = self.draft_worker.model_runner
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
@@ -298,7 +293,8 @@ class EagleDraftWorker:
         """Allocate draft KV cache pools (called by scheduler)."""
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.draft_worker.alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_runner,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -365,7 +361,7 @@ class EagleDraftWorker:
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            self.draft_worker.init_attention_backends()
+            self.draft_runner.init_attention_backends()
             self.init_attention_backend()
         # the pools and both attention backends exist, no graph is captured yet
         self.draft_runtime = eagle_megakernel.init_eagle_draft_runtime(
@@ -378,7 +374,7 @@ class EagleDraftWorker:
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
+            self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
             self._capture_cuda_graphs()
@@ -388,7 +384,7 @@ class EagleDraftWorker:
 
     def cuda_graph_runners(self) -> list:
         return [
-            *self.draft_worker.cuda_graph_runners(),
+            *collect_cuda_graph_runners(self.draft_runner),
             self.cuda_graph_runner,
             self.cuda_graph_runner_for_draft_extend,
         ]
@@ -1370,6 +1366,28 @@ class EagleDraftWorker:
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
 
+        # The last-token MTP body is selected only for eager draft prefill.
+        if (
+            _is_npu
+            and envs.SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL.get()
+            and self.draft_runner.prefill_cuda_graph_runner is None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and len(forward_batch.input_ids) >= 512
+            and self.draft_runner.lora_manager is None
+            and not forward_batch.contains_mm_inputs()
+            and forward_batch.input_embeds is None
+            and forward_batch.replace_embeds is None
+            and mm_input_embeds is None
+            and all(length > 0 for length in forward_batch.extend_seq_lens_cpu)
+        ):
+            supports = getattr(
+                self.draft_runner.model, "supports_npu_last_token_prefill", None
+            )
+            if callable(supports) and supports(
+                kv_cache_dtype=self.draft_runner.kv_cache_dtype
+            ):
+                forward_batch._qwen_mtp_last_token_only = True
+
         # Seed the first draft-decode loop from each request's last prefill
         # position. Gather last-per-req before the copy (prefill can be long).
         seed_from_extend = (
@@ -1690,10 +1708,15 @@ class EagleDraftWorker:
 class EAGLEWorkerV2(BaseSpecWorker):
     # Initialized with the post-verify graphs; class defaults let unit-test
     # harnesses construct workers without __init__.
+    _draft_worker: Optional[Any] = None
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
     _async_copy_disagg_draft_to_cpu: bool = False
+
+    @property
+    def draft_worker(self) -> Optional[Any]:
+        return self._draft_worker
 
     @property
     def draft_parallel_layout(self):
@@ -1799,8 +1822,26 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self._draft_worker is not None:
             self._draft_worker.refresh_weight_copies()
 
+    def alloc_memory_pool(
+        self,
+        memory_pool_config=None,
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
+    ):
+        if self._draft_worker is not None:
+            self._draft_worker.alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                sampling_params_pool=sampling_params_pool,
+            )
+        self.req_to_token_pool = req_to_token_pool
+        self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+
     def init_attention_backends(self):
-        super().init_attention_backends()
+        if self._draft_worker is not None:
+            self._draft_worker.init_attention_backends()
         # Resolve once before any eager or captured post-verify path runs.
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
             self.target_worker, supports_sharded_verify=self.topk == 1
@@ -1833,7 +1874,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self):
-        super().init_cuda_graphs()
+        if self._draft_worker is not None:
+            self._draft_worker.init_cuda_graphs()
         # Build adaptive runtime states after target and draft backends exist.
         if self.adaptive_controller is not None:
             self.adaptive_controller.register(
@@ -1857,7 +1899,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
     def cuda_graph_runners(self) -> list:
-        runners = super().cuda_graph_runners()
+        runners = (
+            self._draft_worker.cuda_graph_runners()
+            if self._draft_worker is not None
+            else []
+        )
         if self.adaptive_controller is not None:
             # Every step state keeps its own draft, verify and draft-extend
             # runners; exclude whichever target verify runner is currently
