@@ -23,7 +23,18 @@ pub(super) fn render_chat(
     request: &CreateChatCompletionRequest,
     defaults: &ChatTemplateKwargs,
 ) -> Result<RenderedChat, TemplateError> {
-    let args = TemplateArgs::new(&body, defaults);
+    render_chat_with_trust(formatter, body, request, defaults, false)
+}
+
+/// [`render_chat`], with the server's request-template trust policy.
+pub(super) fn render_chat_with_trust(
+    formatter: &ChatFormatter,
+    body: Value,
+    request: &CreateChatCompletionRequest,
+    defaults: &ChatTemplateKwargs,
+    trusted: bool,
+) -> Result<RenderedChat, TemplateError> {
+    let args = TemplateArgs::new_with_trust(&body, defaults, trusted);
     let ids = formatter
         .encode_request(body.clone(), defaults)
         .transpose()?;

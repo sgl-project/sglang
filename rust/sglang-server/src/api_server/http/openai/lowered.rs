@@ -37,6 +37,7 @@ use crate::utils::error::Error;
 pub struct OpenAiChat {
     settings: OpenAiSettings,
     model: ChatModel,
+    trust_request_chat_template: bool,
     tokenizer: Arc<DynamoTokenizer>,
     /// Token text and bytes for logprobs.
     pieces: Arc<dyn OpenAiTokenizer>,
@@ -117,6 +118,7 @@ impl OpenAiChat {
                 generation_config,
                 ..super::chat::served_chat_model(Some(formatter), server_args)
             },
+            trust_request_chat_template: server_args.trust_request_chat_template,
             tokenizer,
             pieces,
         }
@@ -137,7 +139,8 @@ impl OpenAiChat {
         let (prompt, continuation) = match formatter.render_request(request.clone(), defaults) {
             Err(TemplateError::NeedsRenderFallback { .. }) => {
                 let ChatBody { request: chat, raw } = ChatBody::deserialize(request).ok()?;
-                let args = TemplateArgs::new(&raw, defaults);
+                let args =
+                    TemplateArgs::new_with_trust(&raw, defaults, self.trust_request_chat_template);
                 formatter.render_template(&chat.request, &args).ok()?
             }
             rendered => rendered.ok()?,
@@ -681,6 +684,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A trusted request template reaches the lowerer's token ids, with the
+    /// remaining request and server kwargs intact.
+    #[test]
+    fn request_template_is_rendered_before_lowering() {
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "served:{{ messages[0].content }}"
+        }))
+        .unwrap();
+        let args = ServerArgs {
+            trust_request_chat_template: true,
+            ..Default::default()
+        };
+        let openai = OpenAiChat::new(
+            &args,
+            &formatter,
+            Arc::new(DynamoTokenizer::new(tokenizer(), tokenizer())),
+        );
+        let defaults = [("from_default".to_owned(), json!("D"))].into();
+        let body = json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {
+                "chat_template": "custom:{{ messages[0].content }}:{{ from_default }}:{{ from_request }}",
+                "from_request": "R",
+            }
+        });
+        let expected = RenderedChat {
+            prompt: sglang_processor::dynamo_renderer::RenderedPrompt::text("custom:Hi:D:R".into()),
+            continuation: String::new(),
+            ids: None,
+        }
+        .encode(&*openai.tokenizer)
+        .unwrap()
+        .into_iter()
+        .map(|id| id as u32)
+        .collect::<Vec<_>>();
+        assert_eq!(openai.render(&formatter, &body, &defaults), Some(expected));
+
+        let untrusted = OpenAiChat::new(
+            &ServerArgs::default(),
+            &formatter,
+            Arc::new(DynamoTokenizer::new(tokenizer(), tokenizer())),
+        );
+        assert_eq!(untrusted.render(&formatter, &body, &defaults), None);
+    }
+
+    /// DeepSeek's recipe does not consume `chat_template` in Python either:
+    /// the native prompt and ids stay unchanged when a selector is present.
+    #[test]
+    fn deepseek_native_encoding_ignores_request_template() {
+        let tokenizer_json = std::fs::read_to_string(tokenizer_path()).unwrap();
+        let formatter = ChatFormatter::deepseek_v4(true, Some(&tokenizer_json)).unwrap();
+        let args = ServerArgs {
+            trust_request_chat_template: true,
+            ..Default::default()
+        };
+        let openai = OpenAiChat::new(
+            &args,
+            &formatter,
+            Arc::new(DynamoTokenizer::new(tokenizer(), tokenizer())),
+        );
+        let mut body = json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "Hi"}]
+        });
+        let native = openai.render(&formatter, &body, &std::collections::HashMap::new());
+        body["chat_template_kwargs"] = json!({
+            "chat_template": "custom:{{ messages[0].content }}"
+        });
+        assert_eq!(
+            openai.render(&formatter, &body, &std::collections::HashMap::new()),
+            native
+        );
     }
 
     /// The copies of a prompt are bounded before any is made: a long prompt

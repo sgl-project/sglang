@@ -29,14 +29,15 @@ use sglang_processor::openai::ChatModel;
 use sglang_processor::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch,
     GEMMA4_REASONING_START, ReasoningOptions, ReasoningStreamSplitter, dynamo_tool_choice,
-    is_gemma4_reasoning_parser, split_reasoning, tool_call_id, tool_call_stream,
+    is_gemma4_reasoning_parser, request_chat_template_error, split_reasoning, tool_call_id,
+    tool_call_stream,
 };
 
 use super::super::auth::DeclaredRoute;
 use super::completions::completion_usage;
 use super::lowered;
 use super::pd_routing::{HintRoute, PDRoutingFields};
-use super::template::{RenderedChat, render_chat};
+use super::template::{RenderedChat, render_chat_with_trust};
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, batch_n_error, collect_output,
@@ -102,6 +103,20 @@ async fn chat_completions(
     // The lowerer validates `n`; fallback must preserve null and large-number
     // errors before Dynamo's narrower request type can erase or reject them.
     if let Some(message) = n_error(&body) {
+        return openai_error(StatusCode::BAD_REQUEST, message, false);
+    }
+    // A request carrying its own `chat_template` is never lowered (the
+    // processor declines it, as Python renders it through `apply_chat_template`),
+    // so the trust gate belongs here: after the request model's checks and
+    // Python's empty-messages check, before the request is logged.
+    if let Ok(raw) = serde_json::from_slice::<Value>(&body)
+        && raw["messages"].as_array().is_some_and(|m| !m.is_empty())
+        && let Some(message) = request_chat_template_error(
+            &raw,
+            &state.server_args.default_chat_template_kwargs,
+            state.server_args.trust_request_chat_template,
+        )
+    {
         return openai_error(StatusCode::BAD_REQUEST, message, false);
     }
     let ChatBody {
@@ -462,6 +477,7 @@ pub(super) async fn prepare_chat_request(
         body,
         &mut request,
         &state.server_args.default_chat_template_kwargs,
+        state.server_args.trust_request_chat_template,
     )
     .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     Ok((request, rendered))
@@ -475,13 +491,14 @@ pub(crate) fn prepare_chat_prompt(
     body: Value,
     request: &mut CreateChatCompletionRequest,
     defaults: &super::ChatTemplateKwargs,
+    trusted: bool,
 ) -> Result<RenderedChat, String> {
     // Template stops first, then the request's own — Python
     // `_apply_conversation_template` (`conv.stop_str` + `request.stop`). A
     // token-id stop cannot be merged into the string list (Python has no such
     // field), so it is kept alone.
     merge_template_stops(request, formatter);
-    render_chat(formatter, body, request, defaults)
+    render_chat_with_trust(formatter, body, request, defaults, trusted)
         .map_err(|error| format!("chat template render failed: {error}"))
 }
 
@@ -1328,6 +1345,92 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .unwrap()
+    }
+
+    fn jinja_formatter(template: &str) -> ChatFormatter {
+        ChatFormatter::from_tokenizer_config(&serde_json::json!({
+            "chat_template": template
+        }))
+        .unwrap()
+    }
+
+    /// The trust gate runs before either chat path, including for a stream,
+    /// and returns Python's error without submitting a generation.
+    #[tokio::test]
+    async fn untrusted_request_template_is_rejected() {
+        let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = submissions.clone();
+        let state = answering_app_state_with_request(
+            Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                ..Default::default()
+            }),
+            jinja_formatter("served"),
+            None,
+            move |request| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                chunk(request.rid.as_str(), "ok", true)
+            },
+        );
+        let app = super::super::routes().with_state(state);
+        for stream in [false, true] {
+            let body = serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": stream,
+                "chat_template_kwargs": {"chat_template": "custom"}
+            });
+            let response = post_json(app.clone(), "/v1/chat/completions", body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body_json(response).await,
+                super::super::error_payload(
+                    StatusCode::BAD_REQUEST,
+                    sglang_processor::REQUEST_CHAT_TEMPLATE_ERROR,
+                )
+            );
+        }
+        assert_eq!(submissions.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// The typed chat path submits the trusted replacement's rendered prompt,
+    /// rather than the checkpoint's own template.
+    #[tokio::test]
+    async fn trusted_request_template_reaches_typed_chat() {
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = prompts.clone();
+        let state = answering_app_state_with_request(
+            Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                trust_request_chat_template: true,
+                ..Default::default()
+            }),
+            jinja_formatter("served:{{ messages[0].content }}"),
+            None,
+            move |request| {
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generation");
+                };
+                let prompt = generate.chat_prompt.as_ref().expect("rendered chat");
+                seen.lock().unwrap().push(prompt.prompt.as_str().to_owned());
+                chunk(request.rid.as_str(), "ok", true)
+            },
+        );
+        let app = super::super::routes().with_state(state);
+        let response = post_json(
+            app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "chat_template_kwargs": {
+                    "chat_template": "custom:{{ messages[0].content }}"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(prompts.lock().unwrap().as_slice(), ["custom:Hi"]);
     }
 
     /// Images and videos each ride along in Python's order; audio or file
