@@ -600,41 +600,50 @@ class TestValidatorMembers(CustomTestCase):
             self.check(a, b)
 
     def test_group_logical_identity(self):
-        from sglang.srt.distributed.parallel_state import GroupCoordinator
+        from sglang.srt.distributed import parallel_state
 
-        def group(name):
-            g = GroupCoordinator.__new__(GroupCoordinator)
-            g.unique_name = name
-            g.ranks = [1, 3]
-            g.rank = 1
-            g.rank_in_group = 0
-            g.world_size = 2
-            g.device = torch.device("cuda")
-            return g
+        def group(ranks):
+            return parallel_state.init_world_group(
+                ranks=ranks, local_rank=0, backend="gloo"
+            )
 
         a, b = nn.Module(), nn.Module()
-        a.group = group("tp:0")
-        b.group = group("tp:5")
+        with (
+            mock.patch.object(torch.distributed, "get_rank", return_value=1),
+            mock.patch.object(torch.distributed, "new_group", return_value=object()),
+            mock.patch.dict(parallel_state._groups),
+            mock.patch.dict(parallel_state._group_name_counter),
+        ):
+            a.group = group([1, 3])
+            b.group = group([1, 3])
+            other_ranks = group([1, 2])
+        self.assertNotEqual(a.group.unique_name, b.group.unique_name)
         self.check(a, b)
         b.group.unique_name = "pp:5"
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(a, b)
-        b.group.unique_name = "tp:5"
-        b.group.ranks = [1, 2]
+        b.group = other_ranks
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(a, b)
 
     def test_multimem_gatherer_uninitialized_vs_disabled(self):
+        from sglang.srt.distributed import parallel_state
         from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
             MultimemAllGatherer,
         )
+        from sglang.srt.runtime_context import override_platform
 
         a, b = nn.Module(), nn.Module()
-        for model in (a, b):
-            model.gatherer = MultimemAllGatherer.__new__(MultimemAllGatherer)
-            model.gatherer._state = MultimemAllGatherer._UNINIT
+        tp_group = types.SimpleNamespace(world_size=1)
+        with (
+            override_platform(is_cuda=True),
+            mock.patch.object(parallel_state, "get_tp_group", return_value=tp_group),
+        ):
+            a.gatherer = MultimemAllGatherer(max_tokens=1)
+            b.gatherer = MultimemAllGatherer(max_tokens=1)
+            disabled = MultimemAllGatherer(max_tokens=1, enabled=False)
         self.check(a, b)
-        b.gatherer._state = None
+        b.gatherer = disabled
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(a, b)
 
