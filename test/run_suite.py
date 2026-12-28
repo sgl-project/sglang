@@ -141,6 +141,7 @@ PER_COMMIT_SUITES = {
     HWBackend.MLU: [
         "extra-test-1-mlu",
         "extra-test-2-mlu",
+        "extra-test-4-mlu",
     ],
 }
 
@@ -189,6 +190,7 @@ NIGHTLY_SUITES = {
     ],
     HWBackend.MLU: [
         "nightly-test-1-mlu",
+        "nightly-test-2-mlu",
     ],
     HWBackend.CPU: [
         "nightly-test-cpu-intel",
@@ -429,6 +431,7 @@ def run_a_suite(args):
         retry_wait_seconds=args.retry_wait_seconds,
         fork_worker_batch_size=args.fork_worker_batch_size,
         fork_worker_preload=args.fork_worker_preload,
+        fork_worker_concurrency=args.fork_worker_concurrency,
         timeout_overrides=dict(args.timeout_override),
     )
 
@@ -570,10 +573,21 @@ def main():
             "the common numpy/torch/triton stack."
         ),
     )
+    parser.add_argument(
+        "--fork-worker-concurrency",
+        type=int,
+        default=1,
+        help=(
+            "Number of preloaded fork workers running files concurrently "
+            "(default: 1, sequential; requires --fork-worker-batch-size > 1)."
+        ),
+    )
     args = parser.parse_args()
 
     if args.fork_worker_batch_size <= 0:
         parser.error("--fork-worker-batch-size must be positive")
+    if args.fork_worker_concurrency <= 0:
+        parser.error("--fork-worker-concurrency must be positive")
 
     # Validate auto-partition arguments
     if (args.auto_partition_id is not None) != (args.auto_partition_size is not None):

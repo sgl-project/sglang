@@ -643,9 +643,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For two-batch overlap
     tbo_split_seq_index: Optional[int] = None
 
-    # the decode graph owns input_ids and positions until replay or eager fallback
-    input_ids_from_graph: bool = False
-
     # === Borrowed from ScheduleBatch: host metadata (CPU lists / mirrors) ===
     # Optional seq_lens on cpu (CPU mirror of seq_lens)
     seq_lens_cpu: Optional[torch.Tensor] = None
@@ -1072,7 +1069,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         pp_loras: Optional[set[Optional[str]]] = None,
         iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
-        input_ids_from_graph: bool = False,
     ):
         # init_new must not mutate ScheduleBatch; use explicit forward overrides.
         # Speculative forwards share iteration_ids and select their write_cols;
@@ -1217,7 +1213,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             tbo_split_seq_index=batch.tbo_split_seq_index,
-            input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
             input_candidate_selectors=input_candidate_selectors(batch),
@@ -1344,7 +1339,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         # Init position information
         if ret.forward_mode.is_decode() or ret.forward_mode.is_target_verify():
-            if ret.positions is None and not ret.input_ids_from_graph:
+            if ret.positions is None:
                 ret.positions = clamp_position(batch.seq_lens)
         else:
             if isinstance(extend_seq_lens, list):
@@ -1968,6 +1963,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
+        if tensor.shape[0] == size:
+            return tensor
         if value == 0:
             return torch.cat(
                 [tensor, tensor.new_zeros(size - tensor.shape[0], *tensor.shape[1:])],
@@ -2279,7 +2276,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.forward_mode.is_idle()
                     or self.forward_mode.is_extend_without_speculative()
                 )
-                late_layout = torch.empty(2 * sync_group_size, dtype=torch.int64)
+                # Attention TP ranks share one request batch and report the same
+                # tail length. The collective still receives every rank's vote.
+                late_layout = torch.empty(
+                    2 * sync_group_size * attn_tp_size, dtype=torch.int64
+                )
                 all_gather_single(
                     late_layout,
                     torch.tensor(
@@ -2287,7 +2288,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ),
                     group=get_parallel().tp_group.cpu_group,
                 )
-                late_rows, tail_graph_votes = late_layout.view(-1, 2).T.tolist()
+                late_rows, tail_graph_votes = late_layout.view(sync_group_size, -1, 2)[
+                    :, 0
+                ].T.tolist()
                 self.global_late_layer_num_tokens_cpu = late_rows
                 self.global_late_layer_tail_graph_compatible = all(tail_graph_votes)
 
