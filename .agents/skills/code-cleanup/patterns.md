@@ -339,9 +339,9 @@ Examples: #41818, #44803, #5005 / #5048 / #5052, #38375, #45389 / #46625.
 
 **C5. A deprecated user-facing name (flag, env var, endpoint, importable module) keeps working with a visible warning naming the replacement for at least two releases; it is removed in a batch once no in-repo caller uses it, and where out-of-tree code may still call it, it becomes a tombstone that raises.**
 #40795 removed deprecations that had shipped two releases and had no in-repo users.
-`/get_model_info` and `/get_server_info`, deprecated in #13273, are still served because the
-frontend client, the Rust server and tests call them (#13607 moved the callers and was
-reverted by #14533). #25821's NSA aliases went in three batches (#38375, #40795, #47990).
+The `/get_model_info` and `/get_server_info` aliases, deprecated in #13273, were removed
+together with their last in-repo callers (#13607, an earlier move of the callers, was reverted
+by #14533). #25821's NSA aliases went in three batches (#38375, #40795, #47990).
 `get_global_server_args` stays importable and raises naming both replacements (#38375).
 Spot: `*WithAlias(`, `deprecated_name=`, `_DEPRECATED_ENVS`, `Deprecated*Action`,
 `FutureWarning` shims, dated `TODO: remove ... after <date>`. The warning must be visible
