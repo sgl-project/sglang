@@ -144,10 +144,7 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
             recv_from_tokenizer=None,
             recv_skipper=None,
             input_blocker=blocker,
-            mm_receiver=None,
-            model_config=None,
             max_recv_per_poll=-1,
-            request_retirer=Mock(),
             get_last_batch=lambda: None,
             rust_server_mode=False,
         )
@@ -321,6 +318,7 @@ class TestColocatedHttpBatchGuards(CustomTestCase):
         blocker, _ = _blocker(self)
         manager = TokenizerManager.__new__(TokenizerManager)
         manager.rid_to_state = {}
+        manager.mm_processor = None
         manager._should_use_batch_tokenization = Mock(return_value=False)
         sent = []
         released = []

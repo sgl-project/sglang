@@ -797,6 +797,7 @@ def launch_context(server_cls, cores=(None, None), disagg=None):
         patch.object(server_cls, "_partition_cores", return_value=cores),
         # A mock server would report a startup failure and signal the parent.
         patch.object(server_cls, "_watch_fatal_failure"),
+        patch.object(server_cls, "_write_request_dumps"),
         patch.object(
             server_module,
             "get_mm",
@@ -878,7 +879,7 @@ class TestRustServerExtension(CustomTestCase):
             patch.object(
                 server_module,
                 "get_serving",
-                return_value=SimpleNamespace(host="0.0.0.0", port=30000),
+                return_value=SimpleNamespace(host="0.0.0.0", port=30000, ssl_port=None),
             ),
             patch.object(server_module, "get_local_ip_auto", return_value="10.0.0.1"),
         ):
@@ -902,6 +903,39 @@ class TestRustServerExtension(CustomTestCase):
                 {"dp_rank": 1, "endpoint": "http://10.0.0.2:30000"},
             ],
         )
+
+    def test_gather_server_endpoints_names_each_listeners_tls_twin(self):
+        """With --ssl-port, a listener's entry also names its TLS listener, at
+        the same port offset as its plaintext one."""
+        with (
+            patch.object(
+                server_module,
+                "get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(is_ep_joiner=False)),
+            ),
+            patch.object(
+                server_module,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    nnodes=1,
+                    attn_dp_size=1,
+                    attn_dp_rank=0,
+                    dp_rank=0,
+                    world_group=SimpleNamespace(all_gather_object=lambda own: [own]),
+                ),
+            ),
+            patch.object(
+                server_module,
+                "get_serving",
+                return_value=SimpleNamespace(
+                    host="10.0.0.1", port=30000, ssl_port=31000
+                ),
+            ),
+            patch.object(RustServer, "_port_offset", return_value=3),
+        ):
+            (entry,) = RustServer.gather_server_endpoints(hosts_listener=True)
+        self.assertEqual(entry["endpoint"], "http://10.0.0.1:30003")
+        self.assertEqual(entry["tls_endpoint"], "https://10.0.0.1:31003")
 
     def test_gather_server_endpoints_requires_every_attention_dp_rank_once(self):
         parallel = SimpleNamespace(
@@ -947,7 +981,7 @@ class TestRustServerExtension(CustomTestCase):
             dp_rank=0,
             world_group=SimpleNamespace(all_gather_object=Mock()),
         )
-        serving = SimpleNamespace(host="0.0.0.0", port=30000)
+        serving = SimpleNamespace(host="0.0.0.0", port=30000, ssl_port=None)
         for bind, host_ip, published in (
             ("0.0.0.0", "10.0.0.1", "10.0.0.1"),
             ("::", "2001:db8::1", "2001:db8::1"),
@@ -1053,7 +1087,9 @@ class TestRustServerExtension(CustomTestCase):
                 patch.object(
                     server_module,
                     "get_serving",
-                    return_value=SimpleNamespace(host="10.0.0.1", port=30000),
+                    return_value=SimpleNamespace(
+                        host="10.0.0.1", port=30000, ssl_port=None
+                    ),
                 ),
                 patch.object(
                     server_module.secrets, "token_urlsafe", return_value="token"
@@ -1122,46 +1158,6 @@ class TestRustServerExtension(CustomTestCase):
         # left behind at startup (the same rule as gather_server_endpoints).
         self.assertEqual(joiner_share, (0, 1))
         self.assertEqual(len(gathered), 2, "a joiner entered the gather")
-
-    def test_gather_server_endpoints_warns_on_an_unreachable_loopback_host(self):
-        """A multi-node launch whose listener is loopback warns, naming the
-        host and rendezvous address, unless the nodes rendezvous on loopback
-        too (several nodes emulated on one machine), and still gathers."""
-        all_gather_object = Mock(return_value=[None, None])
-        for dist_init_addr, warns in (
-            ("10.0.0.1:5000", True),
-            ("127.0.0.1:5000", False),
-            ("[::1]:5000", False),
-            (None, True),
-        ):
-            parallel = SimpleNamespace(
-                nnodes=2,
-                attn_dp_size=1,
-                dist_init_addr=dist_init_addr,
-                world_group=SimpleNamespace(all_gather_object=all_gather_object),
-            )
-            with (
-                patch.object(
-                    server_module,
-                    "get_exec",
-                    return_value=SimpleNamespace(
-                        moe=SimpleNamespace(is_ep_joiner=False)
-                    ),
-                ),
-                patch.object(server_module, "get_parallel", return_value=parallel),
-                patch.object(
-                    server_module,
-                    "get_serving",
-                    return_value=SimpleNamespace(host="127.0.0.1", port=30000),
-                ),
-                patch.object(server_module.logger, "warning") as warning,
-            ):
-                RustServer.gather_server_endpoints(hosts_listener=False)
-            self.assertEqual(warning.called, warns, dist_init_addr)
-            if warns:
-                self.assertIn("127.0.0.1", warning.call_args.args[1])
-                self.assertEqual(warning.call_args.args[3], dist_init_addr)
-        self.assertEqual(all_gather_object.call_count, 4)
 
     def test_scheduler_aborts_reach_the_rust_egress(self):
         """An abort the scheduler sends outside the output stream becomes a

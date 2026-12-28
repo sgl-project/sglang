@@ -62,7 +62,7 @@ try:
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
     from sglang.srt.model_executor import pool_configurator
     from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
-    from sglang.srt.runtime_context import get_context
+    from sglang.srt.runtime_context import get_context, override_platform
 finally:
     _device_utils.is_npu = _real_is_npu
     _utils.is_npu = _real_utils_is_npu
@@ -775,6 +775,7 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         self.assertTrue(kwargs["kv_capability"].main_kv_packed)
         self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
 
+    @override_platform(is_npu=True)
     def test_a_draft_that_cannot_read_the_record_keeps_its_compute_dtype(self):
         """INT8 is the packed DSA record only: a dense draft, a DSA draft on
         another backend or an unknown draft would cast K/V to INT8 without
