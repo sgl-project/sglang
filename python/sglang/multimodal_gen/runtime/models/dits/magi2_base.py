@@ -672,45 +672,10 @@ def _npu_triton_available():
     return is_ascend_950() and find_spec("triton") is not None
 
 
-def _npu_mhc_backend():
-    backend = envs.SGLANG_MAGI2_NPU_MHC_BACKEND
-    if backend not in ("auto", "torch", "triton", "cann"):
-        raise ValueError(
-            "SGLANG_MAGI2_NPU_MHC_BACKEND expects auto, torch, triton or cann"
-        )
-    return backend
-
-
-@lru_cache(maxsize=1)
-def _cann_mhc_ops():
-    import torch_npu
-
-    sinkhorn = getattr(torch_npu, "npu_mhc_sinkhorn", None)
-    try:
-        from cann_ops_transformer.ops import mhc_post
-    except ImportError:
-        mhc_post = getattr(torch_npu, "npu_mhc_post", None)
-    if mhc_post is None and sinkhorn is None:
-        raise RuntimeError(
-            "MAGI-2 mHC requires CANN mhc_post or torch_npu.npu_mhc_sinkhorn"
-        )
-    return sinkhorn, mhc_post
-
-
-def _mhc_post(op, streams, mix, y, post):
-    # CANN expects H_res transposed.
-    matrix = mix.bfloat16().float().transpose(1, 2).contiguous()
-    weights = (2 * post.sigmoid()).bfloat16().float()
-    return op(streams.contiguous(), matrix, y.contiguous(), weights)
-
-
 class _HyperConnection(nn.Module):
     def __init__(self, cfg, modalities):
         super().__init__()
         n = self.streams = cfg.num_stream
-        self.npu_mhc_backend = (
-            _npu_mhc_backend() if current_platform.is_npu() else "torch"
-        )
         self.proj = Magi2ModalityLinear(
             n * cfg.hidden_size, n * (n + 2), num_modality=modalities
         ).float()
@@ -890,29 +855,15 @@ class _HyperConnection(nn.Module):
         npu_mhc = streams.device.type == "npu" and n == 4 and len(streams) > 0
         triton_mix = (
             npu_mhc
-            and (
-                self.npu_mhc_backend == "triton"
-                or (self.npu_mhc_backend == "auto" and _npu_triton_available())
-            )
+            and _npu_triton_available()
             and streams.dtype == torch.bfloat16
             and streams.shape[-1] == 6144
             and request_allows("high")
         )
-        sinkhorn = post_op = None
-        if npu_mhc and self.npu_mhc_backend == "cann":
-            sinkhorn, post_op = _cann_mhc_ops()
-        if sinkhorn is not None:
-            # CANN counts softmax as the first row step and ends on a column.
-            mix = sinkhorn(residual.contiguous(), eps=1e-12, num_iters=20, out_flag=0)[
-                0
-            ]
+        mix = residual.softmax(-1) + 1e-12
+        for _ in range(20):
+            mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
             mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
-            logger.info_once("[magi2] CANN mHC Sinkhorn executed")
-        else:
-            mix = residual.softmax(-1) + 1e-12
-            for _ in range(20):
-                mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
-                mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
         pre_weight = pre.sigmoid().bfloat16().float().unsqueeze(1)
         if triton_mix:
             from sglang.kernels.ops.diffusion.modulate.magi2_mhc_triton import (
@@ -988,10 +939,6 @@ class _HyperConnection(nn.Module):
             return result
         y = branch(x, ids, *args)
         del x
-        if post_op is not None:
-            result = _mhc_post(post_op, streams, mix, y, post)
-            logger.info_once("[magi2] CANN mHC post executed")
-            return result
         if streams.device.type == "npu":
             result = (
                 streams
@@ -3317,10 +3264,7 @@ class _Block(nn.Module):
                 reuse_streams=reuse,
             )
             # Cache-DiT retains the block input, not the private attention result.
-            if (
-                hidden_states.device.type == "npu"
-                and self.mhc_attn.npu_mhc_backend != "cann"
-            ):
+            if hidden_states.device.type == "npu":
                 reuse = True
             if isinstance(self.mlp, _MoE):
                 return self.mhc_mlp(
