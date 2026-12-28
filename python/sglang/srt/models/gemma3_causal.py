@@ -253,13 +253,14 @@ class Gemma3Attention(nn.Module):
         # [s, h * head_dim]
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        # [s, h, head_dim]
-        q = q.unflatten(-1, (self.num_heads, self.head_dim))
+        # CPU RMSNorm requires 2D or 4D input. Keep the singleton axis through RoPE.
+        q = q.unflatten(-1, (1, self.num_heads, self.head_dim))
         q = self.q_norm(q)
-        k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+        k = k.unflatten(-1, (1, self.num_kv_heads, self.head_dim))
         k = self.k_norm(k)
         q, k = self.rotary_emb(positions, q, k)
 
+        q, k = q.squeeze(1), k.squeeze(1)
         attn_output = self.attn(q, k, v, forward_batch=forward_batch)
 
         # [s, h * head_dim]
