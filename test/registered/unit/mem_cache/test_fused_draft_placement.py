@@ -30,7 +30,6 @@ import msgspec
 import torch
 
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.kv.decl import (
     FullLifetime,
     MHAGeometry,
@@ -45,6 +44,7 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.layout.state import draft_state_entry_layout
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
@@ -685,7 +685,7 @@ class TestFusedDraftDecision(CustomTestCase):
         once built; by default one declaring an FP8 KV cache exactly when the
         host's dtype is FP8. ``quant_config_reads`` collects every read of it."""
         from sglang.srt.configs.model_config import AttentionArch
-        from sglang.srt.mem_cache import kv_cache_configurator as kvc
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kvc
         from sglang.srt.speculative import draft_worker_common
 
         cfg = kvc.KVCacheConfigurator.__new__(kvc.KVCacheConfigurator)
@@ -782,8 +782,10 @@ class TestFusedDraftDecision(CustomTestCase):
                 attn_dp_size=attn_dp_size,
             ),
             patch.object(kvc, "get_memory", return_value=memory),
-            patch.object(kvc, "_draft_quant_config", read_draft_quant_config),
-            patch.object(kvc, "_is_hip", False),
+            patch.object(
+                kvc.sizing_helpers, "_draft_quant_config", read_draft_quant_config
+            ),
+            patch.object(kvc.sizing_helpers, "_is_hip", False),
             patch.object(
                 kvc,
                 "get_disagg",
