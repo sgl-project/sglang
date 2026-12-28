@@ -838,6 +838,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For Qwen2-VL
     mrope_positions: torch.Tensor = None
 
+    # Eager draft selection survives registry copies. Other batches leave it unset.
+    _qwen_mtp_last_token_only: Optional[bool] = None
+
     # For two-batch overlap
     tbo_parent_token_range: Optional[Tuple[int, int]] = None
     # This DP rank's first row in the parent's gathered layout; non-EP DP TBO only.
