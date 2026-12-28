@@ -1377,9 +1377,10 @@ class SchedulerPPMixin:
                 get_context().override("pp_copy_engine", pp_transport_backend="nccl")
             return
         model_runner = self.tp_worker.model_runner
+        disaggregation_mode = get_disagg().disaggregation_mode
         refusal = copy_engine_refusal(
             backend=parallel.pp_transport_backend,
-            disaggregation_mode=get_disagg().disaggregation_mode,
+            disaggregation_mode=disaggregation_mode,
             on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
             attn_tp_size=parallel.attn_tp_size,
             enable_memory_saver=get_exec().features.enable_memory_saver,
@@ -1410,7 +1411,8 @@ class SchedulerPPMixin:
         elif parallel.pp_transport_backend == "copy_engine":
             logger.warning("PP transport: nccl (%s)", refusal)
         else:
-            logger.info("PP transport: nccl")
+            reason = f" ({refusal})" if disaggregation_mode == "prefill" else ""
+            logger.info("PP transport: nccl%s", reason)
         # Model code that avoids streams of its own beside the copy engine reads this.
         get_context().override(
             "pp_copy_engine",

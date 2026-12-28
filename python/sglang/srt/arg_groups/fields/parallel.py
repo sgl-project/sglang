@@ -79,14 +79,14 @@ class Parallel(msgspec.Struct):
         str,
         Arg(
             help="How a pipeline stage sends its hidden states to the next. "
-            "'auto' is currently 'nccl'. 'copy_engine' uses copy engines on a PD "
-            "prefill server on NVIDIA CUDA with attention TP size 1 when every "
-            "pipeline rank reaches the others over NVLink, and NCCL otherwise. It "
-            "takes a staging buffer the size of the largest prefill chunk's stage "
-            "message on every rank, before the KV cache is sized, so the KV cache is "
-            "slightly smaller. Stages no longer wait for each other to exchange a "
-            "message, which helps most when their batches take different times, as "
-            "with long prompts.",
+            "'auto' and 'copy_engine' use copy engines on a PD prefill server on "
+            "NVIDIA CUDA with attention TP size 1 when every pipeline rank reaches "
+            "the others over NVLink, and NCCL otherwise; 'copy_engine' warns when it "
+            "falls back. A stage can send before the next one is ready to receive, "
+            "which helps most when their batches take different times, as with long "
+            "prompts. The copy engine takes a staging buffer the size of the largest "
+            "prefill chunk's stage message on every rank, before the KV cache is "
+            "sized, so the KV cache is slightly smaller. 'nccl' turns it off.",
             choices=["auto", "nccl", "copy_engine"],
         ),
     ] = "auto"

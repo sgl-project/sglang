@@ -325,12 +325,12 @@ class TestCopyEngineScheduling(CustomTestCase):
 
 
 class TestCopyEngineSelection(CustomTestCase):
-    def test_copy_engine_runs_only_when_asked_for_on_a_pd_prefill_server(self):
+    def test_auto_picks_the_copy_engine_only_on_a_pd_prefill_server(self):
         cases = (
             ({}, True),
             (dict(disaggregation_mode="null"), False),
             (dict(disaggregation_mode="decode"), False),
-            (dict(backend="auto"), False),
+            (dict(backend="copy_engine"), True),
             (dict(backend="nccl"), False),
             (dict(on_cuda=False), False),
             (dict(attn_tp_size=2), False),
@@ -339,7 +339,7 @@ class TestCopyEngineSelection(CustomTestCase):
         )
         for overrides, allowed in cases:
             args = dict(
-                backend="copy_engine",
+                backend="auto",
                 disaggregation_mode="prefill",
                 on_cuda=True,
                 attn_tp_size=1,
