@@ -34,6 +34,7 @@ from sglang.srt.configs.unlimited_ocr_v2 import (
     UocrDocumentConfig,
 )
 from sglang.srt.hf_transformers import get_config
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -349,6 +350,51 @@ class TestNemotronLabsDiffusionConfig(CustomTestCase):
             self.assertIsInstance(config, NemotronLabsDiffusionConfig)
             self.assertEqual(config.rope_parameters["rope_type"], "yarn")
             self.assertNotIn("type", config.rope_parameters)
+
+
+class TestMatryoshkaEmbeddingWidth(CustomTestCase):
+    @staticmethod
+    def _config(checkpoint, **extra):
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=16,
+            intermediate_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=2,
+            vocab_size=128,
+            is_matryoshka=True,
+            **extra,
+        ).save_pretrained(checkpoint)
+        return ModelConfig(model_path=checkpoint)
+
+    def test_dimensions_above_projected_width_are_rejected(self):
+        """A matryoshka request wider than the model's projected embedding
+        output must be rejected, not silently truncated to the projection
+        width."""
+        with TemporaryDirectory() as checkpoint:
+            config = self._config(checkpoint, embedding_dim=8)
+        manager = SimpleNamespace(model_config=config)
+        TokenizerManager._validate_for_matryoshka_dim(
+            manager, SimpleNamespace(dimensions=8)
+        )
+        with self.assertRaisesRegex(ValueError, "max embedding dimension: 8"):
+            TokenizerManager._validate_for_matryoshka_dim(
+                manager, SimpleNamespace(dimensions=12)
+            )
+
+    def test_without_projection_the_bound_stays_hidden_size(self):
+        """Models without an output projection keep the full hidden_size as
+        the matryoshka upper bound."""
+        with TemporaryDirectory() as checkpoint:
+            config = self._config(checkpoint)
+        manager = SimpleNamespace(model_config=config)
+        TokenizerManager._validate_for_matryoshka_dim(
+            manager, SimpleNamespace(dimensions=16)
+        )
+        with self.assertRaisesRegex(ValueError, "max embedding dimension: 16"):
+            TokenizerManager._validate_for_matryoshka_dim(
+                manager, SimpleNamespace(dimensions=17)
+            )
 
 
 if __name__ == "__main__":

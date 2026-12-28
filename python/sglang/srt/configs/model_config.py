@@ -1302,6 +1302,11 @@ class ModelConfig:
         self.is_matryoshka = self.matryoshka_dimensions or getattr(
             self.hf_config, "is_matryoshka", False
         )
+        # Pooled output width: projection heads (e.g. EmbeddingGemma2) emit
+        # embedding_dim, which can be narrower than hidden_size.
+        self.embedding_size = (
+            getattr(self.hf_text_config, "embedding_dim", None) or self.hidden_size
+        )
 
     @staticmethod
     def from_server_args(

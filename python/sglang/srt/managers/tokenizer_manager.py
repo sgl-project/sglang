@@ -2563,9 +2563,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"using other output dimensions will lead to poor results."
             )
 
-        if obj.dimensions > self.model_config.hidden_size:
+        if obj.dimensions > self.model_config.embedding_size:
             raise ValueError(
-                f"Provided dimensions are greater than max embedding dimension: {self.model_config.hidden_size}"
+                f"Provided dimensions are greater than max embedding dimension: {self.model_config.embedding_size}"
             )
 
     def _validate_token_ids_logprob_rows(self, obj: GenerateReqInput) -> None:
