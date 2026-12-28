@@ -410,20 +410,17 @@ class DeepSeekRecipeChatEncodingAdapter:
         self, request: ChatCompletionRequest
     ) -> DeepSeekRecipeOutputParser:
         response_format = request.response_format
-        continued = (
-            _trailing_assistant_turn(
-                _normalize_messages(
-                    [
-                        message.model_dump(
-                            exclude_unset=True, by_alias=True, mode="json"
-                        )
-                        for message in request.messages[-1:]
-                    ]
-                )
+        continued = None
+        if request.continue_final_message and request.messages[-1].role == "assistant":
+            [last] = _normalize_messages(
+                [
+                    request.messages[-1].model_dump(
+                        exclude_unset=True, by_alias=True, mode="json"
+                    )
+                ]
             )
-            if request.continue_final_message
-            else None
-        )
+            # Any content type: recipe continues a list as it does a string.
+            continued = {key: last[key] for key in last if key != "tool_calls"}
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
             thinking_stage=self.deepseek_recipe.parse_start(

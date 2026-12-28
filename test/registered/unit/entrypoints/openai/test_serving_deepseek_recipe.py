@@ -298,6 +298,30 @@ class TestHandlerRequestSemantics(CustomTestCase):
         }
         self.assertEqual(prompt(explicit), reference)
 
+        # Parsing a continued turn must start where its prompt ends.
+        def continue_turn(assistant):
+            fields = {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "prefix": True, **assistant},
+                ],
+                "chat_template_kwargs": {"thinking": True},
+            }
+            processed = chat._process_messages(ChatCompletionRequest(**fields), False)
+            return processed.prompt_ids, self._parse(chat, " More.", **fields)[:2]
+
+        thought = {"type": "thinking", "thinking": "Hmm"}
+        for name, parts, string, parsed in (
+            ("continued answer", [thought, text], "Checking.", (None, " More.")),
+            ("continued reasoning", [thought], "", (" More.", "")),
+        ):
+            with self.subTest(name):
+                reference = continue_turn(
+                    {"content": string, "reasoning_content": "Hmm"}
+                )
+                self.assertEqual(reference[1], parsed)
+                self.assertEqual(continue_turn({"content": parts}), reference)
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
