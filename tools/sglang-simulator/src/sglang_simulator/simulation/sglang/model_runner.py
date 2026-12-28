@@ -1,10 +1,12 @@
 import logging
 import math
+import sys
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from unittest.mock import patch
 
 import torch
+from msgspec.structs import replace
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
 from sglang_simulator.simulation.sglang.forward_timing import (
@@ -157,6 +159,7 @@ class C_ModelRunnerHook(BaseHook):
 
             with (
                 model_parallel_layout(self.server_args),
+                _deployment_dcp(self.server_args),
                 getattr(self, "model_context", nullcontext)(),
                 _cpu_meta_quant_compat(self.device),
             ):
@@ -252,7 +255,14 @@ class C_ModelRunnerHook(BaseHook):
                         and upstream_pp is not None
                         and any(b.reqs for b in batches)
                     ):
-                        comm_batch = next((b for b in batches if b.reqs), local_batch)
+                        # Decode-only hop costs apply only if every active
+                        # attention replica is decoding, regardless of rank order.
+                        comm_batch = batches[0]
+                        if len(batches) > 1:
+                            comm_batch = max(
+                                (b for b in batches if b.reqs),
+                                key=lambda b: (b.is_prefill(), b.num_context_tokens),
+                            )
                         hop_comm = float(
                             self.simulation_predictor.predict_pp_comm_time(
                                 comm_batch,
@@ -292,14 +302,21 @@ class C_ModelRunnerHook(BaseHook):
             # batch's forward and overlap with PP upstream activation waits.
             # When the H2D copy was fenced behind forward_stream (overlap
             # scheduling), H2D cannot start until the prior forward finishes.
+            # Kernel-backend H2D runs on GPU SMs and shares SM/HBM cycles with
+            # forward_stream, so layer-wise hiding does not remove its cost.
             load_start = max(now, self.simulation_ready_at) if load_fenced else now
+            effective_load_layers = (
+                1
+                if load > 0 and self.server_args.hicache_io_backend == "kernel"
+                else load_layers
+            )
             self.simulation_ready_at, visible_load = compute_pipelined_step_timing(
                 now=now,
                 prev_ready_at=self.simulation_ready_at,
                 upstream_ready_at=upstream_ready_at,
                 stage_duration=stage_duration,
                 load_duration=load,
-                load_layers=load_layers,
+                load_layers=effective_load_layers,
                 load_start=load_start,
                 sync_deadlines_fn=sync_deadlines_fn,
             )
@@ -427,14 +444,37 @@ class C_ModelRunnerHook(BaseHook):
         target.init_cuda_graphs = wrapped_init_cuda_graphs
 
 
+def _deployment_dcp(server_args):
+    """Expose the deployment width for sizing, without changing CPU allocation."""
+    topology = getattr(server_args, "_simulator_parallel", None)
+    if topology is None or topology.dcp_size == 1:
+        return nullcontext()
+
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    width = topology.dcp_size
+    return parallel.override(
+        attn_dcp_size=width,
+        attn_dcp_rank=parallel.attn_tp_rank % width,
+        dcp_size=width,
+        dcp_enabled=True,
+    )
+
+
 class C_KVCacheConfiguratorHook(BaseHook):
     HOOK_CLASS_NAME = "KVCacheConfigurator"
-    HOOK_MODULE_NAME = "sglang.srt.mem_cache.kv_cache_configurator"
+    HOOK_MODULE_NAME = (
+        r"^sglang\.srt\.mem_cache\.kv_cache_configurator(?:\.configurator)?$"
+    )
+    REGEX = True
 
     @classmethod
     def hook(cls, target):
         original_profile = target._profile_available_bytes
         original_from_budget = target.config_from_budget
+        original_resolve = target._resolve_memory_pool_config
+        original_sizes = target._derive_pool_sizes
         original_configure = target.configure
         original_build_kv = target._build_token_to_kv_pool
         supports_cpu_fp8_quant_method = hasattr(target, "_build_mha_quant_method")
@@ -452,7 +492,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
             # CPU while modeling the target accelerator's FP8 cache. Suppress the
             # physical-CPU predicate only while native compact pools are built;
             # all other platform capabilities and the logical dtype stay intact.
-            from sglang.srt.mem_cache.kv_cache_configurator import current_platform
+            from sglang.srt.platforms import current_platform
 
             original_is_cpu = current_platform.is_cpu
             current_platform.is_cpu = lambda: False
@@ -465,7 +505,8 @@ class C_KVCacheConfiguratorHook(BaseHook):
             from sglang.srt.eplb.expert_location import (
                 get_global_expert_location_metadata,
             )
-            from sglang.srt.mem_cache import kv_cache_configurator
+
+            kv_cache_configurator = sys.modules[target.__module__]
 
             capacity = ConfigManager.get_platform_config().device.hbm_capacity_gb
             if capacity is None:
@@ -523,7 +564,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
         def config_from_budget(self, budget_bytes, *, cap_tokens=None):
             if budget_bytes is not None:
                 return original_from_budget(self, budget_bytes, cap_tokens=cap_tokens)
-            from sglang.srt.model_executor.pool_configurator import (
+            from sglang.srt.mem_cache.kv_cache_configurator import (
                 create_memory_pool_configurator,
             )
             from sglang.srt.runtime_context import get_schedule
@@ -537,6 +578,23 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 self
             ).calculate_pool_sizes_from_max_tokens(limit, get_schedule().page_size)
 
+        def resolve_memory_pool_config(self, pre_model_load_memory):
+            # Request limits and finalization must use per-rank physical rows.
+            with _deployment_dcp(self.server_args):
+                return original_resolve(self, pre_model_load_memory)
+
+        def derive_pool_sizes(self, *, config):
+            # Only the CPU allocator needs logical tokens. Keep the reusable
+            # budget in physical rows, including any full/SWA sub-pool limits.
+            with _deployment_dcp(self.server_args) as deployment:
+                sizes = original_sizes(self, config=config)
+                if deployment is None:
+                    return sizes
+                logical = self.logical_token_capacity(
+                    max_total_num_tokens=sizes.max_total_num_tokens
+                )
+                return replace(sizes, max_total_num_tokens=logical)
+
         def wrapped_build_kv(self, *args, **kwargs):
             with MetaFactories(payload_only=True):
                 return original_build_kv(self, *args, **kwargs)
@@ -546,6 +604,8 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 return wrapped_configure(self, *args, **kwargs)
 
         target.config_from_budget = config_from_budget
+        target._resolve_memory_pool_config = resolve_memory_pool_config
+        target._derive_pool_sizes = derive_pool_sizes
         target.configure = configure
         target._profile_available_bytes = override_profile_available_bytes
         target._build_token_to_kv_pool = wrapped_build_kv

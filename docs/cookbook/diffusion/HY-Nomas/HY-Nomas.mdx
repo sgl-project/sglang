@@ -6,12 +6,11 @@ metatags:
 tag: EXPERIMENTAL
 modalities: [video]
 use_cases: [robotics]
-capabilities: [world-model]
+capabilities: [world-model, t2v]
+highlights: ["event-conditioned video", "segment-autoregressive", "realtime", "camera control"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["world model", "event-conditioned video", "segment-autoregressive", "realtime", "camera control"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=world-model">World Model</a><span>event-conditioned video</span><span>segment-autoregressive</span><span>realtime</span><span>camera control</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/HY-Nomas/hy-nomas.jsx';

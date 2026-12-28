@@ -22,6 +22,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.dcp.plan import build_dcp_token_transfer_plan
 from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
@@ -38,7 +39,6 @@ from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
     TransferKVChunk,
-    build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
     run_on_device,
 )
@@ -220,7 +220,6 @@ class MoriKVManager(CommonKVManager):
         self.transfer_lock = threading.Lock()
         self._submission_local = _SubmissionLocal()
         self._zmq_ctx = zmq.Context()
-        self._socket_local = threading.local()
         # Set by teardown() to make worker threads exit (PoC: P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
@@ -604,65 +603,49 @@ class MoriKVManager(CommonKVManager):
             )
         )
 
-    def _connect_threadsafe(self, endpoint: str, is_ipv6: bool = False):
-        """Thread-local ZMQ socket cache with shared Context.
-
-        Each worker thread gets its own PUSH socket (ZMQ sockets are not
-        thread-safe), but all sockets share a single process-level Context
-        to avoid creating excessive I/O threads and TCP connections.
-        """
-        cache = getattr(self._socket_local, "socket_cache", None)
-        if cache is None:
-            cache = {}
-            self._socket_local.socket_cache = cache
-        if endpoint not in cache:
-            sock = self._zmq_ctx.socket(zmq.PUSH)
-            sock.setsockopt(zmq.SNDHWM, 0)
-            sock.setsockopt(zmq.SNDTIMEO, 5000)
-            sock.setsockopt(zmq.LINGER, 0)
-            if is_ipv6:
-                sock.setsockopt(zmq.IPV6, 1)
-            sock.connect(endpoint)
-            cache[endpoint] = sock
-        return cache[endpoint]
-
     def _on_transfer(self, transfer_info: TransferInfo) -> None:
         with self.transfer_lock:
-            # Accept metadata when room is not yet created (None) or
-            # in Bootstrapping. Reject for active/terminal states where
-            # the worker may already be using transfer_infos.
-            # None is allowed because metadata can arrive from decode
-            # before the prefill scheduler creates the MoriKVSender.
-            current = self.request_status.get(transfer_info.room)
-            if current is not None and current != KVPoll.Bootstrapping:
-                logger.debug(
-                    "Ignoring stale transfer info for room %s (status=%s)",
-                    transfer_info.room,
-                    current,
-                )
-                return
-            infos = self.transfer_infos.setdefault(transfer_info.room, {})
-            infos[transfer_info.engine_key] = transfer_info
-
-            if len(infos) >= transfer_info.required_dst_info_num:
-                chosen_prefix_len = self._on_transfer_info_ready(transfer_info.room)
-                # 0 means "no prefix hit", which is the same as "feature off".
-                if chosen_prefix_len > 0:
-                    # Surface incremental KV transfer at INFO so it's
-                    # visible without bumping the global log level.
-                    logger.info(
-                        "MoriKV incremental: room=%s prefix_len=%s peers=%s",
-                        transfer_info.room,
-                        chosen_prefix_len,
-                        len(infos),
-                    )
-                else:
+            with self._status_lock:
+                # Accept metadata when room is not yet created (None) or
+                # in Bootstrapping. Reject for active/terminal states where
+                # the worker may already be using transfer_infos.
+                # None is allowed because metadata can arrive from decode
+                # before the prefill scheduler creates the MoriKVSender.
+                current = self.request_status.get(transfer_info.room)
+                if current is not None and current != KVPoll.Bootstrapping:
                     logger.debug(
-                        "Bootstrap room %s got enough transfer info (%s), "
-                        "decode_prefix_len=0",
+                        "Ignoring stale transfer info for room %s (status=%s)",
                         transfer_info.room,
-                        len(infos),
+                        current,
                     )
+                    return
+                chosen_prefix_len = self._record_transfer_info_locked(
+                    transfer_info.room,
+                    transfer_info.engine_key,
+                    transfer_info,
+                    transfer_info.required_dst_info_num,
+                )
+                if chosen_prefix_len is None:
+                    return
+                num_infos = len(self.transfer_infos[transfer_info.room])
+
+            # 0 means "no prefix hit", which is the same as "feature off".
+            if chosen_prefix_len > 0:
+                # Surface incremental KV transfer at INFO so it's
+                # visible without bumping the global log level.
+                logger.info(
+                    "MoriKV incremental: room=%s prefix_len=%s peers=%s",
+                    transfer_info.room,
+                    chosen_prefix_len,
+                    num_infos,
+                )
+            else:
+                logger.debug(
+                    "Bootstrap room %s got enough transfer info (%s), "
+                    "decode_prefix_len=0",
+                    transfer_info.room,
+                    num_infos,
+                )
 
     def _on_abort_notification(self, notification: AbortNotification) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
@@ -878,8 +861,8 @@ class MoriKVManager(CommonKVManager):
             self.server_socket.close(linger=0)
         except Exception:
             logger.exception("Failed to close mori server_socket during teardown")
-        # destroy() force-closes every socket in the context (incl. per-thread
-        # cached PUSH sockets); plain term() would block waiting on them.
+        # destroy() force-closes every socket in the context (incl. cached PUSH
+        # sockets); plain term() would block waiting on them.
         try:
             self._zmq_ctx.destroy(linger=0)
         except Exception:
@@ -928,6 +911,12 @@ class MoriKVManager(CommonKVManager):
             self.check_peer_aux_buffer_count(
                 engine_key, len(register_info.dst_aux_mem_descs)
             )
+            try:
+                self.validate_aux_buffers(
+                    register_info.dst_aux_mem_descs, register_info.dst_aux_item_lens
+                )
+            except ValueError as exc:
+                register_info.aux_layout_error = str(exc)
         self.decode_kv_args_table[engine_key] = register_info
         logger.debug(
             "Registered decode peer %s (%s:%s)",
@@ -1349,13 +1338,18 @@ class MoriKVManager(CommonKVManager):
         dst_aux_index: int,
         room: int,
     ) -> List[MoriHandle]:
-        if not self._local_keys.aux or len(self._local_keys.aux) != len(
-            peer_info.dst_aux_mem_descs
+        if (
+            not self._local_keys.aux
+            or len(self._local_keys.aux) != len(peer_info.dst_aux_mem_descs)
+            or peer_info.dst_aux_item_lens is None
         ):
             return self.send_aux_tcp(peer_info, prefill_aux_index, dst_aux_index, room)
 
         peer = self._peers[peer_info.engine_key]
         copies = []
+        # validate_aux_buffers admits a decode whose hidden-states row is longer
+        # than ours.
+        dst_item_lens = peer_info.dst_aux_item_lens
         for i in range(len(self._local_keys.aux)):
             item_len = self.kv_args.aux_item_lens[i]
             copies.append(
@@ -1366,7 +1360,7 @@ class MoriKVManager(CommonKVManager):
                         [
                             (
                                 prefill_aux_index * item_len,
-                                dst_aux_index * item_len,
+                                dst_aux_index * dst_item_lens[i],
                                 item_len,
                             )
                         ]
@@ -1406,7 +1400,6 @@ class MoriKVManager(CommonKVManager):
         self, remote, dst_port, room, buffer_index, aux_index, data
     ):
         na = NetworkAddress(remote, dst_port)
-        socket = self._connect_threadsafe(na.to_tcp(), is_ipv6=na.is_ipv6)
         aux = AuxData(
             room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
         )
@@ -1416,7 +1409,8 @@ class MoriKVManager(CommonKVManager):
         else:
             body, blobs = mori_v1.encode_aux_data(aux)
             frames = self.wire_codec.encode(body, version=version, blobs=blobs)
-        socket.send_multipart(frames)
+        # Share the status PUSH socket so AUX_DATA stays ordered before Success.
+        self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def send_state(
         self,
@@ -1814,8 +1808,11 @@ class MoriKVManager(CommonKVManager):
         return statuses
 
     def _on_aux_data(self, aux: AuxData) -> None:
-        AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args, aux.buffer_index, aux.aux_index, aux.data
+        self._store_aux_row(
+            room=aux.room,
+            buffer_index=aux.buffer_index,
+            aux_index=aux.aux_index,
+            data=aux.data,
         )
 
     def _submit_kv_transfer(
@@ -1855,6 +1852,8 @@ class MoriKVManager(CommonKVManager):
                     raise RuntimeError(
                         f"Peer info missing for engine {info.engine_key}"
                     )
+                if peer_info.aux_layout_error is not None:
+                    raise ValueError(peer_info.aux_layout_error)
                 targets.append(TransferTarget(info=info, peer_info=peer_info))
 
         result_statuses: List[MoriHandle] = []
@@ -1936,6 +1935,7 @@ class MoriKVManager(CommonKVManager):
             dst_dcp_rank=self.dcp_rank,
             dst_state_layer_ids=kv_args.state_layer_ids,
             dst_kv_layer_ids=kv_args.kv_layer_ids,
+            dst_aux_item_lens=list(kv_args.aux_item_lens),
         )
 
     def build_receiver_registration_message(self) -> List[bytes]:

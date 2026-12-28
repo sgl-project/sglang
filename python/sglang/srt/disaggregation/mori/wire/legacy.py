@@ -1,8 +1,10 @@
 """Mori's legacy (pre-negotiation) REGISTER, TRANSFER and AUX_DATA frames.
 
-Frozen: build and parse them byte for byte as releases before the versioned
-wire format did. Parsers return what the handlers use (KVArgsRegisterInfo,
-TransferInfo, AuxData); encoders take the sender's values.
+Frames 0..16 are frozen byte for byte to match releases before the versioned
+wire format; REGISTER appends optional trailing frame 17 (dst_aux_item_lens),
+which older peers ignore and parse_register treats as optional. Parsers return
+what the handlers use (KVArgsRegisterInfo, TransferInfo, AuxData); encoders
+take the sender's values.
 """
 
 from __future__ import annotations
@@ -120,6 +122,11 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         _ascii(info.dst_dcp_rank),
         pack_int_lists(info.dst_state_layer_ids, "I"),
         struct.pack(f"<{len(info.dst_kv_layer_ids)}I", *info.dst_kv_layer_ids),
+        (
+            struct.pack(f"<{len(info.dst_aux_item_lens)}Q", *info.dst_aux_item_lens)
+            if info.dst_aux_item_lens is not None
+            else b""
+        ),
     ]
 
 
@@ -149,6 +156,12 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             list(struct.unpack(f"<{len(msg[16]) // 4}I", msg[16]))
             if _has(msg, 16)
             else []
+        ),
+        # Absent from a decode built before the frame existed.
+        dst_aux_item_lens=(
+            list(struct.unpack(f"<{len(msg[17]) // 8}Q", msg[17]))
+            if _has(msg, 17)
+            else None
         ),
     )
 

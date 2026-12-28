@@ -399,7 +399,11 @@
     },
     {
       "source": "/diffusion/compatibility_matrix.html",
-      "destination": "/docs/sglang-diffusion/compatibility_matrix"
+      "destination": "/cookbook/diffusion/intro"
+    },
+    {
+      "source": "/docs/sglang-diffusion/compatibility_matrix",
+      "destination": "/cookbook/diffusion/intro"
     },
     {
       "source": "/diffusion/contributing.html",
@@ -915,24 +919,23 @@
     }
   ],
   "colors": {
-    "primary": "#d55816",
-    "light": "#d55816",
-    "dark": "#d55816"
+    "primary": "#b8440b",
+    "light": "#f0854e",
+    "dark": "#9e3908"
   },
   "background": {
-    "decoration": "grid",
     "color": {
       "dark": "#1d1d1d",
-      "light": "#fffcfb"
+      "light": "#ffffff"
     }
   },
   "fonts": {
     "heading": {
-      "family": "Inter",
+      "family": "Plus Jakarta Sans",
       "weight": 600
     },
     "body": {
-      "family": "Inter",
+      "family": "Hanken Grotesk",
       "weight": 400
     }
   },
@@ -1000,6 +1003,7 @@
               "docs/advanced_features/structured_outputs",
               "docs/advanced_features/structured_outputs_for_reasoning_models",
               "docs/advanced_features/tool_parser",
+              "docs/advanced_features/web_search",
               "docs/advanced_features/separate_reasoning",
               "docs/advanced_features/thinking_budget",
               "docs/advanced_features/quantization",
@@ -1035,6 +1039,7 @@
               "docs/advanced_features/hybrid_model_memory",
               "docs/advanced_features/sglang_simulator",
               "docs/advanced_features/vlm_query",
+              "docs/advanced_features/vlm_performance_tuning",
               "docs/advanced_features/dp_for_multi_modal_encoder",
               "docs/advanced_features/cuda_graph_for_multi_modal_encoder",
               "docs/advanced_features/breakable_cuda_graph",
@@ -1202,6 +1207,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_4",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k3",
@@ -1227,6 +1233,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_1_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_2",
@@ -1261,6 +1268,7 @@
                     "group": "Optimization",
                     "pages": [
                       "docs/hardware-platforms/ascend-npus/optimization/parameter_tuning",
+                      "docs/hardware-platforms/ascend-npus/optimization/paged_experts",
                       "docs/hardware-platforms/ascend-npus/optimization/profiling",
                       "docs/hardware-platforms/ascend-npus/optimization/quantization",
                       "docs/hardware-platforms/ascend-npus/optimization/ring_sp_performance"
@@ -1316,6 +1324,7 @@
                   {
                     "group": "Amazon",
                     "pages": [
+                      "cookbook/autoregressive/Amazon/Ora",
                       "cookbook/autoregressive/Amazon/Ergo"
                     ]
                   },
@@ -1339,6 +1348,7 @@
                   {
                     "group": "Cloudflare",
                     "pages": [
+                      "cookbook/autoregressive/Cloudflare/clef-2",
                       "cookbook/autoregressive/Cloudflare/clef"
                     ]
                   },
@@ -1364,6 +1374,12 @@
                     ]
                   },
                   {
+                    "group": "DiffuSpace",
+                    "pages": [
+                      "cookbook/autoregressive/DiffuSpace/Clover-35B-A3B-Preview"
+                    ]
+                  },
+                  {
                     "group": "FlashLabs",
                     "pages": [
                       "cookbook/autoregressive/FlashLabs/Chroma1.0"
@@ -1380,6 +1396,7 @@
                   {
                     "group": "GLM (ZAI)",
                     "pages": [
+                      "cookbook/autoregressive/GLM/GLM-5.4",
                       "cookbook/autoregressive/GLM/GLM-5.3",
                       "cookbook/autoregressive/GLM/GLM-5.3-Flash",
                       "cookbook/autoregressive/GLM/GLM-5.2",
@@ -1420,6 +1437,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.3-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
@@ -1493,6 +1511,7 @@
                   {
                     "group": "Meta",
                     "pages": [
+                      "cookbook/autoregressive/Meta/MuseGlimmer1.5",
                       "cookbook/autoregressive/Meta/MuseSparkOpen",
                       "cookbook/autoregressive/Meta/MuseGlimmer",
                       "cookbook/autoregressive/Meta/Llama4",
@@ -1513,6 +1532,7 @@
                   {
                     "group": "Mistral",
                     "pages": [
+                      "cookbook/autoregressive/Mistral/Mistral-5",
                       "cookbook/autoregressive/Mistral/Mistral-Large-4",
                       "cookbook/autoregressive/Mistral/Ministral-3",
                       "cookbook/autoregressive/Mistral/Mistral-Small-4",
@@ -1617,6 +1637,7 @@
                   {
                     "group": "Tencent",
                     "pages": [
+                      "cookbook/autoregressive/Tencent/Hy4.1-flash",
                       "cookbook/autoregressive/Tencent/Hy4",
                       "cookbook/autoregressive/Tencent/Hy4-flash",
                       "cookbook/autoregressive/Tencent/Hy4-Preview",
@@ -1811,6 +1832,7 @@
                     "pages": [
                       "cookbook/diffusion/Tencent/Hunyuan3D-2",
                       "cookbook/diffusion/Tencent/HunyuanImage3",
+                      "cookbook/diffusion/Tencent/HunyuanVideo-1.5",
                       "cookbook/diffusion/HY-Nomas/HY-Nomas"
                     ]
                   },
@@ -1864,15 +1886,6 @@
             "pages": [
               "docs/sglang-diffusion/index",
               "docs/sglang-diffusion/installation",
-              "docs/sglang-diffusion/compatibility_matrix",
-              {
-                "group": "Disaggregated serving",
-                "pages": [
-                  "docs/sglang-diffusion/disaggregation",
-                  "docs/sglang-diffusion/disaggregation/stage-deployments",
-                  "docs/sglang-diffusion/disaggregation/stage-contracts"
-                ]
-              },
               {
                 "group": "Usage",
                 "pages": [
@@ -1883,6 +1896,14 @@
                   "docs/sglang-diffusion/models_with_ar",
                   "docs/sglang-diffusion/models_with_pe",
                   "docs/sglang-diffusion/api/post_processing"
+                ]
+              },
+              {
+                "group": "Disaggregated Serving",
+                "pages": [
+                  "docs/sglang-diffusion/disaggregation",
+                  "docs/sglang-diffusion/disaggregation/stage-deployments",
+                  "docs/sglang-diffusion/disaggregation/stage-contracts"
                 ]
               },
               {

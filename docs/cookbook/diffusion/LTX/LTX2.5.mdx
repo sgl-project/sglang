@@ -5,11 +5,11 @@ metatags:
     description: "Deploy and use the LTX-2.5 video and audio generation model with SGLang Diffusion, including one-stage, two-stage, image-to-video, auto-duration, and diffusion-decoder examples."
 modalities: [video, audio]
 use_cases: [video-generation]
+capabilities: [t2v, i2v]
+highlights: ["two-stage", "auto-duration"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "audio", "text-to-video", "image-to-video", "two-stage", "auto-duration"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>two-stage</span><span>auto-duration</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Lightricks/ltx25.jsx';
@@ -235,6 +235,8 @@ sglang generate \
 The prediction is clamped to `--auto-duration-min-seconds` /
 `--auto-duration-max-seconds` (default 1–20 s) and snapped to the VAE's temporal
 grid, so the result is always a valid frame count. It overrides `--num-frames`.
+
+Without `--auto-duration`, choose `8k + 1` frames. For example, `--num-frames 128` rounds down to 121 frames for both video and audio.
 
 For an online server, pass the same LTX-2.5-only controls through `extra_body`:
 

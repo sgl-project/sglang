@@ -10,20 +10,27 @@ the pipeline around the tests.
 
 ## A. Should this test exist in this form?
 
-**A1. Every case answers "what future diff would turn this red?"; if the only answer is editing the test, delete it.**
-The [admission criteria](../../../.claude/rules/unit-test-admission.md) apply to existing
-cases as much as new ones. Spot: a test for a code path or kernel that no longer exists;
-assertions that only check a mock was called; a stress loop that cannot reproduce the
-failure it claims to guard; a case whose every assertion is also made by another case in
-the group; a structural assertion written so hackily that no real structure stands behind
-it -- an expression extracted from source and `eval`-ed, a match on literal code text or
-an exact count of call sites, an AST check tied to how one function body is written, a
-`hasattr` check that a monkeypatch did not happen. A structural rule with one
-enforcement point ("only methods of X write field Y", an import ratchet, registry
-completeness) is fine. Not this pattern: the rule's own carve-outs -- an external-source literal, or
-a completeness / negative-branch contract -- are bookkeeping, even when the code is a
-one-liner; and a path that was renamed is not a path that no longer exists, so check
-before declaring a test orphaned. Examples: #53964, #34464, #34667, #39013, #38881.
+**A1. Default to deletion: keep a unit case only when it meets the four admission categories.**
+The [admission criteria](../../../.claude/rules/unit-test-admission.md) (including its
+Counterexamples and falsification check) apply to existing cases as much as new ones:
+keep only bug regressions with a concrete failure mechanism, consistency checks or
+non-trivial invariants, security boundaries, and clean repo-wide structural rules. If
+you cannot name the concrete production deletion that turns a case red -- or if
+replacing the function under test with a stub returning the mocked value still passes --
+delete it. Spot: a test for a code path or kernel that no longer exists; `__new__`
+constructor bypasses with hand-set attributes; echoed constants, defaults, or
+Python-itself checks (`nn.Identity()`, `hasattr`); assertions whose only evidence is
+`assert_called*`, `call_args*`, `call_count`, `called`, `mock_calls`, or echoing a
+mock's own return value; boilerplate `"""Unit tests for foo.py."""` coverage-padding
+files; a stress loop that cannot reproduce the failure it claims to guard; a case whose
+every assertion is also made by another case in the group; AST or source-string
+code-shape scans (`ast.parse`, `inspect.getsource`, `ast.parse` + `exec` method
+extraction, `.read_text()` on `__file__` / `.py` paths, literal code fragments);
+single-model or niche-hardware cases in `base-a-test-cpu` (including `@skipUnless` on
+hardware that never runs on CPU CI). A repo-wide structural rule belongs in
+`scripts/lint/` as a pre-commit hook or in one dedicated enforcement point. Note: a path
+that was renamed is not a path that no longer exists, so check before declaring a test
+orphaned. Examples: #53964, #58205, #61021, #34464, #34667, #39013, #38881.
 
 **A2. A test earns its cost by what it protects; a guard on a standalone, rarely touched, rarely used surface can be deleted outright.**
 A test's value scales with how often the code changes, how many users hit it, and how
@@ -166,11 +173,13 @@ nondeterministic (atomic or split-K reduction order), where seeding does not hel
 tolerance is the correct assertion. Examples: #32126, #37343, #30026, #35787, #34356,
 #34607.
 
-**C6. Shared test infrastructure has one implementation.**
-Spot: the same eval, mixin or fixture reimplemented locally in several files, each with
-its own threshold or drift. Not this pattern: a reference implementation written
-independently inside a test, which C1 requires; this is about harnesses, not oracles.
-Examples: #34477, #36979, #39906.
+**C6. Share test infrastructure while preserving independent oracles.**
+Look for duplicate server launches, request schemas, weight layouts or fixture
+setup. Compare the arguments actually passed after defaults are applied.
+Check cleanup after partial setup failures and whether mutating one case's
+inputs affects the next. Keep the reference implementation independent (C1).
+See [coverage checks](SKILL.md#preserve-coverage-during-refactoring).
+Examples include #34477, #36979, #39906, #58085, #58453 and #58757.
 
 ---
 
@@ -220,6 +229,10 @@ backend or run. Examples: #35750, #31980, #34057, #37618, #38734, #38736, #36778
 Spot: a scheduled or manually dispatched run whose later jobs are cancelled by an earlier
 unrelated failure; another platform's lane cancelled by a CUDA failure. Examples:
 #35392, #35238, #36146.
+For cleanup validation, identify the first failing test in the job log and
+reproduce it serially on base and head. Mark cancelled shards and cases after
+a fail-fast exit as untested until replayed. A shared base failure says nothing
+about the cases that never ran.
 
 **E6. Platform-specific CI triggers only on paths that affect it.**
 Spot: a platform workflow that runs on every PR regardless of what changed; a lint stage

@@ -57,8 +57,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     RealtimeVideoGenerationsRequest,
     VideoGenerationsRequest,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args import server_args as server_args_module
 
@@ -453,7 +455,8 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(async_scheduler_client, "close", lambda: None)
     monkeypatch.setattr(http_server, "_wait_until_http_live", AsyncMock())
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.scheduler_client.run_zeromq_broker", AsyncMock()
+        "sglang.multimodal_gen.runtime.entrypoints.scheduler_client.run_zeromq_broker",
+        AsyncMock(),
     )
 
     async def forward(requests):
