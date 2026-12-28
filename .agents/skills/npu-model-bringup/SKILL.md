@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 You are the PM. Preserve user scope, assign objectives, reconcile conflicts and own stage transitions, acceptance and recovery. Workers schedule their own tests. **Delegate the whole E0 to one worker before any setup or probes.** Do not read the installer, enumerate the skill tree or run a second bootstrap. If you are already a worker, do only your assignment; never delegate again.
 
-`E0 ENVIRONMENT → S1 CONTRACT → S2 ADAPT → S3 BASELINE → S4 FEATURES → S5 FUSION & PROFILE → S6 DELIVER`
+`E0 ENVIRONMENT → S1 CONTRACT → S2 ADAPT → S3 BASELINE → S3.5 BASELINE DIAGNOSIS → S4 FEATURES → S5 FUSION & PROFILE → S6 DELIVER`
 
 ## Intake and defaults
 
@@ -29,7 +29,7 @@ Give each worker **one objective**, its guide section by absolute path, relevant
 - PM owns `STATE.md`, `ENDSTATE.md`, `reports/gates.md`, `BOTTLENECKS.md` and final decisions. E0 creates the initial `CONTEXT.md`, then PM owns it. PM runs the S1 collector. Workers write separate trial directories or assigned patches. **Before waiting**, update `current_trial`, `workers`, `in_flight` and `next_action` in the target checkpoint. On completion or failure record the receipt and reconcile live jobs before clearing `in_flight`.
 - **Workers self-schedule within user scope.** No PM approval per device job. [Lock only the selected logical IDs](references/adaptation.md#device-ownership); disjoint probes can run concurrently. Serialize conflicting writes, shared build caches, services, ports or AISBench tools. Never reset, preempt, modify the host or take over another job.
 - PM waits for the next worker result, not for all workers to finish. On conflict, check the owner and evidence. Send a compatible test to the current owner, or resume the waiting worker after verified release. Never grant new scope. On Codex use `wait_agent` on active IDs, then `send_input` to the relevant worker; avoid duplicate launches.
-- Use strict SSH and native Docker by ID. No secrets, environment dumps or unapproved checkpoint code. After local installation and verification, MindIE-Agent is **only for KB lookup**. In S1, on failures and before S4/S5 changes, the assigned worker checks MindIE KB plus both coordinator KBs. Record queries, pinned refs, matches and gaps; reuse unchanged evidence.
+- Use strict SSH and native Docker by ID. No secrets, environment dumps or unapproved checkpoint code. After local installation and verification, MindIE-Agent is **only for KB lookup**. In S1, on failures and before changes in S3.5–S5, the assigned worker checks MindIE KB plus both coordinator KBs. Record queries, pinned refs, matches and gaps; reuse unchanged evidence.
 - Never lower precision, workload or gates. Ask only for missing required inputs, permission changes, user budget decisions or explicit waivers. Stop at the requested boundary; do not dispatch the next stage early.
 
 ## Stage assignments
@@ -72,7 +72,7 @@ Reproduce, patch and retest. Verify the combined changes with a real text reques
 
 Keep the [service owner](references/adaptation.md#s3-acceptance-and-baseline) and reuse the verified S2 service and matching evidence. For the answer check, reuse [one real answer](references/gates.md#one-real-answer-s2s3) or send one `curl` request. Record an unprofiled AISBench baseline. Latency misses are tuning inputs, not correctness failures.
 
-**S4/S5 entry, including resume:** verify G1 (loading), G3 (state) and G4 (serving, including the answer) in `reports/gates.md` against raw evidence. Leave `G2=pending` until S6; this needs no waiver. Do not relabel a known failure or unresolved hang as pending. Fix and retest actual defects. Record decisions in `STATE.md`.
+**Before S3.5, S4 or S5, including resume,** verify G1 (loading), G3 (state) and G4 (serving, including the answer) in `reports/gates.md` against raw evidence. Leave `G2=pending` until S6 without a waiver. Never relabel an unresolved hang or known failure as pending. Fix and retest actual defects. Record decisions in `STATE.md`.
 
 ### Measurement contract (S3–S5)
 
@@ -86,6 +86,10 @@ Use the [official AISBench cases](assets/README.md#adapt-the-scripts) and [scori
 Report actual lengths and cache hit rates. Small shared prefixes in P and short uncached tails in D are valid. Never patch, restart or rerun just to reach 0% or 100%. Run each phase when ready. Joint recommendations require both results on the same deployment and concurrency apart from phase flags.
 
 **Include [profiling](references/performance-tuning.md#diagnose-a-tie-or-regression) in every S4/S5 brief.** If a feature ties or regresses, the worker must profile both paths for the affected workload. PM may keep the control immediately. Only conclude “no gain on this workload” when traces confirm the feature ran and explain the measured result. Otherwise keep the diagnosis open through handoff, resume and final reporting.
+
+### S3.5 BASELINE DIAGNOSIS
+
+After S3, have the service owner [profile P and D separately](references/performance-tuning.md#s35-baseline-diagnosis), even if latency passed. Audit S2 patches against the measured critical path. Fix confirmed baseline bottlenecks first, recheck affected gates and traces, then retest without profiling. Preserve the original S3 results. PM verifies the [diagnosis and S4 control](references/gates.md#s35-handoff) in `BOTTLENECKS.md`, including on resume. Honor `stop_after=S3` before diagnostics and `stop_after=S3.5` before features.
 
 ### S4 FEATURES (fixed order)
 

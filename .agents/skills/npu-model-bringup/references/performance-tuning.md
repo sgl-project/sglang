@@ -1,4 +1,4 @@
-# S4/S5 tuning guide
+# S3.5–S5 tuning guide
 
 Before running any candidate, require the PM's [S3 entry evidence](../SKILL.md#s3-baseline). Require G1, G3 and G4 to pass; G2 is pending until S6. Return unresolved failures to the PM before launching a probe. Do only the assigned direction, using the last PM-approved control and your own trial copy. Adapt missing code, verify active dispatch, rerun affected gates and compare one change at a time. Leave the S3 reference intact. Record the rollback and result; PM decides whether to stack the feature. For authorized trials, [schedule device work directly](adaptation.md#device-ownership). Follow the [service and measurement rules](adaptation.md#s3-acceptance-and-baseline); only the owner controls an existing service. A profiling analyst needs trace paths, not device access. `@generate-profile` and `@llm-torch-profiler-analysis` are optional.
 
@@ -18,9 +18,18 @@ Use the SGLang checkout that will actually serve the model. Start with `E0_RESUL
 
 Cross-check the recommendation with the coordinator KBs, MindIE KB, pinned source and installed runtime. Log the revision, path/section, applicable conditions and one testable change in `KNOWLEDGE_LOG.md`. Reuse that lookup until the question or revision changes. If a page is missing or conflicts with the runtime, record the gap and verify locally. Never infer unsupported status from missing documentation or claim a gain without a matched trial.
 
+## S3.5 baseline diagnosis
+
+Start from the verified S3 service and its unprofiled P and D results. Preserve the original evidence. Use a separate trial directory for diagnostics and each fix.
+
+1. **Capture P and D separately.** Have the service owner collect short, warmed `msprof` or `torch_npu.profiler` traces on the S3 deployment with the frozen inputs and concurrency. Sample representative prefill chunks and sustained decode after prefix warmup. Record actual batch shapes, reuse, ranks, streams and time ranges. Reuse matching traces only for the shapes they cover. Keep trace export and heavy analysis outside capture. Check for profiler distortion before attributing small differences.
+2. **Account for the critical path.** Align host scheduling and kernel launches with device work and peer ranks. Separate queueing, synchronization and uncovered device gaps. For MoE, follow routing, dispatch, collectives, combine and waits for peers. Inspect Attention, Indexer where present, and KV reads, writes, layout and quantization. Measure exposed time per comparable chunk or decode step without double-counting overlap. Narrow unexplained intervals with targeted tracing before blaming host or device.
+3. **Audit S2 patches against the traces.** Map hot calls to the deployed diff and check their frequency. Look for fallback paths, repeated conversions, redundant cache movement and host readbacks. Test the largest actionable cost first with one reversible change. Preserve precision and model semantics. Keep optional features in S4 and new performance kernels in S5.
+4. **Verify and hand off.** Recheck affected gates and one real answer after a fix. Reprofile the changed path, then retest affected phases with instrumentation off under the [measurement rules](gates.md#tuning-checks-s3s5). Retest both phases for shared changes. Keep a verified improvement or roll back. If no fix is justified, document why and retain S3. Follow the [S4 handoff](gates.md#s35-handoff) before stacking features.
+
 ## Diagnose a tie or regression
 
-Use profiling whenever it can guide the next change. In S4 and S5, investigate a flat or worse result on each affected phase before closing the feature. A speedup in P does not explain a regression in D.
+Use profiling whenever it can guide the next change. For a baseline fix or feature, investigate a flat or worse result on each affected phase before closing the investigation. A speedup in P does not explain a regression in D.
 
 1. **Compare the same work.** Keep the unprofiled AISBench results. Have the service owner collect short, warmed control and candidate traces with `msprof` or `torch_npu.profiler` in separate diagnostic windows. Reuse matching traces. Match the frozen workload and deployment except for the change under test. Check actual batches, cache reuse and any coupled changes. If a dependency also changed, isolate it or limit the finding to the combination.
 2. **Prove execution and account for time.** Locate the expected calls on the host and device timelines. Quantify coverage and fallback at the measured shapes. Compare time per equivalent batch or delivered token on the critical rank and its peers. Show where time was saved, added or hidden by overlap. Include exposed copies, synchronization, idle gaps and communication. Flags, stack samples and summed kernel durations alone cannot establish this.

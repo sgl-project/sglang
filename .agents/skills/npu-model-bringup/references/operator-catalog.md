@@ -1,10 +1,10 @@
 # Operator / Kernel Capability Catalog
 
-Read this during S1 CONTRACT and before kernel work in S2, S4 or S5. Do not assume an operator exists in the image just because it exists in a source checkout, and do not write a new kernel before searching existing operators/APIs.
+Read this during S1 CONTRACT and before any kernel work from S2 onward. Do not assume an operator exists in the image just because it exists in a source checkout, and do not write a new kernel before searching existing operators/APIs.
 
 ## Operator worker output
 
-In S1, group repeated layers by implementation and precision. Draft one row per distinct text path in your trial directory, with installed ABI, assumptions and the smallest unresolved test. Knowledge owns KB and PR lookup; use its notes when available, do not repeat that search or wait for it. Defer speculative and performance-only alternatives to S4/S5. No device tests in S1. PM integrates the rows into `OPERATOR_CATALOG.md`.
+In S1, group repeated layers by implementation and precision. Draft one row per distinct text path in your trial directory, with installed ABI, assumptions and the smallest unresolved test. Knowledge owns KB and PR lookup; use its notes when available, do not repeat that search or wait for it. Defer baseline performance diagnosis to S3.5 and optional features and fusions to S4/S5. No device tests in S1. PM integrates the rows into `OPERATOR_CATALOG.md`.
 
 ### 1. Derive required operations from the contract
 

@@ -29,7 +29,7 @@ Use the formal AISBench total only. Keep the original reports, per-request detai
 - For the default scenario use per-request TTFT (first token minus start) or TPOT (elapsed after first token divided by output length minus one). Compute p95 over all successful formal requests using linear interpolation, in ms, before rounding. Require P < 6,000 ms or D < 20 ms respectively; equality fails. Do not substitute average or another percentile. Record input tokens/s for P and output tokens/s for D, both from the official total. Per-card throughput uses physical packages.
 - Compare like phases with the same workload, precision, input digest, device set and concurrency. For topology trials change only the parallel split and its required dependencies. Establish a fresh control at the chosen split before claiming any subsequent feature gain. A concurrency sweep locates operating points, not a feature speedup.
 - Check actual execution and regressions in G1, G3 and G4. Defer G2 to S6. Joint eligibility requires both phases on the same configuration and concurrency apart from phase flags. Report non-dominated points when throughput trades off; never add P and D rates or promote incomplete pairs.
-- For each [S4/S5 experiment](performance-tuning.md), record the hypothesis, applicability, effective path, patch/config SHA, P and D results or gaps, quality, rollback, decision and next action. A rejected flag alone is not an adaptation attempt. Separate tool errors from experiment failures.
+- For each [tuning experiment from S3.5 onward](performance-tuning.md), record the hypothesis, applicability, effective path, patch/config SHA, P and D results or gaps, quality, rollback, decision and next action. A rejected flag alone is not an adaptation attempt. Separate tool errors from experiment failures.
 - For a tie or regression, link the [paired profiles and diagnosis](performance-tuning.md#diagnose-a-tie-or-regression) in `BOTTLENECKS.md`. PM checks both traces and the unprofiled results before accepting a workload-specific no-gain conclusion. If evidence is missing, keep the measured delta and record the open question, owner and next check. A failed or invalid run has no performance verdict.
 
 ## Evidence rules
@@ -113,6 +113,10 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, request a
 
 Always append the triage record (hypothesis → fix → rerun gate) to the trial evidence; do not overwrite previous attempts.
 
+## S3.5 handoff
+
+Before S4 or on resume, PM verifies the [baseline diagnosis](performance-tuning.md#s35-baseline-diagnosis) in `BOTTLENECKS.md`. Link each S3 formal result to its P or D trace and measured critical path. Include the S2 patch audit, any fixes and unprofiled retests, and the exact verified control for S4. Record unexplained intervals with an owner and next test. If a capture fails or misses the workload, repair and retry the affected window. Preserve a genuine blocker as a gap and continue independent work. Never mark missing evidence as a completed diagnosis.
+
 ## Progress checks
 
 For a repeated investigation, check live trial, PID, port and job state. If running or uncertain, reconcile it and wait; never duplicate or abandon a submission. Otherwise check for a new patch/test or disconfirming evidence. If none, redirect the worker to the next runnable test instead of another scan. If it recurs, end that idle worker and assign a replacement using the checkpoint and failed probe; PM chooses the needed history. Keep unresolved work queued with its own next test. Do not promote, relax a gate or declare a global blocker because one investigation stalled.
@@ -124,7 +128,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 ```markdown
 # Bring-up state
 - run_id: <run_id>
-- stage: E0|S1|S2|S3|S4|S5|S6|blocked
+- stage: E0|S1|S2|S3|S3.5|S4|S5|S6|blocked
 - status: in_progress|waiting_user|blocked|done
 - updated_at: <ISO8601>
 - model: <full model name>
