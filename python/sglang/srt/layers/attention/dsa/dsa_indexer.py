@@ -2110,6 +2110,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 B=B,
                 next_n=next_n,
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
+                schedule_meta=schedule_metadata,
             )
         elif use_dg_native:
             logits = deepgemm_paged_mqa_logits_native(

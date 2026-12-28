@@ -7,6 +7,7 @@ from .paged_mqa_logits import (
     deepgemm_paged_mqa_logits_native,
     deepgemm_paged_mqa_logits_split,
     flashinfer_paged_mqa_logits,
+    flashinfer_paged_mqa_split,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "deepgemm_paged_mqa_logits_native",
     "deepgemm_paged_mqa_logits_split",
     "flashinfer_paged_mqa_logits",
+    "flashinfer_paged_mqa_split",
 ]

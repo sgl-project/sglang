@@ -190,6 +190,20 @@ def aiter_paged_mqa_logits_verify(
     return logits
 
 
+def flashinfer_paged_mqa_split(
+    num_heads: int,
+    next_n: int,
+    is_target_verify: bool,
+) -> tuple[int, int]:
+    """Return ``(atom, expand)`` splitting target-verify rows for FlashInfer."""
+    if is_target_verify and next_n >= 2:
+        atom = next(
+            a for a in (next_n, 4, 3, 2, 1) if next_n % a == 0 and a * num_heads <= 256
+        )
+        return atom, next_n // atom
+    return 1, 1
+
+
 def flashinfer_paged_mqa_logits(
     q_fp8: torch.Tensor,
     kv_cache_fp8: torch.Tensor,
@@ -207,11 +221,8 @@ def flashinfer_paged_mqa_logits(
     import flashinfer
 
     num_heads, head_dim = q_fp8.shape[1], q_fp8.shape[2]
+    atom, expand = flashinfer_paged_mqa_split(num_heads, next_n, is_target_verify)
     if is_target_verify and next_n >= 2:
-        atom = next(
-            a for a in (next_n, 4, 3, 2, 1) if next_n % a == 0 and a * num_heads <= 256
-        )
-        expand = next_n // atom
         q_4d = q_fp8[:q_offset].view(B * expand, atom, num_heads, head_dim)
         block_tables_2d = block_tables[::next_n]
         if expand > 1:
