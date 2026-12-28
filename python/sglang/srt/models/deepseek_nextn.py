@@ -416,6 +416,21 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         )
         return LogitsProcessorOutput(next_token_logits=None)
 
+    def _nextn_checkpoint_prefixes(self) -> Tuple[str, ...]:
+        nextn_layer_id = (
+            0 if self.config.num_hidden_layers == 1 else self.config.num_hidden_layers
+        )
+        return (f"model.layers.{nextn_layer_id}.",)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if not name.startswith(self._nextn_checkpoint_prefixes()):
+            return True
+        return (
+            "shared_head.head" in name
+            or "embed_tokens" in name
+            or "rotary_emb.inv_freq" in name
+        )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
 
