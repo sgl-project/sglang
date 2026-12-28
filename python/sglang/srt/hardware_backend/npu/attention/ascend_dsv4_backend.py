@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu.dsv4.decoder_replay import build_tail, tail_lengths
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
@@ -46,9 +47,11 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
+    late_layer_num_tokens,
+)
+from sglang.srt.layers.attention.dsv4.late_layer_tail import (
     LateLayerTail,
     _tail_rows,
-    late_layer_num_tokens,
     late_layer_whole_extend,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -1383,8 +1386,7 @@ class LowRatioCompressAscendBackendMixin:
     # default keeps sources at an eager break.  ``_low_ratio_sources_break``
     # reads it only inside a breakable graph scope.
     low_ratio_prefill_graph = False
-    # Set by write_tail_source_kv; forward_low_ratio_sources skips the
-    # compressor for this layer inside the tail.
+    # write_tail_source_kv populates both caches before the tail starts.
     tail_source_kv_layer_id: Optional[int] = None
     request_window_controller = None
 
@@ -1398,6 +1400,7 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch,
         run_compressor: bool = True,
         run_indexer: bool = True,
+        q_lora_ready=None,
     ) -> None:
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
@@ -1431,9 +1434,9 @@ class LowRatioCompressAscendBackendMixin:
         if run_compressor and layer.compressor is not None:
             latent = self._low_ratio_compress(layer, x, pos, forward_batch)
         if run_indexer and layer.indexer is not None:
-            # latent may be None here: the index step checks it (a tail layer
-            # whose compressor was skipped only scores against the stored K).
-            self._low_ratio_index_topk(layer, latent, x, q_lora, pos, forward_batch)
+            self._low_ratio_index_topk(
+                layer, latent, x, q_lora, pos, forward_batch, q_lora_ready=q_lora_ready
+            )
 
     def _forward_low_ratio_sources_cp(
         self, *, layer, x, q_lora, positions, forward_batch, run_compressor, run_indexer
@@ -1606,6 +1609,7 @@ class LowRatioCompressAscendBackendMixin:
         pos,
         forward_batch,
         *,
+        q_lora_ready=None,
         rows_per_request=None,
         store_index_k: bool = True,
     ) -> None:
@@ -1613,8 +1617,16 @@ class LowRatioCompressAscendBackendMixin:
         indexer = layer.indexer
         ratio = layer.compress_ratio
         fm = self.forward_metadata
-        if indexer.owns_k and store_index_k:
+        if (
+            indexer.owns_k
+            and store_index_k
+            and layer.layer_id != self.tail_source_kv_layer_id
+        ):
             self._dsv41_index_k_store(layer, latent)
+        # Only the query projection needs q_lora. Keep compression and the
+        # pre-RoPE latent -> index K store ahead of this wait.
+        if q_lora_ready is not None:
+            torch.npu.current_stream().wait_event(q_lora_ready)
         if self._uses_paged_indexer(forward_batch):
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa import (
                 paged_index_topk,
@@ -2530,9 +2542,10 @@ class LowRatioCompressAscendBackendMixin:
         # compressed prefix from lengths, masks and the unfinished C2 pair.
         seq_lens = self._dsv41_a3_kv_lengths(forward_batch, metadata=metadata)
         fm = self.forward_metadata if metadata is None else metadata
+        window = getattr(fm, "replay_window", None)
         return dict(
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
-            seqused_ori_kv=seq_lens,
+            seqused_ori_kv=seq_lens if window is None else window.lengths,
             seqused_cmp_kv=seq_lens // ratio if ratio else None,
             cmp_residual_kv=seq_lens % ratio if ratio > 1 else None,
             cmp_ratio=ratio or 1,
@@ -2589,9 +2602,11 @@ class LowRatioCompressAscendBackendMixin:
                         torch.int32
                     ),
                 )
+            window = getattr(fm, "replay_window", None)
+            swa = pool.get_swa_buffer(layer.layer_id)
             attn_out, _ = _dsv41_a3_ops().attention(
                 attention_q,
-                ori_kv=pool.get_swa_buffer(layer.layer_id),
+                ori_kv=swa if window is None else window.pages(swa),
                 ori_block_table=fm.swa_page_table.to(torch.int32),
                 sinks=None if attn_sink is None else attn_sink.reshape(-1).float(),
                 metadata=metadata,
@@ -3196,6 +3211,8 @@ class DeepseekV4AscendAttnBackend(
 ):
     supports_prefill_cuda_graph_max_context_size = True
     _uses_v4_kernel_metadata = True
+    # Paged BF16 replay on arch22. Arch35 uses the existing sparse window path.
+    _decoder_replay = False
 
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
@@ -3291,6 +3308,23 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_has_low_ratio = any(
             ratio in (1, 2) for ratio in self._dsv4_compress_ratios
         )
+        if (
+            self._dsv4_has_low_ratio
+            and get_exec().features.enable_decoder_swa_bounded_replay
+            and not is_npu_arch35()
+        ):
+            from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
+            if not detect_cann_version().startswith("9.2."):
+                raise ValueError(
+                    "Ascend decoder SWA replay requires arch22 and CANN 9.2"
+                )
+            # The tail shares one C1 cache. Exclude the appended draft layers.
+            source = max(hf.kv_source_layer_ids)
+            if set(hf.compress_ratios[source : hf.num_hidden_layers]) != {1}:
+                raise ValueError("Ascend decoder SWA replay requires C1 decoder layers")
+            self._decoder_replay = True
+            self._replay_alignment = tp_size if get_parallel().attn_dp_size > 1 else 1
         if self._dsv4_is_v41_model and (self._dsv4_has_c4 or self._dsv4_has_c128):
             raise ValueError(
                 "DeepSeek-V4 generation mixes ratio 1/2 with ratio 4/128; the "
@@ -5106,6 +5140,25 @@ class DeepseekV4AscendAttnBackend(
         fm.actual_seq_lengths_q_pa = async_h2d_tensor(cu, device)
         fm.actual_seq_lengths_q = fm.actual_seq_lengths_q_pa[1:]
 
+    def _build_paged_tail_metadata(
+        self, forward_batch: ForwardBatch
+    ) -> ForwardMetadata:
+        tail = build_tail(
+            batch=forward_batch,
+            full=self.forward_metadata,
+            window=self._dsv4_sliding_window_size,
+            page_size=self.page_size,
+            alignment=self._replay_alignment,
+            dspark=self._is_dspark_algorithm,
+            translate_swa_loc=self.token_to_kv_pool.translate_loc_from_full_to_swa,
+        )
+        tail.kernel_metadata = {
+            "c1a_metadata": self._dsv41_smla_schedule(
+                forward_batch, 1, forward_batch.batch_size, tail
+            )
+        }
+        return tail
+
     def _build_late_layer_tail_metadata(
         self, forward_batch: ForwardBatch
     ) -> Optional[ForwardMetadata]:
@@ -5113,6 +5166,8 @@ class DeepseekV4AscendAttnBackend(
         seq_lens_cpu = forward_batch.seq_lens_cpu
         if extend_lens_cpu is None or seq_lens_cpu is None:
             return None
+        if self._decoder_replay:
+            return self._build_paged_tail_metadata(forward_batch)
         if not isinstance(extend_lens_cpu, list):
             extend_lens_cpu = extend_lens_cpu.tolist()
         if not isinstance(seq_lens_cpu, list):
@@ -5211,6 +5266,15 @@ class DeepseekV4AscendAttnBackend(
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
         if not self.enable_decoder_swa_bounded_replay:
             return None
+        if (
+            self._decoder_replay
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            lengths, _ = tail_lengths(
+                forward_batch, self._dsv4_sliding_window_size, self._is_dspark_algorithm
+            )
+            n = sum(lengths)
+            return n + (-n % self._replay_alignment)
         return late_layer_num_tokens(
             forward_batch,
             dspark=self._is_dspark_algorithm,
@@ -5229,6 +5293,25 @@ class DeepseekV4AscendAttnBackend(
             forward_batch.positions,
             forward_batch.out_cache_loc,
         )
+        if self._decoder_replay:
+            fb = forward_batch
+            saved += (
+                fb.global_num_token_non_padded_cpu,
+                fb.global_num_token_non_padded,
+                fb.num_token_non_padded,
+                fb.dp_real_rows_gpu,
+            )
+            # TP padding participates in collectives but not in routing.
+            n = tail.token_indices.shape[0]
+            fb.global_num_token_non_padded_cpu = min(
+                fb.global_num_token_non_padded_cpu, n
+            )
+            if fb.global_num_token_non_padded is not None:
+                fb.global_num_token_non_padded = (
+                    fb.global_num_token_non_padded.clamp_max(n)
+                )
+                fb.num_token_non_padded = fb.global_num_token_non_padded
+            fb.dp_real_rows_gpu = None
         forward_batch.positions = tail.positions
         forward_batch.out_cache_loc = tail_metadata.full_out_cache_loc
         self.forward_metadata = tail_metadata
@@ -5237,6 +5320,14 @@ class DeepseekV4AscendAttnBackend(
         return saved
 
     def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
+        if self._decoder_replay:
+            (
+                forward_batch.global_num_token_non_padded_cpu,
+                forward_batch.global_num_token_non_padded,
+                forward_batch.num_token_non_padded,
+                forward_batch.dp_real_rows_gpu,
+            ) = saved[3:]
+            saved = saved[:3]
         (
             self.forward_metadata,
             forward_batch.positions,
