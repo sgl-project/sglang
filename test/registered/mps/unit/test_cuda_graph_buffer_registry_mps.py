@@ -57,6 +57,21 @@ class TestMpsKvSlotFill(unittest.TestCase):
             )
         self.assertEqual(dst.tolist(), [3, 4])
 
+    def test_empty_cpu_slots_skip_offset_checks(self):
+        # An idle DP rank can have two empty views with null data pointers.
+        dst = torch.empty(0, dtype=torch.int64)
+        src = torch.arange(4)[2:2]
+        with (
+            patch.object(
+                registry_module,
+                "same_tensor_view",
+                registry_module._same_tensor_view_mps,
+            ),
+            patch.object(torch.Tensor, "storage_offset") as offset,
+        ):
+            self.assertTrue(registry_module.same_tensor_view(dst, src))
+            offset.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

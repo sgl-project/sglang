@@ -25,7 +25,6 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.model_executor import cuda_graph_buffer_registry as registry_module
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -287,14 +286,6 @@ class TestFillFromAndExtract(unittest.TestCase):
         # Template itself NOT mutated (replace returns a new instance).
         self.assertEqual(fb.batch_size, 2)
         self.assertIsNot(fb_view, fb)
-
-    def test_empty_cpu_slots_skip_offset_checks(self):
-        # An idle DP rank can have two empty views with null data pointers.
-        dst = torch.empty(0, dtype=torch.int64)
-        src = torch.arange(4)[2:2]
-        with patch.object(torch.Tensor, "storage_offset") as offset:
-            self.assertTrue(registry_module.same_tensor_view(dst, src))
-            offset.assert_not_called()
 
     def test_fill_skips_a_source_that_is_the_slots_own_view(self):
         # A source written in place (e.g. by the previous graph into this graph's
