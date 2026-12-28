@@ -1,4 +1,4 @@
-"""CPU-only tests for pool_configurator.py: available_bytes -> MemoryPoolConfig."""
+"""CPU-only tests for pool_sizing.py: available_bytes -> MemoryPoolConfig."""
 
 import contextlib
 import unittest
@@ -33,7 +33,7 @@ KV_SIZE = 2  # bf16
 
 def _make_configurator(mr):
     # Import while the caller's mock_cpu_env is active.
-    from sglang.srt.model_executor.pool_configurator import (
+    from sglang.srt.mem_cache.kv_cache_configurator import (
         create_memory_pool_configurator,
     )
 
@@ -84,7 +84,7 @@ class TestKVPoolSelection(CustomTestCase):
     def _config(self, *, layout=None, **options):
         import torch
 
-        from sglang.srt.mem_cache import kv_pool_setup
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 
         runner = _make_model_runner(self, num_layers=2, page_size=64, **options)
         runner.device = "cpu"
@@ -95,15 +95,13 @@ class TestKVPoolSelection(CustomTestCase):
         runner.is_hybrid_swa_compress = False
         if layout is not None:
             runner.model._megakernel = SimpleNamespace(pool_layout=layout, built=None)
-        with patch.object(
-            kv_pool_setup, "is_post_capture_kv_active", return_value=False
-        ):
-            return kv_pool_setup.build_kv_cache_configurator(runner)
+        with patch.object(kcc, "is_post_capture_kv_active", return_value=False):
+            return kcc.build_kv_cache_configurator(runner)
 
     def _build(self, cfg, *, dsa=False, platform_pools=None):
         import torch
 
-        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 
         if dsa:
             _configure_dsa_model(cfg)
@@ -186,7 +184,7 @@ class TestKVPoolSelection(CustomTestCase):
             self._build(self._config(layout={"mha": object}))
 
     def test_registered_dtype_requires_a_platform_pool(self):
-        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 
         cfg = self._config()
         cfg.kv_cache_dtype_str = "custom"
@@ -396,7 +394,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertGreater(allocation_bytes(full_tokens + page_size), available)
 
     @patch(
-        "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
+        "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.calculate_mla_kv_cache_dim",
         return_value=576,
     )
     def test_mla_uses_full_and_swa_latent_geometry(
@@ -690,7 +688,7 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
                 side_effect=lambda dtype: 2 if dtype == torch.bfloat16 else 1,
             ),
         ):
-            from sglang.srt.model_executor.pool_configurator import (
+            from sglang.srt.mem_cache.kv_cache_configurator import (
                 create_memory_pool_configurator,
             )
 
@@ -733,7 +731,7 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
         for skip_layers, swa_element_size in ((None, 1), (["sliding_window"], 2)):
             with self.subTest(skip_layers=skip_layers):
                 with patch(
-                    "sglang.srt.model_executor.pool_configurator."
+                    "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing."
                     "_eagle_draft_kv_cache_dtype",
                     return_value=torch.bfloat16,
                 ):
@@ -891,7 +889,7 @@ class TestEagleConfigurator(CustomTestCase):
         self.assertLessEqual(used, available)
 
     @patch(
-        "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
+        "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.calculate_mla_kv_cache_dim",
         return_value=576,
     )
     def test_eagle_dcp_replicated_draft_does_not_exceed_budget(
@@ -945,7 +943,7 @@ class TestEagleConfigurator(CustomTestCase):
                     self.assertGreater(used, available * 0.99)
 
     @patch(
-        "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
+        "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.calculate_mla_kv_cache_dim",
         return_value=576,
     )
     def test_dsa_draft_full_indexer_cost_does_not_exceed_budget(
@@ -983,7 +981,7 @@ class TestEagleConfigurator(CustomTestCase):
         )
 
     @patch(
-        "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
+        "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.calculate_mla_kv_cache_dim",
         return_value=576,
     )
     def test_hisparse_draft_expanded_id_space_is_budgeted(
@@ -1028,7 +1026,12 @@ class TestEagleConfigurator(CustomTestCase):
         """An INT8 target and draft reserve packed rows and INT8 indexers."""
         import torch
 
-        from sglang.srt.model_executor import pool_configurator
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            pool_sizing as pool_configurator,
+        )
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            sizing_helpers,
+        )
 
         num_layers = 78
         draft_num_layers = 1
@@ -1043,7 +1046,7 @@ class TestEagleConfigurator(CustomTestCase):
 
         with (
             get_parallel().override(attn_tp_size=1, attn_cp_size=1),
-            patch.object(pool_configurator, "_is_npu", True),
+            patch.object(sizing_helpers, "_is_npu", True),
         ):
             cfg = pool_configurator.create_memory_pool_configurator(mr)
 
@@ -1164,11 +1167,12 @@ class TestDflashDraftKvBudget(CustomTestCase):
         import torch
 
         from sglang.srt.environ import envs
-        from sglang.srt.mem_cache import kv_cache_configurator, memory_pool
+        from sglang.srt.mem_cache import memory_pool
+        from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
 
         with (
             envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(True),
-            patch.object(kv_cache_configurator, "_is_hip", True),
+            patch.object(sizing_helpers, "_is_hip", True),
             patch.object(memory_pool, "is_hip", return_value=True),
         ):
             cfg = replace(
@@ -1349,7 +1353,7 @@ class TestSWAPoolFloor(CustomTestCase):
     def _dsv4_sizes(self, max_tokens, page_size, unified=False):
         """Exercise the DSV4 size arithmetic without a full V4 model fixture:
         _compute_dsv4_sizes reads only these attributes."""
-        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+        from sglang.srt.mem_cache.kv_cache_configurator import DSV4PoolConfigurator
 
         cfg = object.__new__(DSV4PoolConfigurator)
         cfg.swa_ratio = 0.1
@@ -1389,7 +1393,7 @@ class TestSWAPoolFloor(CustomTestCase):
 
     # White-box 671B-class shape: the byte arithmetic runs without a model fixture.
     def _dsv4_configurator_for_budget(self):
-        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+        from sglang.srt.mem_cache.kv_cache_configurator import DSV4PoolConfigurator
 
         cfg = object.__new__(DSV4PoolConfigurator)
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim = 128, 64
@@ -1455,7 +1459,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         sources,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-        from sglang.srt.model_executor import pool_configurator
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            pool_sizing as pool_configurator,
+        )
 
         mr = _make_model_runner(
             self,

@@ -637,7 +637,12 @@ def test_pool_configurator_only_merges_dspark_target_cache(
     with patch.dict(
         sys.modules, {"sglang.srt.speculative.draft_parallel": MagicMock()}
     ):
-        from sglang.srt.mem_cache import kv_cache_configurator as config_mod
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            configurator as config_mod,
+        )
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            sizing_helpers,
+        )
 
     config = config_mod.KVCacheConfigurator.__new__(config_mod.KVCacheConfigurator)
     config.is_draft_worker = is_draft
@@ -666,7 +671,7 @@ def test_pool_configurator_only_merges_dspark_target_cache(
     constructor.return_value.get_kv_size_bytes.return_value = 0
     with (
         patch.object(pool_mod, "NPUMLATokenToKVPool", constructor),
-        patch.object(config_mod, "_is_npu", True),
+        patch.object(sizing_helpers, "_is_npu", True),
         patch.object(
             config_mod.KVCacheConfigurator, "_build_mha_quant_method", return_value=None
         ),
