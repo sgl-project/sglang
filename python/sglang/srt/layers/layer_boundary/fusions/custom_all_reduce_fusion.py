@@ -205,3 +205,54 @@ def install_terminal_finalize(
         return None
     fusion.final_norm_eps = final_norm.variance_epsilon
     return fusion
+
+
+class DraftAllReduceFusion(CustomAllReduceFusion):
+    """SGLANG_OPT_NEXTN_DRAFT_AR_FUSION=1: the push-plane fusion on the single-layer NextN/MTP draft.
+
+    Post-attention boundary: all-reduce + residual add + RMSNorm in one kernel. Final norm: the deferred MoE
+    finalize + shared-expert add + all-reduce + residual add + shared_head RMSNorm in one kernel (the model passes
+    :meth:`terminal_adapter` as ``final_norm(finalize_norm=...)``). Draft decode and target-verify rows, plus draft
+    extend with SGLANG_OPT_NEXTN_DRAFT_AR_FUSION_EXTEND=1. BF16 all-reduce, FP32 sums: accumulation order only.
+    """
+
+    def __init__(self, *, hidden_size: int) -> None:
+        super().__init__(hidden_size=hidden_size, defers_finalize=False)
+        from sglang.srt.environ import envs
+
+        self.allow_draft_extend = envs.SGLANG_OPT_NEXTN_DRAFT_AR_FUSION_EXTEND.get()
+        self.final_norm_weight: Optional[torch.Tensor] = None
+
+    def install_terminal(
+        self, final_norm: torch.nn.Module, *, defers_finalize: bool
+    ) -> bool:
+        gamma = _bf16_norm_gamma(final_norm)
+        if gamma is None:
+            return False
+        self.final_norm_eps = float(final_norm.variance_epsilon)
+        self.final_norm_weight = gamma
+        self.defers_finalize = bool(defers_finalize)
+        return True
+
+    def finalize(self, handoff, residual, gamma=None):
+        # final_norm() passes the norm's applied multiplier; RMSNorm has no gemma_weight.
+        g = self.final_norm_weight if gamma is None else gamma
+        return self._run_finalize(handoff, residual, g, self.final_norm_eps)
+
+    def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:
+        mode = forward_batch.forward_mode
+        if self.allow_draft_extend and mode.is_draft_extend_v2():
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            return bool(
+                _bf16_norm_gamma(plan.norm) is not None
+                and not forward_batch.can_run_tbo
+                and not is_in_breakable_cuda_graph()
+                and not is_batch_invariant_mode_enabled()
+                and not get_attn_tp_context().input_scattered
+                and not get_exec().comm.enable_quant_communications
+                and TokenAxis.ATTN_TP
+                not in plan.fused_input_rows(forward_batch).sharded
+                and can_fuse_all_reduce(m, self.hidden_size)
+            )
+        return super()._eligible(plan, forward_batch, m)
