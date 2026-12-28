@@ -25,6 +25,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
+from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
@@ -227,7 +228,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     req.mamba_branching_seqlen = branching_seqlen
                     if not extra_buffer:
                         self.assertIsNone(req.kv.mamba_last_track_seqlen)
-                    cache.checkpoint(req, up_to=16 if extra_buffer else 8)
+                    cache.checkpoint(req, up_to=12 if extra_buffer else 8)
                     self.assertEqual(
                         _cached_len(cache, PROMPT),
                         8 if branching_seqlen == 8 else 0,
@@ -256,7 +257,10 @@ class TestRequestEndCheckpoints(CustomTestCase):
             for later_turn in (False, True):
                 with self.subTest(extra_buffer=extra_buffer, later_turn=later_turn):
                     cache, allocator, pool = _build(
-                        2, page_size=1, enable_mamba_extra_buffer=extra_buffer
+                        2,
+                        page_size=1,
+                        enable_mamba_extra_buffer=extra_buffer,
+                        hybrid_cache_checkpoint_policy="decode",
                     )
                     prompt = PROMPT + list(range(17, 33)) if later_turn else PROMPT
                     held = []
@@ -369,7 +373,7 @@ class _SpecRequest:
     spec verifies, and a stop inside the last accepted run. ``written`` models the
     device: how many tokens the state in each tracking slot has consumed."""
 
-    def __init__(self, level, strategy, overlap, prompt_len):
+    def __init__(self, level, strategy, overlap, prompt_len, policy="both"):
         self.lazy = strategy == "extra_buffer_lazy"
         self.overlap = overlap
         cfg = CacheConfig(
@@ -382,6 +386,7 @@ class _SpecRequest:
             max_context_len=128,
             mamba_cache_size=8,
             hybrid_cache_checkpoints_level=level,
+            hybrid_cache_checkpoint_policy=policy,
         )
         with patch(
             "sglang.test.kits.unified_radix_cache.fixtures.get_device",
@@ -446,10 +451,8 @@ class _SpecRequest:
         return int(self.req.kv.mamba_ping_pong_track_buffer[position])
 
     def prefill(self):
-        """Track the prompt's aligned end as ScheduleBatch's extend does, then cache
-        the request as the prefill result does: level 3 donates the state, level 2
-        keeps it in the request."""
         req = self.req
+        take_pending_state_init([req], previous=PendingStateInit())
         boundary = len(self.prompt) // SPEC_GRID * SPEC_GRID
         position = req.kv.mamba_next_track_idx
         self.storage.advance(
@@ -494,6 +497,8 @@ class _SpecRequest:
             accept_lens=torch.tensor([accept_len]),
             draft_token_num=SPEC_DRAFT,
         )
+        if steps is None:
+            return
         slot = int(batch.mamba_track_indices[0])
         # Slot 0 is the reserved sink a no-slot plan writes.
         if int(steps[0]) >= 0 and slot > 0:
@@ -568,9 +573,17 @@ class _SpecRequest:
 
 
 def _spec_request_states(
-    level, strategy, overlap, prompt_len, accept_lens, stop_at, *, strip_thinking=False
+    level,
+    strategy,
+    overlap,
+    prompt_len,
+    accept_lens,
+    stop_at,
+    *,
+    strip_thinking=False,
+    policy="both",
 ):
-    case = _SpecRequest(level, strategy, overlap, prompt_len)
+    case = _SpecRequest(level, strategy, overlap, prompt_len, policy=policy)
     if strip_thinking:
         case.req.reasoning_tokens = 1
     with get_context().override_server_args(
@@ -582,6 +595,7 @@ def _spec_request_states(
         disable_overlap_schedule=not overlap,
         hybrid_cache_checkpoints_level=level,
         strip_thinking_cache=strip_thinking,
+        hybrid_cache_checkpoint_policy=policy,
     ):
         case.run(accept_lens, stop_at)
     return case.tree_states()
@@ -663,7 +677,7 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                 # 15 -> 20 -> 24 can cross two grids on successive verifies.
                 for runs, expected in (((5,), 16), ((5, 4), 24)):
                     states = _spec_request_states(
-                        2, strategy, True, 15, runs, runs[-1] - 1
+                        2, strategy, True, 15, runs, runs[-1] - 1, policy="decode"
                     )
                     if strategy == "extra_buffer_lazy":
                         # Lazy finish donates the previous, unmodified keep slot.
@@ -674,7 +688,14 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         # 11 -> 15 -> 19 publishes 16 after the prompt checkpoint at 8.
         # While processing the stop at 20, the next verify can already write 24.
         states = _spec_request_states(
-            2, "extra_buffer", True, 11, (4, 4, 1), 0, strip_thinking=True
+            2,
+            "extra_buffer",
+            True,
+            11,
+            (4, 4, 1),
+            0,
+            strip_thinking=True,
+            policy="decode",
         )
         self.assertEqual(states, [(8, 8)])
 
@@ -727,13 +748,18 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                 states = _spec_request_states(2, strategy, overlap, 11, (1, 1, 1), 0)
                 self.assertEqual(states, [(8, 8)])
 
-    def test_level2_finish_keeps_the_latest_decode_state(self):
-        # The second verify runs 15 -> 19 past 16; the finish keeps that state
-        # and drops the prompt's at 8 (one state per path).
-        for strategy in ("extra_buffer", "extra_buffer_lazy"):
-            with self.subTest(strategy=strategy):
-                states = _spec_request_states(2, strategy, True, 11, (4, 4, 1), 0)
-                self.assertEqual(states, [(16, 16)])
+    def test_level2_finish_keeps_selected_states(self):
+        for policy, expected in (
+            ("both", [(16, 16), (8, 8)]),
+            ("prefill", [(8, 8)]),
+            ("decode", [(16, 16)]),
+        ):
+            for strategy in ("extra_buffer", "extra_buffer_lazy"):
+                with self.subTest(strategy=strategy, policy=policy):
+                    states = _spec_request_states(
+                        2, strategy, True, 11, (4, 4, 1), 0, policy=policy
+                    )
+                    self.assertEqual(states, expected)
 
     def test_level3_finish_adds_the_latest_decode_state(self):
         # The prefill donated the prompt's state at 8; the finish adds the state the
@@ -750,7 +776,9 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
     def test_level2_stop_before_the_crossing_falls_back_to_the_prompt_state(self):
         # The second verify runs 13 -> 17 past 16, but the stop at its first token
         # leaves a 15-token key: the finish keeps the prompt's state at 8.
-        states = _spec_request_states(2, "extra_buffer", True, 11, (2, 4), 0)
+        states = _spec_request_states(
+            2, "extra_buffer", True, 11, (2, 4), 0, policy="decode"
+        )
         self.assertEqual(states, [(8, 8)])
 
 

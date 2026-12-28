@@ -258,7 +258,7 @@ class _WrapperPool:
 
     def __init__(self, workspace_bytes: int = _DEFAULT_WORKSPACE_BYTES) -> None:
         self._workspace_bytes = workspace_bytes
-        self._workspaces: dict[tuple[str, int], torch.Tensor] = {}
+        self._workspaces: dict[tuple[tuple[str, int], str], torch.Tensor] = {}
         self._planned: dict[
             tuple[tuple[str, int], str], OrderedDict[tuple[Any, ...], Any]
         ] = {}
@@ -271,11 +271,15 @@ class _WrapperPool:
         self._dynamic.clear()
         self._indptr_on_device.clear()
 
-    def _workspace(self, device: torch.device) -> torch.Tensor:
-        key = _device_key(device)
+    def _workspace(
+        self, device: torch.device, backend: str = "cute-dsl"
+    ) -> torch.Tensor:
+        # FlashInfer CuTe-DSL FMHA needs no external scratch buffer on SM100.
+        needed_bytes = 0 if backend == "cute-dsl" else self._workspace_bytes
+        key = (_device_key(device), backend)
         buf = self._workspaces.get(key)
-        if buf is None or buf.numel() < self._workspace_bytes:
-            buf = torch.empty(self._workspace_bytes, dtype=torch.uint8, device=device)
+        if buf is None or buf.numel() < needed_bytes:
+            buf = torch.empty(needed_bytes, dtype=torch.uint8, device=device)
             self._workspaces[key] = buf
         return buf
 
@@ -283,7 +287,7 @@ class _WrapperPool:
         from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
 
         return BatchPrefillWithRaggedKVCacheWrapper(
-            self._workspace(device),
+            self._workspace(device, backend),
             kv_layout="NHD",
             backend=backend,
         )
@@ -720,6 +724,77 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             out.copy_(result)
             return out
         return result
+
+    def prefers_dense_qkv(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> bool:
+        """Whether 3D ``[T, H, D]`` Q/K/V will execute on FlashInfer CuTe-DSL
+        (which requires dense contiguous NHD buffers)."""
+        return not self._should_fallback_to_cudnn(
+            query,
+            key,
+            value,
+            sq=query.shape[0],
+            skv=key.shape[0],
+            num_heads=query.shape[1],
+            num_kv_heads=key.shape[1],
+        )
+
+    def forward_into(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor | None,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> bool:
+        if out is None:
+            return False
+        batch, seq_q, num_qo_heads, _ = query.shape
+        seq_kv = key.shape[1]
+        head_dim_vo = value.shape[-1]
+        if (
+            out.shape != (batch, seq_q, num_qo_heads, head_dim_vo)
+            or out.dtype != query.dtype
+            or out.device != query.device
+            or not out.is_contiguous()
+        ):
+            return False
+        if self._should_fallback_to_cudnn(
+            query,
+            key,
+            value,
+            sq=seq_q,
+            skv=seq_kv,
+            num_heads=num_qo_heads,
+            num_kv_heads=key.shape[2],
+        ):
+            return False
+        q_3d = _flatten_bshd_dense(
+            query, use_triton_strided_copy=self.use_triton_strided_copy
+        )
+        k_3d = _flatten_bshd_dense(
+            key, use_triton_strided_copy=self.use_triton_strided_copy
+        )
+        v_3d = _flatten_bshd_dense(
+            value, use_triton_strided_copy=self.use_triton_strided_copy
+        )
+        qo_bounds = tuple(range(0, (batch + 1) * seq_q, seq_q))
+        kv_bounds = tuple(range(0, (batch + 1) * seq_kv, seq_kv))
+        out_3d = out.view(batch * seq_q, num_qo_heads, head_dim_vo)
+        self._run_ragged(
+            q_3d,
+            k_3d,
+            v_3d,
+            qo_bounds=qo_bounds,
+            kv_bounds=kv_bounds,
+            out=out_3d,
+            return_softmax_lse=False,
+        )
+        return True
 
     def forward(
         self,
