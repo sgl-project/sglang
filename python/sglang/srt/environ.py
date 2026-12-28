@@ -2509,6 +2509,9 @@ class Envs:
     # Debug: run both the fused and the unfused wo_b and log their relative L2.
     SGLANG_DEBUG_FUSED_WO_B_AR = EnvBool(False)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
+    # MLA fused q_a/kv_a linear at M <= 16 on FlashInfer mm_bf16 in CUDA graphs
+    # instead of the dsv3 fused_a JIT.
+    SGLANG_OPT_MLA_FUSED_A_FLASHINFER = EnvBool(False)
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.

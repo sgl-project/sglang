@@ -469,7 +469,22 @@ def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     )
 
 
+# SGLANG_OPT_MLA_FUSED_A_FLASHINFER=1 sends the MLA fused q_a/kv_a linear (M <= 16, bias-free BF16) to
+# the regular dispatch instead of the dsv3 fused_a JIT, so under CUDA graph capture it runs FlashInfer's
+# autotuned cute-dsl mm_bf16 like every other low-M BF16 linear (_bf16_low_m_autotune). Same BF16
+# products, FP32 accumulation, BF16 out: accumulation order only. Eager calls keep the stock dispatch.
+_MLA_FUSED_A_FLASHINFER = envs.SGLANG_OPT_MLA_FUSED_A_FLASHINFER.get()
+
+
 def prefer_bf16_splitk_over_fused_a(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    if (
+        _MLA_FUSED_A_FLASHINFER
+        and _mm_bf16 is not None
+        and 0 < x.shape[0] <= _BF16_LOW_M_AUTOTUNE_MAX_M
+        and weight.dim() == 2
+        and weight.shape[1] % _CUTE_DSL_BF16_CTA_K == 0
+    ):
+        return True
     return (
         _use_sm107_splitk_tactics
         and (x.shape[0], *weight.shape) in _BF16_SM107_FUSED_A_SPLITK_KEYS
