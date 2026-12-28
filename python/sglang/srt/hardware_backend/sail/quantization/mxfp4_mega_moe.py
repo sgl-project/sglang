@@ -42,7 +42,9 @@ class SailMxfp4MegaMoEMethod(Mxfp4MoEMethod):
         layer._mega_moe_mma_type = self._mega_moe_mma_type
 
     def create_moe_runner(self, layer, moe_runner_config):
-        if getattr(layer, "_sail_mega_moe_only", False):
+        from sglang.srt.hardware_backend.sail.moe.step5 import SailStep5Experts
+
+        if isinstance(layer, SailStep5Experts):
             # Direct dispatch owns the activation. The ordinary DeepGEMM
             # runner cannot represent Step5's post-SiLU clamp.
             self.moe_runner_config = moe_runner_config

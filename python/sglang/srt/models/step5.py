@@ -647,7 +647,9 @@ def final_norm_with_pre_norm(
 
 
 def _step5_stage_facts(config: Step5Config, layer_id: int):
-    # Local experts consume TP-replicated inputs and return TP partials.
+    # Both local MXFP4 and ignored BF16 experts consume all rows. The BF16
+    # StandardDispatcher also drops nonlocal routes, so the FFN boundary sums
+    # either partial together with the TP-sharded shared expert exactly once.
     sparse_layers = () if _local_mega_moe() else config.moe_layer_list
     return (
         declare_attn(),

@@ -62,11 +62,11 @@ def validate_quantization(weight_quant, input_quant) -> None:
 
 
 def configure_weights(layer, hidden_size, intermediate_size, extra_weight_attrs):
-    if extra_weight_attrs.get("with_bias", False) or getattr(layer, "with_bias", False):
+    if extra_weight_attrs.get("with_bias", False) or layer.with_bias:
         raise ValueError("PPU FP8 MegaMoE does not support expert bias.")
     if layer.num_fused_shared_experts:
         raise ValueError("PPU FP8 MegaMoE requires separate shared experts.")
-    if getattr(layer, "moe_tp_size", 1) != 1:
+    if layer.moe_tp_size != 1:
         raise ValueError("PPU FP8 MegaMoE requires unsharded expert matrices.")
     check_shapes(hidden_size, intermediate_size)
     layer._mega_moe_mma_type = "fp8xfp8"
@@ -80,7 +80,7 @@ def configure_weights(layer, hidden_size, intermediate_size, extra_weight_attrs)
 
 
 def prepare_weights(layer):
-    if getattr(layer, "_mega_moe_weights_built", False):
+    if layer._mega_moe_weights_built:
         return
     from deep_gemm import transform_weights_for_fp8_mega_moe
 
@@ -98,7 +98,7 @@ def prepare_weights(layer):
 
 
 def restore_weights_before_loading(layer):
-    if getattr(layer, "_mega_moe_weights_built", False):
+    if layer._mega_moe_weights_built:
         raise RuntimeError("In-place reload is not supported for packed FP8 MegaMoE.")
 
 
@@ -106,7 +106,7 @@ def validate_runner(config):
     if (
         not config.is_gated
         or config.apply_router_weight_on_input
-        or getattr(config, "no_combine", False)
+        or config.no_combine
         or (
             process_model_config().hf_config.architectures[0]
             == "Glm5NextForConditionalGeneration"

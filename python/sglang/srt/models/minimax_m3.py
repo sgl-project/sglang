@@ -405,9 +405,6 @@ class MiniMaxM3MLP(nn.Module):
         return x
 
 
-_SHARED_OVERLAP_RESERVED_SMS = 16
-
-
 def _get_minimax_m3_moe_cls():
     if _is_gfx95_supported:
         return _hip.moe_cls()
@@ -420,6 +417,8 @@ def _get_minimax_m3_moe_cls():
 
 class MiniMaxM3MoE(nn.Module):
     """MiniMax MoE implementation using DeepEP for Expert Parallel support."""
+
+    _shared_overlap_reserved_sms = 16
 
     def __init__(
         self,
@@ -589,6 +588,7 @@ class MiniMaxM3MoE(nn.Module):
         residual: Optional[torch.Tensor] = None,
         next_norm: Optional[nn.Module] = None,
         next_attn_mxfp8_layout: Optional[str] = None,
+        mask_routes=None,
     ):
         from sglang.srt.layers.moe.mega_moe import (
             _mega_moe_mma_type,
@@ -646,6 +646,8 @@ class MiniMaxM3MoE(nn.Module):
                 ),
             )
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
+            if mask_routes is not None:
+                topk_ids, topk_weights = mask_routes(topk_ids, topk_weights)
         if trtllm_decode:
             if not num_tokens:
                 return hidden_states, None
@@ -683,7 +685,7 @@ class MiniMaxM3MoE(nn.Module):
             activation=self.experts._minimax_activation,
             activation_clamp=self.config.swiglu_limit,
             min_reserved_num_sms=(
-                _SHARED_OVERLAP_RESERVED_SMS if reserve_shared_sms else 0
+                self._shared_overlap_reserved_sms if reserve_shared_sms else 0
             ),
             combine_epilogue=combine_epilogue,
             buf=staged_buf,

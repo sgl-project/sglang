@@ -18,13 +18,19 @@ def _sigmoid_gate_mul_add_bf16_kernel(S, G, Y, M, D: tl.constexpr, B: tl.constex
     tl.store(Y + i, main + product, mask)
 
 
+def _disjoint(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Contiguous views on one device occupy half-open byte intervals."""
+    start, other = a.data_ptr(), b.data_ptr()
+    return start + a.nbytes <= other or other + b.nbytes <= start
+
+
 def sigmoid_gate_mul_add_bf16(
     main: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor
 ) -> torch.Tensor:
     """Gate shared output and add to main in place, retaining BF16 roundings.
 
     Covers contiguous BF16 [M, D] main/shared and precomputed [M, 1] gate
-    tensors on CUDA (including PPU) and HIP. Overlapping output/input storage
+    tensors on PPU. Overlapping output/input storage
     and other unsupported inputs use eager torch.
     Unlike elementwise.sigmoid_gate_mul_broadcast, both the sigmoid and
     product round to BF16 before adding. fused_gate_sigmoid_mul_add instead
@@ -42,8 +48,8 @@ def sigmoid_gate_mul_add_bf16(
         and main.is_contiguous()
         and shared.is_contiguous()
         and gate.is_contiguous()
-        and not torch._C._overlaps(main, shared)
-        and not torch._C._overlaps(main, gate)
+        and _disjoint(main, shared)
+        and _disjoint(main, gate)
     )
     if not supported:
         return main.add_(torch.sigmoid(gate) * shared)

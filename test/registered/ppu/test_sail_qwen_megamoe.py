@@ -39,14 +39,15 @@ class TestQwenMegaMoE(CustomTestCase):
         from sglang.srt.layers.deep_gemm_wrapper import compile_utils
         from sglang.srt.layers.linear import ReplicatedLinear
 
-        with torch.device("cuda"):
-            gate = ReplicatedLinear(2560, 512, bias=False, params_dtype=torch.bfloat16)
-        gate.weight.data.normal_()
-        block = NS(is_nextn=False, gate=gate)
         with patch.object(qwen.entrypoint, "deep_gemm", NS(), create=True):
-            qwen.configure_mega_moe(block, _CONFIG)
-            self.assertIs(type(gate.quant_method), qwen.UnquantizedLinearMethod)
-        qwen.configure_mega_moe(block, _CONFIG)
+            router, _ = qwen.configure_mega_moe(_CONFIG, False)
+            self.assertIs(router, ReplicatedLinear)
+        self.assertIs(qwen.configure_mega_moe(_CONFIG, True)[0], ReplicatedLinear)
+        router, _ = qwen.configure_mega_moe(_CONFIG, False)
+        with torch.device("cuda"):
+            gate = router(2560, 512, bias=False, params_dtype=torch.bfloat16)
+        gate.weight.data.normal_()
+        self.assertIs(type(gate.quant_method), qwen.UnquantizedLinearMethod)
         fast = (
             get_platform().device_sm == 89
             and qwen.entrypoint.ENABLE_JIT_DEEPGEMM
@@ -79,6 +80,23 @@ class TestQwenMegaMoE(CustomTestCase):
                     torch.equal(actual, torch.nn.functional.linear(x, gate.weight))
                 )
 
+    def test_shared_gate_aliased_views(self):
+        from sglang.srt.hardware_backend.sail.moe.shared_gate_finalize import (
+            sigmoid_gate_mul_add_bf16,
+        )
+
+        # A write into a shifted view must not clobber another block's input.
+        buf = torch.randn(8193, dtype=torch.bfloat16, device="cuda")
+        main = buf[1:4097].view(64, 64)
+        for shared, gate in (
+            (buf[:4096].view_as(main), buf[-64:, None]),
+            (buf[4097:].view_as(main), buf[1:65, None]),
+        ):
+            expected = main + torch.sigmoid(gate) * shared
+            actual = sigmoid_gate_mul_add_bf16(main, shared, gate)
+            self.assertIs(actual, main)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_shared_gate_and_overlap(self):
         class _SharedGateBlock(torch.nn.Module):
             _forward_mega_moe = Qwen2MoeSparseMoeBlock._forward_mega_moe
@@ -92,7 +110,6 @@ class TestQwenMegaMoE(CustomTestCase):
         block._mega_hidden_size = block._mega_intermediate_size = 16
         block._mega_top_k = 1
         block.gate = lambda x: (x, None)
-        block.gate.quant_method = None
         block.topk = lambda x, logits: StandardTopKOutput(
             x.new_ones((len(x), 1)), x.new_zeros((len(x), 1), dtype=torch.int32), logits
         )
@@ -100,7 +117,7 @@ class TestQwenMegaMoE(CustomTestCase):
         block.shared_expert_gate = torch.nn.Linear(
             16, 1, bias=False, device="cuda", dtype=torch.bfloat16
         )
-        block._mega_moe_front = qwen.configure_mega_moe(block, _CONFIG)
+        _, block._mega_moe_front = qwen.configure_mega_moe(_CONFIG, block.is_nextn)
         shared_streams = []
         block.shared_expert.register_forward_hook(
             lambda *_: shared_streams.append(torch.cuda.current_stream())

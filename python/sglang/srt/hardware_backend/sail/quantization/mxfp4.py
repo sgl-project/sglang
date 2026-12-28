@@ -114,46 +114,11 @@ def mega_moe_precision() -> str:
     return "fp8xmxfp4" if w4a8 else "bf16xmxfp4" if w4a16 else "mxf4xmxf4"
 
 
-def is_mixed_mega_moe(method) -> bool:
-    return (
-        getattr(method, "is_fp4_expert", False) and get_moe_a2a_backend().is_megamoe()
-    )
-
-
-def mixed_fp4_scale_kwargs(method) -> dict:
-    """Keep raw E8M0 bytes for mixed MegaMoE checkpoints only."""
-    if is_mixed_mega_moe(method):
-        return {"fp4_scale_dtype": torch.uint8}
-    return {}
-
-
-def prepare_mixed_fp4_shard(
-    method, target: torch.Tensor, shard: torch.Tensor
-) -> torch.Tensor:
-    """Encode scales after shared-expert requantization, before a lossy copy."""
-    # Mixed experts store the packed weights as int8 and only the scales as
-    # uint8. A numeric copy of a sub-unit multiplier into uint8 yields zero.
-    if target.dtype == torch.uint8 and getattr(method, "is_fp4_expert", False):
-        return _raw_mxfp4_scales(shard)
-    return shard
-
-
-def process_mixed_mega_moe_weights(method, layer) -> bool:
-    """Claim packed FP4 experts before the shared FP8 post-load processors."""
-    if not is_mixed_mega_moe(method):
-        return False
-    if method.dequant_fp4_to_fp8:
-        raise ValueError(
-            "SAIL mixed FP8/MXFP4 MegaMoE requires packed FP4 experts; "
-            "unset SGLANG_DSV4_FP4_DEQUANT."
-        )
-    process_mega_moe_weights(
-        layer,
-        mma_type=mega_moe_precision(),
-        with_bias=method.with_bias,
-        scale_names=("w13_weight_scale_inv", "w2_weight_scale_inv"),
-    )
-    return True
+def mixed_fp4_scale_kwargs(layer) -> dict:
+    # A fused FP8 shared expert is requantized inside FusedMoE. Its final
+    # scale is native E8M0, so the destination must accept it without a cast.
+    dtype = torch.float8_e8m0fnu if layer.num_fused_shared_experts else torch.uint8
+    return {"fp4_scale_dtype": dtype}
 
 
 def validate_mega_moe_eplb(mma_type: str, enable_eplb: bool) -> None:
@@ -183,7 +148,6 @@ def _raw_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
 
 def process_mega_moe_weights(
     layer,
-    *,
     mma_type: str,
     with_bias: bool,
     scale_names: Tuple[str, str] = ("w13_weight_scale", "w2_weight_scale"),
@@ -191,7 +155,7 @@ def process_mega_moe_weights(
     """Build SAIL MegaMoE weights before regular scale preprocessing."""
     if mma_type == "fp8xmxfp4":
         validate_mega_moe_eplb(mma_type, get_exec().moe.enable_eplb)
-    if getattr(layer, "_mega_moe_weights_built", False):
+    if layer._mega_moe_weights_built:
         return
     if with_bias:
         raise ValueError("SAIL MegaMoE does not support expert bias")

@@ -1,6 +1,5 @@
 """Unit tests for the DeepGEMM MegaMoE interface."""
 
-import importlib.util
 import inspect
 import sys
 import unittest
@@ -14,7 +13,10 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.kernels.fp8_mega_moe import MEGA_MOE_OPS, use_mega_moe_backend
+from sglang.test.kernels.fp8_mega_moe import (
+    record_mega_moe_counts,
+    use_mega_moe_backend,
+)
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -463,7 +465,7 @@ return self.runner.run(dispatch_output, quant_info)
             ):
                 with self.subTest(framework=framework):
                     buffers = [
-                        mega_moe._get_mega_moe_symm_buffer(
+                        sail_mega_moe._get_mega_moe_symm_buffer(
                             group, 8, 64, 2, 128, 256, mma_type=kind
                         )
                         for kind in (framework, vendor)
@@ -476,6 +478,41 @@ return self.runner.run(dispatch_output, quant_info)
                         vendor,
                     )
         self.assertEqual(self.deep_gemm.get_symm_buffer_for_mega_moe.call_count, 3)
+        # The three alias lookups must not mutate DeepGEMM's process-wide SM count.
+        self.assertEqual(self.deep_gemm.get_num_sms.call_count, 6)
+        self.assertEqual(
+            self.deep_gemm.set_num_sms.call_args_list, [call(130), call(132)] * 3
+        )
+
+    def test_sail_workspace_respects_the_outer_sm_budget(self):
+        group = object()
+        dg = self.deep_gemm
+        dg.get_symm_buffer_for_mega_moe = lambda *args, **kwargs: torch.empty(
+            dg.num_sms
+        )
+
+        def workspace():
+            return sail_mega_moe._get_mega_moe_symm_buffer(
+                group, 8, 64, 2, 128, 256, mma_type="mxf4xmxf4"
+            )
+
+        with patch.dict(sys.modules, {"deep_gemm": dg}):
+            full = workspace()
+            self.assertEqual(full.numel(), 130)
+            dg.set_num_sms.reset_mock()
+            dg.num_sms = 131
+            self.assertIs(workspace(), full)
+            dg.num_sms = 127
+            smaller = workspace()
+            self.assertEqual(smaller.numel(), 127)
+            self.assertIs(workspace(), smaller)
+            dg.set_num_sms.assert_not_called()
+            with patch.object(sail_mega_moe, "_device_sm", 90):
+                even = workspace()
+                self.assertEqual(even.numel(), 126)
+                self.assertIs(even, workspace())
+            self.assertEqual(dg.set_num_sms.call_args_list, [call(126), call(127)])
+            self.assertEqual(dg.num_sms, 127)
 
     def test_mma_type_follows_layer_w4a4_mode(self):
         experts = SimpleNamespace(
@@ -496,9 +533,9 @@ return self.runner.run(dispatch_output, quant_info)
             w13_weight=torch.empty(0, dtype=torch.uint8),
         )
         with use_mega_moe_backend(sail_mega_moe):
-            self.assertEqual(mega_moe._mega_moe_mma_type(experts), "mxf4xmxf4")
+            self.assertEqual(sail_mega_moe._mega_moe_mma_type(experts), "mxf4xmxf4")
             experts._mega_moe_mma_type = "fp8xmxfp4"
-            self.assertEqual(mega_moe._mega_moe_mma_type(experts), "fp8xmxfp4")
+            self.assertEqual(sail_mega_moe._mega_moe_mma_type(experts), "fp8xmxfp4")
         with use_mega_moe_backend(None):
             self.assertEqual(mega_moe._mega_moe_mma_type(experts), "fp8xfp4")
 
@@ -539,7 +576,7 @@ return self.runner.run(dispatch_output, quant_info)
             use_mega_moe_backend(sail_mega_moe),
         ):
             buffers = [
-                mega_moe._get_mega_moe_symm_buffer(
+                sail_mega_moe._get_mega_moe_symm_buffer(
                     group, 8, 64, 2, 128, 256, mma_type=mma_type, activation="situ"
                 )
                 for mma_type in (
@@ -590,7 +627,7 @@ return self.runner.run(dispatch_output, quant_info)
             use_mega_moe_backend(sail_mega_moe),
         ):
             buffers = [
-                mega_moe._get_mega_moe_symm_buffer(
+                sail_mega_moe._get_mega_moe_symm_buffer(
                     group,
                     8,
                     64,
@@ -641,7 +678,7 @@ return self.runner.run(dispatch_output, quant_info)
             patch.object(sail_mega_moe, "_device_sm", 89),
             self.assertRaisesRegex(RuntimeError, "compute failed"),
         ):
-            with mega_moe._configure_mega_moe_deep_gemm_num_sms(self.deep_gemm):
+            with sail_mega_moe._configure_mega_moe_deep_gemm_num_sms(self.deep_gemm):
                 self.assertEqual(self.deep_gemm.num_sms, 129)
                 raise RuntimeError("compute failed")
         self.assertEqual(self.deep_gemm.num_sms, 131)
@@ -877,6 +914,7 @@ return self.runner.run(dispatch_output, quant_info)
 
         deep_gemm.transform_weights_for_mega_moe = MagicMock(side_effect=transform)
         layer = SimpleNamespace(
+            _mega_moe_weights_built=False,
             w13_weight=torch.nn.Parameter(
                 torch.zeros((1, 32, 16), dtype=torch.uint8), requires_grad=False
             ),
@@ -954,7 +992,7 @@ return self.runner.run(dispatch_output, quant_info)
                 layer._mega_moe_weights_built = False
                 method.create_weights(layer, 1, 1024, 128, torch.bfloat16)
 
-                self.assertEqual(mega_moe._mega_moe_mma_type(layer), expected)
+                self.assertEqual(sail_mega_moe._mega_moe_mma_type(layer), expected)
                 self.assertFalse(layer._mega_moe_weights_built)
                 self.assertEqual(layer.w13_weight_scale.dtype, torch.uint8)
 
@@ -963,6 +1001,7 @@ return self.runner.run(dispatch_output, quant_info)
         for precision in ("w4a8", "w4a16", "w4a16_mma"):
             with self.subTest(precision=precision):
                 layer = SimpleNamespace(
+                    _mega_moe_weights_built=False,
                     w13_weight=torch.nn.Parameter(
                         torch.zeros((1, 32, 16), dtype=torch.uint8), requires_grad=False
                     ),
@@ -1039,7 +1078,9 @@ return self.runner.run(dispatch_output, quant_info)
         with self._mxfp4_mega_moe_method(sail=True) as method:
             method.with_bias = True
             with self.assertRaisesRegex(ValueError, "expert bias"):
-                method.process_weights_after_loading(SimpleNamespace())
+                method.process_weights_after_loading(
+                    SimpleNamespace(_mega_moe_weights_built=False)
+                )
 
     @unittest.skipIf(
         is_sail(),
@@ -1140,39 +1181,48 @@ return self.runner.run(dispatch_output, quant_info)
             yield
 
     def test_mega_platform_selection_at_import(self):
-        for module, probe, backend in (
-            (mega_moe, "sglang.srt.utils.is_sail", sail_mega_moe),
-            (mega_gate_runtime, "sglang.srt.utils.device.is_sail", sail_mega_gate),
+        """Previously imported public entry points follow runtime platform changes."""
+        ready = mega_moe.is_mega_moe_experts_ready
+        use_gate = mega_gate_runtime.should_use_mega_gate
+        experts = SimpleNamespace(
+            _mega_moe_weights_built=True, _mega_moe_mma_type="fp8xfp8"
+        )
+        moe = self._mega_gate_moe()
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        hidden = torch.zeros((2, 256), dtype=torch.bfloat16)
+        with (
+            self._mega_gate_env(),
+            patch.object(mega_moe, "_device_sm", 89),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
         ):
-            for enabled in (False, True):
+            for enabled in (False, True, False):
                 with (
-                    self.subTest(module=module.__name__, sail=enabled),
-                    patch(probe, return_value=enabled),
+                    self.subTest(sail=enabled),
+                    use_mega_moe_backend(sail_mega_moe if enabled else None),
                     nullcontext() if enabled else self._reject_sail_imports(),
                 ):
-                    spec = importlib.util.spec_from_file_location(
-                        module.__name__, module.__file__
+                    self.assertEqual(ready(experts), enabled)
+                    self.assertEqual(use_gate(moe, hidden, batch), not enabled)
+                    self.assertIs(mega_moe.is_mega_moe_experts_ready, ready)
+                    self.assertIs(mega_gate_runtime.should_use_mega_gate, use_gate)
+                    self.assertTrue(
+                        use_gate(
+                            moe,
+                            hidden,
+                            SimpleNamespace(forward_mode=ForwardMode.DECODE),
+                        )
                     )
-                    isolated = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(isolated)
-                    self.assertIs(isolated._sail_backend, backend if enabled else None)
-                    if module is mega_moe:
-                        for name in MEGA_MOE_OPS:
-                            implementation = getattr(isolated, name)
-                            if enabled:
-                                self.assertIs(implementation, getattr(backend, name))
-                            else:
-                                self.assertIsNot(implementation, getattr(backend, name))
-                                generic = inspect.signature(implementation).parameters
-                                platform = inspect.signature(
-                                    getattr(backend, name)
-                                ).parameters
-                                for key, parameter in generic.items():
-                                    self.assertIn(key, platform)
-                                    self.assertEqual(platform[key].kind, parameter.kind)
-                                    self.assertEqual(
-                                        platform[key].default, parameter.default
-                                    )
+        for name in (
+            "is_mega_moe_experts_ready",
+            "should_use_mega_moe",
+            "forward_mega_moe",
+            "run_mega_routed_experts",
+        ):
+            generic = inspect.signature(getattr(mega_moe, name)).parameters
+            platform = inspect.signature(getattr(sail_mega_moe, name)).parameters
+            self.assertEqual(tuple(generic), tuple(platform))
+            for key, parameter in generic.items():
+                self.assertEqual(platform[key].default, parameter.default)
 
     def test_sail_rejects_unimplemented_cuda_options_before_dispatch(self):
         with use_mega_moe_backend(sail_mega_moe):
@@ -1199,9 +1249,8 @@ return self.runner.run(dispatch_output, quant_info)
                         num_tokens=1,
                         **{name: value},
                     )
-            with self.assertRaisesRegex(ValueError, "min_reserved_num_sms"):
-                with mega_moe._configure_mega_moe_deep_gemm_num_sms(self.deep_gemm, 2):
-                    self.fail("unsupported SM reservation was silently accepted")
+            self.deep_gemm.get_num_sms.assert_not_called()
+            self.deep_gemm.set_num_sms.assert_not_called()
 
     def test_non_sail_model_factories_keep_native_and_gfx95_classes(self):
         from sglang.srt.models import kimi_k3, minimax_m3
@@ -1347,6 +1396,94 @@ return self.runner.run(dispatch_output, quant_info)
                     self.assertIsNone(mega_moe._local_eplb_load_row(moe))
             shared = SimpleNamespace(experts=moe.experts, num_fused_shared_experts=1)
             self.assertIsNone(mega_moe._local_eplb_load_row(shared))
+
+    def test_sail_forward_counts_only_receives_owned_by_this_rank(self):
+        group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+        x = torch.tensor([[3, 1, 2, 0], [0, 1, 3, 2]], dtype=torch.bfloat16)
+
+        def topk(hidden, logits):
+            weights, ids = torch.topk(logits, 2)
+            recorder.on_select_experts(topk_ids=ids)
+            return SimpleNamespace(topk_weights=weights.softmax(-1), topk_ids=ids)
+
+        def dispatch(hidden, ids, weights, buf_x, sf, buf_ids, buf_weights, **kwargs):
+            buf_x.copy_(hidden)
+            buf_ids.copy_(ids)
+            buf_weights.copy_(weights)
+
+        def compute(y, l1, l2, buf, cumulative_local_expert_recv_stats, **kwargs):
+            counts = torch.bincount(buf.topk_idx.flatten(), minlength=4).int()
+            cumulative_local_expert_recv_stats.add_(counts[2:])
+            y.copy_(buf.x * buf.topk_weights.sum(-1, keepdim=True))
+
+        self.deep_gemm.mega_moe_pre_dispatch = dispatch
+        self.deep_gemm.get_symm_buffer_for_mega_moe = lambda *args, **kw: (
+            SimpleNamespace(
+                x=torch.empty_like(x),
+                x_sf=None,
+                topk_idx=torch.empty(2, 2, dtype=torch.int64),
+                topk_weights=torch.empty(2, 2),
+            )
+        )
+        for sm, precision, kernel in (
+            (89, "mxf4xmxf4", "fp4_fp4_mega_moe"),
+            (89, "bf16xmxfp4", "bf16_fp4_mega_moe"),
+            (89, "fp8xmxfp4", "fp8_fp4_mega_moe"),
+            (89, "fp8xfp8", "fp8_fp8_mega_moe"),
+            (80, "int8xint8", "int8_int8_mega_moe"),
+        ):
+            setattr(self.deep_gemm, kernel, compute)
+            experts = SimpleNamespace(
+                num_experts=4,
+                _mega_moe_weights_built=True,
+                _mega_moe_mma_type=precision,
+                moe_runner_config=SimpleNamespace(swiglu_limit=None),
+                w13_weight=None,
+                w13_weight_scale=None,
+                w2_weight=None,
+                w2_weight_scale=None,
+                mega_l1_weights=None,
+                mega_l2_weights=None,
+            )
+            moe = SimpleNamespace(
+                experts=experts,
+                config=SimpleNamespace(
+                    hidden_size=4, moe_intermediate_size=8, num_experts_per_tok=2
+                ),
+                mega_shared_l1_weights=None,
+                num_fused_shared_experts=0,
+                alt_stream=None,
+                _forward_shared_experts=lambda hidden: None,
+                gate=lambda hidden, forward_batch: hidden.float(),
+                topk=topk,
+                is_hash=False,
+                routed_scaling_factor_fused_in_topk=True,
+            )
+            with (
+                self.subTest(precision=precision),
+                use_mega_moe_backend(sail_mega_moe),
+                patch.object(sail_mega_moe, "_device_sm", sm),
+                patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+                patch(
+                    "sglang.srt.eplb.expert_distribution.get_device", return_value="cpu"
+                ),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                ),
+                patch.object(torch.cuda, "current_stream", return_value=None),
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(False),
+                record_mega_moe_counts(group, experts.num_experts) as recorder,
+            ):
+                for step in (1, 2):
+                    torch.testing.assert_close(mega_moe.forward_mega_moe(moe, x), x)
+                    self.assertEqual(
+                        recorder.get_current_pass_count_buffer().tolist(),
+                        [0, 0, 2 * step, step],
+                    )
+                with recorder.disable_this_region():
+                    self.assertIsNone(sail_mega_moe._local_eplb_load_row(moe))
+                moe.num_fused_shared_experts = 1
+                self.assertIsNone(sail_mega_moe._local_eplb_load_row(moe))
 
     def test_hopper_mxfp4_uses_matching_buffer_and_relocatable_scales(self):
         with get_context().override_server_args(model_path="dummy"):
@@ -1600,7 +1737,7 @@ return self.runner.run(dispatch_output, quant_info)
                 )
             )
             stack.enter_context(get_parallel().override(moe_ep_rank=0))
-            stack.enter_context(patch.object(mega_gate_runtime, "_sail_backend", None))
+            stack.enter_context(use_mega_moe_backend(None))
             stack.enter_context(patch.dict(sys.modules, {"deep_gemm": deep_gemm}))
             stack.enter_context(patch.object(topk_module, "_is_cuda", True))
             stack.enter_context(
@@ -1655,7 +1792,7 @@ return self.runner.run(dispatch_output, quant_info)
         moe = self._mega_gate_moe()
         with (
             self._mega_gate_env(),
-            patch.object(mega_gate_runtime, "_sail_backend", sail_mega_gate),
+            use_mega_moe_backend(sail_mega_moe),
             envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
             envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(4096),
         ):
@@ -1700,6 +1837,39 @@ return self.runner.run(dispatch_output, quant_info)
                 self.assertFalse(
                     mega_gate_runtime.should_use_mega_gate(moe, hidden, decode)
                 )
+
+    def test_sail_mega_gate_fallback_logs_once_after_admission_or_routing(self):
+        from sglang.srt.utils import log_utils
+
+        moe = self._mega_gate_moe(hash_routing=True)
+        moe.topk.routing_inputs = lambda: (None, None)
+        hidden = torch.ones((2, 256), dtype=torch.bfloat16)
+        decode = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        idle = SimpleNamespace(forward_mode=ForwardMode.IDLE)
+        try_gate = sail_mega_gate.try_mega_gate
+        self.addCleanup(log_utils.print_info_once.cache_clear)
+        with (
+            self._mega_gate_env(),
+            use_mega_moe_backend(sail_mega_moe),
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
+        ):
+            log_utils.print_info_once.cache_clear()
+            with self.assertNoLogs(log_utils.logger, level="INFO"):
+                self.assertIsNone(try_gate(moe, hidden, idle, None))
+                with envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(False):
+                    self.assertIsNone(try_gate(moe, hidden, decode, None))
+            for batch in (None, decode):
+                # Hash routing without input IDs falls back after admission.
+                log_utils.print_info_once.cache_clear()
+                with (
+                    self.subTest(batch=batch),
+                    self.assertLogs(log_utils.logger, level="INFO") as log,
+                ):
+                    for _ in range(2):
+                        self.assertIsNone(try_gate(moe, hidden, batch, None))
+                self.assertEqual(len(log.output), 1)
+                self.assertIn("MegaGate fallback", log.output[0])
 
     def test_mega_gate_routes_vision_hash_and_padding(self):
         for is_hash in (False, True):
@@ -1963,10 +2133,11 @@ return self.runner.run(dispatch_output, quant_info)
         # The marker is one line per process (the first admitted batch is the
         # startup warmup), not one line per MoE layer.
         self._reset_hit_marker()
-        with self.assertLogs("mega_moe", level="WARNING") as captured:
+        with self.assertLogs("mega_moe", level="INFO") as captured:
             for tag in ("layers.0.mlp", "layers.1.mlp", "layers.2.mlp"):
                 sail_mega_moe._log_mega_moe_hit(self._fake_hit_moe(tag))
         self.assertEqual(len(captured.output), 1, captured.output)
+        self.assertEqual(captured.records[0].levelname, "INFO")
         self.assertIn("MEGA_MOE_HIT", captured.output[0])
         self.assertIn("layers.0.mlp", captured.output[0])
         self.assertIn("experts=256", captured.output[0])
@@ -1976,13 +2147,13 @@ return self.runner.run(dispatch_output, quant_info)
     def test_mega_moe_hit_marker_stays_silent_after_first_hit(self):
         self._reset_hit_marker()
         sail_mega_moe._mega_moe_hit_state()["logged"] = False
-        with patch.object(sail_mega_moe._MEGA_HIT_LOGGER, "warning") as warning:
+        with patch.object(sail_mega_moe._MEGA_HIT_LOGGER, "info") as info:
             sail_mega_moe._log_mega_moe_hit(self._fake_hit_moe("layers.0.mlp"))
             self.assertTrue(sail_mega_moe._mega_moe_hit_state()["logged"])
-            self.assertEqual(warning.call_count, 1)
+            self.assertEqual(info.call_count, 1)
             for tag in ("layers.1.mlp", "layers.2.mlp", "layers.3.mlp"):
                 sail_mega_moe._log_mega_moe_hit(self._fake_hit_moe(tag))
-            self.assertEqual(warning.call_count, 1)
+            self.assertEqual(info.call_count, 1)
 
     def test_ppu_precision_uses_typed_pre_dispatch_and_matching_compute(self):
         for mma_type, vendor_mma_type, kernel_name in (
@@ -2090,6 +2261,11 @@ return self.runner.run(dispatch_output, quant_info)
                     events.append(("dispatch", x.shape[0]))
 
                 def compute(y, l1, l2, buf, **kwargs):
+                    self.assertNotEqual(y.data_ptr(), 0)
+                    if events[-1] == ("dispatch", 0):
+                        self.assertTrue((buf.topk_idx[0] == -1).all())
+                        self.assertEqual(buf.topk_weights[0].count_nonzero().item(), 0)
+                        self.assertEqual(buf.x[0].count_nonzero().item(), 0)
                     events.append(("compute", y.shape[0]))
                     y.fill_(7)
 
@@ -2103,7 +2279,10 @@ return self.runner.run(dispatch_output, quant_info)
                     mega_l2_weights=object(),
                 )
                 buf = SimpleNamespace(
-                    x=object(), x_sf=object(), topk_idx=object(), topk_weights=object()
+                    x=torch.ones(2, 4),
+                    x_sf=None,
+                    topk_idx=torch.zeros(2, 2, dtype=torch.int64),
+                    topk_weights=torch.ones(2, 2),
                 )
                 with (
                     patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
@@ -2131,7 +2310,7 @@ return self.runner.run(dispatch_output, quant_info)
                         torch.testing.assert_close(result, torch.full_like(result, 7))
                 self.assertEqual(
                     events,
-                    [("dispatch", 0), ("compute", 0), ("dispatch", 2), ("compute", 2)],
+                    [("dispatch", 0), ("compute", 1), ("dispatch", 2), ("compute", 2)],
                 )
 
     def test_ppu_experts_ready_from_sm89(self):
@@ -2233,6 +2412,10 @@ return self.runner.run(dispatch_output, quant_info)
         def topk(x, logits, *, num_token_non_padded):
             return stage("topk", torch.arange(len(x)) < num_token_non_padded)
 
+        def run_experts(x, mask, valid_token_count):
+            torch.testing.assert_close(mask.sum(), valid_token_count)
+            return stage("routed", x * mask[:, None])
+
         block = SimpleNamespace(
             _use_mega_moe=True,
             _sbo_shared_overlap=True,
@@ -2246,7 +2429,7 @@ return self.runner.run(dispatch_output, quant_info)
             topk=topk,
             routed_expert_down_proj=lambda x: stage("down", (x, None)),
             _shared_mlp=lambda x: stage("shared", x + 1),
-            _forward_mega_experts=lambda x, mask: stage("routed", x * mask[:, None]),
+            _forward_mega_experts=run_experts,
             _reduce_scatter_shared_experts=lambda x, _: stage("scatter", x * 3),
             _reduce_latent=lambda x: stage("norm", x + 2),
             routed_expert_up_proj=lambda x: stage("up", (x * 4, None)),
@@ -2279,10 +2462,10 @@ return self.runner.run(dispatch_output, quant_info)
         from sglang.srt.models.kimi_k3 import _get_kimi_k3_moe_cls
 
         buffer = SimpleNamespace(
-            x=object(),
+            x=torch.ones(1, 4),
             x_sf=object(),
-            topk_idx=object(),
-            topk_weights=object(),
+            topk_idx=torch.zeros(1, 2, dtype=torch.int32),
+            topk_weights=torch.ones(1, 2),
         )
         experts = SimpleNamespace(
             num_experts=8,
@@ -2395,7 +2578,10 @@ return self.runner.run(dispatch_output, quant_info)
                         "bf16xmxfp4": deep_gemm.bf16_fp4_mega_moe,
                     }[mma_type]
                     kernel.assert_called_once()
-                    self.assertEqual(kernel.call_args.args[0].shape, (num_tokens, 4))
+                    self.assertEqual(
+                        kernel.call_args.args[0].shape, (max(num_tokens, 1), 4)
+                    )
+                    self.assertNotEqual(kernel.call_args.args[0].data_ptr(), 0)
                     if mma_type != "mxf4xmxf4":
                         self.assertNotIn("recipe", kernel.call_args.kwargs)
                     self.assertEqual(kernel.call_args.kwargs["situ_beta"], 3.0)
@@ -2455,12 +2641,14 @@ return self.runner.run(dispatch_output, quant_info)
             self.assertEqual(group_size, 32)
             self.assertEqual(mma_type, expected_mma_type)
             self.assertEqual(ids.dtype, torch.int32)
-            self.assertIs(x, routed_input)
-            self.assertIs(ids, topk.topk_ids)
-            self.assertIs(weights, topk.topk_weights)
             valid = int(valid_token_count)
+            torch.testing.assert_close(x[:valid], routed_input[:valid])
+            torch.testing.assert_close(ids[:valid], topk.topk_ids[:valid])
+            torch.testing.assert_close(weights[:valid], topk.topk_weights[:valid])
             self.assertTrue((ids[valid:] == -1).all())
-            self.assertTrue(torch.isnan(weights[valid:]).all())
+            self.assertEqual(x[valid:].count_nonzero().item(), 0)
+            self.assertEqual(weights[valid:].count_nonzero().item(), 0)
+            self.assertTrue(torch.isnan(topk.topk_weights[valid:]).all())
             staged.update(x=x, ids=ids, weights=weights)
 
         def kernel(y, l1, l2, buf, **kwargs):
@@ -2468,8 +2656,8 @@ return self.runner.run(dispatch_output, quant_info)
             self.assertEqual(kwargs["situ_beta"], 4.0)
             self.assertEqual(kwargs["situ_linear_beta"], 25.0)
             self.assertNotIn("activation_clamp", kwargs)
-            # DeepGEMM only dispatches valid routes and zeroes unrouted rows.
-            y.zero_()
+            # Exercise the caller's output mask even if the kernel skips a row.
+            y.fill_(float("nan"))
             live = (staged["ids"] >= 0).any(dim=-1)
             y[live] = (
                 staged["x"][live] * staged["weights"][live].sum(-1, keepdim=True)
@@ -2534,6 +2722,11 @@ return self.runner.run(dispatch_output, quant_info)
                             expected = torch.zeros_like(routed_input)
                             expected[:valid] = routed_input[:valid] * 2
                             torch.testing.assert_close(actual, expected)
+                            self.assertTrue(torch.isnan(routed_input[2]).all())
+                        with self.assertRaisesRegex(AssertionError, "unnormalized"):
+                            _get_kimi_k3_moe_cls()._forward_mega_experts(
+                                owner, routed_input, topk, fuse_norm=True
+                            )
 
     def test_mxf4_l1_uses_packed_gate_up_interleave(self):
         source = torch.arange(32).reshape(1, 32)

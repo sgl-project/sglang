@@ -1,11 +1,10 @@
 """Shared channelwise FP8 MegaMoE fixtures and independent numerical oracles."""
 
 import datetime
-import importlib.util
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -20,34 +19,36 @@ DEEP_GEMM_APIS = (
 )
 
 
-MEGA_MOE_OPS = (
-    "_mega_moe_mma_type",
-    "_configure_mega_moe_deep_gemm_num_sms",
-    "_get_mega_moe_symm_buffer",
-    "is_mega_moe_experts_ready",
-    "should_use_mega_moe",
-    "run_mega_routed_experts",
-)
+def use_mega_moe_backend(backend):
+    """Use the runtime platform override without rebinding any operations."""
+    from sglang.srt.runtime_context import override_platform
+
+    return override_platform(is_sail=backend is not None)
 
 
 @contextmanager
-def use_mega_moe_backend(backend):
-    """Exercise import-time operation selection on either kind of test host."""
-    from sglang.srt.layers.moe import mega_moe
+def record_mega_moe_counts(group, num_experts):
+    """Record one layer using the runtime's physical expert count buffer."""
+    from sglang.srt.eplb.expert_distribution import ExpertDistributionRecorder
+    from sglang.srt.runtime_context import get_context, get_parallel, get_resources
 
-    if mega_moe._sail_backend is backend:
-        yield
-        return
-    with patch("sglang.srt.utils.is_sail", return_value=backend is not None):
-        spec = importlib.util.spec_from_file_location(
-            mega_moe.__name__, mega_moe.__file__
-        )
-        isolated = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(isolated)
-    assert isolated._sail_backend is backend
-    ops = {name: getattr(isolated, name) for name in MEGA_MOE_OPS}
-    with patch.multiple(mega_moe, _sail_backend=backend, **ops):
-        yield
+    with (
+        get_context().override_server_args(
+            moe_a2a_backend="megamoe",
+            expert_distribution_recorder_mode="per_pass",
+            expert_balancedness_report_mode="off",
+        ),
+        get_parallel().override(moe_ep_group=SimpleNamespace(device_group=group)),
+    ):
+        metadata = SimpleNamespace(num_layers=1, num_physical_experts=num_experts)
+        recorder = ExpertDistributionRecorder.init_new(metadata, group.rank())
+        recorder.start_record()
+        with (
+            get_resources().override(expert_distribution_recorder=recorder),
+            recorder.with_forward_pass(0, None),
+            recorder.with_current_layer(0),
+        ):
+            yield recorder
 
 
 def load_deep_gemm():
@@ -187,6 +188,10 @@ def native(dg, buffer, source, ids, routing_weights, l1, l2, *, clamp=10.0, out=
         group_size=0,
         mma_type="fp8xfp8",
     )
+    if not num_tokens:
+        buffer.x[:1].zero_()
+        buffer.topk_idx[:1].fill_(-1)
+        buffer.topk_weights[:1].zero_()
     dg.fp8_fp8_mega_moe(
         out,
         l1,

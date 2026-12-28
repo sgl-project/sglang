@@ -5,6 +5,7 @@ No router implementation is substituted: routes are explicit operator inputs.
 
 import json
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -16,6 +17,7 @@ from sglang.test.kernels.fp8_mega_moe import (
     load_deep_gemm,
     make_weights,
     native,
+    record_mega_moe_counts,
     reference,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -41,6 +43,68 @@ class TestFP8MegaMoEPPU(CustomTestCase):
         cls.distributed = SingleRankGroup()
         cls.addClassCleanup(cls.distributed.close)
         cls.group = cls.distributed.open()
+
+    @torch.inference_mode()
+    def test_eplb_counts_valid_routes_and_idle_rank(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.sail.moe import mega_moe
+
+        count, hidden, intermediate = 8, 512, 256
+        rng = torch.Generator(device="cuda").manual_seed(53316)
+        raw1 = make_weights(count, 2 * intermediate, hidden, rng)
+        raw2 = make_weights(count, hidden, intermediate, rng)
+        l1, l2 = self.dg.transform_weights_for_fp8_mega_moe(
+            raw1, raw2, quantization="channelwise"
+        )
+        experts = SimpleNamespace(
+            num_experts=count,
+            _mega_moe_weights_built=True,
+            _mega_moe_mma_type="fp8xfp8",
+            mega_l1_weights=l1,
+            mega_l2_weights=l2,
+        )
+        moe = SimpleNamespace(experts=experts, num_fused_shared_experts=0)
+        x = torch.randn((3, hidden), device="cuda", dtype=torch.bfloat16, generator=rng)
+        ids = torch.tensor([[0, 1], [1, 7], [-1, -1]], device="cuda")
+        weights = (ids >= 0).float() / 2
+        cache = mega_moe._MEGA_MOE_SYMM_BUFFER
+        previous = set(cache)
+        try:
+            with (
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64),
+                record_mega_moe_counts(self.group, count) as recorder,
+            ):
+                counts = mega_moe._local_eplb_load_row(moe)
+                self.assertIsNotNone(counts)
+                for rows in (3, 0, 3):
+                    y = mega_moe.run_mega_routed_experts(
+                        experts,
+                        x[:rows],
+                        ids[:rows],
+                        weights[:rows],
+                        hidden_size=hidden,
+                        intermediate_size=intermediate,
+                        top_k=2,
+                        num_tokens=rows,
+                        activation_clamp=10.0,
+                        eplb_load_row=counts,
+                    )
+                    expected = reference(
+                        x[None, :rows],
+                        ids[None, :rows],
+                        weights[None, :rows],
+                        raw1,
+                        raw2,
+                    )[0]
+                    check_output(y, expected)
+                self.assertEqual(
+                    recorder.get_current_pass_count_buffer().tolist(),
+                    [2, 4, 0, 0, 0, 0, 0, 2],
+                )
+        finally:
+            torch.cuda.synchronize()
+            for key in set(cache) - previous:
+                cache.pop(key).destroy()
 
     @torch.inference_mode()
     def test_channelwise_swiglu_numerics(self):

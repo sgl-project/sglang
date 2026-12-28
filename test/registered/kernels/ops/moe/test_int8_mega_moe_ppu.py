@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
-from sglang.test.kernels.fp8_mega_moe import SingleRankGroup
+from sglang.test.kernels.fp8_mega_moe import SingleRankGroup, record_mega_moe_counts
 from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=210, suite="extra-test-1-gpu-ppu")
@@ -53,6 +53,7 @@ def _make_experts(count, hidden, intermediate, rank, world, used):
             raw[expert] = gate_up.cpu(), down.cpu()
 
     experts = SimpleNamespace(
+        _mega_moe_weights_built=False,
         num_experts=count,
         w13_weight=w1,
         w2_weight=w2,
@@ -65,7 +66,7 @@ def _make_experts(count, hidden, intermediate, rank, world, used):
     return experts, raw
 
 
-def _quantize(rows, *, nearest_even=False):
+def _quantize(rows, nearest_even=False):
     rows = rows.float()
     scales = rows.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 127
     scaled = rows / scales
@@ -178,7 +179,7 @@ class TestSm80Int8MegaMoeKernel(CustomTestCase):
         routes = ids.cuda()
         weights = torch.full((rows, _TOP_K), 1 / _TOP_K, device="cuda")
 
-        def run():
+        def run(eplb_load_row=None):
             return mega_moe.run_mega_routed_experts(
                 experts,
                 x,
@@ -190,6 +191,7 @@ class TestSm80Int8MegaMoeKernel(CustomTestCase):
                 num_tokens=rows,
                 routed_scaling_factor=_ROUTE_SCALE,
                 activation_clamp=limit,
+                eplb_load_row=eplb_load_row,
             )
 
         if rows:
@@ -216,6 +218,26 @@ class TestSm80Int8MegaMoeKernel(CustomTestCase):
         self.assertEqual(actual.shape, x.shape)
         torch.testing.assert_close(first_replay, actual, rtol=0, atol=0)
         torch.testing.assert_close(replay, changed, rtol=0, atol=0)
+        if experts.num_experts == 32:
+            # Local receives include peer routes even on an idle source rank.
+            counts = (
+                torch.bincount(ids.flatten(), minlength=experts.num_experts)
+                .int()
+                .cuda()
+            )
+            dist.all_reduce(counts, group=self.group)
+            expected_counts = torch.zeros_like(counts)
+            rank, world = self.group.rank(), self.group.size()
+            expected_counts.chunk(world)[rank].copy_(counts.chunk(world)[rank])
+            moe = SimpleNamespace(experts=experts, num_fused_shared_experts=0)
+            with record_mega_moe_counts(self.group, experts.num_experts) as recorder:
+                local_row = mega_moe._local_eplb_load_row(moe)
+                self.assertIsNotNone(local_row)
+                counted = run(local_row)
+                torch.testing.assert_close(counted, changed, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    recorder.get_current_pass_count_buffer(), expected_counts
+                )
         if rows:
             error = (actual.cpu().float() - expected.float()).abs().mean()
             self.assertLess((error / expected.float().abs().mean()).item(), 0.05)

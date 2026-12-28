@@ -74,7 +74,9 @@ class SailKimiK3MoE(KimiK3MoE):
             # Release cross-stream buffers by ordering reuse, not record_stream:
             # eager prefill can otherwise retain all layers' gathered activations.
             comm.wait_stream(side)
-        routed = self._forward_mega_experts(routed_input, topk)
+        routed = self._forward_mega_experts(
+            routed_input, topk, valid_token_count=valid_token_count
+        )
         if comm is not None:
             side.wait_stream(current)
             with torch.cuda.stream(side):
@@ -122,14 +124,28 @@ class SailKimiK3MoE(KimiK3MoE):
         valid_token_count: Optional[torch.Tensor] = None,
         fuse_norm: bool = False,
     ) -> torch.Tensor:
-        # TopK already marks padding with -1. SAIL DeepGEMM skips negative
-        # routes and writes zero for unrouted rows, even for NaN input rows.
+        assert not fuse_norm, "SAIL SiTU returns unnormalized rows"
         num_tokens = routed_input.shape[0]
+        topk_ids = topk_weights = valid_rows = None
+        if num_tokens:
+            topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
+            # Keep NaN padding out of the pre-dispatch quantization scales.
+            # A partially routed token still needs its original activations.
+            valid_rows = (topk_ids >= 0).any(dim=1)
+            if valid_token_count is not None:
+                valid_rows &= (
+                    torch.arange(num_tokens, device=routed_input.device)
+                    < valid_token_count
+                )
+            routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
+            topk_ids, topk_weights = mega_moe.mask_routes(
+                topk_ids, topk_weights, valid_rows
+            )
         y = mega_moe.run_mega_routed_experts(
             self.experts,
             routed_input,
-            topk_output.topk_ids if num_tokens else None,
-            topk_output.topk_weights if num_tokens else None,
+            topk_ids,
+            topk_weights,
             hidden_size=self.moe_hidden_size,
             intermediate_size=self._mega_intermediate_size,
             top_k=self._mega_top_k,
@@ -137,6 +153,7 @@ class SailKimiK3MoE(KimiK3MoE):
             activation="situ",
             buf=self._mega_moe_buffer(),
         )
+        mega_moe.mask_output_(y, valid_rows)
         if not self.experts.should_fuse_routed_scaling_factor_in_topk:
             if (
                 self.routed_scaling_factor is not None

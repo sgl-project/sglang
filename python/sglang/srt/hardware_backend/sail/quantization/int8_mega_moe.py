@@ -12,6 +12,7 @@ from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
 )
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8MoEMethod
+from sglang.srt.runtime_context import get_spec, process_model_config
 
 
 class SailInt8MegaMoEMethod(W8A8Int8MoEMethod):
@@ -44,8 +45,17 @@ class SailInt8MegaMoEMethod(W8A8Int8MoEMethod):
                 "512 and a positive moe_intermediate_size divisible by 256."
             )
         layer._mega_moe_mma_type = SM80_INT8_MMA_TYPE
+        # NextN shares the target's logical experts. GLM may allocate unused
+        # replicas, while V4 omits them. DSpark has its own stage-local count.
+        logical_count = None
+        if layer.is_draft and get_spec().speculative_algorithm != "DSPARK":
+            logical_count = process_model_config().hf_text_config.n_routed_experts
         extra_weight_attrs["weight_loader"] = ExpertCheckpointValidator(
-            layer, extra_weight_attrs["weight_loader"], hidden_size, intermediate
+            layer,
+            extra_weight_attrs["weight_loader"],
+            hidden_size,
+            intermediate,
+            logical_count,
         )
         super().create_weights(
             layer,

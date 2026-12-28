@@ -449,7 +449,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             routing_method_type=self.experts.routing_method_type,
         )
 
-        self.gate = ReplicatedLinear(
+        self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        router_cls = ReplicatedLinear
+        if self._use_mega_moe and is_sail():
+            from sglang.srt.hardware_backend.sail.moe.qwen import configure_mega_moe
+
+            router_cls, self._mega_moe_front = configure_mega_moe(config, is_nextn)
+        self.gate = router_cls(
             config.hidden_size,
             config.num_experts,
             bias=False,
@@ -511,14 +517,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             self.top_k = config.num_experts_per_tok
         self.is_nextn = is_nextn
-        self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
-        if self._use_mega_moe and is_sail():
-            from sglang.srt.hardware_backend.sail.moe.qwen import configure_mega_moe
-
-            self._mega_moe_front = configure_mega_moe(self, config)
 
     def get_moe_weights(self):
         return get_local_expert_weights(self)

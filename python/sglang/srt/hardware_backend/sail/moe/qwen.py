@@ -9,6 +9,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.deep_gemm import entrypoint
 from sglang.srt.hardware_backend.sail.moe.mega_moe import _mega_moe_mma_type
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     get_bf16_gemm_backend,
@@ -19,59 +20,62 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.runtime_context import get_disagg, get_platform
 
 
-class _DecodeRouter(UnquantizedLinearMethod):
-    """Keep the original linear module, its hooks and any adapter around it."""
+class _DecodeRouter(ReplicatedLinear):
+    """DeepGEMM needs contiguous BF16 NT operands on the same device.
 
-    def apply(self, layer, x, bias=None):
+    The Qwen4-Exp 2560 -> 512 projection and 2..32 decode rows are tuning
+    choices for M890. Other sizes retain normal ReplicatedLinear dispatch.
+    """
+
+    def forward(self, x):
         if (
             not torch.compiler.is_compiling()
-            and bias is None
+            and self.bias is None
+            and type(self.quant_method) is UnquantizedLinearMethod
+            and "apply" not in vars(self.quant_method)
             and x.is_cuda
             and x.ndim == 2
             and 2 <= x.shape[0] <= 32
             and x.shape[1] == 2560
-            and layer.weight.shape == (512, 2560)
-            and x.dtype == layer.weight.dtype == torch.bfloat16
-            and x.device == layer.weight.device
+            and self.weight.shape == (512, 2560)
+            and x.dtype == self.weight.dtype == torch.bfloat16
+            and x.device == self.weight.device
             and x.is_contiguous()
-            and layer.weight.is_contiguous()
+            and self.weight.is_contiguous()
             and get_bf16_gemm_backend().is_auto()
             and not is_batch_invariant_mode_enabled()
         ):
             try:
-                return entrypoint.bf16_router_gemm_nt(x, layer.weight)
+                return entrypoint.bf16_router_gemm_nt(x, self.weight), None
             except NotImplementedError:
                 pass
-        return super().apply(layer, x, bias)
+        return super().forward(x)
 
 
-def configure_mega_moe(block, config):
-    """Bind only the target decode router and the measured verify overlap shape."""
+def configure_mega_moe(config, is_nextn):
+    """Choose the router before layer construction, preserving hooks and LoRA."""
     if getattr(config, "model_type", None) != "qwen4_exp_text":
-        return None
-    decode = not block.is_nextn and get_disagg().disaggregation_mode == "decode"
+        return ReplicatedLinear, None
+    decode = not is_nextn and get_disagg().disaggregation_mode == "decode"
+    tuned_shape = config.hidden_size == 2560 and config.num_experts == 512
+    router = ReplicatedLinear
     if (
         decode
+        and tuned_shape
         and get_platform().device_sm == 89
-        and config.hidden_size == 2560
-        and config.num_experts == 512
         and entrypoint.ENABLE_JIT_DEEPGEMM
         and callable(getattr(entrypoint.deep_gemm, "bf16_gemm_nt", None))
-        and type(block.gate.quant_method) is UnquantizedLinearMethod
-        and "apply" not in vars(block.gate.quant_method)
     ):
-        block.gate.quant_method = _DecodeRouter()
-    overlap = (
-        config.hidden_size == 2560
-        and config.num_experts == 512
-        and config.num_experts_per_tok == 10
-    )
+        router = _DecodeRouter
+    # Top-10 and at most 192 verify rows delimit the overlap tuning window.
+    # Neither limit is imposed by the gate or shared-add kernels.
+    overlap = tuned_shape and config.num_experts_per_tok == 10
     if not (decode or overlap):
-        return None
-    return partial(_route_and_share, decode=decode, overlap=overlap)
+        return router, None
+    return router, partial(_route_and_share, decode=decode, overlap=overlap)
 
 
-def _route_and_share(block, x, batch, *, decode, overlap):
+def _route_and_share(block, x, batch, decode, overlap):
     mode = batch.forward_mode if batch is not None else None
     verify = mode is not None and mode.is_target_verify()
     gated = (
@@ -122,7 +126,7 @@ def _finish_shared(shared, gate, stream, routed):
     if gate is None:
         routed.add_(shared)
     else:
-        from sglang.kernels.ops.moe.shared_gate_finalize import (
+        from sglang.srt.hardware_backend.sail.moe.shared_gate_finalize import (
             sigmoid_gate_mul_add_bf16,
         )
 

@@ -53,11 +53,11 @@ def _log_mega_moe_hit(moe) -> None:
         return
     state["logged"] = True
     experts = moe.experts
-    _MEGA_HIT_LOGGER.warning(
+    _MEGA_HIT_LOGGER.info(
         "MEGA_MOE_HIT MegaMoE path is live (one-shot marker, per rank): "
         "first_hit_layer=%s experts=%s mma=%s n_shared_experts=%s",
         getattr(moe, "prefix", "?"),
-        getattr(experts, "num_experts", "?"),
+        experts.num_experts,
         _mega_moe_mma_type(experts),
         getattr(moe, "n_shared_experts", "?"),
     )
@@ -101,18 +101,21 @@ def _mega_moe_max_num_sms() -> Optional[int]:
     return max(2, _physical_num_sms() - reserved_num_sms())
 
 
-@contextmanager
-def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
-    if min_reserved_num_sms:
-        raise ValueError("SAIL MegaMoE does not support min_reserved_num_sms.")
+def _mega_moe_sm_budget(deep_gemm):
+    """Read the outer budget once, without changing the process-wide SM count."""
     if _device_sm == 80:
-        yield
-        return
+        return None, None
     current_num_sms = deep_gemm.get_num_sms()
     target_num_sms = min(_mega_moe_max_num_sms(), current_num_sms)
     # SM89 permits odd CTA counts; newer kernels retain the even-count contract.
     if _device_sm != 89:
         target_num_sms -= target_num_sms % 2
+    return current_num_sms, target_num_sms
+
+
+@contextmanager
+def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, budget=None):
+    current_num_sms, target_num_sms = budget or _mega_moe_sm_budget(deep_gemm)
     if target_num_sms == current_num_sms:
         yield
         return
@@ -130,9 +133,8 @@ def _get_mega_moe_symm_buffer(
     num_topk: int,
     hidden: int,
     intermediate_hidden: int,
-    num_shared_experts: int = 0,
-    *,
     mma_type: str,
+    num_shared_experts: int = 0,
     activation: str = "swiglu",
 ) -> SymmBuffer:
     import deep_gemm
@@ -141,25 +143,24 @@ def _get_mega_moe_symm_buffer(
     if activation == "swigluoai":
         activation = "swiglu_oai"
     quantization = "channelwise" if mma_type == "fp8xfp8" else None
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-        layout = (
-            id(group),
-            num_max_tokens_per_rank,
-            num_experts,
-            num_topk,
-            hidden,
-            intermediate_hidden,
-            mma_type,
-            activation,
-            num_shared_experts,
-            None if _device_sm == 80 else deep_gemm.get_num_sms(),
-            quantization,
-        )
-        key = _WorkspaceKey(
-            layout, torch.cuda.current_stream() if quantization else None
-        )
-        buf = _MEGA_MOE_SYMM_BUFFER.get(key)
-        if buf is None:
+    budget = _mega_moe_sm_budget(deep_gemm)
+    layout = (
+        id(group),
+        num_max_tokens_per_rank,
+        num_experts,
+        num_topk,
+        hidden,
+        intermediate_hidden,
+        mma_type,
+        activation,
+        num_shared_experts,
+        budget[1],
+        quantization,
+    )
+    key = _WorkspaceKey(layout, torch.cuda.current_stream() if quantization else None)
+    buf = _MEGA_MOE_SYMM_BUFFER.get(key)
+    if buf is None:
+        with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, budget):
             buf = deep_gemm.get_symm_buffer_for_mega_moe(
                 group,
                 num_experts,
@@ -172,7 +173,7 @@ def _get_mega_moe_symm_buffer(
                 activation=activation,
                 **({"quantization": quantization} if quantization else {}),
             )
-            _MEGA_MOE_SYMM_BUFFER[key] = buf
+        _MEGA_MOE_SYMM_BUFFER[key] = buf
     return buf
 
 
@@ -199,7 +200,7 @@ def pp_warmup_stream(forward_stream):
 
 
 def is_mega_moe_experts_ready(experts) -> bool:
-    if not getattr(experts, "_mega_moe_weights_built", False):
+    if not experts._mega_moe_weights_built:
         return False
     mma_type = _mega_moe_mma_type(experts)
     if mma_type == "int8xint8":
@@ -218,12 +219,81 @@ def require_packed_experts(experts) -> None:
         )
 
 
+def _local_eplb_load_row(moe):
+    # All SAIL precisions report local receives in physical expert order.
+    # Extra rank-local shared slots are outside the recorder's expert layout.
+    if moe.num_fused_shared_experts:
+        return None
+    from sglang.srt.eplb.expert_distribution import (
+        get_global_expert_distribution_recorder,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    group = get_parallel().moe_ep_group.device_group
+    return (
+        get_global_expert_distribution_recorder().get_current_pass_local_count_buffer(
+            num_experts=moe.experts.num_experts,
+            ep_rank=group.rank(),
+            ep_size=group.size(),
+        )
+    )
+
+
+def forward_mega_moe(moe, hidden_states, forward_batch=None, input_ids_global=None):
+    from sglang.srt.layers.moe.mega_moe import _forward_mega_moe
+
+    hidden_states, valid_rows = prepare_mega_moe_input(
+        moe.experts, hidden_states, forward_batch
+    )
+    y = _forward_mega_moe(
+        moe,
+        hidden_states,
+        forward_batch,
+        input_ids_global,
+        functools.partial(_run_mega_routed, valid_rows=valid_rows),
+        _local_eplb_load_row,
+    )
+    mask_output_(y, valid_rows)
+    return y
+
+
+def _run_mega_routed(
+    moe,
+    hidden_states,
+    forward_batch,
+    input_ids_global,
+    num_tokens,
+    eplb_load_row,
+    valid_rows,
+):
+    from sglang.srt.hardware_backend.sail.moe.mega_gate import try_mega_gate
+    from sglang.srt.layers.moe.mega_moe import _select_mega_moe_routes
+
+    routing = try_mega_gate(moe, hidden_states, forward_batch, input_ids_global)
+    topk_ids, topk_weights, routed_scaling_factor = _select_mega_moe_routes(
+        moe, hidden_states, forward_batch, input_ids_global, num_tokens, routing
+    )
+    topk_ids, topk_weights = mask_routes(topk_ids, topk_weights, valid_rows)
+    return run_mega_routed_experts(
+        moe.experts,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        hidden_size=moe.config.hidden_size,
+        intermediate_size=moe.config.moe_intermediate_size,
+        top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        num_tokens=num_tokens,
+        activation_clamp=moe.experts.moe_runner_config.swiglu_limit,
+        routed_scaling_factor=routed_scaling_factor,
+        eplb_load_row=eplb_load_row,
+    )
+
+
 def run_mega_routed_experts(
     experts,
     hidden_states: torch.Tensor,
     topk_ids: Optional[torch.Tensor],
     topk_weights: Optional[torch.Tensor],
-    *,
     hidden_size: int,
     intermediate_size: int,
     top_k: int,
@@ -231,7 +301,6 @@ def run_mega_routed_experts(
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
     activation: str = "swiglu",
-    activation_alpha: Optional[float] = None,
     num_shared_experts: int = 0,
     shared_l1_weights=None,
     shared_l2_weights=None,
@@ -307,6 +376,13 @@ def run_mega_routed_experts(
         group_size=0 if mma_type in ("fp8xfp8", "int8xint8") else 32,
         mma_type=_ppu_mega_moe_mma_type(mma_type),
     )
+    if not num_tokens:
+        # The compute API takes its row count from y. A zero-row pre-dispatch
+        # leaves the previous batch in the workspace. Invalidate its first row
+        # so the idle placeholder cannot contribute any routes or EPLB counts.
+        buf.x[:1].zero_()
+        buf.topk_idx[:1].fill_(-1)
+        buf.topk_weights[:1].zero_()
     mega_kwargs = {"recipe": (1, 1, 32)} if mma_type == "mxf4xmxf4" else {}
     if eplb_load_row is not None:
         mega_kwargs["cumulative_local_expert_recv_stats"] = eplb_load_row
@@ -315,10 +391,11 @@ def run_mega_routed_experts(
         mega_kwargs["situ_linear_beta"] = experts.moe_runner_config.gemm1_clamp_limit
     else:
         mega_kwargs["activation_clamp"] = activation_clamp
-    if activation_alpha is not None:
-        mega_kwargs["activation_alpha"] = activation_alpha
+    if activation == "swiglu_oai":
+        mega_kwargs["activation_alpha"] = experts.moe_runner_config.gemm1_alpha
+    # An idle rank still joins the collective with a non-null output pointer.
     y = torch.empty(
-        (max(num_tokens, 1) if fp8_channelwise else num_tokens, hidden_size),
+        (max(num_tokens, 1), hidden_size),
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
@@ -353,7 +430,7 @@ def run_mega_routed_experts(
     return y
 
 
-def validate_execution(experts, num_tokens=None, cap=None, *, capturing=None):
+def validate_execution(experts, num_tokens=None, cap=None, capturing=None):
     mma_type = getattr(experts, "_mega_moe_mma_type", None)
     if mma_type not in ("fp8xfp8", "int8xint8"):
         return
@@ -377,21 +454,6 @@ def validate_execution(experts, num_tokens=None, cap=None, *, capturing=None):
             f"PPU {mma_type} MegaMoE has no unpacked fallback: {num_tokens} tokens "
             f"exceed SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}."
         )
-
-
-def validate_lora(experts):
-    from sglang.srt.hardware_backend.sail.quantization.mxfp4 import is_mixed_mega_moe
-
-    # Native MXFP4 and channelwise FP8 publish the layout at construction.
-    # Mixed MXFP4 sets it during packing, while INT8 can be wrapped before load.
-    method = getattr(experts, "quant_method", None)
-    if (
-        getattr(experts, "_mega_moe_weights_built", False)
-        or getattr(experts, "_mega_moe_mma_type", None) is not None
-        or getattr(method, "use_sail_mega_moe", False)
-        or is_mixed_mega_moe(method)
-    ):
-        raise ValueError("Packed PPU MegaMoE does not support routed-expert LoRA.")
 
 
 def mask_input(hidden_states, bound):

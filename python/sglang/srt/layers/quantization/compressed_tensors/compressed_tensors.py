@@ -1050,7 +1050,6 @@ class CompressedTensorsConfig(QuantizationConfig):
         self,
         layer: torch.nn.Module | type[torch.nn.Module],
         layer_name: str | None,
-        *,
         num_experts_to_check: int | None = None,
     ) -> dict[str, QuantizationArgs | str | None] | None:
         """

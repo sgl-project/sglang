@@ -61,6 +61,9 @@ class CudaProjection(ast.NodeTransformer):
         node = self.generic_visit(node)
         values = []
         for value in node.values:
+            if isinstance(value, ast.BoolOp) and type(node.op) is type(value.op):
+                values.extend(value.values)
+                continue
             if isinstance(value, ast.Constant) and isinstance(value.value, bool):
                 if isinstance(node.op, ast.And) and not value.value:
                     values.append(value)
@@ -206,6 +209,11 @@ def test_inventory(source):
                     == "test_isolation_allows_only_exact_legacy_compressed_fp8_tail_removal"
                 ):
                     name = "test_isolation_rejects_compressed_fp8_tail_changes"
+                name = {
+                    "test_model_config_initialization_defers_only_sail_sm80_layout": "test_model_config_resolves_quantization_before_dsv4_layout",
+                    "test_deepseek_loader_validates_before_cast_and_before_post_load": "test_deepseek_loader_validates_before_cast_and_before_packing",
+                    "test_lora_checks_the_expert_layout_before_and_after_packing": "test_lora_uses_preloaded_adapter_union_and_explicit_pool",
+                }.get(name, name)
                 inventory[(owner.name, name)] = count
     registrations = [
         dump(node.value)
@@ -277,6 +285,8 @@ class MigrationProjection(CudaProjection):
         "_get_moe_scheme_dict": {"num_experts_to_check": None},
         "_run_mega_routed": {"valid_rows": None},
         "allocate_mega_moe_buffers": {"forward_stream": None},
+        "validate_mega_moe_token_budget_for_model": {"draft_runner": None},
+        "forward_mega_moe": {"mask_routes": None},
     }
 
     def visit_Name(self, node):
@@ -332,6 +342,9 @@ class MigrationProjection(CudaProjection):
             # ModelRunner already owns this stream. The non-SAIL allocator
             # projects to nullcontext(), checked independently in visit_With.
             node.keywords.clear()
+        if ast.unparse(node.func) == "validate_mega_moe_token_budget_for_model":
+            # Verify the draft call together with its caller in ExpandSharedHelpers.
+            return node
         allowed = self.optional.get(ast.unparse(node.func), {})
         keywords = []
         for keyword in node.keywords:
@@ -365,43 +378,45 @@ class MigrationProjection(CudaProjection):
             return node.body
         return node
 
+    def visit_ClassDef(self, node):
+        node = self.generic_visit(node)
+        if node.name == "W8A8Int8Config":
+            # On other platforms these overrides have the inherited return values.
+            for method in list(node.body):
+                if not isinstance(method, ast.FunctionDef):
+                    continue
+                if method.name == "can_fuse_shared_expert":
+                    assert ast.unparse(method.args) == "self"
+                    assert ast.unparse(method.body[0]) == "return True"
+                    node.body.remove(method)
+                elif method.name == "apply_weight_name_mapper":
+                    assert ast.unparse(method.args) == "self, hf_to_sglang_mapper"
+                    assert not method.body
+                    node.body.remove(method)
+        if node.name == "MiniMaxM3MoE":
+            for stmt in list(node.body):
+                if ast.unparse(stmt) == "_shared_overlap_reserved_sms = 16":
+                    node.body.remove(stmt)
+
+                    class DefaultSMS(ast.NodeTransformer):
+                        def visit_Attribute(self, attr):
+                            if ast.unparse(attr) == "self._shared_overlap_reserved_sms":
+                                return ast.Name(
+                                    id="_SHARED_OVERLAP_RESERVED_SMS", ctx=ast.Load()
+                                )
+                            return self.generic_visit(attr)
+
+                    DefaultSMS().visit(node)
+        return node
+
     def visit_FunctionDef(self, node):
         original = self.inert
-        if node.name in {
-            "validate_mega_moe_token_budget_for_model",
-            "validate_mega_moe_token_budget",
-        }:
-            self.inert = {**self.inert, "limits": None}
+        if node.name == "validate_mega_moe_token_budget_for_model":
+            self.inert = {**self.inert, "draft_runner": None}
+        if node.name == "forward_mega_moe":
+            self.inert = {**self.inert, "mask_routes": None}
         node = self.generic_visit(node)
         self.inert = original
-        if node.name == "validate_mega_moe_token_budget_for_model":
-            # Alias values must match the original predicates, including call arguments.
-            aliases = {
-                "platform": "get_platform()",
-                "remote_instance": "parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE",
-                "required": "sm90_mxfp4",
-            }
-
-            class InlineBudgetAliases(ast.NodeTransformer):
-                def visit_Assign(self, stmt):
-                    name = ast.unparse(stmt.targets[0])
-                    if name in aliases:
-                        assert len(stmt.targets) == 1
-                        assert ast.unparse(stmt.value) == aliases[name]
-                        return None
-                    return self.generic_visit(stmt)
-
-                def visit_Name(self, expr):
-                    if expr.id in aliases and isinstance(expr.ctx, ast.Load):
-                        return ast.parse(aliases[expr.id], mode="eval").body
-                    return expr
-
-            if any(
-                isinstance(stmt, ast.Assign)
-                and ast.unparse(stmt.targets[0]) == "platform"
-                for stmt in node.body
-            ):
-                node = InlineBudgetAliases().visit(node)
         if node.name in {"_get_moe_scheme_dict", "get_scheme_dict"}:
             for arg in node.args.args:
                 if (
@@ -421,12 +436,11 @@ class MigrationProjection(CudaProjection):
                 kept.append((argument, default))
         node.args.kwonlyargs = [argument for argument, _ in kept]
         node.args.kw_defaults = [default for _, default in kept]
-        # valid_rows is the new trailing positional parameter with a default.
-        if node.name == "_run_mega_routed" and node.args.args[-1].arg == "valid_rows":
-            assert isinstance(node.args.defaults[-1], ast.Constant)
-            assert node.args.defaults[-1].value is None
-            node.args.args.pop()
-            node.args.defaults.pop()
+        if node.args.args and node.args.args[-1].arg in allowed:
+            argument = node.args.args.pop()
+            default = node.args.defaults.pop()
+            assert isinstance(default, ast.Constant)
+            assert default.value is allowed[argument.arg]
         used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
         body = []
         for statement in node.body:
@@ -492,26 +506,61 @@ class ExpandSharedHelpers(ast.NodeTransformer):
         self.helpers = helpers
 
     def visit_FunctionDef(self, node):
-        # The unmodified DSV4 probe now has a second, deferred SAIL call site.
         if node.name == "__init__":
-            probes = [
-                s
-                for s in node.body
-                if isinstance(s, ast.FunctionDef)
-                and s.name == "probe_dsv4_expert_layout"
-            ]
-            if probes:
-                (probe,) = probes
-                assert not probe.decorator_list and not ast.unparse(probe.args)
-                assert (
-                    sum(
-                        isinstance(n, ast.Name) and n.id == probe.name
-                        for n in ast.walk(node)
+            for i, stmt in enumerate(node.body):
+                if ast.unparse(stmt).startswith("infer_dsv4_layout = "):
+                    # Intentional cross-platform change: skip INT8 and move the
+                    # otherwise identical probe behind quantization resolution.
+                    gate = node.body[i + 1]
+                    assert ast.unparse(gate.test) == "infer_dsv4_layout"
+                    (pos,) = [
+                        j
+                        for j, other in enumerate(node.body)
+                        if ast.unparse(other)
+                        == "self._apply_load_format_quantization(load_format)"
+                    ]
+                    assert (
+                        pos > i
+                        and ast.unparse(node.body[pos - 1])
+                        == "self._verify_quantization()"
                     )
-                    == 1
-                )
-                self.helpers = {**self.helpers, probe.name: probe}
-                node.body.remove(probe)
+                    dtype, probe = node.body[pos + 1 : pos + 3]
+                    assert (
+                        ast.unparse(dtype)
+                        == "expert_dtype = str(quantization_config.get('expert_dtype') or '').lower()"
+                    )
+                    assert (
+                        ast.unparse(probe.test)
+                        == "infer_dsv4_layout and (not (expert_dtype == 'int8' or (not expert_dtype and self.quantization == 'w8a8_int8')))"
+                    )
+                    assert not probe.orelse
+                    gate.test = stmt.value
+                    gate.body[:0] = probe.body
+                    del node.body[pos + 1 : pos + 3]
+                    del node.body[i]
+                    break
+                if (
+                    isinstance(stmt, ast.If)
+                    and ast.unparse(stmt.test) == "self.is_draft_worker"
+                    and any(
+                        "validate_mega_moe_token_budget_for_model" in ast.unparse(n)
+                        for n in stmt.body
+                    )
+                ):
+                    assert not stmt.orelse and [ast.unparse(n) for n in stmt.body] == [
+                        "from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget_for_model",
+                        "validate_mega_moe_token_budget_for_model(server_args, draft_runner=self)",
+                    ]
+                    # The non-SAIL draft hook must immediately return.
+                    target = definitions(
+                        working_source(SRT + "arg_groups/mega_moe_hook.py")
+                    )["validate_mega_moe_token_budget_for_model"]
+                    guard = CudaProjection().visit(copy.deepcopy(target)).body[0]
+                    assert (
+                        ast.unparse(guard) == "if draft_runner is not None:\n    return"
+                    )
+                    del node.body[i]
+                    break
         return self.generic_visit(node)
 
     def body(self, call):
@@ -566,6 +615,14 @@ class ExpandSharedHelpers(ast.NodeTransformer):
     def visit_Assign(self, node):
         if (
             isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "_select_mega_moe_routes"
+        ):
+            body = self.body(node.value)
+            assert len(node.targets) == 1 and isinstance(body[-1], ast.Return)
+            assert ast.unparse(node.targets[0]) == ast.unparse(body[-1].value)
+            return body[:-1]
+        if (
+            isinstance(node.value, ast.Call)
             and ast.unparse(node.value.func) == "_collect_mega_moe_buffers"
         ):
             body = self.body(node.value)
@@ -576,6 +633,25 @@ class ExpandSharedHelpers(ast.NodeTransformer):
         return self.generic_visit(node)
 
     def visit_Return(self, node):
+        if (
+            isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "mega_moe_symm_buffer"
+        ):
+            # The public allocator supplies the same capacity and default activation.
+            imports, cap, result = self.body(node.value)
+            assert ast.unparse(cap.targets[0]) == "num_max_tokens_per_rank"
+            args = result.value.keywords
+            assert ast.unparse(args[-1]) == "activation='swiglu'"
+            args.pop()
+            for arg in args:
+                if arg.arg == "num_max_tokens_per_rank":
+                    assert ast.unparse(arg.value) == "None"
+                    arg.value = cap.value
+                elif arg.arg == "mma_type":
+                    assert isinstance(arg.value.op, ast.Or)
+                    first, arg.value = arg.value.values
+                    assert ast.unparse(first) == "None"
+            return [imports, result]
         if (
             isinstance(node.value, ast.Call)
             and ast.unparse(node.value.func) == "_forward_mega_moe"
@@ -746,7 +822,22 @@ def project_model_wiring(relative, source):
         imports = {("sglang.srt.utils", "is_sail")}
         block = definition(tree, "Qwen2MoeSparseMoeBlock")
         assert ast.unparse(block.body.pop(0)) == "_mega_moe_front = None"
-        select(definition(block, "__init__"), "self._use_mega_moe and is_sail()", False)
+        init = definition(block, "__init__")
+        select(init, "self._use_mega_moe and is_sail()", False)
+        inline(init, "router_cls = ReplicatedLinear", "ReplicatedLinear")
+        (flag,) = [
+            s
+            for s in init.body
+            if ast.unparse(s)
+            == "self._use_mega_moe = get_moe_a2a_backend().is_megamoe()"
+        ]
+        init.body.remove(flag)
+        (idx,) = [
+            i
+            for i, s in enumerate(init.body)
+            if ast.unparse(s) == "self.is_nextn = is_nextn"
+        ]
+        init.body.insert(idx + 1, flag)
         forward = definition(block, "_forward_mega_moe")
         (init,) = [
             s
