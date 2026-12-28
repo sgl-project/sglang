@@ -185,7 +185,9 @@ def apply_npu_image_preprocess_patches(processor) -> None:
         npu_apply_glm46v_image_preprocess_patch()
 
 
-def resolve_hf_image_token_counts(processor, images: List) -> List[int]:
+def resolve_hf_image_token_counts(
+    processor, images: List, image_config: Optional[dict] = None
+) -> List[int]:
     """Per-image token counts from the HF processor's own helper."""
     assert images is not None
     image_sizes = [
@@ -196,7 +198,25 @@ def resolve_hf_image_token_counts(processor, images: List) -> List[int]:
         )
         for image in images
     ]
+    limits = dict(image_config or {})
+    size = limits.get("size")
+    if isinstance(size, dict):
+        for key, edge in (
+            ("min_pixels", "shortest_edge"),
+            ("max_pixels", "longest_edge"),
+        ):
+            if key not in limits and edge in size:
+                limits[key] = size[edge]
+    if processor.__class__.__name__ == "Qwen4VLProcessor":
+        # Qwen4VLProcessor subclasses ProcessorMixin directly and omits
+        # _get_num_multimodal_tokens. Match its image_processor patch math.
+        ip = processor.image_processor
+        merge_area = ip.merge_size**2
+        return [
+            int(ip.get_number_of_image_patches(h, w, limits) // merge_area)
+            for h, w in image_sizes
+        ]
     num_image_tokens = processor._get_num_multimodal_tokens(
-        image_sizes=image_sizes
+        image_sizes=image_sizes, **limits
     ).num_image_tokens
     return [int(count) for count in num_image_tokens]

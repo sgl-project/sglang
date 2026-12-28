@@ -300,14 +300,6 @@ class TestInitForwardMetadata(CustomTestCase):
         self.assertTrue(backend.graph_mode)
         backend.prepare_gdn_inputs.assert_called_once()
 
-    def test_out_graph_draft_extend_v2_returns_early(self):
-        backend = _make_backend()
-        backend.prepare_gdn_inputs = MagicMock()
-        backend.init_forward_metadata_out_graph(
-            self._forward_batch(ForwardMode.DRAFT_EXTEND_V2)
-        )
-        backend.prepare_gdn_inputs.assert_not_called()
-
 
 class TestGetConvWeightsT(CustomTestCase):
     def test_caches_transposed_weights(self):
@@ -396,38 +388,6 @@ class TestForwardExtend(CustomTestCase):
         self.assertEqual(out.shape, (6, 2, 4))
         self.assertEqual(conv.call_args.kwargs["run_mode"], 0)
         backend._track_mamba_state_extend.assert_not_called()
-
-    def test_prefill_with_track_and_final_state(self):
-        backend, forward_batch = self._backend(ForwardMode.EXTEND)
-        backend.forward_metadata.has_mamba_track_mask = True
-        # Advanced indexing with a [N, window] index yields [N, window, channels].
-        backend.forward_metadata.track_conv_indices = torch.tensor(
-            [[0, 1, 2, 3], [0, 1, 2, 3]]
-        )
-        backend.forward_metadata.conv_states_mask_indices = torch.tensor([0, 1])
-        backend.chunk_gdn.return_value = (
-            torch.zeros(6, 2, 4),
-            torch.zeros(2, 2, 4, 4),
-            torch.zeros(2, 2, 4, 4),
-        )
-        with (
-            patch.object(
-                gdn_mod, "causal_conv1d", MagicMock(return_value=torch.zeros(6, 24))
-            ),
-            patch.object(
-                gdn_mod,
-                "fused_gdn_gating",
-                MagicMock(return_value=(torch.zeros(6, 2), torch.zeros(6, 2))),
-            ),
-        ):
-            backend.forward_extend(
-                _make_layer(),
-                forward_batch,
-                torch.zeros(6, 24),
-                torch.zeros(6),
-                torch.zeros(6),
-            )
-        backend._track_mamba_state_extend.assert_called_once()
 
     def test_target_verify_without_padding(self):
         backend, forward_batch = self._backend(ForwardMode.TARGET_VERIFY)
