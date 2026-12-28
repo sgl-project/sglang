@@ -693,12 +693,14 @@ impl ChatFormatter {
     pub(super) fn with_normalized_tokenize_effort<'a>(
         request: &'a Value,
     ) -> Result<std::borrow::Cow<'a, Value>, TemplateError> {
-        if request
-            .get("reasoning_effort")
-            .is_some_and(Value::is_boolean)
-        {
+        let Some(effort) = request.get("reasoning_effort").filter(|v| !v.is_null()) else {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        };
+        let normalized = crate::reasoning::tokenize_effort(effort)
+            .map_err(|message| TemplateError::Renderer { message })?;
+        if effort.is_boolean() {
             let mut owned = request.clone();
-            Self::normalize_tokenize_effort(&mut owned)?;
+            owned["reasoning_effort"] = normalized;
             Ok(std::borrow::Cow::Owned(owned))
         } else {
             Ok(std::borrow::Cow::Borrowed(request))
@@ -783,11 +785,11 @@ impl ChatFormatter {
                 message: message.into(),
             });
         }
-        if let Some(formatter) = formatter {
-            formatter.validate_model_request(request)?;
-        } else if model_type.is_some_and(|t| {
-            t.eq_ignore_ascii_case("kimi_k3") || t.eq_ignore_ascii_case("kimi_k31")
-        }) {
+        if matches!(formatter, Some(Self::KimiK3))
+            || model_type.is_some_and(|t| {
+                t.eq_ignore_ascii_case("kimi_k3") || t.eq_ignore_ascii_case("kimi_k31")
+            })
+        {
             models::validate_kimi_request(request).map_err(RenderError::Failed)?;
         }
         let hooks = formatter.map_or_else(
@@ -802,13 +804,6 @@ impl ChatFormatter {
                 template::template_reasoning_args(request, defaults, hooks)
         {
             return Err(TemplateError::Renderer { message });
-        }
-        Ok(())
-    }
-
-    fn validate_model_request(&self, request: &Value) -> Result<(), TemplateError> {
-        if matches!(self, Self::KimiK3) {
-            models::validate_kimi_request(request).map_err(RenderError::Failed)?;
         }
         Ok(())
     }
