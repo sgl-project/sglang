@@ -427,6 +427,7 @@ def _log_w8a8_fp8_gemm_warning_once() -> None:
 _DEQUANT_CACHE_RESERVE_BYTES = 4 << 30
 _dequant_cache_logged = False
 _dequant_low_memory_logged = False
+_dequant_offload_logged = False
 
 
 def _maybe_promote_fp8_weight(module: nn.Module, x_dtype: torch.dtype) -> None:
@@ -436,19 +437,30 @@ def _maybe_promote_fp8_weight(module: nn.Module, x_dtype: torch.dtype) -> None:
     re-materializing the full weight matrix per call; outputs are
     bit-identical because the same dequantized values feed the same GEMM.
     The weight stays FP8-resident (per-forward dequant) when the flag is off,
-    under the W8A8 GEMM path, or when free device memory is low; the decision
+    under the W8A8 GEMM path, for layerwise-offloaded parameters managed by
+    LayerwiseOffloadManager, or when free device memory is low; the decision
     is remembered per module. Runs on host weights leave the decision open so
     CPU-offloaded modules decide once they land on the device.
     """
-    global _dequant_cache_logged, _dequant_low_memory_logged
+    global _dequant_cache_logged, _dequant_low_memory_logged, _dequant_offload_logged
     weight = module.weight
     if weight.dtype != FP8_WEIGHT_DTYPE:
         module._fp8_dequant_decided = True
         return
     if getattr(weight, "_sglang_layerwise_offloaded", False):
-        # streamed parameters are owned by LayerwiseOffloadManager; replacing
-        # module.weight would detach them from the manager's cached targets
+        # Host-backed parameters are owned by LayerwiseOffloadManager; replacing
+        # module.weight would detach them from the manager's cached targets.
         module._fp8_dequant_decided = True
+        if (
+            not _dequant_offload_logged
+            and envs.SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE
+            and not module.enable_fused_w8a8
+        ):
+            logger.info(
+                "Keeping layerwise-offloaded weight-only FP8 linear weights "
+                "FP8-resident; they dequantize on every forward."
+            )
+            _dequant_offload_logged = True
         return
     if weight.device.type != "cuda":
         return

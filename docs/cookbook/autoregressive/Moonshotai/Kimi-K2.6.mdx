@@ -138,7 +138,7 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 Benchmark the co-located shape (random dataset, 3.5k input / 1.5k output, concurrency 64):
 
 ```bash Command
-python3 -m sglang.benchmark.server_traffic \
+python3 -m sglang.benchmark.serving \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -192,7 +192,7 @@ Measured on one Atlas 800I A3 server (16 dies, W4A8 + EAGLE3, `--mem-fraction-st
 Benchmark the PD shape against the router (random dataset, 64k input / 1.5k output, long-context throughput):
 
 ```bash Command
-python3 -m sglang.benchmark.server_traffic \
+python3 -m sglang.benchmark.serving \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
