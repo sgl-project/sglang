@@ -6,13 +6,28 @@ import pytest
 
 from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     InitWeightsUpdateGroupReqInput,
+    UpdateWeightFromTensorReqInput,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.post_training import scheduler_post_training_mixin
 from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
 
 
-def test_collective_request_reaches_dp_replicas_concurrently():
+@pytest.mark.parametrize(
+    "req",
+    [
+        InitWeightsUpdateGroupReqInput(
+            master_address="127.0.0.1",
+            master_port=12345,
+            rank_offset=1,
+            world_size=3,
+            group_name="update",
+        ),
+        UpdateWeightFromTensorReqInput(serialized_named_tensors=[]),
+    ],
+    ids=lambda req: type(req).__name__,
+)
+def test_collective_request_reaches_dp_replicas_concurrently(req):
     async def run():
         client = AsyncSchedulerClient()
         client.context = object()
@@ -32,13 +47,6 @@ def test_collective_request_reaches_dp_replicas_concurrently():
             )
 
         client._forward_one = forward
-        req = InitWeightsUpdateGroupReqInput(
-            master_address="127.0.0.1",
-            master_port=12345,
-            rank_offset=1,
-            world_size=3,
-            group_name="update",
-        )
         result = await asyncio.wait_for(client.forward(req), timeout=2)
         assert set(entered) == {"a", "b"}
         assert result.error == "rank failure"
