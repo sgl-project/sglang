@@ -88,6 +88,9 @@ from sglang.srt.layers.quantization.fp8_utils import (
     use_triton_w8a8_fp8_kernel,
 )
 from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.layers.quantization.unquant import (
+    precompile_sm103_glm_tp4_splitk_tactics,
+)
 from sglang.srt.layers.quantization.vision import (
     VISION_ATTN_QKV_MAPPER,
     resolve_vision_quant_config,
@@ -2102,6 +2105,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
             f"Only 1 fused shared expert is supported for {cls.__name__}"
         )
         return num_shared_experts
+
+    def precompile_kernels_after_loading(self) -> None:
+        if precompile_sm103_glm_tp4_splitk_tactics(self):
+            logger.info("Precompiled GLM TP4 BF16 warp split-K tactics")
 
     def wants_prefill_autotune(self) -> bool:
         backend = get_moe_runner_backend()

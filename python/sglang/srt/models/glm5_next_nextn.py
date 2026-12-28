@@ -26,6 +26,9 @@ _is_gfx95 = is_hip() and is_gfx95_supported()
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
     supports_pd_decode_metadata_only_mm_inputs = True
+    precompile_kernels_after_loading = (
+        Glm5NextForConditionalGeneration.precompile_kernels_after_loading
+    )
 
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         # The worker has rotated the target's multimodal embeddings per request.

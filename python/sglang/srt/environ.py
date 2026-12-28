@@ -1992,6 +1992,11 @@ class Envs:
     # SM120: fuse SiLU-and-mul into unquantized bf16 gate_up GEMMs (quack) through
     # DualGemm, for MLPs built on LlamaMLP or Qwen2MLP.
     SGLANG_USE_QUACK_SWIGLU_GEMM = EnvBool(False)
+    # GLM-5.3-Flash TP4 on SM103 with --bf16-gemm-backend cutedsl: run the BF16
+    # linears at the B=2/B=3 MTP verify M on tuned FlashInfer warp split-K tactics;
+    # LARGE_M (needs the first) adds the B=4/B=5 verify M.
+    SGLANG_OPT_BF16_GLM_TP4_TACTICS = EnvBool(False)
+    SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM = EnvBool(False)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
     # HYV4 iHC backend policy: hpc | triton | mode (hpc for prefill, Triton/Torch

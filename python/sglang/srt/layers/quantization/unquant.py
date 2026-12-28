@@ -434,6 +434,51 @@ _BF16_SM107_WARP_SPLITK_TUNED_TACTICS = {
     (4, 6144, 512): (32, 8, 128, 4, 1),
     (5, 6144, 512): (32, 8, 128, 4, 1),
 }
+# GLM-5.3-Flash TP4 (hidden 4096) on SM103 at the MTP verify M of B=2/B=3
+# (K=4: 10/15 rows, K=5: 12/18), measured under CUDA graph replay with PDL and
+# cold weights. Listed keys take precedence over the low-M autotune, whose
+# profiling runs with warm L2. Unlisted keys keep their path.
+_BF16_SM103_GLM_TP4_WARP_SPLITK_TACTICS = {
+    # KDA fused qkv/beta/f/g; M=18 stays on TGV.
+    (10, 6416, 4096): (16, 16, 128, 8, 2),
+    (15, 6416, 4096): (16, 16, 128, 8, 2),
+    # Shared expert down.
+    (10, 4096, 512): (32, 16, 128, 4, 2),
+    (12, 4096, 512): (32, 16, 128, 4, 2),
+    (18, 4096, 512): (32, 32, 128, 4, 2),
+    # KDA o_proj.
+    (18, 4096, 2048): (32, 32, 256, 6, 2),
+    # Shared expert gate_up.
+    (18, 1024, 4096): (16, 16, 256, 13, 2),
+    # MLA fused q_a/kv_a.
+    (12, 2048, 4096): (16, 16, 256, 13, 2),
+    (18, 2048, 4096): (32, 16, 256, 9, 2),
+    # MLA q_b and indexer wq_b.
+    (10, 4096, 1536): (16, 16, 256, 6, 2),
+    (12, 4096, 1536): (16, 16, 256, 6, 2),
+    (15, 4096, 1536): (16, 16, 256, 6, 2),
+    (18, 4096, 1536): (32, 16, 256, 4, 2),
+    # MLA o_proj.
+    (10, 4096, 4096): (32, 16, 256, 9, 2),
+    (12, 4096, 4096): (32, 16, 256, 9, 2),
+    (15, 4096, 4096): (32, 16, 256, 9, 2),
+    (18, 4096, 4096): (32, 32, 128, 13, 2),
+}
+# Same model and measurement at the B=4/B=5 verify M (K=4: 20/25, K=5: 24/30),
+# where the stock path is cuBLAS or TGV; the KDA fused projection keeps TGV.
+_BF16_SM103_GLM_TP4_BIGM_WARP_SPLITK_TACTICS = {
+    **{(m, 4096, 2048): (32, 32, 256, 6, 2) for m in (20, 24, 25, 30)},
+    **{(m, 4096, 512): (32, 32, 128, 4, 2) for m in (20, 24, 25, 30)},
+    **{(m, 1024, 4096): (16, 16, 256, 13, 2) for m in (20, 24, 25, 30)},
+    **{(m, 2048, 4096): (32, 16, 256, 9, 2) for m in (20, 24, 25, 30)},
+    **{(m, 4096, 1536): (32, 16, 256, 4, 2) for m in (20, 24, 25, 30)},
+    (20, 4096, 4096): (32, 32, 256, 6, 2),
+    (24, 4096, 4096): (32, 32, 128, 13, 2),
+    (25, 4096, 4096): (32, 32, 128, 13, 2),
+    (30, 4096, 4096): (32, 32, 256, 6, 2),
+}
+# Keys of the active warp split-K table that bypass the low-M autotune.
+_warp_splitk_keys_over_autotune: frozenset = frozenset()
 # fused_qkv_a keys that leave the fused_a JIT (M <= 16) for warp split-K on SM107.
 _BF16_SM107_FUSED_A_SPLITK_KEYS = frozenset(
     {(1, 2624, 6144), (4, 2624, 6144), (5, 2624, 6144)}
@@ -509,6 +554,37 @@ def precompile_sm107_splitk_tactics() -> bool:
     )
 
 
+def precompile_sm103_glm_tp4_splitk_tactics(model: torch.nn.Module) -> bool:
+    """JIT-compile the GLM TP4 tactics whose (n, k) is a BF16 linear of ``model``."""
+    if not _warp_splitk_keys_over_autotune:
+        return False
+    from sglang.srt.layers.linear import LinearBase
+
+    shapes = {
+        tuple(module.weight.shape)
+        for module in model.modules()
+        if isinstance(module, LinearBase)
+        and isinstance(module.quant_method, UnquantizedLinearMethod)
+        and module.weight.dtype == torch.bfloat16
+    }
+    return precompile_splitk_tactics(
+        keys=[key for key in _warp_splitk_keys_over_autotune if key[1:] in shapes]
+    )
+
+
+def _enable_sm103_glm_tp4_tactics() -> None:
+    global _active_warp_splitk_tactics, _warp_splitk_keys_over_autotune
+
+    glm_tactics = dict(_BF16_SM103_GLM_TP4_WARP_SPLITK_TACTICS)
+    if envs.SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM.get():
+        glm_tactics.update(_BF16_SM103_GLM_TP4_BIGM_WARP_SPLITK_TACTICS)
+    _active_warp_splitk_tactics = {**_BF16_WARP_SPLITK_TUNED_TACTICS, **glm_tactics}
+    _warp_splitk_keys_over_autotune = frozenset(glm_tactics)
+    logger.info(
+        "BF16 GEMM: GLM TP4 warp split-K tactics on (%d keys)", len(glm_tactics)
+    )
+
+
 def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None:
     global _BF16_GEMM_BACKEND
     global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
@@ -519,7 +595,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm, _use_sm107_splitk_tactics
-    global _active_warp_splitk_tactics
+    global _active_warp_splitk_tactics, _warp_splitk_keys_over_autotune
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
@@ -583,6 +659,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     _enable_bf16_splitk_gemm = False
     _use_sm107_splitk_tactics = False
     _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
+    _warp_splitk_keys_over_autotune = frozenset()
     _mm_bf16 = None
     if backend.is_cutedsl():
         from flashinfer.gemm.kernels.dense_bf16_gemm_direct import (
@@ -614,12 +691,18 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
                 **_BF16_SM107_REGISTERED_WARP_TACTICS,
             }
             _use_sm107_splitk_tactics = True
-        elif not get_exec().kernel.disable_flashinfer_autotune:
-            from flashinfer.autotuner import AutoTuner
-            from flashinfer.gemm import mm_bf16
+        else:
+            if (
+                get_platform().device_sm == 103
+                and envs.SGLANG_OPT_BF16_GLM_TP4_TACTICS.get()
+            ):
+                _enable_sm103_glm_tp4_tactics()
+            if not get_exec().kernel.disable_flashinfer_autotune:
+                from flashinfer.autotuner import AutoTuner
+                from flashinfer.gemm import mm_bf16
 
-            _mm_bf16 = mm_bf16
-            _flashinfer_autotuner = AutoTuner.get()
+                _mm_bf16 = mm_bf16
+                _flashinfer_autotuner = AutoTuner.get()
 
     _sm12x_bf16_gemv = _use_sm12x_bf16_gemv = _b12x_bf16_gemv = None
     if (
@@ -736,6 +819,8 @@ def _bf16_low_m_autotune(
     if _mm_bf16 is None:
         return None
     m = x.numel() // x.shape[-1]
+    if (m, *weight.shape) in _warp_splitk_keys_over_autotune:
+        return None
     taken = (
         bias is None
         and 0 < m <= _BF16_LOW_M_AUTOTUNE_MAX_M
