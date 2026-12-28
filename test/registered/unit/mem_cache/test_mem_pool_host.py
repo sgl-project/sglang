@@ -3,9 +3,11 @@
 import contextlib
 import json
 import os
+import tempfile
 import threading
 import unittest
 import unittest.mock
+from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
 
@@ -19,6 +21,7 @@ from sglang.srt.mem_cache.device_pool_info import (
     MLASplitBuffers,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import _split_hicache_size
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     MambaPool,
@@ -31,6 +34,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
     LogicalHostPool,
 )
+from sglang.srt.mem_cache.ple_state_pool import NGramPool
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base, common
 from sglang.srt.mem_cache.pool_host.dsa import (
     DSAIndexerPoolHost,
@@ -42,10 +46,10 @@ from sglang.srt.mem_cache.pool_host.mha import (
     get_mha_host_pool_cls,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -561,6 +565,66 @@ class TestLazyHostPoolRelease(CustomTestCase):
             self.assertEqual(host.kv_buffer, [])
         finally:
             host.destroy()
+
+    def test_fixed_mamba_capacity_with_empty_pp_stage(self):
+        """A stage without Mamba layers must share the other stage's slot limit."""
+
+        def check(rank, directory):
+            dist = torch.distributed
+            dist.init_process_group(
+                "gloo",
+                init_method=f"file://{directory}/gloo",
+                rank=rank,
+                world_size=2,
+                timeout=timedelta(seconds=10),
+            )
+            try:
+                group = SimpleNamespace(world_size=2, cpu_group=dist.group.WORLD)
+                topology = get_parallel().override(
+                    pp_size=2, pp_rank=rank, pp_group=group
+                )
+                with get_context().override_server_args(hicache_size=1), topology:
+                    pool = MambaPool(
+                        size=4,
+                        spec_state_size=0,
+                        cache_params=SimpleNamespace(
+                            shape=SimpleNamespace(conv=[(1, 1)], temporal=(1, 1, 1)),
+                            dtype=SimpleNamespace(
+                                conv=torch.float32, temporal=torch.float32
+                            ),
+                            is_kda=False,
+                        ),
+                        mamba_layer_ids=[] if rank else [0],
+                        device="cpu",
+                    )
+                    for side in (False, True):
+                        if rank and side:
+                            pool.register_slot_state(
+                                NGramPool(
+                                    size=4, context_len=1, eos_token_id=0, device="cpu"
+                                )
+                            )
+                        # Five 8-byte rows get 512 bytes out of a fixed 1 GB budget.
+                        kv = SimpleNamespace(host_capacity_bytes=78_125_000 - 40)
+                        _, share = _split_hicache_size(1, (kv, pool))
+                        (info,) = pool.get_device_pool_infos()
+                        host = MambaPoolHost(
+                            info.buffer_info,
+                            host_to_device_ratio=2,
+                            host_size=share,
+                            device_capacity=4,
+                            layout="page_first",
+                            pin_memory=False,
+                        )
+                        try:
+                            self.assertEqual(host.size, 512 // 8 + 1)
+                        finally:
+                            host.destroy()
+            finally:
+                dist.destroy_process_group()
+
+        with tempfile.TemporaryDirectory() as directory:
+            fork_ranks(check, args=(directory,), nprocs=2)
 
     def test_deepseek_v4_pool_lazy_release(self):
         pool = self._make_deepseek_v4_pool()

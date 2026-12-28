@@ -1717,7 +1717,12 @@ class MambaPool:
         return subdims_per_tensor
 
     def get_kv_size_bytes(self):
-        return self.mamba_cache.mem_usage_bytes()
+        # HiCache also backs up the state attached to each checkpoint slot.
+        return self.mamba_cache.mem_usage_bytes() + sum(
+            buffer.nbytes
+            for sibling in self._slot_siblings
+            for _, buffer, _, _ in sibling.iter_transfer_state_entries()
+        )
 
 
 class HybridReqToTokenPool(ReqToTokenPool):

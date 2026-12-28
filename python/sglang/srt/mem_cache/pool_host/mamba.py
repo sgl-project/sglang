@@ -19,6 +19,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
 )
+from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
@@ -161,12 +162,25 @@ class MambaPoolHost(HostKVCache):
         self.slot_state_buffers = []
         self.size_per_token = self.get_size_per_token()
 
-        if host_size > 0:
-            self.size = sync_fixed_hicache_size(
-                int(host_size * 1e9 // self.size_per_token), host_size
-            )
+        # A zero local share can still belong to a fixed PP budget.
+        budget = host_size
+        if budget <= 0 and get_context().is_config_namespace_published("memory"):
+            budget = get_memory().hicache_size
+        ratio_size = int(device_capacity * host_to_device_ratio)
+        if budget > 0:
+            # Only a stage with no bytes to store is unconstrained in MIN.
+            unlimited = torch.iinfo(torch.int64).max
+            if self.size_per_token == 0:
+                local_size = unlimited
+            elif host_size > 0:
+                local_size = int(host_size * 1e9 // self.size_per_token)
+            else:
+                local_size = ratio_size
+            self.size = sync_fixed_hicache_size(local_size, budget)
+            if self.size == unlimited:
+                self.size = ratio_size
         else:
-            self.size = int(device_capacity * host_to_device_ratio)
+            self.size = ratio_size
 
         self.page_num = self.size // self.page_size + 1
         self.size = self.page_num * self.page_size
