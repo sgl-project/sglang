@@ -111,7 +111,7 @@ def _requests_per_rank(cfg, max_running_requests: int) -> int:
     """Share one attention-DP rank gets of a request cap summed over all
     attention-DP workers, rounded up to a multiple of its attention TP size."""
     return ceil_align(
-        max(1, max_running_requests // cfg.attn_dp_size),
+        max_running_requests // cfg.attn_dp_size,
         cfg.tp_size // cfg.attn_dp_size,
     )
 
