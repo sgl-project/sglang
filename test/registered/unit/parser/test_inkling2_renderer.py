@@ -417,6 +417,7 @@ def test_abort_never_completes_an_open_tool_call(serving_context, served, increm
             )
         responses = adapter.new_responses_stream(
             request=ResponsesRequest(model="m", input="weather?"),
+            tools=[],
             require_reasoning=False,
             separate_reasoning=True,
             parse_tool_calls=True,
