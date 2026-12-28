@@ -68,6 +68,9 @@ def _make_storage_config(
     is_mla_model: bool = False,
     rank_replicated: bool | None = None,
     model_name: str = "qwen3-8b-bf16",
+    tp_lcm_size: int | None = None,
+    should_split_heads: bool = False,
+    extra_config: dict | None = None,
     unified_suffixes: list[str] | None = None,
     unified_chunk_spans: list[tuple[int, int]] | None = None,
     unified_pool_plans: dict[str, UnifiedPoolPlan] | None = None,
@@ -87,6 +90,9 @@ def _make_storage_config(
         enable_storage_metrics=False,
         is_page_first_layout=True,
         model_name=model_name,
+        tp_lcm_size=tp_lcm_size,
+        should_split_heads=should_split_heads,
+        extra_config=extra_config,
         unified_suffixes=unified_suffixes,
         unified_chunk_spans=unified_chunk_spans,
         unified_pool_plans=unified_pool_plans,
@@ -535,17 +541,9 @@ def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
     # and TP=4, while isolating tenants with distinct extra_backend_tag.
     lcm_path = str(tmp_path / "mooncake_lcm.db")
     tp2_lcm_lanes = tuple(
-        HiCacheStorageConfig(
+        _make_storage_config(
             tp_rank=r,
             tp_size=2,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=False,
-            model_name="qwen3-8b-bf16",
             tp_lcm_size=4,
             should_split_heads=True,
             extra_config={"extra_backend_tag": "tenant_a"},
@@ -555,34 +553,18 @@ def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
     tp2_lcm_folded = tp2_lcm_lanes[0]
     tp2_lcm_folded._sim_folded_configs = tp2_lcm_lanes
     tp4_lanes = tuple(
-        HiCacheStorageConfig(
+        _make_storage_config(
             tp_rank=r,
             tp_size=4,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=False,
-            model_name="qwen3-8b-bf16",
             extra_config={"extra_backend_tag": "tenant_a"},
         )
         for r in range(4)
     )
     tp4_folded = tp4_lanes[0]
     tp4_folded._sim_folded_configs = tp4_lanes
-    other_tenant = HiCacheStorageConfig(
+    other_tenant = _make_storage_config(
         tp_rank=0,
         tp_size=4,
-        pp_rank=0,
-        pp_size=1,
-        attn_cp_rank=0,
-        attn_cp_size=1,
-        is_mla_model=False,
-        enable_storage_metrics=False,
-        is_page_first_layout=False,
-        model_name="qwen3-8b-bf16",
         extra_config={"extra_backend_tag": "tenant_b"},
     )
     mc_tp2 = MockHiCacheStorage(
