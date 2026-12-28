@@ -326,5 +326,31 @@ def test_fused_snake_bitexact_guards_and_cuda_graph():
         assert torch.equal(captured, _eager_snake(x, alpha, beta, logscale=True))
 
 
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
+@pytest.mark.parametrize("step", [1, 2])
+def test_fused_snake_strided_batches(step):
+    # Offset view with padding between both channels and batches.
+    x = torch.randn(4, 9, 2100, device="cuda", dtype=torch.bfloat16)[
+        ::2, 1:8, 3:2080:step
+    ]
+    alpha = torch.randn(1, 7, 1, device="cuda", dtype=x.dtype)
+    beta = torch.randn_like(alpha)
+    with torch.inference_mode():
+        out = fused_snake_bitexact(x, alpha, beta, logscale=True)
+        assert out.is_contiguous()
+        assert torch.equal(out, _eager_snake(x, alpha, beta, logscale=True))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
+def test_fused_snake_exceeds_grid_y():
+    # 65536 tiles, with a partial last tile. Expand to avoid a large input allocation.
+    sample = torch.tensor([[[0.5]]], device="cuda", dtype=torch.bfloat16)
+    alpha = torch.ones_like(sample)
+    x = sample.expand(1, 1, 65535 * 1024 + 1)
+    with torch.inference_mode():
+        out = fused_snake_bitexact(x, alpha)
+        assert torch.equal(out, _eager_snake(sample, alpha).expand_as(x))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

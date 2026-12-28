@@ -50,13 +50,24 @@ def _snake_bitexact_kernel(
     beta_ptr,
     C,
     T,
+    FLAT_TILES: tl.constexpr,
+    DENSE: tl.constexpr,
+    stride_b,
+    stride_c,
+    stride_t,
     eps,
     LOGSCALE: tl.constexpr,
     DTYPE_CODE: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
-    bc = tl.program_id(0).to(tl.int64)
-    t_blk = tl.program_id(1).to(tl.int64)
+    # grid.y cannot exceed 65535 even when the flattened spatial axis is larger.
+    if FLAT_TILES:
+        pid = tl.program_id(0)
+        bc = (pid // FLAT_TILES).to(tl.int64)
+        t_blk = (pid % FLAT_TILES).to(tl.int64)
+    else:
+        bc = tl.program_id(0).to(tl.int64)
+        t_blk = tl.program_id(1).to(tl.int64)
     c = bc % C
 
     a = tl.load(alpha_ptr + c).to(tl.float32)
@@ -70,7 +81,12 @@ def _snake_bitexact_kernel(
     t_offs = t_blk * BLOCK_T + tl.arange(0, BLOCK_T)
     mask = t_offs < T
     row_base = bc * T
-    x = tl.load(x_ptr + row_base + t_offs, mask=mask, other=0.0).to(tl.float32)
+    if DENSE:
+        offsets = row_base + t_offs
+    else:
+        # Read directly from cropped or strided audio, writing a dense output.
+        offsets = (bc // C) * stride_b + c * stride_c + t_offs * stride_t
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
     ax = _round_op(mul_rn_f32(a, x), DTYPE_CODE)
     s = _round_op(libdevice.sin(ax), DTYPE_CODE)
@@ -124,14 +140,17 @@ def fused_snake_bitexact(
 
     orig_shape = x.shape
     batch, channels = orig_shape[0], orig_shape[1]
-    x_flat = x.reshape(batch, channels, -1).contiguous()
+    x_flat = x.reshape(batch, channels, -1)
     t_len = x_flat.shape[2]
     alpha_1d = alpha.reshape(channels).contiguous()
     beta_1d = alpha_1d if beta is None else beta.reshape(channels).contiguous()
-    out = torch.empty_like(x_flat)
+    out = torch.empty_like(x_flat, memory_format=torch.contiguous_format)
 
     block_t = 1024 if t_len >= 1024 else triton.next_power_of_2(max(t_len, 64))
-    grid = (batch * channels, triton.cdiv(t_len, block_t))
+    tiles_per_row = triton.cdiv(t_len, block_t)
+    rows = batch * channels
+    flat_tiles = tiles_per_row if tiles_per_row > 65535 else 0
+    grid = (rows * tiles_per_row,) if flat_tiles else (rows, tiles_per_row)
     _snake_bitexact_kernel[grid](
         out,
         x_flat,
@@ -139,6 +158,9 @@ def fused_snake_bitexact(
         beta_1d,
         channels,
         t_len,
+        flat_tiles,
+        x_flat.is_contiguous(),
+        *x_flat.stride(),
         float(eps),
         LOGSCALE=logscale,
         DTYPE_CODE=_DTYPE_TO_CODE[x.dtype],
