@@ -8,7 +8,13 @@ import sys
 import pytest
 import torch
 
+from sglang.multimodal_gen.runtime.platforms import current_platform
+
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def _is_nvidia_blackwell() -> bool:
+    return current_platform.is_cuda() and torch.cuda.get_device_capability()[0] >= 10
 
 
 def _layer(
@@ -28,7 +34,7 @@ def _layer(
 
 
 def test_mxfp8_linear_matches_bf16_and_accepts_prequantized(request) -> None:
-    if torch.cuda.get_device_capability()[0] < 10:
+    if not _is_nvidia_blackwell():
         pytest.skip("cuBLASLt MXFP8 block scaling requires Blackwell or newer")
     request.getfixturevalue("single_process_model_parallel")
     from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import silu_mul_mxfp8
@@ -58,9 +64,7 @@ def test_mxfp8_linear_matches_bf16_and_accepts_prequantized(request) -> None:
 
 
 def test_mxfp8_linear_with_bias_matches_bf16(request) -> None:
-    from sglang.multimodal_gen.runtime.platforms import current_platform
-
-    if not current_platform.is_cuda() or torch.cuda.get_device_capability()[0] < 10:
+    if not _is_nvidia_blackwell():
         pytest.skip("cuBLASLt MXFP8 block scaling requires NVIDIA Blackwell or newer")
     request.getfixturevalue("single_process_model_parallel")
 
@@ -98,7 +102,7 @@ def _assert_aligned_layer_falls_back(params_dtype: torch.dtype) -> None:
 
 
 def test_pre_blackwell_aligned_layer_falls_back_to_channelwise(request) -> None:
-    if torch.cuda.get_device_capability()[0] >= 10:
+    if _is_nvidia_blackwell():
         pytest.skip("requires a pre-Blackwell GPU")
     request.getfixturevalue("single_process_model_parallel")
     _assert_aligned_layer_falls_back(torch.bfloat16)

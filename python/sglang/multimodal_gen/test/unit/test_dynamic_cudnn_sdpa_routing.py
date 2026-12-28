@@ -8,6 +8,7 @@ import torch
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
     replay_token_scope,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
     SDPAImpl,
@@ -164,6 +165,7 @@ def _impl(capability: tuple[int, int], head_size: int = 128) -> DynamicCudnnSDPA
     # the constructor also pins the process-wide FA version; keep it untouched
     with (
         patch("torch.cuda.get_device_capability", return_value=capability),
+        patch.object(torch.version, "hip", None),
         patch(
             "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn.set_fa_ver"
         ),
@@ -199,6 +201,7 @@ class TestDynamicCudnnFallback(unittest.TestCase):
         with (
             patch("torch.cuda.is_available", return_value=True),
             patch("torch.cuda.get_device_capability", return_value=(12, 0)),
+            patch.object(torch.version, "hip", None),
             patch(
                 "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn.set_fa_ver"
             ),
@@ -208,6 +211,23 @@ class TestDynamicCudnnFallback(unittest.TestCase):
             )
         self.assertIs(type(impl.fa_impl), SDPAImpl)
         self.assertTrue(impl._is_sm120)
+
+    def test_rocm_capabilities_do_not_select_blackwell_paths(self):
+        for capability in ((10, 3), (12, 0)):
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.get_device_capability", return_value=capability),
+                patch.object(torch.version, "hip", "7.2"),
+                patch.object(flash_attn, "fa_ver", 3),
+            ):
+                impl = DynamicCudnnSDPAImpl(
+                    num_heads=2, head_size=128, causal=False, softmax_scale=0.125
+                )
+                self.assertEqual(flash_attn.fa_ver, 3)
+            self.assertFalse(impl._is_sm100)
+            self.assertFalse(impl._is_sm103)
+            self.assertFalse(impl._is_sm120)
+            self.assertIs(type(impl.fa_impl), flash_attn.FlashAttentionImpl)
 
 
 class _IntoOnLongSegments(SDPAImpl):
@@ -239,7 +259,9 @@ class TestVarlenSegmentsWriteInPlace(unittest.TestCase):
         self.assertEqual(impl.calls, [("into", 6), ("forward", 3)])
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3),
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() == (10, 3),
         "FA4 self-attention route is sm_103 only",
     )
     def test_fa4_segment_written_in_place_is_bit_identical(self):

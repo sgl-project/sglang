@@ -90,7 +90,11 @@ def _mxfp8_quantize(X, Y, S, N: tl.constexpr, BLOCK: tl.constexpr):
 def mxfp8_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if x.ndim not in (2, 3) or not x.is_contiguous() or x.shape[-1] % 32:
         raise ValueError("MXFP8 tensors must be contiguous with width divisible by 32")
-    if not x.is_cuda or torch.cuda.get_device_capability(x.device)[0] < 10:
+    if (
+        not x.is_cuda
+        or torch.version.hip is not None
+        or torch.cuda.get_device_capability(x.device)[0] < 10
+    ):
         raise ValueError("Native MXFP8 expert computation requires a Blackwell GPU")
     values = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     scales = torch.empty(
