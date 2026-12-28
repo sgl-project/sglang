@@ -172,14 +172,25 @@ def test_select_prefill_tokens_fused_equals_scoring_then_topk_v2(monkeypatch, ca
 
 @pytest.mark.parametrize(
     "limit",
-    ["rows", "row_keys", "block_topk", "compress_ratio", "heads", "batch_invariant"],
+    [
+        "rows",
+        "row_keys",
+        "block_topk",
+        "compress_ratio",
+        "heads",
+        "dtype",
+        "defer_expansion",
+        "batch_invariant",
+        "opt_out",
+    ],
 )
 def test_fused_prefill_topk_limits(monkeypatch, limit):
     """The fused top-k needs FUSED_MIN_ROWS rows, rows of at most 65,536 blocks, the
-    top-512 blocks of 4 tokens, 4 heads of 128 dims and batch-invariant mode off."""
+    top-512 blocks of 4 tokens expanded by the call, 4 bf16 heads of 128 dims, and neither
+    batch-invariant mode nor the opt-out."""
     q = torch.zeros(FUSED_MIN_ROWS, NUM_Q_HEADS, HEAD_DIM, dtype=torch.bfloat16)
     k = torch.zeros(16, 1, HEAD_DIM, dtype=torch.bfloat16)
-    args = [q, k, 1 << 16, BLOCK_TOPK, RATIO]
+    args = [q, k, 1 << 16, BLOCK_TOPK, RATIO, False]
     assert qsa_indexer._use_fused_prefill_topk(*args)
     if limit == "rows":
         args[0] = q[1:]
@@ -191,6 +202,12 @@ def test_fused_prefill_topk_limits(monkeypatch, limit):
         args[4] = 8
     elif limit == "heads":
         args[0] = q.view(FUSED_MIN_ROWS, 2 * NUM_Q_HEADS, HEAD_DIM // 2)
+    elif limit == "dtype":
+        args[1] = k.float()
+    elif limit == "defer_expansion":
+        args[5] = True
+    elif limit == "opt_out":
+        monkeypatch.setenv("SGLANG_ROCM_QSA_FUSED_PREFILL_TOPK", "0")
     else:
         monkeypatch.setattr(
             qsa_indexer, "is_batch_invariant_mode_enabled", lambda: True

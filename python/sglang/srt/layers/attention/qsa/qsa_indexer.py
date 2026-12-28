@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -74,12 +75,17 @@ def _use_fused_prefill_topk(
     max_row_keys: int,
     block_topk: int,
     compress_ratio: int,
+    defer_expansion: bool,
 ) -> bool:
-    """Whether a gfx95 relative prefill selection takes qsa_prefill_fused_topk: 4 heads
-    of 128 dims (bf16 on ROCm), top-512 blocks of 4 tokens, outside batch-invariant
-    mode."""
+    """Whether a gfx95 relative prefill selection takes qsa_prefill_fused_topk: 4 bf16
+    heads of 128 dims, top-512 blocks of 4 tokens expanded here, outside batch-invariant
+    mode. Its tie rule fits every SGLANG_TOPK_V2_MODE: 2 asks for it, 0 and 1 for none.
+    """
     return (
-        q.shape[0] >= _FUSED_TOPK_MIN_ROWS
+        envs.SGLANG_ROCM_QSA_FUSED_PREFILL_TOPK.get()
+        and not defer_expansion
+        and q.dtype == compressed_keys.dtype == torch.bfloat16
+        and q.shape[0] >= _FUSED_TOPK_MIN_ROWS
         and max_row_keys <= _FUSED_TOPK_MAX_ROW_KEYS
         and block_topk == 512
         and compress_ratio == 4
@@ -661,7 +667,12 @@ class QSAIndexer(MultiPlatformOp):
             relative
             and is_gfx95_supported()
             and _use_fused_prefill_topk(
-                q, compressed_keys, max_row_keys, self.block_topk, self.compress_ratio
+                q,
+                compressed_keys,
+                max_row_keys,
+                self.block_topk,
+                self.compress_ratio,
+                defer_expansion,
             )
         ):
             return _select_prefill_tokens_fused(
