@@ -1003,9 +1003,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                         f"{loc.numel()} > {cache.shape[0]}"
                     )
             buf = window.buffer(local)
-            # Dead rows park on the active layout's sink: the workspace scratch
-            # row while staging, the window's reserved sink row in ring mode.
-            sink = window.sink_row if window.is_ring_layout else buf.shape[0] - 1
+            # Direct mode parks dead rows on the ring sink; staged mode on workspace tail.
+            window_layout = getattr(window, "layout", None)
+            sink = (
+                window.sink_row
+                if window_layout is not None and window_layout.direct
+                else buf.shape[0] - 1
+            )
             if not all_valid:
                 cache, loc = self._dead_rows_to_sink(cache, loc, sink)
             layout = self._window_kv_layout()
@@ -1208,7 +1212,12 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                     "request-window SWA write has more slots than KV rows: "
                     f"{loc.numel()} > {rows}"
                 )
-            sink = window.sink_row if window.is_ring_layout else buf.shape[0] - 1
+            window_layout = getattr(window, "layout", None)
+            sink = (
+                window.sink_row
+                if window_layout is not None and window_layout.direct
+                else buf.shape[0] - 1
+            )
         else:
             pool = self.swa_kv_pool
             buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]

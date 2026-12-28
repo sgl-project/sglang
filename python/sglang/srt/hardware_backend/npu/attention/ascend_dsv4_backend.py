@@ -22,6 +22,7 @@ from typing_extensions import override
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
+from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
@@ -38,9 +39,8 @@ from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPUWindowLayout,
 )
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
-    RingPageTableCache,
+    ring_page_table,
     ring_req_positions,
-    ring_row_loc,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -3600,7 +3600,6 @@ class DeepseekV4AscendAttnBackend(
     _is_dsv41_a3_dspark_draft = False
     # Set in __init__; class defaults keep partially-built test backends usable.
     _draft_uses_528b = False
-    _draft_direct_swa_ring_size = None
     _draft_swa_ring_size = None
 
     def __init__(
@@ -3706,7 +3705,6 @@ class DeepseekV4AscendAttnBackend(
         self._draft_uses_528b = False
         if getattr(model_runner, "is_draft_worker", False):
             self._validate_draft_window_rows()
-        self._draft_direct_swa_ring_size = self._resolve_direct_draft_swa_ring()
         self._dsv4_graph_tokens_per_req = int(model_runner.decode_num_tokens_per_req())
         # Draft workers run their own extend path; only the target trims late layers.
         self.enable_decoder_swa_bounded_replay: bool = (
@@ -3732,9 +3730,7 @@ class DeepseekV4AscendAttnBackend(
                 page_size=self.page_size,
                 sliding_window=self._dsv4_sliding_window_size,
                 device=self.device,
-                graph_metadata=lambda: self.graph_metadata,
                 graph_tokens_per_req=self._dsv4_graph_tokens_per_req,
-                ring_supported=self.use_dsv41_flashmla,
             )
             if self.request_window is not None
             else None
@@ -3747,8 +3743,6 @@ class DeepseekV4AscendAttnBackend(
         # High-water mark of written page-table columns per shared graph
         # buffer; see _copy_page_table_into_graph.
         self._graph_table_high_water: dict[str, int] = {}
-        # Draft-ring page table reused across steps.
-        self._draft_page_tables = RingPageTableCache()
         # The prefill graph records compressor / indexer kernels, so their
         # metadata must live in stable, capacity-sized buffers.  See
         # dsv4_prefill_graph.py for the refresh contract.
@@ -3976,13 +3970,9 @@ class DeepseekV4AscendAttnBackend(
             )
 
         if self._draft_swa_ring_size is not None:
+            # Draft ring wraps sparse indices modulo ring size, using a fixed 2-col table.
             fm.swa_page_table = self._draft_ring_page_table(
-                req_pool_indices=forward_batch.req_pool_indices,
-                logical_pages=self._draft_logical_pages(
-                    forward_batch.seq_lens_cpu,
-                    block_size,
-                    seq_lens=forward_batch.seq_lens,
-                ),
+                req_pool_indices=forward_batch.req_pool_indices
             )
 
         if self._draft_uses_528b:
@@ -3996,7 +3986,11 @@ class DeepseekV4AscendAttnBackend(
             )
             fm.ori_topk_length = seq_lens.new_empty((rows, 1), dtype=torch.int32)
             self._build_draft_flashmla_slots(
-                fm, seq_lens, forward_batch.req_pool_indices, block_size
+                fm,
+                seq_lens,
+                forward_batch.req_pool_indices,
+                block_size,
+                ring_size=self._draft_swa_ring_size or 0,
             )
             return
 
@@ -4066,58 +4060,22 @@ class DeepseekV4AscendAttnBackend(
             getattr(self, "token_to_kv_pool", None), "swa_req_ring_size", None
         )
 
-    def _resolve_direct_draft_swa_ring(self) -> int:
-        # The pool layout and ring capacity are fixed for the graph's lifetime.
-        ring = self._draft_swa_ring_size
-        if self._draft_uses_528b and ring and ring % self.page_size == 0:
-            return ring
-        return 0
-
-    def _seed_draft_graph_page_table(self, bs, tokens_per_req) -> None:
+    def _seed_draft_graph_page_table(self, bs) -> None:
         if not self._is_dspark_draft_worker:
             return
         if self._draft_swa_ring_size is None:
             return
-        # Seed through the same per-request ring table the replay refreshes, so
-        # capture and replay share one addressing path.
+        # Seed through the same fixed ring table the replay refreshes.
         table = self._draft_ring_page_table(
-            req_pool_indices=torch.arange(bs, device=self.device),
-            logical_pages=self._draft_logical_pages(None, tokens_per_req),
+            req_pool_indices=torch.arange(bs, device=self.device)
         )
         self._copy_page_table_into_graph("swa_page_table", table)
 
-    def _draft_logical_pages(
-        self,
-        seq_lens_cpu,
-        block_size: int,
-        *,
-        seq_lens: Optional[torch.Tensor] = None,
-    ) -> int:
-        """Logical page-table width of the draft ring; host lengths first."""
-        max_seq = 0
-        if seq_lens_cpu is not None:
-            if torch.is_tensor(seq_lens_cpu):
-                max_seq = int(seq_lens_cpu.max()) if seq_lens_cpu.numel() else 0
-            else:
-                values = list(seq_lens_cpu)
-                max_seq = max(values) if values else 0
-        if max_seq <= 0 and seq_lens is not None and seq_lens.numel():
-            # No host mirror; the device read is what this path did before.
-            max_seq = int(seq_lens.max())
-        max_seq = max(1, max_seq)
-        # The scan bound already carries the whole draft block, and the captured
-        # graph table holds exactly ceil((max_context + draft) / page) pages.
-        return max(1, -(-(max_seq + block_size) // self.page_size))
-
-    def _draft_ring_page_table(self, *, req_pool_indices, logical_pages):
+    def _draft_ring_page_table(self, *, req_pool_indices):
         ring = self._draft_swa_ring_size
         if ring is None:
             return None
-        return self._draft_page_tables.table(
-            req_pool_indices=req_pool_indices,
-            ring_pages=ring // self.page_size,
-            logical_pages=logical_pages,
-        )
+        return ring_page_table(req_pool_indices, ring // self.page_size)
 
     def _build_dspark_sparse_metadata(
         self,
@@ -4164,6 +4122,10 @@ class DeepseekV4AscendAttnBackend(
         positions[block_row, context_lens.unsqueeze(1) + block_off] = (
             seq_lens.unsqueeze(1) + block_off
         )
+        ring = self._draft_swa_ring_size
+        if ring is not None:
+            # Wrap into the per-request ring so draft uses the same fixed ring_page_table.
+            positions = torch.where(positions >= 0, positions % ring, -1)
 
         indices = (
             positions.view(bs, 1, width)
@@ -4331,21 +4293,13 @@ class DeepseekV4AscendAttnBackend(
         block_tables_shape = self.graph_metadata["block_tables"].shape
         max_pages = block_tables_shape[1]
 
-        # -1 = invalid-page sentinel; full max_pages width keeps the replay
-        # in-place copy shape-aligned across seq lengths.
-        swa_max_pages = max_pages
-        window = getattr(self, "request_window", None)
-        if window is not None and not window.segmented:
-            swa_max_pages = max(
-                max_pages,
-                -(
-                    -(max_bs * self._dsv4_sliding_window_size + max_num_tokens)
-                    // self.page_size
-                ),
+        if getattr(self, "request_window", None) is None:
+            # Draft ring uses fixed ring_pages columns; paged SWA uses max_pages.
+            ring = self._draft_swa_ring_size
+            swa_pages = ring // self.page_size if ring is not None else max_pages
+            self.graph_metadata["swa_page_table"] = torch.full(
+                (max_bs, swa_pages), -1, dtype=torch.int32, device=device
             )
-        self.graph_metadata["swa_page_table"] = torch.full(
-            (max_bs, swa_max_pages), -1, dtype=torch.int32, device=device
-        )
 
         if self._dsv4_has_c4:
             self.graph_metadata["c4_page_table"] = torch.full(
@@ -4556,7 +4510,7 @@ class DeepseekV4AscendAttnBackend(
 
         if self.request_window_controller is None:
             metadata.swa_page_table = self.graph_metadata["swa_page_table"][:bs, :]
-        self._seed_draft_graph_page_table(bs, tokens_per_req)
+        self._seed_draft_graph_page_table(bs)
         metadata.dsv4_max_input_capacity = tokens_per_req
         # C2 addresses a bank per request; C4/C128 use explicit token locations.
         metadata.dsv4_cycle_state_block_table = (
@@ -5274,7 +5228,7 @@ class DeepseekV4AscendAttnBackend(
                 ctx.forward_batch.req_pool_indices, ctx.forward_batch.positions
             )
             self._copy_1d_with_zero_tail(
-                fm.swa_loc, ring_row_loc(req, positions, ring)
+                fm.swa_loc, swa_ring_rows(req, positions, ring)
             )
             # The ring page table is refreshed with the draft sparse indices.
             return
@@ -5325,32 +5279,16 @@ class DeepseekV4AscendAttnBackend(
 
         seq_lens = ctx.live_seq_lens[: ctx.raw_bs]
         req_pool_indices = ctx.forward_batch.req_pool_indices[: ctx.raw_bs]
-        ring_size = self._draft_direct_swa_ring_size
-        if not ring_size and self._draft_swa_ring_size is not None:
-            # The metadata graph has no CPU length mirror. Use its captured
-            # table width so page planning stays on device.
-            logical_pages = (
-                self.graph_metadata["swa_page_table"].shape[1]
-                if ctx.mirrorless
-                else self._draft_logical_pages(
-                    ctx.live_seq_lens_cpu[: ctx.raw_bs],
-                    ctx.tokens_per_bs,
-                    seq_lens=seq_lens,
-                )
-            )
-            table = self._draft_ring_page_table(
-                req_pool_indices=req_pool_indices,
-                logical_pages=logical_pages,
-            )
-            self._copy_page_table_into_graph("swa_page_table", table)
-
         if self._draft_uses_528b:
+            if self._draft_swa_ring_size is not None:
+                table = self._draft_ring_page_table(req_pool_indices=req_pool_indices)
+                self._copy_page_table_into_graph("swa_page_table", table)
             self._build_draft_flashmla_slots(
                 ctx.fm,
                 seq_lens,
                 req_pool_indices,
                 ctx.tokens_per_bs,
-                ring_size=ring_size,
+                ring_size=self._draft_swa_ring_size or 0,
             )
             return
 
@@ -5379,6 +5317,10 @@ class DeepseekV4AscendAttnBackend(
             dst[src.shape[0] :, :, 0] = 0
         topk_dst.zero_()
         topk_dst[: src_len.shape[0], 0].copy_(src_len)
+
+        if self._draft_swa_ring_size is not None:
+            table = self._draft_ring_page_table(req_pool_indices=req_pool_indices)
+            self._copy_page_table_into_graph("swa_page_table", table)
 
     def _refresh_graph_kernel_metadata(self, ctx) -> None:
         fm = ctx.fm
@@ -5419,61 +5361,54 @@ class DeepseekV4AscendAttnBackend(
         metadata = self.graph_metadata[metadata_key]
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
+        seq_lens_cpu = (
+            forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
+        )
         forward_mode = forward_batch.forward_mode
-        # The direct 528B draft reader consumes explicit SWA slots. Skip the
-        # generic logical page-table refresh when this graph builds its slots.
-        if not (
-            not in_capture
-            and forward_mode.is_target_verify()
-            and self._draft_direct_swa_ring_size
-        ):
-            seq_lens_cpu = (
-                forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
+        spec_info = forward_batch.spec_info
+
+        if seq_lens_cpu is not None:
+            max_len = seq_lens_cpu[:bs].max().item()
+            is_dflash_verify = (
+                spec_info is not None
+                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
             )
-            spec_info = forward_batch.spec_info
-
-            if seq_lens_cpu is not None:
-                max_len = seq_lens_cpu[:bs].max().item()
-                is_dflash_verify = (
-                    spec_info is not None
-                    and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
-                )
-                if forward_mode.is_target_verify() and not is_dflash_verify:
-                    max_len += self.speculative_num_draft_tokens
-                elif forward_mode.is_decode_or_idle() and spec_info is not None:
-                    max_len += self.speculative_step_id + 1
-                max_seq_pages = (max_len + self.page_size - 1) // self.page_size
-            else:
-                # Mirrorless: bound by the scheduler's max_seq_len_host hint
-                # (+1 page overlap-lag slack) when available, else the full
-                # captured width.
-                hint = getattr(forward_batch, "max_seq_len_host", None)
-                max_len = (
-                    hint + self.page_size
-                    if hint
-                    else metadata.block_tables.shape[1] * self.page_size
-                )
-                max_seq_pages = min(
-                    (max_len + self.page_size - 1) // self.page_size,
-                    metadata.block_tables.shape[1],
-                )
-
-            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
-                full_page_locs = self.req_to_token[
-                    req_pool_indices[:bs],
-                    0 : max_len : self.page_size,
-                ]
-                swa_page_table = (
-                    self.full_to_swa_index_mapping[full_page_locs] // self.page_size
-                )
-                metadata.block_tables_swa[:bs, :max_seq_pages].copy_(swa_page_table)
-                metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
-
-            metadata.block_tables[:bs, :max_seq_pages].copy_(
-                self.req_to_token[req_pool_indices[:bs], 0 : max_len : self.page_size]
-                // self.page_size
+            if forward_mode.is_target_verify() and not is_dflash_verify:
+                max_len += self.speculative_num_draft_tokens
+            elif forward_mode.is_decode_or_idle() and spec_info is not None:
+                max_len += self.speculative_step_id + 1
+            max_seq_pages = (max_len + self.page_size - 1) // self.page_size
+        else:
+            # Mirrorless: bound by the scheduler's max_seq_len_host hint
+            # (+1 page overlap-lag slack) when available, else the full
+            # captured width.
+            hint = getattr(forward_batch, "max_seq_len_host", None)
+            max_len = (
+                hint + self.page_size
+                if hint
+                else metadata.block_tables.shape[1] * self.page_size
             )
-            metadata.block_tables[:bs, max_seq_pages:].fill_(0)
+            max_seq_pages = min(
+                (max_len + self.page_size - 1) // self.page_size,
+                metadata.block_tables.shape[1],
+            )
+
+        if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+            full_page_locs = self.req_to_token[
+                req_pool_indices[:bs],
+                0 : max_len : self.page_size,
+            ]
+            swa_page_table = (
+                self.full_to_swa_index_mapping[full_page_locs] // self.page_size
+            )
+            metadata.block_tables_swa[:bs, :max_seq_pages].copy_(swa_page_table)
+            metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
+
+        metadata.block_tables[:bs, :max_seq_pages].copy_(
+            self.req_to_token[req_pool_indices[:bs], 0 : max_len : self.page_size]
+            // self.page_size
+        )
+        metadata.block_tables[:bs, max_seq_pages:].fill_(0)
 
         self.forward_metadata = metadata
         self.graph_mode = True
@@ -6420,7 +6355,7 @@ class DeepseekV4AscendAttnBackend(
             req, positions = ring_req_positions(
                 forward_batch.req_pool_indices, forward_batch.positions
             )
-            return ring_row_loc(req, positions, ring)
+            return swa_ring_rows(req, positions, ring)
         return self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc).to(
             torch.int64
         )

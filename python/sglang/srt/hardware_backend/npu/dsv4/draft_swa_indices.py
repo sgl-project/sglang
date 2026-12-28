@@ -81,12 +81,12 @@ def _build_draft_swa_slots(
     )
     valid = columns < length
     if RING_SIZE:
-        # Positions are nonnegative. Bound them in tokens without translating
-        # them to logical pages, then wrap within the selected request's ring.
-        valid &= position < num_pages * PAGE_SIZE
+        # Positions are nonnegative and wrap within the selected request's
+        # ring; no page table is read for direct ring addressing.
         slot = pool_slot.to(tl.int32) * RING_SIZE + position % RING_SIZE
         physical = tl.where(valid & (pool_slot >= 0), slot, -1)
     else:
+        valid &= position < num_pages * PAGE_SIZE
         logical_page = position // PAGE_SIZE
         page = tl.load(
             page_table + request * page_row_stride + logical_page,
@@ -116,8 +116,8 @@ def build_draft_swa_slots(
 
     The graph bucket owns both output buffers. The live sequence lengths exclude
     request padding. Extra query rows get zero length and only -1 slots.
-    With a direct ring, only the captured page capacity is needed from the
-    table. Otherwise the kernel reads the per-request physical pages.
+    With a direct ring the page table is unused. Otherwise the kernel reads
+    the per-request physical pages.
     The SWA-only replay can also refresh the bucket's KV lengths, write
     locations and optional cycle bank in the same launch. In that case
     seq_lens and req_pool_indices cover the full bucket, and live_requests

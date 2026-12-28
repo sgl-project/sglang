@@ -18,15 +18,10 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.model_executor.forward_context import (
-    get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.models.deepseek_v4_replay_tail import in_replay_tail_graph
 
 logger = logging.getLogger(__name__)
-
-# Bounded-replay tail blocks run prefill over decode-sized row blocks.
-_V41F_TAIL_MAX_TOKENS = 512
 
 _V41F_COS_SIN_TABLES: dict[
     tuple[tuple[tuple[str, object], ...], str], torch.Tensor
@@ -483,22 +478,6 @@ def _can_use_v41f_wv_o_proj(
                 forward_batch.forward_mode.is_target_verify()
                 and forward_batch.spec_algorithm is not None
                 and forward_batch.spec_algorithm.is_dspark()
-            )
-            # The bounded-replay tail runs prefill over decode-sized row
-            # blocks, so the fused kernel applies unchanged; the gate is the
-            # row count, not the forward mode, which stays EXTEND there.
-            or (
-                (
-                    in_replay_tail_graph()
-                    or getattr(
-                        get_attn_backend().forward_metadata,
-                        "dsv41_win_floor",
-                        None,
-                    )
-                    is not None
-                )
-                and forward_batch.forward_mode.is_extend_without_speculative()
-                and o.shape[0] <= _V41F_TAIL_MAX_TOKENS
             )
         )
     ):
