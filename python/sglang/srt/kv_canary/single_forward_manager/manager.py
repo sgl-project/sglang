@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Optional
 
@@ -15,6 +15,7 @@ from sglang.kernels.ops.kv_canary.verify import (
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.kv_canary.config import CanaryConfig
+from sglang.srt.kv_canary.draft_guesses import label_tokens
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.plan_input import PlanInput, live_extend_token_count
 from sglang.srt.kv_canary.runner.enable_warner import CanaryEnableWarner
@@ -35,6 +36,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     has_forward_context,
 )
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils.phase_checker import SimplePhaseChecker
 
 if TYPE_CHECKING:
@@ -98,6 +100,18 @@ class SingleForwardManager:
         )
         self._is_eagle_draft_decode: bool = is_eagle_draft_decode
         self._num_label_rows = tuple(num_label_rows(band.labels) for band in bands)
+        # Only later multi-layer EAGLE steps label their own guesses. Only
+        # those steps may skip an unknown stored token during verification.
+        offsets = {band.kv_token_id_vs_position_offset for band in bands}
+        offset = offsets.pop() if len(offsets) == 1 else 0
+        self._guess_token_offset = (
+            offset if config.enable_verify_token_assert and offset > 1 else None
+        )
+        self._num_draft_tokens = (
+            int(get_spec().speculative_num_draft_tokens or 0)
+            if self._guess_token_offset is not None
+            else 0
+        )
         self._info_band_index = info_band_index
 
         self._workspace = workspace
@@ -186,6 +200,17 @@ class SingleForwardManager:
             )
             oracle = expected_inputs.slice(inputs.positions.numel())
 
+        if self._guess_token_offset is not None:
+            inputs = replace(
+                inputs,
+                input_ids=label_tokens(
+                    inputs.input_ids,
+                    inputs.positions,
+                    forward_batch=forward_batch,
+                    token_offset=self._guess_token_offset,
+                    num_draft_tokens=self._num_draft_tokens,
+                ),
+            )
         backend = (
             get_attn_backend()
             if has_forward_context()
@@ -249,6 +274,7 @@ class SingleForwardManager:
                 violation_log=violation_log,
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
+                skip_unknown_stored_token=self._guess_token_offset is not None,
             )
         self._snapshot_last_written_rows(
             write_plans=write_plans,
@@ -314,6 +340,7 @@ class SingleForwardManager:
                 violation_log=violation_log,
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
+                skip_unknown_stored_token=self._guess_token_offset is not None,
             )
 
         verify_plan_enable_combined = _torch_reduce_minimum(

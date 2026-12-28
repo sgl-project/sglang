@@ -65,7 +65,8 @@ class CanaryConfig:
         enable_verify_token_assert: bool. True = real-model token-id validator: build
             expected_tokens from each req's ``origin_input_ids + output_ids`` (snapshotted at
             ForwardBatch.init_new) and compare against the canary's stored tokens at verify time.
-            Independent of ``enable_write_input_assert``.
+            Draft runners without an input oracle skip only the write-input
+            assertion. They still check known historical tokens.
         stats_print_every_n_steps: 0 disables periodic stats logging; positive N prints
             "canary protected N tokens, ran M sweep passes, K violations so far" every N forward steps.
         fold_v_into_fingerprint: bool. True = a label's fingerprint covers the row's V bytes as well as
