@@ -928,12 +928,14 @@ class MultimodalInputs:
             )
             from sglang.srt.multimodal.packed_pixels import has_packed_pixel_patches
 
-            # The hashing buffer is a float32 view, so packed and deferred uint8
-            # items must bypass it to preserve uint8 dtype for GPU materialization.
+            # The hashing buffer is a float32 view, so uint8, packed, and deferred
+            # items must bypass it to preserve their dtype for device-side
+            # unpacking and GPU materialization.
             bufferable_items = [
                 item
                 for item in mm_items
                 if isinstance(item.feature, torch.Tensor)
+                and item.feature.dtype != torch.uint8
                 and not has_packed_pixel_patches(item)
                 and not has_deferred_image_preprocess(item)
             ]
