@@ -586,8 +586,8 @@ class PrefillBudget:
     def reserve_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
         self.total_offset += sum(max_new_tokens)
 
-    def release_running_request(self, req, max_new_tokens: float) -> None:
-        self.total_offset -= max_new_tokens
+    def release_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        self.total_offset -= sum(max_new_tokens)
 
 
 class SWAPrefillBudget(PrefillBudget):
@@ -1595,38 +1595,35 @@ class ChainPrefillBudget(PrefillBudget):
         for name, tokens in window_tokens.items():
             self.window_offsets[name] = max(self.window_offsets[name], tokens)
 
-    def reserve_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
-        super().reserve_running_requests(reqs, max_new_tokens)
+    def _adjust_running_windows(
+        self, reqs, max_new_tokens: Sequence[float], *, sign: int
+    ) -> None:
         if not self.windows:
             return
         pricing = self.running_window_pricing()
         clip = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+        for req, new_tokens in zip(reqs, max_new_tokens, strict=True):
+            pricing.adjust_window_tokens(
+                self.window_offsets,
+                min(new_tokens, clip),
+                self._retiring_window_rows(req),
+                sign=sign,
+            )
+
+    def reserve_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        super().reserve_running_requests(reqs, max_new_tokens)
         # With mixed chunked prefill, `__init__` already counts the row this
         # request decodes in this pass (`num_mixed_decode_tokens`), and the
         # growth counts it again: one row per mixed decode in each window.
         # Accepted, as the token sub-pool counts it twice alike: `total_offset`
         # takes both the mixed decode tokens and each running request's
         # estimated decode.
-        for req, new_tokens in zip(reqs, max_new_tokens, strict=True):
-            pricing.adjust_window_tokens(
-                self.window_offsets,
-                min(new_tokens, clip),
-                self._retiring_window_rows(req),
-            )
+        self._adjust_running_windows(reqs, max_new_tokens, sign=1)
 
-    def release_running_request(self, req, max_new_tokens: float) -> None:
+    def release_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
         # Must run before retract_victim resets decode_batch_idx and KV cursors.
-        super().release_running_request(req, max_new_tokens)
-        if not self.windows:
-            return
-        pricing = self.running_window_pricing()
-        clip = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
-        pricing.adjust_window_tokens(
-            self.window_offsets,
-            min(max_new_tokens, clip),
-            self._retiring_window_rows(req),
-            sign=-1,
-        )
+        super().release_running_requests(reqs, max_new_tokens)
+        self._adjust_running_windows(reqs, max_new_tokens, sign=-1)
 
     def running_window_pricing(self) -> RunningWindowPricing:
         """The window bound of a running request in this pool

@@ -1382,7 +1382,6 @@ class PrefillAdder:
             return AddReqResult.OTHER
 
         is_chunked = False
-        max_new_tokens = self.decode_estimator.admitted_decode(req)
         tile_tokens = input_tokens
         if block is not None:
             assert truncation_align_size is None, (
@@ -1416,6 +1415,8 @@ class PrefillAdder:
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
+        else:
+            max_new_tokens = self.decode_estimator.admitted_decode(req)
 
         cost = self._price_prefill(
             req,
@@ -1498,6 +1499,7 @@ class PrefillAdder:
         )
 
         preemptible_reqs = []
+        preemptible_tokens = []
         min_tokens_to_remove = (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
@@ -1509,10 +1511,10 @@ class PrefillAdder:
             priority_diff = (req.priority - running_req.priority) * (-priority_sign)
 
             if priority_diff > self.priority_scheduling_preemption_threshold:
+                victim_tokens = self.decode_estimator.running_decode(running_req)
                 preemptible_reqs.append(running_req)
-                min_tokens_to_remove -= self.decode_estimator.running_decode(
-                    running_req
-                )
+                preemptible_tokens.append(victim_tokens)
+                min_tokens_to_remove -= victim_tokens
                 if min_tokens_to_remove <= 0:
                     break
             else:
@@ -1522,16 +1524,16 @@ class PrefillAdder:
         if len(preemptible_reqs) == 0 or min_tokens_to_remove > 0:
             return False
 
-        # Preempt running requests. Release allocated resources for immediate usage.
+        # Release budget headroom before retract_victim resets KV cursors.
+        self.memory_budget.release_running_requests(
+            preemptible_reqs, max_new_tokens=preemptible_tokens
+        )
         preemptible_reqs = set(preemptible_reqs)
         keep_indices = []
         refused = []
         release_counter = 0
         for i, running_req in enumerate(self.running_batch.reqs):
             if running_req in preemptible_reqs:
-                self.memory_budget.release_running_request(
-                    running_req, self.decode_estimator.running_decode(running_req)
-                )
                 release_counter += 1
                 if retract_victim(
                     running_req,

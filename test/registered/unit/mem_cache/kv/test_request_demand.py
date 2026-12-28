@@ -998,14 +998,14 @@ def _window_rows_beside_the_locked_prompt(
                 if running_pricings is not None:
                     before = budget.window_offsets[name]
                     before_total = budget.total_offset
-                    budget.reserve_running_requests(
-                        [req], [new_tokens - len(req.output_ids)]
-                    )
+                    rem_decode = new_tokens - len(req.output_ids)
+                    budget.reserve_running_requests([req], [rem_decode])
                     running_pricings.append(
                         (recommitted, budget.window_offsets[name] - before)
                     )
-                    budget.window_offsets[name] = before
-                    budget.total_offset = before_total
+                    budget.release_running_requests([req], [rem_decode])
+                    assert budget.window_offsets[name] == before
+                    assert budget.total_offset == before_total
             batch.maybe_evict_swa()
             record()
             # The step writes position prompt + step - 1, in whole pages.

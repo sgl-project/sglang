@@ -12,12 +12,12 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 # Caps the admission-time decode estimate without altering stop conditions.
-CLIP_MAX_NEW_TOKENS = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+_CLIP_MAX_NEW_TOKENS = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
 
 def clipped_remaining_decode(req: Req) -> int:
     remaining = max(req.sampling_params.max_new_tokens - len(req.output_ids), 0)
-    return min(remaining, CLIP_MAX_NEW_TOKENS)
+    return min(remaining, _CLIP_MAX_NEW_TOKENS)
 
 
 def _fixed_decode_slots(req: Req) -> int | None:
