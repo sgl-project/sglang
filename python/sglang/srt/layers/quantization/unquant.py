@@ -1118,7 +1118,7 @@ class _UnquantizedWeightMixin:
 
 class UnquantizedEmbeddingMethod(_UnquantizedWeightMixin, QuantizeMethodBase):
     """Unquantized method for embeddings."""
-    
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # The weight still serves the embedding lookup, so pack a separate copy for the head.
         if (
