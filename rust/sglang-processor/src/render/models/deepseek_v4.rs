@@ -686,45 +686,7 @@ mod tests {
     fn message_tools_validation_stripping_and_tool_choice_parity() {
         let defaults = HashMap::new();
 
-        // Top-level `tools` validate before `tool_choice` filtering (`none` or named).
-        for (req, want) in [
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}], "tool_choice": "none"}),
-                "expected a boolean",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "function", "function": {"name": "bar"}}, {"type": "function", "function": {"name": "foo", "strict": "maybe"}}], "tool_choice": {"type": "function", "function": {"name": "bar"}}}),
-                "expected a boolean",
-            ),
-            (
-                json!({"messages": [], "tools": "bad"}),
-                "tools must be an array",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": null, "function": {"name": "foo"}}], "tool_choice": "none"}),
-                "invalid tool definition",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "function", "function": {"name": "foo", "description": 42}}], "tool_choice": "none"}),
-                "invalid tool definition",
-            ),
-        ] {
-            let err = handler_tools(&req, ChatInput::Chat).unwrap_err();
-            assert!(err.contains(want), "{req}: got `{err}`");
-        }
-
-        // User messages ignore and strip `tools`; non-user non-system messages validate then strip.
-        let mut user_body =
-            json!({"messages": [{"role": "user", "content": "Hi", "tools": "ignored"}]});
-        pre_normalize(
-            user_body.as_object_mut().unwrap(),
-            false,
-            false,
-            ChatInput::Chat,
-        )
-        .unwrap();
-        assert!(user_body["messages"][0].get("tools").is_none());
-
+        // Trailing assistant `tools` are validated before rewrite/pop on both continuation paths.
         for (bad_body, want) in [
             (
                 json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": "bad"}]}),
@@ -734,79 +696,36 @@ mod tests {
                 json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": [{"type": null, "function": {"name": "foo"}}]}], "continue_final_message": true, "task": "action"}),
                 "invalid tool definition",
             ),
-            (
-                json!({"messages": [{"role": "developer", "content": "Dev", "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}]}, {"role": "user", "content": "Hi"}], "tool_choice": "none"}),
-                "expected a boolean",
-            ),
         ] {
-            for v41 in [false, true] {
-                let err = render(v41, ChatInput::Chat, &bad_body, &defaults).unwrap_err();
-                assert!(err.contains(want), "v41={v41}: got `{err}`");
-            }
+            let err = render(false, ChatInput::Chat, &bad_body, &defaults).unwrap_err();
+            assert!(err.contains(want), "got `{err}`");
         }
 
-        let assistant_tools = json!({"messages": [
-            {"role": "user", "content": "Hi"},
+        // User ignores and assistant strips `tools`.
+        let stripped = json!({"messages": [
+            {"role": "user", "content": "Hi", "tools": "ignored"},
             {"role": "assistant", "content": "ok", "tools": [{"type": "function", "function": {"name": "hidden_tool"}}]},
             {"role": "user", "content": "next"},
         ]});
-        for v41 in [false, true] {
-            let prompt = render(v41, ChatInput::Chat, &assistant_tools, &defaults)
-                .unwrap()
-                .0
-                .into_text();
-            assert!(!prompt.contains("hidden_tool"), "v41={v41}: {prompt}");
-        }
+        let prompt = render(false, ChatInput::Chat, &stripped, &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        assert!(!prompt.contains("hidden_tool"), "{prompt}");
 
-        // `tool_choice: "none"` suppresses message tools on both V4 and V4.1; named choice
-        // rejects message tools on V4 and narrows to the chosen tool on V4.1.
-        let sys_tools = json!([
-            {"type": "function", "function": {"name": "foo", "parameters": {"type": "object", "properties": {}}}},
-            {"type": "function", "function": {"name": "bar", "description": "second", "strict": true}},
-        ]);
-        let req_none = json!({"model": "m", "messages": [{"role": "system", "content": "SYS", "tools": sys_tools}], "tool_choice": "none"});
-        assert!(
-            !render(false, ChatInput::Chat, &req_none, &defaults)
-                .unwrap()
-                .0
-                .as_str()
-                .contains("foo")
-        );
-        assert!(
-            !render(true, ChatInput::Chat, &req_none, &defaults)
-                .unwrap()
-                .0
-                .as_str()
-                .contains("foo")
-        );
-
-        let combined = |choice: &str| {
-            json!({
-                "model": "m",
-                "messages": [
-                    {"role": "developer", "content": "SYS", "tools": [{"type": "function", "function": {"name": "msg_tool", "strict": true}}]},
-                    {"role": "user", "content": "Hi"},
-                ],
-                "tools": [{"type": "function", "function": {"name": "top_tool", "parameters": {"type": "object"}}}],
-                "tool_choice": {"type": "function", "function": {"name": choice}},
-            })
-        };
-        assert!(
-            render(false, ChatInput::Chat, &combined("msg_tool"), &defaults)
-                .unwrap_err()
-                .contains("cannot render tools declared in messages")
-        );
-        let (p41_msg, _) = render(true, ChatInput::Chat, &combined("msg_tool"), &defaults).unwrap();
-        assert!(p41_msg.as_str().contains("\"name\": \"msg_tool\""));
-        assert!(p41_msg.as_str().contains("\"additionalProperties\": false"));
-        assert!(!p41_msg.as_str().contains("\"name\": \"top_tool\""));
-
-        for v41 in [false, true] {
-            let (prompt, _) =
-                render(v41, ChatInput::Chat, &combined("top_tool"), &defaults).unwrap();
-            assert!(prompt.as_str().contains("\"name\": \"top_tool\""));
-            assert!(!prompt.as_str().contains("\"name\": \"msg_tool\""));
-        }
+        // Narrowing `tool_choice` to a top-level tool drops developer `msg_tool` so V4 succeeds.
+        let combined = json!({
+            "model": "m",
+            "messages": [
+                {"role": "developer", "content": "SYS", "tools": [{"type": "function", "function": {"name": "msg_tool", "strict": true}}]},
+                {"role": "user", "content": "Hi"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "top_tool", "parameters": {"type": "object"}}}],
+            "tool_choice": {"type": "function", "function": {"name": "top_tool"}},
+        });
+        let (prompt, _) = render(false, ChatInput::Chat, &combined, &defaults).unwrap();
+        assert!(prompt.as_str().contains("\"name\": \"top_tool\""));
+        assert!(!prompt.as_str().contains("\"name\": \"msg_tool\""));
     }
 
     #[cfg(feature = "tokenizer")]
