@@ -2,7 +2,6 @@ import logging
 from typing import Optional
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
-from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.runtime_context import (
     get_device,
@@ -15,9 +14,12 @@ from sglang.srt.speculative.adaptive_runtime_state import (
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
+from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
+    build_draft_model_runner,
+)
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
 from sglang.srt.speculative.eagle_worker_common import (
-    EagleDraftWorkerBase,
     check_draft_branch_tail_copy,
 )
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
@@ -41,8 +43,6 @@ class StandaloneDraftWorker(EagleDraftWorker):
         nccl_port: int,
         target_worker: TpModelWorker,
     ):
-        EagleDraftWorkerBase.__init__(self)
-
         # copy args
         self.server_args = server_args
         self.gpu_id = gpu_id
@@ -66,22 +66,14 @@ class StandaloneDraftWorker(EagleDraftWorker):
 
         # Load draft model weights only, under the MoE backends its captures and
         # forwards (inherited from EagleDraftWorker) run with.
-        with (
-            draft_tp_context(self.parallel_layout),
-            draft_pp_context(),
-            draft_model_scope(),
-        ):
-            self.draft_worker = TpModelWorker(
+        with draft_tp_context(self.parallel_layout), draft_pp_context():
+            self.draft_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
-                is_draft_worker=True,
-                # The draft runs at absolute target positions.
-                context_length=target_worker.model_runner.model_config.context_len,
+                target_model_config=target_worker.model_runner.model_config,
             )
 
-        # Alias for better readability
-        self.draft_runner = self.draft_worker.model_runner
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
         # draft_forward reads this (set in EagleDraftWorker.__init__, skipped here).
@@ -110,7 +102,8 @@ class StandaloneDraftWorker(EagleDraftWorker):
         """Standalone: allocate pools without sharing embeddings."""
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.draft_worker.alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_runner,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -162,7 +155,6 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
 
         self._validate_vocab_compatibility(
             target_vocab_size=target_worker.model_runner.model_config.vocab_size,
-            target_tokenizer=target_worker.tokenizer,
         )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
@@ -173,11 +165,9 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
     def _validate_vocab_compatibility(
         self,
         target_vocab_size: int,
-        target_tokenizer,
     ) -> None:
         """Raise ValueError if the draft and target vocabularies are incompatible."""
         draft_vocab_size = self._draft_worker.draft_runner.model_config.vocab_size
-        draft_tokenizer = self._draft_worker.draft_worker.tokenizer
         if target_vocab_size != draft_vocab_size:
             raise ValueError(
                 f"STANDALONE speculative decoding requires the draft model to share the "
@@ -186,18 +176,4 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
                 f"draft vocab_size={draft_vocab_size}. "
                 f"Use a draft model with a matching vocabulary, or a speculative "
                 f"algorithm that supports heterogeneous vocabularies."
-            )
-        if (
-            target_tokenizer is not None
-            and draft_tokenizer is not None
-            and hasattr(target_tokenizer, "get_vocab")
-            and hasattr(draft_tokenizer, "get_vocab")
-            and target_tokenizer.get_vocab() != draft_tokenizer.get_vocab()
-        ):
-            raise ValueError(
-                "STANDALONE speculative decoding requires the draft model to share the "
-                "same vocabulary as the target model, but the two tokenizers have "
-                "different token-to-id mappings even though their vocab sizes match. "
-                "Use a draft model with a matching vocabulary, or a speculative "
-                "algorithm that supports heterogeneous vocabularies."
             )
