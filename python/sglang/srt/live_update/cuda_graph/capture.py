@@ -164,6 +164,12 @@ def _build_captured_chain(
     return chain
 
 
+def _allocation_count() -> Optional[int]:
+    # Avoid flattening and sorting statistics for every private graph pool.
+    stats = torch.cuda.memory.memory_stats_as_nested_dict()
+    return stats.get("allocation", {}).get("all", {}).get("allocated")
+
+
 def capture_op_params(
     new_fn: Callable,
     sites: Sequence[OpSite],
@@ -218,7 +224,7 @@ def capture_op_params(
     chains: list[list[CapturedNode]] = []
     for start in range(0, len(sites), chunk_size):
         chunk = sites[start : start + chunk_size]
-        alloc_before = torch.cuda.memory_stats().get("allocation.all.allocated")
+        alloc_before = _allocation_count()
         if (sites[0].region_signature or strict_stage) and (
             alloc_before is None
             or torch.cuda.memory.get_allocator_backend() != "native"
@@ -242,7 +248,7 @@ def capture_op_params(
                 added = [n for n in driver.nodes(cap_graph) if int(n) not in seen]
                 seen.update(int(n) for n in added)
                 chunk_added.append(added)
-        alloc_after = torch.cuda.memory_stats().get("allocation.all.allocated")
+        alloc_after = _allocation_count()
         if alloc_after != alloc_before:
             raise GraphUpdateRefused(
                 f"op {op}: new host launcher allocated CUDA memory during capture; recapture it instead"

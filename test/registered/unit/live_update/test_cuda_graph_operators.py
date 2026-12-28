@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.live_update.cuda_graph import driver, observer
+from sglang.srt.live_update.cuda_graph import capture, driver, observer
 from sglang.srt.live_update.cuda_graph import operator_update as update
 from sglang.srt.live_update.cuda_graph import operators
 from sglang.srt.live_update.cuda_graph.operator_replay import (
@@ -30,6 +30,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphPlan,
     GraphRollbackError,
     GraphUpdateRefused,
+    KernelCommunication,
 )
 from sglang.srt.live_update.cuda_graph.step import GraphStep
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -43,6 +44,24 @@ def stage(x, out):
 
 
 class TestCaptureBoundaries(CustomTestCase):
+    def test_verified_capture_requires_allocation_counter(self):
+        site = OpSite("stage", (1,), (), {}, region_signature="stage")
+        with (
+            patch.object(
+                torch.cuda.memory, "memory_stats_as_nested_dict", return_value={}
+            ),
+            patch.object(
+                torch.cuda, "memory_stats", wraps=torch.cuda.memory_stats
+            ) as flat,
+            self.assertRaisesRegex(
+                GraphUpdateRefused, "native CUDA allocator statistics"
+            ),
+        ):
+            capture.capture_op_params(
+                stage, [site], warmup=False, communication=KernelCommunication.LOCAL
+            )
+        flat.assert_not_called()
+
     def call(self, prior, last, count=2):
         def meta(ptr):
             return (ptr, (4,), (1,), torch.float16, 0)
@@ -446,3 +465,7 @@ class TestOperators(CustomTestCase):
         edit.restore(module)
         self.assertIs(alias.__code__, original)
         self.assertIs(module._moe_sum_reduce_kernel, original_kernel)
+
+
+if __name__ == "__main__":
+    unittest.main()
