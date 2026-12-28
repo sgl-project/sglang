@@ -21,6 +21,9 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
 )
+from sglang.multimodal_gen.runtime.layers.quantization import (
+    ONLINE_QUANTIZATIONS,
+)
 from sglang.multimodal_gen.runtime.loader.utils import (
     BYTES_PER_GB,
     _normalize_component_type,
@@ -76,6 +79,27 @@ def _device_capacity_gb(device_id: int) -> float | None:
     if cap_gib is not None:
         return min(total_gb, cap_gib)
     return total_gb
+
+
+def _estimate_component_resident_bytes(
+    size: tuple[int, int],
+    dtype,
+    *,
+    native_fp8: bool,
+) -> int:
+    """Estimate resident GPU weight bytes for one component.
+
+    Plain float components are loaded in dtype; on FP8-capable GPUs,
+    native 1-byte FP8 weights stay 1 byte while float weights/scales use
+    dtype.itemsize.
+    """
+    num_params, stored_bytes = size
+    if dtype is None:
+        return stored_bytes
+    fp8_params = getattr(size, "fp8_params", 0)
+    if fp8_params and native_fp8:
+        return fp8_params + (num_params - fp8_params) * dtype.itemsize
+    return num_params * dtype.itemsize
 
 
 def _uses_svdquant(nunchaku_config) -> bool:
@@ -1022,6 +1046,32 @@ class ServerArgsAutoTuner:
             self._all_resident = self._fits_all_components_resident() is True
         return self._all_resident
 
+    def _quantization_bounded_by_checkpoint_sizes(self, *, speed: bool) -> bool:
+        """Whether requested quantization stays bounded by unquantized header sizes.
+
+        Online quantization methods (e.g. ``--quantization fp8``) load standard
+        float checkpoints and shrink quantized DiT weights after loading, so in
+        ``auto`` mode the 2x unquantized-weight headroom check remains a strict
+        upper bound on resident GPU memory and safely covers transient load-time
+        quantization buffers. Pre-quantized/external formats and ``speed`` mode
+        (1x capacity check) stay on the per-model policy.
+        """
+        args = self.server_args
+        if args.quantization is None and not args.component_quantizations:
+            return True
+        if speed:
+            return False
+        if (
+            args.quantization is not None
+            and args.quantization not in ONLINE_QUANTIZATIONS
+        ):
+            return False
+        if args.component_quantizations and not all(
+            q in ONLINE_QUANTIZATIONS for q in args.component_quantizations.values()
+        ):
+            return False
+        return True
+
     def _fits_all_components_resident(self) -> bool | None:
         """Memory-rich tier: the least-free GPU holds every weight twice over in
         auto; in speed the smallest GPU can allocate, once, the weights main's
@@ -1040,12 +1090,11 @@ class ServerArgsAutoTuner:
             or current_platform.is_mps()
             or current_platform.device_shares_host_memory()
             or args.batching_max_size > 1
-            or args.quantization is not None
+            or not self._quantization_bounded_by_checkpoint_sizes(speed=speed)
             or args.transformer_weights_path is not None
             or _uses_svdquant(args.nunchaku_config)
             or args.component_paths
             or args.component_weights_paths
-            or args.component_quantizations
             or resolve_model_overlay(args.model_path) is not None
             # these split the DiT or load a subset of the components per rank
             or speed
@@ -1102,8 +1151,10 @@ class ServerArgsAutoTuner:
             if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
             else None
         )
+        has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())
+        native_fp8 = self._supports_native_fp8_weights() if has_fp8 else False
         weight_bytes = 0
-        for name, (num_params, stored_bytes) in sizes.items():
+        for name, size in sizes.items():
             if name in unloaded:
                 continue
             # an explicit flag already keeps it off the GPU in main's speed
@@ -1111,7 +1162,9 @@ class ServerArgsAutoTuner:
                 continue
             # loaded in the component's configured precision, else as stored
             dtype = fallback_dtype or resolve_component_precision(args, name)
-            nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
+            nbytes = _estimate_component_resident_bytes(
+                size, dtype, native_fp8=native_fp8
+            )
             # tensor parallelism shards the DiT's linear layers across the ranks
             if is_dit_component_name(name):
                 nbytes /= tp_size
@@ -1223,14 +1276,18 @@ class ServerArgsAutoTuner:
             else None
         )
 
+        has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())
+        native_fp8 = self._supports_native_fp8_weights() if has_fp8 else False
         per_component_gb: dict[str, float] = {}
-        for name, (num_params, stored_bytes) in sizes.items():
+        for name, size in sizes.items():
             if name in unloaded:
                 continue
             if args.explicit_residency_mode(name) not in (None, RESIDENT):
                 continue
             dtype = fallback_dtype or resolve_component_precision(args, name)
-            nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
+            nbytes = _estimate_component_resident_bytes(
+                size, dtype, native_fp8=native_fp8
+            )
             if is_dit_component_name(name):
                 nbytes /= tp_size
             elif layerwise_component_matches_any_selection(name, encoders):
@@ -1377,6 +1434,22 @@ class ServerArgsAutoTuner:
             or args.dit_layerwise_offload
             or args.is_dit_layerwise_offload_selected
         )
+
+    def _supports_native_fp8_weights(self) -> bool:
+        if current_platform.is_rocm():
+            return True
+        if not current_platform.is_cuda():
+            return False
+        device_ids = list(self._local_device_ids())
+        try:
+            if not device_ids:
+                return current_platform.has_device_capability(89)
+            return all(
+                current_platform.has_device_capability(89, device_id=device_id)
+                for device_id in device_ids
+            )
+        except Exception:
+            return False
 
     def _local_device_ids(self) -> range:
         args = self.server_args
