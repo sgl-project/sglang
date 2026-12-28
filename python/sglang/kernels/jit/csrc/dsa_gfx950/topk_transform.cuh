@@ -843,6 +843,11 @@ __global__ __launch_bounds__(BS) void k_scatter(
   }
 }
 
+// Persistent-rank form: blocks per row that spin at the row barrier, and the
+// headroom the residency check keeps over the slots they need.
+constexpr int PRANK_BLK = 16;
+constexpr int PRANK_MARGIN = 4;
+
 // PRANK liveness guard.
 inline bool prank_resident_ok(const void* fn, int blocks_per_row, int rows) {
   int dev = 0;
@@ -871,13 +876,15 @@ inline bool prank_resident_ok(const void* fn, int blocks_per_row, int rows) {
   if (per_cu <= 0) {
     return false;
   }
-  // Conservative on purpose. Only the last PBLK blocks of a row spin (the
-  // earlier G - PBLK increment the arrival counter and return, freeing their
-  // slots), so the barrier needs PBLK * rows co-resident, not G * rows. The
-  // 4x margin at PBLK=16, G=64 is what absorbs the occupancy figure being a
-  // whole-device theoretical maximum that ignores concurrently resident work.
+  // Conservative on purpose. Only the last PRANK_BLK blocks of a row spin (the
+  // earlier G - PRANK_BLK increment the arrival counter and return, freeing
+  // their slots), so the barrier needs PRANK_BLK * rows co-resident. The
+  // occupancy figure is a whole-device theoretical maximum that ignores
+  // concurrently resident work, so demand PRANK_MARGIN times that need, and
+  // the whole grid, against it. A shortfall hangs the row barrier.
   const long long slots = (long long)per_cu * (long long)s_cu[dev];
-  return (long long)blocks_per_row * (long long)rows <= slots;
+  return (long long)blocks_per_row * (long long)rows <= slots &&
+         (long long)PRANK_MARGIN * PRANK_BLK * (long long)rows <= slots;
 }
 }  // namespace dsa_gfx950::topk
 
@@ -990,17 +997,18 @@ struct TopKTransformKernel {
     // The persistent-rank tail finishes the exact rank behind a row barrier, so
     // its blocks must be co-resident.  When they would not be, the ordinary
     // kernel-boundary form is launched instead and the selector cannot hang.
-    if (use_pt_window &&
-        impl::prank_resident_ok(
-            reinterpret_cast<const void*>(impl::k_scatter<2, true, 16>), static_cast<int>(G), static_cast<int>(R))) {
-      hipLaunchKernelGGL((impl::k_scatter<2, true, 16>), SGL_DSA_SCATTER_ARGS);
+    if (use_pt_window && impl::prank_resident_ok(
+                             reinterpret_cast<const void*>(impl::k_scatter<2, true, impl::PRANK_BLK>),
+                             static_cast<int>(G),
+                             static_cast<int>(R))) {
+      hipLaunchKernelGGL((impl::k_scatter<2, true, impl::PRANK_BLK>), SGL_DSA_SCATTER_ARGS);
     } else if (use_pt_window) {
       hipLaunchKernelGGL((impl::k_scatter<2>), SGL_DSA_SCATTER_ARGS);
     } else if (impl::prank_resident_ok(
-                   reinterpret_cast<const void*>(impl::k_scatter<0, true, 16>),
+                   reinterpret_cast<const void*>(impl::k_scatter<0, true, impl::PRANK_BLK>),
                    static_cast<int>(G),
                    static_cast<int>(R))) {
-      hipLaunchKernelGGL((impl::k_scatter<0, true, 16>), SGL_DSA_SCATTER_ARGS);
+      hipLaunchKernelGGL((impl::k_scatter<0, true, impl::PRANK_BLK>), SGL_DSA_SCATTER_ARGS);
     } else {
       hipLaunchKernelGGL((impl::k_scatter<0>), SGL_DSA_SCATTER_ARGS);
     }

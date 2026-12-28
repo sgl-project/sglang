@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -544,11 +545,50 @@ def _fused_rope_cat_and_cache(
     )
 
 
+def _indexer_front_mla_rows(
+    attn: DeepseekV2AttentionMLA,
+    forward_batch: ForwardBatch,
+    k_nope: torch.Tensor,
+    latent_cache: torch.Tensor,
+    pack_q8_for_asm: bool,
+) -> Optional[Fp8DsMlaRows]:
+    """Offer unmodified KV rows only when DSA would write at the indexer's loc."""
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+    mode = forward_batch.forward_mode
+    indexer = attn.indexer
+    if not (
+        _use_aiter_gfx95
+        and isinstance(indexer, Indexer)
+        and indexer.fp4_index_k
+        and attn.save_kv_cache
+        and attn.rotary_emb is None
+        and attn.current_attention_backend == "dsa"
+        and not pack_q8_for_asm
+        and (mode.is_decode_or_idle() or mode.is_target_verify())
+    ):
+        return None
+    layer = (
+        attn.attn_mqa_for_dcp_decode
+        if attn.is_dcp_mla_decode_phase(forward_batch)
+        else attn.attn_mqa
+    )
+    loc = KVWriteLoc.for_layer(forward_batch, layer)
+    if loc.loc is not forward_batch.out_cache_loc or (
+        loc.full_loc is not None and loc.full_loc is not loc.loc
+    ):
+        return None
+    return Fp8DsMlaRows(k_nope=k_nope, k_rope=latent_cache[..., attn.kv_lora_rank :])
+
+
 def _dcp_fused_kv_write_matches_pool() -> bool:
     """Whether the fused kernel's KV write is the pool's own: fp8 DSA rows."""
     pool = get_token_to_kv_pool()
     return (
-        pool.use_dsa and pool.supports_external_mla_kv_write and pool.dtype == fp8_dtype
+        pool.use_dsa
+        and pool.supports_external_mla_kv_write
+        and not (pool.write_loc_is_dcp_resolved or pool.dcp_replicated)
+        and pool.dtype == fp8_dtype
     )
 
 
@@ -723,7 +763,11 @@ class DeepseekMLARocmForwardMixin:
 
     save_kv_cache: bool = True
 
-    def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
+    def _pack_q8_for_asm(
+        self: DeepseekV2AttentionMLA, q_replicate_active: bool, query: torch.Tensor
+    ) -> bool:
+        if not q_replicate_active or is_in_tc_piecewise_cuda_graph():
+            return False
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
             ASM_KV_LORA_RANK,
             ASM_MAX_ROWS,
@@ -732,7 +776,7 @@ class DeepseekMLARocmForwardMixin:
             asm_sparse_mla_dcp_available,
         )
 
-        if q_nope.shape[0] > ASM_MAX_ROWS:
+        if query.shape[0] > ASM_MAX_ROWS:
             return False
         eligible = getattr(self, "_dcp_asm_mla_ok", None)
         if eligible is None:
@@ -771,23 +815,30 @@ class DeepseekMLARocmForwardMixin:
         q_replicate_active = (
             self.is_dcp_q_replicate_phase(forward_batch) and self._dcp_q_replicated()
         )
+        pack_q8_for_asm = False
         q_lora = None
         topk_indices = None
+        mla_rows = None
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
         if self.q_lora_rank is not None and pre is not None:
             q = pre["q"].view(-1, self.num_local_heads, self.qk_head_dim)
+            pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
             latent_cache = pre["latent"]
             k_nope = pre["k_nope"].unsqueeze(1)
             q_lora = pre["q_lora"]
             if self.should_run_indexer(prev_topk_indices):
+                mla_rows = _indexer_front_mla_rows(
+                    self, forward_batch, pre["k_nope"], latent_cache, pack_q8_for_asm
+                )
                 topk_indices = self.indexer(
                     x=hidden_states,
                     q_lora=q_lora,
                     positions=positions,
                     forward_batch=forward_batch,
                     layer_id=self.layer_id,
+                    **({} if mla_rows is None else {"mla_rows": mla_rows}),
                 )
             else:
                 topk_indices = maybe_capture_indexer_topk(
@@ -891,18 +942,23 @@ class DeepseekMLARocmForwardMixin:
                 and q_lora is not None
                 and not q_replicate_active
             ):
+                k_nope_2d = k_nope
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = k_nope.unsqueeze(1)
                     q = self.q_b_proj_forward(q)
                 if self.should_run_indexer(prev_topk_indices):
+                    mla_rows = _indexer_front_mla_rows(
+                        self, forward_batch, k_nope_2d, latent_cache, pack_q8_for_asm
+                    )
                     topk_indices = self.indexer(
                         x=hidden_states,
                         q_lora=q_lora,
                         positions=positions,
                         forward_batch=forward_batch,
                         layer_id=self.layer_id,
+                        **({} if mla_rows is None else {"mla_rows": mla_rows}),
                     )
                 else:
                     # skip_topk reuses prev layer's indices; mirror into this
@@ -912,6 +968,7 @@ class DeepseekMLARocmForwardMixin:
                     )
                 current_stream.wait_stream(self.alt_stream)
             else:
+                k_nope_2d = k_nope
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
                     q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
@@ -921,15 +978,24 @@ class DeepseekMLARocmForwardMixin:
                     )
                 else:
                     q = self.q_b_proj_forward(q)
+                pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
 
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
+                        mla_rows = _indexer_front_mla_rows(
+                            self,
+                            forward_batch,
+                            k_nope_2d,
+                            latent_cache,
+                            pack_q8_for_asm,
+                        )
                         topk_indices = self.indexer(
                             x=hidden_states,
                             q_lora=q_lora,
                             positions=positions,
                             forward_batch=forward_batch,
                             layer_id=self.layer_id,
+                            **({} if mla_rows is None else {"mla_rows": mla_rows}),
                         )
                     else:
                         topk_indices = maybe_capture_indexer_topk(
@@ -946,6 +1012,7 @@ class DeepseekMLARocmForwardMixin:
                 q = self.q_proj(hidden_states)[0].view(
                     -1, self.num_local_heads, self.qk_head_dim
                 )
+            pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = latent_cache[..., : self.kv_lora_rank]
             k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
@@ -963,11 +1030,6 @@ class DeepseekMLARocmForwardMixin:
             and _can_fuse_bmm_rope_cat_and_cache(self)
         )
 
-        pack_q8_for_asm = (
-            q_replicate_active
-            and not is_in_tc_piecewise_cuda_graph()
-            and self._dcp_asm_mla_eligible(q_nope)
-        )
         if pre_qn is not None:
             # the plugin's q_nope @ w_kc, already token-major
             q_nope_out = pre_qn
@@ -1098,6 +1160,7 @@ class DeepseekMLARocmForwardMixin:
             llama_4_scaling,
             q_nope if fuse_bmm_rope_cache else None,
             pack_q8_for_asm,
+            mla_rows,
         )
 
     def _applies_rope_in_prepare(
@@ -1150,8 +1213,9 @@ class DeepseekMLARocmForwardMixin:
         llama_4_scaling,
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ):
-        save_kv_cache = self.save_kv_cache
+        save_kv_cache = self.save_kv_cache and (mla_rows is None or not mla_rows.stored)
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
