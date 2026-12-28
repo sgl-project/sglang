@@ -76,7 +76,10 @@ def fit_sts_temperatures(
         observed = observed_mask[:, position]
         if not observed.any():
             raise ValueError(
-                f"No observed acceptance labels at draft position {position}."
+                f"None of the {num_samples} samples verified draft position "
+                f"{position}. Collect with full verify windows: "
+                "SGLANG_RAGGED_VERIFY_MODE=static or cap-accept, or compact "
+                "without an SPS table."
             )
         position_target = prefix_mask[observed, position]
 
@@ -219,7 +222,11 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(
         description="Fit DSpark Sequential Temperature Scaling (STS) calibration "
-        "temperatures from collected confidence shards."
+        "temperatures from the confidence shards that a server writes to "
+        "SGLANG_DSPARK_STS_COLLECT_PATH. Collect with full verify windows "
+        "(SGLANG_RAGGED_VERIFY_MODE=static or cap-accept, or compact without an "
+        "SPS table): a compact window cut by the budget leaves few labels for "
+        "the last draft positions. Under DP attention only DP rank 0 writes shards."
     )
     parser.add_argument(
         "--data-glob",

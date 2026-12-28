@@ -59,6 +59,37 @@ class TestFitStsTemperatures(CustomTestCase):
         self.assertEqual(result.num_samples, 2)
         self.assertLess(result.ece_after[1], 1e-6)
 
+    def test_fit_recovers_scale_from_capped_windows(self):
+        """Compact verify checks only the first drafts of a row; counting the
+        rest as rejections inflates the fitted temperatures."""
+        torch.manual_seed(0)
+        num_samples, gamma, scale = 60000, 4, 2.5
+        base_logit = torch.tensor([2.0, 1.2, 0.8, 0.4])
+        true_logit = base_logit[None, :] + torch.randn(num_samples, gamma) * 0.5
+        accept = torch.rand(num_samples, gamma) < torch.sigmoid(true_logit)
+        caps = torch.randint(1, gamma + 1, (num_samples, 1))
+        num_correct = torch.minimum(
+            accept.cumprod(dim=1).sum(dim=1, keepdim=True), caps
+        )
+        positions = torch.arange(gamma)[None, :]
+        shard = {
+            "logits": true_logit * scale,
+            "prefix_mask": (positions < num_correct).float(),
+        }
+
+        def fit_shard(shard):
+            with TemporaryDirectory() as directory:
+                path = Path(directory)
+                torch.save(shard, path / "samples.pt")
+                output = path / "calibration.json"
+                fit(data_glob=str(path / "*.pt"), out=output)
+                return DSparkStsCalibration.from_json(output.read_text()).temperatures
+
+        for temperature in fit_shard({**shard, "observed_mask": positions < caps}):
+            self.assertGreater(temperature, scale / 1.5)
+            self.assertLess(temperature, scale * 1.5)
+        self.assertGreater(fit_shard(shard)[-1], scale * 1.5)
+
     def test_recovers_scale_and_reduces_ece(self):
         torch.manual_seed(0)
         num_samples, gamma, scale = 60000, 4, 2.5
@@ -86,8 +117,7 @@ class TestFitStsTemperatures(CustomTestCase):
 
 
 class TestCollectSts(CustomTestCase):
-    def test_records_actual_sampled_prefix_and_verify_window(self):
-        """Sampled acceptance may disagree with argmax, and compact verify can stop early."""
+    def _collect(self, *, compact, num_correct_drafts, cap_trim_lens):
         with (
             TemporaryDirectory() as directory,
             patch.object(
@@ -102,8 +132,8 @@ class TestCollectSts(CustomTestCase):
                 observer = DsparkStepObservers(
                     planner=SimpleNamespace(
                         carries_confidence=True,
-                        is_compact_mode=True,
-                        mode_value="compact",
+                        is_compact_mode=compact,
+                        mode_value="compact" if compact else "cap-accept",
                     ),
                     gamma=2,
                     verify_num_draft_tokens=3,
@@ -111,8 +141,7 @@ class TestCollectSts(CustomTestCase):
                     device=torch.device("cpu"),
                     simulate_acc_len=-1,
                 )
-            # Argmax would reject both rows at the first draft, but sampling
-            # accepted the first draft of row 0 before reaching its verify cap.
+            # Argmax rejects both rows at the first draft.
             verify_ids = torch.tensor([[0, 1, 1], [0, 1, 1]])
             observer.observe_verify_step(
                 forward_ct=0,
@@ -129,8 +158,8 @@ class TestCollectSts(CustomTestCase):
                 draft_block=None,
                 sampling_info=None,
                 facts=None,
-                num_correct_drafts=torch.tensor([1, 0]),
-                cap_trim_lens=torch.tensor([1, 0]),
+                num_correct_drafts=torch.tensor(num_correct_drafts),
+                cap_trim_lens=torch.tensor(cap_trim_lens),
                 bonus_tokens=torch.tensor([0, 0]),
                 accept_lens=torch.tensor([2, 1]),
                 verify_token_budget=None,
@@ -138,14 +167,29 @@ class TestCollectSts(CustomTestCase):
                 verify_tier_num_tokens=6,
                 dp_tier_num_tokens=None,
             )
-            shard = torch.load(f"{path}.0.pt", weights_only=True)
+            return torch.load(f"{path}.0.pt", weights_only=True)
 
+    def test_records_actual_sampled_prefix_and_verify_window(self):
+        """Sampled acceptance may disagree with argmax, and compact verify can stop early."""
+        shard = self._collect(
+            compact=True, num_correct_drafts=[1, 0], cap_trim_lens=[0, 0]
+        )
         torch.testing.assert_close(
             shard["prefix_mask"], torch.tensor([[1.0, 0.0], [0.0, 0.0]])
         )
         torch.testing.assert_close(
             shard["observed_mask"], torch.tensor([[True, False], [True, True]])
         )
+
+    def test_cap_accept_labels_the_drafts_past_its_cap(self):
+        """Cap-accept checks both drafts of row 0 and then cuts the accepted count."""
+        shard = self._collect(
+            compact=False, num_correct_drafts=[1, 0], cap_trim_lens=[1, 0]
+        )
+        torch.testing.assert_close(
+            shard["prefix_mask"], torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+        )
+        self.assertTrue(shard["observed_mask"].all())
 
 
 if __name__ == "__main__":

@@ -848,8 +848,14 @@ class DsparkStepObservers:
         planner = self._planner
         self._maybe_record_sts_collect(
             confidence_raw=confidence_raw,
-            num_correct_drafts=num_correct_drafts,
-            verify_lens=layout.verify_lens if layout is not None else None,
+            # Cap-accept checks every draft and only then cuts the count, so the
+            # uncut count labels all of them; compact never checks past the window.
+            num_correct_drafts=num_correct_drafts + cap_trim_lens,
+            verify_lens=(
+                layout.verify_lens
+                if planner.is_compact_mode and layout is not None
+                else None
+            ),
         )
         self._confidence_probe.maybe_observe(
             carries_confidence=planner.carries_confidence,
