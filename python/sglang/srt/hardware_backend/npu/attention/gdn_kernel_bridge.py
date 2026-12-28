@@ -14,7 +14,6 @@ through here.
 from typing import Optional, Tuple
 
 import torch
-
 from sgl_kernel_npu.operators.mamba import causal_conv1d_fn as _causal_conv1d_fn_npu
 from sgl_kernel_npu.operators.mamba import (
     causal_conv1d_update as _causal_conv1d_update_npu,
