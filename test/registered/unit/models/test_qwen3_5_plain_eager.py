@@ -7,7 +7,6 @@ import pytest
 import torch
 
 from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
-from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -81,13 +80,12 @@ def _runtime():
             enable_layernorm_sp=False,
             pp_group=_DummyPPGroup(),
         ),
-        envs.SGLANG_DISABLE_PLAIN_EAGER_LAYERS.override(False),
     ):
         yield
 
 
 def test_qwen3_5_plain_eager_eligibility_and_dynamic_fallbacks():
-    """Plain-eager EXTEND activates for dense Qwen3.5 and dynamically falls back on env, hooks, patched layers, or subclassed norms."""
+    """Plain-eager EXTEND activates for dense Qwen3.5 and dynamically falls back on missing forward_mode, layer/norm hooks, patched layers, or subclassed norms."""
     model = Qwen3_5ForCausalLM(_tiny_qwen3_5_config()).to(
         device="cuda", dtype=torch.bfloat16
     )
@@ -96,19 +94,21 @@ def test_qwen3_5_plain_eager_eligibility_and_dynamic_fallbacks():
 
     assert model._uses_plain_eager_layers(fb_extend, None) is True
     assert model._uses_plain_eager_layers(fb_decode, None) is False
+    assert model._uses_plain_eager_layers(SimpleNamespace(), None) is False
 
-    # Dynamic env toggle must take effect even after _plain_eager_layers is cached.
-    with envs.SGLANG_DISABLE_PLAIN_EAGER_LAYERS.override(True):
-        assert model._uses_plain_eager_layers(fb_extend, None) is False
-    assert model._uses_plain_eager_layers(fb_extend, None) is True
-
-    # Forward hook on any decoder layer must disable plain-eager dynamically.
-    handle = model.layers[0].register_forward_hook(lambda _m, _inp, out: out)
-    try:
-        assert model._uses_plain_eager_layers(fb_extend, None) is False
-    finally:
-        handle.remove()
-    assert model._uses_plain_eager_layers(fb_extend, None) is True
+    # Forward hooks on any decoder layer or its norms (or final norm) must disable plain-eager dynamically.
+    for target in (
+        model.layers[0],
+        model.layers[0].input_layernorm,
+        model.layers[0].post_attention_layernorm,
+        model.norm,
+    ):
+        handle = target.register_forward_hook(lambda _m, _inp, out: out)
+        try:
+            assert model._uses_plain_eager_layers(fb_extend, None) is False
+        finally:
+            handle.remove()
+        assert model._uses_plain_eager_layers(fb_extend, None) is True
 
     # Instance-patched layer.forward must disable plain-eager dynamically.
     orig_fwd = model.layers[0].forward
