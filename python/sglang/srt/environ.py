@@ -2661,6 +2661,14 @@ class Envs:
     # The k-pool top-k also writes the padded no-RoPE sparse MLA page table and
     # its lengths (needs SGLANG_OPT_DSA_NOPE_PT_FUSED).
     SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE = EnvBool(False)
+    # Captured k-pool verify / draft extend: score a request's draft rows in
+    # one pass over its index K (all rows in one Q block, bit-identical to
+    # DeepGEMM's paged MQA logits); DeepGEMM's next_n layout when the shape is
+    # outside the kernel.
+    SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS = EnvBool(False)
+    # With it, a single request takes the B = 1 kernel: one CTA per SM, tiles
+    # from a device counter (bit-identical).
+    SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES = EnvBool(False)
 
     # ===================================================================
     # Muse Spark

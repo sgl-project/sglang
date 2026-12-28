@@ -612,6 +612,18 @@ for _op in (
 ):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_SM89_PLUS, module="dsa.head_gate")
 del _op
+# DeepGEMM's FP8 paged MQA logits read once per request (tcgen05; DeepGEMM's sm100 kernel core).
+for _op in (
+    "attention.paged_mqa_logits_one_pass",
+    "attention.paged_mqa_logits_one_pass_b1",
+):
+    register_op(
+        _op,
+        KernelBackend.JIT,
+        spec.CUDA_SM100_OR_SM103,
+        module="dsa.paged_mqa_logits_one_pass",
+    )
+del _op
 register_op(
     "attention.indexer_fp4_front_prenorm",
     KernelBackend.TRITON,

@@ -144,6 +144,22 @@ def get_mathdx_include_paths() -> List[str]:
     return [str(p) for p in candidates]
 
 
+@register_dependency("deep_gemm")
+def get_deep_gemm_include_paths() -> List[str]:
+    """DeepGEMM's headers (with the CUTLASS / CuTe it ships), for kernels derived from
+    DeepGEMM's own that must reduce exactly as it does."""
+    deep_gemm_root = _find_package_root("deep_gemm")
+    if deep_gemm_root is None:
+        raise RuntimeError(
+            "Cannot find the deep_gemm package. Install sgl-deep-gemm to get the"
+            " required headers for JIT compilation."
+        )
+    include = deep_gemm_root / "include"
+    if not (include / "deep_gemm").is_dir():
+        raise RuntimeError(f"DeepGEMM headers not found under {include}.")
+    return [str(include)]
+
+
 @register_dependency("cutlass")
 def get_cutlass_include_paths() -> List[str]:
     include_paths: List[str] = []
