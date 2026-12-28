@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
@@ -764,13 +765,18 @@ def scaled_mm_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_SCALE_A: tl.constexpr,
     BLOCK_SIZE_SCALE_B: tl.constexpr,
+    M_FIRST: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
 
-    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-
-    pid_m = pid // num_pid_n
-    pid_n = pid % num_pid_n
+    if M_FIRST:
+        num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+        pid_m = pid % num_pid_m
+        pid_n = pid // num_pid_m
+    else:
+        num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+        pid_m = pid // num_pid_n
+        pid_n = pid % num_pid_n
 
     accumulator_dtype = ACCUMULATOR_DTYPE
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=accumulator_dtype)
@@ -931,6 +937,23 @@ def triton_scaled_mm(
     if num_stages is not None:
         launch_kwargs["num_stages"] = num_stages
 
+    # For short, wide projections on SM120, keep neighboring programs on
+    # the same weight tile instead of streaming the full matrix per M tile.
+    m_first = False
+    if (
+        not use_heuristic
+        and block_size_m <= 64
+        and block_size_m < M <= 4 * block_size_m
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.stride(0) == 1
+    ):
+        arch = current_arch()
+        m_first = (
+            arch.is_sm(12, 0)
+            and weight.numel() > arch.l2_cache_bytes
+            and N >= block_size_n * arch.num_sms
+        )
+
     # A = input, B = weight, C = result
     # A = M x K, B = K x N, C = M x N
     scaled_mm_kernel[grid](
@@ -955,6 +978,7 @@ def triton_scaled_mm(
         BLOCK_SIZE_K=block_size_k,
         BLOCK_SIZE_SCALE_A=block_size_sa,
         BLOCK_SIZE_SCALE_B=block_size_sb,
+        M_FIRST=m_first,
         **launch_kwargs,
     )
 
