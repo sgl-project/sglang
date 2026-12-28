@@ -183,7 +183,7 @@ def _model(**entries):
 def _megakernel(**entries):
     """SGLang's side of a draft offering these entries."""
     return EagleMegakernel(
-        draft_worker=SimpleNamespace(
+        worker=SimpleNamespace(
             cuda_graph_runner=None,
             draft_runner=SimpleNamespace(
                 model=_model(**entries),
@@ -213,7 +213,7 @@ def _init(
     target runs GDN and trtllm_mha under a hybrid backend and its draft trtllm_mha."""
     if draft_backend is None:
         draft_backend = _trtllm(KvPool())
-    draft_worker = SimpleNamespace(
+    worker = SimpleNamespace(
         topk=topk,
         target_worker=SimpleNamespace(
             model_runner=SimpleNamespace(
@@ -239,7 +239,7 @@ def _init(
         patch.object(eagle_megakernel, "get_spec", return_value=spec),
         patch.object(eagle_megakernel, "get_parallel", return_value=parallel),
     ):
-        return eagle_megakernel.init_eagle_megakernel(draft_worker=draft_worker)
+        return eagle_megakernel.init_eagle_megakernel(worker=worker)
 
 
 def _ranks(other=None):
@@ -559,7 +559,7 @@ class TestEagleEntries(CustomTestCase):
     def test_always_present_dispatch_preserves_the_stock_path(self):
         stock_result = object()
         with patch.object(eagle_megakernel, "init_eagle_megakernel", return_value=None):
-            dispatch = eagle_megakernel.init_eagle_draft_runtime(draft_worker=object())
+            dispatch = eagle_megakernel.init_eagle_draft_runtime(worker=object())
         self.assertIs(dispatch, eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME)
         self.assertIs(
             dispatch.run_draft_loop(
@@ -711,21 +711,23 @@ class TestEagleEntries(CustomTestCase):
         and its init reads both of the draft's attention backends:
         init_attention_backends sets it once both exist."""
         order = MagicMock()
-        worker = eagle_worker_v2.EagleDraftWorker.__new__(
-            eagle_worker_v2.EagleDraftWorker
-        )
+        worker = eagle_worker_v2.EAGLEWorkerV2.__new__(eagle_worker_v2.EAGLEWorkerV2)
         worker.__dict__.update(
-            draft_owns_attention=False,
-            draft_worker=order.draft_worker,
+            topk=1,
+            _target_worker=SimpleNamespace(model_runner=SimpleNamespace(model=None)),
+            draft_runner=order.draft_runner,
             init_attention_backend=order.init_attention_backend,
-            parallel_layout=None,
+            draft_parallel_layout=None,
         )
         # The parallel and MoE contexts read process groups and runtime flags this
         # CPU test lacks.
         with (
-            patch.object(eagle_worker_v2, "draft_tp_context", contextlib.nullcontext),
-            patch.object(eagle_worker_v2, "draft_pp_context", contextlib.nullcontext),
-            patch.object(eagle_worker_v2, "draft_model_scope", contextlib.nullcontext),
+            envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.override(False),
+            patch.object(
+                eagle_worker_v2,
+                "draft_scope",
+                lambda *_args, **_kwargs: contextlib.nullcontext(),
+            ),
             patch.object(
                 eagle_megakernel, "init_eagle_megakernel", order.init_eagle_megakernel
             ),
@@ -734,9 +736,9 @@ class TestEagleEntries(CustomTestCase):
         self.assertEqual(
             order.mock_calls,
             [
-                call.draft_worker.init_attention_backends(),
+                call.draft_runner.init_attention_backends(),
                 call.init_attention_backend(),
-                call.init_eagle_megakernel(draft_worker=worker),
+                call.init_eagle_megakernel(worker=worker),
             ],
         )
         self.assertIs(worker.draft_runtime, order.init_eagle_megakernel.return_value)
@@ -984,7 +986,7 @@ class TestDraftOutputWidth(CustomTestCase):
                 mk = _megakernel(draft_extend=extend)
                 mk._draft_config.spec_hidden_size = width
                 hidden = torch.zeros((2, 4), dtype=dtype)
-                mk._draft_worker.cuda_graph_runner = SimpleNamespace(
+                mk._worker.cuda_graph_runner = SimpleNamespace(
                     buffers=SimpleNamespace(
                         topk_index=torch.zeros((2, 1), dtype=torch.int64),
                         topk_p=torch.ones((2, 1)),

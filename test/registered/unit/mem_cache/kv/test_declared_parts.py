@@ -443,9 +443,8 @@ class TestDeclaredParts(CustomTestCase):
                         for depth in range(2)
                     ]
                     worker = object.__new__(MultiLayerEagleWorkerV2)
-                    worker._draft_worker = SimpleNamespace(
-                        draft_runner_list=runners, draft_extend_num_front_tokens=front
-                    )
+                    worker.draft_runner_list = runners
+                    worker.draft_extend_num_front_tokens = front
                     reaches = worker.draft_window_reaches
                     self.assertEqual(reaches, {"draft_swa": draft_window + front})
                     storage.bind_window_retention(16, reaches)
@@ -573,7 +572,7 @@ class TestDeclaredParts(CustomTestCase):
                 KVCacheConfigurator, "_unified_pre_alloc_rows", return_value=0
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.get_req_to_token_row_width",
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator.get_req_to_token_row_width",
                 side_effect=lambda context_len: context_len,
             ),
             patch.object(
