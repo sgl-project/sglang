@@ -292,6 +292,39 @@ class TestTopkV2PagedKernel(CustomTestCase):
         self.assertEqual(out.shape, (2, 4))
         self.assertEqual(args[4:], (64, metadata.topk_v2_plan))
 
+    def test_batch_invariant_mode_keeps_the_stock_kernel(self):
+        """Its result is ordered by the raw indices, which a given kernel lacks."""
+        metadata = SimpleNamespace(
+            real_page_table=torch.zeros((1, 1), dtype=torch.int32),
+            topk_v2_plan=torch.zeros(2, dtype=torch.int32),
+            page_size=64,
+        )
+
+        def stock(scores, lens, table, out, page_size, plan, *, out_raw_indices, **_):
+            out_raw_indices.copy_(torch.tensor([[7, 2, 5, -1]]))
+            out.copy_(torch.tensor([[107, 102, 105, -1]]))
+
+        kernel = MagicMock()
+        module = "sglang.srt.layers.attention.dsa.dsa_topk_backend"
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+            patch(f"{module}.is_batch_invariant_mode_enabled", return_value=True),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.topk.topk_transform_paged_v2", stock
+            ),
+        ):
+            out = DSATopKBackend.SGL_KERNEL.topk_transform(
+                logits=torch.zeros((1, 8)),
+                lengths=torch.tensor([8], dtype=torch.int32),
+                topk=4,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                attn_metadata=metadata,
+                paged_v2_kernel=kernel,
+            )
+        self.assertEqual(out.tolist(), [[102, 105, 107, -1]])
+        kernel.assert_not_called()
+
 
 def _indexer_metadata(num_reqs=3, rows_per_req=2):
     """A decode-verify batch: request r has KV length 10 * (r + 1), and its rows the

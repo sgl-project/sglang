@@ -3861,7 +3861,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 metadata=metadata,
                 topk_result=topk_result,
             )
-        return self._get_topk_paged(
+        return self.paged_topk(
             forward_batch=forward_batch,
             layer_id=layer_id,
             q_fp8=query,

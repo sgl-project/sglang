@@ -108,6 +108,37 @@ class TestBf16GemmRoute(CustomTestCase):
                 )
         self.assertEqual(set(_CASES.values()), set(Bf16GemmKind))
 
+    def test_an_sm107_table_entry_runs_the_split_k_ahead_of_the_warp_table(self):
+        launched = []
+        kernels = self._kernels(launched, 64) | {
+            "_use_sm107_splitk_tactics": True,
+            "_BF16_SM107_REGISTERED_CLUSTER_TACTICS": {(4, 64, 128): (64, 8, 4, 11)},
+        }
+        with ExitStack() as stack:
+            for name, value in kernels.items():
+                stack.enter_context(patch.object(unquant, name, value))
+            route = bf16_gemm_route(4, 64, 128, has_bias=True)
+            unquant._bf16_gemm_dispatch_impl(
+                torch.zeros(4, 128, dtype=torch.bfloat16),
+                torch.zeros(64, 128, dtype=torch.bfloat16),
+                torch.zeros(64, dtype=torch.bfloat16),
+            )
+        self.assertEqual(route.kind, Kind.SPLITK)
+        self.assertEqual(launched, [Kind.SPLITK])
+
+    def test_tgv_leaves_a_non_contiguous_x_to_cublas(self):
+        launched = []
+        with ExitStack() as stack:
+            for name, value in self._kernels(launched, 64).items():
+                stack.enter_context(patch.object(unquant, name, value))
+            out = unquant._bf16_gemm_dispatch_impl(
+                torch.ones(4, 192, dtype=torch.bfloat16)[:, ::2],
+                torch.ones(64, 96, dtype=torch.bfloat16),
+                None,
+            )
+        self.assertEqual(launched, [])
+        self.assertTrue(torch.all(out == 96))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5346,6 +5346,7 @@ class DeepseekSparseAttnBackend(
         sparse_mla = _megakernel_sparse_mla_decode()
         if (
             sparse_mla is not None
+            and attn_sink is None  # needs the kernel's LSE
             and self.attn_dcp_size == 1
             and sparse_mla_top_k_lens is None
             and envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is None

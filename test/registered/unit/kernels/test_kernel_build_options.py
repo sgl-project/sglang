@@ -3,7 +3,7 @@ with: the default build keeps its JIT module, the option adds one define."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 from sglang.kernels.ops.attention.dsv4 import topk as topk_module
 from sglang.kernels.ops.communication import sp_collective
@@ -51,11 +51,11 @@ class TestKernelBuildOptions(CustomTestCase):
 
 class TestSpCollectiveSetup(CustomTestCase):
     def test_precompile_builds_the_module_launches_use(self):
-        build = MagicMock()
-        with patch.object(sp_collective, "_jit_module", build):
+        built = []
+        with patch.object(sp_collective, "_jit_module", lambda *key: built.append(key)):
             sp_collective.precompile(4, wait_timeout_ns=20_000_000_000)
             sp_collective.precompile(2)
-        self.assertEqual(build.call_args_list, [call(4, 20_000_000_000), call(2, 0)])
+        self.assertEqual(built, [(4, 20_000_000_000), (2, 0)])
 
     def test_a_second_communicator_of_one_size_is_declined_without_assert(self):
         """Under python -O an assert-only check would let it replace the first,

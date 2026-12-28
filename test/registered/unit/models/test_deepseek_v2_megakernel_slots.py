@@ -146,9 +146,10 @@ class TestMoeSharedOutputFold(CustomTestCase):
             ),
         ):
             with self.subTest(name):
-                slot = MagicMock()
-                self._forward(moe, slot)
-                slot.assert_not_called()
+                offered = []
+                out = self._forward(moe, lambda *args: offered.append(args))
+                self.assertEqual(offered, [])
+                self.assertTrue(torch.equal(out, self._forward(moe, None)))
 
 
 if __name__ == "__main__":

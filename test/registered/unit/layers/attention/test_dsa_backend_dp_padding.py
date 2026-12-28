@@ -493,14 +493,28 @@ class TestMegakernelSparseMla(CustomTestCase):
     the output is restored to the physical batch; a declining or unoffered slot leaves
     FlashInfer's kernel."""
 
-    def _decode(self, sparse_mla, *, q=None, k_rope=None, fp8=False, save=False):
+    def _decode(
+        self,
+        sparse_mla,
+        *,
+        q=None,
+        k_rope=None,
+        fp8=False,
+        save=False,
+        attn_sink=None,
+    ):
         # 4 physical q rows under eager DP padding, 2 rows of metadata.
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
             page_table_1=torch.zeros((2, 12), dtype=torch.int32),
             max_seq_len_k=12,
         )
-        backend = _trtllm_backend(metadata, dsa_index_topk=2)
+        backend = _trtllm_backend(
+            metadata,
+            dsa_index_topk=2,
+            attn_dcp_rank=0,
+            get_device_int32_arange=torch.arange,
+        )
         if fp8:
             backend.kv_cache_dtype = torch.float8_e4m3fn
         layer = SimpleNamespace(
@@ -550,6 +564,7 @@ class TestMegakernelSparseMla(CustomTestCase):
                 save_kv_cache=save,
                 k_rope=k_rope,
                 topk_indices=torch.zeros((4, 2), dtype=torch.int32),
+                attn_sink=attn_sink,
             )
         return out, flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla
 
@@ -578,6 +593,21 @@ class TestMegakernelSparseMla(CustomTestCase):
             out, flashinfer_kernel = self._decode(unoffered)
         unoffered.assert_not_called()
         flashinfer_kernel.assert_called_once()
+
+    def test_a_layer_with_an_attention_sink_keeps_sglangs_kernel(self):
+        """The sink folds in with the kernel's LSE, which the slot does not return."""
+        slot = MagicMock(return_value=torch.ones((2, 1, 2, 2)))
+        module = "sglang.srt.layers.attention.dsa_backend"
+        with (
+            patch(
+                f"{module}.dcp_trtllm_sparse_attention",
+                return_value=(torch.full((2, 2, 2), 3.0), torch.zeros((2, 2))),
+            ),
+            patch(f"{module}.fold_attention_sink"),
+        ):
+            out, _ = self._decode(slot, attn_sink=torch.zeros(2))
+        slot.assert_not_called()
+        self.assertTrue(torch.all(out[:2] == 3) and torch.all(out[2:] == 0))
 
     def test_a_merged_fp8_query_needs_fp8_kv_only_when_it_saves_the_kv(self):
         """A megakernel's fused query write has stored the layer's KV rows itself
