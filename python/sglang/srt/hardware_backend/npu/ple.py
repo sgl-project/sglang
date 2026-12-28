@@ -135,10 +135,10 @@ def should_pack_ple_conv(batch, num_tokens: int, state_len: int) -> bool:
         return False
 
     num_reqs = batch.lengths.shape[0]
-    # tokens_per_seq is the largest number of new tokens in any one request.
-    # Without CPU lengths, it falls back to the batch total.
+    # Upstream sets tokens_per_seq to max(lengths), or the batch total
+    # if CPU lengths are unavailable.
     padded_rows = num_reqs * batch.tokens_per_seq
-    # Packing stores only the new tokens and each request's history.
+    # Packing adds space for state_len past tokens per request.
     packed_rows = num_tokens + num_reqs * state_len
     return (
         padded_rows >= _PACK_PLE_CONV_MIN_PADDED_ROWS and padded_rows > 2 * packed_rows
@@ -157,9 +157,7 @@ def packed_ple_conv(
 ) -> torch.Tensor:
     """Put each request's history before its tokens in a single [rows, channels] input.
 
-    conv_state is this layer's per-request cache of convolution history.
-    Its shape is [num_slots, channels, state_len]. For request i in the current
-    batch, batch.state_indices[i] tells us which cache slot to read and update.
+    The pool stores request i's history in conv_state[batch.state_indices[i]].
 
     Example with 9 history rows per request
         x      = [A0 A1 | B0]
@@ -168,7 +166,7 @@ def packed_ple_conv(
     Per request [num_reqs], in order A, B
         batch.lengths              = [2, 1]   # number of new tokens
         batch.query_start_loc[:-1] = [0, 2]   # first token row in x
-        batch.state_indices        = [7, 12]  # A uses slot 7, B uses slot 12
+        batch.state_indices        = [7, 12]  # A -> conv_state[7], B -> conv_state[12]
         history_starts             = [0, 11]  # first history row in packed
 
     Per token [num_tokens], in order A0, A1, B0
@@ -191,20 +189,29 @@ def packed_ple_conv(
     )
 
     packed = x.new_empty((num_tokens + num_reqs * state_len, channels))
+    # conv_state [num_slots, channels, state_len]
     history = conv_state.index_select(0, batch.state_indices).to(x.dtype)
-    # Copy A's history to packed[0:9] and B's to packed[11:20].
+    # [num_reqs, channels, state_len] -> [num_reqs * state_len, channels]
+    # Copy A's history to packed[0:9] and B's history to packed[11:20].
     packed.index_copy_(0, history_rows.flatten(), history.transpose(1, 2).flatten(0, 1))
-    # Each token ends its window, so A0, A1 and B0 go in rows 9, 10 and 20.
+    # Copy A's new tokens to packed[9:11] and B's new token to packed[20:21].
     packed.index_copy_(0, window_starts + state_len, x)
-    output = conv1d(packed.t().unsqueeze(0).contiguous(), weight.to(x.dtype), dilation)
+    # Conv1d input  [packed_rows, channels] -> [1, channels, packed_rows]
+    # Conv1d output [1, channels, packed_rows - state_len]
+    conv_output = conv1d(
+        packed.t().unsqueeze(0).contiguous(), weight.to(x.dtype), dilation
+    )
 
     def state_at(offsets: torch.Tensor) -> torch.Tensor:
-        # offsets [num_reqs] tells us how many new tokens to include per request.
-        # After A's two tokens, its history moves from rows 0..8 to rows 2..10.
-        rows = (history_rows + offsets[:, None]).flatten()
+        """Return each request's state after offsets[i] new tokens.
+
+        Use batch.lengths for the next step or track_offsets to cache a prefix.
+        """
+        state_rows = (history_rows + offsets[:, None]).flatten()
         return (
-            packed.index_select(0, rows)
+            packed.index_select(0, state_rows)
             .view(num_reqs, state_len, channels)
+            # [num_reqs, state_len, channels] -> [num_reqs, channels, state_len]
             .transpose(1, 2)
             .to(conv_state.dtype)
         )
@@ -213,5 +220,5 @@ def packed_ple_conv(
     if track is not None:
         track_indices, track_offsets = track
         conv_state[track_indices] = state_at(track_offsets)
-    # Here we keep outputs 0, 1 and 11. Windows 2..10 cross from A into B.
-    return F.silu(output[0].t().index_select(0, window_starts))
+    # With stride 1 and no padding, window_starts also gives the output indices.
+    return F.silu(conv_output[0].t().index_select(0, window_starts))
