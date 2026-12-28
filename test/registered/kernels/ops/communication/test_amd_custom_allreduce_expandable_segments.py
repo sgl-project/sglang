@@ -11,7 +11,6 @@ Usage:
 import multiprocessing as mp
 import socket
 import unittest
-from concurrent.futures import ProcessPoolExecutor
 
 import torch
 import torch.distributed as dist
@@ -111,11 +110,6 @@ def _run_workers(deterministic, numel=NUMEL, max_size=None):
         raise AssertionError(f"worker processes failed, exit codes by rank: {failed}")
 
 
-def _supports_expandable_segments() -> bool:
-    torch.cuda.memory._set_allocator_settings("expandable_segments:True")
-    return torch.cuda.memory._snapshot()["allocator_settings"]["expandable_segments"]
-
-
 @unittest.skipIf(
     not torch.cuda.is_available() or torch.cuda.device_count() < WORLD_SIZE,
     f"requires {WORLD_SIZE} GPUs",
@@ -124,12 +118,19 @@ class TestCustomAllreduceExpandableSegments(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        # Probe the shared PyTorch build without changing the parent allocator.
-        ctx = mp.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
-            enabled = pool.submit(_supports_expandable_segments).result()
-        if enabled is False:
-            raise unittest.SkipTest("PyTorch cannot enable expandable segments")
+        memory = torch.cuda.memory
+        previous = memory._snapshot()["allocator_settings"]
+        if previous["expandable_segments"]:
+            return
+
+        try:
+            memory._set_allocator_settings("expandable_segments:True")
+            if not memory._snapshot()["allocator_settings"]["expandable_segments"]:
+                raise unittest.SkipTest("PyTorch cannot enable expandable segments")
+        finally:
+            # The original config may omit expandable_segments, leaving it enabled.
+            memory._set_allocator_settings("expandable_segments:False")
+            memory._set_allocator_settings(previous["PYTORCH_CUDA_ALLOC_CONF"])
 
     def test_deterministic(self):
         _run_workers(deterministic=True)
