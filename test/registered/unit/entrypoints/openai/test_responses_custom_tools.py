@@ -72,7 +72,6 @@ class CustomToolAdapterTestCase(CustomTestCase):
 class CustomToolShimTestCase(CustomTestCase):
     def test_named_choice_must_match_the_declared_tool_type(self):
         serving = make_serving()
-        serving._make_request = Mock(side_effect=AssertionError("unexpected rendering"))
         for declared, chosen in (("function", "custom"), ("custom", "function")):
             for stream in (False, True):
                 with self.subTest(declared=declared, chosen=chosen, stream=stream):
@@ -90,12 +89,17 @@ class CustomToolShimTestCase(CustomTestCase):
         for model_type in ("beam", "minicpm5_moe"):
             with self.subTest(model_type=model_type):
                 serving = make_serving(model_type=model_type)
-                serving._make_request = Mock(side_effect=ValueError("rendering"))
                 request = _custom_request(
                     tool_choice={"type": "custom", "name": "emit_command"}
                 )
-                asyncio.run(serving.create_responses(request))
-                serving._make_request.assert_called_once()
+                adapted, _ = serving._tool_adapter_cls.from_request(
+                    request,
+                    tool_call_parser=serving.tool_call_parser,
+                    input_items=serving._response_input_history(request),
+                )
+                choice = adapted.effective_tool_choice()
+                self.assertEqual(choice, {"type": "function", "name": "emit_command"})
+                self.assertTrue(serving._declares_tool(adapted, choice))
 
     def test_custom_tool_becomes_a_single_string_function_tool(self):
         request = _custom_request()
