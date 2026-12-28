@@ -147,17 +147,18 @@ with multimodal inputs stay on the rank that admitted them.
 
 The flag requires `--disaggregation-mode decode`, a `prefill_complete` or
 `just_in_time` policy, Mooncake, DP attention with more than one DP rank,
-`--load-balance-method total_requests` or `total_tokens`, and no elastic EP.
-Other configurations fail validation. It only changes the decode server.
+`--load-balance-method total_requests` or `total_tokens`, no decode radix cache,
+and no elastic EP. Other configurations fail validation. It only changes the
+decode server.
 
 A rank's cap is its per-rank share of `--max-running-requests`. Keep that share
 at or below the largest decode CUDA graph batch size: placement fills ranks up
 to their cap, and a rank past the captured sizes runs uncaptured.
 
 A router's choice of decode DP rank only picks the rank that registers the
-request; the request runs on the rank chosen at readiness. A deferred policy
-already rules out the decode radix cache, so a KV-aware router loses no decode
-cache hits, but a router that tracks decode load per DP rank sees requests move.
+request; the request runs on the rank chosen at readiness. The flag rules out
+the decode radix cache, so a KV-aware router loses no decode cache hits, but a
+router that tracks decode load per DP rank sees requests move.
 
 ## Profiling in PD Disaggregation Mode
 

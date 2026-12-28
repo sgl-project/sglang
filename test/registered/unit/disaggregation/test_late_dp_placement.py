@@ -38,6 +38,7 @@ from sglang.srt.managers.load_snapshot import (
 )
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.observability.req_time_stats import DPControllerReqTimeStats
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -120,16 +121,19 @@ class TestLatePlacementBroker(CustomTestCase):
         self.assertEqual(ranks, [1, 1, 2, 0])
 
     def test_placed_request_reaches_the_wire_marked_and_unrouted(self):
-        """The controller sent the request once and holds it with its unwrapped
+        """The controller sent the request once and holds it with its decoded
         time stats; the placed copy must encode, skip the router's rank and reuse
         the home rank's resolved prefill DP rank."""
         broker = LatePlacementBroker(2)
         req = _gen_req()
-        req.time_stats = {"dispatched": 1.0}  # what dispatching_with_trace leaves
+        # What dispatching_with_trace leaves.
+        req.time_stats = DPControllerReqTimeStats.new_from_obj(None)
         broker.remember(req)
         with patch.object(io_struct, "_USE_PICKLE_IPC", False):
             (action,) = broker.on_placement_msg(_ready("r1", prefill_dp_rank=3), [0, 1])
             sent = io_struct.msgpack_decode(io_struct.msgpack_encode(action.obj))
+            stats = io_struct.decode_time_stats(sent.time_stats)
+        self.assertIsInstance(stats, DPControllerReqTimeStats)
         self.assertTrue(sent.decode_late_placed)
         self.assertIsNone(sent.routed_dp_rank)
         self.assertEqual(sent.disagg_prefill_dp_rank, 3)
@@ -581,6 +585,8 @@ class TestDeploymentGate(CustomTestCase):
         self._validate()
         for override in (
             dict(disaggregation_decode_allocation_policy="early"),
+            dict(disaggregation_decode_allocation_policy="prefill_start"),
+            dict(disaggregation_decode_enable_radix_cache=True),
             dict(disaggregation_transfer_backend="nixl"),
             dict(attn_dp_size=1),
             dict(load_balance_method="auto"),

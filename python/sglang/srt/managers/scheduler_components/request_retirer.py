@@ -136,7 +136,7 @@ class RequestRetirer:
     def hand_off(self, req: Req) -> None:
         """Drop a request another DP rank takes over before it holds any KV here
         (PD decode late DP placement); it is neither finished nor streamed."""
-        assert not req.kv.holds_kv and not req.kv.holds_mamba, req.rid
+        assert not holds_kv_resources(req), req.rid
         _leave_owner_list(req)
         record_exit(req, "hand_off")
         # The rank that takes it over sends its final output; none is owed here.

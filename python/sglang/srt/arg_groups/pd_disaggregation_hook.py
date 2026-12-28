@@ -331,13 +331,16 @@ def _validate_decode_late_dp_placement(server_args: ServerArgs) -> None:
     missing = []
     if cfg.disaggregation_mode != "decode":
         missing.append("--disaggregation-mode decode")
-    if (
-        cfg.disaggregation_decode_allocation_policy
-        not in DEFERRED_DECODE_ALLOCATION_POLICIES
+    if cfg.disaggregation_decode_allocation_policy not in (
+        "just_in_time",
+        "prefill_complete",
     ):
         missing.append(
             "--disaggregation-decode-allocation-policy just_in_time or prefill_complete"
         )
+    # Placement goes by load, not by the prefix a decode rank has cached.
+    if cfg.disaggregation_decode_enable_radix_cache:
+        missing.append("no --disaggregation-decode-enable-radix-cache")
     if cfg.disaggregation_transfer_backend != "mooncake":
         missing.append("--disaggregation-transfer-backend mooncake")
     if not attn_dp_enabled_of(cfg) or num_dp_ranks_of(cfg) <= 1:

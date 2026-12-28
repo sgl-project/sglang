@@ -39,10 +39,9 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     AbortReq,
     DecodePlacementReq,
-    PickleWrapper,
     TokenizedGenerateReqInput,
+    encode_time_stats,
     sock_send,
-    wrap_as_pickle,
 )
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import get_zmq_socket
@@ -443,8 +442,7 @@ class LatePlacementBroker:
         req.routed_dp_rank = None
         if pending.prefill_dp_rank is not None:
             req.disagg_prefill_dp_rank = pending.prefill_dp_rank
-        if req.time_stats is not None and not isinstance(req.time_stats, PickleWrapper):
-            req.time_stats = wrap_as_pickle(req.time_stats)
+        req.time_stats = encode_time_stats(req.time_stats)
         pending.held = False
         pending.placed_rank = rank
         self._unplaced.discard(rid)
