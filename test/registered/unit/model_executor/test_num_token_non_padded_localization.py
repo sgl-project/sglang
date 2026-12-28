@@ -17,11 +17,8 @@ peer rank's rows, which collapsed gsm8k accuracy under DP attention with
 second table locks that MoE input x layout x CP decision.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
-
 import unittest
+import weakref
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -29,7 +26,9 @@ from unittest.mock import Mock, patch
 import torch
 
 import sglang.srt.models.deepseek_v4_replay_tail as replay_tail
+from sglang.srt.eplb import expert_distribution
 from sglang.srt.layers.moe import utils as moe_utils
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     compute_local_num_token_non_padded,
@@ -45,9 +44,17 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.row_bucket_graph_runner import (
     RowBucketGraphRunner,
 )
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_flags,
+    get_parallel,
+    get_resources,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @contextmanager
@@ -582,6 +589,113 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
                 )
                 backend.exit_late_layer_tail.assert_called_once_with(None, batch)
                 self.assertIs(batch.global_num_token_non_padded, original_global)
+
+
+class TestTailExpertCounts(CustomTestCase):
+    def setUp(self):
+        self.enterContext(
+            get_context().override_server_args(
+                device="cpu",
+                chunked_prefill_size=4,
+                moe_a2a_backend="megamoe",
+                expert_distribution_recorder_mode="stat",
+                expert_distribution_recorder_buffer_size=2,
+                cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
+            )
+        )
+        self.enterContext(
+            get_flags().moe.override(a2a_backend=moe_utils.MoeA2ABackend.MEGAMOE)
+        )
+        self.enterContext(
+            patch.object(expert_distribution, "get_device", return_value="cpu")
+        )
+
+    def _recorder(self):
+        metadata = SimpleNamespace(
+            num_layers=2,
+            num_physical_experts=2,
+            physical_to_logical_map=torch.tensor([[0, 1], [0, 1]]),
+        )
+        recorder = expert_distribution.ExpertDistributionRecorder.init_new(metadata, 0)
+        self.enterContext(
+            get_resources().override(expert_distribution_recorder=recorder)
+        )
+        return recorder
+
+    def test_recorded_tail_counts_only_live_replays(self):
+        """Warmups and cached graphs must never charge the wrong pass or recorder."""
+        batch, tail = TestDecoderReplayTailMoeBound._batch_and_tail(False, 3, 3, False)
+        decoder = replay_tail.DecoderReplayTail(
+            model=torch.nn.Module(), layer_ids=range(1, 2), row_step=4, max_rows=8
+        )
+
+        def plan():
+            return decoder.plan(
+                tail, forward_batch=batch, num_tokens=4, tail_in_graph=False
+            )[0]
+
+        def capture(*args, **kwargs):
+            with recorder.with_current_layer(1):
+                row = recorder.get_current_pass_count_buffer()
+            row[1] += 2
+            return SimpleNamespace(
+                graph=SimpleNamespace(replay=lambda: row[1].add_(1)),
+                packed_token_counts=None,
+                num_token_non_padded=None,
+                outputs=[tail.positions, None],
+            )
+
+        self.enterContext(patch.object(replay_tail, "_is_cuda", True))
+        self.enterContext(patch.object(decoder, "_break_context", nullcontext))
+        self.enterContext(patch.object(decoder.runner, "_capture", capture))
+        for _ in range(2):
+            recorder = self._recorder()
+            recorder.start_record()
+            with recorder.with_forward_pass(0, batch):
+                self.assertFalse(plan())
+                with recorder.with_current_layer(0):
+                    recorder.get_current_pass_count_buffer()[0] = 7
+                with patch.object(torch.Tensor, "is_cuda", True):
+                    self.assertTrue(plan())
+                    for step in (1, 2):
+                        decoder.run(
+                            state=replay_tail.HcState(tail.positions),
+                            positions=tail.positions,
+                            input_ids=tail.positions,
+                            input_ids_global=None,
+                            forward_batch=batch,
+                            capture_dspark=False,
+                        )
+                        self.assertEqual(
+                            recorder.decoder_tail_counts().tolist(), [[7, 0], [0, step]]
+                        )
+
+    def test_startup_and_excluded_pass_do_not_record_tail(self):
+        """Unkeyed tails must omit hooks even while the stream is capturing."""
+        recorder = self._recorder()
+        batch = _forward_batch(sharded=False)
+        with patch.object(
+            expert_distribution, "is_device_stream_capturing", return_value=True
+        ):
+            with recorder.with_current_layer(0):
+                row = recorder.get_current_pass_count_buffer()
+                with replay_tail._preserve_counts(None):
+                    recorder.on_select_experts(torch.tensor([1]))
+                recorder.on_select_experts(torch.tensor([0]))
+            with recorder.with_forward_pass(0, batch), recorder.with_current_layer(0):
+                recorder.on_select_experts(torch.tensor([1]))
+            self.assertEqual(row.tolist(), [1, 0])
+
+    def test_cache_owns_counts_by_identity(self):
+        counts = torch.zeros(2, 2)
+        owner = weakref.ref(counts)
+        key = replay_tail._CountsKey
+        cache = {key(id(counts), counts)}
+        self.assertIn(key(id(counts), counts.clone()), cache)
+        del counts
+        self.assertIsNotNone(owner())
+        cache.clear()
+        self.assertIsNone(owner())
 
 
 class TestTailBreakCaptureGate(CustomTestCase):

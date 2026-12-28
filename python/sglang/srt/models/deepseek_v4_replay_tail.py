@@ -14,6 +14,8 @@ from __future__ import annotations
 import copy
 import logging
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
@@ -159,6 +161,28 @@ def _flatten_state(state: HcState):
     return leaves, has_pre, rebuild
 
 
+@dataclass(frozen=True, slots=True)
+class _CountsKey:
+    # Keep the target alive without comparing tensor elements on cache lookup.
+    identity: int
+    owner: torch.Tensor = field(compare=False, repr=False)
+
+
+@contextmanager
+def _preserve_counts(counts: Optional[torch.Tensor] = None):
+    if counts is None:
+        # Startup can prime an unkeyed tail while capture would enable hooks.
+        with get_global_expert_distribution_recorder().disable_this_region():
+            yield
+        return
+    # Discard every bucket's warmup writes but keep the earlier layers' counts.
+    saved = counts.clone()
+    try:
+        yield
+    finally:
+        counts.copy_(saved)
+
+
 class DecoderReplayTail:
     def __init__(
         self,
@@ -214,6 +238,15 @@ class DecoderReplayTail:
             )
         )
 
+    def _can_replay_with_recorder(self) -> bool:
+        recorder = get_global_expert_distribution_recorder()
+        return not recorder.recording or (
+            _is_cuda
+            and self.moe_a2a_backend.is_megamoe()
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+            and recorder.decoder_tail_counts() is not None
+        )
+
     def plan(
         self,
         tail: Optional[LateLayerTail],
@@ -248,7 +281,7 @@ class DecoderReplayTail:
             tail_in_graph
             or get_is_capture_mode()
             or is_unified_kv_triton()
-            or get_global_expert_distribution_recorder().recording
+            or not self._can_replay_with_recorder()
             or not self.runner.warm
             or (tail is not None and tail.cp_metadata is not None)
             or not self._can_capture_moe_bound(forward_batch)
@@ -395,8 +428,15 @@ class DecoderReplayTail:
             finally:
                 exit_late_layer_dp(batch, saved)
 
+        key: tuple = (capture_dspark, has_pre, layout, gather_ids)
+        capture_scope = _preserve_counts
+        counts = get_global_expert_distribution_recorder().decoder_tail_counts()
+        if counts is not None:
+            key += (_CountsKey(identity=id(counts), owner=counts),)
+            capture_scope = partial(_preserve_counts, counts)
         outputs = self.runner.run(
-            key=(capture_dspark, has_pre, layout, gather_ids),
+            key=key,
+            capture_scope=capture_scope,
             live=live,
             forward_batch=forward_batch,
             body=body,
@@ -859,6 +899,11 @@ def _tail_layers_in_prefill_graph(
             and runner.warm
             and tail_layers._can_capture_moe_bound(forward_batch)
             and runner.bucket_rows(max(dp_rows) if dp else num_rows) is not None
+            # This break bypasses plan() and primes graphs without a count buffer.
+            and not (
+                get_global_expert_distribution_recorder().recording
+                and backend.prefill_graph_replay_batch is not None
+            )
         ):
             outputs = tail_layers.run(
                 **kwargs, may_capture=get_flags().dp.every_rank_reaches_rank_barrier

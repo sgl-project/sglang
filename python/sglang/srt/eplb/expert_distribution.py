@@ -57,6 +57,7 @@ from sglang.srt.runtime_context import (
     reports_expert_balancedness,
 )
 from sglang.srt.utils import Withable, get_device, get_int_env_var
+from sglang.srt.utils.device import is_device_stream_capturing
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
@@ -164,6 +165,9 @@ class ExpertDistributionRecorder(ABC):
 
     def on_select_experts(self, topk_ids: torch.Tensor):
         pass
+
+    def decoder_tail_counts(self) -> Optional[torch.Tensor]:
+        return None
 
     def get_current_pass_count_buffer(self):
         return None
@@ -304,6 +308,16 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     def on_select_experts(self, topk_ids: torch.Tensor):
         self._on_hook("on_select_experts", topk_ids=topk_ids)
 
+    def decoder_tail_counts(self) -> Optional[torch.Tensor]:
+        if self._current_forward_pass_id.value is None or not self._hook_enabled():
+            return None
+        gatherer = self._single_pass_gatherers.get(_SINGLE_PASS_GATHERER_KEY_PRIMARY)
+        if not isinstance(gatherer, _SelectExpertsSinglePassGatherer):
+            return None
+        return gatherer.decoder_tail_counts(
+            self._expert_location_metadata.num_physical_experts
+        )
+
     def get_current_pass_count_buffer(self):
         if not self._hook_enabled():
             return None
@@ -351,10 +365,13 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     def _hook_enabled(self) -> bool:
         if self._disable_all:
             return False
+        # A live capture must make the same recording decision as its warmups.
+        if self._current_forward_pass_id.value is not None:
+            return self._recording and self._record_current_pass
         if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
             return False
-        return (
-            self._recording or torch.get_device_module().is_current_stream_capturing()
+        return self._recording or is_device_stream_capturing(
+            self._expert_location_metadata.physical_to_logical_map.device
         )
 
     def _on_hook(self, hook_name: str, **kwargs):
@@ -630,6 +647,12 @@ class _LayerBasedGpuSinglePassGatherer(_SinglePassGatherer):
             dtype=torch.int,
             device=device,
         )
+
+    def decoder_tail_counts(self, num_physical_experts: int) -> Optional[torch.Tensor]:
+        # A gatherer retained across a shrink can be wider than the live layout.
+        if self._data.is_cuda and self._data.size(1) == num_physical_experts:
+            return self._data
+        return None
 
     def reset(self):
         self._data[...] = 0
