@@ -1007,6 +1007,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 forward_batch.mamba_track_indices
             )
         self.prefill_graph_metadata = meta
+        self._use_strided_target_verify_qkv = False
         self.forward_metadata = ForwardMetadata(
             query_start_loc=meta.cu_seqlens,
             mamba_cache_indices=meta.cache_indices,
@@ -1633,8 +1634,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-        g, beta = self._prefill_gates(layer, a, b)
+        query, key, value, g, beta, qk_normalized = self._prepare_prefill_inputs(
+            layer, mixed_qkv, a, b
+        )
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
         h_track = None
@@ -1655,6 +1657,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=meta.cache_indices,
             query_start_loc=meta.cu_seqlens,
+            use_qk_l2norm_in_kernel=not qk_normalized,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
             track_state=h_track,
@@ -1680,7 +1683,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return core_attn_out
 
-    def _split_eager_qkv(self, layer, mixed_qkv):
+    def _split_qkv(self, layer, mixed_qkv):
         return self._split_prefill_qkv(
             layer,
             mixed_qkv,
@@ -1688,20 +1691,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and not self._use_strided_target_verify_qkv,
         )
 
-    def _forward_prefill(
-        self,
-        layer,
-        forward_batch,
-        mixed_qkv,
-        a,
-        b,
-        ssm_states,
-        cache_indices,
-        query_start_loc,
-        **kwargs,
-    ):
-        """Run non-verify prefill; platform subclasses may override this path."""
-        forward_metadata = self.forward_metadata
+    def _prepare_prefill_inputs(self, layer, mixed_qkv, a, b):
+        # Bitwise replay requires the same Q/K reduction order as eager prefill.
         use_fused_prepare = is_hip() and _use_fused_prefill_prepare(
             layer,
             self.kernel_dispatcher.extend_kernel,
@@ -1723,11 +1714,30 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer.head_v_dim,
             )
         else:
-            query, key, value = self._split_eager_qkv(layer, mixed_qkv)
+            query, key, value = self._split_qkv(layer, mixed_qkv)
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
                 g = beta = None
             else:
                 g, beta = self._prefill_gates(layer, a, b)
+        return query, key, value, g, beta, use_fused_prepare
+
+    def _forward_prefill(
+        self,
+        layer,
+        forward_batch,
+        mixed_qkv,
+        a,
+        b,
+        ssm_states,
+        cache_indices,
+        query_start_loc,
+        **kwargs,
+    ):
+        """Run non-verify prefill; platform subclasses may override this path."""
+        forward_metadata = self.forward_metadata
+        query, key, value, g, beta, qk_normalized = self._prepare_prefill_inputs(
+            layer, mixed_qkv, a, b
+        )
         needs_track_state = (
             forward_metadata.has_mamba_track_mask
             and forward_metadata.track_ssm_h_src is not None
@@ -1760,7 +1770,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             output=kwargs.get("linear_attn_output"),
-            use_qk_l2norm_in_kernel=not use_fused_prepare,
+            use_qk_l2norm_in_kernel=not qk_normalized,
             prefill_metadata=self.kernel_prefill_metadata,
             layer_id=layer.layer_id,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
@@ -1906,7 +1916,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
 
         if is_target_verify:
-            query, key, value = self._split_eager_qkv(layer, mixed_qkv)
+            query, key, value = self._split_qkv(layer, mixed_qkv)
             # ReplaySSM verify protocols: fold-every-commit (ring-write during
             # verify, fold on commit), circular ring, or the snapshotting
             # fallback when neither ring is allocated.
