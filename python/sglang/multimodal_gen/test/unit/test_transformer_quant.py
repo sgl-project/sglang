@@ -88,6 +88,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8LinearMethod,
     _prepare_nvfp4_weight_bytes,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    ModelOptFp8Config as FlatModelOptFp8Config,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    ModelOptFp8LinearMethod as FlatModelOptFp8LinearMethod,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import (
     ComfyMXFP8LinearMethod,
     MXFP8Config,
@@ -269,6 +275,59 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         torch.testing.assert_close(
             layer.weight_scale, torch.full((6, 1), 0.3), rtol=0, atol=0
         )
+
+    def test_flat_modelopt_fp8_preserves_distinct_shard_scales(self):
+        """Fused flat ModelOpt FP8 keeps per-shard scales and rejects invalid ones."""
+        widths = [4, 1, 1]
+        weight = (
+            torch.arange(24, dtype=torch.float32).reshape(6, 4).to(torch.float8_e4m3fn)
+        )
+        scales = torch.tensor([0.125, 0.25, 0.5])
+        row_scales = scales.repeat_interleave(torch.tensor(widths)).view(-1, 1)
+        method = FlatModelOptFp8LinearMethod(FlatModelOptFp8Config())
+
+        for cutlass in (True, False):
+            with self.subTest(cutlass=cutlass):
+                method.cutlass_fp8_supported = cutlass
+                layer = torch.nn.Module()
+                method.create_weights(layer, 4, widths, 4, 6, torch.bfloat16)
+                layer.weight.data.copy_(weight)
+                layer.weight_scale.data.copy_(scales)
+                layer.input_scale.data.fill_(1.0)
+                method.process_weights_after_loading(layer)
+
+                torch.testing.assert_close(
+                    layer.weight.t().float() * layer.weight_scale,
+                    weight.float() * row_scales,
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    layer.weight_scale,
+                    row_scales if cutlass else torch.tensor(0.5),
+                    rtol=0,
+                    atol=0,
+                )
+                if cutlass:
+                    self.assertTrue(
+                        torch.equal(
+                            layer.weight.t().view(torch.uint8), weight.view(torch.uint8)
+                        )
+                    )
+
+        sentinel = torch.finfo(torch.float32).min
+        for bad_scales, pattern in (
+            ([0.125, sentinel, 0.5], "Missing FP8 weight_scale"),
+            ([0.125, 0.0, 0.5], "finite and positive"),
+            ([0.125, float("inf"), 0.5], "finite and positive"),
+            ([0.125, 0.5], "Expected 1 or 3"),
+        ):
+            with self.subTest(bad_scales=bad_scales):
+                layer.weight_scale = torch.nn.Parameter(
+                    torch.tensor(bad_scales, dtype=torch.float32), requires_grad=False
+                )
+                with self.assertRaisesRegex(ValueError, pattern):
+                    method.process_weights_after_loading(layer)
 
     def test_modelopt_packed_layer_requires_consistent_shard_precision(self):
         prefix = "blocks.0.attn.to_qkv"
