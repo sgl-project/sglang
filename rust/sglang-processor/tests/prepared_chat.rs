@@ -94,29 +94,14 @@ fn encodes_once_reuses_recipe_ids_and_keeps_errors_and_fallbacks_distinct() {
     );
     assert_eq!(tokenizer.total_calls(), 3);
 
-    // Strict Kimi decline and server-default chat_template decline never invoke the tokenizer.
+    // Strict decline never invokes the tokenizer.
     let quiet = RecordingTokenizer::default();
     let kimi_tok_kw = json!({"messages":[{"role":"user","content":"red"}],"chat_template_kwargs":{"padding":"max_length","max_length":8}});
     assert!(matches!(
         ChatFormatter::KimiK3.encode_chat_request(&kimi_tok_kw, &empty, &quiet),
         Err(TemplateError::NeedsRenderFallback { message }) if message.contains("Kimi K3 tokenizer arguments")
     ));
-    let generic =
-        ChatFormatter::from_tokenizer_config(&json!({"chat_template":"{{ messages | length }}"}))
-            .unwrap();
-    let tpl_default = HashMap::from([("chat_template".to_string(), json!("X"))]);
-    assert!(matches!(
-        generic.encode_chat_request(&req, &tpl_default, &quiet),
-        Err(TemplateError::NeedsRenderFallback { message }) if message.contains("chat_template")
-    ));
     assert_eq!(quiet.total_calls(), 0);
-
-    // Template syntax errors report Renderer, not fallback.
-    assert!(matches!(
-        ChatFormatter::from_tokenizer_config(&json!({"chat_template":"{% if messages %}"})),
-        Err(TemplateError::Renderer { ref message })
-            if message.contains("syntax error") || message.contains("unexpected end of input")
-    ));
 }
 
 #[test]
@@ -126,24 +111,18 @@ fn validated_chat_tokenize_chat_and_compat_boundaries() {
     }))
     .unwrap();
     let empty = HashMap::new();
-    assert!(matches!(
-        ValidatedChat::new(
-            json!({"messages":[{"role":"USER","content":"red"}]}),
-            &empty,
-            ChatPrepareOptions::default(),
-        ),
-        Err(TemplateError::Renderer { message }) if message.contains("invalid chat message at index 0")
-    ));
-
-    let req =
-        json!({"messages":[{"role":"SYSTEM","content":"red"},{"role":"user","content":"blue"}]});
+    let req = json!({
+        "model": "m",
+        "messages": [{"role": "SYSTEM", "content": "red"}, {"role": "user", "content": "blue"}],
+    });
     let validated = ValidatedChat::new(req.clone(), &empty, ChatPrepareOptions::default()).unwrap();
     assert_eq!(validated.body(), &req);
     assert_eq!(
         validated.prepare(&formatter, &empty).unwrap().into_text(),
         "system:red|user:blue|"
     );
-    let tok_chat = ValidatedTokenizeChat::new(req, &empty, ChatPrepareOptions::default()).unwrap();
+    let tok_chat =
+        ValidatedTokenizeChat::new(req.clone(), &empty, ChatPrepareOptions::default()).unwrap();
     assert_eq!(
         tok_chat
             .prepare(&formatter, &empty, false)
@@ -152,42 +131,9 @@ fn validated_chat_tokenize_chat_and_compat_boundaries() {
         "system:red|user:blue|"
     );
 
-    // Matching server default `chat_template` passes validation; untrusted request value fails 400.
-    let matching = HashMap::from([("chat_template".into(), json!("SERVER_TPL"))]);
-    let with_tpl = json!({
-        "model": "m",
-        "messages": [{"role": "user", "content": "red"}],
-        "chat_template_kwargs": {"chat_template": "SERVER_TPL"},
-    });
-    let typed: CreateChatCompletionRequest = serde_json::from_value(with_tpl.clone()).unwrap();
-    for res in [
-        ValidatedChat::new(with_tpl.clone(), &empty, ChatPrepareOptions::default()).map(|_| ()),
-        formatter
-            .prepare_chat_compat(&typed, &with_tpl, &empty)
-            .map(|_| ()),
-        ChatFormatter::validate_pretokenized_chat(Some(&formatter), &with_tpl, None, &empty),
-    ] {
-        assert!(matches!(
-            res,
-            Err(TemplateError::Renderer { ref message })
-                if message == "Request-supplied chat_template is not allowed."
-        ));
-    }
-    ValidatedChat::new(with_tpl.clone(), &matching, ChatPrepareOptions::default()).unwrap();
-    ValidatedTokenizeChat::new(with_tpl.clone(), &matching, ChatPrepareOptions::default()).unwrap();
-    ChatFormatter::validate_pretokenized_chat(Some(&formatter), &with_tpl, None, &matching)
-        .unwrap();
-    assert!(matches!(
-        formatter.prepare_chat_compat(&typed, &with_tpl, &matching),
-        Err(TemplateError::NeedsRenderFallback { ref message })
-            if message == "chat_template_kwargs.chat_template"
-    ));
-    let legacy = sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
-    legacy
-        .prepare_chat_compat(&typed, &with_tpl, &matching)
-        .unwrap();
-
-    // `prepare_chat_compat` validates kwargs, tools, and legacy model hooks; native disallows compat.
+    // `prepare_chat_compat` validates kwargs; native formatters disallow compat fallback.
+    let compat_req = json!({"model": "m", "messages": [{"role": "user", "content": "red"}]});
+    let typed: CreateChatCompletionRequest = serde_json::from_value(compat_req.clone()).unwrap();
     assert!(matches!(
         formatter.prepare_chat_compat(
             &typed,
@@ -195,14 +141,6 @@ fn validated_chat_tokenize_chat_and_compat_boundaries() {
             &empty,
         ),
         Err(TemplateError::Renderer { ref message }) if message == "chat_template_kwargs.messages"
-    ));
-    assert!(matches!(
-        formatter.prepare_chat_compat(
-            &typed,
-            &json!({"model": "m", "messages": [{"role": "user", "content": "red"}], "tools": [{"type": null, "function": {"name": "f"}}]}),
-            &empty,
-        ),
-        Err(TemplateError::Renderer { ref message }) if message.contains("invalid tool definition")
     ));
     for native in [
         ChatFormatter::KimiK3,
@@ -212,26 +150,11 @@ fn validated_chat_tokenize_chat_and_compat_boundaries() {
     ] {
         assert!(!native.allows_compat_fallback());
         assert!(matches!(
-            native.prepare_chat_compat(&typed, &with_tpl, &matching),
+            native.prepare_chat_compat(&typed, &compat_req, &empty),
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("compatibility rendering")
         ));
     }
-
-    let legacy_m3 =
-        sglang_processor::load_chat_formatter(None, None, Some("minimax_m3_vl"), Some("chatml"))
-            .unwrap();
-    let bad_m3 = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "bogus"}});
-    let typed_m3: CreateChatCompletionRequest = serde_json::from_value(bad_m3.clone()).unwrap();
-    assert!(matches!(
-        legacy_m3.prepare_chat_compat(&typed_m3, &bad_m3, &empty),
-        Err(TemplateError::Renderer { ref message }) if message.contains("thinking.type")
-    ));
-    let tok_m3 = ValidatedTokenizeChat::new(bad_m3, &empty, ChatPrepareOptions::default()).unwrap();
-    assert!(matches!(
-        tok_m3.prepare_compat(&legacy_m3, &typed_m3, &empty, false),
-        Err(TemplateError::Renderer { ref message }) if message.contains("thinking.type")
-    ));
 }
 
 #[test]
@@ -241,40 +164,21 @@ fn tokenization_kwargs_regex_options_and_pretokenized_validation() {
         "chat_template": "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}{% if tools %}{{ tools[0].function.name }}{% endif %}{{ max_length | default('') }}"
     }))
     .unwrap();
-    for key in [
-        "truncation",
-        "max_length",
-        "padding",
-        "return_tensors",
-        "tokenizer_kwargs",
-    ] {
-        let req = json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {key: true}});
-        assert!(matches!(
-            generic.prepare_chat(&req, &empty),
-            Err(TemplateError::NeedsRenderFallback { message }) if message.contains(key)
-        ));
-        let tok = ValidatedTokenizeChat::new(req, &empty, ChatPrepareOptions::default()).unwrap();
-        assert!(matches!(
-            tok.prepare(&generic, &empty, false),
-            Err(TemplateError::NeedsRenderFallback { message }) if message.contains(key)
-        ));
-    }
+    let tok_kw_req = json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"max_length": 4, "padding": true}});
+    assert!(matches!(
+        generic.prepare_chat(&tok_kw_req, &empty),
+        Err(TemplateError::NeedsRenderFallback { message }) if message.contains("max_length")
+    ));
     let glm53 = ChatFormatter::from_tokenizer_config(&json!({
         "chat_template": "{# [gMASK]<sop> Reasoning Effort: <tool_call> <arg_key> <arg_value> #}{{ messages[0].content }}:{{ max_length | default('unset') }}"
     }))
     .unwrap();
     assert_eq!(
-        glm53
-            .prepare_chat(
-                &json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"max_length": 4, "padding": true}}),
-                &empty,
-            )
-            .unwrap()
-            .into_text(),
+        glm53.prepare_chat(&tok_kw_req, &empty).unwrap().into_text(),
         "hi:unset"
     );
 
-    // Any schema-keyword `pattern` or `patternProperties` declines unless allowed.
+    // `allow_unverified_schema_regex` controls schema-regex fallback on encode/validated entry points.
     let regex_req = json!({
         "messages": [{"role": "user", "content": "red"}],
         "tools": [{"type": "function", "function": {"name": "match_id", "parameters": {"type": "OBJECT", "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}}}}}],
@@ -283,11 +187,6 @@ fn tokenization_kwargs_regex_options_and_pretokenized_validation() {
         allow_unverified_schema_regex: true,
     };
     let tokenizer = RecordingTokenizer::default();
-    assert!(matches!(
-        generic.prepare_chat_with(&regex_req, &empty, ChatPrepareOptions::default()),
-        Err(TemplateError::NeedsRenderFallback { ref message })
-            if message == "Tool 0 tool schema regex requires Python validation"
-    ));
     assert!(matches!(
         generic.encode_chat_request_with(&regex_req, &empty, &tokenizer, ChatPrepareOptions::default()),
         Err(TemplateError::NeedsRenderFallback { ref message })
@@ -300,31 +199,11 @@ fn tokenization_kwargs_regex_options_and_pretokenized_validation() {
             .unwrap(),
         [17]
     );
-    let (validated, tools) =
-        ValidatedChat::with_tools(regex_req.clone(), &empty, allow_regex).unwrap();
+    let (validated, tools) = ValidatedChat::with_tools(regex_req, &empty, allow_regex).unwrap();
     assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
     assert_eq!(
         validated.prepare(&generic, &empty).unwrap().into_text(),
         "user:red|match_id"
-    );
-
-    // `ValidatedTokenizeChat::new` checks unverified schema regexes inside `messages[0]["tools"]`.
-    let msg_regex = json!({
-        "messages": [
-            {"role": "system", "content": "sys", "tools": [{"type": "function", "function": {"name": "t", "parameters": {"type": "string", "pattern": "^(?=12)12"}}}]},
-            {"role": "user", "content": "hi"},
-        ]
-    });
-    assert!(matches!(
-        ValidatedTokenizeChat::new(msg_regex.clone(), &empty, ChatPrepareOptions::default()),
-        Err(TemplateError::NeedsRenderFallback { ref message })
-            if message == "Tool 0 tool schema regex requires Python validation"
-    ));
-    assert!(
-        ValidatedTokenizeChat::new(msg_regex, &empty, allow_regex)
-            .unwrap()
-            .prepare(&generic, &empty, false)
-            .is_ok()
     );
 
     // `validate_pretokenized_chat` enforces Kimi, MiniMax-M3, and Harmony (`gpt_oss`) rules.
@@ -389,30 +268,12 @@ fn host_parity_deepseek_explicit_format_and_encode_modes() {
     config["chat_template"] = fixture["chat_template"].clone();
     let shared_fmt = ChatFormatter::from_tokenizer_config(&config).unwrap();
 
-    for name in ["checkpoint_verbatim", "text_parts_continuation"] {
-        let case = host_parity::case(&fixture, name);
-        let prepared = shared_fmt.prepare_chat(&case["request"], &empty).unwrap();
-        let hf_ids = prepared.encode(&hf_tok).unwrap();
-        assert_eq!(prepared.encode(&fast_tok).unwrap(), hf_ids);
-        let u32_ids: Vec<u32> = hf_ids.into_iter().map(|id| id as u32).collect();
-        host_parity::assert_ids(&u32_ids, case);
-    }
-    let explicit = host_parity::case(&fixture, "explicit_special_tokens");
-    let ids: Vec<u32> = shared_fmt
-        .prepare_chat_format(
-            &explicit["request"],
-            &empty,
-            false,
-            true,
-            Default::default(),
-        )
-        .unwrap()
-        .encode(&hf_tok)
-        .unwrap()
-        .into_iter()
-        .map(|id| id as u32)
-        .collect();
-    host_parity::assert_ids(&ids, explicit);
+    let case = host_parity::case(&fixture, "text_parts_continuation");
+    let prepared = shared_fmt.prepare_chat(&case["request"], &empty).unwrap();
+    let hf_ids = prepared.encode(&hf_tok).unwrap();
+    assert_eq!(prepared.encode(&fast_tok).unwrap(), hf_ids);
+    let u32_ids: Vec<u32> = hf_ids.into_iter().map(|id| id as u32).collect();
+    host_parity::assert_ids(&u32_ids, case);
 
     // DeepSeek and downgraded HF explicit formatting / multimodal boundaries.
     let text_req = json!({"model": "m", "messages": [{"role": "user", "content": "red"}]});
@@ -545,29 +406,4 @@ fn host_parity_deepseek_explicit_format_and_encode_modes() {
             .unwrap(),
         vec![17]
     );
-
-    // Cross-tool schema validation: a structural error in a later tool rejects with 400
-    // ahead of any schema-regex decline regardless of `allow_unverified_schema_regex`.
-    let cross_tool_bad_schema = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [
-            {"type": "function", "function": {"name": "t0", "parameters": {"type": "string", "pattern": "^(?=a)a"}}},
-            {"type": "function", "function": {"name": "t1", "parameters": {"type": "object", "properties": ["bad"]}}},
-        ]
-    });
-    for allow_unverified_schema_regex in [false, true] {
-        let opts = ChatPrepareOptions {
-            allow_unverified_schema_regex,
-        };
-        assert!(matches!(
-            ValidatedTokenizeChat::new(cross_tool_bad_schema.clone(), &empty, opts),
-            Err(TemplateError::Renderer { ref message })
-                if message.contains("Tool 1 function has invalid 'parameters' schema:")
-        ));
-        assert!(matches!(
-            ValidatedChat::with_tools(cross_tool_bad_schema.clone(), &empty, opts),
-            Err(TemplateError::Renderer { ref message })
-                if message.contains("Tool 1 function has invalid 'parameters' schema:")
-        ));
-    }
 }

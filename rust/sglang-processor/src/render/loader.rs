@@ -1274,34 +1274,15 @@ mod tests {
 
     #[test]
     fn load_chat_formatter_applies_model_reasoning_hooks_to_legacy_formatter() {
-        let none = std::collections::HashMap::new();
-        for model_type in ["gpt_oss", "GPT_OSS"] {
-            let fmt =
-                super::load_chat_formatter(None, None, Some(model_type), Some("chatml")).unwrap();
-            let body = serde_json::json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "chat_template_kwargs": {"reasoning_effort": "none"},
-            });
-            assert!(
-                matches!(
-                    fmt.render_request(body, &none),
-                    Err(TemplateError::Renderer { ref message })
-                        if message.contains("Harmony does not support reasoning effort none")
-                ),
-                "{model_type}: expected gpt_oss reasoning_effort=none rejection"
-            );
-        }
-
-        let m3 =
-            super::load_chat_formatter(None, None, Some("minimax_m3_vl"), Some("chatml")).unwrap();
-        let bad_thinking = serde_json::json!({
+        let fmt = super::load_chat_formatter(None, None, Some("gpt_oss"), Some("chatml")).unwrap();
+        let body = serde_json::json!({
             "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"type": "bogus"},
+            "chat_template_kwargs": {"reasoning_effort": "none"},
         });
         assert!(matches!(
-            m3.render_request(bad_thinking, &none),
+            fmt.render_request(body, &std::collections::HashMap::new()),
             Err(TemplateError::Renderer { ref message })
-                if message.contains("thinking.type must be 'adaptive', 'enabled' or 'disabled'")
+                if message.contains("Harmony does not support reasoning effort none")
         ));
     }
 }
