@@ -29,6 +29,7 @@ from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_schedule,
@@ -207,6 +208,28 @@ def _can_allocate(device: str, num_bytes: int) -> bool:
     # The graph pool cannot take blocks the default pool keeps cached.
     empty_device_cache()
     return True
+
+
+def _target_graph_pool_scope(
+    *,
+    device: str,
+    capture_decode_cuda_graph: bool,
+    verify_mode: str,
+    draft_model_runner: ModelRunner,
+    target_model_runner: ModelRunner,
+):
+    if (
+        device == "npu"
+        and capture_decode_cuda_graph
+        and envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.get()
+        and verify_mode == "static"
+        # Mid-fold writes into the already captured target's input buffer.
+        and not envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get()
+    ):
+        return get_forward().scoped(
+            npu_dspark_graph_pair=(draft_model_runner, target_model_runner)
+        )
+    return None
 
 
 class DSparkWorkerV2(BaseSpecWorker):
@@ -933,6 +956,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             ", and 1 GB could not be allocated on every rank" if tried else "",
         )
         return False
+
+    def target_graph_pool_scope(self):
+        if get_parallel().pp_size != 1:
+            return None
+        return _target_graph_pool_scope(
+            device=self.device,
+            capture_decode_cuda_graph=self._decode_graph_allowed,
+            verify_mode=self._verify_planner.mode_value,
+            draft_model_runner=self.draft_model_runner,
+            target_model_runner=self.model_runner,
+        )
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:

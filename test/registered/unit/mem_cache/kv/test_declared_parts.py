@@ -443,9 +443,8 @@ class TestDeclaredParts(CustomTestCase):
                         for depth in range(2)
                     ]
                     worker = object.__new__(MultiLayerEagleWorkerV2)
-                    worker._draft_worker = SimpleNamespace(
-                        draft_runner_list=runners, draft_extend_num_front_tokens=front
-                    )
+                    worker.draft_runner_list = runners
+                    worker.draft_extend_num_front_tokens = front
                     reaches = worker.draft_window_reaches
                     self.assertEqual(reaches, {"draft_swa": draft_window + front})
                     storage.bind_window_retention(16, reaches)

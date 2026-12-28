@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 from torch import nn
@@ -72,6 +73,7 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
+from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -683,6 +685,9 @@ def lm_head_vp_max_rows_for_group(
 
 
 class LogitsProcessor(nn.Module):
+    # Installed by an eligible greedy draft before graph capture.
+    _draft_vocab_layout: Optional[LogitsLayout] = None
+
     # Override point: a subclass serving input candidate selectors names its
     # InputLogprobProcessor subclass here.
     input_logprob_processor_cls = InputLogprobProcessor
@@ -1052,6 +1057,11 @@ class LogitsProcessor(nn.Module):
                 if beam_normalizer is None
                 and logits_metadata.forward_mode.is_target_verify()
                 and self.is_deferred_shard(sampled_logits)
+                else msgspec.structs.replace(
+                    self._draft_vocab_layout, local_rows=pruned_states.shape[0]
+                )
+                if beam_normalizer is None
+                and self._keeps_draft_vocab_shard(logits_metadata)
                 else None
             )
 
@@ -1177,6 +1187,51 @@ class LogitsProcessor(nn.Module):
             valid=valid,
             vocab_size=self.vocab_size,
         )
+
+    def draft_vocab_layout(
+        self, lm_head: VocabParallelEmbedding
+    ) -> Optional[LogitsLayout]:
+        """The ``vocab`` layout a draft's DP-gathered rows take on this rank's
+        lm_head shard, or None when its logits need the stock gather."""
+        if not (
+            isinstance(lm_head, VocabParallelEmbedding)
+            and self.do_tensor_parallel_all_gather_dp_attn
+            and getattr(self._get_logits, "__func__", None)
+            is LogitsProcessor._get_logits
+            and not self._is_lm_head_vp(lm_head)
+            and lm_head.tp_size == get_parallel().tp_size
+            and lm_head.shard_indices.num_added_elements_padded == 0
+            and self.final_logit_softcapping is None
+            # distributed_argmax carries the token index in float32
+            and self.vocab_size < 2**24
+        ):
+            return None
+        # Columns as the stock gather lays them out before cropping to the vocabulary.
+        width = lm_head.num_embeddings_per_partition
+        start = lm_head.shard_indices.padded_org_vocab_start_index
+        limit = (
+            self.vocab_size if self.valid_vocab_size is None else self.valid_vocab_size
+        )
+        return LogitsLayout(
+            kind="vocab",
+            group="tp",
+            vocab=VocabSlice(
+                start=start,
+                valid=max(0, min(width, limit - start)),
+                vocab_size=self.vocab_size,
+            ),
+            valid_vocab_size=self.valid_vocab_size,
+        )
+
+    def _keeps_draft_vocab_shard(self, logits_metadata: LogitsMetadata) -> bool:
+        if self._draft_vocab_layout is None:
+            return False
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        mode = logits_metadata.forward_mode
+        return get_is_capture_mode() and (mode.is_decode() or mode.is_draft_extend_v2())
 
     def _get_shard_logits(
         self,
@@ -1714,6 +1769,9 @@ class LogitsProcessor(nn.Module):
 
         apply_logit_scale(logits, self.logit_scale)
 
+        if self._keeps_draft_vocab_shard(logits_metadata):
+            return logits
+
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
@@ -2072,9 +2130,15 @@ class LogitsProcessor(nn.Module):
                     lm_head.weight.to(torch.float32).T,
                 )
             elif use_intel_amx_backend(lm_head):
+                # A tied head keeps its embedding weight unpacked and a packed copy beside it.
+                packed_weight = (
+                    lm_head.packed_weight
+                    if isinstance(quant_method, UnquantizedEmbeddingMethod)
+                    else lm_head.weight
+                )
                 logits = torch.ops.sgl_kernel.weight_packed_linear(
                     hidden_states.to(lm_head.weight.dtype),
-                    lm_head.weight,
+                    packed_weight,
                     None,  # bias
                     True,  # is_vnni
                 )
