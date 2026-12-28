@@ -337,7 +337,8 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.inflight_steps.push(InflightStep(batch, result))
         scheduler.process_batch_result = MagicMock()
         scheduler._drain_overlap_results()
-        scheduler.process_batch_result.assert_called_once_with(batch, result)
+        self.assertFalse(scheduler.inflight_steps)
+        self.assertIs(scheduler.last_batch, batch)
         scheduler.gracefully_exit = False
         scheduler.increment_scheduler_iterations = MagicMock()
         scheduler.tick_elastic_scale = MagicMock()
@@ -355,7 +356,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.get_next_batch_to_run.assert_called_once_with(
             running_batch=scheduler.running_batch, last_batch=batch
         )
-        scheduler.process_batch_result.assert_called_once()
+        scheduler.process_batch_result.assert_called_once_with(batch, result)
 
     def test_retract_takes_hisparse_staging_requests(self):
         scheduler = self._new_scheduler()
