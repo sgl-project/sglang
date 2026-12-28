@@ -20,6 +20,7 @@ def _make_req():
         decode_batch_idx=0,
         kv=types.SimpleNamespace(kv_committed_len=3, kv_allocated_len=3),
         beam_group=None,
+        selective_kv_restore=None,
     )
 
 
@@ -36,6 +37,30 @@ def _make_decode_batch():
 
 
 class TestPrepareForDecodeSeqLensOwnership(unittest.TestCase):
+    def test_selective_rows_are_completed_before_decode_allocation(self):
+        batch = _make_decode_batch()
+        order = []
+        state = types.SimpleNamespace(
+            enqueue_materialize=lambda: order.append("copy-missing"),
+            finish_materialize=lambda: order.append("wait-and-release"),
+        )
+        batch.reqs[0].selective_kv_restore = state
+        override = get_context().override_server_args(
+            mamba_radix_cache_strategy="no_buffer"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+        def allocate(*args, **kwargs):
+            self.assertEqual(order, ["copy-missing", "wait-and-release"])
+            self.assertIsNone(batch.reqs[0].selective_kv_restore)
+            return torch.tensor([6, 7], dtype=torch.int64)
+
+        with patch(
+            "sglang.srt.managers.schedule_batch.alloc_for_decode", side_effect=allocate
+        ):
+            batch.prepare_for_decode()
+
     def test_decode_seq_lens_bump_is_out_of_place(self):
         """Each prepare_for_decode call rebinds seq-lens tensors to new +1 objects without mutating the old ones."""
         batch = _make_decode_batch()

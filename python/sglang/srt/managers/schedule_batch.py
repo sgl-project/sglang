@@ -74,6 +74,7 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
+from sglang.srt.mem_cache.common import materialize_selective_kv_restores
 from sglang.srt.mem_cache.decode_tracking import (
     DecodeTracking,
     prepare_decode_tracking,
@@ -1337,6 +1338,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def prepare_for_decode(self):
+        materialize_selective_kv_restores(self.reqs)
         self.forward_mode = ForwardMode.DECODE
         self._clear_tracking()
         # Decode embeds the last output token via embed_tokens; clear the stale

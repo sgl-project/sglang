@@ -119,6 +119,7 @@ def _forward_batch(**attrs) -> Any:
         forward_mode=SimpleNamespace(is_extend_or_draft_extend_or_mixed=lambda: False),
         out_cache_loc=torch.arange(_TOKENS, dtype=torch.int64),
         attn_dcp_metadata=None,
+        selective_kv_restores=None,
     )
     for key, value in attrs.items():
         setattr(batch, key, value)
@@ -738,7 +739,7 @@ class TestForwardMlaCore(CustomTestCase):
 
 
 class TestForwardDsaPrepare(CustomTestCase):
-    def _run(self, m, prev_topk: Any = None):
+    def _run(self, m, prev_topk: Any = None, projection=None, **batch):
         with (
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
@@ -746,9 +747,7 @@ class TestForwardDsaPrepare(CustomTestCase):
             patch.object(
                 mod,
                 "batch_matmul_transpose",
-                MagicMock(
-                    side_effect=lambda q, w, **kw: _zeros(_TOKENS, _HEADS, _KV_LORA)
-                ),
+                projection or (lambda q, w, **kw: _zeros(_TOKENS, _HEADS, _KV_LORA)),
             ),
             patch.object(
                 mod.forward_context,
@@ -766,7 +765,7 @@ class TestForwardDsaPrepare(CustomTestCase):
                 m,
                 positions=torch.arange(_TOKENS),
                 hidden_states=_zeros(_TOKENS, 8),
-                forward_batch=_forward_batch(),
+                forward_batch=_forward_batch(**batch),
                 zero_allocator="zero",
                 input_on_attn_tp_slices=False,
                 prev_topk_indices=prev_topk,
@@ -798,6 +797,50 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(zero_allocator, "zero")
         self.assertFalse(mla_preprocess_used)
         m.indexer.assert_called_once()
+
+    def test_selective_prefill_queues_kv_before_query_projection(self):
+        events = []
+        state = SimpleNamespace(
+            wait_for_index=lambda: events.append("wait index"),
+            wait_for_layer=lambda layer: events.append(("wait", layer)),
+        )
+
+        def submit_group(layer, topk, batch):
+            events.append(("submit", layer))
+
+        def indexer(*args):
+            events.append("indexer")
+            return torch.tensor([[0], [0]])
+
+        def project(*args, **kwargs):
+            events.append("project")
+            return _zeros(_TOKENS, _HEADS, _KV_LORA)
+
+        with patch.object(mod, "restore_selected_main_kv", submit_group):
+            self._run(
+                _module(indexer=indexer),
+                selective_kv_restores=[state],
+                extend_seq_lens_cpu=[2],
+                projection=project,
+            )
+            self._run(
+                _module(layer_id=1, skip_topk=True),
+                selective_kv_restores=[state],
+                prev_topk="shared",
+                projection=project,
+            )
+        self.assertEqual(
+            events,
+            [
+                "wait index",
+                "indexer",
+                ("submit", 0),
+                "project",
+                ("wait", 0),
+                "project",
+                ("wait", 1),
+            ],
+        )
 
     def test_skip_topk_reuses_previous_indices(self):
         m = _module(skip_topk=True)
@@ -940,7 +983,7 @@ class TestDcpGatherExtendKv(CustomTestCase):
 
 
 class TestForwardDsaCore(CustomTestCase):
-    def _run(self, m, *, gathers_kv=False, topk: Any = "topk"):
+    def _run(self, m, *, gathers_kv=False, topk: Any = "topk", restores=None):
         # None selects the piecewise _dcp_gather_extend_kv_npu path.
         metadata = SimpleNamespace(extend_gather_plan=None)
 
@@ -975,7 +1018,9 @@ class TestForwardDsaCore(CustomTestCase):
                 q_nope_out=_zeros(_TOKENS, _HEADS, _KV_LORA),
                 k_nope=_zeros(_TOKENS, 1, _KV_LORA),
                 topk_indices=topk,
-                forward_batch=_forward_batch(attn_dcp_metadata=metadata),
+                forward_batch=_forward_batch(
+                    attn_dcp_metadata=metadata, selective_kv_restores=restores
+                ),
                 zero_allocator="zero",
                 positions=torch.arange(_TOKENS),
                 mla_preprocess_used=False,
@@ -991,7 +1036,9 @@ class TestForwardDsaCore(CustomTestCase):
         gather.assert_not_called()
 
     def test_returns_topk_for_next_layer(self):
-        result, _, _ = self._run(_module(next_skip_topk=True))
+        result, _, _ = self._run(
+            _module(next_skip_topk=True), restores=[None, object()]
+        )
 
         self.assertEqual(result[1], "topk")
 

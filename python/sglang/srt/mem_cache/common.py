@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, cast
 
 import numpy as np
@@ -318,7 +319,7 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # retracted or rebootstrapped request resumes with its decode-computed
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
-    if not req.skip_radix_cache_insert:
+    if not req.skip_radix_cache_insert and req.selective_kv_restore is None:
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
@@ -584,6 +585,45 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     req.kv.retraction_backup = None
 
 
+def _discard_partial_restore(req: Req) -> None:
+    # The request row owns the slots, but partial KV must never be published.
+    req.skip_radix_cache_insert = True
+    req.selective_kv_restore.release()
+    req.selective_kv_restore = None
+
+
+def materialize_selective_kv_restores(reqs: list[Req]) -> None:
+    """Queue each request's missing rows before draining the batch."""
+    active = [req for req in reqs if req.selective_kv_restore is not None]
+    if not active:
+        return
+    try:
+        for req in active:
+            req.selective_kv_restore.enqueue_materialize()
+        for req in active:
+            req.selective_kv_restore.finish_materialize()
+            req.selective_kv_restore = None
+    except BaseException:
+        # Drain the rest of the batch even if one of the releases fails.
+        with ExitStack() as cleanup:
+            for req in active:
+                if req.selective_kv_restore is not None:
+                    cleanup.callback(_discard_partial_restore, req)
+        raise
+
+
+def discard_unadmitted_restore(req: Req, tree_cache: BasePrefixCache) -> None:
+    """Release private load-back slots before a request row takes ownership."""
+    state = getattr(req, "selective_kv_restore", None)
+    if state is None or req.kv.holds_kv:
+        return
+    state.release()
+    tree_cache.token_to_kv_pool_allocator.free(state.device_slots)
+    req.selective_kv_restore = None
+    req.prefix_len = state.prefix_start
+    req.host_loaded_length = 0
+
+
 def holds_kv_resources(req: Req) -> bool:
     """State can outlive the token row during partial allocation or release."""
     return req.kv.holds_kv or req.kv.holds_mamba
@@ -625,6 +665,10 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
     owned_kv_len = req.owned_kv_len()
     if trims_inflight_sampled_tail(tree_cache):
         owned_kv_len = drop_inflight_sampled_tail(req, owned_kv_len)
+    if req.selective_kv_restore is not None:
+        req.selective_kv_restore.release()
+        req.selective_kv_restore = None
+        checkpoint = False
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request

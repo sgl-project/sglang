@@ -344,6 +344,7 @@ class TestHostResourceRelease(CustomTestCase):
                 cache.cache_controller = cc
                 cache.linker = None
                 cache.host_pool_group = SimpleNamespace(destroy=buffer.clear)
+                cache.ongoing_selective_restores = set()
                 cache._pending_restore_backups = []
                 cache._backup_copy_events = []
 

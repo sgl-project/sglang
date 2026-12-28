@@ -408,6 +408,7 @@ class TestCachedStateHitMakesProgress(unittest.TestCase):
             cache = SimpleNamespace(
                 queued_backups={},
                 ongoing_write_through={},
+                ongoing_selective_restores=set(),
                 ongoing_load_back={},
                 ongoing_backup={},
                 ongoing_prefetch={},

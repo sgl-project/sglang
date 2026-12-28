@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 gives, into one prefill batch within the token, KV, request, and state-slot
 budgets. Nothing here depends on the schedule policy."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum, auto
 from functools import lru_cache
 from typing import (
@@ -61,6 +61,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
+from sglang.srt.mem_cache.common import discard_unadmitted_restore
 from sglang.srt.mem_cache.kv.alloc.demand import PrefillCost, PrefillWrite
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.prefill_match import MatchScope
@@ -308,6 +309,9 @@ class PrefillAdder:
         # Each admission must fit the batch's prefix and chunk scratch regions.
         self.kv_shard_scratch_spec = (
             self.token_to_kv_pool_allocator.shard_spec if kv_shard_size > 1 else None
+        )
+        self.allow_selective_restore = (
+            num_mixed_decode_tokens == 0 and self.kv_shard_scratch_spec is None
         )
         self.kv_shard_block_bound_pages = 0
         self.kv_shard_chunk_pages = 0
@@ -1161,7 +1165,7 @@ class PrefillAdder:
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
+        with self._lock_node(req.last_node), ExitStack() as rollback:
             admission = self._select_prefill_admission(
                 req,
                 block=block,
@@ -1245,12 +1249,23 @@ class PrefillAdder:
                         )
                         return _REJECTED[AddReqResult.NO_TOKEN]
                     promised_host_hit = req.host_hit_length
+                    allow_selective = (
+                        self.allow_selective_restore
+                        and not admission.is_chunked
+                        and not has_chunked_req
+                        and req.beam_group is None
+                    )
+                    if allow_selective:
+                        rollback.callback(
+                            discard_unadmitted_restore, req, self.tree_cache
+                        )
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
                                 best_match_node=req.best_match_node,
                                 host_hit_length=req.host_hit_length,
                                 req=req,
+                                allow_selective=allow_selective,
                             )
                         )
                 if loaded is None:
@@ -1303,7 +1318,10 @@ class PrefillAdder:
                     if isinstance(admission, AddReqResult):
                         return _REJECTED[admission]
                 req.prefix_len += req.host_loaded_length
-                if self.tree_cache.load_back_is_cache_owned():
+                if (
+                    self.tree_cache.load_back_is_cache_owned()
+                    and req.selective_kv_restore is None
+                ):
                     req.kv.protect_prefix(req.prefix_len)
                 # The transfer may have bound a slot, exposed additional FULL
                 # or changed the placement of the remaining write.
@@ -1329,6 +1347,7 @@ class PrefillAdder:
                 return _REJECTED[AddReqResult.OTHER]
 
             self._commit_prefill_admission(req, admission)
+            rollback.pop_all()
 
         if match is not None:
             match.keep()

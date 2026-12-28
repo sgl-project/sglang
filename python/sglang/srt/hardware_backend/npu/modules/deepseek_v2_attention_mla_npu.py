@@ -23,6 +23,9 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_fia_nz,
     is_mla_preprocess_enabled,
 )
+from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
+    restore_selected_main_kv,
+)
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
     dcp_extend_crop_free,
@@ -444,6 +447,7 @@ def forward_dsa_prepare_npu(
     prev_topk_indices: torch.Tensor = None,
 ):
     dynamic_scale = None
+    restores = forward_batch.selective_kv_restores
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
     # Prime the first packed prefix before QKV and indexer work is issued.
@@ -537,7 +541,8 @@ def forward_dsa_prepare_npu(
         q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
 
         w_kc = m.w_kc_qrep if replicate else m.w_kc
-        q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
+        if restores is None:
+            q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
 
         # NoPE layers (skip_rope=True, rotary_emb=None) skip rope entirely,
         # mirroring the None guard in forward_mla_prepare_npu.
@@ -565,6 +570,11 @@ def forward_dsa_prepare_npu(
             )
 
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
+        # The first indexer is the first reader of restored index-K.
+        if restores is not None and m.layer_id == 0:
+            for state in restores:
+                if state is not None:
+                    state.wait_for_index()
         topk_indices = m.indexer(
             hidden_states,
             q_lora,
@@ -574,6 +584,8 @@ def forward_dsa_prepare_npu(
             input_on_attn_tp_slices,
             dynamic_scale,
         )
+        if restores is not None:
+            restore_selected_main_kv(m.layer_id, topk_indices, forward_batch)
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
@@ -586,6 +598,15 @@ def forward_dsa_prepare_npu(
             )
     else:
         topk_indices = prev_topk_indices
+
+    if restores is not None:
+        # The query projection is independent of the selected prefix rows.
+        # Let it run while H2D and scatter complete, then fence attention.
+        if not mla_preprocess_used:
+            q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
+        for state in restores:
+            if state is not None:
+                state.wait_for_layer(m.layer_id)
 
     if partial and not replicate:
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
@@ -999,10 +1020,7 @@ def forward_dsa_core_npu(
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
     output, _ = m.o_proj(attn_bmm_output)
-    if not m.next_skip_topk:
-        return output, None
-    else:
-        return output, topk_indices
+    return output, topk_indices if m.next_skip_topk else None
 
 
 def npu_mla_preprocess(

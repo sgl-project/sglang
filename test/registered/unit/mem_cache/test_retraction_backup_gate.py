@@ -265,6 +265,7 @@ class TestRetractionBackupGate(CustomTestCase):
         cache.host_pool_group = SimpleNamespace(
             destroy=lambda: calls.append(("destroy",))
         )
+        cache.ongoing_selective_restores = set()
         cache._pending_restore_backups = [
             (
                 _Event(calls, f"restore {i}"),
