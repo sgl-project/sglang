@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 from einops import rearrange
 
+from sglang.srt.layers.attention import vision
 from sglang.srt.models import paddleocr_vl
 from sglang.srt.models.paddleocr_vl import (
     Projector,
@@ -248,20 +249,28 @@ def test_vision_attention_backend_prefers_fa2_on_sm8x(
     assert paddleocr_vl._vision_attention_backend() == expected
 
 
-def test_encoder_layer_passes_the_backend_to_its_attention(monkeypatch):
-    seen = []
+def test_encoder_backend_on_ampere(monkeypatch):
+    """Half precision on SM86 should use FA2 unless the server overrides it."""
 
-    class _Attention(nn.Module):
+    class Attention(vision.VisionAttention):
         def __init__(self, **kwargs):
-            super().__init__()
-            seen.append(kwargs["qkv_backend"])
+            nn.Module.__init__(self)
+            self.backend = self._determine_attention_backend(kwargs.get("qkv_backend"))
 
-    monkeypatch.setattr(paddleocr_vl, "VisionAttention", _Attention)
+    mm = SimpleNamespace(mm_attention_backend=None)
+    monkeypatch.setattr(vision, "get_mm", lambda: mm)
+    for module in (vision, paddleocr_vl):
+        monkeypatch.setattr(module, "is_cuda", lambda: True, raising=False)
+        monkeypatch.setattr(
+            module, "get_device_capability", lambda: (8, 6), raising=False
+        )
+    monkeypatch.setattr(torch, "get_default_dtype", lambda: torch.bfloat16)
+    monkeypatch.setattr(paddleocr_vl, "VisionAttention", Attention)
     monkeypatch.setattr(paddleocr_vl, "SiglipMLP", lambda *a, **k: nn.Identity())
-    monkeypatch.setattr(paddleocr_vl, "_vision_attention_backend", lambda: "fa2")
     config = SimpleNamespace(hidden_size=32, num_attention_heads=4, layer_norm_eps=1e-6)
-    paddleocr_vl.SiglipEncoderLayer(config)
-    assert seen == ["fa2"]
+    assert paddleocr_vl.SiglipEncoderLayer(config).self_attn.backend == "fa2"
+    mm.mm_attention_backend = "sdpa"
+    assert paddleocr_vl.SiglipEncoderLayer(config).self_attn.backend == "sdpa"
 
 
 if __name__ == "__main__":
