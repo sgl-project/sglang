@@ -27,7 +27,18 @@ class _DraftState:
             (_CORRECTOR_ROWS, _WIDTH // 2), dtype=torch.bfloat16, device=device
         )
 
-    def append(self, hidden, cache_loc, positions, cache_loc_2d, commit_lens, corr):
+    def append(
+        self,
+        hidden,
+        cache_loc,
+        positions,
+        cache_loc_2d,
+        commit_lens,
+        corr,
+        swa_cache_loc,
+    ):
+        if swa_cache_loc is not None:
+            cache_loc_2d = swa_cache_loc.view_as(cache_loc_2d)
         bs, block = cache_loc_2d.shape
         k = hidden * 2
         v = hidden + positions[:, None].to(hidden.dtype)
@@ -80,7 +91,7 @@ def _batch(bs, *, gen, device, with_corrector):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
-    def _check(self, *, with_corrector, batch_sizes):
+    def _check(self, *, with_corrector, with_swa, batch_sizes):
         device = torch.device("cuda")
         graph_state, eager_state = _DraftState(device), _DraftState(device)
         runner = DFlashAuxGraphRunner(
@@ -90,6 +101,7 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
             hidden_width=_WIDTH,
             hidden_dtype=torch.bfloat16,
             with_corrector=with_corrector,
+            with_swa=with_swa,
             device=device,
             batched_small_copy=True,
         )
@@ -102,6 +114,8 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
                 batch = _batch(
                     bs, gen=gen, device=device, with_corrector=with_corrector
                 )
+                if with_swa:
+                    batch["swa_cache_loc"] = _SLOTS - batch["cache_loc"]
                 self.assertTrue(runner.can_run_graph(bs, batch["target_hidden"]))
                 runner.load_batch(**batch).replay()
                 rows = bs * _BLOCK
@@ -112,6 +126,7 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
                     batch["cache_loc"].view(bs, _BLOCK),
                     batch["commit_lens"],
                     batch["corrector_locs"],
+                    batch.get("swa_cache_loc"),
                 )
                 torch.cuda.synchronize()
                 self.assertEqual(batch["target_hidden"].shape[0], rows)
@@ -122,9 +137,11 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
         # Exact buckets, padded batches, and smaller batches after larger ones so
         # stale static inputs from the larger batch sit in the padding.
         sizes = [16, 3, 1, 8, 5, 2, 13, 4, 7, 1, 16, 9]
-        for with_corrector in (False, True):
-            with self.subTest(with_corrector=with_corrector):
-                self._check(with_corrector=with_corrector, batch_sizes=sizes)
+        for with_corrector, with_swa in ((False, False), (True, False), (True, True)):
+            with self.subTest(with_corrector=with_corrector, with_swa=with_swa):
+                self._check(
+                    with_corrector=with_corrector, with_swa=with_swa, batch_sizes=sizes
+                )
 
     def test_capture_reuses_global_capture_stream(self):
         from sglang.srt.model_executor.runner_utils.pool import (

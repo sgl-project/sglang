@@ -173,11 +173,20 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
         self.assertEqual(self._init(worker), [])
         self.assertIsNone(worker._aux_graph_runner)
 
-    def test_no_runner_for_a_window_draft(self):
-        # The aux graphs hold no window write ids; such drafts append eagerly.
+    def test_window_draft_captures_aux_graphs_with_swa_buffer(self):
         worker = self._worker(decode_bs=[1, 2, 4], max_running_requests=4, window=True)
-        self.assertEqual(self._init(worker), [])
-        self.assertIsNone(worker._aux_graph_runner)
+        self.assertEqual(self._init(worker), [[1, 2, 4]])
+        runner = worker._aux_graph_runner
+        runner.graphs[4] = "graph4"
+        for bs in (4, 3):
+            batch = _batch(bs, seed=bs, with_corrector=False)
+            window = batch["cache_loc"] + 1000
+            runner.load_batch(**batch, swa_cache_loc=window)
+            rows = bs * _BLOCK
+            self.assertTrue(torch.equal(runner.cache_loc[:rows], batch["cache_loc"]))
+            self.assertTrue(torch.equal(runner.swa_cache_loc[:rows], window))
+        self.assertFalse(runner.swa_cache_loc[rows:].any())
+        self.assertEqual(int(runner.commit_lens[3]), 0)
 
     def test_mla_draft_uses_kv_routes(self):
         for window in (False, True):
@@ -189,7 +198,10 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
                 worker.draft_model.layers[0].self_attn = SimpleNamespace(
                     attn_mqa=SimpleNamespace(layer_id=0)
                 )
-                self.assertEqual(self._init(worker), [] if window else [[1, 2]])
+                self.assertEqual(self._init(worker), [[1, 2]])
+                self.assertEqual(
+                    worker._aux_graph_runner.swa_cache_loc is not None, window
+                )
 
     def test_plain_pool_captures_aux_graphs(self):
         worker = self._worker(decode_bs=[1, 2], max_running_requests=2)
@@ -198,7 +210,7 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
         )
         self.assertEqual(self._init(worker), [[1, 2]])
 
-    def test_window_after_owner_layer_skips_aux_graphs(self):
+    def test_window_after_owner_layer_captures_aux_graphs(self):
         worker = self._worker(decode_bs=[1, 2], max_running_requests=2)
         worker.draft_model.layers.append(
             SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_id=1)))
@@ -210,8 +222,8 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
                 owner="full",
             )
         )
-        self.assertEqual(self._init(worker), [])
-        self.assertIsNone(worker._aux_graph_runner)
+        self.assertEqual(self._init(worker), [[1, 2]])
+        self.assertIsNotNone(worker._aux_graph_runner.swa_cache_loc)
 
     def test_static_width_follows_the_projection(self):
         for projected in (False, True):

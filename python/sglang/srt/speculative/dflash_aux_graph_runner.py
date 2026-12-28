@@ -13,7 +13,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 if TYPE_CHECKING:
     from sglang.srt.model_executor.graph_memory_usage import GraphCaptureUsage
 
-# append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs)
+# append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs, swa_cache_loc)
 AuxAppendFn = Callable[
     [
         torch.Tensor,
@@ -21,6 +21,7 @@ AuxAppendFn = Callable[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        Optional[torch.Tensor],
         Optional[torch.Tensor],
     ],
     None,
@@ -42,6 +43,7 @@ class DFlashAuxGraphRunner:
         hidden_dtype: torch.dtype,
         with_corrector: bool,
         device: torch.device,
+        with_swa: bool = False,
         batched_small_copy: bool = False,
     ):
         self.capture_bs = sorted(set(int(bs) for bs in capture_bs))
@@ -67,6 +69,9 @@ class DFlashAuxGraphRunner:
             if with_corrector
             else None
         )
+        self.swa_cache_loc = (
+            torch.zeros((rows,), dtype=torch.int64, device=device) if with_swa else None
+        )
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._pool = None
 
@@ -80,6 +85,7 @@ class DFlashAuxGraphRunner:
             cache_loc.view(bs, self.block_size),
             self.commit_lens[:bs],
             self.corrector_locs[:rows] if self.corrector_locs is not None else None,
+            self.swa_cache_loc[:rows] if self.swa_cache_loc is not None else None,
         )
 
     def capture(self) -> None:
@@ -120,6 +126,7 @@ class DFlashAuxGraphRunner:
         positions: torch.Tensor,
         commit_lens: torch.Tensor,
         corrector_locs: Optional[torch.Tensor] = None,
+        swa_cache_loc: Optional[torch.Tensor] = None,
     ) -> torch.cuda.CUDAGraph:
         """Copy a batch into the static inputs and return the graph to replay."""
         bs = int(commit_lens.shape[0])
@@ -134,6 +141,13 @@ class DFlashAuxGraphRunner:
         if self.corrector_locs is not None:
             small_dsts.append(self.corrector_locs[:rows])
             small_srcs.append(corrector_locs)
+        if self.swa_cache_loc is not None:
+            if swa_cache_loc is None or swa_cache_loc.shape != cache_loc.shape:
+                raise ValueError(
+                    "DFLASH aux graph requires matching full and window cache locations."
+                )
+            small_dsts.append(self.swa_cache_loc[:rows])
+            small_srcs.append(swa_cache_loc)
         if not (self._batched_small_copy and try_small_copy(small_dsts, small_srcs)):
             for dst, src in zip(small_dsts, small_srcs):
                 dst.copy_(src)
@@ -145,6 +159,8 @@ class DFlashAuxGraphRunner:
             self.cache_loc[rows:padded_rows].zero_()
             if self.corrector_locs is not None:
                 self.corrector_locs[rows:padded_rows].zero_()
+            if self.swa_cache_loc is not None:
+                self.swa_cache_loc[rows:padded_rows].zero_()
         return self.graphs[bucket]
 
     def cleanup(self) -> None:

@@ -3087,14 +3087,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         decode_bs = sorted(target_runner.decode_cuda_graph_capture_bs)
         if not decode_bs:
             return
-        if self._draft_writes_window_kv():
-            # The aux graphs hold no sliding-window write ids, and such drafts
-            # append eagerly when serving; capturing would write a window layer
-            # without its ids.
-            logger.info(
-                "DFLASH aux CUDA graphs skipped: the draft writes sliding-window KV"
-            )
-            return
         # A verify step holds at most the running limit of this rank; past the
         # largest decode bucket the target decode is eager and so is the append.
         running = int(target_runner.max_running_requests)
@@ -3116,7 +3108,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             width, hidden_dtype = int(probe.shape[-1]), probe.dtype
 
-        def append(hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector):
+        def append(
+            hidden,
+            cache_loc,
+            positions,
+            cache_loc_2d,
+            commit_lens,
+            corrector,
+            swa_cache_loc,
+        ):
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=hidden,
                 cache_loc=cache_loc,
@@ -3124,6 +3124,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc_2d=cache_loc_2d,
                 commit_lens=commit_lens,
                 projected=projected,
+                swa_cache_loc=swa_cache_loc,
                 corrector_locs=corrector,
             )
 
@@ -3135,6 +3136,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 hidden_width=width,
                 hidden_dtype=hidden_dtype,
                 with_corrector=self.corrector is not None,
+                with_swa=self._draft_writes_window_kv(),
                 device=self.device,
                 batched_small_copy=self._batched_small_copy,
             )
@@ -3164,8 +3166,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         corrector_locs: Optional[torch.Tensor] = None,
     ) -> None:
         runner = self._aux_graph_runner
-        # The aux graphs hold no sliding-window locations: such drafts append eagerly.
-        if runner is None or swa_cache_loc is not None:
+        if runner is None or (runner.swa_cache_loc is None) != (swa_cache_loc is None):
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=target_hidden,
                 cache_loc=cache_loc,
@@ -3202,6 +3203,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc_2d=cache_loc_2d,
                 commit_lens=commit_lens,
                 projected=projected,
+                swa_cache_loc=swa_cache_loc,
                 corrector_locs=corrector_locs,
             )
             return
@@ -3211,6 +3213,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             positions=positions,
             commit_lens=commit_lens,
             corrector_locs=corrector_locs,
+            swa_cache_loc=swa_cache_loc,
         )
         if self._aux_overlap:
             self._replay_aux_overlapped(graph)
