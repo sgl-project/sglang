@@ -392,11 +392,23 @@ def finalize_post_capture_kv(
     if not model_runner.token_to_kv_pool.post_capture_active:
         return 0.0
     tic = time.perf_counter()
+    # Charge only draft pools that resize with the target after capture; eager
+    # draft pools and fixed per-request pools are already deducted from free_gb.
+    resized_draft_runners = (
+        tuple(
+            r
+            for r in draft_worker.token_indexed_draft_runners()
+            if r.token_to_kv_pool is not None and r.token_to_kv_pool.post_capture_active
+        )
+        if draft_worker is not None
+        else ()
+    )
     configurator = build_kv_cache_configurator(
         model_runner,
         draft_parallel_layout=(
             draft_worker.draft_parallel_layout if draft_worker is not None else None
         ),
+        draft_runners=resized_draft_runners,
     )
     resize = compute_post_capture_kv_resize(
         model_runner,

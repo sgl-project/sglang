@@ -718,6 +718,9 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
     def refresh_weight_copies(self) -> None:
         return
 
+    def token_indexed_draft_runners(self) -> tuple:
+        return ()
+
     @property
     def spec_v2_attn_backends(self) -> tuple:
         # Frozen draft touches no draft-extend backend; only target + draft.

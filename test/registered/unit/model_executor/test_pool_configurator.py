@@ -17,6 +17,9 @@ from sglang.test.pool_configurator_fixtures import (
     configure_dsa_model as _configure_dsa_model,
 )
 from sglang.test.pool_configurator_fixtures import (
+    make_draft_runner as _make_draft_runner,
+)
+from sglang.test.pool_configurator_fixtures import (
     make_model_runner as _make_model_runner,
 )
 from sglang.test.pool_configurator_fixtures import (
@@ -53,8 +56,7 @@ def _swa_per_token(mr):
 def _eagle_swa_pool_sizes(mr, available):
     mr.spec_algorithm.is_eagle.return_value = True
     mr.spec_algorithm.is_none.return_value = False
-    mr.spec_aux_config.eagle_draft_num_layers = 1
-    mr.spec_aux_config.eagle_draft_swa_num_layers = 1
+    mr.draft_runners = (_make_draft_runner(mr, num_layers=1, swa_num_layers=1),)
 
     with mock_cpu_env():
         cfg = _make_configurator(mr)
@@ -236,8 +238,11 @@ class TestHybridSWAConfigurator(CustomTestCase):
         )
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = draft_layers
-        mr.spec_aux_config.eagle_draft_swa_num_layers = draft_swa_layers
+        mr.draft_runners = (
+            _make_draft_runner(
+                mr, num_layers=draft_layers, swa_num_layers=draft_swa_layers
+            ),
+        )
 
         full_bytes_per_token = _full_per_token(mr)
         swa_bytes_per_token = _swa_per_token(mr)
@@ -538,6 +543,7 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
         draft_swa_layers=0,
         draft_full_layers=0,
         draft_model_config=None,
+        draft_kv_dtype=None,
     ):
         import torch
 
@@ -551,16 +557,20 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
             swa_num_kv_heads=4,
             swa_full_tokens_ratio=0.5,
         )
+        mr.kv_cache_dtype = torch.float8_e4m3fn
+        mr.model_dtype = torch.bfloat16
         if draft_swa_layers or draft_full_layers:
             mr.spec_algorithm.is_eagle.return_value = True
             mr.spec_algorithm.is_none.return_value = False
-            mr.spec_aux_config.eagle_draft_num_layers = (
-                draft_swa_layers + draft_full_layers
+            mr.draft_runners = (
+                _make_draft_runner(
+                    mr,
+                    num_layers=draft_swa_layers + draft_full_layers,
+                    swa_num_layers=draft_swa_layers,
+                    model_config=draft_model_config,
+                    kv_cache_dtype=draft_kv_dtype,
+                ),
             )
-            mr.spec_aux_config.eagle_draft_swa_num_layers = draft_swa_layers
-            mr.spec_aux_config.draft_model_config = draft_model_config
-        mr.kv_cache_dtype = torch.float8_e4m3fn
-        mr.model_dtype = torch.bfloat16
         _publish_config(self, kv_cache_dtype_skip_layers=skip_layers)
         with (
             mock_cpu_env(),
@@ -611,14 +621,12 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
 
         for skip_layers, swa_element_size in ((None, 1), (["sliding_window"], 2)):
             with self.subTest(skip_layers=skip_layers):
-                with patch(
-                    "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing."
-                    "_eagle_draft_kv_cache_dtype",
-                    return_value=torch.bfloat16,
-                ):
-                    config = self._pool_sizes(
-                        skip_layers, draft_swa_layers=2, draft_full_layers=1
-                    )
+                config = self._pool_sizes(
+                    skip_layers,
+                    draft_swa_layers=2,
+                    draft_full_layers=1,
+                    draft_kv_dtype=torch.bfloat16,
+                )
 
                 used = (
                     self._used(config, swa_element_size=swa_element_size)
@@ -633,6 +641,12 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
         the bytes per row."""
         draft_model_config = SimpleNamespace(
             attention_arch=AttentionArch.MHA,
+            is_hybrid_swa=True,
+            is_compressed_kv_arch=False,
+            hf_config=SimpleNamespace(
+                architectures=["LlamaForCausalLM"],
+                get_text_config=lambda: SimpleNamespace(),
+            ),
             get_num_kv_heads=lambda tp_size: 8,
             get_swa_num_kv_heads=lambda tp_size: 8,
             head_dim=64,
@@ -758,7 +772,7 @@ class TestEagleConfigurator(CustomTestCase):
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_standalone.return_value = False
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = eagle_draft_num_layers
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=eagle_draft_num_layers),)
 
         with mock_cpu_env():
             cfg = _make_configurator(mr)
@@ -799,7 +813,9 @@ class TestEagleConfigurator(CustomTestCase):
                     mr.spec_algorithm.is_eagle.return_value = True
                     mr.spec_algorithm.is_standalone.return_value = False
                     mr.spec_algorithm.is_none.return_value = False
-                    mr.spec_aux_config.eagle_draft_num_layers = eagle_draft_num_layers
+                    mr.draft_runners = (
+                        _make_draft_runner(mr, num_layers=eagle_draft_num_layers),
+                    )
 
                     with (
                         mock_cpu_env(tp_size=tp_size),
@@ -844,7 +860,7 @@ class TestEagleConfigurator(CustomTestCase):
         mr.model_config.hf_config.index_skip_topk_offset = 3
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = draft_num_layers
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=draft_num_layers),)
 
         with mock_cpu_env(kv_size=1):
             cfg = _make_configurator(mr)
@@ -886,7 +902,7 @@ class TestEagleConfigurator(CustomTestCase):
         _configure_dsa_model(mr)
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = draft_num_layers
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=draft_num_layers),)
 
         with mock_cpu_env(kv_size=1):
             cfg = _make_configurator(mr)
@@ -922,8 +938,14 @@ class TestEagleConfigurator(CustomTestCase):
         mr.model_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = draft_num_layers
-        mr.spec_aux_config.draft_model_config = None
+        mr.draft_runners = (
+            _make_draft_runner(
+                mr,
+                num_layers=draft_num_layers,
+                kv_cache_dtype=torch.int8,
+                kv_cache_dtype_str="int8",
+            ),
+        )
 
         with (
             get_parallel().override(attn_tp_size=1, attn_cp_size=1),
@@ -973,8 +995,8 @@ class TestDflashDraftKvBudget(CustomTestCase):
         import torch
 
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-        from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
-            SpecAuxHiddenStateConfig,
+        from sglang.srt.speculative.dflash_draft_ring import (
+            draft_kv_ring_overhead_bytes,
         )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -1011,7 +1033,16 @@ class TestDflashDraftKvBudget(CustomTestCase):
                     "sliding_window": 2048,
                 },
             )
-        return KVCacheConfigurator(
+        draft_runner = _make_draft_runner(
+            runner,
+            num_layers=5,
+            model_config=draft,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_dtype_str="bfloat16",
+            use_mla_backend=not mha,
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+        )
+        cfg = KVCacheConfigurator(
             device="cpu",
             gpu_id=0,
             attn_dp_size=1,
@@ -1027,9 +1058,6 @@ class TestDflashDraftKvBudget(CustomTestCase):
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             is_draft_worker=False,
             post_capture_kv_active=False,
-            spec_aux_config=SpecAuxHiddenStateConfig(
-                draft_model_config=draft, dflash_draft_num_layers=5
-            ),
             draft_parallel_layout=None,
             is_hybrid_swa=False,
             is_hybrid_swa_compress=False,
@@ -1041,6 +1069,12 @@ class TestDflashDraftKvBudget(CustomTestCase):
             token_to_kv_pool_allocator=None,
             memory_pool_config=None,
         )
+        cfg.fixed_kv_overhead_bytes_fn = lambda rows: draft_kv_ring_overhead_bytes(
+            draft_runner,
+            draft_parallel_layout=cfg.draft_parallel_layout,
+            req_to_token_rows=rows,
+        )
+        return cfg, draft_runner
 
     def _fp8_pool(self, *, draft):
         from dataclasses import replace
@@ -1056,8 +1090,9 @@ class TestDflashDraftKvBudget(CustomTestCase):
             patch.object(sizing_helpers, "_is_hip", True),
             patch.object(memory_pool, "is_hip", return_value=True),
         ):
+            base_cfg, _ = self._ring_target_configurator(page_size=1, num_layers=1)
             cfg = replace(
-                self._ring_target_configurator(page_size=1, num_layers=1),
+                base_cfg,
                 is_draft_worker=draft,
                 use_mla_backend=True,
                 kv_cache_dtype=torch.float8_e4m3fn,
@@ -1118,25 +1153,22 @@ class TestDflashDraftKvBudget(CustomTestCase):
                 mock_cpu_env(tp_size=8),
                 get_parallel().override(attn_dcp_size=dcp_size),
             ):
-                config = self._ring_target_configurator(
+                config, draft_runner = self._ring_target_configurator(
                     page_size=page_size, max_running_requests=48, **publish
                 )
                 with get_spec().override(speculative_dflash_draft_kv_ring=True):
-                    charged = config._dflash_draft_kv_ring_bytes()
+                    charged = config._draft_fixed_kv_overhead_bytes()
                 req_pool = config._build_req_to_token_pool(
                     max_num_reqs=config._req_pool_rows(48)
                 )
                 rows = draft_kv_ring_pool_rows_from_config(
-                    config.spec_aux_config.draft_model_config.hf_config,
+                    draft_runner.model_config.hf_config,
                     req_to_token_rows=req_pool.req_to_token.shape[0],
                     page_size=page_size,
                 )
                 # 5 layers of a (512 + 64)-wide bf16 latent row.
-                self.assertEqual(config.dflash_draft_cell_size_per_token, 5 * 576 * 2)
-                self.assertEqual(
-                    charged,
-                    (rows + page_size) * config.dflash_draft_cell_size_per_token,
-                )
+                expected_cell_size = 5 * 576 * 2
+                self.assertEqual(charged, (rows + page_size) * expected_cell_size)
 
     def test_paged_mha_draft_kv_ring_charge_matches_the_ring_pool(self):
         from sglang.srt.speculative.dflash_draft_ring import (
@@ -1146,16 +1178,16 @@ class TestDflashDraftKvBudget(CustomTestCase):
 
         page_size = 64
         with mock_cpu_env(tp_size=4):
-            config = self._ring_target_configurator(
+            config, draft_runner = self._ring_target_configurator(
                 page_size=page_size, mha=True, max_running_requests=32
             )
             with get_spec().override(speculative_dflash_draft_kv_ring=True):
-                charged = config._dflash_draft_kv_ring_bytes()
+                charged = config._draft_fixed_kv_overhead_bytes()
             req_rows = config._build_req_to_token_pool(
                 max_num_reqs=config._req_pool_rows(32)
             ).req_to_token.shape[0]
             rows = draft_kv_ring_pool_rows_from_config(
-                config.spec_aux_config.draft_model_config.hf_config,
+                draft_runner.model_config.hf_config,
                 req_to_token_rows=req_rows,
                 page_size=page_size,
             )
@@ -1163,29 +1195,41 @@ class TestDflashDraftKvBudget(CustomTestCase):
             window_left=2047, block_size=8, page_size=page_size
         )
         self.assertEqual(rows, page_size + req_rows * rows_per_req)
-        self.assertEqual(
-            charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
-        )
+        expected_cell_size = (8 // 4) * (128 + 128) * 5 * 2
+        self.assertEqual(charged, (rows + page_size) * expected_cell_size)
 
     def test_draft_kv_ring_is_charged_only_on_the_stage_with_the_draft(self):
         """Only the last PP stage builds the draft, so only it pays for the ring."""
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
         with mock_cpu_env(tp_size=4):
-            config = self._ring_target_configurator(
+            config, draft_runner = self._ring_target_configurator(
                 page_size=64, mha=True, max_running_requests=32
             )
+            worker = SimpleNamespace(
+                _hosts_draft=True,
+                draft_model_runner=draft_runner,
+                draft_parallel_layout=None,
+            )
+            config.fixed_kv_overhead_bytes_fn = lambda rows: (
+                DFlashWorkerV2.fixed_kv_overhead_bytes(worker, rows)
+            )
             with get_spec().override(speculative_dflash_draft_kv_ring=True):
-                charged = config._dflash_draft_kv_ring_bytes()
-                config.pp_size = 2
-                for is_last_rank, expected in ((True, charged), (False, 0)):
-                    config.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
-                    self.assertEqual(config._dflash_draft_kv_ring_bytes(), expected)
+                charged = config._draft_fixed_kv_overhead_bytes()
+                for hosts_draft, expected in ((True, charged), (False, 0)):
+                    worker._hosts_draft = hosts_draft
+                    self.assertEqual(config._draft_fixed_kv_overhead_bytes(), expected)
         self.assertGreater(charged, 0)
 
     def test_hybrid_swa_budget_shrinks_by_draft_pool(self):
         """The HybridSWA budget must charge the DFLASH draft pool."""
+        import torch
+
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
         available = 10_000_000
 
-        def _tokens(draft_kv_per_token):
+        def _tokens(with_draft):
             mr = _make_model_runner(
                 self,
                 is_hybrid_swa=True,
@@ -1194,18 +1238,21 @@ class TestDflashDraftKvBudget(CustomTestCase):
                 swa_num_kv_heads=4,
             )
             mr.spec_algorithm.is_dflash_family.return_value = True
-            mr.dflash_draft_cell_size_per_token = draft_kv_per_token
-            mr.spec_aux_config = SimpleNamespace(
-                eagle_draft_num_layers=None,
-                dflash_draft_num_layers=5,
-                draft_model_config=None,
-            )
+            if with_draft:
+                mr.draft_runners = (
+                    _make_draft_runner(
+                        mr,
+                        num_layers=5,
+                        kv_cache_dtype=torch.bfloat16,
+                        spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                    ),
+                )
             with mock_cpu_env():
                 cfg = _make_configurator(mr)
                 config = cfg.calculate_pool_sizes(available, get_schedule().page_size)
             return config.full_max_total_num_tokens
 
-        self.assertLess(_tokens(10240), _tokens(None))
+        self.assertLess(_tokens(True), _tokens(False))
 
 
 class TestSWAPoolFloor(CustomTestCase):

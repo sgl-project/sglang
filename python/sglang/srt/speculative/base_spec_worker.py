@@ -51,6 +51,14 @@ class BaseSpecWorker(ABC):
         """All draft ``ModelRunner`` instances owned by this worker; () when none."""
         return ()
 
+    def token_indexed_draft_runners(self) -> tuple[ModelRunner, ...]:
+        """Draft runners whose KV pool is indexed by target token ids."""
+        return self.draft_model_runners()
+
+    def fixed_kv_overhead_bytes(self, req_to_token_rows: int) -> int:
+        """Request-scoped draft GPU memory deducted from the KV budget before sizing."""
+        return 0
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         runners = self.draft_model_runners()
