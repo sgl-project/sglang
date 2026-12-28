@@ -221,7 +221,7 @@ def kv_event_block_size_of(cfg: Any) -> int:
     """Width KV events are emitted at.
 
     Under DCP the radix tree pages at ``page_size * dcp_size``
-    (`mem_cache/kv_cache_builder.py`), and subscribers key on this.
+    (`mem_cache/tree_cache_builder.py`), and subscribers key on this.
     """
     return cfg.page_size * cfg.dcp_size
 
@@ -284,7 +284,9 @@ def mamba_path_state_cap_of(cfg: Any) -> int:
     """The per-path Mamba state cap the tree enforces."""
     if cfg.mamba_max_states_per_path is not None:
         return cfg.mamba_max_states_per_path
-    return 1 if cfg.hybrid_cache_checkpoints_level < 3 else -1
+    if cfg.hybrid_cache_checkpoints_level >= 3:
+        return -1
+    return 2 if cfg.hybrid_cache_checkpoint_policy == "both" else 1
 
 
 def collect_model_override_declarations(
@@ -578,6 +580,8 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
             )
             return {"kv_cache_dtype": "bfloat16"}
         return {}
+    if get_platform().is_mlu:
+        return {"kv_cache_dtype": "bfloat16"} if view.kv_cache_dtype == "auto" else {}
 
     if kimi_k31:
         return _kimi_k31_kv_cache_dtype(view)
@@ -844,6 +848,9 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             declared.get("dsa_topk_backend", view.dsa_topk_backend),
         )
         return declared
+    if get_platform().is_mlu:
+        # MLU's unified attention backend owns both DSA phases and indexer selection.
+        return {}
 
     import torch
 
@@ -2308,6 +2315,8 @@ def _moe_runner_fusion_disable(view: Any) -> dict:
             "FlashInfer batch-invariant MoE is enabled. --disable-shared-experts-fusion is automatically set."
         )
         return {"disable_shared_experts_fusion": True}
+    if view.device == "mlu":
+        return {"disable_shared_experts_fusion": True}
     return {}
 
 
@@ -2352,6 +2361,7 @@ _A2A_EP_SPANNING_BACKENDS = frozenset(
         "pplx",
         "ascend_ops",
         "deepep_v2",
+        "mlu",
     }
 )
 
@@ -2368,6 +2378,8 @@ def _a2a_backend_overrides(view: Any) -> dict:
         moe_a2a_backend = "deepep"
     if moe_a2a_backend != view.moe_a2a_backend:
         return {"moe_a2a_backend": moe_a2a_backend}
+    if moe_a2a_backend == "mlu" and view.moe_runner_backend == "auto":
+        return {"moe_runner_backend": "mlu"}
     return {}
 
 
@@ -2382,6 +2394,28 @@ def _a2a_ep_size(view: Any) -> dict:
             )
         return {"ep_size": view.tp_size}
     return {}
+
+
+# Arbitrary: long enough that only a request passed over for minutes ages, so
+# the caps leave shortest-prefill-first's order alone under normal load.
+DEFAULT_SHORTEST_PREFILL_AGE_CAP_S = 240.0
+
+
+@register_post_process
+def _shortest_prefill_age_cap_default(view: Any) -> dict:
+    if view.shortest_prefill_age_cap_s is not None:
+        return {}
+    if (
+        view.schedule_policy != "shortest-prefill-first"
+        or view.shortest_prefill_aging_factor
+        or view.pp_size > 1
+        or view.dllm_algorithm is not None
+    ):
+        return {"shortest_prefill_age_cap_s": 0.0}
+    cap = DEFAULT_SHORTEST_PREFILL_AGE_CAP_S
+    if view.shortest_prefill_hard_age_cap_s is not None:
+        cap = min(cap, view.shortest_prefill_hard_age_cap_s)
+    return {"shortest_prefill_age_cap_s": cap}
 
 
 @register_post_process

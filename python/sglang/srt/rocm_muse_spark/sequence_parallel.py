@@ -5,9 +5,9 @@ pooler / unpooler on 1/TP of the tokens (each rank keeps a contiguous shard, pad
 Attention and the experts still see every token:
 
 * Ulysses (``SGLANG_ROCM_MUSE_PREFILL_ULYSSES``): each rank projects its own token shard for every head with the
-  gathered QKV/gate weight, an all-to-all hands every rank all tokens of its own heads, attention and the output
-  norm/gate run as under TP, a second all-to-all returns all heads of the rank's tokens and the full O projection
-  finishes them without a reduction. Per 16K tokens and layer that moves ~95 MB per rank instead of the
+  gathered QKV/gate weight. All-to-all sends Q/K/V to the ranks that own the heads and returns their
+  attention outputs. The output gate stays on the token shard for the norm and full O projection.
+  Per 16K tokens and layer this moves ~95 MB per rank instead of the
   all-gather + reduce-scatter's ~450 MB. Without it the shard is all-gathered before attention and the
   attention output reduce-scattered. With ``SGLANG_ROCM_MUSE_ULYSSES_PIPELINE`` both all-to-alls run in row chunks
   of the shard on a side stream, each overlapped with the projection of a neighbouring chunk.
@@ -62,9 +62,7 @@ ULYSSES_QKV_MIN_TAIL_ROWS = 1536
 
 _PREFILL_SP = envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
 _PREFILL_ULYSSES = envs.SGLANG_ROCM_MUSE_PREFILL_ULYSSES.get()
-_ULYSSES_LOCAL_GATE = envs.SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE.get()
 _ULYSSES_PIPELINE = envs.SGLANG_ROCM_MUSE_ULYSSES_PIPELINE.get()
-PREFILL_FP8_HIPBLASLT = envs.SGLANG_ROCM_MUSE_PREFILL_FP8_HIPBLASLT.get()
 _ULYSSES_FP8_PRESHUFFLE = envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
 _comm_stream = None
 _TLX_SP = envs.SGLANG_USE_TLX_SP_COLLECTIVES.get()
@@ -825,39 +823,15 @@ def ulysses_attention(
             attention, x, x_fp8, positions, forward_batch, sp, group, plan
         )
     qkv = _qkv_projection(attention, x, x_fp8).view(rows, world, -1)
-    if _ULYSSES_LOCAL_GATE:
-        return _ulysses_attention_local_gate(
-            attention, qkv, positions, forward_batch, sp, group
-        )
-    # [rows, hidden] shard -> all-to-all -> [world * rows, q|k|v|gate of this rank's heads]
-    send = _symmetric_empty((world, rows, qkv.shape[2]), qkv)
-    send.copy_(qkv.transpose(0, 1))
-    qkv = _all_to_all(send, group).view(world * rows, -1)
-    q, k, v, o_gate = qkv[: sp.num_tokens].split(
-        [attention.q_size, attention.kv_size, attention.kv_size, attention.q_size],
-        dim=-1,
+    return _ulysses_attention_local_gate(
+        attention, qkv, positions, forward_batch, sp, group
     )
-    q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
-    out = attention._fused_o_norm_gate.forward(out, o_gate)
-    # [tokens, this rank's heads] -> all-to-all -> full O projection of this rank's token shard
-    out = _pad_rows_symmetric(out, sp.padded)
-    shard_rows = sp.padded // world
-    heads = _all_to_all(out, group).view(world, shard_rows, -1)
-    if attention.ulysses_o_fp8 is not None:
-        # The row quantization reads the head blocks in place, no transposed copy.
-        xq, xs = quantize_head_rows_fp8(heads)
-        return fp8_prefill_gemm(xq, xs, attention.ulysses_o_fp8, PREFILL_FP8_HIPBLASLT)
-    heads = heads.transpose(0, 1).reshape(shard_rows, -1)
-    return F.linear(heads, attention.ulysses_o_weight)
 
 
 def _qkv_projection(attention, x, x_fp8) -> torch.Tensor:
     if attention.ulysses_qkv_fp8 is not None:
         xq, xs = x_fp8 if x_fp8 is not None else quantize_rows_fp8(x)
-        return fp8_prefill_gemm(
-            xq, xs, attention.ulysses_qkv_fp8, PREFILL_FP8_HIPBLASLT
-        )
+        return fp8_prefill_gemm(xq, xs, attention.ulysses_qkv_fp8)
     return F.linear(x, attention.ulysses_qkv_weight)
 
 
@@ -883,7 +857,7 @@ def _gated_heads_fp8(
 def _o_projection(attention, heads: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     if attention.ulysses_o_fp8 is not None:
         xq, xs = _gated_heads_fp8(attention, heads, gate)
-        return fp8_prefill_gemm(xq, xs, attention.ulysses_o_fp8, PREFILL_FP8_HIPBLASLT)
+        return fp8_prefill_gemm(xq, xs, attention.ulysses_o_fp8)
     heads = _gated_heads(attention, heads, gate)
     rows = heads.shape[1]
     return F.linear(heads.transpose(0, 1).reshape(rows, -1), attention.ulysses_o_weight)
@@ -929,13 +903,12 @@ def _ulysses_chunk_plan(
     """(QKV-side, output-side) row ranges of the pipelined Ulysses shard, or None when it runs unchunked. FP8
     projections only: aiter's CK FP8 GEMM runs one kernel config for every M >= 1024 (no tuned rows for these
     shapes) and the gfx1250 MXFP8 GEMM one per weight shape, while hipBLASLt picks its BF16 algorithm per M. A chunk
-    at a ``HIPBLASLT_ROWS`` width runs hipBLASLt's row-wise FP8 GEMM where the whole shard runs CK (with
-    ``PREFILL_FP8_HIPBLASLT``; e.g. a 4096-row shard's QKV chunks of 2560 + 1536 rows), so its rows can be one BF16
+    at a ``HIPBLASLT_ROWS`` width runs hipBLASLt's row-wise FP8 GEMM where the whole shard runs CK
+    (e.g. a 4096-row shard's QKV chunks of 2560 + 1536 rows), so its rows can be one BF16
     ulp off the whole-shard rows; chunks that stay on CK are bit-identical to them.
     Every chunk keeps at least 1024 rows."""
     if not (
         _ULYSSES_PIPELINE
-        and _ULYSSES_LOCAL_GATE
         and attention.ulysses_qkv_fp8 is not None
         and attention.ulysses_o_fp8 is not None
     ):
@@ -990,9 +963,7 @@ def _pipelined_qkv_all_to_all(attention, x, x_fp8, group, qkv_chunks, o_chunks):
     recv.record_stream(comm)
     gates = [x.new_empty((world, hi - lo, attention.q_size)) for lo, hi in o_chunks]
     for lo, hi in qkv_chunks:
-        qkv = fp8_prefill_gemm(
-            xq[lo:hi], xs[lo:hi], attention.ulysses_qkv_fp8, PREFILL_FP8_HIPBLASLT
-        )
+        qkv = fp8_prefill_gemm(xq[lo:hi], xs[lo:hi], attention.ulysses_qkv_fp8)
         qkv = qkv.view(hi - lo, world, -1)
         # Each chunk has its own region of the TLX workspace: the main stream fills the next one while the side
         # stream still sends this one.
@@ -1054,9 +1025,7 @@ def _pipelined_o_projection(attention, out, gates, group, o_chunks, hidden):
         heads.record_stream(main)
         xq, xs = _gated_heads_fp8(attention, heads, gate)
         # Written in place: a per-chunk copy runs at a sixth of its speed next to the RCCL kernels.
-        fp8_prefill_gemm_into(
-            result[lo:hi], xq, xs, attention.ulysses_o_fp8, PREFILL_FP8_HIPBLASLT
-        )
+        fp8_prefill_gemm_into(result[lo:hi], xq, xs, attention.ulysses_o_fp8)
     return result
 
 
