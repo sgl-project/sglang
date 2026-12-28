@@ -61,7 +61,6 @@ logger = init_logger(__name__)
 _COLLECTIVE_REQ_TYPES = (
     InitWeightsUpdateGroupReqInput,
     UpdateWeightsFromDistributedReqInput,
-    UpdateWeightFromTensorReqInput,
     DestroyWeightsUpdateGroupReqInput,
 )
 
@@ -76,6 +75,7 @@ _CONTROL_REQ_TYPES = (
     ListLorasReq,
     ShutdownReq,
     UpdateWeightFromDiskReqInput,
+    UpdateWeightFromTensorReqInput,
     UpdateWeightFromTensorCheckerReqInput,
     GetWeightsChecksumReqInput,
     ReleaseMemoryOccupationReqInput,
