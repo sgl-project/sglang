@@ -99,6 +99,8 @@ from sglang.srt.layers.qk_norm import (
     fused_qk_gemma_rmsnorm_with_gate,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import Fp8LinearInput
+from sglang.srt.layers.quantization.quark.quark import accepts_quark_fp8_rows
 from sglang.srt.layers.quantization.row_fp8_weights import (
     expand_row_scale_weights,
     get_row_fp8_precision,
@@ -355,7 +357,10 @@ def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
         if _linear_accepts_fp8_tuple(linear):
             return (hs_fp8, hs_scale)
         return hs_bf16
-    if len(hidden_states) == 2 and _linear_accepts_fp8_tuple(linear):
+    if len(hidden_states) == 2 and (
+        _linear_accepts_fp8_tuple(linear)
+        or accepts_quark_fp8_rows(linear, hidden_states)
+    ):
         return hidden_states
     raise TypeError(
         f"{linear.__class__.__name__} cannot consume fused AR quant tuple input"
@@ -1642,7 +1647,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
     def _prepare_qkv_gate(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         prepared = getattr(forward_batch, "_qwen_mtp_qkv", None)

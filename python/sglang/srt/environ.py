@@ -383,6 +383,7 @@ class Envs:
     # Shard the Qwen4-Exp PLE n-gram embedding within each attention-TP group
     # instead of gathering DP tokens for a global-TP lookup.
     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
+    SGLANG_OPT_QWEN4_SHARED_ATTN_QUANT = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives

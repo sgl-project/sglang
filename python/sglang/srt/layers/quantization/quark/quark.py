@@ -1369,6 +1369,17 @@ class QuarkLinearMethod(SchemeLinearMethodMixin, LinearMethodBase):
         self.quant_config = quantization_config
 
 
+def accepts_quark_fp8_rows(
+    layer: torch.nn.Module, x: tuple[torch.Tensor, ...] | None = None
+) -> bool:
+    return (
+        isinstance(layer, LinearBase)
+        and isinstance(layer.quant_method, QuarkLinearMethod)
+        and isinstance(layer.scheme, QuarkW8A8Fp8)
+        and layer.scheme.accepts_fp8_rows(layer, x)
+    )
+
+
 class QuarkFusedMoEMethod(FusedMoEMethodBase):
     def __init__(self, quantization_config: QuarkConfig):
         self.quantization_config = quantization_config

@@ -38,6 +38,7 @@ from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
+from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
@@ -84,7 +85,13 @@ from sglang.srt.layers.ple_host_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import (
+    Fp8LinearInput,
+    fp8_linear_input_rows,
+    quantize_fp8_rows,
+)
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.quark.quark import accepts_quark_fp8_rows
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedEmbeddingMethod,
     register_gfx950_unquantized_gemm_shapes,
@@ -126,6 +133,7 @@ from sglang.srt.models.qwen3_5 import (
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
     get_forward,
+    get_lora,
     get_memory,
     get_model,
     get_parallel,
@@ -134,12 +142,14 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
+    is_hip,
     is_npu,
     logger,
 )
 from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
+_is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
@@ -198,7 +208,7 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
         # layers. For 8 buckets / 16K tokens / topk512 / 12 layers: 3 GiB -> 384 MiB
         # shared. Graphs captured on a smaller bridge keep writing and reading it.
-        output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
+        output = topk.new_empty((fp8_linear_input_rows(hidden_states), topk.shape[1]))
         layer._qsa_prefill_topk_bridges.insert(0, output)
     output.fill_(0)
     output[: topk.shape[0]].copy_(topk)
@@ -2202,6 +2212,12 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self._share_qsa_fp8 = (
+            self.is_qsa
+            and _is_hip
+            and envs.SGLANG_OPT_QWEN4_SHARED_ATTN_QUANT.get()
+            and not (get_lora().enable_lora or get_lora().lora_paths)
+        )
         self.kv_fp4_quant = (
             config.source_model_type in QWEN4_MODEL_TYPES
             and get_model().kv_cache_dtype != "fp4_e4m3_block16"
@@ -2218,14 +2234,38 @@ class Qwen4ExpAttentionDecoderLayer(
             )
         self._init_qwen4_exp_layer_extensions(config, layer_id, quant_config, prefix)
 
+    def _prepare_shared_qsa_input(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Fp8LinearInput:
+        if (
+            not isinstance(hidden_states, torch.Tensor)
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_cuda
+            or hidden_states.ndim != 2
+            or hidden_states.shape[0] == 0
+            or not hidden_states.is_contiguous()
+            or torch.compiler.is_compiling()
+            or get_forward().sp_active
+            or not accepts_quark_fp8_rows(self.qkv_proj)
+            or not accepts_quark_fp8_rows(self.indexer.index_qk_proj)
+        ):
+            return hidden_states
+
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
+        if not isinstance(
+            backend, QwenSparseAttnBackend
+        ) or backend.should_reuse_mtp_sparse_indices(forward_batch):
+            return hidden_states
+        return quantize_fp8_rows(hidden_states)
+
     def _compute_qsa_topk_indices(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
-            rows = hidden_states.shape[0]
+            rows = fp8_linear_input_rows(hidden_states)
             bridges = self._qsa_prefill_topk_bridges
             output = (
                 bridges[0][:rows] if bridges and bridges[0].shape[0] >= rows else None
@@ -2252,7 +2292,7 @@ class Qwen4ExpAttentionDecoderLayer(
 
     def _compute_qsa_topk_indices_eager(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
@@ -2312,15 +2352,19 @@ class Qwen4ExpAttentionDecoderLayer(
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
         attention_kwargs = {}
+        projection_input = hidden_states
+        if self._share_qsa_fp8 and not idle_qsa:
+            projection_input = self._prepare_shared_qsa_input(
+                hidden_states=hidden_states, forward_batch=forward_batch
+            )
         if overlap_indexer:
-            # Safe to overlap: the indexer reads only hidden_states/positions,
-            # and writes QSA-private pool buffers.
+            # The indexer may read FP8 data and scales from the current stream.
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
 
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
-            hidden_states=hidden_states,
+            hidden_states=projection_input,
             forward_batch=forward_batch,
         )
         if idle_qsa:
@@ -2343,7 +2387,7 @@ class Qwen4ExpAttentionDecoderLayer(
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
                 topk_indices = self._compute_qsa_topk_indices(
-                    hidden_states, positions, forward_batch
+                    projection_input, positions, forward_batch
                 )
             current_stream.wait_stream(self.alt_stream)
             # Allocated on alt_stream, consumed by attention on the current
@@ -2358,7 +2402,7 @@ class Qwen4ExpAttentionDecoderLayer(
                     self.attn, k, v, forward_batch
                 )
             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
-                hidden_states, positions, forward_batch
+                projection_input, positions, forward_batch
             )
 
         if (

@@ -3653,6 +3653,28 @@ def apply_fp8_linear_bmm_flashinfer(
     return output.view(*output_shape)
 
 
+Fp8LinearInput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+def fp8_linear_input_rows(x: Fp8LinearInput) -> int:
+    return (x[0] if isinstance(x, tuple) else x).shape[0]
+
+
+def slice_fp8_linear_input(x: Fp8LinearInput, num_rows: int) -> Fp8LinearInput:
+    if isinstance(x, tuple):
+        data, scales = x
+        return data[:num_rows], scales[:num_rows]
+    return x[:num_rows]
+
+
+def supports_hip_rowwise_fp8_linear() -> bool:
+    return _is_hip and (USE_ROWWISE_TORCH_SCALED_MM or _use_aiter_ck)
+
+
+def quantize_fp8_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return per_token_group_quant_fp8(x, group_size=x.shape[1])
+
+
 def apply_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -3783,9 +3805,7 @@ def apply_fp8_linear(
                         use_per_token_if_dynamic=use_per_token_if_dynamic,
                     )
                 else:
-                    qinput, x_scale = per_token_group_quant_fp8(
-                        input_2d, group_size=input_2d.shape[1]
-                    )
+                    qinput, x_scale = quantize_fp8_rows(input_2d)
     if _is_cuda and is_batch_invariant_mode_enabled():
         output = _triton_scaled_mm_deterministic(
             qinput=qinput,

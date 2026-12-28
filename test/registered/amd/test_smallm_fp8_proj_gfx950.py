@@ -32,6 +32,25 @@ def _per_token_scheme():
     )
 
 
+class _QuarkPerToken:
+    def get_quant_method(self, layer, prefix):
+        from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
+
+        layer.scheme = _per_token_scheme()
+        return QuarkLinearMethod(self)
+
+
+def _load_quark_projection(proj):
+    proj.weight.data.copy_(
+        (torch.randn_like(proj.weight, dtype=torch.float32) * 0.05).to(
+            proj.weight.dtype
+        )
+    )
+    proj.weight_scale.data.uniform_(0.001, 0.011)
+    proj.quant_method.process_weights_after_loading(proj)
+    return proj
+
+
 @unittest.skipUnless(is_gfx95_supported(), "gfx950 (MI35x) only")
 class TestSmallMFp8ProjGfx950(CustomTestCase):
     @classmethod
@@ -167,14 +186,8 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
 
     def test_quark_row_linear_takes_producer_tuple(self):
         from sglang.srt.layers.linear import RowParallelLinear
-        from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
         from sglang.srt.runtime_context import get_context, get_parallel
         from sglang.test.layer_ut_utils import init_single_process_dist
-
-        class _QuarkPerToken:
-            def get_quant_method(self, layer, prefix):
-                layer.scheme = _per_token_scheme()
-                return QuarkLinearMethod(self)
 
         init_single_process_dist()
         with (
@@ -182,19 +195,16 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
             get_context().override_server_args(),
         ):
             # TP4 GDN out_proj / attention o_proj, loaded the way Quark checkpoints are
-            proj = RowParallelLinear(
-                2048,
-                4096,
-                bias=False,
-                reduce_results=False,
-                params_dtype=torch.bfloat16,
-                quant_config=_QuarkPerToken(),
-            ).cuda()
-            proj.weight.data.copy_(
-                (torch.randn(4096, 2048, device="cuda") * 0.05).to(torch.float8_e4m3fn)
+            proj = _load_quark_projection(
+                RowParallelLinear(
+                    2048,
+                    4096,
+                    bias=False,
+                    reduce_results=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=_QuarkPerToken(),
+                ).cuda()
             )
-            proj.weight_scale.data.copy_(torch.rand(4096, device="cuda") * 0.01 + 1e-3)
-            proj.quant_method.process_weights_after_loading(proj)
             for t in (1, 4, 36):
                 fused, _, plain = self.producers(t)
                 for f, p in zip(fused, plain):
@@ -206,6 +216,47 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
                         self.assertTrue(torch.equal(got, ref))
             with _off(), self.assertRaises(AssertionError):
                 proj(fused[0]())
+
+    def test_shared_tuple_matches_both_projections_without_smallm(self):
+        """QSA's shared FP8 pair preserves both projections outside small-M."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
+        from sglang.srt.layers.quantization.fp8_utils import (
+            quantize_fp8_rows,
+            slice_fp8_linear_input,
+        )
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+        from sglang.srt.models.qwen3_5 import _select_fused_ar_input_for_linear
+        from sglang.srt.runtime_context import get_context
+        from sglang.test.layer_ut_utils import init_single_process_dist
+
+        init_single_process_dist()
+        with (
+            get_context().override_server_args(),
+            envs.SGLANG_OPT_QWEN4_SHARED_ATTN_QUANT.override(True),
+            set_default_torch_dtype(torch.bfloat16),
+            _off(),
+        ):
+            qkv = _load_quark_projection(
+                ColumnParallelLinear(
+                    4096,
+                    4608,
+                    bias=False,
+                    quant_config=_QuarkPerToken(),
+                    parallel_group="replicated",
+                ).cuda()
+            )
+            indexer = _load_quark_projection(
+                ReplicatedLinear(
+                    4096, 1024, bias=False, quant_config=_QuarkPerToken()
+                ).cuda()
+            )
+            x = torch.randn(41, 4096, device="cuda", dtype=torch.bfloat16)
+            shared = quantize_fp8_rows(x)
+            qkv_output, _ = qkv(_select_fused_ar_input_for_linear(shared, qkv))
+            index_output, _ = indexer(slice_fp8_linear_input(shared, 17))
+            torch.testing.assert_close(qkv_output, qkv(x)[0], rtol=0, atol=0)
+            torch.testing.assert_close(index_output, indexer(x[:17])[0], rtol=0, atol=0)
 
     def test_graph_replay_matches_eager(self):
         (w_in, s_in, _), _, (w_out, s_out, _) = self.shapes[:3]
