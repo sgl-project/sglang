@@ -33,6 +33,8 @@ from sglang.srt.mem_cache.evict_policy import (
     StateCostStrategy,
     TLRUStrategy,
 )
+from sglang.srt.mem_cache.unified_cache.linker_config import requires_mori_fabric_pool
+from sglang.srt.runtime_context import get_buffer, get_context, get_memory
 
 _EVICTION_POLICY_FACTORIES: dict[str, Callable[..., EvictionStrategy]] = {
     "lru": LRUStrategy,
@@ -67,18 +69,21 @@ def get_eviction_strategy(
 def maybe_init_custom_mem_pool(
     device: str,
 ) -> Tuple[bool, Optional[Any], Optional[str]]:
-    """
-    Initialize custom memory pool based on environment variable.
-
-    This function can be modified to support more features that require a custom memory pool.
-
-    Args:
-        device: The device to allocate memory on
-
-    Returns:
-        Tuple of (enable_custom_mem_pool, custom_mem_pool, custom_mem_pool_type)
-    """
+    """Return whether a custom KV pool is enabled, the pool, and its type."""
     enable_custom_mem_pool = envs.SGLANG_CUSTOM_MEM_POOL.get() is not None
+    if get_context().is_config_namespace_published(
+        "memory"
+    ) and requires_mori_fabric_pool(get_memory()):
+        if enable_custom_mem_pool:
+            raise ValueError("mori_fabric is incompatible with SGLANG_CUSTOM_MEM_POOL")
+
+        from mori.io import make_fabric_mem_pool
+
+        with torch.cuda.device(device):
+            pool = get_buffer(
+                f"mori_fabric_pool_{torch.cuda.current_device()}", make_fabric_mem_pool
+            )
+        return True, pool, "mori_fabric"
 
     if enable_custom_mem_pool:
         # The allocator ships in the mooncake package, but the pool it returns is

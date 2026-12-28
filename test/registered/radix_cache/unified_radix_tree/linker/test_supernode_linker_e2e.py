@@ -8,11 +8,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import requests
-from cuda.bindings import driver
 from transformers import AutoTokenizer
 
+from sglang.srt.utils import is_hip
 from sglang.srt.utils.cuda_vmm_utils import check_drv
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kl_multiturn_utils import _replay_and_compare_kl
 from sglang.test.kl_test_utils import _extract_output_logprobs, _flush_cache
 from sglang.test.test_utils import (
@@ -24,12 +24,21 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=525, stage="extra-b", runner_config="8-gpu-b300")
+register_amd_ci(est_time=240, suite="base-b-test-2-gpu-large-amd")
 
 PAGE_SIZE = 64
 PREFIX_LEN = 4096
 # The suffix and generated continuation fit in one uncached page.
 SUFFIX_LEN = 16
 OUTPUT_LEN = 32
+
+
+def _supports_nvlink_fabric():
+    from cuda.bindings import driver
+
+    check_drv(driver.cuInit(0), "initialize CUDA")
+    attr = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
+    return check_drv(driver.cuDeviceGetAttribute(attr, 0), "query FABRIC support")
 
 
 def _fabric_peer_config(directory, urls, tp_size):
@@ -65,14 +74,10 @@ class SupernodeLinkerE2EMixin:
     def _peer_config(cls, directory):
         # Some single-node runners lack IMEX. Select the transport before
         # launch so a failed FABRIC transfer can never retry over IPC.
-        check_drv(driver.cuInit(0), "initialize CUDA")
-        attr = (
-            driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
-        )
-        if check_drv(driver.cuDeviceGetAttribute(attr, 0), "query FABRIC support"):
+        if not is_hip() and _supports_nvlink_fabric():
             return _fabric_peer_config(directory, cls.urls, cls.tp_size)
         return {
-            "transport": "nvlink_ipc",
+            "transport": "mori_xgmi" if is_hip() else "nvlink_ipc",
             "peers": {
                 url: [f"{directory}/{i}-{rank}.sock" for rank in range(cls.tp_size)]
                 for i, url in enumerate(cls.urls)
@@ -215,6 +220,7 @@ class TestSupernodeLinkerE2E(SupernodeLinkerE2EMixin, CustomTestCase):
     model = "Qwen/Qwen3-0.6B"
 
 
+@unittest.skipIf(is_hip(), "NVFP4 checkpoint")
 class TestSupernodeLinkerGLM52E2E(SupernodeLinkerE2EMixin, CustomTestCase):
     # The 4096-token prefix exceeds GLM-5.2's 2048-token indexer top-k.
     model = "nvidia/GLM-5.2-NVFP4"

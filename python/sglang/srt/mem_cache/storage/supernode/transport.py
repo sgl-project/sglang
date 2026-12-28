@@ -309,6 +309,29 @@ def _row_runs(source_rows, target_rows, step: int):
     yield source, target, count
 
 
+def _prepare_peer_copy(source_rows, target_rows, entry, buffers):
+    if len(source_rows) != len(target_rows):
+        raise ValueError("Peer row count differs from local allocation")
+    if not source_rows:
+        return [], []
+    row_step = entry._row_span
+    runs = list(_row_runs(source_rows, target_rows, row_step))
+    lowest, highest = min(source_rows), max(source_rows)
+    metadata = (record for component in entry.buffer_meta for record in component)
+    pairs = list(zip(metadata, buffers, strict=True))
+    for (_, stride, row_size), descriptor in pairs:
+        # Both wire descriptors end with the tensor's byte length.
+        limit = descriptor[-1]
+        if (
+            limit <= 0
+            or lowest < 0
+            or highest * stride + row_size > limit
+            or row_size != stride * row_step
+        ):
+            raise ValueError("Invalid peer allocation range or row layout")
+    return runs, pairs
+
+
 class PeerTransport(ABC):
     """Accelerator-agnostic data-plane transport for peer-to-peer device copies.
 
@@ -477,26 +500,13 @@ class NVLinkTransport(PeerTransport):
             return reservation.base
 
     def copy(self, source_rows, target_rows, entry, buffers, stream) -> int:
-        if len(source_rows) != len(target_rows):
-            raise ValueError("Peer row count differs from local allocation")
-        metadata = [record for component in entry.buffer_meta for record in component]
-        if not source_rows:
+        runs, pairs = _prepare_peer_copy(source_rows, target_rows, entry, buffers)
+        if not runs:
             return 0
-        row_step = entry._row_span
-        runs = list(_row_runs(source_rows, target_rows, row_step))
-        lowest, highest = min(source_rows), max(source_rows)
         stream_handle = stream if isinstance(stream, int) else stream.cuda_stream
         total = 0
-        for (target_base, stride, row_size), (handle, size, offset, limit) in zip(
-            metadata, buffers, strict=True
-        ):
-            if (
-                not 0 <= offset <= size
-                or not 0 < limit <= size - offset
-                or lowest < 0
-                or highest * stride + row_size > limit
-                or row_size != stride * row_step
-            ):
+        for (target_base, stride, row_size), (handle, size, offset, limit) in pairs:
+            if not 0 <= offset <= size - limit:
                 raise ValueError("Invalid peer allocation range or row layout")
             key = handle, size
             if key not in self.imports:
@@ -526,13 +536,20 @@ def create_peer_transport(device: int, config: dict[str, Any]) -> PeerTransport:
     ``config["transport"]`` may be:
     - ``"nvlink_ipc"`` (default, alias ``"ipc"``): CUDA IPC via :class:`NVLinkTransport`.
     - ``"nvlink_fabric"`` (alias ``"fabric"``): CUDA VMM FABRIC via :class:`NVLinkTransport`.
+    - ``"mori_xgmi"`` or ``"mori_fabric"``: HIP IPC or FABRIC via MoRI-IO.
     - ``"dynamic"`` or a dict ``{"backend": "dynamic", "module_path": ...,
       "class_name": ..., "config": {...}}``: loads a custom :class:`PeerTransport`
-      subclass (e.g. AMD HIP/xGMI or RDMA).
+      subclass.
     """
     backend = peer_transport_backend(config)
     if backend in ("nvlink_ipc", "nvlink_fabric"):
         return NVLinkTransport(device, fabric=backend == "nvlink_fabric")
+    if backend in ("mori_xgmi", "mori_fabric"):
+        from sglang.srt.mem_cache.storage.supernode.mori_transport import (
+            MoriPeerTransport,
+        )
+
+        return MoriPeerTransport(fabric=backend == "mori_fabric")
 
     spec = config["transport"]
     if isinstance(spec, str):

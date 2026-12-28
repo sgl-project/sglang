@@ -19,7 +19,10 @@ from sglang.srt.configs.model_config import (
     uses_compressed_kv_attention,
 )
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backend
+from sglang.srt.mem_cache.unified_cache.linker_config import (
+    requires_fabric_backend,
+    requires_mori_fabric_pool,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -136,7 +139,9 @@ def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
         enable_hisparse=cfg.enable_hisparse,
         enable_dsa_cache_layer_split=cfg.enable_dsa_cache_layer_split,
         kv_cache_dtype=cfg.kv_cache_dtype,
-        use_fabric_backend=requires_fabric_backend(cfg),
+        use_fabric_backend=(
+            requires_fabric_backend(cfg) or requires_mori_fabric_pool(cfg)
+        ),
         mooncake_custom_mem_pool=envs.SGLANG_CUSTOM_MEM_POOL.get() is not None,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         mooncake_protocol=envs.MOONCAKE_PROTOCOL.get().lower(),
