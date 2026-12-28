@@ -6935,6 +6935,8 @@ class Scheduler(
                         resolve_dllm_inputs(batch)
                     else:
                         self.resolve_forward_inputs(batch, self.future_map)
+                    if checker is not None:
+                        checker.on_inputs_resolved(batch)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -7015,6 +7017,8 @@ class Scheduler(
                     # live on the last stage. The plain tp_worker path already
                     # returns pp_hidden_states_proxy_tensors for relay.
                     self.resolve_forward_inputs(batch, self.future_map)
+                    if checker is not None:
+                        checker.on_inputs_resolved(batch)
                     if is_verify_round:
                         from sglang.srt.speculative.eagle_utils import (
                             eagle_prepare_for_verify,
@@ -7061,6 +7065,8 @@ class Scheduler(
                     # Non-overlap: drive the V2 worker synchronously (no
                     # future_map relay / on_publish).
                     self.resolve_forward_inputs(batch, self.future_map)
+                    if checker is not None:
+                        checker.on_inputs_resolved(batch)
                     with self._forward_isolation(batch, overlap=False):
                         batch_result = self.active_worker.forward_batch_generation(
                             batch, pp_proxy_tensors=pp_proxy_tensors
@@ -7092,6 +7098,10 @@ class Scheduler(
                         batch_result.has_sampled_token_ids
                         and get_parallel().pp_size == 1
                     ):
+                        if checker is not None:
+                            checker.on_result_ready(
+                                batch, batch_result, async_copy=False
+                            )
                         batch_result.copy_to_cpu(
                             return_logprob=batch.return_logprob,
                             return_hidden_states=batch.return_hidden_states,

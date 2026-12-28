@@ -14,9 +14,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import logging
 from dataclasses import replace
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -70,6 +72,7 @@ from sglang.srt.speculative.eagle_worker_common import (
     build_eagle_verify_input,
     build_topk1_chain_buffers,
     check_draft_branch_tail_copy,
+    init_draft_extend_metadata,
     init_eagle_verify_runtime,
     prepare_for_draft,
     prepare_for_draft_extend,
@@ -357,6 +360,10 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             self._capture_cuda_graphs()
 
+        for runner in self.draft_runner_list:
+            if (c := runner.canary_manager) is not None:
+                c.mark_init_finished()
+
     def cuda_graph_runners(self) -> list:
         # The draft-extend runner is a composite: its per-step runners hold the
         # graphs (the single-graph variant captures into the first of them).
@@ -391,6 +398,23 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         return compute_draft_window_reaches(
             self.draft_runner_list, self.draft_extend_num_front_tokens
         )
+
+    @contextlib.contextmanager
+    def _draft_canary_ctx(
+        self, forward_batch: ForwardBatch, *, steps: Sequence[int]
+    ) -> Iterator[None]:
+        # Each step's runner checks its own pool with its own canary manager.
+        with contextlib.ExitStack() as stack:
+            for step in steps:
+                if (c := self.draft_runner_list[step].canary_manager) is not None:
+                    stack.enter_context(
+                        c.with_ops_outside_graph(
+                            single_forward_indices=[0],
+                            maybe_inaccurate_forward_batch=forward_batch,
+                        )
+                    )
+                    stack.enter_context(c.with_active_single_forward_manager(0))
+            yield
 
     def _init_boundary_kv_fix_state(self):
         """Boundary-KV fix state: stash + widened draft-extend front. Chain topk=1 only."""
@@ -681,6 +705,41 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             score_list, token_list, parents_list, self.speculative_num_draft_tokens
         )
 
+    def _make_eager_step_forward_batch(
+        self,
+        base_batch: ForwardBatch,
+        *,
+        step: int,
+        live_input_ids: torch.Tensor,
+        live_hidden_states: Optional[torch.Tensor],
+        select_index: Optional[torch.Tensor],
+    ) -> ForwardBatch:
+        """Keep padding and attention metadata local to each eager draft step."""
+        step_spec_info = copy.copy(base_batch.spec_info)
+        step_spec_info.hidden_states = live_hidden_states
+        step_spec_info.select_index = select_index
+        # Padding can mutate speculative, sampling and LoRA metadata in place.
+        step_fb = replace(
+            base_batch,
+            input_ids=live_input_ids,
+            spec_info=step_spec_info,
+            sampling_info=copy.copy(base_batch.sampling_info),
+            lora_ids=copy.copy(base_batch.lora_ids),
+            capture_hidden_mode=self._draft_step_capture_mode(
+                step, base_batch.capture_hidden_mode
+            ),
+            # Each step runner owns its own attention backend and planning
+            # state; never inherit runner[0]'s forward_metadata_ready mark.
+            forward_metadata_ready=False,
+            forward_metadata_planned_bs=None,
+            forward_metadata_planned_num_tokens=None,
+            forward_metadata_replan_equivalent=False,
+        )
+        step_runner = self.draft_runner_list[step]
+        step_fb.req_to_token_pool = step_runner.req_to_token_pool
+        step_fb.token_to_kv_pool = step_runner.token_to_kv_pool
+        return step_fb
+
     def _draft_step_capture_mode(
         self, step: int, mode: CaptureHiddenMode
     ) -> CaptureHiddenMode:
@@ -794,12 +853,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         topk_index_list = []
         draft_probs_list = []
         for step in range(self.speculative_num_steps):
-            forward_batch.req_to_token_pool = self.draft_runner_list[
-                step
-            ].req_to_token_pool
-            forward_batch.token_to_kv_pool = self.draft_runner_list[
-                step
-            ].token_to_kv_pool
+            step_runner = self.draft_runner_list[step]
             # DP/MLP-sync padding mutates ForwardBatch fields in place. Keep
             # those per-runner mutations from leaking into the next MTP step.
             step_forward_batch = replace(
@@ -807,10 +861,15 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 capture_hidden_mode=self._draft_step_capture_mode(
                     step, draft_capture_hidden_mode
                 ),
+                forward_metadata_ready=False,
+                forward_metadata_planned_bs=None,
+                forward_metadata_planned_num_tokens=None,
+                forward_metadata_replan_equivalent=False,
             )
-            output: ModelRunnerOutput = self.draft_runner_list[step].forward(
-                step_forward_batch
-            )
+            step_forward_batch.req_to_token_pool = step_runner.req_to_token_pool
+            step_forward_batch.token_to_kv_pool = step_runner.token_to_kv_pool
+            with self._draft_canary_ctx(step_forward_batch, steps=[step]):
+                output: ModelRunnerOutput = step_runner.forward(step_forward_batch)
             maybe_detect_nan(
                 output.logits_output.next_token_logits,
                 f"draft_extend_for_prefill step {step}",
@@ -1020,12 +1079,18 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         ret_topk_index_list = []
         ret_draft_probs_list = []
         ret_draft_probs = None
-        next_token_ids_backup = batch_result.next_token_ids.clone()
 
         if can_run_decode_cuda_graph:
             # Graph replay bypasses ModelRunner.forward, which emits the
             # step[...] trace span for every other phase; emit it here.
-            with forward_nvtx_range(build_step_span_name(forward_batch)):
+            # Every step's bracket spans the loop: the single-CG runner replays
+            # all steps at step 0.
+            with (
+                forward_nvtx_range(build_step_span_name(forward_batch)),
+                self._draft_canary_ctx(
+                    forward_batch, steps=range(self.speculative_num_steps)
+                ),
+            ):
                 cgr = self.cuda_graph_runner_for_draft_extend
                 # Populate the single shared buffer set once; each step replays
                 # against it and the chain is advanced in place between steps.
@@ -1102,36 +1167,34 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 )
             else:
                 prune_logits = not require_gathered_buffer()
-            if prune_logits:
-                forward_batch.spec_info.select_index = select_index
-            # Left unmarked on every platform: each de-tied runner has its own
-            # attn backend, and only runner[0]'s was pre-planned, so each step's
-            # forward must init its own metadata post-pad (mirrors NPU behavior).
+            live_bs = forward_batch.seq_lens.shape[0]
+            live_num_tokens = forward_batch.input_ids.shape[0]
+            # Rotate a private buffer between steps. Padding rebinds the step's
+            # input_ids, so the live tokens only need to be copied once.
+            live_input_ids = forward_batch.input_ids.clone()
+            live_hidden_states = forward_batch.spec_info.hidden_states
             for step in range(self.speculative_num_steps):
-                forward_batch.req_to_token_pool = self.draft_runner_list[
-                    step
-                ].req_to_token_pool
-                forward_batch.token_to_kv_pool = self.draft_runner_list[
-                    step
-                ].token_to_kv_pool
-                if not forward_batch.forward_mode.is_idle():
+                step_runner = self.draft_runner_list[step]
+                step_forward_batch = self._make_eager_step_forward_batch(
+                    forward_batch,
+                    step=step,
+                    live_input_ids=live_input_ids,
+                    live_hidden_states=live_hidden_states,
+                    select_index=select_index if prune_logits else None,
+                )
+                if not step_forward_batch.forward_mode.is_idle():
                     # An idle round (DP attention: this rank has no requests) has nothing
                     # to plan pre-pad. Avoid raising when seq_lens is empty here.
-                    self.draft_runner_list[step].attn_backend.init_forward_metadata(
-                        forward_batch
+                    init_draft_extend_metadata(
+                        step_forward_batch, step_runner.attn_backend
                     )
-                forward_batch.capture_hidden_mode = self._draft_step_capture_mode(
-                    step, forward_batch.capture_hidden_mode
-                )
-                draft_logits_output = self.draft_runner_list[step].forward(
-                    forward_batch
-                )
+                with self._draft_canary_ctx(step_forward_batch, steps=[step]):
+                    draft_logits_output = step_runner.forward(step_forward_batch)
+                raw_logits = draft_logits_output.logits_output.next_token_logits
                 if prune_logits:
-                    logits_sel = draft_logits_output.logits_output.next_token_logits
+                    logits_sel = raw_logits[:live_bs]
                 else:
-                    logits_sel = draft_logits_output.logits_output.next_token_logits[
-                        select_index
-                    ]
+                    logits_sel = raw_logits[select_index]
                 if self.use_rejection_sampling and self.topk == 1:
                     probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
                         logits_sel,
@@ -1149,17 +1212,25 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 else:
                     probs = torch.softmax(logits_sel, dim=-1)
                     ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
+                # Chain-style: carry only live hidden states and rotated live
+                # input_ids into step + 1, keeping step padding strictly local.
                 if (
                     self.chain_mtp_hidden_states
                     and step < self.speculative_num_steps - 1
                     and draft_logits_output.logits_output.hidden_states is not None
                 ):
-                    forward_batch.spec_info.hidden_states = (
-                        draft_logits_output.logits_output.hidden_states
+                    live_hidden_states = (
+                        draft_logits_output.logits_output.hidden_states[
+                            :live_num_tokens
+                        ]
                     )
-                if forward_batch.extend_seq_lens is not None:
+                if (
+                    forward_batch.extend_seq_lens is not None
+                    and live_bs > 0
+                    and step < self.speculative_num_steps - 1
+                ):
                     rotate_input_ids(
-                        forward_batch.input_ids,
+                        live_input_ids,
                         forward_batch.extend_start_loc,
                         forward_batch.extend_seq_lens,
                         ret_topk_index,
@@ -1168,7 +1239,6 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 ret_topk_p_list.append(ret_topk_p)
                 ret_topk_index_list.append(ret_topk_index)
 
-        batch_result.next_token_ids = next_token_ids_backup
         next_draft_input = batch_result.next_draft_input
         (
             next_draft_input.topk_p,

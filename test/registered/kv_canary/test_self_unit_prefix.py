@@ -45,12 +45,12 @@ class TestPrefix(CustomTestCase):
     def tearDown(self):
         self.assertEqual(self.check._pending_lanes, 0)
 
-    def launch(self, *reqs, mode=ForwardMode.DECODE):
+    def launch(self, *reqs, mode=ForwardMode.DECODE, spec=SpeculativeAlgorithm.NONE):
         reqs = reqs or (self.req,)
         batch = NS(
             launched_reqs=reqs,
             forward_mode=mode,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
+            spec_algorithm=spec,
             forward_iter=self.manager.prefix_generation + 1,
             seq_lens_cpu=torch.full((len(reqs),), 3),
         )
@@ -320,6 +320,120 @@ class TestPrefix(CustomTestCase):
         for counts in self.check.counters:
             self.assertEqual(counts["mismatched"], 2)
 
+    def _resolve_verify(self, batch, accept_lens):
+        from dataclasses import fields
+
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            SchedulerBatchResultProcessor,
+        )
+        from sglang.srt.managers.utils import GenerationBatchResult
+
+        kwargs = dict.fromkeys(f.name for f in fields(SchedulerBatchResultProcessor))
+        kwargs["still_in_batch"] = lambda req: not req.is_retracted
+        processor = SchedulerBatchResultProcessor(**kwargs)
+        batch.reqs = batch.launched_reqs
+        # Under overlap the previous sample can arrive after this launch.
+        for req in batch.reqs:
+            if not req.is_retracted:
+                req.output_ids.append(33)
+        # The last sample (66) has no KV. Both bands saw the same verify inputs.
+        ids = self.req.origin_input_ids + [33, 44, 55]
+        row = [5] + [pair(ids[:n])[1] for n in range(2, 6)]
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([44, 55, 66] * len(batch.reqs)),
+            accept_lens=torch.tensor(accept_lens),
+            speculative_num_draft_tokens=3,
+            prefix_observation=PrefixObservation(
+                batch.prefix_step, torch.tensor([[row] * len(batch.reqs)] * 2)
+            ),
+        )
+        runs = processor.resolve_output_ids(result, batch)
+        for req, run in zip(batch.reqs, runs, strict=True):
+            if not req.is_retracted:
+                req.output_ids.extend(run)
+        # Early output and retirement must use the same pre-commit lengths.
+        self.assertIs(processor.resolve_output_ids(result, batch), runs)
+        return result
+
+    def test_mixed_acceptance_and_terminal_cut(self):
+        reqs = [copy(self.req) for _ in range(5)]
+        for req in reqs:
+            req.output_ids = []
+            req.grammar = None
+        batch = self.launch(*reqs, spec=SpeculativeAlgorithm.EAGLE)
+        reqs[-1].is_retracted = True
+        result = self._resolve_verify(batch, [1, 3, 3, 1, 1])
+        self.assertEqual(batch.prefix_step.output_starts, (1, 1, 1, 1, -1))
+        for req, cut in zip(reqs, (None, None, 3, 1, None), strict=True):
+            req.finished_len = cut
+        self.check.consume(batch, result)
+        self.assertEqual([r.canary_prefix.length for r in reqs[:-1]], [3, 5, 4, 2])
+        self.assertEqual(self.check.counters[0]["cancelled"], 1)
+
+    def test_streaming_verify_checks_last_retained_input(self):
+        from array import array
+        from itertools import product
+        from unittest.mock import patch
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.srt.session import streaming_session as sessions
+
+        cases = (
+            ("length", 3, None, 5),
+            ("stop", 8, 55, 5),
+            ("grammar", 8, None, 4),
+            ("bonus", 4, None, 5),
+        )
+        for (reason, limit, stop, end), corrupt in product(cases, (False, True)):
+            with (
+                self.subTest(reason=reason, corrupt=corrupt),
+                get_context().override_server_args(page_size=1),
+            ):
+                params = SamplingParams(
+                    max_new_tokens=limit, stop_token_ids=[stop] if stop else None
+                )
+                params.normalize(None)
+                req = Req(
+                    "a",
+                    "",
+                    array("q", self.req.origin_input_ids),
+                    params,
+                    vocab_size=128,
+                )
+                batch = self.launch(req, spec=SpeculativeAlgorithm.EAGLE)
+                if reason == "grammar":
+                    req.grammar = Mock()
+                    req.grammar.is_terminated.side_effect = [False, True, True]
+                result = self._resolve_verify(batch, [3])
+                self.assertEqual(result.grammar_rejected_rows, [False])
+                run = result.output_ids[0]
+                req.kv.set_row_len(2 + len(run))
+                req.update_finish_state(new_accepted_len=len(run))
+                self.assertTrue(req.finished())
+                req.session = NS(streaming=True, session_id="a", finish_req=Mock())
+                sessions_cache = sessions.StreamingSession(
+                    NS(page_size=1, req_to_token_pool=None)
+                )
+                sessions_cache.slots["a"] = sessions.SessionSlot(kv=req.kv)
+                with (
+                    patch.object(
+                        sessions, "trims_inflight_sampled_tail", return_value=False
+                    ),
+                    patch.object(sessions_cache, "_storage", return_value=Mock()),
+                ):
+                    self.assertTrue(sessions_cache.try_cache_finished_req(req))
+                self.assertEqual(sessions_cache.slots["a"].kv.kv_committed_len, end)
+                if corrupt:
+                    result.prefix_observation.pairs[1, 0, end - 1] ^= 1
+                    with self.assertRaisesRegex(
+                        RuntimeError, f"digest_mismatch.*expected_end={end}"
+                    ):
+                        self.check.consume(batch, result)
+                else:
+                    self.check.consume(batch, result)
+                    self.assertEqual(req.canary_prefix.length, end)
+
     def test_cancel_and_rewind(self):
         batch = self.launch()
         self.req.retraction_count += 1
@@ -443,6 +557,64 @@ class TestPrefix(CustomTestCase):
         )
         self.assertEqual(target_bytes - draft_bytes, 2 * 2 * 4 * 8)
 
+    def test_prefix_result_gathers_candidate_hashes_across_all_label_layouts(self):
+        """Speculative candidate hash gather works on flat, strided S=1, packed
+        paged S=4, and gapped paged S=4 label views."""
+        from sglang.kernels.ops.kv_canary.consts import CANARY_FIELD_PREV_HASH
+        from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+        from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
+
+        # 8 logical slots across 4 distinct physical layouts.
+        base_vals = [100 + i for i in range(8)]
+        flat = torch.zeros((8, 32), dtype=torch.uint8)
+        flat.view(torch.int64)[:, CANARY_FIELD_PREV_HASH] = torch.tensor(base_vals)
+
+        strided_backing = torch.zeros((8, 64), dtype=torch.uint8)
+        strided = strided_backing[:, :32]
+        strided.view(torch.int64)[:, CANARY_FIELD_PREV_HASH] = torch.tensor(base_vals)
+
+        packed = torch.zeros((2, 4, 32), dtype=torch.uint8)
+        packed.view(torch.int64)[:, :, CANARY_FIELD_PREV_HASH] = torch.tensor(
+            base_vals
+        ).view(2, 4)
+
+        gapped_backing = torch.zeros((2, 4 * 32 + 32), dtype=torch.uint8)
+        gapped = gapped_backing[:, : 4 * 32].as_strided((2, 4, 32), (160, 32, 1))
+        gapped.view(torch.int64)[:, :, CANARY_FIELD_PREV_HASH] = torch.tensor(
+            base_vals
+        ).view(2, 4)
+
+        for name, labels in (
+            ("flat", flat),
+            ("strided_s1", strided),
+            ("packed_paged", packed),
+            ("gapped_paged", gapped),
+        ):
+            with self.subTest(layout=name):
+                mgr = NS(
+                    prefix_generation=5,
+                    _candidate_width=2,
+                    _bands=(
+                        CanaryBand(
+                            kind=PoolKind.FULL,
+                            labels=labels,
+                            real_kv_sources=(),
+                            kv_token_id_vs_position_offset=0,
+                        ),
+                    ),
+                    _workspace=NS(
+                        observations=torch.tensor(
+                            [[[4, 999], [6, 888]]], dtype=torch.int64
+                        ),
+                        write_rows=(torch.tensor([1, 5, 3, 7], dtype=torch.int64),),
+                    ),
+                )
+                out = CanaryManager.prefix_result(mgr, before=4, lanes=2)
+                self.assertEqual(
+                    out.tolist(),
+                    [[[4, 101, 105, 999], [6, 103, 107, 888]]],
+                )
+
 
 class TestBeamAdmission(CustomTestCase):
     def test_reject_before_allocating_a_group(self):
@@ -491,6 +663,232 @@ class TestBeamAdmission(CustomTestCase):
                     self.assertIn("kv-canary", error)
                     self.assertIsNone(req.beam_group)
                     self.assertEqual(coord._num_live_groups, 0)
+
+
+class TestMixedSpeculativeEndBinding(CustomTestCase):
+    """P1-05: Mixed speculative batches defer lane-end binding until after
+    resolve_forward_inputs / resolve_mixed_spec_tails updates decode tails."""
+
+    def _make_future_map(self, *, published_len: int, bonus_token: int):
+        from sglang.srt.managers.overlap_utils import FutureMap
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        pool = NS(req_to_token=torch.arange(8 * 32, dtype=torch.int32).view(8, 32))
+        fm = FutureMap(torch.device("cpu"), SpeculativeAlgorithm.EAGLE, pool)
+        fm.new_seq_lens_buf[3] = published_len
+        fm.output_tokens_buf[3] = bonus_token
+        return fm
+
+    def _make_mixed_batch(
+        self,
+        *,
+        prefill_tokens: list[int],
+        decode_prompt: list[int],
+        decode_outputs: list[int],
+        stale_decode_len: int,
+        seq_lens_cpu_mode: str = "full",
+        iteration: int = 1,
+    ):
+        req_p = NS(
+            rid="prefill",
+            origin_input_ids=list(prefill_tokens),
+            output_ids=[],
+            is_retracted=False,
+            retraction_count=0,
+            finished_reason=None,
+            input_embeds=None,
+            canary_prefix=None,
+        )
+        req_d = NS(
+            rid="decode",
+            origin_input_ids=list(decode_prompt),
+            output_ids=list(decode_outputs),
+            is_retracted=False,
+            retraction_count=0,
+            finished_reason=None,
+            input_embeds=None,
+            canary_prefix=None,
+        )
+        p_len = len(prefill_tokens)
+        if seq_lens_cpu_mode == "full":
+            seq_lens_cpu = torch.tensor([p_len, stale_decode_len], dtype=torch.int64)
+        elif seq_lens_cpu_mode == "partial":
+            seq_lens_cpu = torch.tensor([stale_decode_len], dtype=torch.int64)
+        elif seq_lens_cpu_mode == "none":
+            seq_lens_cpu = None
+        else:
+            raise ValueError(seq_lens_cpu_mode)
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        batch = NS(
+            device=torch.device("cpu"),
+            launched_reqs=(req_p, req_d),
+            forward_mode=NS(
+                is_prebuilt=lambda: False,
+                is_idle=lambda: False,
+                is_decode=lambda: False,
+            ),
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+            spec_info=None,
+            forward_iter=iteration,
+            seq_lens=torch.tensor([p_len, stale_decode_len], dtype=torch.int64),
+            seq_lens_cpu=seq_lens_cpu,
+            seq_lens_sum=p_len + stale_decode_len,
+            out_cache_loc=torch.zeros(p_len + 1, dtype=torch.int64),
+            prefix_lens=[0, stale_decode_len - 1],
+            extend_lens=[p_len, 1],
+            prefill_input_ids_cpu=torch.tensor(prefill_tokens, dtype=torch.int64),
+            mix_running_indices=torch.tensor([3], dtype=torch.int64),
+            mix_running_indices_cpu=torch.tensor([3], dtype=torch.int64),
+            input_ids=None,
+            prefix_step=None,
+        )
+        return batch, req_p, req_d
+
+    def test_overlap_mixed_spec_binds_resolved_ends_across_mirror_and_accept_modes(
+        self,
+    ):
+        from unittest import mock
+
+        from sglang.srt.managers import overlap_utils
+
+        # Exercise (3, 10) -> (3, 12) multi-accept, (3, 10) -> (3, 10) 1-token accept,
+        # multi-token prefill, full CPU mirror, missing mirror, and partial mirror.
+        cases = [
+            ("full_multi_accept", [10, 20, 30], 9, 11, "full", True, (3, 12)),
+            ("full_single_accept", [10, 20, 30], 9, 9, "full", True, (3, 10)),
+            ("missing_mirror", [10, 20, 30, 40, 50], 9, 11, "none", True, (5, 12)),
+            ("partial_mirror", [10, 20, 30, 40], 9, 11, "partial", True, (4, 12)),
+            ("non_overlap", [10, 20, 30], 9, 11, "full", False, (3, 10)),
+        ]
+        for (
+            name,
+            prefill_toks,
+            stale_prefix,
+            published_len,
+            mirror_mode,
+            overlap,
+            expected_ends,
+        ) in cases:
+            with self.subTest(case=name):
+                mgr = NS(
+                    num_prefix_bands=2,
+                    config=NS(mode="raise"),
+                    prefix_generation=3,
+                )
+                checker = PrefixChecker(mgr, (0, 0))
+                decode_prompt = list(range(100, 106))  # 6 prompt tokens
+                decode_outputs = list(range(200, 207))  # up to 13 total tokens
+                batch, req_p, req_d = self._make_mixed_batch(
+                    prefill_tokens=prefill_toks,
+                    decode_prompt=decode_prompt,
+                    decode_outputs=decode_outputs,
+                    stale_decode_len=stale_prefix + 1,
+                    seq_lens_cpu_mode=mirror_mode,
+                )
+                # Launch reserves step once without freezing stale ends.
+                batch.prefix_step = checker.launch(batch)
+                self.assertTrue(batch.prefix_step.ends_pending)
+                self.assertEqual(checker._pending_lanes, 2)
+
+                fm = self._make_future_map(
+                    published_len=published_len,
+                    bonus_token=decode_outputs[published_len - len(decode_prompt)],
+                )
+                with mock.patch.object(
+                    overlap_utils,
+                    "get_schedule",
+                    return_value=NS(launches_before_result=overlap),
+                ):
+                    overlap_utils.resolve_forward_inputs(batch, fm)
+                # Resolver cleared mix_running_indices; checker kept split on step.
+                self.assertIsNone(batch.mix_running_indices)
+                checker.on_inputs_resolved(batch)
+                # Calling a second time is a no-op and does not double-count pending.
+                checker.on_inputs_resolved(batch)
+                self.assertFalse(batch.prefix_step.ends_pending)
+                self.assertEqual(batch.prefix_step.ends, expected_ends)
+                self.assertEqual(checker._pending_lanes, 2)
+
+                obs_p = pair(prefill_toks)
+                obs_d = pair((decode_prompt + decode_outputs)[: expected_ends[1]])
+                res = NS(
+                    prefix_observation=PrefixObservation(
+                        batch.prefix_step,
+                        torch.tensor([[obs_p, obs_d], [obs_p, obs_d]]),
+                    )
+                )
+                checker.consume(batch, res)
+                checker.drain()
+                for counts in checker.counters:
+                    self.assertEqual(counts["matched"], 2)
+
+    def test_wrong_end_retraction_and_invalid_metadata_diagnostics(self):
+        from unittest import mock
+
+        from sglang.srt.managers import overlap_utils
+
+        mgr = NS(num_prefix_bands=2, config=NS(mode="raise"), prefix_generation=5)
+        checker = PrefixChecker(mgr, (0, 0))
+
+        # 1. Conflicting complete mirror vs prefix_lens + extend_lens raises.
+        b_conflict, _, _ = self._make_mixed_batch(
+            prefill_tokens=[1, 2, 3],
+            decode_prompt=[10, 11, 12],
+            decode_outputs=[20, 21],
+            stale_decode_len=5,
+            seq_lens_cpu_mode="full",
+        )
+        b_conflict.prefix_step = checker.launch(b_conflict)
+        b_conflict.prefix_lens = [0, 6]  # disagrees with seq_lens_cpu [3, 5]
+        with self.assertRaisesRegex(RuntimeError, "conflicting mixed prefix ends"):
+            checker.on_inputs_resolved(b_conflict)
+
+        # 2. Incomplete metadata (missing mirror AND truncated prefix_lens) raises.
+        b_inc, _, _ = self._make_mixed_batch(
+            prefill_tokens=[1, 2, 3],
+            decode_prompt=[10, 11, 12],
+            decode_outputs=[20, 21],
+            stale_decode_len=5,
+            seq_lens_cpu_mode="none",
+        )
+        b_inc.prefix_step = checker.launch(b_inc)
+        b_inc.prefix_lens = [0]
+        with self.assertRaisesRegex(RuntimeError, "incomplete mixed launch lengths"):
+            checker.on_inputs_resolved(b_inc)
+
+        # 3. Retracted lane cancels cleanly while wrong observed end flags mismatch.
+        checker2 = PrefixChecker(mgr, (0, 0))
+        b3, req_p, req_d = self._make_mixed_batch(
+            prefill_tokens=[1, 2, 3],
+            decode_prompt=[10, 11, 12],
+            decode_outputs=[20, 21, 22],
+            stale_decode_len=4,
+            seq_lens_cpu_mode="full",
+        )
+        b3.prefix_step = checker2.launch(b3)
+        fm = self._make_future_map(published_len=5, bonus_token=22)
+        with mock.patch.object(
+            overlap_utils,
+            "get_schedule",
+            return_value=NS(launches_before_result=True),
+        ):
+            overlap_utils.resolve_forward_inputs(b3, fm)
+        checker2.on_inputs_resolved(b3)
+        self.assertEqual(b3.prefix_step.ends, (3, 6))
+        req_p.retraction_count += 1  # prefill lane retracted
+        wrong_d = pair([10, 11, 12, 20])  # stale end 4 instead of resolved end 6
+        res = NS(
+            prefix_observation=PrefixObservation(
+                b3.prefix_step,
+                torch.tensor([[pair([1, 2, 3]), wrong_d], [pair([1, 2, 3]), wrong_d]]),
+            )
+        )
+        with self.assertRaisesRegex(RuntimeError, "length_mismatch"):
+            checker2.consume(b3, res)
+        for counts in checker2.counters:
+            self.assertEqual(counts["cancelled"], 1)
+            self.assertEqual(counts["mismatched"], 1)
 
 
 if __name__ == "__main__":
