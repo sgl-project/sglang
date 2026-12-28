@@ -67,7 +67,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
     from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
     from sglang.srt.mem_cache.kv.storage import KVStorage
-    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.server_args import ServerArgs
 
@@ -2301,16 +2300,9 @@ def build_swa_draft_pools(
 
 def validate_fused_hicache_draft(
     *,
-    target_config: Optional[KVCacheConfigurator] = None,
     draft_device_pools: Optional[tuple[Any, ...]] = None,
     tree_cache: Any = None,
 ) -> None:
-    """Validate fusion at sizing, draft binding, and host registration.
-
-    Sizing supplies only the target config. Draft binding also supplies the
-    device pools; registration supplies the pools and the completed cache so
-    its page envelopes and shared buffer can be checked.
-    """
     if tree_cache is None:
         return
     storage = tree_cache.kv_storage()
