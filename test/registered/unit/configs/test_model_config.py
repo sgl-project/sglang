@@ -215,6 +215,51 @@ class TestDraftModelConfig(CustomTestCase):
                     None if native else {"quant_method": "fp8"},
                 )
 
+    MTP_ONLY_DRAFT_ARCHS = (
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5ForCausalLM",
+        "Qwen3_5MoeForCausalLM",
+        "InternS2PreviewForConditionalGeneration",
+        "InternS2MobiusForConditionalGeneration",
+    )
+
+    def _mtp_draft_checkpoint(self, directory, architecture):
+        Qwen3_5Config(
+            architectures=[architecture],
+            text_config={"mtp_num_experts": 8, "mtp_num_experts_per_tok": 2},
+        ).save_pretrained(directory)
+
+    def test_standalone_rejects_mtp_only_drafts_at_config_time(self):
+        """STANDALONE never passes target hidden states, so a draft that only
+        loads as the Qwen3_5ForCausalLMMTP MTP head must be rejected at config
+        time, not crash on None hidden states during draft graph capture."""
+        for arch in self.MTP_ONLY_DRAFT_ARCHS:
+            with self.subTest(arch=arch), TemporaryDirectory() as checkpoint:
+                self._mtp_draft_checkpoint(checkpoint, arch)
+                with self.assertRaisesRegex(ValueError, "STANDALONE"):
+                    ModelConfig(
+                        model_path=checkpoint,
+                        is_draft_model=True,
+                        speculative_algorithm="STANDALONE",
+                    )
+
+    def test_nextn_keeps_the_bundled_mtp_draft_rewrite(self):
+        """The STANDALONE rejection must not block NEXTN: the same checkpoints
+        still load their bundled MTP head as Qwen3_5ForCausalLMMTP."""
+        for arch in self.MTP_ONLY_DRAFT_ARCHS:
+            with self.subTest(arch=arch), TemporaryDirectory() as checkpoint:
+                self._mtp_draft_checkpoint(checkpoint, arch)
+                config = ModelConfig(
+                    model_path=checkpoint,
+                    is_draft_model=True,
+                    speculative_algorithm="NEXTN",
+                )
+                self.assertEqual(
+                    config.hf_config.architectures, ["Qwen3_5ForCausalLMMTP"]
+                )
+                self.assertEqual(config.hf_config.num_nextn_predict_layers, 1)
+
 
 class TestExternalModelConfig(CustomTestCase):
     def setUp(self):
