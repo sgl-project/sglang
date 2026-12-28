@@ -13,9 +13,9 @@ from sglang.srt.hardware_backend.mlu.memory_pool import (
     MLUMLATokenToKVPool,
 )
 from sglang.srt.mem_cache.device_pool_info import KVBufferLayout, KVScaleLayout
+from sglang.srt.mem_cache.kv_cache_configurator import create_memory_pool_configurator
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.static_kv_storage import has_per_token_kv_scales
-from sglang.srt.model_executor.pool_configurator import create_memory_pool_configurator
 from sglang.srt.platforms.mlu import MluSRTPlatform
 from sglang.srt.runtime_context import get_context, get_parallel, get_spec
 from sglang.test.ci.ci_register import register_mlu_ci

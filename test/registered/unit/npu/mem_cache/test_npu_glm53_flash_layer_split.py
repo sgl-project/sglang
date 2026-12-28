@@ -18,7 +18,10 @@ from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.hardware_backend.npu import dsa_cache_layer_split as split_mod
 from sglang.srt.hardware_backend.npu import memory_pool_npu as npu_pools
 from sglang.srt.layers.attention.dsa import utils as dsa_utils
-from sglang.srt.mem_cache import kv_cache_configurator as configurator_mod
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as configurator_mod
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    sizing_helpers,
+)
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.pool_host import mla as host_mla_mod
 from sglang.srt.models import glm5_next
@@ -50,12 +53,14 @@ class TestHybridFullAttentionPoolClass(CustomTestCase):
         parallel = SimpleNamespace(
             enable_dsa_cache_layer_split=split, attn_cp_size=cp, attn_cp_rank=rank
         )
-        with patch.multiple(
-            configurator_mod,
-            _is_npu=npu,
-            is_deepseek_dsa=lambda hf_config: True,
-            get_parallel=lambda: parallel,
-            get_dsa_index_kpool=lambda hf_config: kpool,
+        with (
+            patch.object(sizing_helpers, "_is_npu", npu),
+            patch.multiple(
+                configurator_mod,
+                is_deepseek_dsa=lambda hf_config: True,
+                get_parallel=lambda: parallel,
+                get_dsa_index_kpool=lambda hf_config: kpool,
+            ),
         ):
             return cfg._hybrid_full_attention_pool_class(
                 mha_pool_class=cls._Sentinel,

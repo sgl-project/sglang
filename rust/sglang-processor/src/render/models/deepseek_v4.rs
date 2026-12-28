@@ -651,12 +651,10 @@ fn attach_task(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokenizer"))]
 mod tests {
-    #[cfg(feature = "tokenizer")]
     use serde_json::json;
 
-    #[cfg(feature = "tokenizer")]
     #[test]
     fn fastokens_preserves_byte_level_plain_text() {
         use super::*;
@@ -681,7 +679,6 @@ mod tests {
         assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
     }
 
-    #[cfg(feature = "tokenizer")]
     #[test]
     fn fastokens_keeps_recipe_segment_boundaries() {
         use super::*;
