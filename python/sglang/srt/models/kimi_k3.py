@@ -18,11 +18,13 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.model_config import is_kimi_k31
+from sglang.srt.configs.speculators import required_dspark_aux_hidden_stream
 from sglang.srt.distributed import (
     divide,
     tensor_model_parallel_all_reduce,
@@ -99,7 +101,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -122,6 +124,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
     prepare_mm_inputs,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -163,6 +166,7 @@ from sglang.srt.runtime_context import (
     linear_attn_parallel_group,
     linear_attn_tp_rank,
     linear_attn_tp_size,
+    should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
@@ -186,6 +190,7 @@ _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 if _is_gfx95:
     from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
         aggregate_stream_hip,
+        gather_stream_rows_hip,
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
@@ -244,6 +249,21 @@ def _k3_side_stream_max_tokens() -> int:
 
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
+
+
+_DSPARK_AUX_HIDDEN_STREAMS = ("attn_res", "prefix")
+
+
+def _dspark_aux_hidden_stream(draft_cfg: PretrainedConfig) -> str:
+    stream = required_dspark_aux_hidden_stream(draft_cfg.to_dict())
+    if stream is None:
+        return "attn_res"
+    if not isinstance(stream, str) or stream not in _DSPARK_AUX_HIDDEN_STREAMS:
+        raise ValueError(
+            f"Unknown dflash_config.aux_hidden_stream {stream!r}; "
+            f"expected one of {_DSPARK_AUX_HIDDEN_STREAMS}."
+        )
+    return stream
 
 
 def _uses_modelopt_fp8_pb_wo(
@@ -512,6 +532,51 @@ def _add3(
     return add3.add3(a, b, c, prefetch_bc=prefetch_bc)
 
 
+# The sharded tail adds one collective launch, so it only pays off at prefill
+# sizes.
+_ROCM_SHARDED_UP_PROJ_MIN_TOKENS = 1024
+
+
+def _sharded_up_proj_eligible(
+    up_proj: Optional[nn.Module], tp_size: int, *, on_hip: bool
+) -> bool:
+    """ROCm TP8 and a bf16 up_proj whose rows split evenly over TP. Quantized
+    weights (FP8, packed MXFP4) have another dtype and keep the stock tail.
+    TP4 and TP2 measured slower than the replicated tail at 4096 tokens."""
+    weight = getattr(up_proj, "weight", None)
+    return (
+        on_hip
+        and tp_size == 8
+        and isinstance(weight, torch.Tensor)
+        and weight.dtype == torch.bfloat16
+        and weight.shape[0] % tp_size == 0
+    )
+
+
+def _tp_row_slice(num_rows: int, *, tp_size: int, tp_rank: int) -> slice:
+    rows = num_rows // tp_size
+    return slice(tp_rank * rows, (tp_rank + 1) * rows)
+
+
+def _sharded_up_proj_tail(
+    latent: torch.Tensor,
+    shared_output: torch.Tensor,
+    up_weight: torch.Tensor,
+    rows: slice,
+    *,
+    reduce_latent: Callable[[torch.Tensor], torch.Tensor],
+    reduce_shared: Callable[[torch.Tensor], torch.Tensor],
+    prefix_sum: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """reduce(shared) + up_proj(reduce_latent(latent)) [+ prefix_sum], where
+    this rank computes only `rows` of up_proj and folds them into its shared
+    partial sum before that sum is reduced. Updates shared_output in place."""
+    latent = reduce_latent(latent)
+    shared_output[:, rows] += _k3_bf16_gemm(latent, up_weight[rows])
+    out = reduce_shared(shared_output)
+    return out if prefix_sum is None else out + prefix_sum
+
+
 # One-shot log guard: proves the merged front is live (see _ep_front).
 _EP_FRONT_LOGGED = False
 
@@ -669,6 +734,9 @@ class KimiK3MoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
 
+        # The layer's resolved runner: under --moe-runner-backend auto the global
+        # flag stays "auto" while NVFP4 layers resolve to flashinfer_trtllm.
+        runner_backend = self.experts.runner_backend
         self.topk = TopK(
             top_k=config.num_experts_per_token,
             layer_id=self.layer_idx,
@@ -688,9 +756,10 @@ class KimiK3MoE(nn.Module):
                 if quant_config is None
                 or (
                     config.hidden_act == "situ"
+                    and runner_backend is not None
                     and (
-                        get_moe_runner_backend().is_flashinfer_mxfp4()
-                        or get_moe_runner_backend().is_flashinfer_trtllm()
+                        runner_backend.is_flashinfer_mxfp4()
+                        or runner_backend.is_flashinfer_trtllm()
                     )
                 )
                 # mega pre-dispatch consumes raw topk_ids/topk_weights
@@ -700,7 +769,7 @@ class KimiK3MoE(nn.Module):
             ),
         )
         self.topk.bind_runner_backend(
-            self.experts.runner_backend,
+            runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
 
@@ -913,18 +982,20 @@ class KimiK3MoE(nn.Module):
             and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
             and self.routed_expert_up_proj.weight.is_contiguous()
         )
+        self._shard_up_proj = _sharded_up_proj_eligible(
+            self.routed_expert_up_proj, self.tp_size, on_hip=_is_hip
+        )
+        if self._shard_up_proj:
+            self._up_proj_rows = _tp_row_slice(
+                self.routed_expert_up_proj.weight.shape[0],
+                tp_size=self.tp_size,
+                tp_rank=get_parallel().tp_rank,
+            )
         # gfx950's paths, switched on post-load by prepare_hip_paths
         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _merge_front_weights(self) -> None:
         """Merge shared gate_up + router gate + latent down_proj weights.
@@ -952,13 +1023,11 @@ class KimiK3MoE(nn.Module):
                 self.gate,
                 self.routed_expert_down_proj,
             ]
-        elif envs.SGLANG_K3_FUSED_FRONT.get():
+        else:
             # Merge the router gate into the latent down-proj so one GEMM reads
             # hidden_states once: the 896-row gate alone is too few to use the
             # machine well; folded into the 3584-row down-proj it is near-free.
             mods = [self.gate, self.routed_expert_down_proj]
-        else:
-            return
         if any(getattr(module, "weight", None) is None for module in mods):
             return
         dtypes = {m.weight.dtype for m in mods}
@@ -1271,8 +1340,7 @@ class KimiK3MoE(nn.Module):
         one GEMM). Requires the two-module merge from _merge_front_weights and the
         same routing contract the single-kernel router needs."""
         return (
-            envs.SGLANG_K3_FUSED_FRONT.get()
-            and self._front_w is not None
+            self._front_w is not None
             and self._front_is_ep_pair
             and self.use_latent_moe
             and self.routed_expert_down_proj is not None
@@ -1995,6 +2063,21 @@ class KimiK3MoE(nn.Module):
         else:  # single collective over the flat [latent | shared] pair
             self._forward_shared(gate_up, shared_output)
             self._forward_routed(hidden_states, router_logits, routed_input, latent)
+            if (
+                self._shard_up_proj
+                and not scatters
+                and num_tokens >= _ROCM_SHARDED_UP_PROJ_MIN_TOKENS
+                and not k3_ar_fusion.enabled()
+            ):
+                return _sharded_up_proj_tail(
+                    latent=latent,
+                    shared_output=shared_output,
+                    up_weight=self.routed_expert_up_proj.weight,
+                    rows=self._up_proj_rows,
+                    reduce_latent=self._reduce_latent,
+                    reduce_shared=self._reduce_shared,
+                    prefix_sum=prefix_sum,
+                )
             if scatters:
                 latent = k3_sp_collective.sp_reduce_scatter(latent)
                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
@@ -2583,9 +2666,7 @@ class KimiK3DeltaAttention(nn.Module):
         plain unquantized 2-D tensors of one dtype and width -- the checkpoint
         keeps attention in bf16, but a quantized variant would carry scales
         that a raw row-cat would silently drop."""
-        if not (_is_hip and envs.SGLANG_ROCM_K3_FUSE_KDA_INPROJ.get()):
-            return False
-        if not self.use_full_rank_gate:
+        if not (_is_hip and self.use_full_rank_gate and self._qkvgbfa_bs_limit > 0):
             return False
         if self._qkvg_gate_float_shard:
             # The BF16 g shard cannot join the int8/quantized merged-GEMM fusion.
@@ -2705,17 +2786,35 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 self._kda_hip_fused_decode_ready = not replayssm_ring
             return
-        layer = self.attn
-        w = layer.conv_weights
         # The kernel is JIT-compiled CUDA, and covered() only checks shapes.
         if not get_platform().is_cuda:
             return
-        from sglang.kernels.ops.attention import kda_fused_decode
+        from sglang.srt.layers.attention.attention_registry import (
+            linear_attention_backend_factory,
+        )
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 
+        backend = linear_attention_backend_factory(KDAAttnBackend)
+        supported_heads = getattr(
+            backend,
+            "fused_decode_supported_heads",
+            KDAAttnBackend.fused_decode_supported_heads,
+        )()
+        if self._prepare_fused_decode_cuda(supported_heads):
+            getattr(
+                backend,
+                "prepare_fused_decode_weights",
+                KDAAttnBackend.prepare_fused_decode_weights,
+            )(self.attn)
+
+    def _prepare_fused_decode_cuda(self, supported_heads) -> bool:
+        """Build graph-stable shared inputs for the selected kernel's head set."""
+        layer = self.attn
+        w = layer.conv_weights
         heads = self.local_num_heads
         seg = heads * 128
         if (
-            heads not in kda_fused_decode.SUPPORTED_HEADS
+            heads not in supported_heads
             or w is None
             or w.ndim != 2
             or w.shape != (3 * seg, 4)
@@ -2729,13 +2828,13 @@ class KimiK3DeltaAttention(nn.Module):
         ):
             rank0_log(
                 f"K3 fused KDA decode disabled: {heads} local heads "
-                f"(kernel supports {sorted(kda_fused_decode.SUPPORTED_HEADS)}) or "
+                f"(kernel supports {sorted(supported_heads)}) or "
                 "unexpected conv/A_log/dt_bias "
                 f"layout (conv {None if w is None else tuple(w.shape)}, "
                 f"A_log {None if layer.A_log is None else tuple(layer.A_log.shape)}, "
                 f"dt_bias {None if layer.dt_bias is None else tuple(layer.dt_bias.shape)})"
             )
-            return
+            return False
         # Conv weights/bias stay fp32 (checkpoint dtype; the kernel loads
         # them as fp32, matching the triton chain's precision exactly).
         wt = w.t().contiguous()  # [4, 3*seg]
@@ -2762,6 +2861,7 @@ class KimiK3DeltaAttention(nn.Module):
         else:
             layer._k3_fused_decode_args = fused_decode_args
         self._kda_fused_decode_ready = True
+        return True
 
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
@@ -2779,7 +2879,7 @@ class KimiK3DeltaAttention(nn.Module):
                 ):
                     # ROCm only. One GEMM for the whole in-proj: the [f_a|b]
                     # tail rides the wide projection's bandwidth (~30% of the
-                    # in-proj at decode on gfx950, SGLANG_ROCM_K3_FUSE_KDA_INPROJ).
+                    # in-proj at decode on gfx950).
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
                     )
@@ -3574,8 +3674,13 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
-        # (matching the idle skip in other DP-attention models).
-        if forward_batch.forward_mode.is_idle():
+        # (matching the idle skip in other DP-attention models). Hybrid
+        # speculative sync temporarily rewrites IDLE to TARGET_VERIFY, so use
+        # the saved logical mode as well as the physical routing mode.
+        original_mode = forward_batch._original_forward_mode
+        if forward_batch.forward_mode.is_idle() or (
+            original_mode is not None and original_mode.is_idle()
+        ):
             return hidden_states
 
         # MLA layers with q_lora_rank read their latent inputs from the
@@ -3688,6 +3793,7 @@ class KimiK3LinearModel(nn.Module):
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
+        self.dspark_aux_hidden_stream: str = "attn_res"
         self._dp_attention = is_dp_attention_enabled()
         # Whether K3's SP collective is enabled on this rank, which the layers'
         # stage declarations depend on: settled once, before any is built.
@@ -3892,8 +3998,9 @@ class KimiK3LinearModel(nn.Module):
         captures = self.dspark_layers_to_capture or ()
         # On the standard residual path the stream a layer hands on is what the
         # next layer's attention input reads, captured there on every row (the
-        # final norm's, after the last layer). The bank's is the mixture the
-        # next read would form, captured after the layer.
+        # final norm's, after the last layer). On the bank path, `prefix`
+        # returns the residual snapshot and `attn_res` returns the next
+        # consumer's weighted mixture.
         captures_at_input = self.attn_bank is None
         if (
             self.dspark_layers_to_capture is not None
@@ -3981,11 +4088,15 @@ class KimiK3LinearModel(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        """Stream value after `layer_idx` on the bank path: the pre-norm
-        mixture its next consumer would compute (next layer's attention side;
-        output side for the last layer). The standard path captures at the
-        next input instead."""
+        # prefix: the residual snapshot; attn_res: the next consumer's weighted mixture.
         hidden_states = residual_batch.snapshot(hidden_states, forward_batch)
+        # A prefix draft reads the stream rows themselves, on every row.
+        if self.dspark_aux_hidden_stream == "prefix":
+            if _is_gfx95:
+                return gather_stream_rows_hip(
+                    bank=self.attn_bank.require(), hidden_states=hidden_states
+                )
+            return hidden_states
         if layer_idx + 1 < self.end_layer:
             next_layer = self.layers[layer_idx + 1]
             score_proj = next_layer.self_attention_res_proj
@@ -4039,6 +4150,7 @@ class KimiK3LinearForCausalLM(nn.Module):
     packed_modules_mapping = {
         "fused_qkvg_proj": ["q_proj", "k_proj", "v_proj", "g_proj"],
         "fused_qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
     }
 
     def __init__(
@@ -4108,7 +4220,19 @@ class KimiK3LinearForCausalLM(nn.Module):
             return 0
         return len(self.model.dspark_layers_to_capture) * self.config.hidden_size
 
+    def set_dspark_aux_hidden_stream(self, draft_hf_config: PretrainedConfig) -> None:
+        self.model.dspark_aux_hidden_stream = _dspark_aux_hidden_stream(draft_hf_config)
+
     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self._set_aux_layers_to_capture(layer_ids=layer_ids)
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        # DFLASH target_layer_ids name layer outputs, which is what the DSPARK
+        # taps already capture here, so reuse them without the usual +1 shift.
+        self.model.dspark_aux_hidden_stream = "attn_res"
+        self._set_aux_layers_to_capture(layer_ids=layer_ids)
+
+    def _set_aux_layers_to_capture(self, layer_ids: list[int]) -> None:
         if layer_ids is None:
             raise ValueError(
                 "DSPARK requires explicit layer_ids for aux hidden capture."
@@ -4121,11 +4245,6 @@ class KimiK3LinearForCausalLM(nn.Module):
             )
         self.capture_aux_hidden_states = True
         self.model.dspark_layers_to_capture = list(layer_ids)
-
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        # DFLASH target_layer_ids name layer outputs, which is what the DSPARK
-        # taps already capture here, so reuse them without the usual +1 shift.
-        self.set_dspark_layers_to_capture(layer_ids)
 
     @torch.no_grad()
     def forward(
@@ -4603,6 +4722,7 @@ class KimiK3LinearForCausalLM(nn.Module):
 class KimiK3ForConditionalGeneration(nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""
 
+    vision_weight_prefixes = ("vision_tower.", "mm_projector.")
     moe_skips_dp_pad_rows = KimiK3LinearForCausalLM.moe_skips_dp_pad_rows
 
     @staticmethod
@@ -4642,10 +4762,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     )
 
     # Raw HF checkpoint prefixes, before hf_to_sglang_mapper is applied.
-    encoder_only_safetensors_weight_prefixes = (
-        "vision_tower.",
-        "mm_projector.",
-    )
+    encoder_only_safetensors_weight_prefixes = vision_weight_prefixes
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -4671,7 +4788,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self._skip_vision = config.language_only or config.language_model_only
+        self._skip_vision = config.language_only or should_skip_vision_tower(config)
         if not self._skip_vision:
             self.vision_tower = KimiK3VisionTower(config.vision_config)
             self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
@@ -4821,6 +4938,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
             )
         self.language_model.set_dspark_layers_to_capture(layer_ids)
 
+    def set_dspark_aux_hidden_stream(self, draft_hf_config: PretrainedConfig) -> None:
+        if self.language_model is None:
+            raise ValueError(
+                "DSPARK aux hidden stream is not available in encoder-only mode"
+            )
+        self.language_model.set_dspark_aux_hidden_stream(draft_hf_config)
+
     def get_aux_hidden_states_width(self) -> int:
         if self.language_model is None:
             return 0
@@ -4853,9 +4977,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        if self.vision_tower is None:
-            # The tokenizer refuses images first; this only names a missed path.
-            raise ValueError("Kimi-K3 text-only servers have no vision tower")
+        require_vision_tower(self.vision_tower, type(self).__name__)
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
@@ -5124,7 +5246,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         def stream_language_weights():
             for name, loaded_weight in weights:
-                if "vision_tower" in name or "mm_projector" in name:
+                if name.startswith(self.vision_weight_prefixes):
                     if vision_params is None:
                         continue
                     if name not in vision_params:

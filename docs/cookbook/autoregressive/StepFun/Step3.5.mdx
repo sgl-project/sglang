@@ -8,7 +8,8 @@ capabilities: [moe, reasoning, tool-calling]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { Step35Deployment } from '/src/snippets/autoregressive/step-35-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/stepfun-ai/step-35.jsx";
 
 ## 1. Model Introduction
 
@@ -64,7 +65,7 @@ The Step-3.5-Flash series comes in only one sizes. Recommended starting configur
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-<Step35Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 

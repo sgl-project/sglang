@@ -285,6 +285,21 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
                     for actual, probability in zip(row, expected):
                         self.assertAlmostEqual(actual, probability)
 
+    async def test_request_chat_template_needs_trust(self):
+        # /v1/systemone takes its render kwargs from the same method.
+        manager = ScoringManager(self.tokenizer)
+        request = _request(
+            "s",
+            {"q": _question("yes_no")},
+            chat_template_kwargs={"chat_template": "{{ messages }}"},
+        )
+        response = await _handler(manager).handle_request(request, None)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(
+            "--trust-request-chat-template", json.loads(response.body)["message"]
+        )
+        self.assertEqual(manager.requests, [])
+
     def test_labels_are_vocabulary_tokens_after_the_non_thinking_prompt(self):
         handler = _handler(ScoringManager(self.tokenizer))
         questions = {
