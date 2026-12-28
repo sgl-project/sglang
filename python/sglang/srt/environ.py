@@ -2074,6 +2074,12 @@ class Envs:
     SGLANG_OPT_NEXTN_DRAFT_HOP = EnvBool(False)
     SGLANG_OPT_NEXTN_DRAFT_HOP_FRONT = EnvBool(True)
     SGLANG_OPT_NEXTN_DRAFT_HOP_EXTEND = EnvBool(False)
+    # With NEXTN_DRAFT_ATTN_FRONT: the hop releases the next launch right after its
+    # wait in draft decode, so the attention front stages its weights under it.
+    SGLANG_OPT_NEXTN_DRAFT_HOP_EARLY_TRIGGER = EnvBool(True)
+    # GLM-5 NextN draft layer, captured draft decode at one token: the MLA attention
+    # front (norms, q/kv_a, q_b, w_kc absorb, E4M3 q and KV write) in two PDL kernels.
+    SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT = EnvBool(False)
     SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
@@ -2674,6 +2680,9 @@ class Envs:
     SGLANG_OPT_DSA_INDEXER_PRELAUNCH = EnvBool(False)
     # Under the indexer, the no-RoPE KV write and the absorb run on two streams.
     SGLANG_OPT_DSA_DECODE_ABSORB_SPLIT_STREAMS = EnvBool(False)
+    # With it, a decode layer that runs no indexer keeps the q chain on the current
+    # stream (no fork/join; bitwise).
+    SGLANG_OPT_DSA_DRAFT_DECODE_Q_CHAIN_INLINE = EnvBool(False)
     # k-pool tail write: one program per closed pool (bit-exact).
     SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL = EnvBool(False)
     # The k-pool top-k also writes the padded no-RoPE sparse MLA page table and

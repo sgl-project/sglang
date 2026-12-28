@@ -76,6 +76,7 @@ _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
 _DSA_QFP8_ON_ALT = envs.SGLANG_OPT_DSA_QFP8_ON_ALT.get()
 _DSA_DECODE_ABSORB_SPLIT_STREAMS = envs.SGLANG_OPT_DSA_DECODE_ABSORB_SPLIT_STREAMS.get()
+_DSA_DRAFT_DECODE_Q_CHAIN_INLINE = envs.SGLANG_OPT_DSA_DRAFT_DECODE_Q_CHAIN_INLINE.get()
 _DSA_INDEXER_PRELAUNCH = (
     envs.SGLANG_OPT_DSA_INDEXER_STREAM_SCHED.get()
     and envs.SGLANG_OPT_DSA_INDEXER_PRELAUNCH.get()
@@ -482,11 +483,16 @@ class DeepseekMLAForwardMixin:
         k_nope: torch.Tensor,
         forward_batch: ForwardBatch,
         fork: torch.cuda.Event,
+        q_chain_inline: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """The no-RoPE absorb-under-indexer chain with the q chain and the KV
         write on two streams forked at ``fork`` (the q / kv norms), joined into
-        the current stream. Same kernels and inputs as the alt_stream path."""
+        the current stream. Same kernels and inputs as the alt_stream path.
+        ``q_chain_inline`` (no indexer ran in this layer) keeps the q chain on the
+        current stream: nothing overlaps it, and the fork/join costs a launch hop."""
         absorb_stream, kv_stream = _decode_absorb_split_streams()
+        if q_chain_inline:
+            absorb_stream = torch.cuda.current_stream()
         absorb_stream.wait_event(fork)
         kv_stream.wait_event(fork)
         with torch.cuda.stream(kv_stream):
@@ -508,7 +514,8 @@ class DeepseekMLAForwardMixin:
                 cast_q_fp8=_DSA_QFP8_ON_ALT,
             )
         current_stream = torch.cuda.current_stream()
-        current_stream.wait_stream(absorb_stream)
+        if absorb_stream is not current_stream:
+            current_stream.wait_stream(absorb_stream)
         current_stream.wait_stream(kv_stream)
         return absorbed
 
@@ -763,7 +770,26 @@ class DeepseekMLAForwardMixin:
         prelaunched_indexer = self._prelaunch_indexer_x_projections(
             hidden_states, forward_batch, prev_topk_indices
         )
-        if self.q_lora_rank is not None:
+        if getattr(self, "_nextn_draft_front_on", False):
+            # NextN draft attention front: q/kv norms, q_b, w_kc absorb, E4M3 q cast and KV write in one
+            # PDL launch after the fused q/kv_a GEMV; the same outputs as the split-stream absorb below.
+            from sglang.srt.models.deepseek_common import nextn_draft_attn_front
+
+            (
+                q_nope,
+                q_pe,
+                k_pe,
+                k_nope,
+                q_nope_out_alt,
+                topk_indices,
+                latent_cache,
+            ) = nextn_draft_attn_front.qprep(
+                self,
+                get_attn_tp_context().fetch_qkv_latent(),
+                forward_batch,
+                prev_topk_indices,
+            )
+        elif self.q_lora_rank is not None:
             q, latent_cache = (
                 get_attn_tp_context()
                 .fetch_qkv_latent()
@@ -834,7 +860,8 @@ class DeepseekMLAForwardMixin:
                     absorb_fork.record(current_stream)
                 if not self.dsa_decode_absorb_under_indexer:
                     k_nope = k_nope.unsqueeze(1)
-                if self.should_run_indexer(prev_topk_indices):
+                ran_indexer = self.should_run_indexer(prev_topk_indices)
+                if ran_indexer:
                     topk_indices = self.run_mla_indexer(
                         hidden_states, q_lora, positions, forward_batch
                     )
@@ -851,7 +878,13 @@ class DeepseekMLAForwardMixin:
                     # the indexer's alt_stream work nor for each other.
                     k_nope = k_nope.unsqueeze(1)
                     q_nope, q_pe, k_pe, q_nope_out_alt = self._absorb_on_split_streams(
-                        q, latent_cache, k_nope, forward_batch, absorb_fork
+                        q,
+                        latent_cache,
+                        k_nope,
+                        forward_batch,
+                        absorb_fork,
+                        q_chain_inline=_DSA_DRAFT_DECODE_Q_CHAIN_INLINE
+                        and not ran_indexer,
                     )
                 elif self.dsa_decode_absorb_under_indexer:
                     # Captured after the indexer: replay follows the first-captured
