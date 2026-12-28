@@ -263,6 +263,7 @@ from sglang.srt.managers.mm_schedule import (
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
+    FutureMap,
     RelayPayload,
     decide_needs_confidence_relay,
     decide_needs_cpu_seq_lens,
@@ -448,7 +449,6 @@ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
-from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
@@ -640,7 +640,6 @@ class Scheduler(
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
-    resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
@@ -2548,7 +2547,6 @@ class Scheduler(
         return result_dict
 
     def release_host_resources(self) -> None:
-        self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
@@ -2850,6 +2848,8 @@ class Scheduler(
             local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        if self.uocr_runtime is not None and received_reqs:
+            self.uocr_runtime.prefetch_requests(received_reqs)
         recv_reqs = self.pause_state.take_inputs(
             received_reqs, stop_at_pause=stop_at_pause
         )
@@ -3492,9 +3492,6 @@ class Scheduler(
         )
         return False
 
-    def get_prefill_adder_class(self) -> type[PrefillAdder]:
-        return UocrPrefillAdder if self.uocr_runtime is not None else PrefillAdder
-
     def get_rust_server_class(self) -> type[RustServer]:
         return RustServer
 
@@ -3519,18 +3516,17 @@ class Scheduler(
             tp_size=get_parallel().tp_size,
             abort_windows=self._abort_uocr_doc_windows,
         )
-        self.resolve_forward_inputs = self.uocr_runtime.resolve_forward_inputs
+
+    def resolve_forward_inputs(
+        self, batch: ScheduleBatch, future_map: Optional[FutureMap]
+    ) -> None:
+        if self.uocr_runtime is not None:
+            self.uocr_runtime.resolve_forward_inputs(batch, future_map)
+            return
+        resolve_forward_inputs(batch, future_map)
 
     def init_request_receiver(self) -> None:
-        receiver_factory = SchedulerRequestReceiver
-        if self.uocr_runtime is not None:
-            receiver_factory = partial(
-                self.uocr_runtime.create_request_receiver,
-                parallel=get_parallel(),
-                attn_dp_enabled=self.attn_dp_enabled,
-                mm_feature_transport=get_mm().mm_feature_transport,
-            )
-        self.request_receiver = receiver_factory(
+        self.request_receiver = SchedulerRequestReceiver(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
@@ -6060,15 +6056,18 @@ class Scheduler(
             running_batch=running_batch,
             num_held_rows=waiting_held_rows,
         )
-        if running_bs == 0 and self.chunked_req is None and num_allocatable_reqs <= 0:
-            if self.get_prefill_adder_class().release_request_slot(
-                self.tree_cache, self.waiting_queue
-            ):
-                num_allocatable_reqs = self.get_num_allocatable_reqs(
-                    running_bs,
-                    running_batch=running_batch,
-                    num_held_rows=waiting_held_rows,
-                )
+        if (
+            running_bs == 0
+            and self.chunked_req is None
+            and num_allocatable_reqs <= 0
+            and self.uocr_runtime is not None
+            and self.uocr_runtime.free_for_admission(self.waiting_queue)
+        ):
+            num_allocatable_reqs = self.get_num_allocatable_reqs(
+                running_bs,
+                running_batch=running_batch,
+                num_held_rows=waiting_held_rows,
+            )
 
         # A chunked request skips this check: it keeps its req_to_token row across
         # chunks, and under PP it (or a dllm request) may finish in another
@@ -6107,7 +6106,7 @@ class Scheduler(
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
         schedule = get_schedule()
-        return self.get_prefill_adder_class()(
+        return PrefillAdder(
             self.page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
@@ -6250,7 +6249,16 @@ class Scheduler(
                             uncovered_released_mm = []
                         uncovered_released_mm.append(req)
                         continue
-                if adder.should_defer(req):
+                if (
+                    self.uocr_runtime is not None
+                    and self.uocr_runtime.defer_new_document(
+                        req=req,
+                        adder=adder,
+                        nothing_running=(
+                            running_batch.is_empty() and not adder.counted_reqs
+                        ),
+                    )
+                ):
                     break
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
                     req
@@ -6275,8 +6283,16 @@ class Scheduler(
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request
                     # took the last token and kept its match.
-                    running_batch.batch_is_full = adder.batch_is_full_after_no_token(
-                        req
+                    freed_for_retry = (
+                        self.uocr_runtime is not None
+                        and self.uocr_runtime.on_no_token(
+                            req=req,
+                            adder=adder,
+                            nothing_running=running_batch.is_empty(),
+                        )
+                    )
+                    running_batch.batch_is_full = not freed_for_retry and (
+                        bool(adder.can_run_list) or not running_batch.is_empty()
                     )
                     if not outcome.admitted:
                         self.prefill_admission_no_token = True
@@ -7711,7 +7727,6 @@ class Scheduler(
                 # between I/O calls. Singleton PD polls no longer yield through
                 # a collective.
                 time.sleep(0)
-            self.request_receiver.wait_for_progress()
             return
         self.metrics_reporter.record_scheduler_idle()
 
@@ -7821,7 +7836,6 @@ class Scheduler(
         idle &= not any(lists.get(name) for name in busy_lists)
 
         if not for_health_check:
-            idle &= not self.request_receiver.has_pending()
             if self.uocr_runtime is not None:
                 idle &= not self.uocr_runtime.blocks_flush(
                     ignore_waiting=ignore_waiting
