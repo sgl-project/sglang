@@ -58,14 +58,10 @@ class _GenerationStack(nn.Module):
             # to the other or bake either request's cache into a graph.
             return torch.cat(
                 [
-                    self._attend(
-                        q[i : i + 1],
-                        k[i : i + 1],
-                        v[i : i + 1],
-                        branch.layers[index],
-                        scale,
+                    self._attend(qb, kb, vb, branch.layers[index], scale)
+                    for branch, qb, kb, vb in zip(
+                        cache, q.chunk(2), k.chunk(2), v.chunk(2)
                     )
-                    for i, branch in enumerate(cache)
                 ],
                 out=out,
             )
@@ -93,8 +89,13 @@ class _GenerationStack(nn.Module):
     def forward(self, hidden_states, indexes, negative_indexes=None):
         paired_cfg = negative_indexes is not None
         if paired_cfg:
+            batch = hidden_states.shape[0]
             hidden_states = torch.cat((hidden_states, hidden_states))
-            indexes = torch.stack((indexes, negative_indexes))
+            # A merged pair has two positive position tables but shares
+            # one negative table. Keep the same branch order as the caches.
+            indexes = torch.cat(
+                (indexes.expand(batch, -1, -1), negative_indexes.expand(batch, -1, -1))
+            )
         for layer in self.model.layers[: self.model.config.num_hidden_layers]:
             hidden_states = layer.forward_gen(
                 hidden_states,
@@ -177,7 +178,7 @@ class GenerationGraph(BaseBreakableCudaGraphRunner):
         """Run both guidance branches together only on a warmed high-quality graph."""
         if (
             self._disabled_reason is not None
-            or hidden_states.shape[0] != 1
+            or hidden_states.shape[0] not in (1, 2)
             or not isinstance(caches, tuple)
             or len(caches) != 2
         ):
@@ -186,6 +187,7 @@ class GenerationGraph(BaseBreakableCudaGraphRunner):
             supports_generation_cache(
                 cache, len(self.transformer.model.layers), hidden_states.shape[1]
             )
+            and cache.layers[0].flash_k_cache.shape[0] == hidden_states.shape[0]
             for cache in caches
         ):
             return None

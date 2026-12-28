@@ -6,8 +6,9 @@ share of a layer correlates strongly between different 8K prompts), so it is a p
 experts [r * E_local, (r + 1) * E_local). Each MoE layer counts its routed rows per expert in the SP prefill
 branch (``MuseSpark1xMoE.expert_load``); once ``MIN_TOKENS`` prefill tokens are counted, every layer swaps expert
 slots between ranks until its heaviest rank is near the mean. A swap moves the expert weights between the two
-ranks and renumbers the router's output columns (router weight, ``expert_bias``, the joint router copies) in place,
-so the model computes the same function and captured graphs keep their addresses. Runs outside any graph.
+ranks and renumbers the router's output columns (router weight, ``expert_bias``, the joint router copies, the TLX
+router copy) and the TLX decode paths' TP expert slices and router copies in place, so the model computes the same
+function and captured graphs keep their addresses. Runs outside any graph.
 
 Generated tokens load the experts differently from prompts: after the prefill placement, a wide verify step's MoE time
 per (layer, rank) still deviates by a stable amount (correlated between steps), the wait of its reduce-scatter.
@@ -34,7 +35,7 @@ import torch.distributed as dist
 
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.rocm_muse_spark import router_pooler
+from sglang.srt.rocm_muse_spark import router_pooler, tlx_decode_moe
 from sglang.srt.rocm_muse_spark.sequence_parallel import (
     SP_MIN_TOKENS,
     VERIFY_SP_MIN_ROWS,
@@ -208,8 +209,11 @@ def _renumber_router(moe, src: list[int]) -> None:
     router = moe.router.weight
     router.copy_(router[:, perm] if router.shape[1] == perm.numel() else router[perm])
     moe.expert_bias.copy_(moe.expert_bias[perm])
+    if getattr(moe, "router_weight_ek", None) is not None:
+        moe.router_weight_ek.copy_(router.t())
     if getattr(moe, "router_pooler_packed_weight", None) is not None:
         router_pooler.prepare_joint_router_pooler(moe)
+    tlx_decode_moe.renumber_experts(moe, perm)
 
 
 class ExpertPlacement:
