@@ -484,25 +484,28 @@ pub(super) fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut V
 }
 
 /// `Tool.model_dump()`, preserving `type` and optional `defer_loading`.
-pub(in crate::render) fn tool_model_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
-    let fields = validate_declaration(tool)?;
-    let tool_defer_loading = fields.tool_defer_loading;
-    let function = dump_function(tool, fields, input);
-    Ok(build_tool_dump(tool, function, tool_defer_loading))
+fn tool_model_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
+    dump_tool(tool, input, false)
 }
 
 /// Validate `protocol.py::Tool` (`type`, `function.description`, and `Function`
-/// fields) and dump it as `Tool.model_dump()`, dropping null `function` fields
-/// for `serving_deepseek_recipe`.
+/// fields) without dumping a copy.
 pub(super) fn validate_tool_declaration(tool: &Value) -> Result<(), String> {
     validate_declaration(tool).map(|_| ())
 }
 
+/// `Tool.model_dump()` dropping null `function` fields for `serving_deepseek_recipe`.
 pub(super) fn validated_tool_dump_compact(tool: &Value, input: ChatInput) -> Result<Value, String> {
+    dump_tool(tool, input, true)
+}
+
+fn dump_tool(tool: &Value, input: ChatInput, compact: bool) -> Result<Value, String> {
     let fields = validate_declaration(tool)?;
     let tool_defer_loading = fields.tool_defer_loading;
     let mut function = dump_function(tool, fields, input);
-    function.retain(|_, value| !value.is_null());
+    if compact {
+        function.retain(|_, value| !value.is_null());
+    }
     Ok(build_tool_dump(tool, function, tool_defer_loading))
 }
 

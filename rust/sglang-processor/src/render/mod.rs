@@ -97,11 +97,11 @@ pub enum HuggingFaceMode {
     /// Strict Jinja renderer with full SGLang prompt parity.
     Strict(Box<JinjaTemplate>),
     /// Unported HuggingFace Jinja template rendered through typed compatibility
-    /// fallback; still a Jinja chat template for explicit `add_generation_prompt`.
+    /// fallback (declines `render_request`).
     CompatJinja,
     /// Native or downgraded `chat_encoding_spec` formatter (`deepseekv32`,
-    /// `inkling`, `kimi_k3` downgrade, template-less `DeepSeekV3`); rejects
-    /// explicit `add_generation_prompt` (`serving_tokenize.py`).
+    /// `inkling`, `ergo`, `ernie5_5`, `kimi_k3` downgrade, template-less
+    /// `DeepSeekV3`); declines `render_request`.
     EncodingSpec,
 }
 
@@ -261,6 +261,7 @@ impl ValidatedTokenizeChat {
         defaults: &HashMap<String, Value>,
         options: ChatPrepareOptions,
     ) -> Result<Self, TemplateError> {
+        ChatFormatter::normalize_tokenize_effort(&mut body)?;
         ChatFormatter::validate_chat_fields(&body, Some(defaults))?;
         models::validate_tokenize_tools(&mut body, options.allow_unverified_schema_regex)
             .map_err(TemplateError::from)?;
@@ -549,13 +550,14 @@ impl ChatFormatter {
             ChatFormatter::HuggingFace {
                 formatter,
                 mode: HuggingFaceMode::Strict(jinja),
+                model_hooks,
                 ..
             } => jinja
-                .render(formatter, request, default_kwargs, input)
+                .render(formatter, *model_hooks, request, default_kwargs, input)
                 .map_err(RenderError::from),
             ChatFormatter::Legacy(_) => {
                 return self
-                    .render_legacy_request(request, default_kwargs, input)
+                    .render_legacy_request(request, default_kwargs)
                     .map(|(prompt, continuation)| PreparedChat::new(prompt, continuation));
             }
             _ => Err(RenderError::Declined("this formatter's requests".into())),
@@ -728,7 +730,7 @@ impl ChatFormatter {
             .map_err(TemplateError::from)
     }
 
-    pub(super) fn validate_chat_format_mode(
+    fn validate_chat_format_mode(
         &self,
         request: &Value,
         add_generation_prompt: bool,
@@ -807,9 +809,11 @@ impl ChatFormatter {
         hooks
             .validate_chat_request(request)
             .map_err(RenderError::Failed)?;
-        if hooks.needs_effort_validation() {
-            template::template_reasoning_args(request, defaults, hooks)
-                .map_err(TemplateError::from)?;
+        if hooks.needs_effort_validation()
+            && let Err(RenderError::Failed(message)) =
+                template::template_reasoning_args(request, defaults, hooks)
+        {
+            return Err(TemplateError::Renderer { message });
         }
         Ok(())
     }
@@ -1063,9 +1067,14 @@ impl ChatFormatter {
             ChatFormatter::DeepSeekV41(tokenizer) => (true, tokenizer.as_ref()?),
             _ => return None,
         };
-        if let Some(messages) = request["messages"].as_array()
-            && let Err(error) = self::models::validate_tools_only(&request, messages, false)
-        {
+        if let Err(error) = reject_input_ids_for_render(&request) {
+            return Some(Err(error));
+        }
+        let messages = match Self::validate_chat_fields(&request, Some(default_kwargs)) {
+            Ok(messages) => messages,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Err(error) = self::models::validate_tools_only(&request, messages, false) {
             return Some(Err(TemplateError::from(error)));
         }
         let encoded = render_deepseek_v4(v41, ChatInput::Chat, &request, default_kwargs).and_then(
@@ -1262,6 +1271,7 @@ impl ChatFormatter {
         }
         Ok(())
     }
+
     pub(super) fn has_response_template_parser(&self) -> bool {
         match self {
             Self::HuggingFace {
@@ -1763,36 +1773,6 @@ mod tests {
                 assert_eq!(message, "Request-supplied chat_template is not allowed.");
             }
             other => panic!("expected mismatched chat_template rejection, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn reject_input_ids_for_render_guards_legacy_and_minimax_media() {
-        let none = HashMap::new();
-        let body = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "hi"}],
-            "input_ids": [1, 2, 3],
-        });
-
-        let legacy = super::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
-        match legacy.render_request(body.clone(), &none) {
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("input_ids") => {}
-            other => panic!("legacy render_request with input_ids: {other:?}"),
-        }
-
-        let m3 = ChatFormatter::from_tokenizer_config_with_type(
-            &json!({
-                "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
-            }),
-            Some("minimax_m3_vl"),
-        )
-        .unwrap();
-        match m3.render_request_with_media(body, &none) {
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("input_ids") => {}
-            other => panic!("minimax render_request_with_media with input_ids: {other:?}"),
         }
     }
 

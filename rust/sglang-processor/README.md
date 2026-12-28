@@ -165,7 +165,7 @@ Selection precedence mirrors Python's `TemplateManager` and
    tokenizer validate the same recipe tokens); `"deepseekv32"` selects Dynamo's
    native DeepSeek-V3.2 compat formatter (`ChatFormatter::HuggingFace { mode: HuggingFaceMode::EncodingSpec, .. }`,
    declining `render_request`); `"kimi_k3"` selects `ChatFormatter::KimiK3`, or downgrades
-   to `ChatFormatter::HuggingFace { mode: HuggingFaceMode::CompatJinja, .. }` (declining `render_request` while
+   to `ChatFormatter::HuggingFace { mode: HuggingFaceMode::EncodingSpec, .. }` (declining `render_request` while
    preserving content-format, tool-flattening, and response-template-parser flags) on a
    non-Kimi checkpoint that ships its own HF Jinja template.
 4. Otherwise `config.json` identity (`DeepseekV41`, `DeepseekV4`, `KimiK3`,
