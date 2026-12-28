@@ -2769,12 +2769,36 @@ class Scheduler(
         if decode_tracking_needs_sync(last_batch):
             return True
 
+        if _is_hip and self._is_idle_prefill(last_batch):
+            return True
+
         # No sampling barrier hands the next sample this result's FSM or tokens.
         return (
             last_batch.grammar_needs_sync()
             or last_batch.custom_logit_processor_needs_sync(
                 mixed_chunk=self.is_mixed_chunk
             )
+        )
+
+    def _is_idle_prefill(self, last_batch: ScheduleBatch) -> bool:
+        """Whether the last batch is a prefill launched right after an idle loop,
+        with nothing decoding (ROCm).
+
+        No decode overlaps its result processing, and the next prefill's
+        host-bound launch would delay its first token. Back-to-back prefills
+        (whose requests may finish at prefill, leaving nothing decoding) and a
+        prefill whose request has more chunks to run keep their overlap. Off
+        under DP attention, where running-batch emptiness differs between ranks.
+        """
+        return (
+            envs.SGLANG_ENABLE_ROCM_EARLY_PREFILL_RESULT_WHEN_IDLE.get()
+            and self.is_generation
+            and not self.require_mlp_sync
+            and self.disaggregation_mode != DisaggregationMode.DECODE
+            and last_batch.forward_mode.is_extend()
+            and last_batch.after_idle_gap
+            and last_batch.chunked_req is None
+            and self.running_batch.is_empty()
         )
 
     def _sampling_barrier(self) -> Dict[Req, List[int]]:

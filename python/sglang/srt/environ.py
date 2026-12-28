@@ -828,6 +828,9 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
+    # On ROCm, process the result of a prefill launched on an idle server before
+    # scheduling the next step, so an idle burst's first request is not delayed.
+    SGLANG_ENABLE_ROCM_EARLY_PREFILL_RESULT_WHEN_IDLE = EnvBool(True)
     # Force-enable the WAR (write-after-read) barrier for the overlap and PP schedulers
     # off CUDA (e.g. ROCm); it is always on on CUDA or with --enable-unified-memory.
     SGLANG_ENABLE_WAR_BARRIER = EnvBool(False)
