@@ -373,7 +373,9 @@ class _RoomConnection:
             result.set_result(False)
         return result
 
-    def poll(self):
+    def poll(self, timeout_ms: int = 0):
+        if timeout_ms > 0 and not self.socket.poll(timeout_ms):
+            return
         while self.socket.poll(0):
             room, status = self.socket.recv_multipart()
             result = self.pending.pop(room, None)
@@ -411,6 +413,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.matched = False
             self.reply = None
             self.connection = None
+            self._polled_initial = False
             # SGLang reduces native poll results within the attention TP group
             # and aggregates PP stage status onto PP rank 0.
             parallel = get_parallel()
@@ -421,20 +424,33 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     )
                 self.connection = mgr.connections[address]
 
+        def start_handoff(self):
+            if self.connection is None or self.reply is not None:
+                return
+            op = b"finish" if self.matched else self.role
+            self.reply = self.connection.arrive(op, self.room)
+            timeout = (
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT
+                if self.matched
+                else envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+            )
+            self.timeout_at = time.monotonic() + timeout.get()
+
         def handoff(self):
             if self.connection is None:
                 self.matched = True
                 return KVPoll.Success
             if self.reply is None:
-                op = b"finish" if self.matched else self.role
-                self.reply = self.connection.arrive(op, self.room)
-                timeout = (
-                    envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT
-                    if self.matched
-                    else envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
-                )
-                self.timeout_at = time.monotonic() + timeout.get()
+                self.start_handoff()
             self.connection.poll()
+            if (
+                not self.reply.done()
+                and self.role == b"P"
+                and not self.matched
+                and not self._polled_initial
+            ):
+                self._polled_initial = True
+                self.connection.poll(1)
             if self.reply.done() and self.reply.result():
                 self.matched = True
                 self.reply = None
@@ -471,6 +487,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.connect(
                 mgr, NetworkAddress(host, int(port)).to_tcp(), bootstrap_room, b"P"
             )
+            self.start_handoff()
             self.wave_index = 0
             self.estimator = mgr.estimator
             self.page_bytes = mgr.page_bytes
@@ -510,6 +527,16 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             return self.finish() if self.has_sent else super().poll()
 
     class Receiver(Handoff, fake_receiver):
+        def send_metadata(self, *args, **kwargs):
+            out = super().send_metadata(*args, **kwargs)
+            if (
+                self.conclude_state is None
+                and self.has_sent_metadata
+                and not self.matched
+            ):
+                self.start_handoff()
+            return out
+
         def poll(self):
             if self.conclude_state is not None or not self.has_sent_metadata:
                 return super().poll()
@@ -639,6 +666,12 @@ def install_transport_hooks():
     mooncake_transfer_engine.maybe_init_shared_mooncake_transfer_engine = (
         maybe_init_engine
     )
+    # bootstrap.py imports maybe_init_shared_mooncake_transfer_engine by value;
+    # rebind it there too so isolated (--network none) CPU runs skip real RDMA TE init.
+    from sglang.srt.distributed import bootstrap as _dist_bootstrap
+
+    if hasattr(_dist_bootstrap, "maybe_init_shared_mooncake_transfer_engine"):
+        _dist_bootstrap.maybe_init_shared_mooncake_transfer_engine = maybe_init_engine
     if blocking:
         # Import after installing get_kv_class: this module captures the selector.
         from sglang.srt.managers import disagg_service

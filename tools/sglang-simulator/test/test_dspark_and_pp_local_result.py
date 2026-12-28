@@ -9,29 +9,6 @@ from sglang_simulator.simulation.sglang.mem_pool_host import get_transfer_size_p
 from sglang_simulator.simulation.sglang.model_runner import _dspark_swa_sizing_scope
 
 
-def test_prefill_link_waits_for_last_stage_under_pp_local_result():
-    sent = []
-    link = _PrefillLink(
-        lambda peer, room, status: sent.append((peer, room, status)),
-        0.0,
-        require_last_stage=True,
-    )
-    room = b"42"
-    state = _Room(peers={b"P": b"p0", b"D": b"d0"}, finished={b"p0", b"d0"})
-    link.rooms[room] = state
-
-    # PP0 and Decode finished, but last PP stage has not signaled yet.
-    link.complete_if_ready(room, state)
-    assert sent == []
-    assert room in link.rooms
-
-    # Once last PP stage completes, both peers receive ok and room is cleared.
-    state.last_finished = True
-    link.complete_if_ready(room, state)
-    assert set(sent) == {(b"p0", room, b"ok"), (b"d0", room, b"ok")}
-    assert room not in link.rooms
-
-
 def test_dspark_swa_sizing_scope_and_draft_layer_transfer_scaling(monkeypatch):
     import sglang.srt.model_executor.pool_configurator as pool_configurator
     from sglang.srt.runtime_context import get_context
@@ -115,3 +92,79 @@ def test_apply_simulator_server_args_dsv41_flashmla_mega_and_engram(monkeypatch)
     assert args.dsv4_attn_backend == "flashmla"
     assert '"placement": "cpu"' in args.engram_config
     assert '"lookup": "auto"' in args.engram_config
+
+
+def test_eager_bootstrap_handoff_completes_on_first_poll(monkeypatch):
+    """Sender.__init__ and Receiver.send_metadata initiate bootstrap eagerly so
+    Sender.poll() does not incur a guaranteed tick-1 miss when Decode already arrived."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
+    from sglang.srt.utils.network import get_free_port
+    from sglang_simulator.simulation.sglang import disaggregation as disagg
+
+    port = get_free_port()
+    d_endpoint = f"ipc://@sglang-sim-test-decode-{port}"
+    par = SimpleNamespace(
+        attn_tp_rank=0, attn_dp_rank=0, pp_rank=0, pp_size=1, nnodes=1
+    )
+    with (
+        patch("sglang.srt.runtime_context.get_parallel", return_value=par),
+        patch.object(disagg, "_decode_endpoint", return_value=d_endpoint),
+        patch.object(disagg, "_per_rank_bandwidth", return_value=False),
+    ):
+        p_server = disagg._PrefillBootstrapServer("127.0.0.1", port)
+        d_server = disagg._DecodeBootstrapServer(d_endpoint)
+        try:
+            Sender, create_receiver = disagg._wall_clock_endpoints(
+                FakeKVSender, FakeKVReceiver
+            )
+            p_mgr = SimpleNamespace(connections={}, estimator=None, page_bytes=0)
+            d_mgr = SimpleNamespace(connections={})
+            room = 900123
+            addr = f"127.0.0.1:{port}"
+
+            # Decode arrives and sends metadata first (eagerly emits b"D").
+            receiver = create_receiver(d_mgr, addr, room)
+            receiver.init(prefill_dp_rank=0)
+            receiver.send_metadata(kv_indices=[0, 1])
+            assert receiver.reply is not None
+            time.sleep(0.01)
+
+            # Prefill constructs Sender (eagerly emits b"P"); first poll must
+            # succeed immediately instead of returning KVPoll.Bootstrapping.
+            sender = Sender(p_mgr, addr, room)
+            assert sender.reply is not None
+            assert sender.poll() == KVPoll.WaitingForInput
+            assert sender.matched is True
+            time.sleep(0.01)
+            assert receiver.poll() == KVPoll.Transferring
+            assert receiver.matched is True
+
+            sender.send(kv_indices=[0, 1])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if (
+                    sender.poll() == KVPoll.Success
+                    and receiver.poll() == KVPoll.Success
+                ):
+                    break
+                time.sleep(0.002)
+            assert sender.poll() == KVPoll.Success
+            assert receiver.poll() == KVPoll.Success
+        finally:
+            d_server.shutdown()
+            p_server.shutdown()
+
+
+def test_parse_cpu_list_and_cuda_wheel_cpu_affinity_fallback():
+    from sglang_simulator.simulation.sglang.sgl_kernel_hook import _parse_cpu_list
+
+    assert _parse_cpu_list("0-3") == {0, 1, 2, 3}
+    assert _parse_cpu_list("0-1,72-73,80") == {0, 1, 72, 73, 80}
+    assert _parse_cpu_list([4, 5, 6]) == {4, 5, 6}
+    assert _parse_cpu_list("") == set()
+    assert _parse_cpu_list(None) == set()

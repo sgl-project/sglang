@@ -1,5 +1,22 @@
+import os
 import sys
 import types
+
+
+def _parse_cpu_list(spec) -> set[int]:
+    if not spec:
+        return set()
+    if isinstance(spec, str):
+        cores: set[int] = set()
+        for part in spec.split(","):
+            part = part.strip()
+            if "-" in part:
+                lo, hi = part.split("-", 1)
+                cores.update(range(int(lo), int(hi) + 1))
+            elif part:
+                cores.add(int(part))
+        return cores
+    return {int(c) for c in spec}
 
 
 def install_load_utils_stub() -> None:
@@ -37,6 +54,20 @@ def install_load_utils_stub() -> None:
                 offset += count
 
         torch.ops.sgl_kernel.assign_req_to_token_pool_cpu = assign_rows
+
+    if not hasattr(torch.ops.sgl_kernel, "init_cpu_threads_env"):
+        # GPU container images ship a CUDA sgl_kernel wheel without CPU-only thread
+        # binding or shared-memory AllReduce ops. Enforce exact Linux core affinity
+        # via sched_setaffinity so disjoint core pinning still applies natively.
+        def _bind_cpu_threads_env(local_omp_cpuid):
+            cores = _parse_cpu_list(local_omp_cpuid)
+            if cores and hasattr(os, "sched_setaffinity"):
+                os.sched_setaffinity(0, cores)
+
+        torch.ops.sgl_kernel.init_cpu_threads_env = _bind_cpu_threads_env
+
+    if not hasattr(torch.ops.sgl_kernel, "initialize"):
+        torch.ops.sgl_kernel.initialize = lambda tp_size, tp_rank: None
 
     module_name = "sgl_kernel.load_utils"
     module = sys.modules.get(module_name)
