@@ -345,7 +345,10 @@ binding. Set `localize=True` when downstream decoders or `ffmpeg` require local
 files; `SamplingParams.prepare_video_request_for_queue()` streams `https://`
 URLs and inline `data:` base64 payloads into request-owned scratch files under
 the shared byte budget and cleans them up when the job ends. Keep `ffmpeg`
-restricted to `-protocol_whitelist file`.
+restricted to `-protocol_whitelist file`. Undeclared request fields are
+rejected with HTTP 400 rather than silently ignored, so every model-owned HTTP
+field must be listed in `video_request_extra_fields()` or
+`image_request_extra_fields()`.
 
 ### 2. Pipeline Config
 

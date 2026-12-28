@@ -54,6 +54,8 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     get_declared_request_extra_fields,
     parse_form_extra_value,
     process_generation_batch,
+    reject_unknown_form_fields,
+    reject_unknown_request_fields,
     request_extra_value,
     request_field_value,
     request_model_kwargs,
@@ -126,6 +128,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "skip_softmax_params",
     "step_precision",
     "ulysses_comm_quantization",
+    "use_diffusion_decoder",
     "vae_decoder",
 )
 
@@ -298,6 +301,10 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
     delegate to the shared build_sampling_params."""
     server_args = get_global_server_args()
     sampling_params_cls = resolve_sampling_params_cls(server_args)
+    reject_unknown_request_fields(
+        request,
+        allowed_fields=_multipart_extra_form_keys(sampling_params_cls),
+    )
     seconds = request.seconds if request.seconds is not None else DEFAULT_VIDEO_SECONDS
     fps = request.fps if request.fps is not None else DEFAULT_FPS
     num_frames = request.num_frames if request.num_frames is not None else fps * seconds
@@ -576,6 +583,14 @@ async def create_video(
         if not prompt and not sampling_params_cls.prompt_optional:
             raise HTTPException(status_code=400, detail="prompt is required")
         raw_form = await request.form()
+        reject_unknown_form_fields(
+            raw_form,
+            allowed_fields=_multipart_extra_form_keys(sampling_params_cls),
+            bracket_fields=get_declared_request_extra_fields(
+                sampling_params_cls, "video"
+            ),
+            extra_containers={"extra_body": extra_body, "extra_params": extra_params},
+        )
         extra_from_form = _multipart_video_extras(
             raw_form,
             extra_body=extra_body,

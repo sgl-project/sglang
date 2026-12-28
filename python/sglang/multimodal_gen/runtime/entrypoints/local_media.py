@@ -345,7 +345,7 @@ class RequestMedia:
             self._ensure_directory()
         except OSError:
             raise ValueError("Failed to prepare scratch directory for media") from None
-        timeout = media_url_timeout() or _DEFAULT_LOCALIZE_TIMEOUT_S
+        timeout = media_url_timeout(_DEFAULT_LOCALIZE_TIMEOUT_S)
         try:
             with open_remote_media(url, timeout=timeout) as (headers, chunks):
                 suffix = _safe_suffix_from_url(url, headers.get("Content-Type"))

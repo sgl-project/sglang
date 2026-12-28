@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from fastapi import HTTPException
 from pydantic import BaseModel
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.lora import normalize_request_lora
@@ -293,6 +294,95 @@ def request_model_kwargs(
         if value is not None:
             kwargs[field_name] = value
     return kwargs
+
+
+def _collect_unknown_keys(keys: Collection[str], allowed: set[str]) -> set[str]:
+    unknown = {key for key in keys if key not in allowed}
+    if "guardrails" in unknown and "use_guardrails" in allowed:
+        unknown.discard("guardrails")
+    return unknown
+
+
+def reject_unknown_request_fields(
+    request: BaseModel,
+    *,
+    allowed_fields: Collection[str],
+) -> None:
+    """Reject undeclared top-level and extra-container request fields with HTTP 400."""
+    allowed = set(allowed_fields)
+    extra = dict(getattr(request, "model_extra", None) or {})
+    unknown: set[str] = set()
+
+    direct = {
+        key: value
+        for key, value in extra.items()
+        if key not in _REQUEST_EXTRA_CONTAINERS
+    }
+    direct = flatten_extra_params(direct)
+    unknown.update(_collect_unknown_keys(direct.keys(), allowed))
+
+    for container_name in _REQUEST_EXTRA_CONTAINERS:
+        if container_name not in extra or extra[container_name] is None:
+            continue
+        raw_container = extra[container_name]
+        if isinstance(raw_container, str):
+            try:
+                parsed = json.loads(raw_container)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise _bad_request(f"{container_name} is not valid JSON") from exc
+        else:
+            parsed = raw_container
+        if not isinstance(parsed, dict):
+            raise _bad_request(f"{container_name} must be a JSON object")
+        nested = flatten_extra_params(dict(parsed))
+        unknown.update(_collect_unknown_keys(nested.keys(), allowed))
+
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise _bad_request(f"Unsupported request field(s): {names}")
+
+
+def reject_unknown_form_fields(
+    raw_form: Any,
+    *,
+    allowed_fields: Collection[str],
+    bracket_fields: Collection[str] = (),
+    extra_containers: Mapping[str, Any] | None = None,
+) -> None:
+    """Reject undeclared non-file multipart form fields and JSON extra keys with HTTP 400."""
+    allowed = set(allowed_fields)
+    bracket_allowed = set(bracket_fields)
+    unknown: set[str] = set()
+
+    for key, value in raw_form.multi_items():
+        if isinstance(value, StarletteUploadFile):
+            continue
+        if key in _REQUEST_EXTRA_CONTAINERS or key in allowed:
+            continue
+        if key.endswith("[]") and key[:-2] in bracket_allowed:
+            continue
+        unknown.add(key)
+
+    for container_name, raw_value in (extra_containers or {}).items():
+        if not raw_value:
+            continue
+        if isinstance(raw_value, str):
+            try:
+                parsed = json.loads(raw_value)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise _bad_request(f"{container_name} is not valid JSON") from exc
+        else:
+            parsed = raw_value
+        if not isinstance(parsed, dict):
+            raise _bad_request(f"{container_name} must be a JSON object")
+        nested = flatten_extra_params(dict(parsed))
+        unknown.update(_collect_unknown_keys(nested.keys(), allowed))
+
+    if "guardrails" in unknown and "use_guardrails" in allowed:
+        unknown.discard("guardrails")
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise _bad_request(f"Unsupported request field(s): {names}")
 
 
 def parse_form_extra_value(value: Any) -> Any:

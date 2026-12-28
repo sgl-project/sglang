@@ -315,7 +315,7 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
                 deferred = build([{"image_path": public_url, "audio_path": data_uri}])
                 self.assertEqual(deferred.custom_refs[0]["image_path"], public_url)
                 self.assertEqual(deferred.custom_refs[0]["audio_path"], data_uri)
-            self.assertFalse(snapshot.exists())
+        self.assertFalse(snapshot.exists())
 
     async def test_localize_structured_media_http_base64_dedup_and_cleanup(self):
         image_bytes = self.image.read_bytes()
@@ -527,6 +527,22 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
                 },
             )
             self.assertEqual(bad_json.status_code, 400)
+
+            # Undeclared fields (e.g. response field name num_outputs) fail fast with 400.
+            for bad_request in (
+                {"json": {"prompt": "test", "num_outputs": 2}},
+                {"json": {"prompt": "test", "extra_body": {"num_outputs": 2}}},
+                {"data": {"prompt": "test", "num_outputs": "2"}},
+                {
+                    "data": {
+                        "prompt": "test",
+                        "extra_body": json.dumps({"num_outputs": 2}),
+                    }
+                },
+            ):
+                bad_field = client.post("/v1/videos", **bad_request)
+                self.assertEqual(bad_field.status_code, 400, bad_field.text)
+                self.assertIn("num_outputs", bad_field.text)
 
     def test_health_router_openapi_has_no_duplicate_operation_ids(self):
         app = FastAPI()
