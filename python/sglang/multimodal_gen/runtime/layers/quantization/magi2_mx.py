@@ -593,7 +593,10 @@ class Magi2NpuQuantizer:
         ranked = sorted(moe_layers, key=lambda i: abs(i + 0.5 - middle))
         self.w4a4_blocks = frozenset(ranked[:count])
         logger.info(
-            "[magi2] W4A4 routed experts in %d/%d MoE blocks: %s",
+            "[magi2] %s routed experts in %d/%d MoE blocks: %s",
+            "W4A4"
+            if self.expert_policy == "gate_up_down"
+            else "W4A4 gate/up, W8A8 down",
             len(self.w4a4_blocks),
             len(moe_layers),
             sorted(self.w4a4_blocks),
