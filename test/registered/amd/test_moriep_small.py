@@ -56,6 +56,10 @@ common_args = [
     "--moe-a2a-backend",
     "mori",
     "--trust-remote-code",
+    # Keep the MI300 loader threaded without competing NFS prefetch reads.
+    "--no-weight-loader-prefetch-checkpoints",
+    "--model-loader-extra-config",
+    '{"enable_multithread_load": true}',
     "--load-balance-method",
     "round_robin",
     "--moe-dense-tp-size",
