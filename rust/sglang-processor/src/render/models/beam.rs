@@ -7,8 +7,7 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    CONTEXT_TOKENS, decline_reserved_kwargs, decline_unrepresentable_numbers,
-    prepare_model_jinja_args, render_model_jinja, request_chat_template_error, template_tools,
+    decline_unrepresentable_numbers, prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
@@ -20,27 +19,18 @@ pub(crate) fn is_beam(template: &str) -> bool {
 pub(crate) fn render(
     formatter: &PromptFormatter,
     message_context: &str,
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
-    // Read before `messages` is taken out of the request.
-    let continuing = continues_final_message(&request)?;
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    let args = prepare_model_jinja_args(&request, defaults, |kwargs| {
-        if let Some(message) = request_chat_template_error(&request, Some(defaults)) {
-            return Err(message.into());
-        }
-        decline_reserved_kwargs(kwargs)
-    })?;
-    if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
-        return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
-    }
-    let tools = template_tools(&request)?;
+    let continuing = continues_final_message(request)?;
+    let args = prepare_model_jinja_args(request, defaults, Default::default(), true)?;
+    let tools = template_tools(request)?;
     let mut messages = prepare_messages(messages)?;
     let prefix = split_continuation(&mut messages, continuing);
     if messages.is_empty() {
@@ -51,7 +41,7 @@ pub(crate) fn render(
     Ok((prompt, prefix))
 }
 
-fn prepare_messages(messages: Vec<Value>) -> Result<Vec<Value>, RenderError> {
+fn prepare_messages(messages: &[Value]) -> Result<Vec<Value>, RenderError> {
     let mut messages: Vec<Value> = messages
         .iter()
         .map(engine_message)
@@ -86,6 +76,9 @@ fn template_message(mut message: Value) -> Result<Value, RenderError> {
             }
             Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("Beam media".into()));
+            }
+            Some("thinking" | "reasoning") => {
+                return Err(RenderError::Declined("thinking content parts".into()));
             }
             _ => {}
         }

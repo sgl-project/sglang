@@ -16,8 +16,8 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, GLM53_IMAGE_TOKEN, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
-    is_step3p5, preserve_messages, takes_content_parts,
+    ChatFormatter, GLM53_IMAGE_TOKEN, JinjaTemplate, TemplateError, is_beam, is_glm53,
+    is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, takes_content_parts,
 };
 use crate::model_files::CheckpointChatTemplates;
 
@@ -31,6 +31,7 @@ pub(super) struct LoadChatFormatterOptions<'a> {
     pub(super) fallback_file: Option<&'a Path>,
     pub(super) hf_chat_template_name: Option<&'a str>,
     pub(super) preserve_model_context: bool,
+    pub(super) force_compat_jinja: bool,
 }
 
 pub fn load_chat_formatter(
@@ -49,6 +50,7 @@ pub fn load_chat_formatter(
         fallback_file: None,
         hf_chat_template_name: None,
         preserve_model_context: true,
+        force_compat_jinja: false,
     })?;
     Ok(formatter)
 }
@@ -63,7 +65,10 @@ pub(super) fn load_chat_formatter_with_options(
         && let Some(spec) = builtin_template(argument)
     {
         return Ok((
-            ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })),
+            ChatFormatter::Legacy(Box::new(LegacyFormatter::with_model_type(
+                spec,
+                options.model_type,
+            ))),
             Some(argument.to_owned()),
         ));
     }
@@ -81,7 +86,10 @@ pub(super) fn load_chat_formatter_with_options(
     {
         tracing::info!(%model_path, "inferred legacy chat template from model path");
         return Ok((
-            ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })),
+            ChatFormatter::Legacy(Box::new(LegacyFormatter::with_model_type(
+                spec,
+                options.model_type,
+            ))),
             None,
         ));
     }
@@ -110,7 +118,10 @@ pub(super) fn load_chat_formatter_with_options(
                 JsonChatTemplate::Hf(template) => Some(template),
                 JsonChatTemplate::Legacy(spec) => {
                     return Ok((
-                        ChatFormatter::Legacy(Box::new(LegacyFormatter { spec: *spec })),
+                        ChatFormatter::Legacy(Box::new(LegacyFormatter::with_model_type(
+                            *spec,
+                            options.model_type,
+                        ))),
                         Some(argument.to_owned()),
                     ));
                 }
@@ -144,6 +155,7 @@ pub(super) fn load_chat_formatter_with_options(
             options.model_type,
             options.hf_chat_template_name,
             options.preserve_model_context,
+            options.force_compat_jinja,
         )?;
         return Ok((formatter, options.chat_template_arg.map(str::to_owned)));
     }
@@ -156,7 +168,10 @@ pub(super) fn load_chat_formatter_with_options(
     )?;
     if let Some(spec) = legacy_spec {
         return Ok((
-            ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })),
+            ChatFormatter::Legacy(Box::new(LegacyFormatter::with_model_type(
+                spec,
+                options.model_type,
+            ))),
             template_source,
         ));
     }
@@ -165,6 +180,7 @@ pub(super) fn load_chat_formatter_with_options(
         options.model_type,
         options.hf_chat_template_name,
         options.preserve_model_context,
+        options.force_compat_jinja,
     )?;
     Ok((formatter, template_source))
 }
@@ -419,7 +435,7 @@ impl ChatFormatter {
         model_type: Option<&str>,
         hf_chat_template_name: Option<&str>,
     ) -> Result<Self, TemplateError> {
-        Self::from_tokenizer_config_internal(config, model_type, hf_chat_template_name, true)
+        Self::from_tokenizer_config_internal(config, model_type, hf_chat_template_name, true, false)
     }
 
     fn from_tokenizer_config_internal(
@@ -427,6 +443,7 @@ impl ChatFormatter {
         model_type: Option<&str>,
         hf_chat_template_name: Option<&str>,
         preserve_model_context: bool,
+        force_compat_jinja: bool,
     ) -> Result<Self, TemplateError> {
         let mut config = config.clone();
         select_checkpoint_chat_template_named(&mut config, hf_chat_template_name)?;
@@ -435,19 +452,28 @@ impl ChatFormatter {
         let glm53 = chat_template.is_some_and(is_glm53);
         let minimax_m3 = model_type.map_or_else(
             || chat_template.is_some_and(is_minimax_m3),
-            |model_type| model_type == "minimax_m3_vl",
+            |model_type| model_type.eq_ignore_ascii_case("minimax_m3_vl"),
         );
         let qwen38 = chat_template.is_some_and(is_qwen38);
         let step3p5 = chat_template.is_some_and(is_step3p5);
         let beam = chat_template.is_some_and(is_beam);
-        let content_parts = if minimax_m3 || (!qwen38 && step3p5) {
+        let force_compat = force_compat_jinja
+            || model_type.is_some_and(super::thinking::model_type_needs_unported_jinja_normalizer);
+        let content_parts = if !preserve_model_context
+            || force_compat
+            || glm53
+            || minimax_m3
+            || (!qwen38 && (step3p5 || !beam))
+        {
             chat_template.and_then(super::content_format::takes_content_parts)
         } else {
             None
         };
         let qwen38_content_parts = qwen38 && chat_template.is_some_and(takes_content_parts);
         let thinking = ThinkingTemplates::from_config(&config);
-        let message_context = if !preserve_model_context {
+        let unported_jinja =
+            chat_template.is_some_and(super::thinking::needs_unported_jinja_normalizer);
+        let message_context = if !preserve_model_context || force_compat {
             String::new()
         } else if glm53 {
             preserve_messages(&mut config, "__sglang_glm53_messages")
@@ -457,8 +483,10 @@ impl ChatFormatter {
             preserve_messages(&mut config, "__sglang_step3p5_messages")
         } else if !qwen38 && beam {
             preserve_messages(&mut config, "__sglang_beam_messages")
-        } else {
+        } else if qwen38 || unported_jinja {
             String::new()
+        } else {
+            super::models::preserve_jinja_context(&mut config)
         };
         let template = ChatTemplate::deserialize(&config)
             .map_err(|source| TemplateError::Config { source })?;
@@ -474,13 +502,25 @@ impl ChatFormatter {
             message: error.to_string(),
         })?;
         let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
-        Ok(if !preserve_model_context {
+        let make_hf = |mode: super::HuggingFaceMode| {
             let developer_errors = DeveloperErrors::probe(&config, &formatter);
+            let hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
+            let is_compat = !matches!(mode, super::HuggingFaceMode::Strict(_));
             Self::HuggingFace {
-                formatter,
+                formatter: formatter.clone(),
                 thinking,
                 developer_errors,
+                mode,
+                compat_flatten_text_parts: is_compat && content_parts == Some(false),
+                compat_flatten_tool_content: is_compat && hooks.flattens_tool_content(),
+                response_template_parser: false,
+                model_hooks: hooks,
             }
+        };
+        Ok(if !preserve_model_context {
+            make_hf(super::HuggingFaceMode::EncodingSpec)
+        } else if force_compat {
+            make_hf(super::HuggingFaceMode::CompatJinja)
         } else if glm53 {
             Self::Glm53 {
                 formatter,
@@ -488,18 +528,22 @@ impl ChatFormatter {
                 has_image_placeholder: config["chat_template"]
                     .as_str()
                     .is_some_and(|template| template.contains(GLM53_IMAGE_TOKEN)),
+                response_template_parser: false,
+                content_parts,
             }
         } else if minimax_m3 {
             Self::MiniMaxM3 {
                 formatter,
                 message_context,
                 content_parts,
+                response_template_parser: false,
             }
         } else if qwen38 {
             Self::Qwen38 {
                 formatter,
                 thinking,
                 content_parts: qwen38_content_parts,
+                response_template_parser: false,
             }
         } else if step3p5 {
             Self::Step3p5 {
@@ -507,19 +551,20 @@ impl ChatFormatter {
                 thinking,
                 message_context,
                 content_parts,
+                response_template_parser: false,
             }
         } else if beam {
             Self::Beam {
                 formatter,
                 message_context,
+                response_template_parser: false,
             }
+        } else if unported_jinja {
+            make_hf(super::HuggingFaceMode::CompatJinja)
         } else {
-            let developer_errors = DeveloperErrors::probe(&config, &formatter);
-            Self::HuggingFace {
-                formatter,
-                thinking,
-                developer_errors,
-            }
+            make_hf(super::HuggingFaceMode::Strict(Box::new(
+                JinjaTemplate::new(&config, message_context, content_parts),
+            )))
         })
     }
 }
@@ -1199,6 +1244,7 @@ mod tests {
                 fallback_file: None,
                 hf_chat_template_name: None,
                 preserve_model_context: true,
+                force_compat_jinja: false,
             })
             .unwrap();
         assert!(matches!(explicit_legacy, ChatFormatter::Legacy(_)));
@@ -1215,6 +1261,7 @@ mod tests {
                 fallback_file: Some(&custom_jinja),
                 hf_chat_template_name: None,
                 preserve_model_context: true,
+                force_compat_jinja: false,
             })
             .unwrap();
         assert_eq!(jinja_fb.render(&request()).unwrap(), "FALLBACK Be concise.");

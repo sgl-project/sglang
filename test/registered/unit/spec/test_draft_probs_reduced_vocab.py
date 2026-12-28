@@ -8,13 +8,15 @@ the chain kernel -- which indexes ``q`` by target token id -- can read it.
 """
 
 import unittest
-from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
-from sglang.srt.speculative.spec_utils import scatter_draft_probs_to_target_vocab
+from sglang.srt.speculative.spec_utils import (
+    build_verify_draft_probs,
+    draft_probs_need_vocab_scatter,
+    scatter_draft_probs_to_target_vocab,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -119,22 +121,24 @@ class TestScatterDraftProbsToTargetVocab(CustomTestCase):
 
 
 class TestVerifyDraftProbsVocabularyMapping(CustomTestCase):
-    def make_worker(self, hot_token_id, target_vocab_size):
-        worker = object.__new__(EAGLEWorkerV2)
-        worker.hot_token_id = hot_token_id
-        worker._target_worker = SimpleNamespace(
-            model_config=SimpleNamespace(vocab_size=target_vocab_size)
+    @staticmethod
+    def _build(rows, tokens, *, hot_token_id, target_vocab_size):
+        need_scatter = draft_probs_need_vocab_scatter(hot_token_id, target_vocab_size)
+        return build_verify_draft_probs(
+            rows,
+            tokens,
+            hot_token_id=hot_token_id,
+            target_vocab_size=target_vocab_size,
+            need_vocab_scatter=need_scatter,
         )
-        worker._init_draft_probs_vocab_scatter()
-        return worker
 
     def test_reduced_identity_prefix_is_expanded(self):
         """A zero-offset reduced map still needs target-width zero padding."""
-        worker = self.make_worker(torch.arange(4, dtype=torch.int64), 8)
+        hot_token_id = torch.arange(4, dtype=torch.int64)
         rows = [torch.rand(2, 4) for _ in range(3)]
         tokens = torch.tensor([[0, 1, 2], [1, 2, 3]])
 
-        out = worker._build_verify_draft_probs(rows, tokens)
+        out = self._build(rows, tokens, hot_token_id=hot_token_id, target_vocab_size=8)
 
         self.assertEqual(out.shape, (2, 3, 8))
         torch.testing.assert_close(out[..., :4], torch.stack(rows, dim=1))
@@ -142,53 +146,58 @@ class TestVerifyDraftProbsVocabularyMapping(CustomTestCase):
 
     def test_full_width_permutation_is_scattered(self):
         """A full-width permutation must not take the identity-map fast path."""
-        worker = self.make_worker(torch.tensor([1, 0, 2, 3], dtype=torch.int64), 4)
+        hot_token_id = torch.tensor([1, 0, 2, 3], dtype=torch.int64)
         rows = [torch.rand(2, 4) for _ in range(3)]
-        tokens = worker.hot_token_id[torch.tensor([[0, 1, 2], [1, 2, 3]])]
+        tokens = hot_token_id[torch.tensor([[0, 1, 2], [1, 2, 3]])]
 
-        out = worker._build_verify_draft_probs(rows, tokens)
+        out = self._build(rows, tokens, hot_token_id=hot_token_id, target_vocab_size=4)
 
         expected = torch.stack(rows, dim=1).scatter(
             -1,
-            worker.hot_token_id.view(1, 1, -1).expand(2, 3, -1),
+            hot_token_id.view(1, 1, -1).expand(2, 3, -1),
             torch.stack(rows, dim=1),
         )
         torch.testing.assert_close(out, expected)
 
     def test_chain_rows_keep_step_order(self):
         """Distinct per-step distributions must stay aligned with their tokens."""
-        worker = self.make_worker(torch.arange(4, dtype=torch.int64), 4)
+        hot_token_id = torch.arange(4, dtype=torch.int64)
         rows = [torch.full((2, 4), i + 1, dtype=torch.float32) for i in range(3)]
 
-        out = worker._build_verify_draft_probs(
-            rows, torch.tensor([[0, 1, 2], [1, 2, 3]])
+        out = self._build(
+            rows,
+            torch.tensor([[0, 1, 2], [1, 2, 3]]),
+            hot_token_id=hot_token_id,
+            target_vocab_size=4,
         )
 
         self.assertEqual(out[0, :, 0].tolist(), [1.0, 2.0, 3.0])
 
 
 class TestVerifyDraftProbsAssert(CustomTestCase):
-    """The ``q > 0`` probe in ``_build_verify_draft_probs`` under async asserts."""
+    """The ``q > 0`` probe in ``build_verify_draft_probs`` under async asserts."""
 
     def setUp(self):
-        self.worker = object.__new__(EAGLEWorkerV2)
-        self.worker.hot_token_id = torch.tensor([1, 3, 4, 9, 15], dtype=torch.int64)
-        self.worker.target_vocab_size = 16
-        self.worker.draft_probs_need_vocab_scatter = True
+        self.hot_token_id = torch.tensor([1, 3, 4, 9, 15], dtype=torch.int64)
+        self.target_vocab_size = 16
         # Two requests, three chain slots; slot i's token is drawn from row i.
         # Distinct rows make a row permutation detectable.
         self.rows = [
             torch.full((2, 5), (i + 1) / 5, dtype=torch.float32) for i in range(3)
         ]
-        self.draft_tokens = self.worker.hot_token_id[
-            torch.tensor([[0, 2, 4], [1, 3, 0]])
-        ]
+        self.draft_tokens = self.hot_token_id[torch.tensor([[0, 2, 4], [1, 3, 0]])]
 
     def test_cuda_graph_filler_rows_pass(self):
         # Capture warms up on the zeroed q buffer and replay zeroes padded rows.
         self.rows[0][1] = 0
         with envs.SGLANG_ENABLE_ASYNC_ASSERT.override(True):
-            out = self.worker._build_verify_draft_probs(self.rows, self.draft_tokens)
+            out = build_verify_draft_probs(
+                self.rows,
+                self.draft_tokens,
+                hot_token_id=self.hot_token_id,
+                target_vocab_size=self.target_vocab_size,
+                need_vocab_scatter=True,
+            )
         self.assertEqual(out.shape, (2, 3, 16))
 
     def test_proposed_token_without_mass_fires(self):
@@ -196,7 +205,13 @@ class TestVerifyDraftProbsAssert(CustomTestCase):
         self.draft_tokens[0, 1] = 2
         with envs.SGLANG_ENABLE_ASYNC_ASSERT.override(True):
             with self.assertRaises(RuntimeError):
-                self.worker._build_verify_draft_probs(self.rows, self.draft_tokens)
+                build_verify_draft_probs(
+                    self.rows,
+                    self.draft_tokens,
+                    hot_token_id=self.hot_token_id,
+                    target_vocab_size=self.target_vocab_size,
+                    need_vocab_scatter=True,
+                )
 
 
 if __name__ == "__main__":

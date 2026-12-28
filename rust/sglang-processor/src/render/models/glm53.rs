@@ -10,8 +10,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    decline_reserved_kwargs, decline_unrepresentable_numbers, join_text_parts,
-    prepare_model_jinja_args, render_model_jinja, template_tools,
+    decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
+    template_tools,
 };
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
@@ -38,22 +38,21 @@ pub(crate) fn is_glm53(template: &str) -> bool {
 pub(crate) fn render(
     formatter: &PromptFormatter,
     message_context: &str,
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
     mut media: Option<&mut Vec<MediaRef>>,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
-    let tools = template_tools(&request)?;
-    // Read before `messages` is taken out of the request.
-    let continuing = continues_final_message(&request)?;
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    let args = prepare_model_jinja_args(request, defaults, Default::default(), false)?;
+    let tools = template_tools(request)?;
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
     let mut messages = messages
-        .into_iter()
+        .iter()
         .map(|message| template_message(message, media.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
+    let continuing = continues_final_message(request)?;
     let prefix = split_continuation(&mut messages, continuing);
     if rendered_images > 0 && !prefix.is_empty() {
         return Err(RenderError::Declined(
@@ -101,10 +100,10 @@ fn spells_image_placeholder(value: &Value) -> bool {
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
 fn template_message(
-    message: Value,
+    message: &Value,
     mut media: Option<&mut Vec<MediaRef>>,
 ) -> Result<Value, RenderError> {
-    let mut message = engine_message(&message)?;
+    let mut message = engine_message(message)?;
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
@@ -113,13 +112,13 @@ fn template_message(
     if let Some(parts) = message["content"].as_array() {
         let mut kept = Vec::with_capacity(parts.len());
         for part in parts {
-            if matches!(part["type"].as_str(), Some("thinking" | "reasoning")) {
-                continue;
-            }
             match part["type"].as_str() {
                 Some("text") => kept.push(json!({"type": "text", "text": part["text"]})),
                 Some("tool_reference") => {
                     kept.push(json!({"type": "tool_reference", "name": part["name"]}))
+                }
+                Some("thinking" | "reasoning") => {
+                    return Err(RenderError::Declined("thinking content parts".into()));
                 }
                 Some("image_url" | "input_image") if media.is_some() => {
                     let Some(item) = MediaRef::from_image_url(&part["image_url"]) else {
