@@ -33,7 +33,11 @@ from sglang.srt.entrypoints.context import (
     SimpleContext,
     StreamingHarmonyContext,
 )
-from sglang.srt.entrypoints.harmony_utils import get_encoding, parse_remaining_state
+from sglang.srt.entrypoints.harmony_utils import (
+    get_encoding,
+    parse_remaining_state,
+    parse_response_input,
+)
 from sglang.srt.entrypoints.openai import encoding_dsv32, serving_ergo
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
@@ -42,6 +46,9 @@ from sglang.srt.entrypoints.openai.protocol import (
     RequestResponseMetadata,
     ResponsesRequest,
     ResponsesResponse,
+)
+from sglang.srt.entrypoints.openai.responses_adapters import (
+    encode_reasoning_state,
 )
 from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
@@ -216,6 +223,96 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     context
                 )
                 self.assertEqual(item.status, status)
+
+    def test_harmony_non_streaming_populates_reasoning_summary_and_encrypted_content(
+        self,
+    ):
+        """Non-streaming Harmony responses must populate reasoning summary and
+        encrypted_content when requested, matching streaming Harmony and
+        supporting stateless replay."""
+
+        async def empty_gen():
+            if False:
+                yield None
+
+        for include, reasoning, expect_summary, expect_encrypted in (
+            (
+                ["reasoning.encrypted_content"],
+                {"summary": "auto"},
+                True,
+                True,
+            ),
+            (None, None, False, False),
+        ):
+            with self.subTest(include=include, reasoning=reasoning):
+                serving = make_serving()
+                serving.use_harmony = True
+                request = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    store=False,
+                    include=include,
+                    reasoning=reasoning,
+                )
+                analysis = Message.from_role_and_content(
+                    Role.ASSISTANT, "plan"
+                ).with_channel("analysis")
+                context = Mock(
+                    spec=HarmonyContext,
+                    messages=[analysis],
+                    num_init_messages=0,
+                    unexecuted_tool_calls=set(),
+                    parser=Mock(
+                        current_content="partial",
+                        current_role=Role.ASSISTANT,
+                        current_recipient=None,
+                        current_channel="analysis",
+                    ),
+                    num_prompt_tokens=5,
+                    num_output_tokens=4,
+                    num_cached_tokens=0,
+                    num_reasoning_tokens=0,
+                    finish_reason={"type": "stop"},
+                )
+                context.ends_with_unexecuted_tool_call.return_value = False
+                response = asyncio.run(
+                    serving.responses_full_generator(
+                        request,
+                        {},
+                        empty_gen(),
+                        context,
+                        "x",
+                        Mock(),
+                        RequestResponseMetadata(request_id=request.request_id),
+                        require_reasoning=False,
+                    )
+                )
+                self.assertEqual(len(response.output), 2)
+                for item, expected_text in zip(response.output, ("plan", "partial")):
+                    self.assertIsInstance(item, ResponseReasoningItem)
+                    self.assertEqual(item.content[0].text, expected_text)
+                    if expect_summary:
+                        self.assertEqual(
+                            [part.text for part in item.summary], [expected_text]
+                        )
+                    else:
+                        self.assertEqual(item.summary, [])
+                    if expect_encrypted:
+                        self.assertEqual(
+                            item.encrypted_content,
+                            encode_reasoning_state(expected_text),
+                        )
+                        replayed = parse_response_input(
+                            {
+                                "type": "reasoning",
+                                "encrypted_content": item.encrypted_content,
+                            },
+                            [],
+                        )
+                        self.assertEqual(replayed.channel, "analysis")
+                        self.assertEqual(replayed.content[0].text, expected_text)
+                    else:
+                        self.assertIsNone(item.encrypted_content)
 
     @staticmethod
     def _streamed_calls(parser, text, finish, tools):

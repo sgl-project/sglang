@@ -1390,7 +1390,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             output = (
                 output_items
                 if output_items is not None
-                else self._make_response_output_items_with_harmony(context)
+                else self._make_response_output_items_with_harmony(context, request)
             )
             # num_reasoning_tokens isn't wired through HarmonyContext yet; stays 0.
             num_prompt_tokens = context.num_prompt_tokens
@@ -1907,6 +1907,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _make_response_output_items_with_harmony(
         self,
         context: HarmonyContext,
+        request: Optional[ResponsesRequest] = None,
     ):
         output_items = []
         num_init_messages = (
@@ -1931,6 +1932,20 @@ class OpenAIServingResponses(OpenAIServingChat):
         last_items = parse_remaining_state(context.parser)
         if last_items:
             output_items.extend(last_items)
+        if request is not None:
+            output_items = [
+                (
+                    self._make_reasoning_item(
+                        request,
+                        "\n".join(part.text for part in item.content or []),
+                        item_id=item.id,
+                        status=item.status,
+                    )
+                    if item.type == "reasoning"
+                    else item
+                )
+                for item in output_items
+            ]
         return output_items
 
     def _tool_call_parsing_enabled(
