@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
@@ -1708,10 +1708,15 @@ class EagleDraftWorker:
 class EAGLEWorkerV2(BaseSpecWorker):
     # Initialized with the post-verify graphs; class defaults let unit-test
     # harnesses construct workers without __init__.
+    _draft_worker: Optional[Any] = None
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
     _async_copy_disagg_draft_to_cpu: bool = False
+
+    @property
+    def draft_worker(self) -> Optional[Any]:
+        return self._draft_worker
 
     @property
     def draft_parallel_layout(self):
@@ -1817,8 +1822,26 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self._draft_worker is not None:
             self._draft_worker.refresh_weight_copies()
 
+    def alloc_memory_pool(
+        self,
+        memory_pool_config=None,
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
+    ):
+        if self._draft_worker is not None:
+            self._draft_worker.alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                sampling_params_pool=sampling_params_pool,
+            )
+        self.req_to_token_pool = req_to_token_pool
+        self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+
     def init_attention_backends(self):
-        super().init_attention_backends()
+        if self._draft_worker is not None:
+            self._draft_worker.init_attention_backends()
         # Resolve once before any eager or captured post-verify path runs.
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
             self.target_worker, supports_sharded_verify=self.topk == 1
@@ -1851,7 +1874,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self):
-        super().init_cuda_graphs()
+        if self._draft_worker is not None:
+            self._draft_worker.init_cuda_graphs()
         # Build adaptive runtime states after target and draft backends exist.
         if self.adaptive_controller is not None:
             self.adaptive_controller.register(
@@ -1875,7 +1899,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
     def cuda_graph_runners(self) -> list:
-        runners = super().cuda_graph_runners()
+        runners = (
+            self._draft_worker.cuda_graph_runners()
+            if self._draft_worker is not None
+            else []
+        )
         if self.adaptive_controller is not None:
             # Every step state keeps its own draft, verify and draft-extend
             # runners; exclude whichever target verify runner is currently
