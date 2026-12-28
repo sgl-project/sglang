@@ -1,14 +1,19 @@
 """WeightChecker checksum on a non-CUDA device (CPU stands in for TPU)."""
 
 import hashlib
-import unittest
+import sys
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch import nn
 
 from sglang.srt.hardware_backend.npu.dsv4.engram_host_uva import NpuHostInt8Engram
+from sglang.srt.layers.rotary_embedding import base as rotary_base
+from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.model_executor.weight_checker import ChecksumInfo, WeightChecker
+from sglang.srt.runtime_context import reset_context
+from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
@@ -55,6 +60,34 @@ class TestChecksumWithoutCuda(CustomTestCase):
         info = ChecksumInfo.model_validate(out)
         self.assertEqual(set(info.checksums), {"weight", "bias"})
 
+    def test_mrope_lookup_buffers_survive_reset_and_reload(self):
+        self.addCleanup(reset_context)
+        self.addCleanup(setattr, rotary_base, "_is_cpu", rotary_base._is_cpu)
+        rotary_base._is_cpu = True
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+
+        model = nn.Module()
+        model.proj = nn.Linear(4, 4, bias=False)
+        model.rotary_emb = MRotaryEmbedding(
+            64, 64, 128, 10000, True, torch.bfloat16, [8, 12, 12], True, True
+        )
+        model.requires_grad_(False)
+        pos = torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]])
+        want_rows = model.rotary_emb.cos_sin_rows(pos).clone()
+        checkpoint = {k: v.clone() for k, v in model.state_dict().items()}
+
+        with published_topology():
+            checker = WeightChecker(get_model=lambda: model)
+            before = checker.handle("checksum", role="target")
+            checker.handle("reset_tensors", role="target")
+            model.load_state_dict(checkpoint)
+            after = checker.handle("checksum", role="target")
+
+        self.assertEqual(after, before)
+        torch.testing.assert_close(
+            model.rotary_emb.cos_sin_rows(pos), want_rows, atol=0, rtol=0
+        )
+
 
 class TestRawChecksumWithoutCuda(CustomTestCase):
     def test_raw_checksum_includes_loaded_buffers(self) -> None:
@@ -97,4 +130,4 @@ class TestRawChecksumWithoutCuda(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))
