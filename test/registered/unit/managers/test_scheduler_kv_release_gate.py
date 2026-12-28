@@ -61,6 +61,7 @@ def _scheduler(offload_tags: set) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.pause_state = PauseState()
     scheduler.kv_release_gate = KVReleaseGate(offload_tags=offload_tags)
+    scheduler.mm_feature_receive_budget = None
     scheduler.uocr_runtime = None
     scheduler.request_receiver = MagicMock()
     scheduler.metrics_reporter = MagicMock()

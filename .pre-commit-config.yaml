@@ -157,11 +157,11 @@ repos:
         language: system
         files: ^(test/registered/.*\.py|scripts/ci/.*|\.github/(workflows|actions)/.*)$
         pass_filenames: false
-      - id: check-test-constructor-bypass
-        name: reject new constructor bypasses (X.__new__) in tests
-        entry: python3 scripts/lint/check_test_constructor_bypass.py
+      - id: check-test-anti-patterns
+        name: reject new test anti-patterns (__new__ bypasses, mock-only tests, AST/source scans)
+        entry: python3 scripts/lint/check_test_anti_patterns.py
         language: system
-        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_constructor_bypass\.py)$
+        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_anti_patterns\.py)$
         pass_filenames: false
       - id: check-no-registered-tests-in-package
         name: reject CI-registered tests inside the sglang package
@@ -174,6 +174,11 @@ repos:
         entry: python3 scripts/lint/check_indirect_imports.py
         language: system
         files: ^(python|test)/.*\.py$
+      - id: check-set-embed-device-neutral
+        name: reject torch.cuda calls in model set_embed* methods
+        entry: python3 scripts/lint/check_set_embed_device_neutral.py
+        language: system
+        files: ^python/sglang/srt/models/.*\.py$
       - id: check-srt-utils-imports
         name: reject srt domain imports in sglang.srt.utils and sglang.utils imports in the runtime
         entry: python3 scripts/lint/check_srt_utils_imports.py

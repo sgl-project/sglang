@@ -186,7 +186,7 @@ def page_shard_row_bytes(kvc: KVCacheConfigurator) -> int:
         )
 
         if is_deepseek_dsa(model_config.hf_config):
-            from sglang.srt.mem_cache.kv_cache_configurator import (
+            from sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers import (
                 calculate_mla_kv_cache_dim,
             )
 
