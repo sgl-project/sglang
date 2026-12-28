@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
-import importlib
 import json
 import logging
 import math
 import os
+import pkgutil
 import resource
 import time
 import weakref
@@ -32,12 +32,6 @@ _is_hip = is_hip()
 
 _CUDA_HOST_REGISTERED_RANGES_ATTR = "_sglang_cuda_host_registered_ranges"
 _HOST_LOCKED_RANGE_ATTR = "_sglang_host_locked_range"
-_HOST_INDEX_HOOKS = (
-    "reserve_host_indices",
-    "release_host_indices",
-    "reset_host_indices",
-    "translate_host_indices",
-)
 
 
 def load_storage_backend_extra_config(extra_config: str | None) -> dict:
@@ -74,6 +68,14 @@ class HostTensorAllocator:
     shares a host radix tree (attention TP / CP and PP ranks), because those
     ranks commit identical host allocations. HiCacheController rejects an
     allocator that overrides it when such ranks exist.
+
+    A side pool whose transfers take another pool's host indices
+    (``indices_from_pool``, e.g. ``DSAIndexerPoolHost`` under the KV pool) never
+    allocates or frees them itself, so its allocator gets no
+    ``reserve_host_indices`` or ``release_host_indices`` calls, while
+    ``translate_host_indices`` still runs on its transfers. Such an allocator
+    must map those indices with the reservations of the pool they come from,
+    e.g. by sharing that pool's allocator state.
     """
 
     # The allocator pins its memory for device transfers itself, so the pool
@@ -119,9 +121,12 @@ class HostTensorAllocator:
 
     @property
     def uses_host_index_hooks(self) -> bool:
-        return any(
-            getattr(type(self), name) is not getattr(HostTensorAllocator, name)
-            for name in _HOST_INDEX_HOOKS
+        cls = type(self)
+        return (
+            cls.reserve_host_indices is not HostTensorAllocator.reserve_host_indices
+            or cls.release_host_indices is not HostTensorAllocator.release_host_indices
+            or cls.reset_host_indices is not HostTensorAllocator.reset_host_indices
+            or self.remaps_host_indices
         )
 
     @property
@@ -286,8 +291,8 @@ def _external_host_allocator_class(config: dict) -> type[HostTensorAllocator]:
             'hicache storage extra config sets "allocator": "external" '
             'without "allocator_module"'
         )
-    module = importlib.import_module(module_path)
-    cls = getattr(module, config.get("allocator_class", "HostArenaAllocator"))
+    class_name = config.get("allocator_class", "HostArenaAllocator")
+    cls = pkgutil.resolve_name(f"{module_path}:{class_name}")
     if not (isinstance(cls, type) and issubclass(cls, HostTensorAllocator)):
         raise TypeError(f"{module_path}.{cls!r} must subclass HostTensorAllocator")
     return cls

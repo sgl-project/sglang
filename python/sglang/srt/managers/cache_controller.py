@@ -418,12 +418,7 @@ class HiCacheController:
         self.mem_pool_device = mem_pool_device
         self.mem_pool_host = mem_pool_host
         self.storage_host_pool = mem_pool_host
-        for pool in self._host_pools():
-            validate_host_allocator(
-                pool,
-                shares_host_tree=self._shares_host_tree,
-                receives_from_peers=self._receives_from_peers,
-            )
+        self._validate_host_allocators()
         self.write_policy = write_policy
         self.page_size = page_size
         self.io_backend = io_backend
@@ -507,10 +502,31 @@ class HiCacheController:
             )
         return 0, 1
 
-    def _host_pools(self) -> list:
+    def _host_pool_entries(self) -> list:
         if isinstance(self.mem_pool_host, HostPoolGroup):
             return [entry.host_pool for entry in self.mem_pool_host.entries]
         return [self.mem_pool_host]
+
+    def _host_pools(self) -> list:
+        """The pools that own the host buffers, unwrapped from KV sharding."""
+        return [
+            pool.host_pool if isinstance(pool, PageInterleaveHostPool) else pool
+            for pool in self._host_pool_entries()
+        ]
+
+    def _validate_host_allocators(self) -> None:
+        for pool in self._host_pool_entries():
+            slot_owner = None
+            if isinstance(pool, PageInterleaveHostPool):
+                # --enable-kv-cache-sharding: the wrapper hands out the slots.
+                slot_owner = type(pool).__name__
+                pool = pool.host_pool
+            validate_host_allocator(
+                pool,
+                shares_host_tree=self._shares_host_tree,
+                receives_from_peers=self._receives_from_peers,
+                slot_owner=slot_owner,
+            )
 
     def _check_storage_translates_host_indices(self, storage_backend: str) -> None:
         """Page accessors used by L3 (get_data_page, set_from_flat_data_page,

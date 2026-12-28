@@ -11,13 +11,19 @@ import torch
 
 from sglang.srt.managers import cache_controller as cache_controller_module
 from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.page_interleave import (
+    PageInterleavePlacement,
+    PageShardSpec,
+)
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base, common
 from sglang.srt.mem_cache.pool_host.common import HostTensorAllocator
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -81,6 +87,17 @@ class ArenaAllocator(HostTensorAllocator):
 class TranslateOnlyAllocator(HostTensorAllocator):
     def translate_host_indices(self, pool, host_indices):
         return host_indices
+
+
+class AnchorMappedAllocator(HostTensorAllocator):
+    """Side-pool allocator that maps indices with the anchor's allocator."""
+
+    def __init__(self, anchor):
+        super().__init__()
+        self.anchor = anchor
+
+    def translate_host_indices(self, pool, host_indices):
+        return self.anchor.translate_host_indices(pool, host_indices)
 
 
 class NotAnAllocator:
@@ -405,6 +422,79 @@ class TestExternalHostAllocator(CustomTestCase):
         host.allocator = ArenaAllocator(capacity_tokens=8)
         controller.storage_backend = _Backend(translates=False)
         controller._check_storage_translates_host_indices("file")
+
+    def test_each_overridden_hook_counts_as_using_hooks(self):
+        for name in (
+            "reserve_host_indices",
+            "release_host_indices",
+            "reset_host_indices",
+            "translate_host_indices",
+        ):
+            cls = type("OneHook", (HostTensorAllocator,), {name: lambda *a: None})
+            self.assertTrue(cls().uses_host_index_hooks, name)
+        self.assertFalse(HostTensorAllocator().uses_host_index_hooks)
+
+    def test_kv_sharding_wrapper_rejects_hooked_allocator(self):
+        host = self._host_pool(host_to_device_ratio=4.0)
+        spec = PageShardSpec(
+            shard_rank=0,
+            shard_size=2,
+            page_size=self.PAGE,
+            max_prefix_tokens=0,
+            chunk_tokens=0,
+        )
+        wrapper = PageInterleaveHostPool(host, PageInterleavePlacement(spec))
+        controller = HiCacheController.__new__(HiCacheController)
+        controller._shares_host_tree = lambda: False
+        controller._receives_from_peers = lambda: False
+        for mem_pool_host in (
+            wrapper,
+            HostPoolGroup([PoolEntry("kv", wrapper, None, lambda layer: layer, True)]),
+        ):
+            controller.mem_pool_host = mem_pool_host
+            self.assertEqual(controller._host_pools(), [host])
+            with self.assertRaisesRegex(ValueError, "PageInterleaveHostPool"):
+                controller._validate_host_allocators()
+            # The storage check sees the wrapped pool's remapping allocator.
+            controller.storage_backend = _Backend(translates=False)
+            with self.assertRaisesRegex(ValueError, "remaps host indices"):
+                controller._check_storage_translates_host_indices("file")
+        host.allocator = HostTensorAllocator()
+        controller._validate_host_allocators()
+
+    def test_side_pool_on_anchor_indices_gets_no_reserve_or_release(self):
+        kv = self._host_pool()
+        side = self._host_pool()
+        side.allocator.calls.clear()
+        group = HostPoolGroup(
+            [
+                PoolEntry("kv", kv, None, lambda layer: layer, True),
+                PoolEntry("indexer", side, None, lambda layer: layer),
+            ]
+        )
+        kv.allocator.calls.clear()
+        kv_indices = group.alloc(self.PAGE, pool="kv")
+        self.assertEqual(kv.allocator.calls, [("reserve", kv_indices.tolist())])
+        transfers = [PoolTransfer(name="indexer", indices_from_pool="kv")]
+        group.resolve_host_transfers(
+            transfers,
+            primary_device_indices=torch.arange(self.PAGE),
+            primary_host_indices=kv_indices,
+        )
+        self.assertEqual(transfers[0].host_indices.tolist(), kv_indices.tolist())
+        self.assertEqual(group.release_transfers(transfers), 0)
+        self.assertEqual(side.allocator.calls, [])
+
+        # The documented contract: the side pool's allocator maps the anchor's
+        # indices with the anchor's state, so both transfers reach the same rows.
+        side.allocator = AnchorMappedAllocator(kv.allocator)
+        side_rows, _ = side.prepare_transfer_indices(
+            transfers[0].host_indices, transfers[0].device_indices, "kernel"
+        )
+        kv_rows, _ = kv.prepare_transfer_indices(
+            kv_indices, torch.arange(self.PAGE), "kernel"
+        )
+        self.assertEqual(side_rows.tolist(), kv_rows.tolist())
 
 
 def _validate(host, *, shares_host_tree=False, receives_from_peers=False):

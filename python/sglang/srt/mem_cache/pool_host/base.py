@@ -984,31 +984,48 @@ class HostKVCache(abc.ABC):
         return len(indices)
 
 
-_POOL_INDEX_METHODS = ("alloc", "free", "clear", "prepare_transfer_indices")
-
-
 def validate_host_allocator(
     pool,
     *,
     shares_host_tree: Callable[[], bool],
     receives_from_peers: Callable[[], bool],
+    slot_owner: Optional[str] = None,
 ) -> None:
     """Reject host pools whose allocator index hooks would not run, could
     diverge across the ranks that share one host radix tree, or would be
-    bypassed by a transfer peer writing host slots directly."""
+    bypassed by a transfer peer writing host slots directly.
+
+    ``slot_owner`` names a wrapper that hands out ``pool``'s slots itself
+    instead of calling ``pool.alloc`` / ``pool.free``."""
     if not isinstance(pool, HostKVCache):
         return
     allocator = pool.allocator
     if not allocator.uses_host_index_hooks:
         return
+    if slot_owner is not None:
+        raise ValueError(
+            f"{slot_owner} allocates the host slots of {type(pool).__name__} "
+            f"itself, so the host index hooks of {type(allocator).__name__} "
+            "would not run. Use that allocator without this wrapper."
+        )
+    cls = type(pool)
     overridden = [
         name
-        for name in _POOL_INDEX_METHODS
-        if getattr(type(pool), name) is not getattr(HostKVCache, name)
+        for name, method, default in (
+            ("alloc", cls.alloc, HostKVCache.alloc),
+            ("free", cls.free, HostKVCache.free),
+            ("clear", cls.clear, HostKVCache.clear),
+            (
+                "prepare_transfer_indices",
+                cls.prepare_transfer_indices,
+                HostKVCache.prepare_transfer_indices,
+            ),
+        )
+        if method is not default
     ]
     if overridden:
         raise ValueError(
-            f"{type(pool).__name__} overrides {', '.join(overridden)}, so the "
+            f"{cls.__name__} overrides {', '.join(overridden)}, so the "
             f"host index hooks of {type(allocator).__name__} would not run. "
             "This host pool does not support that allocator."
         )
