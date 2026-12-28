@@ -1471,12 +1471,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # --enable-mis: every request must carry delimiter indices (the score
             # endpoint always produces MIS-structured requests; consumers index
             # without None-checking).
-            if get_exec().features.enable_mis and any(
-                r.multi_item_delimiter_indices is not None for r in batch.reqs
-            ):
-                assert all(
+            has_mis = getattr(batch, "has_mis_delimiters", None)
+            if has_mis is None:
+                if get_exec().features.enable_mis and any(
                     r.multi_item_delimiter_indices is not None for r in batch.reqs
-                ), "MIS batch must have delimiter indices on every request"
+                ):
+                    assert all(
+                        r.multi_item_delimiter_indices is not None for r in batch.reqs
+                    ), "MIS batch must have delimiter indices on every request"
+                    has_mis = True
+                else:
+                    has_mis = False
+            if has_mis:
                 self.multi_item_delimiter_indices = [
                     torch.tensor(r.multi_item_delimiter_indices, dtype=torch.int64)
                     for r in batch.reqs
@@ -1486,9 +1492,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # the last token. The scheduler keeps readout batches homogeneous
             # (get_new_batch_prefill), so build only when every request carries
             # the field and otherwise fall back to standard pooling.
-            if batch.reqs and all(
-                r.token_indices_to_pool is not None for r in batch.reqs
-            ):
+            has_pool = getattr(batch, "has_token_indices_to_pool", None)
+            if has_pool is None:
+                has_pool = bool(batch.reqs) and all(
+                    r.token_indices_to_pool is not None for r in batch.reqs
+                )
+            if has_pool:
                 if batch.return_logprob:
                     # Logprob anchors are prompt positions; slice to this extend.
                     self.token_indices_to_pool = [
