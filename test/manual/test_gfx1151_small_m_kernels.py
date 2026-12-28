@@ -103,6 +103,29 @@ def test_skinny_gemm_padded_rows(m):
 
 
 @gfx115
+@pytest.mark.parametrize("m", [1, 17, 33, 70])
+@pytest.mark.parametrize("block", [[128, 128], [64, 32]])
+def test_block_fp8_matmul(m, block, monkeypatch):
+    """The upcast kernel with each default tile is bitwise equal to the shared kernel; N and K
+    are no multiple of the tiles or the scale block."""
+    from sglang.kernels.ops.gemm import fp8_kernel as fk
+
+    torch.manual_seed(0)
+    n, k = 336, 400
+    a, b = (torch.randn(r, k, device="cuda").to(torch.float8_e4m3fn) for r in (m, n))
+    k_blocks = -(-k // block[1])
+    a_s = torch.rand(m, k_blocks, device="cuda") + 0.5
+    b_s = torch.rand(-(-n // block[0]), k_blocks, device="cuda") + 0.5
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fk, "_w8a8_block_fp8_matmul", None)  # gfx115x must not launch it
+        got = fk.w8a8_block_fp8_matmul_triton(a, b, a_s, b_s, block, torch.bfloat16)
+    monkeypatch.setattr(fk, "_is_gfx115", False)
+    ref = fk.w8a8_block_fp8_matmul_triton(a, b, a_s, b_s, block, torch.bfloat16)
+    assert torch.equal(got, ref)
+
+
+@gfx115
 @pytest.mark.parametrize("prefix", [1, 37, 1024, 5000])
 @pytest.mark.parametrize("bs", [1, 2])
 @pytest.mark.parametrize(
