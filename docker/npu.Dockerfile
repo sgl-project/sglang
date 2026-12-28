@@ -53,7 +53,7 @@ ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post7
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post10
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -204,7 +204,6 @@ RUN set -eux; \
     ${PIP_INSTALL} \
         ./sgl_kernel_npu*.whl \
         ./deep_ep*.whl \
-        ./attentions*.whl \
         ./torch_memory_saver*.whl; \
     cd "$(python3 -m pip show deep-ep | awk '/^Location:/ {print $2}')"; \
     ln -sf deep_ep/deep_ep_cpp*.so; \

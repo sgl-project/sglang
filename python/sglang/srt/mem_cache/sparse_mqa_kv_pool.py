@@ -14,8 +14,8 @@
 
 Stores one ``[K (256) | V (256)]`` row per slot (BF16 ``[slots, 1, 512]`` or
 528-byte ``fp8_ds_mla`` uint8) alongside 64-slot paged FP8 index keys and FP32
-scales in the shared KV slot space. PD transfer and HiCache offload carry
-neither (create_sparse_mqa_backend rejects both).
+scales in the shared KV slot space. The DSA sub-pool exposes the index keys and
+scales to HiCache and disaggregated transfer alongside KV.
 """
 
 from __future__ import annotations
