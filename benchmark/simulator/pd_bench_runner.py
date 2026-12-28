@@ -91,10 +91,7 @@ def _rebase_stats_to_origin(stats: Sequence[RequestStats]) -> list[RequestStats]
     return [
         replace(
             stat,
-            created_time=stat.created_time - origin,
-            queue_start=stat.queue_start - origin,
-            queue_end=stat.queue_end - origin,
-            last_event_time=stat.last_event_time - origin,
+            **{key: getattr(stat, key) - origin for key in _STAT_TIME_KEYS},
         )
         for stat in stats
     ]
@@ -634,6 +631,10 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     def flush_cache(self):
         for runner in self.prefill_runners + self.decode_runners:
             runner.flush_cache()
+
+    def clear_hicache_storage(self):
+        for runner in self.prefill_runners + self.decode_runners:
+            runner.clear_hicache_storage()
 
     def shutdown(self):
         if self._shutdown:
