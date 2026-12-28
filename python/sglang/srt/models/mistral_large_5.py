@@ -44,13 +44,14 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
+from sglang.srt.managers.mm_utils import pad_mm_tokens
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut import (
     NemotronShortcutModel,
     _check_parallel_layout,
+    forward_shortcut_generation,
     gdp_head_sharded_params,
     load_nemotron_shortcut_weight,
     nemotron_shortcut_expert_params_mapping,
@@ -371,19 +372,8 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        if self.has_vision and input_embeds is None:
-            hidden_states = general_mm_embed_routine(
-                input_ids=input_ids,
-                forward_batch=forward_batch,
-                language_model=self.model.language_model,
-                multimodal_model=self,
-            )
-        else:
-            hidden_states = self.model.language_model(
-                input_ids, forward_batch, input_embeds
-            )
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+        return forward_shortcut_generation(
+            self, input_ids, positions, forward_batch, input_embeds
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
