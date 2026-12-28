@@ -17,11 +17,36 @@ reference and the fallback.
 
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Tuple
 
+import msgspec
 import torch
 import triton
 import triton.language as tl
+
+
+class DraftMetadataPlan(msgspec.Struct, frozen=True):
+    """Per-bucket static config and persistent output buffers for draft glue."""
+
+    start_pos: torch.Tensor
+    seqused: torch.Tensor
+    actual_kv: torch.Tensor
+    sparse_indices: torch.Tensor
+    sparse_lengths: torch.Tensor
+    swa_loc: torch.Tensor
+    page_table: torch.Tensor
+    window: int
+    draft_width: int
+    index_topk: int
+    ring: int
+    page_size: int
+    cycle_state: Optional[torch.Tensor] = None
+    live_mask: Optional[torch.Tensor] = None
+    win_indices: Optional[torch.Tensor] = None
+    win_lengths: Optional[torch.Tensor] = None
+    cmp_lengths: Tuple[torch.Tensor, ...] = ()
+    ratios: Tuple[int, ...] = ()
+    ratio_rows: Tuple[Tuple[int, torch.Tensor, torch.Tensor, bool], ...] = ()
 
 
 @triton.jit
@@ -33,7 +58,6 @@ def _draft_row_meta_kernel(
     ValidFrom,
     Floor,
     CycleState,
-    SeqLensDev,
     StartPos,
     Seqused,
     ActualKv,
@@ -64,7 +88,6 @@ def _draft_row_meta_kernel(
     HAS_FLOOR: tl.constexpr,
     HAS_VALID_FROM: tl.constexpr,
     HAS_CYCLE: tl.constexpr,
-    HAS_SEQ_LENS_DEV: tl.constexpr,
     RING: tl.constexpr,
     RING_PAGES: tl.constexpr,
     PAGE_COLS: tl.constexpr,
@@ -133,23 +156,21 @@ def _draft_row_meta_kernel(
     slot_full = tl.load(ReqPool + request).to(tl.int64)
     tl.store(SwaLoc + row, slot_full * RING + pos % RING)
 
-    # Shared per-request scalars: every row of a request writes the same value.
-    live_len = tl.load(SeqLens + request).to(tl.int32)
-    tl.store(StartPos + request, live_len)
-    tl.store(Seqused + request, tl.where(live, DRAFT_WIDTH, 0).to(tl.int32))
-    attn = tl.where(live, final, live_len.to(tl.int64))
-    tl.store(ActualKv + request, tl.maximum(attn, 1).to(tl.int32))
-    if HAS_SEQ_LENS_DEV:
-        tl.store(SeqLensDev + request, attn.to(tl.int32))
-    if HAS_CYCLE:
-        tl.store(CycleState + request, slot_full.to(tl.int32))
+    # Shared per-request scalars and fixed ring page table: only the head row
+    # (j == 0) of each request writes them, avoiding duplicate concurrent stores.
+    if j == 0:
+        live_len = tl.load(SeqLens + request).to(tl.int32)
+        tl.store(StartPos + request, live_len)
+        tl.store(Seqused + request, tl.where(live, DRAFT_WIDTH, 0).to(tl.int32))
+        attn = tl.where(live, final, live_len.to(tl.int64))
+        tl.store(ActualKv + request, tl.maximum(attn, 1).to(tl.int32))
+        if HAS_CYCLE:
+            tl.store(CycleState + request, slot_full.to(tl.int32))
 
-    # Fixed ring page table: ring page q maps to slot * ring_pages + q % ring_pages.
-    # Only the head row of each active request writes its row.
-    q = tl.arange(0, PAGE_P2)
-    pt = slot_full.to(tl.int32) * RING_PAGES + (q % RING_PAGES)
-    pt_mask = (q < PAGE_COLS) & (j == 0) & (request < RAW_REQ)
-    tl.store(PageTable + request * PAGE_STRIDE + q, pt, pt_mask)
+        q = tl.arange(0, PAGE_P2)
+        pt = slot_full.to(tl.int32) * RING_PAGES + (q % RING_PAGES)
+        pt_mask = (q < PAGE_COLS) & (request < RAW_REQ)
+        tl.store(PageTable + request * PAGE_STRIDE + q, pt, pt_mask)
 
 
 @triton.jit
@@ -198,65 +219,43 @@ def _ratio_rows_kernel(
 
 def build_draft_metadata(
     *,
+    plan: DraftMetadataPlan,
     positions: torch.Tensor,
     seq_lens: torch.Tensor,
     final_lens: torch.Tensor,
     req_pool: torch.Tensor,
-    valid_from: Optional[torch.Tensor],
-    floor: Optional[torch.Tensor],
-    cycle_state: Optional[torch.Tensor],
-    start_pos: torch.Tensor,
-    seqused: torch.Tensor,
-    actual_kv: torch.Tensor,
-    sparse_indices: torch.Tensor,
-    sparse_lengths: torch.Tensor,
-    swa_loc: torch.Tensor,
-    page_table: torch.Tensor,
-    raw_rows: int,
-    raw_req: int,
-    window: int,
-    draft_width: int,
-    index_topk: int,
-    ring: int,
-    ring_pages: int,
-    page_size: int,
+    num_reqs: int,
+    valid_from: Optional[torch.Tensor] = None,
+    floor: Optional[torch.Tensor] = None,
     raw_out_loc: Optional[torch.Tensor] = None,
-    out_loc_count: int = 0,
-    live_mask: Optional[torch.Tensor] = None,
-    win_indices: Optional[torch.Tensor] = None,
-    win_lengths: Optional[torch.Tensor] = None,
-    cmp_lengths: Sequence[torch.Tensor] = (),
-    ratios: Sequence[int] = (),
-    ratio_rows: Sequence[Tuple[int, torch.Tensor, torch.Tensor, bool]] = (),
-    seq_lens_dev: Optional[torch.Tensor] = None,
 ) -> None:
-    """Fill every draft-glue buffer in place.
-
-    ``win_indices``/``win_lengths``, ``live_mask``, ``cmp_lengths``, and
-    ``ratio_rows`` are optional: an SWA-only DSpark draft worker leaves them
-    empty, while a low-ratio caller fills all five metadata classes in the same
-    per-row launch (plus one ``_ratio_rows_kernel`` launch per low ratio).
-    """
+    """Fill every draft-glue buffer bound in ``plan`` in place."""
     t = int(positions.numel())
     if t == 0:
         return
-    has_win = win_indices is not None and win_lengths is not None
-    if int(sparse_indices.shape[0]) < t or (
-        has_win and int(win_indices.shape[0]) != t
+    has_win = plan.win_indices is not None and plan.win_lengths is not None
+    if int(plan.sparse_indices.shape[0]) < t or (
+        has_win and int(plan.win_indices.shape[0]) != t
     ):
         raise RuntimeError(
             "draft glue capacity mismatch: "
-            f"positions={t} win={tuple(win_indices.shape) if has_win else None} "
-            f"sparse={tuple(sparse_indices.shape)}"
+            f"positions={t} win={tuple(plan.win_indices.shape) if has_win else None} "
+            f"sparse={tuple(plan.sparse_indices.shape)}"
         )
 
-    topk = int(win_indices.shape[-1]) if has_win else 1
-    sparse_width = int(sparse_indices.shape[-1])
-    page_cols = int(page_table.shape[1])
-    cmp0 = cmp_lengths[0] if len(cmp_lengths) > 0 else sparse_lengths
-    cmp1 = cmp_lengths[1] if len(cmp_lengths) > 1 else sparse_lengths
-    ratio0 = int(ratios[0]) if len(ratios) > 0 else 1
-    ratio1 = int(ratios[1]) if len(ratios) > 1 else ratio0
+    if floor is not None and int(floor.numel()) != t:
+        floor = None
+
+    topk = int(plan.win_indices.shape[-1]) if has_win else 1
+    sparse_width = int(plan.sparse_indices.shape[-1])
+    page_cols = int(plan.page_table.shape[1])
+    ring_pages = int(plan.ring) // int(plan.page_size)
+    raw_req = int(num_reqs)
+    raw_rows = raw_req * int(plan.draft_width)
+    cmp0 = plan.cmp_lengths[0] if len(plan.cmp_lengths) > 0 else plan.sparse_lengths
+    cmp1 = plan.cmp_lengths[1] if len(plan.cmp_lengths) > 1 else plan.sparse_lengths
+    ratio0 = int(plan.ratios[0]) if len(plan.ratios) > 0 else 1
+    ratio1 = int(plan.ratios[1]) if len(plan.ratios) > 1 else ratio0
 
     _draft_row_meta_kernel[(t,)](
         positions,
@@ -265,49 +264,50 @@ def build_draft_metadata(
         req_pool,
         positions if valid_from is None else valid_from,
         positions if floor is None else floor,
-        start_pos if cycle_state is None else cycle_state,
-        actual_kv if seq_lens_dev is None else seq_lens_dev,
-        start_pos,
-        seqused,
-        actual_kv,
-        sparse_lengths if live_mask is None else live_mask.view(torch.int8),
-        sparse_indices if not has_win else win_indices,
-        sparse_lengths if not has_win else win_lengths,
+        plan.start_pos if plan.cycle_state is None else plan.cycle_state,
+        plan.start_pos,
+        plan.seqused,
+        plan.actual_kv,
+        plan.sparse_lengths
+        if plan.live_mask is None
+        else plan.live_mask.view(torch.int8),
+        plan.sparse_indices if not has_win else plan.win_indices,
+        plan.sparse_lengths if not has_win else plan.win_lengths,
         cmp0,
         cmp1,
-        sparse_indices,
-        sparse_lengths,
-        swa_loc,
-        page_table,
-        int(raw_rows),
-        int(raw_req),
-        int(page_table.stride(0)),
+        plan.sparse_indices,
+        plan.sparse_lengths,
+        plan.swa_loc,
+        plan.page_table,
+        raw_rows,
+        raw_req,
+        int(plan.page_table.stride(0)),
         topk,
         triton.next_power_of_2(topk),
         sparse_width,
         triton.next_power_of_2(sparse_width),
-        int(draft_width),
-        int(window),
-        int(index_topk),
+        int(plan.draft_width),
+        int(plan.window),
+        int(plan.index_topk),
         ratio0,
         ratio1,
-        len(cmp_lengths),
-        live_mask is not None,
+        len(plan.cmp_lengths),
+        plan.live_mask is not None,
         has_win,
         has_win and floor is not None,
         valid_from is not None,
-        cycle_state is not None,
-        seq_lens_dev is not None,
-        int(ring),
-        int(ring_pages),
+        plan.cycle_state is not None,
+        int(plan.ring),
+        ring_pages,
         page_cols,
         triton.next_power_of_2(page_cols),
         num_warps=4,
     )
 
-    if not ratio_rows or raw_out_loc is None:
+    if not plan.ratio_rows or raw_out_loc is None:
         return
-    for ratio, pos_dst, loc_dst, compact in ratio_rows:
+    out_loc_count = min(int(raw_out_loc.numel()), t)
+    for ratio, pos_dst, loc_dst, compact in plan.ratio_rows:
         dst = int(pos_dst.numel())
         if dst == 0:
             continue
@@ -317,14 +317,14 @@ def build_draft_metadata(
             seq_lens,
             pos_dst,
             loc_dst,
-            int(out_loc_count),
+            out_loc_count,
             t,
             dst,
             triton.next_power_of_2(t),
             triton.next_power_of_2(dst),
-            int(draft_width),
+            int(plan.draft_width),
             int(ratio),
-            int(page_size),
+            int(plan.page_size),
             -1,
             bool(compact),
             num_warps=1,

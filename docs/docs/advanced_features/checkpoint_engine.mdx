@@ -42,7 +42,7 @@ The checkpoint engine pushes weights through the server's `/update_weights_from_
 **Terminal 1 - Launch SGLang Server:**
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --tp 8 \
     --load-format dummy \
@@ -78,7 +78,7 @@ torchrun --nproc-per-node 8 \
 Launch SGLang server:
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --tp 8 \
     --load-format dummy \
@@ -119,7 +119,7 @@ torchrun --nproc-per-node 8 \
 Launch SGLang server:
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --tp 8 \
     --load-format dummy \
@@ -162,7 +162,7 @@ torchrun --nproc-per-node 8 \
 Launch SGLang server:
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --tp 16 \
     --load-format dummy \
@@ -195,7 +195,7 @@ torchrun --nproc-per-node 8 \
 Launch SGLang server:
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --tp 16 \
     --load-format dummy \

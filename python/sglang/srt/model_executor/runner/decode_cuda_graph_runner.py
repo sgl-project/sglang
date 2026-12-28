@@ -40,7 +40,7 @@ from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.environ import envs
+from sglang.srt.environ import envs, k31_dflash_runtime_enabled
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_can_run_graph,
     megakernel_tensor_graph_variants,
@@ -131,7 +131,6 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
-from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
@@ -278,8 +277,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     _restage_skip = False
     _staged_inputs = None
-    # Unlimited-OCR v2 decode input/output relay; None for every other model.
-    uocr_graph_io: Optional[UOCRDecodeGraphIO] = None
 
     _draft_glue_logged = 0
     _batched_small_copy = False
@@ -646,7 +643,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     padding_policy=PaddingPolicy.ZERO,
                 )
             )
-        self.maybe_init_uocr_graph_io(model_runner)
 
         # Captures the per-replay attention-metadata prep into a small CUDA
         # graph; see metadata_glue_graph.py for the correctness contract.
@@ -672,7 +668,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: a pre-planned replay skips copying input_ids and
         # positions again when the full load_batch copied them (_restage_is_redundant)
         self._restage_skip = envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get()
-        self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
+        self._batched_small_copy = k31_dflash_runtime_enabled()
         self._staged_inputs: Optional[tuple] = None
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
         # not apply where its backend says so.
@@ -957,23 +953,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "DP CUDA graph replay requires raw per-rank request counts"
             )
         return max(request_counts)
-
-    def maybe_init_uocr_graph_io(self, model_runner: ModelRunner) -> None:
-        """Relay Unlimited-OCR v2 decode tokens through the captured graphs."""
-        greedy_graph = model_runner.uocr_greedy_graph
-        if greedy_graph is None:
-            return
-        self.uocr_graph_io = UOCRDecodeGraphIO.maybe_create(
-            attn_backend=self.attn_backend,
-            greedy_graph=greedy_graph,
-            num_rows=model_runner.req_to_token_pool.req_to_token.shape[0],
-            device=model_runner.device,
-        )
-        # Runs right after the greedy argmax, which writes the ids it relays; a
-        # recapture's I/O replaces the previous runner's.
-        greedy_graph.bind_relay_tail(
-            self.uocr_graph_io.record_tail if self.uocr_graph_io is not None else None
-        )
 
     def can_run_graph(self, forward_batch: ForwardBatch):
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
@@ -1525,8 +1504,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._init_capture_attn_metadata(attn_backend, forward_batch)
 
             def run_once():
-                if self.uocr_graph_io is not None:
-                    self.uocr_graph_io.record_prologue(forward_batch)
                 # Debug replay retains this callback beyond the capture scope.
                 with forward_context(
                     ForwardContext(attn_backend=attn_backend),
@@ -2199,37 +2176,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             output = self._process_output_after_replay(output, forward_batch)
 
         if isinstance(output, LogitsProcessorOutput):
-            if self.is_dllm:
-                next_token_logits = None
-                full_logits = (
-                    output.full_logits[: self.raw_num_token]
-                    if output.full_logits is not None
-                    else None
-                )
-            else:
-                full_logits = None
-                next_token_logits = (
-                    output.next_token_logits[: self.raw_num_token]
-                    if output.next_token_logits is not None
-                    else None
-                )
-
-            # Preserve extension fields produced by the eager output processor.
-            return dataclasses.replace(
-                output,
-                next_token_logits=next_token_logits,
-                full_logits=full_logits,
-                hidden_states=(
-                    output.hidden_states[: self.raw_num_token]
-                    if output.hidden_states is not None
-                    else None
-                ),
-                last_hidden_states=(
-                    output.last_hidden_states[: self.raw_num_token]
-                    if output.last_hidden_states is not None
-                    else None
-                ),
-            )
+            return output.trim_to_batch(self.raw_num_token, is_dllm=self.is_dllm)
         else:
             assert isinstance(output, PPProxyTensors)
             # Slice in token rows, not request rows: under speculative verify
@@ -2298,6 +2245,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 draft_token=None,
                 positions=None,
                 draft_token_num=self.captured_req_width,
+                draft_context_window_size=(
+                    getattr(self.model_runner.model, "draft_context_window_size", None)
+                    if self.model_runner.is_draft_worker
+                    else None
+                ),
                 custom_mask=(
                     None
                     if (self.model_runner.is_draft_worker or not build_custom_mask)

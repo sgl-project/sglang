@@ -78,7 +78,6 @@ def _reference(
     start_pos = torch.zeros(bs, dtype=torch.int32, device=device)
     seqused = torch.zeros(bs, dtype=torch.int32, device=device)
     actual_kv = torch.zeros(bs, dtype=torch.int32, device=device)
-    seq_lens_dev = torch.zeros(bs, dtype=torch.int32, device=device)
     page_table = torch.zeros((bs, page_cols), dtype=torch.int32, device=device)
 
     offs = torch.arange(topk, device=device) if with_window else None
@@ -106,7 +105,6 @@ def _reference(
         start_pos[req] = seq_lens[req]
         seqused[req] = block if live[req] else 0
         attn = int(final_lens[req]) if live[req] else int(seq_lens[req])
-        seq_lens_dev[req] = attn
         actual_kv[req] = max(attn, 1)
         if cycle_state is not None:
             cycle_state[req] = req_pool[req]
@@ -183,7 +181,6 @@ def _reference(
         "start_pos": start_pos,
         "seqused": seqused,
         "actual_kv": actual_kv,
-        "seq_lens_dev": seq_lens_dev,
         "page_table": page_table,
         "ratio_rows": ratio_rows,
     }
@@ -238,12 +235,13 @@ class TestDraftMetadataGlueFlag(CustomTestCase):
 class TestDraftMetadataGlueNpu(CustomTestCase):
     def test_matches_torch_reference_full(self):
         from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
+            DraftMetadataPlan,
             build_draft_metadata,
         )
 
         device = "npu"
         bs, raw_bs, block, window, topk, index_topk = 4, 3, 4, 8, 8, 16
-        ratios = [1, 2]
+        ratios = (1, 2)
         ring, page_size = 64, 16
         ring_pages = ring // page_size
         t = bs * block
@@ -273,16 +271,17 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
         start_pos = torch.zeros(bs, dtype=torch.int32, device=device)
         seqused = torch.zeros(bs, dtype=torch.int32, device=device)
         actual_kv = torch.zeros(bs, dtype=torch.int32, device=device)
-        seq_lens_dev = torch.zeros(bs, dtype=torch.int32, device=device)
         live_mask = torch.zeros(t, dtype=torch.bool, device=device)
         win_idx = torch.zeros((t, 1, topk), dtype=torch.int32, device=device)
         win_len = torch.zeros((t, 1), dtype=torch.int32, device=device)
-        cmp_bufs = [torch.zeros((t, 1), dtype=torch.int32, device=device) for _ in ratios]
+        cmp_bufs = tuple(
+            torch.zeros((t, 1), dtype=torch.int32, device=device) for _ in ratios
+        )
         sparse = torch.zeros((t, 1, window + block), dtype=torch.int32, device=device)
         sparse_len = torch.zeros((t, 1), dtype=torch.int32, device=device)
         swa_loc = torch.zeros(t, dtype=torch.int64, device=device)
         page_table = torch.zeros((bs, ring_pages), dtype=torch.int32, device=device)
-        ratio_dsts = [
+        ratio_dsts = tuple(
             (
                 ratio,
                 torch.zeros(min(t, t // ratio + bs), dtype=torch.int64, device=device),
@@ -290,40 +289,39 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
                 ratio > 1,
             )
             for ratio in ratios
-        ]
+        )
 
-        build_draft_metadata(
-            positions=positions,
-            seq_lens=seq_lens,
-            final_lens=final_lens,
-            req_pool=req_pool,
-            valid_from=valid_from,
-            floor=floor,
-            cycle_state=cycle_state,
+        plan = DraftMetadataPlan(
             start_pos=start_pos,
             seqused=seqused,
             actual_kv=actual_kv,
+            sparse_indices=sparse,
+            sparse_lengths=sparse_len,
+            swa_loc=swa_loc,
+            page_table=page_table,
+            window=window,
+            draft_width=block,
+            index_topk=index_topk,
+            ring=ring,
+            page_size=page_size,
+            cycle_state=cycle_state,
             live_mask=live_mask,
             win_indices=win_idx,
             win_lengths=win_len,
             cmp_lengths=cmp_bufs,
             ratios=ratios,
-            sparse_indices=sparse,
-            sparse_lengths=sparse_len,
-            swa_loc=swa_loc,
-            page_table=page_table,
-            raw_rows=raw_bs * block,
-            raw_req=raw_bs,
-            window=window,
-            draft_width=block,
-            index_topk=index_topk,
-            ring=ring,
-            ring_pages=ring_pages,
-            page_size=page_size,
-            raw_out_loc=raw_out_loc,
-            out_loc_count=out_loc_count,
             ratio_rows=ratio_dsts,
-            seq_lens_dev=seq_lens_dev,
+        )
+        build_draft_metadata(
+            plan=plan,
+            positions=positions,
+            seq_lens=seq_lens,
+            final_lens=final_lens,
+            req_pool=req_pool,
+            num_reqs=raw_bs,
+            valid_from=valid_from,
+            floor=floor,
+            raw_out_loc=raw_out_loc,
         )
 
         ref_cycle = torch.zeros(bs, dtype=torch.int32, device=device)
@@ -361,7 +359,6 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
         torch.testing.assert_close(start_pos, ref["start_pos"])
         torch.testing.assert_close(seqused, ref["seqused"])
         torch.testing.assert_close(actual_kv, ref["actual_kv"])
-        torch.testing.assert_close(seq_lens_dev, ref["seq_lens_dev"])
         torch.testing.assert_close(cycle_state, ref_cycle)
         torch.testing.assert_close(page_table, ref["page_table"])
         for ratio, pos_dst, loc_dst, _ in ratio_dsts:
@@ -370,6 +367,7 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
 
     def test_matches_torch_reference_swa_only_and_npu_graph_replay(self):
         from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
+            DraftMetadataPlan,
             build_draft_metadata,
         )
 
@@ -398,30 +396,30 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
         swa_loc = torch.zeros(t, dtype=torch.int64, device=device)
         page_table = torch.zeros((bs, ring_pages), dtype=torch.int32, device=device)
 
+        plan = DraftMetadataPlan(
+            start_pos=start_pos,
+            seqused=seqused,
+            actual_kv=actual_kv,
+            sparse_indices=sparse,
+            sparse_lengths=sparse_len,
+            swa_loc=swa_loc,
+            page_table=page_table,
+            window=window,
+            draft_width=block,
+            index_topk=index_topk,
+            ring=ring,
+            page_size=page_size,
+        )
+
         def run():
             build_draft_metadata(
+                plan=plan,
                 positions=positions,
                 seq_lens=seq_lens,
                 final_lens=final_lens,
                 req_pool=req_pool,
+                num_reqs=bs,
                 valid_from=valid_from,
-                floor=None,
-                cycle_state=None,
-                start_pos=start_pos,
-                seqused=seqused,
-                actual_kv=actual_kv,
-                sparse_indices=sparse,
-                sparse_lengths=sparse_len,
-                swa_loc=swa_loc,
-                page_table=page_table,
-                raw_rows=t,
-                raw_req=bs,
-                window=window,
-                draft_width=block,
-                index_topk=index_topk,
-                ring=ring,
-                ring_pages=ring_pages,
-                page_size=page_size,
             )
 
         run()

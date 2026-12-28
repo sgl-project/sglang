@@ -24,7 +24,61 @@ def _hold_filesystem_lock(path: str, ready, release) -> None:
         release.wait(timeout=10)
 
 
-# A rustup proxy that installs on first use and fails while another install runs.
+_PROXY_SCRIPT = """#!/bin/sh
+# A rustup proxy: with RUSTUP_AUTO_INSTALL=0 it fails until the toolchain is
+# installed; otherwise it installs on first use and fails if another install runs.
+state="$STAND_IN_DIR"
+if [ "$(basename "$0")" = cargo ] && [ "$1" = build ]; then
+    if [ "$RUSTUP_AUTO_INSTALL" != 0 ]; then
+        echo "error: the pinned toolchain is incomplete" >&2
+        exit 1
+    fi
+    mkdir -p "$CARGO_TARGET_DIR/release"
+    echo built > "$CARGO_TARGET_DIR/release/$STAND_IN_ARTIFACT"
+    exit 0
+fi
+if [ -f "$state/installed" ]; then
+    echo "$(basename "$0") 1.92.0"
+    exit 0
+fi
+if [ "$RUSTUP_AUTO_INSTALL" = 0 ]; then
+    echo "error: toolchain '1.92' is not installed" >&2
+    exit 1
+fi
+if [ -n "$STAND_IN_OFFLINE" ]; then
+    echo "error: could not download the toolchain" >&2
+    exit 1
+fi
+if ! mkdir "$state/installing" 2>/dev/null; then
+    echo overlap >> "$state/overlaps"
+    exit 1
+fi
+sleep 0.3
+touch "$state/installed"
+rmdir "$state/installing"
+echo "$(basename "$0") 1.92.0"
+"""
+
+
+def _write_rustup_stand_ins(root: Path) -> dict[str, str]:
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    for command in ("cargo", "rustc"):
+        proxy = bin_dir / command
+        proxy.write_text(_PROXY_SCRIPT, encoding="utf-8")
+        proxy.chmod(0o755)
+    state = root / "state"
+    state.mkdir()
+    return {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "STAND_IN_DIR": os.fspath(state),
+    }
+
+
+def _query_in_process(workspace: str, cache_dir: str) -> None:
+    rust_extension.query_rust_toolchain(
+        workspace=Path(workspace), cache_dir=Path(cache_dir), timeout=30
+    )
 
 
 class _FailingExtensionLoader(importlib.abc.Loader):
@@ -251,6 +305,76 @@ crate-type = ["cdylib"]
                     timeout=0.5,
                 )
             self.assertLess(time.monotonic() - started, 10)
+
+    def test_installed_toolchain_does_not_wait_for_the_lock(self):
+        """A host whose pinned toolchain is installed must not queue behind a lock holder."""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            environment = _write_rustup_stand_ins(root)
+            (root / "state" / "installed").touch()
+            lock_path = root / "cache" / "locks" / "rust-toolchain.lock"
+            context = multiprocessing.get_context("fork")
+            ready = context.Event()
+            release = context.Event()
+            holder = context.Process(
+                target=_hold_filesystem_lock,
+                args=(os.fspath(lock_path), ready, release),
+            )
+            holder.start()
+            self.assertTrue(ready.wait(timeout=5))
+            try:
+                started = time.monotonic()
+                with mock.patch.dict(os.environ, environment):
+                    versions = rust_extension.query_rust_toolchain(
+                        workspace=self._workspace(root),
+                        cache_dir=root / "cache",
+                        timeout=5,
+                    )
+                self.assertEqual(versions["cargo"], "cargo 1.92.0")
+                self.assertEqual(versions["rustc"], "rustc 1.92.0")
+                self.assertLess(time.monotonic() - started, 2)
+            finally:
+                release.set()
+                holder.join(timeout=5)
+
+    def test_missing_toolchain_is_installed_by_one_process_at_a_time(self):
+        """Processes that start without the toolchain must not install it concurrently."""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            environment = _write_rustup_stand_ins(root)
+            workspace = self._workspace(root)
+            context = multiprocessing.get_context("fork")
+            with mock.patch.dict(os.environ, environment):
+                processes = [
+                    context.Process(
+                        target=_query_in_process,
+                        args=(os.fspath(workspace), os.fspath(root / "cache")),
+                    )
+                    for _ in range(4)
+                ]
+                for process in processes:
+                    process.start()
+                for process in processes:
+                    process.join(timeout=30)
+            self.assertEqual([process.exitcode for process in processes], [0] * 4)
+            self.assertFalse((root / "state" / "overlaps").exists())
+
+    def test_build_proceeds_when_the_toolchain_cannot_be_completed(self):
+        """An offline host with an installed but incomplete toolchain still builds."""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            environment = _write_rustup_stand_ins(root)
+            workspace = self._workspace(root)
+            crate = rust_extension._discover_crate(workspace, "demo._core")
+            artifact_name = rust_extension._cargo_library_filename(crate.library)
+            environment["STAND_IN_OFFLINE"] = "1"
+            environment["STAND_IN_ARTIFACT"] = artifact_name
+            with mock.patch.dict(os.environ, environment):
+                artifact = rust_extension._cargo_build(
+                    crate, root / "target", cache_dir=root / "cache"
+                )
+            self.assertEqual(artifact.name, artifact_name)
+            self.assertTrue(artifact.is_file())
 
     def test_failed_import_does_not_poison_sys_modules(self):
         module_name = "demo._broken_core"

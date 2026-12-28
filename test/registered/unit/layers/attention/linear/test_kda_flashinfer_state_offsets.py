@@ -18,6 +18,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
 )
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.mem_cache.kv.decl import TensorPartDecl
 from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
@@ -67,7 +68,13 @@ def _arena_state(slots: int, device: str) -> MambaPool.SpeculativeState:
     )
 
 
-def _build_backend(mamba_cache):
+def _build_backend(
+    mamba_cache,
+    *,
+    verify=LinearAttnKernelBackend.FLASHINFER,
+    topk: int = 1,
+    algorithm=None,
+):
     def base_init(self, model_runner):
         self.state_pool = SimpleNamespace(mamba_cache=mamba_cache)
         self.req_to_token_pool = SimpleNamespace(size=3)
@@ -75,9 +82,9 @@ def _build_backend(mamba_cache):
     backends = SimpleNamespace(
         decode=LinearAttnKernelBackend.FLASHINFER,
         prefill=LinearAttnKernelBackend.TRITON,
-        verify=LinearAttnKernelBackend.FLASHINFER,
+        verify=verify,
     )
-    spec = SimpleNamespace(speculative_eagle_topk=1, speculative_algorithm=None)
+    spec = SimpleNamespace(speculative_eagle_topk=topk, speculative_algorithm=algorithm)
     with (
         patch.object(MambaAttnBackendBase, "__init__", base_init),
         patch(f"{_KDA}.bound_linear_attn_backends", return_value=backends),
@@ -123,6 +130,43 @@ class TestKDAFlashInferStateOffsets(CustomTestCase):
         self.assertIsInstance(
             backend.kernel_dispatcher.decode_kernel, _FlashInferKDAKernel
         )
+
+    def test_replayssm_pool_rejects_flashinfer_verify_but_allows_triton_verify(self):
+        mamba_cache = MambaPool.SpeculativeState(
+            conv=[torch.empty(1, 2, *_CONV, device="meta")],
+            temporal=torch.empty(1, 2, _HV, _DIM, _DIM, device="meta"),
+            intermediate_ssm=None,
+            intermediate_conv_window=[],
+            replayssm_rawv=torch.empty(1, 2, _HV, _DRAFT_TOKENS, _DIM, device="meta"),
+        )
+        with self.assertRaisesRegex(ValueError, "ReplaySSM"):
+            _build_backend(mamba_cache, verify=LinearAttnKernelBackend.FLASHINFER)
+
+        backend = _build_backend(mamba_cache, verify=LinearAttnKernelBackend.TRITON)
+        self.assertIsInstance(
+            backend.kernel_dispatcher.decode_kernel, _FlashInferKDAKernel
+        )
+        self.assertIsInstance(backend.kernel_dispatcher.verify_kernel, TritonKDAKernel)
+
+    def test_replayssm_pool_rejects_tree_verify_even_on_triton(self):
+        mamba_cache = MambaPool.SpeculativeState(
+            conv=[torch.empty(1, 2, *_CONV, device="meta")],
+            temporal=torch.empty(1, 2, _HV, _DIM, _DIM, device="meta"),
+            intermediate_ssm=None,
+            intermediate_conv_window=[],
+            replayssm_rawv=torch.empty(1, 2, _HV, _DRAFT_TOKENS, _DIM, device="meta"),
+        )
+        for case, kwargs in (
+            ("topk>1", {"topk": 10}),
+            ("ngram breadth-1", {"topk": 1, "algorithm": "NGRAM"}),
+        ):
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(ValueError, "linear chain verify"),
+            ):
+                _build_backend(
+                    mamba_cache, verify=LinearAttnKernelBackend.TRITON, **kwargs
+                )
 
 
 if __name__ == "__main__":
