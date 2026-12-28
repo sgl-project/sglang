@@ -993,7 +993,7 @@ class TestVerifyScratchSource(CustomTestCase):
                 dict(replayssm_spec_fold=True, replayssm_is_kda=False),
                 kernels
                 + "gdn_replayssm_spec_fold.commit_gdn_replayssm_fold_after_verify",
-                None,
+                "ring_indices",
             ),
             "kda": (
                 dict(replayssm_spec_fold=True, replayssm_is_kda=True),

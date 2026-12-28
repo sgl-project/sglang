@@ -733,18 +733,17 @@ class ExecMamba(msgspec.Struct):
     ] = False
     linear_replayssm_cache_len: A[
         int,
-        "Ring-buffer length L for ReplaySSM linear-attn decode. The full recurrent state is flushed to HBM every L decode steps. With --enable-linear-replayssm-spec on GDN models it is also the spec-verify ring length, which must be a power of two, at least 16 and at least the number of draft tokens.",
+        "Ring-buffer length L for ReplaySSM linear-attn decode. The full recurrent "
+        "state is flushed to HBM every L decode steps. GDN speculative chains "
+        "require a power of two covering at least 16 and all draft tokens. "
+        "GDN trees size their ring from --speculative-num-draft-tokens instead.",
     ] = 16
-    # ReplaySSM spec-verify (Part B of RFC #28511): linear-attn target-verify via
-    # fold-every-commit instead of per-draft full-state snapshots -- the verify
-    # stores each draft step's raw inputs into a per-slot window and the commit
-    # replays the accepted prefix into the fp32 checkpoint. GDN keeps a ring of
-    # length --linear-replayssm-cache-len (a power of two, at least 16, that
-    # holds the draft window); KDA folds a (raw v, pre-norm k, gate, beta) ring
-    # of the same length. Linear-chain (topk <= 1) only.
     enable_linear_replayssm_spec: A[
         bool,
-        "Enable the ReplaySSM spec-verify: fold-every-commit -- a per-slot raw-input window replaces the recurrent verify's per-draft full-state snapshots. GDN or KDA hybrid linear-attn models and Nemotron-H Mamba2 layers (with --mamba-backend flashinfer), linear-chain (--speculative-eagle-topk in {None, 1}) only.",
+        "Use ReplaySSM instead of per-draft state snapshots for GDN, KDA or "
+        "Nemotron-H Mamba2 (FlashInfer). Draft trees require one SM120 GPU, Qwen GDN "
+        "with 128-wide heads, BF16 activations, FP32 state, Triton linear "
+        "attention and 2 to 16 static EAGLE draft tokens.",
     ] = False
 
 

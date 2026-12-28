@@ -1257,7 +1257,7 @@ def commit_mamba_states_after_verify(
         )
         return
 
-    # Fold-every-commit: replay the accepted prefix from the ring into
+    # Fold-every-commit: replay the accepted tree path from the ring into
     # `temporal`; the same fold stores the interval-crossing state to the
     # track slot, so no SSM scatter or force-flush is needed here.
     if (
@@ -1269,6 +1269,12 @@ def commit_mamba_states_after_verify(
             commit_gdn_replayssm_fold_after_verify,
         )
 
+        ring_indices = None
+        if mamba_pool.replayssm_request_ring:
+            assert state_slots.request_units is not None, (
+                "request-scoped ring without rows"
+            )
+            ring_indices = state_slots.request_units[:bs]
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         commit_gdn_replayssm_fold_after_verify(
             spec_state=spec_state,
@@ -1279,6 +1285,9 @@ def commit_mamba_states_after_verify(
             mamba_steps_to_track=mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
             null_block_id=-1,
+            ring_indices=ring_indices,
+            accept_index=accept_index,
+            draft_token_num=draft_token_num,
         )
         commit_ple_states_after_verify(
             model_runner.token_to_kv_pool.layer_router,

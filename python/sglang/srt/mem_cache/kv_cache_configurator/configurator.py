@@ -102,6 +102,7 @@ from sglang.srt.mem_cache.memory_pool import (
     PageMajorMHATokenToKVPool,
     ReqToTokenPool,
     UnlimitedOCRV2KVPool,
+    gdn_tree_replay_bytes_per_req,
     get_minimax_sparse_index_dtype,
     spec_intermediate_bytes_per_req,
 )
@@ -4464,7 +4465,20 @@ class KVCacheConfigurator:
         # checkpoints are on, in which case it follows live requests too.
         replayssm_active = self._replayssm_spec_model()
         mamba2_replay = self._mamba2_replayssm_spec()
-        if replayssm_active:
+        if (
+            replayssm_active
+            and self.hybrid_gdn_config is not None
+            and (get_spec().speculative_eagle_topk or 1) > 1
+        ):
+            num_draft_tokens = max_speculative_num_draft_tokens()
+            if num_draft_tokens is None or num_draft_tokens <= 0:
+                raise ValueError("GDN tree replay requires speculative draft tokens")
+            replayssm_ring_per_req = gdn_tree_replay_bytes_per_req(
+                config.mamba2_cache_params,
+                num_draft_tokens=num_draft_tokens,
+                num_layers=max_stage_mamba_layers,
+            )
+        elif replayssm_active:
             if mamba2_replay:
                 from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
                     mamba2_replayssm_ring_len,
@@ -4480,9 +4494,9 @@ class KVCacheConfigurator:
                     record_len=record_len
                 )
             )
+            replayssm_ring_per_req = int(replayssm_ring_per_req * pp_layer_scale)
         else:
             replayssm_ring_per_req = 0
-        replayssm_ring_per_req = int(replayssm_ring_per_req * pp_layer_scale)
         request_scoped = (
             replayssm_active
             and not mamba2_replay

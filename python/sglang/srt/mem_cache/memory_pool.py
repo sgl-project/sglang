@@ -219,6 +219,19 @@ def check_linear_lossless_verify(
         )
 
 
+def gdn_tree_replay_bytes_per_req(
+    cache_params: BaseLinearStateParams, *, num_draft_tokens: int, num_layers: int
+) -> int:
+    # Each node has a dense conv window and a raw (v, k, g, beta) record.
+    shape = cache_params.shape
+    hv, v_dim, k_dim = shape.temporal
+    conv = sum(dim * width for dim, width in shape.conv)
+    raw_kv = hv * v_dim + shape.num_k_heads_per_tp * k_dim
+    bytes_per_node = (conv + raw_kv) * cache_params.dtype.conv.itemsize
+    bytes_per_node += 2 * hv * torch.float32.itemsize
+    return bytes_per_node * num_draft_tokens * num_layers
+
+
 def spec_intermediate_bytes_per_req(
     cache_params,
     speculative_num_draft_tokens: int,
@@ -699,8 +712,8 @@ class MambaPool:
         #   replayssm_d: [num_layers, num_slots, HV, L, V]
         #   replayssm_k: [num_layers, num_slots, H,  L, K]
         #   replayssm_g: [num_layers, num_slots, HV, L]  (fp32)
-        # Under GDN spec verify, rawv/rawk hold compact D/K low parts and beta is
-        # None. KDA uses the same fields for its raw-input fold window.
+        # GDN chains store compact D/K low parts in rawv/rawk and omit beta.
+        # GDN trees and KDA store raw inputs for the commit fold.
         # Mamba2 SSD spec verify keeps FlashInfer's per-slot ring in rawv (x),
         # rawk (B) and g (processed dt), and a zero int32 cursor per slot.
         replayssm_d: Optional[torch.Tensor] = None
@@ -899,19 +912,27 @@ class MambaPool:
 
         self.debug_memory_pool = envs.SGLANG_DEBUG_MEMORY_POOL.get()
         self.enable_linear_replayssm = enable_linear_replayssm
-        self.linear_replayssm_cache_len = linear_replayssm_cache_len
-        # ReplaySSM: the decode ring (--enable-linear-replayssm) allocates the
-        # chunked (d, k) records + write_pos; the spec-verify flag
-        # (--enable-linear-replayssm-spec) uses compact replay for GDN and raw
-        # fold-every-commit for KDA. The shared g allocation gates on
-        # `_replayssm_on`.
         self.enable_linear_replayssm_spec = enable_linear_replayssm_spec
         self.replayssm_is_mamba2 = bool(
             enable_linear_replayssm_spec and cache_params.is_mamba2_ssd
         )
+        gdn_tree = (
+            enable_linear_replayssm_spec
+            and not cache_params.is_kda
+            and not self.replayssm_is_mamba2
+            and (speculative_eagle_topk or 1) > 1
+        )
+        if gdn_tree:
+            if (speculative_num_draft_tokens or 0) <= 0 or enable_linear_replayssm:
+                raise ValueError("GDN tree replay requires a dedicated draft window")
+            if conv_dtype != torch.bfloat16 or ssm_dtype != torch.float32:
+                raise ValueError("GDN tree replay requires BF16 conv and FP32 state")
+        self.linear_replayssm_cache_len = (
+            speculative_num_draft_tokens if gdn_tree else linear_replayssm_cache_len
+        )
         self.replayssm_spec_fold = bool(
             enable_linear_replayssm_spec
-            and (cache_params.is_kda or self.replayssm_is_mamba2)
+            and (cache_params.is_kda or self.replayssm_is_mamba2 or gdn_tree)
         )
         _replayssm_on = (
             enable_linear_replayssm or enable_linear_replayssm_spec
@@ -1013,8 +1034,8 @@ class MambaPool:
             if _replayssm_on:
                 hv, v_dim, k_dim = temporal_state_shape
                 h_k = getattr(cache_params.shape, "num_k_heads_per_tp", hv)
-                L = linear_replayssm_cache_len
-                if enable_linear_replayssm_spec and not cache_params.is_kda:
+                L = self.linear_replayssm_cache_len
+                if enable_linear_replayssm_spec and not self.replayssm_spec_fold:
                     # The GDN verify writes its window at ring positions
                     # [write_pos, write_pos + T) and drops stores past L; the
                     # commit folds early enough to keep the window inside the
@@ -1060,15 +1081,8 @@ class MambaPool:
                 # decode-ring), so skipping them would flip KDA decode to the
                 # fused path, a behavior change needing its own validation
                 # (memory follow-up).
-                if self.replayssm_spec_fold and not cache_params.is_kda:
-                    record_len = (
-                        speculative_num_draft_tokens
-                        if speculative_num_draft_tokens is not None
-                        else L
-                    )
-                else:
-                    record_len = L
-                if not self.replayssm_spec_fold or cache_params.is_kda:
+                record_len = L
+                if not gdn_tree:
                     replayssm_d = ring_zeros(
                         (num_mamba_layers, num_slots, hv, L, v_dim), ring_dtype
                     )
@@ -1084,20 +1098,15 @@ class MambaPool:
                     else (num_mamba_layers, num_slots, hv, record_len)
                 )
                 replayssm_g = ring_zeros(g_shape, torch.float32)
-                # KDA still uses raw-input fold-every-commit. GDN materializes
-                # its compact d/k/g history directly and needs no duplicate ring.
-                if enable_linear_replayssm_spec and cache_params.is_kda:
-                    if cache_params.is_kda or not self.replayssm_spec_fold:
+                if self.replayssm_spec_fold:
+                    if cache_params.is_kda:
                         # Backstop for the KDA ring invariants; this pool is
                         # sized with the final adaptive-aware draft maximum.
                         if L & (L - 1) != 0:
                             raise ValueError(
                                 f"spec-verify ring length must be a power of two, got {L}"
                             )
-                        # Fold-every-commit restarts at offset zero, so needs one window.
-                        min_ring_len = (speculative_num_draft_tokens or 0) * (
-                            1 if self.replayssm_spec_fold else 2
-                        )
+                        min_ring_len = speculative_num_draft_tokens or 0
                         if L < min_ring_len:
                             raise ValueError(
                                 f"spec-verify ring too small: {L} < {min_ring_len}"
@@ -1133,9 +1142,6 @@ class MambaPool:
                 # reads them), so this buffer -- the dominant spec scratch, ~46x
                 # the conv state -- is dead weight there and is skipped. The conv
                 # intermediate windows below STAY (conv rollback consumes them).
-                # The recurrent-verify fallback cannot be reached under the flag
-                # (GDN + linear chain + triton enforced in server_args; the
-                # backend asserts loudly if it ever is).
                 # ReplaySSM skips this dominant scratch (~9GB @ K3 dspark γ=7): the
                 # KDA verify kernel takes intermediate_states_buffer=None (skips the
                 # per-step write, CACHE_INTERMEDIATE_STATES=False) and the commit

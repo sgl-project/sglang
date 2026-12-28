@@ -593,17 +593,8 @@ def handle_linear_attn_backend(server_args: Any):
                 f"{cfg.linear_replayssm_cache_len}."
             )
 
-    # ReplaySSM spec-verify (Part B of #28511): linear-chain target verify via
-    # compact cached replay. Verify stores normalized keys, update vectors,
-    # and fp32 log-decays; accepted BF16 windows are materialized with
-    # compensated hi/lo accumulation. The intra-window interaction
-    # uses a strictly-lower causal mask, so it is valid ONLY for a linear
-    # draft chain (speculative_eagle_topk in {None, 1}, i.e. NEXTN / MTP);
-    # EAGLE tree verify (topk > 1) must fall back to the recurrent verify.
-    # GDN keeps a --linear-replayssm-cache-len ring that must hold the draft
-    # window (MambaPool checks it); KDA (kda_backend) keeps a window of the
-    # same length and folds via its own fused verify ring-write +
-    # commit_kda_replayssm_after_verify.
+    # Compact GDN replay assumes a chain. Tree replay uses the raw-input
+    # fold instead and requires the SM120 verifier below.
     if cfg.enable_linear_replayssm_spec and verify == "aiter":
         raise ValueError(
             "--enable-linear-replayssm-spec verifies through its own "
@@ -614,13 +605,7 @@ def handle_linear_attn_backend(server_args: Any):
         _validate_mamba2_replayssm_spec(cfg, server_args)
     elif cfg.enable_linear_replayssm_spec:
         if cfg.speculative_eagle_topk not in (None, 1):
-            raise ValueError(
-                "--enable-linear-replayssm-spec requires a linear draft chain "
-                "(--speculative-eagle-topk in {None, 1}); the chunked verify "
-                "kernel uses a strictly-lower causal mask and is invalid for "
-                "EAGLE tree verify. Got "
-                f"--speculative-eagle-topk={cfg.speculative_eagle_topk!r}."
-            )
+            _validate_gdn_tree_replay(cfg, server_args, decode, verify)
         if decode not in ("triton", "flashinfer"):
             raise ValueError(
                 "--enable-linear-replayssm-spec requires the triton or "
@@ -675,6 +660,53 @@ def handle_linear_attn_backend(server_args: Any):
                 "verify window; validate long-sequence accuracy and throughput.",
                 cfg.mamba_ssm_dtype,
             )
+
+
+def _validate_gdn_tree_replay(
+    cfg: Any, server_args: Any, decode: str, verify: str | None
+):
+    import torch
+
+    from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+    from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+
+    prefix = "--enable-linear-replayssm-spec with a draft tree"
+    if not get_platform().is_cuda or torch.cuda.get_device_capability() != (12, 0):
+        raise ValueError(f"{prefix} requires an SM120 GPU.")
+    if cfg.tp_size != 1 or cfg.pp_size != 1 or cfg.attn_dp_size != 1:
+        raise ValueError(f"{prefix} requires TP, PP and attention DP sizes of 1.")
+    model = model_config_of(server_args)
+    config = hybrid_gdn_config(model)
+    if not isinstance(config, Qwen3NextConfig) or (
+        config.linear_key_head_dim != 128 or config.linear_value_head_dim != 128
+    ):
+        raise ValueError(f"{prefix} requires Qwen GDN with 128-wide K and V heads.")
+    if (
+        model.dtype != torch.bfloat16
+        or mamba2_state_dtype(config).conv != torch.bfloat16
+        or ssm_state_dtype(server_args) != "float32"
+    ):
+        raise ValueError(f"{prefix} requires BF16 activations and conv, and FP32 SSM.")
+    if decode != "triton" or verify not in (None, "triton"):
+        raise ValueError(
+            f"{prefix} requires Triton linear attention decode and verify."
+        )
+    if (
+        cfg.speculative_algorithm not in ("NEXTN", "EAGLE", "EAGLE3")
+        or cfg.speculative_adaptive
+    ):
+        raise ValueError(f"{prefix} requires fixed-width EAGLE speculation.")
+    if not 2 <= (cfg.speculative_num_draft_tokens or 0) <= 16:
+        raise ValueError(f"{prefix} requires 2 to 16 draft tokens.")
+    if (
+        cfg.enable_unified_memory
+        or cfg.disaggregation_mode != "null"
+        or cfg.enable_pd_role_switch
+    ):
+        raise ValueError(f"{prefix} requires a local, non-unified state pool.")
+    if pp_spec_stable_rows_enabled():
+        raise ValueError(f"{prefix} does not support SGLANG_ENABLE_PP_SPEC.")
 
 
 def _is_mamba2_ssd_model(server_args: Any) -> bool:

@@ -742,6 +742,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         super().init_forward_metadata_in_graph(forward_batch)
         if self.forward_metadata is not None:
             self.forward_metadata.arena_verify_indices = None
+            self.forward_metadata.gdn_tree_order = None
 
     def request_scratch_verify_kernels(self) -> dict:
         dispatcher = self.kernel_dispatcher
@@ -2191,10 +2192,35 @@ class GDNAttnBackend(MambaAttnBackendBase):
             fused_sigmoid_gating_delta_rule_update,
         )
 
-        assert retrieve_parent_token is None, (
-            "ReplaySSM fold-every-commit supports a linear draft chain only "
-            "(topk <= 1); EAGLE tree verify must use the recurrent verify."
-        )
+        if retrieve_parent_token is not None:
+            from sglang.kernels.ops.attention.linear.gdn_tree_verify import (
+                _build_gdn_tree_order,
+                _gdn_tree_stack_verify,
+            )
+
+            md = self.forward_metadata
+            if md.gdn_tree_order is None:
+                md.gdn_tree_order = _build_gdn_tree_order(retrieve_parent_token)
+            return _gdn_tree_stack_verify(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                q=query,
+                k=key,
+                v=value,
+                a=a,
+                b=b,
+                initial_state_source=ssm_states,
+                initial_state_indices=cache_indices,
+                ring_indices=md.request_units,
+                retrieve_parent_token=retrieve_parent_token,
+                tree_order=md.gdn_tree_order,
+                replayssm_rawv=layer_cache.replayssm_rawv,
+                replayssm_rawk=layer_cache.replayssm_rawk,
+                replayssm_g=layer_cache.replayssm_g,
+                replayssm_beta=layer_cache.replayssm_beta,
+                round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+            )
+
         seq_len = query.shape[1]
         batch_size = query_start_loc.shape[0] - 1
         draft_token_num = seq_len // batch_size
@@ -2241,6 +2267,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             is_kda=False,
             disable_state_update=True,
             cache_ring=True,
+            # Eager warmup can omit the parent table even for a tree pool.
+            ring_indices=(
+                self.forward_metadata.request_units
+                if self.state_pool.replayssm_request_ring
+                else None
+            ),
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
             replayssm_rawv=layer_cache.replayssm_rawv,
             replayssm_rawk=layer_cache.replayssm_rawk,
