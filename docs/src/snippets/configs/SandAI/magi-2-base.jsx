@@ -44,7 +44,7 @@ export const config = (() => {
   const config = {
     modelName: "MAGI-2",
     supportedHardware: ["b300", "b200", "h200", "mi355x", "mi350x", "ascend950"],
-    hardware: [{ id: "ascend950", label: "Ascend 950", vendor: "npu", vram: "128GB / 96GB", npuDevices: 8 }],
+    hardware: [{ id: "ascend950", label: "Ascend 950", vendor: "npu", vram: "128GB / 96GB" }],
     groupHardware: true,
     matchDims: [],
     runModes: ["python"],
@@ -225,11 +225,11 @@ export const config = (() => {
         // Supply per-hardware default shapes without claiming a live HTTP /v1/videos validation run.
         verifiedRecipes: [
           { id: "ascend950-8", hw: "ascend950", profile: "mxfp8", nodes: 1, gpus_per_node: 8, ulysses_degree: 8, unverified: true },
-          { id: "b300-4", hw: "b300", nodes: 1, gpus_per_node: 4, ulysses_degree: 4, unverified: true },
-          { id: "b200-4", hw: "b200", nodes: 1, gpus_per_node: 4, ulysses_degree: 4, unverified: true },
-          { id: "h200-8", hw: "h200", nodes: 1, gpus_per_node: 8, ulysses_degree: 8, unverified: true },
-          { id: "mi355x-8", hw: "mi355x", nodes: 1, gpus_per_node: 8, ulysses_degree: 8, unverified: true },
-          { id: "mi350x-4", hw: "mi350x", nodes: 1, gpus_per_node: 4, ulysses_degree: 4, unverified: true },
+          { id: "b300-4", hw: "b300", nodes: 1, gpus_per_node: 4, unverified: true },
+          { id: "b200-4", hw: "b200", nodes: 1, gpus_per_node: 4, unverified: true },
+          { id: "h200-8", hw: "h200", nodes: 1, gpus_per_node: 8, unverified: true },
+          { id: "mi355x-8", hw: "mi355x", nodes: 1, gpus_per_node: 8, unverified: true },
+          { id: "mi350x-4", hw: "mi350x", nodes: 1, gpus_per_node: 4, unverified: true },
         ],
         autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
         validateTopology: (s, t) => {

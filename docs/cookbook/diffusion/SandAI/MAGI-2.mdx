@@ -383,7 +383,7 @@ sglang serve \
 
 </Tab>
 <Tab title="Resident MXFP4 ×16">
-Keep all 40 DiT blocks on each NPU. Use MXFP4 for the routed experts in blocks 10–25 and MXFP8 for the remaining routed experts.
+Keep all 40 DiT blocks on each NPU and quantize the routed experts in 16 blocks to MXFP4.
 
 ```bash
 OMP_NUM_THREADS=64 \
@@ -436,20 +436,7 @@ sglang serve \
 </Tab>
 </Tabs>
 
-**Routed expert precision**
-
-Set `SGLANG_MAGI2_EXPERT_MXFP4` before starting the server. It selects which routed experts use MXFP4. Attention, shared experts and modality projections retain MXFP8.
-
-| Setting | Routed experts | MoE blocks |
-|---|---|---|
-| unset or `off` | MXFP8 | none |
-| `gate_up_down:16` | MXFP4 | 10–25 |
-| `gate_up_down:20` | MXFP4 | 8–27 |
-| `gate_up_down:24` | MXFP4 | 6–29 |
-| `gate_up_down` | MXFP4 | all 36 |
-| `gate_up_down:2-5,20,37` | MXFP4 | the listed blocks |
-
-A single number selects a count of MoE blocks. Explicit indices are zero-based and must fall within blocks 2–37. Check the resolved block list at startup. Compare video and audio against a same-seed BF16 reference when choosing precision.
+The mixed profile sets `SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16` at startup. Only the routed experts in blocks 10–25 use MXFP4. Attention, shared experts and modality projections retain MXFP8.
 
 Use the [Ascend request](#ascend-request) to reproduce the [250-frame measurements](#text-to-video-with-audio).
 </Accordion>
@@ -641,7 +628,7 @@ With adaptive RDT, resident mixed precision reduced pipeline time by **24%** com
 <Accordion title="Verify Ascend mixed precision in the server log">
 
 ```bash
-grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses|DiT resident blocks|after denoising|Pixel data generated' \
+grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses|DiT resident blocks' \
   magi2_ascend_mxfp4_resident.log
 ```
 

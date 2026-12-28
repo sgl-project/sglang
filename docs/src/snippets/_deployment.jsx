@@ -3477,9 +3477,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       ? "error"
       : (scopeIsVerified("request") ? (verification.request || verifyStatus) : "unverified");
     const selectedOption = (dim) => (dim.options || []).find((option) => option.id === sel[dim.id]);
-    const customHardware = config.hardware?.find((hw) => hw.id === sel.hw);
-    const isNpu = customHardware ? customHardware.vendor === "npu" : HARDWARE_CATALOG.npu.some((hw) => hw.id === sel.hw);
-    const deviceLabel = isNpu ? "NPU" : "GPU";
     const hardwareLabel = hwGroups.flatMap((group) => group.items)
       .find((hardware) => hardware.id === sel.hw)?.label || sel.hw.toUpperCase();
     const selectedHwDesc = hwGroups.flatMap((g) => g.items).find((item) => item.id === sel.hw)?.description || "";
@@ -3533,6 +3530,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       Number(topology.ring_degree) > 1 && `Ring ${topology.ring_degree}`,
     ].filter(Boolean);
     const activeTopoText = activeFactors.join(", ");
+    const deviceLabel = config.hardware?.find((hw) => hw.id === sel.hw)?.vendor === "npu" ? "NPU" : "GPU";
     const fixedResourceLabel = [
       `${totalGpus} ${deviceLabel}${totalGpus === 1 ? "" : "s"}`,
       ...activeFactors,
@@ -3944,7 +3942,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 ) : (
                   <div className="sg-dep-resources-bar">
                     {showNodesStepper && renderResourceStepper("nodes", "Nodes", validNodes)}
-                    {showGpusStepper && renderResourceStepper("gpus_per_node", deviceLabel + "s / node", validGpus)}
+                    {showGpusStepper && renderResourceStepper("gpus_per_node", "GPUs / node", validGpus)}
                     {showTopologyToggle && (
                       <button
                         type="button"
@@ -3965,14 +3963,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         onClick={restoreRecommendedRecipe}
                       >
                         {renderUiIcon("reset", 12)}
-                        <span>{`Reset to ${recGpus} ${deviceLabel}${recGpus === 1 ? "" : "s"}`}</span>
+                        <span>{`Reset to ${recGpus} GPU${recGpus === 1 ? "" : "s"}`}</span>
                       </button>
                     )}
                   </div>
                 )}
                 {Number(sel.nodes) > 1 && (
                   <p style={s.rowCaption}>
-                    {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} {deviceLabel}s
+                    {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} GPUs
                   </p>
                 )}
                 {showTopologyToggle && builderAdvanced && (
