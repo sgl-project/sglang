@@ -7,7 +7,8 @@ from typing import ClassVar, Optional, Tuple
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.layout.fused_draft import DraftRegion
+from sglang.srt.mem_cache.kv.decl import DraftPartDecl
+from sglang.srt.mem_cache.layout.fused_draft import check_draft_part
 from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
 
 
@@ -64,10 +65,10 @@ class SubPoolSpec(ABC):
     name: str
     layer_num: int
     grow_direction: str  # "up" | "down" | "float"
-    # Fused draft region riding in this sub-pool's entries; None = unfused.
-    # Each kind accepts the region kind its entry can lay out, after the host
-    # block at `draft_offset_in_entry()`.
-    draft_region: Optional[DraftRegion] = None
+    # Fused draft part riding in this sub-pool's entries; None = unfused.
+    # Each kind accepts the draft geometry its entry can lay out, after the
+    # host block at `draft_offset_in_entry()`.
+    draft_part: Optional[DraftPartDecl] = None
 
     def __post_init__(self):
         assert self.grow_direction in self._allowed_grow_directions, (
@@ -75,8 +76,10 @@ class SubPoolSpec(ABC):
             f"{self._allowed_grow_directions}; got {self.grow_direction!r}"
         )
         assert self.layer_num > 0 or (
-            self.layer_num == 0 and self.draft_region is not None
+            self.layer_num == 0 and self.draft_part is not None
         ), "an empty target band must carry declared draft parts"
+        if self.draft_part is not None:
+            check_draft_part(self.draft_part)
 
     @abstractmethod
     def entry_bytes(self) -> int:

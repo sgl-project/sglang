@@ -19,11 +19,12 @@ dependencies = [
   "addict",
   "aiohttp",
   "anthropic>=0.20.0",
+  "apache-tvm-ffi==0.1.11",
   "av ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'armv7l')",
   "blake3>=1.0.0",
   "blobfile==3.0.0",
   "build",
-  "compressed-tensors",
+  "compressed-tensors==0.18.0",
   "datasets",
   "easydict",
   "einops",
@@ -40,6 +41,7 @@ dependencies = [
   "modelscope",
   "msgspec",
   "ninja",
+  "numba==0.65.1",
   "numpy",
   "openai==2.6.1",
   "openai-harmony==0.0.4",
@@ -63,7 +65,7 @@ dependencies = [
   "sentencepiece==0.2.1",  # 0.2.2 rejects null pieces in InternVL tokenizers.
   "setproctitle",
   "sgl-deepseek-recipe==0.2.3 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin'",
-  "sglang-kernel-xpu==0.7.0",
+  "sglang-kernel-xpu==0.8.0",
   "soundfile==0.13.1",
   "tiktoken",
   "timm==1.0.25",
@@ -101,6 +103,7 @@ triton-xpu = { index = "pytorch-xpu" }
 
 [project.optional-dependencies]
 checkpoint-engine = ["checkpoint-engine @ git+https://github.com/MoonshotAI/checkpoint-engine.git@f772d1858204fa82bdb0436fdfec137f5de2972c"]
+runai = ["runai-model-streamer[s3,gcs,azure]>=0.18.0"]
 diffusion = [
   "addict==2.4.0",
   "av==16.1.0",
@@ -115,7 +118,7 @@ diffusion = [
   "opencv-python==4.10.0.84",
   "PyYAML==6.0.1",
   "remote-pdb==2.1.0",
-  "runai_model_streamer>=0.15.5",
+  "runai_model_streamer>=0.18.0",
   "scikit-image==0.25.2",
   "st_attn==0.0.7 ; platform_machine != 'aarch64' and platform_machine != 'arm64'",
   "trimesh>=4.0.0",

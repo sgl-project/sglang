@@ -1,5 +1,6 @@
+from sglang.srt.mem_cache.kv.decl import StateGeometry
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.unified_allocator_fixtures import arena_of, stand_in_views
+from sglang.test.unified_allocator_fixtures import arena_of, draft_part, stand_in_views
 
 register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
 # Backend-specific: AMD lowers unified page zeroing through ROCm Triton,
@@ -24,8 +25,6 @@ from sglang.srt.mem_cache.kv.layout.state import (
     StateView,
 )
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.runtime_context import publish, reset_context
@@ -632,14 +631,14 @@ class TestReuseWaitsAForwardThatReadsTheFreedPage(unittest.TestCase):
 def _build_fused_state(device):
     """A full + mamba arena whose mamba entries carry a fused draft's state
     block, with the host's and one draft runner's state views over it."""
-    region = DraftStateRegion(
-        lane_num=1,
-        state=DraftStateGeometry(
+    part = draft_part(
+        StateGeometry(
             conv_state_shapes=((2, 4), (2, 4)),
             conv_dtype=torch.float32,
             temporal_state_shape=(2,),
             temporal_dtype=torch.float32,
         ),
+        host="mamba",
     )
     full_spec = MHASubPoolSpec(
         name="full",
@@ -657,15 +656,13 @@ def _build_fused_state(device):
         temporal_state_shape=(2,),
         temporal_dtype=torch.float32,
         grow_direction="up",
-        draft_region=region,
+        draft_part=part,
     )
     arena = arena_of(
         [full_spec, mamba_spec],
         total_bytes=4 * full_spec.entry_bytes() + 8 * mamba_spec.entry_bytes(),
         device=device,
-        fused_draft=FusedDraftPlacement.from_counts(
-            counts={"mamba": [1]}, regions={"mamba": region}
-        ),
+        fused_draft=FusedDraftPlacement.from_parts({"mamba": part}),
     )
     host = StateView(arena=arena, spec=mamba_spec, mamba_layer_ids=[0, 1])
     draft = DraftStateView(arena=arena, spec=mamba_spec, layer_lanes={4: 0})
