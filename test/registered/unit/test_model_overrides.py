@@ -2020,19 +2020,18 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             with override_platform(is_hip=is_hip, is_npu=is_npu, is_cuda=False):
                 return _dsa_dcp_overrides(SimpleNamespace(**fields))
 
-        # ROCm with Mooncake: the decode is supported, the prefill is not.
         self.assertEqual(
             check(), {"dsa_prefill_backend": "triton", "dsa_decode_backend": "triton"}
         )
-        for mode in ("prefill", "decode_prefill"):
-            with self.subTest(mode=mode):
+        for rejected in (
+            dict(disaggregation_mode="prefill"),
+            dict(disaggregation_mode="decode_prefill"),
+            dict(disaggregation_transfer_backend="nixl"),
+            dict(is_hip=False),
+        ):
+            with self.subTest(**rejected):
                 with self.assertRaisesRegex(ValueError, "only on NPU"):
-                    check(disaggregation_mode=mode)
-        with self.assertRaisesRegex(ValueError, "only on NPU"):
-            check(disaggregation_transfer_backend="nixl")
-        with self.assertRaisesRegex(ValueError, "only on NPU"):
-            check(is_hip=False)
-
+                    check(**rejected)
         # NPU keeps both roles, and aggregated serving is unaffected.
         check(is_hip=False, is_npu=True, disaggregation_mode="prefill")
         check(is_hip=False, disaggregation_mode="null")

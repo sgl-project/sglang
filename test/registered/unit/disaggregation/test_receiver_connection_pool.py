@@ -308,52 +308,37 @@ class TestReceiverControlMessages(CustomTestCase):
         with patch.object(self.mori_legacy, "EngineDesc", fake_engine):
             return self.mori_legacy.parse_register(frames[1:])
 
-    def test_a_refused_registration_tells_the_prefill(self):
-        """The prefill is already waiting on the room. Failing only locally
-        leaves it in bootstrap until its own timeout, so the decode sends the
-        abort while it still holds the endpoints."""
+    def test_a_refused_registration_tells_every_waiting_prefill(self):
+        """The prefill is already waiting on the room, so the decode aborts
+        while it still holds the endpoints. The cached route answer carried
+        the refused version, but only the last room bound to the address drops
+        it: dropping it on the first refusal fails the siblings of the batch
+        in init(), before they hold those endpoints."""
         receiver, sent = self._make_receiver("mooncake")
-        receiver.kv_mgr.prefill_info_table["prefill:8998"] = object()
-        receiver.kv_mgr.addr_to_rooms_tracker["prefill:8998"].add(17)
-        receiver.kv_mgr.registration_unsupported_reason = lambda version: "nope"
-        receiver.kv_mgr.record_failure = Mock()
-        receiver.kv_mgr.update_status = Mock()
+        mgr = receiver.kv_mgr
+        mgr.prefill_info_table["prefill:8998"] = object()
+        mgr.addr_to_rooms_tracker["prefill:8998"].update({17, 18})
+        mgr.registration_unsupported_reason = lambda version: "nope"
+        mgr.record_failure = Mock()
+        mgr.update_status = Mock()
 
         self.assertFalse(receiver._register_kv_args())
 
-        receiver.kv_mgr.record_failure.assert_called_once_with(17, "nope")
-        receiver.kv_mgr.update_status.assert_called_once_with(17, KVPoll.Failed)
+        mgr.record_failure.assert_called_once_with(17, "nope")
+        mgr.update_status.assert_called_once_with(17, KVPoll.Failed)
         self.assertEqual(receiver.conclude_state, KVPoll.Failed)
         # One abort per endpoint, and no registration.
         self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
         self.assertTrue(all(len(frames) <= 4 for _, frames in sent))
-        # The refused version came from the cached /route answer, so the next
-        # request re-fetches it instead of refusing a peer that upgraded.
-        self.assertNotIn("prefill:8998", receiver.kv_mgr.prefill_info_table)
+        self.assertIn("prefill:8998", mgr.prefill_info_table)
 
-    def test_a_sibling_room_on_the_same_address_is_refused_too(self):
-        """A batch binds several rooms to one address before any registers.
-        Dropping the route on the first refusal would fail the others in
-        init(), before they hold the endpoints they need to notify prefill."""
-        receiver, sent = self._make_receiver("mooncake")
-        receiver.kv_mgr.prefill_info_table["prefill:8998"] = object()
-        receiver.kv_mgr.addr_to_rooms_tracker["prefill:8998"].update({17, 18})
-        receiver.kv_mgr.registration_unsupported_reason = lambda version: "nope"
-        receiver.kv_mgr.record_failure = Mock()
-        receiver.kv_mgr.update_status = Mock()
-
+        # Room 18 resolves its endpoints and is refused the same way; it is
+        # the last one out, so the next request renegotiates.
+        receiver.bootstrap_room, receiver.abort_notified = 18, False
+        mgr.addr_to_rooms_tracker["prefill:8998"].discard(17)
         self.assertFalse(receiver._register_kv_args())
 
-        # Room 18 still resolves its endpoints and is refused the same way.
-        self.assertIn("prefill:8998", receiver.kv_mgr.prefill_info_table)
-        self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
-
-        receiver.bootstrap_room = 18
-        receiver.abort_notified = False
-        receiver.kv_mgr.addr_to_rooms_tracker["prefill:8998"].discard(17)
-        self.assertFalse(receiver._register_kv_args())
-
-        self.assertNotIn("prefill:8998", receiver.kv_mgr.prefill_info_table)
+        self.assertNotIn("prefill:8998", mgr.prefill_info_table)
         self.assertEqual(len(sent), 6)
 
     def test_mori_validates_aux_layout_once_per_peer(self):

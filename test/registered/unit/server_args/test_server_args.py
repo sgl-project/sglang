@@ -2248,41 +2248,30 @@ class TestLoadBalanceMethod(unittest.TestCase):
 
         self.assertFalse(resolution_result(server_args, "disable_radix_cache"))
 
-    def test_prefill_complete_allows_decode_radix_cache(self):
-        server_args = self._load_balance_args(
+    def test_prefill_complete_takes_the_decode_prefix_cache(self):
+        """Only a storage backend is rejected: its prefetch runs ahead of the
+        deferred allocation."""
+        base = dict(
             disaggregation_mode="decode",
             disaggregation_decode_enable_radix_cache=True,
             disaggregation_decode_allocation_policy="prefill_complete",
             disaggregation_transfer_backend="mooncake",
         )
-
-        self.assertFalse(resolution_result(server_args, "disable_radix_cache"))
-
-    def test_prefill_complete_allows_decode_l2_hicache(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            disaggregation_mode="decode",
-            disaggregation_decode_enable_radix_cache=True,
-            disaggregation_decode_allocation_policy="prefill_complete",
-            disaggregation_transfer_backend="mooncake",
-            enable_hierarchical_cache=True,
+        self.assertFalse(
+            resolution_result(self._load_balance_args(**base), "disable_radix_cache")
         )
-        handle_pd_disaggregation(server_args)
-
-    def test_prefill_complete_rejects_decode_hicache_storage(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            disaggregation_mode="decode",
-            disaggregation_decode_enable_radix_cache=True,
-            disaggregation_decode_allocation_policy="prefill_complete",
-            disaggregation_transfer_backend="mooncake",
-            enable_hierarchical_cache=True,
-            hicache_storage_backend="mooncake",
+        handle_pd_disaggregation(
+            ServerArgs(model_path="dummy", **base, enable_hierarchical_cache=True)
         )
-        with self.assertRaisesRegex(
-            ValueError, "does not yet support decode HiCache storage backends"
-        ):
-            handle_pd_disaggregation(server_args)
+        with self.assertRaisesRegex(ValueError, "decode HiCache storage backends"):
+            handle_pd_disaggregation(
+                ServerArgs(
+                    model_path="dummy",
+                    **base,
+                    enable_hierarchical_cache=True,
+                    hicache_storage_backend="mooncake",
+                )
+            )
 
 
 class TestPdDecodeExtraSlots(CustomTestCase):

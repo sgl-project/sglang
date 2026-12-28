@@ -3538,23 +3538,6 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         kv_ptrs, _, _ = info.keys.unflatten(info.desc.bases)
         self.assertEqual(kv_ptrs, [0x1000, 0x2000])
 
-    def test_registration_carries_index_k_replicated(self):
-        """A GLM-5.x DCP decode keeps the whole index-K on every rank, so it
-        says so over tv2 and the prefill sends whole pages instead of owned
-        tokens."""
-        hv1_tv2 = WireVersion(header_ver=1, transport_ver=2)
-        replicating = self._manager(0, dsa_index_k_replicated=True)
-        sharding = self._manager(0)
-
-        info = replicating._parse_prefill_inbound(
-            replicating.build_registration_frames(version=hv1_tv2)
-        )
-        self.assertTrue(info.layout.dsa_index_k_replicated)
-        info = sharding._parse_prefill_inbound(
-            sharding.build_registration_frames(version=hv1_tv2)
-        )
-        self.assertFalse(info.layout.dsa_index_k_replicated)
-
     def test_a_replicating_decode_refuses_a_version_without_the_field(self):
         """tv1 and the legacy wire carry no replication bit, so a prefill that
         speaks them token-shards anyway. That is a wrong answer nothing
@@ -3600,6 +3583,13 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         self.assertEqual(tv2[1][-1:], b"\xc2")
         self.assertEqual(rep_tv2[1][:-1], tv2[1][:-1])
         self.assertEqual(rep_tv2[1][-1:], b"\xc3")
+
+        # And the bit round-trips: the prefill plans the send from it.
+        parsed = replicating._parse_prefill_inbound(rep_tv2)
+        self.assertTrue(parsed.layout.dsa_index_k_replicated)
+        self.assertFalse(
+            sharding._parse_prefill_inbound(tv2).layout.dsa_index_k_replicated
+        )
 
 
 class TestMooncakePPStaging(unittest.TestCase):

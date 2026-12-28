@@ -309,6 +309,7 @@ class TestGatherStreamPriority(CustomTestCase):
 
     def test_only_a_dcp_pack_buffer_on_cuda_takes_a_priority(self):
         from sglang.srt.disaggregation.common.staging_buffer import (
+            StagingBuffer,
             gather_stream_priority,
         )
 
@@ -316,11 +317,8 @@ class TestGatherStreamPriority(CustomTestCase):
         self.assertIsNone(gather_stream_priority("cuda", False))
         self.assertIsNone(gather_stream_priority("npu", True))
 
-    def test_a_subclass_with_its_own_constructor_still_reads_it(self):
-        """NPU's pack buffer does not call StagingBuffer.__init__, so the flag
-        has to be a class attribute or its first gather raises."""
-        from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
-
+        # NPU's pack buffer skips StagingBuffer.__init__, so the flag has to
+        # be a class attribute or its first gather raises.
         class _Subclass(StagingBuffer):
             def __init__(self):
                 pass

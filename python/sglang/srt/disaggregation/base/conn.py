@@ -132,10 +132,8 @@ class KVArgs:
     draft_window_pages: int = 0
     page_size: int
     draft_rows_dcp_collapsed: bool = False
-    # A DCP decode's DSA index-K holds every widened slot on every rank instead
-    # of only the rank's own tokens. Set on the decode and announced to the
-    # prefill over the registration wire, unlike the sender-local
-    # `dsa_index_k_replicated_on_decode` above.
+    # Announced by the decode: its DSA index-K holds every widened slot on
+    # every rank, not only the rank's own tokens.
     dsa_index_k_replicated: bool = False
     draft_kv_ring_paged: bool = False
     # Per-rank KV heads of a paged draft KV ring; 0 without one.
