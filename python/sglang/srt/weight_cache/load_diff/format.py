@@ -21,7 +21,7 @@ installs it.
   object at a path in its model, or a member of an enum its process has
   already imported.
 
-``walk_model`` decides where to look, the same way for owner and reader: the
+The owner calls ``walk_model`` before and after weight loading. It visits the
 registered parameters and buffers of every module, then its plain attributes
 and what they hold: tensors (with their own Python attributes), tuples, lists
 and dicts, and the ``__dict__`` of other objects. A container is visited
@@ -30,11 +30,7 @@ found; another object is visited once, at its first path. An object bound in
 a Python module's namespace is looked at, not into: it is not the model's.
 Anything else is a leaf, compared by identity.
 
-A storage's bytes are checked with a BLAKE3-256 digest, computed on the GPU
-with the kernel the multimodal cache uses. A reader that rebuilds, from the
-tensors it actually installed, the same storage of each tensor at the same
-byte offset with the same dtype, shape and stride, on storages whose digests
-match the owner's, holds the same bytes in every tensor.
+The separate final-state attestation covers storage bytes and tensor layout.
 """
 
 from __future__ import annotations
@@ -66,7 +62,7 @@ from torch import nn
 
 logger = logging.getLogger(__name__)
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 # nn.Module's own bookkeeping (_parameters, _buffers, _modules, hooks, ...):
 # never a module's plain attribute.
@@ -213,12 +209,11 @@ def process_local_fields(kind: type) -> frozenset:
     return frozenset(names)
 
 
-def _has_dict(obj: Any) -> bool:
+def _plain_fields(obj: Any) -> Optional[dict]:
     try:
-        vars_of(obj)
-        return True
+        return vars_of(obj)
     except (TypeError, AttributeError):
-        return False
+        return None
 
 
 def items_of(container: Any) -> List[Tuple[Any, Any]]:
@@ -364,7 +359,9 @@ def _global_state(value: Any) -> tuple:
         kind = type(v)
         if issubclass(kind, (torch.Tensor, nn.Module) + _OPAQUE) or id(v) in on_path:
             return ("x", kind, id(v))
-        big = _len(v) if _is_container(v) else len(vars_of(v)) if _has_dict(v) else 0
+        container = _is_container(v)
+        fields = None if container else _plain_fields(v)
+        big = _len(v) if container else len(fields or ())
         if budget[0] < big or depth >= MAX_DEPTH:
             return ("big", kind, id(v), big)
         budget[0] -= big
@@ -372,10 +369,10 @@ def _global_state(value: Any) -> tuple:
             return ("v", leaf_key(v))
         if issubclass(kind, (set, frozenset)):
             return ("set", kind, id(v), frozenset(_identity(m) for m in _members(v)))
-        if _is_container(v):
+        if container:
             items = items_of(v)
-        elif _has_dict(v):
-            items = list(vars_of(v).items())
+        elif fields is not None:
+            items = fields.items()
         else:
             return ("x", kind, id(v))
         on_path.add(id(v))
@@ -400,77 +397,112 @@ class Walk(msgspec.Struct):
     object whose ``__dict__`` it walked and ("r", first path) where it saw
     that object again, ("g", type, id, state) for a module-level object,
     ("y", type, id) for a container already on the path (a cycle), ("l",)
-    for a process-local tensor and ("x", type, id) for any other leaf. ``objects`` holds the values themselves
-    (only with ``keep_objects``). ``tensors`` holds every place that holds a
-    tensor, registered or not, and ``homes`` the first such place of each
-    tensor, where its own attributes were walked; ``local`` every place of a
-    process-local tensor (process_local_fields), which is in neither. ``registries`` holds every
-    module's parameters and buffers in registration order, by the module's
-    first name: (name, "p" or "b", tensor or None, persistent).
+    for a process-local tensor and ("x", type, id) for any other leaf.
+
+    ``objects`` holds live values. ``tensors`` records every tensor path and
+    ``homes`` its first path. ``local`` tracks process-local tensors separately.
+    ``modules`` retains aliases; ``registries`` records parameters and buffers
+    once per module, in registration order.
     """
 
-    modules: List[Tuple[str, nn.Module]] = []
+    modules: Dict[str, nn.Module] = {}
+    module_names: Dict[int, str] = {}
     registries: List[Tuple[str, List[tuple]]] = []
     values: Dict[tuple, tuple] = {}
     objects: Dict[tuple, Any] = {}
+    first_paths: Dict[int, tuple] = {}
     tensors: Dict[tuple, torch.Tensor] = {}
     homes: Dict[int, tuple] = {}
     local: Dict[tuple, torch.Tensor] = {}
-    boundaries: Dict[tuple, Any] = {}
+    boundaries: List[tuple] = []
     problems: List[str] = []
 
+    def unique_modules(self):
+        for name in self.module_names.values():
+            yield name, self.modules[name]
 
-def walk_model(
-    model: nn.Module,
-    *,
-    module_level: Optional[ModuleLevel] = None,
-    boundaries: Optional[Set[tuple]] = None,
-    keep_objects: bool = False,
-) -> Walk:
-    """Walk ``model``. An owner passes ``module_level``; a reader passes the
-    ``boundaries`` (paths) at which the owner's walk stopped instead, so that
-    both stop at the same places."""
-    walk = Walk()
-    walk.modules = list(model.named_modules(remove_duplicate=False))
-    module_names: Dict[int, str] = {}
-    for name, module in walk.modules:
-        module_names.setdefault(id(module), name)
-    first_path: Dict[int, tuple] = {}
-    on_path: Set[int] = set()
-    states: Dict[int, tuple] = {}
-    declared: Dict[type, frozenset] = {}
-    nodes = 0
 
-    def local_of(kind: type) -> frozenset:
-        if kind not in declared:
-            declared[kind] = process_local_fields(kind)
-        return declared[kind]
+def _named_modules(model: nn.Module) -> Dict[str, nn.Module]:
+    modules = {}
+    for name, module in model.named_modules(remove_duplicate=False):
+        if name in modules:
+            raise SnapshotError("ambiguous model", [f"duplicate module path: {name}"])
+        modules[name] = module
+    return modules
 
-    def global_value(path: tuple, value: Any) -> None:
-        # Only an owner compares the state; a reader just stops here.
-        if id(value) not in states:
-            states[id(value)] = () if module_level is None else _global_state(value)
-        walk.values[path] = ("g", type(value), id(value), states[id(value)])
-        walk.boundaries[path] = value
 
-    def visit(path: tuple, value: Any, depth: int) -> None:
-        nonlocal nodes
-        nodes += 1
-        if nodes > MAX_NODES:
-            if nodes == MAX_NODES + 1:
+def walk_model(model: nn.Module, *, module_level: ModuleLevel) -> Walk:
+    walk = Walk(modules=_named_modules(model))
+    walker = _ExportWalker(walk=walk, module_level=module_level)
+    # Register every parameter and buffer before following attributes so a
+    # tied tensor always has a registration as its canonical home.
+    for name, module in walk.modules.items():
+        if id(module) not in walk.module_names:
+            walk.module_names[id(module)] = name
+            walker.register(name, module)
+    # Tensor attributes may introduce additional homes during this loop.
+    for path in list(walk.homes.values()):
+        walker.children(path, vars_of(walk.tensors[path]).items(), "a", 0)
+    for name, module in walk.unique_modules():
+        attrs = ((k, v) for k, v in vars_of(module).items() if k not in MODULE_FIELDS)
+        walker.children((name,), attrs, "a", -1, walker.local_fields(type(module)))
+    return walk
+
+
+class _ExportWalker:
+    def __init__(self, walk: Walk, module_level: ModuleLevel):
+        self.walk = walk
+        self.module_level = module_level
+        self.on_path = set()
+        self.global_states = {}
+        self.declared = {}
+        self.nodes = 0
+
+    def local_fields(self, cls):
+        if cls not in self.declared:
+            self.declared[cls] = process_local_fields(cls)
+        return self.declared[cls]
+
+    def register(self, name, module):
+        walk = self.walk
+        registry = []
+        local = self.local_fields(type(module))
+        for kind, store in (("p", module._parameters), ("b", module._buffers)):
+            for key, tensor in store.items():
+                persistent = key not in module._non_persistent_buffers_set
+                registry.append((key, kind, tensor, persistent))
+                if tensor is None:
+                    continue
+                path = (name, ("p", key))
+                if key in local:
+                    walk.problems.append(
+                        f"{path_str(path)}: declared process-local, but registered"
+                    )
+                walk.values[path] = ("t",)
+                walk.objects[path] = walk.tensors[path] = tensor
+                walk.homes.setdefault(id(tensor), path)
+        walk.registries.append((name, registry))
+
+    def children(self, path, items, step, depth, local=frozenset()):
+        for key, item in items:
+            child = path + ((step, key),)
+            if key in local and issubclass(type(item), torch.Tensor):
+                self.walk.values[child] = ("l",)
+                self.walk.local[child] = item
+            else:
+                self.visit(child, item, depth + 1)
+
+    def visit(self, path, value, depth):
+        walk = self.walk
+        self.nodes += 1
+        if self.nodes > MAX_NODES:
+            if self.nodes == MAX_NODES + 1:
                 walk.problems.append(f"{path_str(path)}: more than {MAX_NODES} values")
             return
-        if keep_objects:
-            walk.objects[path] = value
+        walk.objects[path] = value
         kind = type(value)
-        # Immutable values (atoms, tuples such as (), frozensets) are shared
-        # freely and cannot be changed in place: never module-level objects.
-        is_global = not issubclass(kind, _ATOMS + (tuple, frozenset)) and (
-            (boundaries is not None and path in boundaries)
-            or (module_level is not None and value in module_level)
-        )
-        if is_global and kind is set:  # data, but shared
-            global_value(path, value)
+        if kind is set and value in self.module_level:
+            self._global(path, value)
         elif is_data_leaf(value):
             walk.values[path] = ("v", leaf_key(value))
         elif issubclass(kind, torch.Tensor):
@@ -478,95 +510,67 @@ def walk_model(
             walk.tensors[path] = value
             if id(value) not in walk.homes:
                 walk.homes[id(value)] = path
-                children(path, list(vars_of(value).items()), "a", depth)
-        elif issubclass(kind, nn.Module) and id(value) in module_names:
-            walk.values[path] = ("m", module_names[id(value)])
+                self.children(path, vars_of(value).items(), "a", depth)
+        elif issubclass(kind, nn.Module) and id(value) in walk.module_names:
+            walk.values[path] = ("m", walk.module_names[id(value)])
         elif depth >= MAX_DEPTH:
             walk.problems.append(f"{path_str(path)}: deeper than {MAX_DEPTH}")
         elif issubclass(kind, _OPAQUE):
             walk.values[path] = ("x", kind, id(value))
-        elif is_global:
-            global_value(path, value)
+        elif (
+            not issubclass(kind, _ATOMS + (tuple, frozenset))
+            and value in self.module_level
+        ):
+            self._global(path, value)
         elif issubclass(kind, (tuple, list, dict)):
-            # The walk only records tuple items. A change to instance state
-            # on a retained tuple would never reach encode_value.
-            if _stateful_tuple(kind):
-                walk.problems.append(
-                    f"{path_str(path)}: a {kind.__module__}.{kind.__qualname__} with __dict__"
-                )
-                return
-            if id(value) in on_path:
-                walk.values[path] = ("y", kind, id(value))
-                return
-            items = items_of(value)
-            shape = tuple(k for k, _ in items) if issubclass(kind, dict) else len(items)
-            if issubclass(kind, defaultdict):
-                shape = (shape, value.default_factory)
-            walk.values[path] = ("c", kind, id(value), shape)
-            on_path.add(id(value))
-            try:
-                children(path, items, "k" if issubclass(kind, dict) else "i", depth)
-            finally:
-                on_path.discard(id(value))
-        elif id(value) in first_path:
-            walk.values[path] = ("r", first_path[id(value)])
-        elif _has_dict(value):
-            first_path[id(value)] = path
-            walk.values[path] = ("o", kind, id(value))
-            children(path, list(vars_of(value).items()), "a", depth, local_of(kind))
+            self._container(path, value, depth)
         else:
-            walk.values[path] = ("x", kind, id(value))
+            self._object(path, value, depth)
 
-    def children(path, items, step, depth, local=frozenset()):
-        for key, item in items:
-            if key in local and issubclass(type(item), torch.Tensor):
-                walk.values[path + ((step, key),)] = ("l",)
-                walk.local[path + ((step, key),)] = item
-            else:
-                visit(path + ((step, key),), item, depth + 1)
+    def _global(self, path, value):
+        key = id(value)
+        if key not in self.global_states:
+            self.global_states[key] = _global_state(value)
+        self.walk.values[path] = ("g", type(value), key, self.global_states[key])
+        self.walk.boundaries.append(path)
 
-    # Every registration first, so that a registered tensor's home (where its
-    # own attributes are walked) is its registered name; then their
-    # attributes; then the modules' plain attributes.
-    for path, tensor in _walk_registrations(model, walk, keep_objects):
-        if walk.homes[id(tensor)] == path:
-            children(path, list(vars_of(tensor).items()), "a", 0)
-    for name, module in model.named_modules():
-        local = local_of(type(module))
-        for kind, store in (("p", module._parameters), ("b", module._buffers)):
-            for key in sorted(local.intersection(store)):
-                if store[key] is not None:  # a reader would get the owner's bytes
-                    path = path_str((name, ("p", key)))
-                    walk.problems.append(
-                        f"{path}: declared process-local, but registered"
-                    )
-        attrs = [(k, v) for k, v in vars_of(module).items() if k not in MODULE_FIELDS]
-        children((name,), attrs, "a", -1, local)
-    return walk
+    def _object(self, path, value, depth):
+        key = id(value)
+        if key in self.walk.first_paths:
+            self.walk.values[path] = ("r", self.walk.first_paths[key])
+            return
+        kind = type(value)
+        fields = _plain_fields(value)
+        if fields is None:
+            self.walk.values[path] = ("x", kind, key)
+            return
+        self.walk.first_paths[key] = path
+        self.walk.values[path] = ("o", kind, key)
+        self.children(path, fields.items(), "a", depth, self.local_fields(kind))
 
-
-def _walk_registrations(
-    model: nn.Module, walk: Walk, keep_objects: bool
-) -> List[Tuple[tuple, torch.Tensor]]:
-    """Record every module's registry, and every registered tensor at its
-    registered name, in ``walk``. Returns (path, tensor) of each one."""
-    registered: List[Tuple[tuple, torch.Tensor]] = []
-    for name, module in model.named_modules():
-        registry = []
-        for kind, store in (("p", module._parameters), ("b", module._buffers)):
-            for key, tensor in list(store.items()):
-                persistent = key not in module._non_persistent_buffers_set
-                registry.append((key, kind, tensor, persistent))
-                if tensor is not None:
-                    path = (name, ("p", key))
-                    walk.values[path] = ("t",)
-                    walk.tensors[path] = tensor
-                    walk.homes.setdefault(id(tensor), path)
-                    registered.append((path, tensor))
-                    if keep_objects:
-                        walk.objects[path] = tensor
-        walk.registries.append((name, registry))
-    return registered
+    def _container(self, path, value, depth):
+        kind = type(value)
+        if _stateful_tuple(kind):
+            self.walk.problems.append(
+                f"{path_str(path)}: a {kind.__module__}.{kind.__qualname__} with __dict__"
+            )
+            return
+        # Record all paths to shared containers; only stop at a cycle.
+        key = id(value)
+        if key in self.on_path:
+            self.walk.values[path] = ("y", kind, key)
+            return
+        items = items_of(value)
+        mapping = issubclass(kind, dict)
+        shape = tuple(k for k, _ in items) if mapping else len(items)
+        if issubclass(kind, defaultdict):
+            shape = (shape, value.default_factory)
+        self.walk.values[path] = ("c", kind, key, shape)
+        self.on_path.add(key)
+        try:
+            self.children(path, items, "k" if mapping else "i", depth)
+        finally:
+            self.on_path.remove(key)
 
 
 # ---------------------------------------------------------------------------
@@ -700,52 +704,20 @@ def make_view(
 # ---------------------------------------------------------------------------
 
 
-def storage_digests(storages: Sequence[torch.Tensor]) -> List[bytes]:
-    """BLAKE3-256 of every byte of each storage, given as uint8 tensors that
-    cover their storages. CUDA storages are hashed on their GPU, with one
-    host synchronization per device; CPU ones on the host; others are copied
-    to the host first, a piece at a time. The caller makes sure the bytes
-    are written."""
-    import blake3
-
-    digests: List[Optional[bytes]] = [None] * len(storages)
-    on_gpu: Dict[torch.device, List[int]] = {}
-    for i, storage in enumerate(storages):
-        if storage.numel() == 0:
-            digests[i] = blake3.blake3(b"").digest()
-        elif storage.device.type == "cuda":
-            on_gpu.setdefault(storage.device, []).append(i)
-        else:
-            hasher = blake3.blake3()
-            for piece in storage.split(64 << 20):
-                hasher.update(memoryview(piece.cpu().numpy()))
-            digests[i] = hasher.digest()
-    if on_gpu:
-        from sglang.kernels.selector import get_kernel
-
-        hash_batch = get_kernel("memory.gpu_tensors_blake3")
-        for indices in on_gpu.values():
-            batch = hash_batch([storages[i] for i in indices])
-            for i, digest in zip(indices, batch):
-                digests[i] = digest
-    return digests
-
-
-def structure_digest(model: nn.Module) -> Tuple[bytes, int, int]:
+def structure_digest(named_modules: Dict[str, nn.Module]) -> Tuple[bytes, int, int]:
     """(SHA-256, module names, registrations) of what construction decides:
     every module's name, class and which name it was first reached by, and
     its parameters' and buffers' names, kinds, shapes and dtypes. Plain
     values are left out: two correct processes may differ in them."""
     digest = hashlib.sha256()
     first_name: Dict[int, str] = {}
-    modules = registrations = 0
-    for name, module in model.named_modules(remove_duplicate=False):
+    registrations = 0
+    for name, module in named_modules.items():
         cls = type(module)
         shared = first_name.setdefault(id(module), name)
         digest.update(
             f"M {name} {cls.__module__}.{cls.__qualname__} {shared}\n".encode()
         )
-        modules += 1
         if shared != name:
             continue
         for kind, store in (("p", module._parameters), ("b", module._buffers)):
@@ -756,7 +728,7 @@ def structure_digest(model: nn.Module) -> Tuple[bytes, int, int]:
                     what = f"{list(tensor.shape)} {dtype_name(tensor.dtype)}"
                 digest.update(f"{kind} {key} {what}\n".encode())
                 registrations += 1
-    return digest.digest(), modules, registrations
+    return digest.digest(), len(named_modules), registrations
 
 
 # ---------------------------------------------------------------------------
@@ -838,7 +810,7 @@ class EncodeContext(msgspec.Struct, kw_only=True):
 
     ``tensor_ids``: id(tensor) -> its number in the snapshot.
     ``first_paths``: id(object) -> the first path of each object the walk
-    visited once, and of each list or dict (first_paths()); anywhere else
+    visited once, and of each retained container; anywhere else
     such an object is a reference to that path, so that aliases survive.
     ``module_names``: id(module) -> its first name in the model.
     ``device``: the model's device.
@@ -983,16 +955,6 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
     return enc(value, path)
 
 
-def first_paths(walk: Walk) -> Dict[int, tuple]:
-    """id -> first path, of every object ``walk`` walked into and of every
-    list or dict it saw (EncodeContext.first_paths)."""
-    out: Dict[int, tuple] = {}
-    for path, desc in walk.values.items():
-        if desc[0] == "o" or (desc[0] == "c" and desc[1] in MUTABLE_CONTAINERS):
-            out.setdefault(desc[2], path)
-    return out
-
-
 MUTABLE_CONTAINERS = (list, dict, OrderedDict, defaultdict)
 
 
@@ -1123,7 +1085,6 @@ class StorageEntry(
 
     nbytes: Count
     where: Literal["model", "cpu"]  # the model's device, or host memory
-    digest: Digest  # BLAKE3-256 of its bytes
 
 
 class TensorEntry(
@@ -1216,15 +1177,6 @@ def encode_manifest(manifest: Manifest) -> bytes:
     """``manifest`` as msgpack bytes. Raises SnapshotError for a value msgpack
     cannot hold (an int past 64 bits)."""
     try:
-        if isinstance(manifest, Manifest) and manifest.local:
-            # msgspec always writes defaults for array-like structs. Keep the
-            # four-field v1 layout unless an alias needs the fifth field.
-            wire = msgspec.structs.asdict(manifest)
-            wire["local"] = [
-                (e.dtype, e.shape, e.where, e.places) if e.same_as is None else e
-                for e in manifest.local
-            ]
-            return msgspec.msgpack.encode(wire)
         return msgspec.msgpack.encode(manifest)
     except (msgspec.EncodeError, OverflowError, TypeError) as e:
         raise SnapshotError("cannot encode the load-diff manifest", [str(e)]) from e

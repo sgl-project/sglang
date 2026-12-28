@@ -72,6 +72,18 @@ def _apply_changes(
         with _at(path):
             _place(modules, path, tensor, boundaries, is_global, protected)
 
+    _verify_install(modules=modules, placed=placed)
+
+
+def _verify_install(modules, placed):
+    # A later set/fill can replace an earlier binding, including a scratch alias.
+    for path, tensor in placed:
+        with _at(path):
+            if resolve_path(modules, path) is not tensor:
+                raise SnapshotError(
+                    "cannot install", [f"{path_str(path)}: tensor binding overwritten"]
+                )
+
 
 class _at:
     """Name the path when installing there fails on a missing holder."""

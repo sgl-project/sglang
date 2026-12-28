@@ -16,6 +16,7 @@ from .format import (
     ModuleLevel,
     SnapshotError,
     Structure,
+    _named_modules,
     decode_path,
     is_data_leaf,
     is_module_level_object,
@@ -59,8 +60,7 @@ def _dry_run(
             problems.append(f"storage {name}: not {entry.nbytes} bytes")
     if problems:
         raise SnapshotError("the storages are not the manifest's", problems)
-    _check_structure(model, m.structure)
-    modules = dict(model.named_modules(remove_duplicate=False))
+    modules = _check_structure(model, m.structure)
     paths = itertools.chain(
         (e.home for e in m.tensors),
         (place.path for place in m.places),
@@ -196,16 +196,18 @@ def _unreachable(
     return problems
 
 
-def _check_structure(model: nn.Module, want: Structure) -> None:
-    digest, modules, registrations = structure_digest(model)
+def _check_structure(model: nn.Module, want: Structure) -> Dict[str, nn.Module]:
+    modules = _named_modules(model)
+    digest, count, registrations = structure_digest(modules)
     if digest != want.digest:
         raise SnapshotError(
             "this reader built another model than the owner",
             [
-                f"{modules} module names and {registrations} registrations here, "
+                f"{count} module names and {registrations} registrations here, "
                 f"{want.modules} and {want.registrations} there"
             ],
         )
+    return modules
 
 
 def _check_storages(

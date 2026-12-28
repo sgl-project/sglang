@@ -32,6 +32,7 @@ from sglang.srt.weight_cache.schema import LoadSpec
 _HEADER = b"SGV\x05"
 _PARTS = ("Python state", "tensor layout", "storage bytes")
 _SIZE = 32
+_StorageRange = tuple[torch.device, int, int]
 
 
 class ValidationError(RuntimeError):
@@ -48,9 +49,33 @@ def check_format(*, attestation: bytes) -> None:
         raise ValidationError("Invalid snapshot attestation format or length")
 
 
+class Observation(msgspec.Struct, frozen=True):
+    digests: tuple[bytes, bytes, bytes]
+    # Process-local addresses never enter the wire format.
+    ranges: frozenset[_StorageRange]
+
+    @property
+    def attestation(self) -> bytes:
+        return _HEADER + b"".join(self.digests)
+
+    def check_storages(self, storages: dict[str, torch.Tensor]) -> None:
+        # Publication and write-back may only send distinct, hashed allocations.
+        # The model can also own additional ranges such as the expert map.
+        remaining = set(self.ranges)
+        for name, data in storages.items():
+            if not data.numel():
+                continue
+            key = (data.device, data.data_ptr(), data.nbytes)
+            if key not in remaining:
+                raise ValidationError(
+                    f"Storage {name} is not a distinct live weight allocation"
+                )
+            remaining.remove(key)
+
+
 def attest(*, model: nn.Module, spec: LoadSpec) -> bytes:
-    """Owner: freeze this rank's raw reference before publishing any bytes."""
-    return _HEADER + b"".join(_describe(model, spec, None))
+    """Return the raw reference without retaining process-local addresses."""
+    return observe(model=model, spec=spec).attestation
 
 
 def validate(
@@ -60,14 +85,15 @@ def validate(
     attestation: bytes,
     spec: LoadSpec,
 ) -> None:
-    """Reader: use fetched ranges only to check isolation of local scratch."""
+    """Reader: compare final state and require coverage of every fetched range."""
     check_format(attestation=attestation)
     expected = memoryview(attestation)[len(_HEADER) :]
-    actual = _describe(model, spec, storages)
+    actual = observe(model=model, spec=spec, reader=True)
+    actual.check_storages(storages)
     differences = [
         name
         for i, name in enumerate(_PARTS)
-        if actual[i] != expected[i * _SIZE : (i + 1) * _SIZE]
+        if actual.digests[i] != expected[i * _SIZE : (i + 1) * _SIZE]
     ]
     if differences:
         raise ValidationError("Snapshot mismatch in " + ", ".join(differences))
@@ -79,25 +105,29 @@ def _expert_map():
     return get_global_expert_location_metadata()
 
 
-def _describe(model, spec, fetched):
+def observe(*, model: nn.Module, spec: LoadSpec, reader: bool = False) -> Observation:
+    """Freeze the live model before export or after replay, independently of the plan."""
     try:
         walk = _Walk(model, spec.model_class)
         walk.visit(spec.role, "role")
         walk.visit(model, "model")
         if spec.role == "target":
             walk.visit(_expert_map(), "expert_map")
-        layout, contents = _tensor_digests(walk.tensors, fetched)
-        return walk.state.digest(), layout, contents
+        layout, contents, ranges = _tensor_digests(walk.tensors, reader=reader)
+        return Observation(digests=(walk.digest(), layout, contents), ranges=ranges)
     except ValidationError:
         raise
     except Exception as exc:
         raise ValidationError(f"Cannot fingerprint snapshot: {exc}") from exc
 
 
-def _local_fields(cls):
+def _local_fields(cls, path):
     names = set()
     for base in cls.__mro__:
-        fields = vars(base).get("_process_local_fields", ())
+        namespace = vars(base)
+        if namespace.get("__slots__"):
+            raise ValidationError(f"{path}: unsupported slots")
+        fields = namespace.get("_process_local_fields", ())
         if type(fields) not in (tuple, set, frozenset) or any(
             type(key) is not str for key in fields
         ):
@@ -130,23 +160,38 @@ class _Walk:
         )
         self.in_hf_config = False
         self.state = blake3.blake3()
+        self.encoder = msgspec.msgpack.Encoder()
+        self.pending = bytearray()
+        self.local_by_class = {}
         self.seen = {}
         self.tensors: list[_TensorView] = []
         self.local = set()
         self.root_config = vars(model).get("config")
 
     def emit(self, *record):
-        self.state.update(msgspec.msgpack.encode(record))
+        # Append complete records so batching leaves the attestation bytes unchanged.
+        self.encoder.encode_into(record, self.pending, -1)
+        if len(self.pending) >= 64 << 10:
+            self._flush()
+
+    def _flush(self):
+        self.state.update(self.pending)
+        self.pending.clear()
+
+    def digest(self):
+        self._flush()
+        return self.state.digest()
 
     def visit(self, obj, path, depth=0, *, scratch=False):
         if depth > 96:
             raise ValidationError(f"{path}: nesting too deep")
-        if self._value(obj, path, depth):
+        cls = type(obj)
+        handler = self.handlers.get(cls)
+        if handler is None and self._value(obj, path, depth):
             return
 
         # Assign an ordinal before descending, including for runtime handles.
         # Repeated references emit that ordinal instead of walking a cycle.
-        cls = type(obj)
         key = id(obj)
         if key in self.seen:
             # Each alias must independently permit discarding scratch bytes.
@@ -161,15 +206,11 @@ class _Walk:
 
         if scratch:
             self.local.add(key)
-        handler = self._resolve_handler(obj, path)
+        if handler is None:
+            handler = self._fallback_handler(obj, path)
         handler(self, obj, path, depth)
 
-    def _resolve_handler(self, obj, path):
-        # Exact matches only. A subclass can have state its base handler misses.
-        handler = self.handlers.get(type(obj))
-        if handler is not None:
-            return handler
-
+    def _fallback_handler(self, obj, path):
         # These families define a common field layout across concrete classes.
         if isinstance(obj, PretrainedConfig):
             return _Walk._hf_config
@@ -348,21 +389,18 @@ class _Walk:
             self.in_hf_config = previous
 
     def _fields(self, obj, path, depth, *, fields=None, uninitialized=None):
-        if any(vars(base).get("__slots__") for base in type(obj).__mro__):
-            raise ValidationError(f"{path}: unsupported slots")
+        cls = type(obj)
+        if cls not in self.local_by_class:
+            self.local_by_class[cls] = _local_fields(cls=cls, path=path)
+        local = self.local_by_class[cls]
+        is_module = isinstance(obj, nn.Module)
         if fields is None:
             fields = vars(obj)
-        local = _local_fields(type(obj))
         self.emit("fields", len(fields))
         # Forward code can iterate vars(self). Sorting would hide reordering.
         for name, value in fields.items():
             where = f"{path}.{name}"
-            if (
-                isinstance(obj, nn.Module)
-                and name.startswith("_")
-                and "hook" in name
-                and value
-            ):
+            if is_module and name.startswith("_") and "hook" in name and value:
                 raise ValidationError(f"{where}: active hooks are unsupported")
             self.emit("field", name)
             if name in local and value is not None:
@@ -435,11 +473,12 @@ _MODEL_HANDLERS = {"sglang.srt.models.qwen3.Qwen3ForCausalLM": _qwen3_handlers}
 
 
 def _tensor_digests(
-    tensors: list[_TensorView], fetched: dict[str, torch.Tensor] | None
-) -> tuple[bytes, bytes]:
+    tensors: list[_TensorView], *, reader: bool
+) -> tuple[bytes, bytes, frozenset[_StorageRange]]:
     """Hash every view's layout, but hash each non-scratch allocation only once."""
     layout = blake3.blake3()
     weights = []
+    scratch = defaultdict(list)
     for storage, views in _storage_groups(tensors).items():
         # The first tensor in graph order gives the group a stable ID.
         first = views[0]
@@ -452,14 +491,20 @@ def _tensor_digests(
         raw = torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage)
         if not first.scratch:
             weights.append(raw)
-        elif fetched is not None:
-            # Keep reporting the last alias for storage-wide scratch errors.
-            _check_reader_scratch(views[-1].path, raw, fetched)
+        elif reader and raw.numel():
+            scratch[raw.device].append((views[-1].path, raw))
+
+    for group in scratch.values():
+        counts = torch.stack([torch.count_nonzero(raw) for _, raw in group])
+        for (path, _), count in zip(group, counts.tolist(), strict=True):
+            if count:
+                raise ValidationError(f"{path}: reader scratch is not zero")
 
     contents = blake3.blake3()
     for digest in _hash_bytes(weights):
         contents.update(digest)
-    return layout.digest(), contents.digest()
+    ranges = frozenset((raw.device, raw.data_ptr(), raw.nbytes) for raw in weights)
+    return layout.digest(), contents.digest(), ranges
 
 
 def _checked_storage(view: _TensorView) -> torch.UntypedStorage:
@@ -549,24 +594,6 @@ def _encode_layout(
             tensor.is_inference(),
         )
     )
-
-
-def _check_reader_scratch(
-    path: str, raw: torch.Tensor, fetched: dict[str, torch.Tensor]
-) -> None:
-    """Reader scratch must be private and zeroed before its first use."""
-    if not raw.numel():
-        return
-    start = raw.data_ptr()
-    end = start + raw.nbytes
-    for data in fetched.values():
-        if data.device != raw.device or not data.numel():
-            continue
-        other_start = data.data_ptr()
-        if other_start < end and start < other_start + data.nbytes:
-            raise ValidationError(f"{path}: scratch overlaps fetched storage")
-    if torch.count_nonzero(raw).item():
-        raise ValidationError(f"{path}: reader scratch is not zero")
 
 
 def _hash_bytes(weights: list[torch.Tensor]) -> list[bytes]:

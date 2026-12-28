@@ -15,7 +15,6 @@ import torch
 from torch import nn
 
 from sglang.srt.weight_cache import load_diff
-from sglang.srt.weight_cache.load_diff import _verify_install
 from sglang.srt.weight_cache.load_diff.format import (
     REBUILDABLE_CLASSES,
     Local,
@@ -176,13 +175,6 @@ def _check_manifest(storages, manifest):
     )
 
 
-def installed_tensors(model, out):
-    """Install without the self-test, for a test that changes the model
-    before running it: the tensors by tensor id."""
-    tensors, _ = load_diff._install(model, out.manifest, copies_of(out.storages), CPU)
-    return tensors
-
-
 def snapshot(storages, payload):
     """What a publish makes of an export (schema only)."""
     return SnapshotManifest(
@@ -249,12 +241,11 @@ class TestProcessLocal(CustomTestCase):
         _, out = self.export()
         with torch.device("meta"):
             model = Scratch()
-        tensors = installed_tensors(model, out)
-        shared = model.weight.detach()  # a view of a sent storage
-        vars(model)["workspace"] = shared
-        model.alias[0] = shared
-        with self.assertRaises(SnapshotError):
-            _verify_install(model, out.manifest, tensors, CPU)
+        out.manifest.ops.append(["set", ["", [["a", "workspace"]]], ["tensor", 0]])
+        with self.assertRaisesRegex(
+            SnapshotError, "workspace: tensor binding overwritten"
+        ):
+            install(model, out.manifest, out.storages)
 
     def test_registered_scratch_is_refused(self):
         owner = Scratch()
@@ -508,36 +499,13 @@ class TestOwnerRefuses(CustomTestCase):
 
 
 class TestReaderRefuses(CustomTestCase):
-    def test_wrong_bytes(self):
+    def test_replay_cannot_overwrite_a_tensor_binding(self):
         _, out = export()
-        copies = copies_of(out.storages)
-        first = next(iter(copies.values()))
-        first.view(-1)[0] ^= 1
-        model = reader()
-        with self.assertRaisesRegex(SnapshotError, "not the one the owner exported"):
-            install(model, out.manifest, copies)
-
-    def test_storages_handed_back_in_the_wrong_order(self):
-        _, out = export()
-        copies = copies_of(out.storages)
-        same_size = {}
-        for sid, tensor in copies.items():
-            same_size.setdefault(tensor.numel(), []).append(sid)
-        a, b = next(sids for sids in same_size.values() if len(sids) >= 2)[:2]
-        copies[a], copies[b] = copies[b], copies[a]
-        model = reader()
-        with self.assertRaises(SnapshotError):
-            install(model, out.manifest, copies)
-
-    def test_a_view_installed_at_another_offset(self):
-        _, out = export()
-        model = reader()
-        tensors = installed_tensors(model, out)
-        model.attn.conv_weights = (
-            model.attn.conv.view(-1)[1:].view(1, 11)[:, :4].view(1, 4)
-        )
-        with self.assertRaises(SnapshotError):
-            _verify_install(model, out.manifest, tensors, CPU)
+        out.manifest.ops.append(["set", ["attn", [["a", "conv_weights"]]], None])
+        with self.assertRaisesRegex(
+            SnapshotError, "conv_weights: tensor binding overwritten"
+        ):
+            install(reader(), out.manifest, out.storages)
 
     def test_another_model(self):
         _, out = export()
@@ -600,9 +568,11 @@ class TestPreflight(CustomTestCase):
     def test_passes_and_leaves_the_skeleton_as_built(self):
         owner, out = export()
         model = reader()
-        built = structure_digest(model)
+        built = structure_digest(dict(model.named_modules(remove_duplicate=False)))
         self.preflight(model, out)
-        self.assertEqual(structure_digest(model), built)
+        self.assertEqual(
+            structure_digest(dict(model.named_modules(remove_duplicate=False))), built
+        )
         self.assertTrue(all(p.is_meta for p in model.parameters()))
         self.assertIsNone(model.attn.w_kc)
         self.assertFalse(model.experts.quant_method.flag)
@@ -863,20 +833,6 @@ class TestReaderGuards(CustomTestCase):
         with self.assertRaisesRegex(SnapshotError, "not a place to write"):
             self.install(out.manifest, out.storages)
         self.assertEqual(GLOBAL["opts"], {"inner": {"scale": 1}})
-
-    def test_the_self_test_sees_geometry_and_split_storages(self):
-        _, out = export()
-        for tamper in (
-            # the same tensor object, dtype, shape and offset, another stride
-            lambda w: w.set_(w.untyped_storage(), 0, (3, 4), (1, 3)),
-            # the same bytes, but no longer in the storage of the parameter
-            lambda w: w.set_(w.clone().untyped_storage(), 0, w.shape, w.stride()),
-        ):
-            model = reader()
-            tensors = installed_tensors(model, out)
-            tamper(model.attn.conv_weights)
-            with self.assertRaises(SnapshotError):
-                _verify_install(model, out.manifest, tensors, CPU)
 
     def test_ref_alias_cannot_bypass_hook_or_global_write_guards(self):
         _, out = export()

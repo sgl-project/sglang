@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Dict, List, Mapping, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Sequence, Set, Tuple
 
 import torch
 from torch import nn
@@ -13,7 +13,6 @@ from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
 
 from .checks import _check_storages, _check_structure, _dry_run
 from .format import (
-    Manifest,
     ModuleLevel,
     Registry,
     SnapshotError,
@@ -29,7 +28,6 @@ from .format import (
 )
 from .guards import _protected_ids
 from .replay import _apply_changes, _dict_pop, _dict_set, _exact_dict
-from .verify import _verify_install
 
 logger = logging.getLogger(__package__)
 
@@ -42,58 +40,29 @@ def install(
     spec: LoadSpec,
     dry_run: bool = False,
 ) -> nn.Module:
-    """Reader: attach ``storages`` to the meta-built ``skeleton`` and set the values
-    loading changed on the owner. Never post-processes.
+    """Replay a snapshot on the meta skeleton without post-processing.
 
-    A dry run (``check_install``) takes meta stand-ins for the storages, reads no
-    byte and leaves the skeleton and the process as they are. It checks what
-    can be known before any byte moves: the manifest decodes and is valid,
-    the storages are the manifest's by name and size, the reader built the
-    owner's structure, and every module the manifest writes to exists. It
-    does not replay the value operations: one that cannot be applied fails
-    in the real install, as do the storages' devices and the digests.
+    A dry run checks compatibility before fetch without changing the skeleton.
+    Real installation checks storage bindings. The caller must validate the
+    final model against the raw attestation before use or write-back.
 
-    ``storages`` must be exactly ``manifest.storages``: the same names, sizes
-    and devices. A registered tensor keeps the identity of the one the reader
-    built where it can (``torch.utils.swap_tensors``). The result is checked
-    against the owner's export (_verify_install: views, registrations, values,
-    BLAKE3 of every storage). Nothing is put back on failure: drop the
-    skeleton and keep the storages mapped until the process exits, since it,
-    or a cache it shares, may still refer to them."""
+    A failed replay can leave live views. Drop the skeleton but keep the
+    storages mapped until process exit.
+    """
     m = decode_manifest(manifest.load_diff)
     if dry_run:
         _dry_run(skeleton, m, manifest.storages, storages)
         return skeleton
     device = _check_storages(m, manifest.storages, storages)
-    tensors, swapped = _install(skeleton, m, storages, device)
-    stats = _verify_install(skeleton, m, tensors, device)
-    stats.update(
-        tensors=len(tensors), swapped=swapped, ops=len(m.ops), local=len(m.local)
-    )
-    logger.info("load-diff: installed %s", stats)
-    return skeleton
-
-
-def _install(
-    model: nn.Module,
-    m: Manifest,
-    given: Mapping[str, torch.Tensor],
-    device: torch.device,
-) -> Tuple[List[torch.Tensor], int]:
-    """Install ``m`` in ``model``: the tensors (views of the storages), the
-    registries, the modules loading removed, then the places and operations.
-    Returns the tensors by tensor id, and how many kept the identity of the
-    tensor the reader built."""
-    _check_structure(model, m.structure)
-    modules = dict(model.named_modules(remove_duplicate=False))
+    modules = _check_structure(skeleton, m.structure)
     module_level = ModuleLevel()
     module_ids = {id(mod) for mod in modules.values()}
 
     def is_global(value: Any) -> bool:
         return is_module_level_object(value, module_level, module_ids)
 
-    storages = [
-        given[str(sid)]
+    backing = [
+        storages[str(sid)]
         if e.nbytes
         else torch.empty(
             0, dtype=torch.uint8, device=device if e.where == "model" else "cpu"
@@ -101,7 +70,7 @@ def _install(
         for sid, e in enumerate(m.storages)
     ]
     tensors, swapped = _build_tensors(
-        modules, m.tensors, storages, module_level, is_global
+        modules, m.tensors, backing, module_level, is_global
     )
     _set_registries(modules, m.registered, tensors)
     for name in m.removed_modules:
@@ -110,7 +79,14 @@ def _install(
             _dict_pop(modules[parent]._modules, leaf)
     protected = _protected_ids(modules)
     _apply_changes(modules, m, tensors, device, is_global, protected)
-    return tensors, swapped
+    logger.info(
+        "load-diff: installed tensors=%d swapped=%d ops=%d local=%d",
+        len(tensors),
+        swapped,
+        len(m.ops),
+        len(m.local),
+    )
+    return skeleton
 
 
 def _build_tensors(
@@ -124,9 +100,8 @@ def _build_tensors(
     used: Set[int] = set()
     swapped, not_swapped = 0, []
     for e in entries:
-        view = make_view(
-            storages[e.sid].untyped_storage(), e.offset, e.dtype, e.shape, e.stride
-        )
+        storage = storages[e.sid].untyped_storage()
+        view = make_view(storage, e.offset, e.dtype, e.shape, e.stride)
         home = decode_path(e.home)
         try:
             built = resolve_path(modules, home)
@@ -148,6 +123,11 @@ def _build_tensors(
             else:
                 vars_of(tensor).update(vars_of(built))
                 not_swapped.append(path_str(home))
+        # Byte equality alone cannot prove that tensor swaps preserved the mapping.
+        if tensor.untyped_storage() is not storage:
+            raise SnapshotError(
+                "cannot install", [f"{path_str(home)}: wrong backing storage"]
+            )
         tensors.append(tensor)
     if not_swapped:
         # Whatever still refers to the tensor built there keeps a meta

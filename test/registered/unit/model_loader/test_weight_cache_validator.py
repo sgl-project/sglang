@@ -9,6 +9,7 @@ from collections import OrderedDict
 from pathlib import Path
 from unittest import mock
 
+import blake3
 import msgspec
 import torch
 from torch import nn
@@ -17,7 +18,6 @@ from sglang.srt.weight_cache import load_diff, validator
 from sglang.srt.weight_cache.load_diff.format import (
     decode_manifest,
     encode_manifest,
-    storage_digests,
 )
 from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -53,16 +53,17 @@ def _owner(folder):
 
 
 def _export(model, constructed):
-    attestation = validator.attest(model=model, spec=SPEC)
+    reference = validator.observe(model=model, spec=SPEC)
     storages, payload = load_diff.export(
         model=model, constructed=constructed, spec=SPEC
     )
+    reference.check_storages(storages)
     manifest = SnapshotManifest(
         version="test",
         spec_digest="test",
         source={},
         load_diff=payload,
-        attestation=attestation,
+        attestation=reference.attestation,
         storages={
             name: StorageMeta(nbytes=data.numel(), device="cpu")
             for name, data in storages.items()
@@ -76,6 +77,7 @@ class TestValidatorRoundtrip(CustomTestCase):
         def build():
             m = nn.Module()
             m.register_buffer("table", torch.ones(4))
+            m.register_buffer("second", torch.zeros(4))
             m.window = m.table[:2]
             m.scale = 1
             return m
@@ -87,7 +89,13 @@ class TestValidatorRoundtrip(CustomTestCase):
 
         # Change replay alone. Each bad plan must pass load_diff's own checks
         # before we ask the independent validator about the original raw load.
-        for fault in (None, "Python state", "tensor layout", "storage bytes"):
+        for fault in (
+            None,
+            "Python state",
+            "tensor layout",
+            "storage bytes",
+            "swapped",
+        ):
             with self.subTest(fault=fault):
                 plan = decode_manifest(original.load_diff)
                 storages = {name: t.clone() for name, t in data.items()}
@@ -102,9 +110,8 @@ class TestValidatorRoundtrip(CustomTestCase):
                     )
                 elif fault == "storage bytes":
                     storages["0"][0] ^= 1
-                    plan.storages[0] = msgspec.structs.replace(
-                        plan.storages[0], digest=storage_digests([storages["0"]])[0]
-                    )
+                elif fault == "swapped":
+                    storages["0"], storages["1"] = storages["1"], storages["0"]
                 manifest = msgspec.structs.replace(
                     original, load_diff=encode_manifest(plan)
                 )
@@ -123,8 +130,9 @@ class TestValidatorRoundtrip(CustomTestCase):
                 if fault is None:
                     validator.validate(**kwargs)
                 else:
+                    expected = "storage bytes" if fault == "swapped" else fault
                     with self.assertRaisesRegex(
-                        validator.ValidationError, f"^Snapshot mismatch in {fault}$"
+                        validator.ValidationError, f"^Snapshot mismatch in {expected}$"
                     ):
                         validator.validate(**kwargs)
 
@@ -192,6 +200,27 @@ class TestFinalState(CustomTestCase):
         validator.validate(
             model=reader, spec=SPEC, storages=storages or {}, attestation=attestation
         )
+
+    def test_cpu_digest_is_blake3_of_the_bytes(self):
+        data = torch.arange(100, dtype=torch.uint8)
+        empty = torch.empty(0, dtype=torch.uint8)
+        self.assertEqual(
+            validator._hash_bytes([data, empty]),
+            [blake3.blake3(bytes(range(100))).digest(), blake3.blake3(b"").digest()],
+        )
+
+    def test_write_back_requires_distinct_live_weight_ranges(self):
+        model = nn.Module()
+        model.weight = torch.ones(4, dtype=torch.uint8)
+        self.check(model, model, storages={"0": model.weight})
+        for extra in (model.weight, model.weight.clone(), model.weight[1:]):
+            with (
+                self.subTest(extra=extra),
+                self.assertRaisesRegex(
+                    validator.ValidationError, "distinct live weight"
+                ),
+            ):
+                self.check(model, model, storages={"0": model.weight, "1": extra})
 
     def test_format_and_length(self):
         data = validator.attest(model=nn.Module(), spec=SPEC)
@@ -327,7 +356,7 @@ class TestFinalState(CustomTestCase):
         owner = _Scratch(torch.ones(4))
         reader = _Scratch(torch.zeros(4))
         self.check(owner, reader)
-        with self.assertRaisesRegex(validator.ValidationError, "overlaps fetched"):
+        with self.assertRaisesRegex(validator.ValidationError, "distinct live weight"):
             self.check(
                 owner, reader, storages={"a": reader.workspace.view(torch.uint8)}
             )
