@@ -62,7 +62,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     prepare_request,
     save_outputs,
 )
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     start_request_watchdog,
 )
 from sglang.multimodal_gen.runtime.observability.logging import (

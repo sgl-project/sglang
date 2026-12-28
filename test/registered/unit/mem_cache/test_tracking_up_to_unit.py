@@ -4,7 +4,11 @@ import pytest
 import torch
 
 from sglang.srt.managers.req import ReqKvInfo
-from sglang.srt.mem_cache.kv.advance import advance_tracking, tracking_up_to
+from sglang.srt.mem_cache.kv.advance import (
+    TrackingAdvance,
+    advance_tracking,
+    tracking_up_to,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -46,6 +50,7 @@ def _cut(table, kv, up_to):
         (256, 128, 255, (128, 0, 1, None)),
         (256, 128, 100, (None, 1, 0, None)),
         (256, None, 255, (None, 1, 0, None)),
+        (None, 128, 255, (128, 0, 1, None)),
         (None, None, 255, (None, 1, 0, None)),
     ],
 )
@@ -55,9 +60,23 @@ def test_a_cut_record_keeps_its_latest_checkpoint_up_to_the_cut(
     assert _cut(_table(slots=2), _kv(last, prev), up_to) == kept
 
 
+def test_prefill_overwriting_the_previous_slot_prevents_a_stale_restore():
+    """A cut before the new checkpoint cannot recover the depth it overwrote."""
+    kv = _kv(256, 128)
+    advance_tracking(
+        None,
+        SimpleNamespace(kv=kv),
+        TrackingAdvance(boundary=384, last_position=0, next_position=1),
+    )
+    assert kv.mamba_prev_track_seqlen is None
+    assert _cut(_table(slots=2), kv, 255)[0] is None
+
+
 def test_a_cut_record_takes_no_checkpoint_from_a_slot_that_holds_none():
     kv = _kv(256, 128, empty=(True, False))
     assert _cut(_table(slots=2), kv, 255)[0] is None
+    kv = _kv(256, 128, empty=(False, True))
+    assert _cut(_table(slots=2), kv, 256)[0] == 128
     kv = _kv(256, 128, last_idx=0)
     assert _cut(_table(slots=1), kv, 255)[0] is None
 

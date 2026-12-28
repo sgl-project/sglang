@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket
+from fastapi import APIRouter, FastAPI, WebSocket
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -96,6 +96,29 @@ class TestDecideRequestAuth(CustomTestCase):
     def test_metrics_path_always_allowed(self):
         decision = _decide(method="GET", path="/metrics", api_key="secret")
         self.assertTrue(decision.allowed)
+
+    def test_liveness_and_metrics_subpaths_always_allowed(self):
+        for path in ("/liveness", "/metrics/", "/metrics/x"):
+            decision = _decide(method="GET", path=path, api_key="secret")
+            self.assertTrue(decision.allowed, path)
+
+    def test_paths_that_only_start_like_a_probe_are_checked(self):
+        # The allowlist is exact: a root path such as /healthz-svc must not
+        # open the admin routes served under it.
+        for path in (
+            "/healthz",
+            "/health/x",
+            "/healthz-svc/update_weights_from_disk",
+            "/liveness_x",
+            "/readyz",
+            "/metricsx",
+        ):
+            decision = _decide(
+                path=path,
+                admin_api_key="admin-secret",
+                auth_level=AuthLevel.ADMIN_FORCE,
+            )
+            self.assertFalse(decision.allowed, path)
 
     # ==================== NORMAL Auth Level ====================
 
@@ -271,7 +294,25 @@ def build_auth_decisions_fixture() -> dict:
     # Probes and preflights skip the check at any level.
     requests += [
         ("GET", path, AuthLevel.ADMIN_FORCE)
-        for path in ["/health", "/health_generate", "/metrics", "/metrics/x", "/ready"]
+        for path in [
+            "/health",
+            "/health_generate",
+            "/liveness",
+            "/metrics",
+            "/metrics/x",
+            "/ready",
+        ]
+    ]
+    # A path that only starts like a probe is checked at its level.
+    requests += [
+        ("POST", path, AuthLevel.ADMIN_FORCE)
+        for path in [
+            "/healthz",
+            "/healthz-svc/update_weights_from_disk",
+            "/liveness_x",
+            "/metricsx",
+            "/readyz",
+        ]
     ]
     requests.append(("OPTIONS", "/generate", AuthLevel.ADMIN_FORCE))
     cases = []
@@ -398,6 +439,59 @@ class TestApiKeyMiddleware(CustomTestCase):
 
     def test_undeclared_routes_lists_the_extra_route(self):
         self.assertEqual(undeclared_routes(self.app), ["/undeclared"])
+
+
+class TestApiKeyMiddlewareUnderRootPath(CustomTestCase):
+    """`--fastapi-root-path`: uvicorn puts the root path in front of every
+    request path, so the raw path starts with it and the route path does not."""
+
+    ROOT = "/healthz-svc"
+
+    def setUp(self):
+        app = FastAPI()
+
+        @app.get("/health")
+        async def health():
+            return {}
+
+        @app.post("/generate")
+        async def normal():
+            return {}
+
+        @app.post("/update_weights_from_disk")
+        async def force():
+            return {}
+
+        router = APIRouter()
+
+        @router.post("/set_lora")
+        async def included_force():
+            return {}
+
+        app.include_router(router, prefix="/v1")
+        add_api_key_middleware(app, get_keys=lambda: ("user", "admin"))
+        self.app = app
+        self.client = TestClient(app, root_path=self.ROOT)
+
+    def post(self, path, key=None):
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        return self.client.post(self.ROOT + path, headers=headers).status_code
+
+    def test_a_health_like_root_path_does_not_skip_the_keys(self):
+        self.assertEqual(self.post("/generate"), 401)
+        self.assertEqual(self.post("/generate", "user"), 200)
+        self.assertEqual(self.post("/update_weights_from_disk"), 401)
+        self.assertEqual(self.post("/update_weights_from_disk", "user"), 401)
+        self.assertEqual(self.post("/update_weights_from_disk", "admin"), 200)
+
+    def test_probes_skip_the_keys_under_a_root_path(self):
+        for root in (self.ROOT, "/api"):
+            client = TestClient(self.app, root_path=root)
+            self.assertEqual(client.get(root + "/health").status_code, 200, root)
+
+    def test_an_included_route_keeps_its_level_under_a_root_path(self):
+        self.assertEqual(self.post("/v1/set_lora", "user"), 401)
+        self.assertEqual(self.post("/v1/set_lora", "admin"), 200)
 
 
 class TestAdminAuthHeaders(CustomTestCase):

@@ -170,6 +170,7 @@ class Step3p5MoEMLP(nn.Module):
             config.moe_num_experts,
             bias=False,
             quant_config=None,
+            params_dtype=torch.float32 if self.need_fp32_gate else None,
             prefix=add_prefix("gate", prefix),
         )
 
@@ -492,6 +493,7 @@ class Step3p5DecoderLayer(nn.Module):
                     or get_moe_a2a_backend().is_ascend_fuseep()
                     or get_moe_a2a_backend().is_flashinfer()
                     or get_moe_a2a_backend().is_flashinfer_megamoe()
+                    or get_moe_a2a_backend().is_mscclpp()
                     or should_use_flashinfer_cutlass_moe_fp4_allgather()
                     else {}
                 ),

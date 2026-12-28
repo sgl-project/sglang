@@ -56,6 +56,10 @@ if _is_npu:
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
     from sglang.kernels.ops.attention.flash_attention_v3 import _is_fa3_supported
+    from sglang.kernels.ops.attention.vision_rope import (
+        apply_fused_qk_neox_rope,
+        can_use_fused_qk_neox_rope,
+    )
 
     # Resolved on first call: CUDA builds without FlashInfer must still import
     # this module.
@@ -212,6 +216,12 @@ class VisionAttentionMetadata:
         )
 
 
+def _max_seqlen_from_cpu_cu_seqlens(cu_seqlens: torch.Tensor) -> int:
+    if cu_seqlens.numel() <= 1:
+        return 0
+    return int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+
+
 def prepare_vision_attention_metadata(
     cu_seqlens: torch.Tensor,
     device: torch.device,
@@ -224,6 +234,9 @@ def prepare_vision_attention_metadata(
 ) -> VisionAttentionMetadata:
     # Compute all attention metadata once before the encoder layer loop.
 
+    # derive max_seqlen before host->device transfer to avoid a GPU-CPU sync
+    if max_seqlen is None and cu_seqlens.device.type == "cpu":
+        max_seqlen = _max_seqlen_from_cpu_cu_seqlens(cu_seqlens)
     cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32, non_blocking=True)
     seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
     if max_seqlen is None:
@@ -246,6 +259,8 @@ def prepare_flashinfer_cudnn_vision_attention_metadata(
     elem_per_token: int,
     max_seqlen: Optional[int] = None,
 ) -> VisionAttentionMetadata:
+    if max_seqlen is None and cu_seqlens.device.type == "cpu":
+        max_seqlen = _max_seqlen_from_cpu_cu_seqlens(cu_seqlens)
     cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32, non_blocking=True)
     seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
     batch_size = int(seq_lens.numel())
@@ -1380,8 +1395,8 @@ class VisionAMXAttention(nn.Module):
             cu_seqlens_k=cu_seqlens,
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
+            softmax_scale=softmax_scale,
             causal=False,
-            sm_scale=softmax_scale,
         )
 
         return output
@@ -1405,6 +1420,7 @@ class VisionIntelXPUAttention(nn.Module):
         bsz: int,
         seq_len: int,
         softmax_scale: Optional[float] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
         r"""
@@ -1416,10 +1432,15 @@ class VisionIntelXPUAttention(nn.Module):
         window_size = kwargs.get("window_size", (-1, -1))
         s_aux = kwargs.get("s_aux", None)
 
-        cu_seqlens_source = cu_seqlens
-        cu_seqlens = resolve_seqlens(cu_seqlens_source, bsz, seq_len, device=q.device)
-        cu_seqlens = cu_seqlens.to(dtype=torch.int32).to(q.device)
-        max_seqlen = resolve_max_seqlen(cu_seqlens_source, cu_seqlens)
+        if forward_metadata is not None:
+            cu_seqlens = forward_metadata.cu_seqlens
+            max_seqlen = forward_metadata.max_seqlen
+        else:
+            cu_seqlens = resolve_seqlens(cu_seqlens, bsz, seq_len, device=q.device)
+            cu_seqlens = cu_seqlens.to(dtype=torch.int32).to(q.device)
+            max_seqlen = resolve_precomputed_max_seqlen(
+                cu_seqlens, kwargs.get("max_seqlen")
+            )
 
         fa_kwargs = dict(
             cu_seqlens_q=cu_seqlens,
@@ -1496,6 +1517,30 @@ def _rotate_in_float(
     # rotate_half's halves as one view op instead of two slices (head sizes are even)
     first, second = x_float.chunk(2, dim=-1)
     return ((x_float * cos) + (torch.cat((-second, first), dim=-1) * sin)).to(x.dtype)
+
+
+def apply_rotary_pos_emb_vision(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    use_eager: bool = False,
+    allow_fused: bool = True,
+    eager_fn: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        Tuple[torch.Tensor, torch.Tensor],
+    ] = _apply_rotary_pos_emb_eager,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """apply NeoX vision RoPE via fused Triton on CUDA, else preserve fallback path"""
+    if allow_fused and _is_cuda and can_use_fused_qk_neox_rope(q, k, cos, sin):
+        return apply_fused_qk_neox_rope(q, k, cos, sin)
+    if cos.size(-1) * 2 == q.size(-1):
+        cos = torch.cat([cos, cos], dim=-1)
+        sin = torch.cat([sin, sin], dim=-1)
+    if use_eager:
+        return eager_fn(q, k, cos, sin)
+    return apply_rotary_pos_emb(q, k, cos, sin)
 
 
 def _default_backend(
@@ -2098,22 +2143,17 @@ class VisionAttention(nn.Module):
             q = q.view(-1, head, self.head_size)
             k = k.view(-1, kv_head, self.head_size)
 
-            if cos.size(-1) * 2 == self.head_size:
-                cos = torch.cat([cos, cos], dim=-1)
-                sin = torch.cat([sin, sin], dim=-1)
-
-            # `apply_rotary_pos_emb` is torch.compile-decorated. Its first
-            # specialization may otherwise be compiled while a ViT CUDA graph
-            # is being captured, which makes Inductor attempt an illegal
-            # CPU-to-CUDA copy. The eager version is captured as part of the
-            # graph, so its pointwise work is still replayed without launch
-            # overhead.
-            rotary_fn = (
-                apply_rotary_pos_emb_native_eager
-                if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-                else apply_rotary_pos_emb
+            # fused Triton handles CUDA graph capture without Inductor CPU->CUDA
+            # copies; non-CUDA/unsupported inputs keep the eager or compiled fallback
+            q, k = apply_rotary_pos_emb_vision(
+                q,
+                k,
+                cos,
+                sin,
+                use_eager=self.eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get(),
+                allow_fused=not self._rl_on_policy_target and not self.eager_rotary,
+                eager_fn=apply_rotary_pos_emb_native_eager,
             )
-            q, k = rotary_fn(q, k, cos, sin)
             q = q.view(original_q_shape)
             k = k.view(original_k_shape)
 
@@ -2241,16 +2281,14 @@ class VisionAttention(nn.Module):
         else:
             cos, sin = rotary_pos_emb_cos, rotary_pos_emb_sin
         if cos is not None and sin is not None:
-            if cos.size(-1) * 2 == self.head_size:
-                cos = torch.cat([cos, cos], dim=-1)
-                sin = torch.cat([sin, sin], dim=-1)
-            # see forward for why ViT CUDA graphs take the eager rotary
-            rotary_fn = (
-                _apply_rotary_pos_emb_eager
-                if self._rotary_eager
-                else apply_rotary_pos_emb
+            q, k = apply_rotary_pos_emb_vision(
+                q,
+                k,
+                cos,
+                sin,
+                use_eager=self._rotary_eager,
+                allow_fused=not self.eager_rotary,
             )
-            q, k = rotary_fn(q, k, cos, sin)
 
         if self._caller_owned_backend:
             output = self.qkv_backend.forward(

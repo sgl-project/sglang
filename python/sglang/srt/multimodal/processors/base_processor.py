@@ -7,9 +7,10 @@ import os
 import re
 import threading
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from typing import (
     Any,
+    AsyncIterator,
     Dict,
     Iterator,
     List,
@@ -29,6 +30,10 @@ from sglang.srt.multimodal.cache import (
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.cache.identity import (
+    next_uncached_identity,
+    should_skip_mm_content_hash,
+)
 from sglang.srt.multimodal.cache.prefix_identity import (
     supports_causal_media_architectures,
 )
@@ -47,6 +52,8 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.multimodal_processor_mixin import (
     MultimodalProcessorMixin,
     _tokenizer_of,
+    _TokenizerGpuRequestGate,
+    build_gpu_mm_request_gate,
 )
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
@@ -60,8 +67,8 @@ from sglang.srt.multimodal.serving_preprocessing import (
 )
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
-    move_feature_to_cpu,
 )
+from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
@@ -281,6 +288,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Models opt in by assigning a non-zero default. A user-provided server
     # argument overrides this value; zero disables storage and cache-key work.
     auto_mm_preprocess_cache_size_mb = 0
+    # Set by processors whose requests go through the preprocess cache; others
+    # get no cache, whatever its size argument says.
+    uses_preprocess_cache = False
+    mm_preprocess_cache: Optional[MultimodalPreprocessCache] = None
+    processor_fingerprint: Optional[str] = None
     # Artifact-based processors may keep their prompt/M-RoPE fast path even
     # when artifact retention is disabled.
     uses_media_artifacts_without_cache = False
@@ -350,11 +362,21 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if requested_cache_mb is None
             else requested_cache_mb
         )
+        if not self.uses_preprocess_cache:
+            if requested_cache_mb:
+                logger.warning(
+                    "%s does not use the multimodal preprocess cache; "
+                    "--mm-preprocess-cache-size-mb=%d is ignored.",
+                    type(self).__name__,
+                    requested_cache_mb,
+                )
+            total_cache_mb = 0
         tokenizer_worker_num = max(int(get_serving().tokenizer_worker_num), 1)
         worker_cache_bytes = total_cache_mb * 1024 * 1024 // tokenizer_worker_num
         self.mm_preprocess_cache = MultimodalPreprocessCache(
             max_size_bytes=worker_cache_bytes,
             max_entries=8192,
+            admission=get_mm().mm_preprocess_cache_admission,
         )
         self.trust_mm_content_hashes = bool(get_mm().trust_mm_content_hashes)
         # Compute lazily once for both preprocess and encoder-cache identities.
@@ -367,11 +389,12 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         if self.mm_preprocess_cache.enabled:
             logger.info(
                 "Multimodal preprocess cache enabled for %s: %d MiB total "
-                "(%d MiB per tokenizer worker), at most 8192 entries; "
-                "caller content hashes are %s.",
+                "(%d MiB per tokenizer worker), at most 8192 entries, "
+                "admission %r; caller content hashes are %s.",
                 type(self).__name__,
                 total_cache_mb,
                 worker_cache_bytes // (1024 * 1024),
+                self.mm_preprocess_cache.admission,
                 "trusted" if self.trust_mm_content_hashes else "verified",
             )
         self.hash_executor = MultimodalHashExecutor()
@@ -478,10 +501,44 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
     def shutdown(self) -> None:
         """Drop cached artifacts and stop every processor-side executor."""
+        gate = self.__dict__.get("_gpu_mm_request_gate")
+        if gate is not None:
+            gate.shutdown()
         self.clear_preprocess_cache()
         self.hash_executor.shutdown()
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
+
+    def _get_gpu_mm_request_gate(self) -> Optional[_TokenizerGpuRequestGate]:
+        if "_gpu_mm_request_gate" in self.__dict__:
+            return self.__dict__["_gpu_mm_request_gate"]
+        if (
+            not is_cuda_alike()
+            or "_processor" not in self.__dict__
+            or "_feature_transport" not in self.__dict__
+        ):
+            self.__dict__["_gpu_mm_request_gate"] = None
+            return None
+        server_args = getattr(self, "server_args", None)
+        base_gpu_id = getattr(server_args, "base_gpu_id", 0) or 0
+        gate = build_gpu_mm_request_gate(
+            keep_mm_features_on_device=self.keep_mm_features_on_device,
+            worker_num=int(getattr(self, "mm_processor_worker_num", 1)),
+            device_id=base_gpu_id,
+        )
+        self.__dict__["_gpu_mm_request_gate"] = gate
+        return gate
+
+    @asynccontextmanager
+    async def gpu_mm_request_slot(
+        self, *, enable_idle_trim: bool = True
+    ) -> AsyncIterator[None]:
+        gate = self._get_gpu_mm_request_gate()
+        if gate is None:
+            yield
+            return
+        async with gate.slot(enable_idle_trim=enable_idle_trim):
+            yield
 
     def _worker_task_setup(self):
         if not is_cuda_alike():
@@ -1461,7 +1518,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         does not implement it (e.g. Kimi) override this method.
 
         """
-        return resolve_hf_image_token_counts(self._processor, images)
+        return resolve_hf_image_token_counts(self._processor, images, self.image_config)
 
     @staticmethod
     def _expand_input_ids(
@@ -1725,6 +1782,24 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             item.modality in self.causal_media_prefix_modalities
             for item in output.mm_items
         )
+        preprocess_cache_enabled = (
+            self.mm_preprocess_cache.enabled
+            if self.mm_preprocess_cache is not None
+            else None
+        )
+        if should_skip_mm_content_hash(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        ):
+            # assign unique ids on the frontend so all TP/PP ranks share identical pad values
+            if self.processor_fingerprint is None:
+                self.processor_fingerprint = build_processor_fingerprint(
+                    self, self.hf_config
+                )
+            for item in output.mm_items:
+                if item.identity is None:
+                    if item.processor_fingerprint is None:
+                        item.processor_fingerprint = self.processor_fingerprint
+                    item.set_identity(next_uncached_identity())
         if (
             self._bind_cache_namespaces(output.mm_items)
             and output.padded_input_ids is not None

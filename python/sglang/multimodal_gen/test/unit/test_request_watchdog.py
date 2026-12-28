@@ -23,8 +23,8 @@ from sglang.multimodal_gen.runtime.entrypoints import http_server
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     AsyncSchedulerClient,
 )
-from sglang.multimodal_gen.runtime.managers import request_watchdog
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components import request_watchdog
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     ExecutionReporter,
     RequestWatchdog,
     parse_request_time_limits,
@@ -204,7 +204,7 @@ def test_queued_time_does_not_count() -> None:
 _DUMPER = """
 import sys, time
 from types import SimpleNamespace
-from sglang.multimodal_gen.runtime.managers.request_watchdog import install_stack_dump_handler
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import install_stack_dump_handler
 
 def stuck_in_step():
     print("ready", flush=True)
