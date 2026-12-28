@@ -1197,8 +1197,9 @@ class Glm5NextDecoderLayer(nn.Module):
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         mhc = None
+        self._mhc_state = None
         if self.config.mhc:
-            mhc = MHCState(
+            mhc = self._mhc_state = MHCState(
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
                 hc_ffn_pre=self.hc_ffn_pre,
@@ -1209,7 +1210,8 @@ class Glm5NextDecoderLayer(nn.Module):
                     else None
                 ),
                 is_last_layer=terminal,
-            ).residual_ops()
+            )
+            mhc = mhc.residual_ops()
         attn, ffn = self.stage_facts(
             config,
             layer_id,
@@ -1599,6 +1601,14 @@ class Glm5NextModel(nn.Module):
                 self.layers[i].next_full_attention_layer_id = full_layer_id
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            # SGLANG_OPT_MHC_TERMINAL_FUSED_NORM: the terminal layer's FFN update may fuse
+            # post + contract + this norm.
+            from sglang.srt.layers.layer_boundary.residual import mhc_terminal_fused
+
+            if mhc_terminal_fused.ENABLED and self.end_layer > self.start_layer:
+                last_mhc = getattr(self.layers[self.end_layer - 1], "_mhc_state", None)
+                if last_mhc is not None and last_mhc.is_last_layer:
+                    last_mhc.terminal_final_norm = self.norm
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 

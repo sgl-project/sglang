@@ -5,6 +5,7 @@ from sglang.kernels.registry import register_op
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 register_op("embeddings.vocab_parallel_embedding", KernelBackend.TRITON)
+register_op("embeddings.small_embedding_gather", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("embeddings.engram_gather", KernelBackend.TRITON)
 register_op(
     "embeddings.engram_gather_host_int8",
