@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     is_request_cancel_enabled,
     raise_if_cancelled,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.dedup import StageDedupMixin
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
@@ -41,7 +42,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES, media_budget
 
 logger = init_logger(__name__)
@@ -424,7 +424,13 @@ class PipelineStage(StageDedupMixin, ABC):
         metrics = batch.metrics
         if metrics is not None and self.role_affinity == RoleType.DENOISER:
             metrics.denoising_stages.add(stage_name)
+        warmup_metrics = metrics if batch.is_warmup else None
+        previous_active_stage = (
+            warmup_metrics.active_stage_name if warmup_metrics is not None else None
+        )
         self._current_batch_is_warmup = batch.is_warmup
+        if warmup_metrics is not None:
+            warmup_metrics.active_stage_name = stage_name
         try:
             with StageProfiler(
                 stage_name,
@@ -443,6 +449,8 @@ class PipelineStage(StageDedupMixin, ABC):
                     result = self.forward(batch, server_args)
                     batch.media_bytes_remaining = budget.remaining
         finally:
+            if warmup_metrics is not None:
+                warmup_metrics.active_stage_name = previous_active_stage
             self._current_batch_is_warmup = previous_batch_is_warmup
             self._current_use_nvtx = False
 

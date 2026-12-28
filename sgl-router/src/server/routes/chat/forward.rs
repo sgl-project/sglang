@@ -8,9 +8,9 @@ use super::pd_metadata::PrefillMetadata;
 use super::preparation::{
     append_fields, generate_room_id, generate_room_id_for_rank, BootstrapFields, PreparedRequest,
 };
-use crate::config::DpRankPolicy;
+use crate::config::{DpRankPolicy, PolicyKind};
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
+use crate::policies::dp_rank::{expected_rank_tokens, filter_prefix_depths, select_dp_rank};
 use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::{ClosedConnection, Proxy};
@@ -35,7 +35,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 // Expose the selected decode worker to both PD workers and the client.
@@ -45,8 +45,9 @@ const X_DATA_PARALLEL_RANK: HeaderName = HeaderName::from_static("x-data-paralle
 type LoadGuards = (LoadGuard, RouterInflightLoadGuard, Option<DpRankGuard>);
 
 /// A plain worker, or a prefill worker paired with a decode worker for PD.
-#[derive(Clone)]
 pub(super) struct SelectedWorkers {
+    pub(super) cold_prefill_dp_rank: Option<usize>,
+    pub(super) cold_reservation: Option<crate::policies_reorg::cache_aware::ColdReservation>,
     pub(super) prefill: Arc<Worker>,
     pub(super) decode: Option<Arc<Worker>>,
     pub(super) track_dispatch_timestamps: bool,
@@ -187,11 +188,18 @@ async fn dispatch<T: Transport>(
     } else {
         ClosedConnection::Redispatch
     };
+    let resend = SelectedWorkers {
+        cold_prefill_dp_rank: workers.cold_prefill_dp_rank,
+        cold_reservation: None,
+        prefill: Arc::clone(&workers.prefill),
+        decode: workers.decode.clone(),
+        track_dispatch_timestamps: workers.track_dispatch_timestamps,
+    };
     let first = dispatch_once(
         transport.clone(),
         ctx,
         request,
-        workers.clone(),
+        workers,
         headers.clone(),
         request_started_at,
         duration,
@@ -206,7 +214,7 @@ async fn dispatch<T: Transport>(
         transport,
         ctx,
         request,
-        workers,
+        resend,
         headers,
         request_started_at,
         duration,
@@ -229,6 +237,8 @@ async fn dispatch_once<T: Transport>(
     pd_closed: ClosedConnection,
 ) -> Result<Dispatched<T::Response>, ApiError> {
     let SelectedWorkers {
+        cold_prefill_dp_rank,
+        cold_reservation,
         prefill,
         decode,
         track_dispatch_timestamps,
@@ -247,14 +257,19 @@ async fn dispatch_once<T: Transport>(
     // for each item on a different prefill rank; one pinned rank would break that.
     let unpin_prefill = dp_aware && decode.is_some() && request.fans_out;
     let prefill_rank = (dp_aware && !unpin_prefill)
-        .then(|| prompt_dp_rank(ctx, request, &headers, &prefill))
+        .then(|| prompt_dp_rank(ctx, request, &headers, &prefill, cold_prefill_dp_rank))
         .flatten();
 
     // Track worker occupancy and the prompt's contribution to active load.
+    let (reserved_load, reserved_rank) = match cold_reservation {
+        Some(res) if res.worker_id == prefill.id => (Some(res.load), res.rank),
+        _ => (None, None),
+    };
     let worker_load_guard = if track_dispatch_timestamps {
+        drop(reserved_load);
         prefill.timestamped_load_guard()
     } else {
-        prefill.load_guard()
+        reserved_load.unwrap_or_else(|| prefill.load_guard())
     };
     let active_request_guard = ctx.router_inflight_load.register_aged(
         prefill.id.clone(),
@@ -293,6 +308,8 @@ async fn dispatch_once<T: Transport>(
         routed_dp_rank: None,
         disagg_prefill_dp_rank: None,
     };
+    let decode_worker = pd.as_ref().map(|(decode, _)| decode.as_ref());
+    request.keep_prefetch_for(std::iter::once(prefill.as_ref()).chain(decode_worker));
     let body = request.outgoing_body(
         &ctx.metrics,
         pd.as_ref().map(|(_, bootstrap)| bootstrap),
@@ -307,11 +324,21 @@ async fn dispatch_once<T: Transport>(
         None,
         pd_closed,
     );
-    let prefill_load_guards = (
-        worker_load_guard,
-        active_request_guard,
-        prefill_rank.map(|rank| rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
-    );
+    let prefill_rank_guard = match (prefill_rank, reserved_rank) {
+        (Some(rank), Some((reserved, guard)))
+            if rank == reserved && ctx.config.model.dp_rank_policy == DpRankPolicy::RoundRobin =>
+        {
+            Some(guard)
+        }
+        (Some(rank), _) => Some(rank_guard(
+            ctx,
+            &prefill,
+            rank,
+            ctx.config.model.dp_rank_policy,
+        )),
+        (None, _) => None,
+    };
+    let prefill_load_guards = (worker_load_guard, active_request_guard, prefill_rank_guard);
 
     // In PD mode, prefill runs independently and decode supplies the client response.
     let stream_abort = CancellationToken::new();
@@ -350,6 +377,11 @@ async fn dispatch_once<T: Transport>(
             let decode_policy = ctx.config.model.decode_dp_rank_policy();
             let decode_rank = dp_aware
                 .then(|| {
+                    if decode_policy == DpRankPolicy::LeastInFlight {
+                        if let Some(rank) = live_decode_rank(ctx, &decode, Instant::now()) {
+                            return Some(rank);
+                        }
+                    }
                     let rank_tokens = rank_tokens(ctx, &decode, decode_policy);
                     select_dp_rank(&decode, None, &[], None, &rank_tokens, decode_policy)
                 })
@@ -363,7 +395,7 @@ async fn dispatch_once<T: Transport>(
                     1,
                     request_started_at.elapsed(),
                 ),
-                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
+                decode_rank.map(|rank| rank_guard(ctx, &decode, rank, decode_policy)),
             );
             let decode_leg = Leg::new(
                 dp_aware,
@@ -845,6 +877,7 @@ fn prompt_dp_rank(
     request: &PreparedRequest,
     headers: &HeaderMap,
     worker: &Worker,
+    cold_prefill_dp_rank: Option<usize>,
 ) -> Option<u32> {
     if worker.dp_ranks() <= 1 {
         return None;
@@ -861,25 +894,117 @@ fn prompt_dp_rank(
         .find_map(|name| nonempty_header(headers, name));
     let placement = match (key, &ctx.dp_rank_prefix_provider, &request.tokens) {
         (None, Some(provider), Some(tokens)) => {
-            provider.rank_depths(&tokens.ids, &request.cache_namespace, &worker.url)
+            let mut placement =
+                provider.rank_depths(&tokens.ids, &request.cache_namespace, &worker.url);
+            if model.policy == PolicyKind::CacheAware {
+                if let Some(affinity) = model.affinity.as_ref() {
+                    placement.depths = filter_prefix_depths(
+                        &placement.depths,
+                        &placement.media_winners,
+                        placement.query_blocks,
+                        request.sequence_token_count as u64,
+                        affinity,
+                    );
+                    if placement.depths.is_empty() {
+                        placement.preferred = None;
+                    }
+                }
+            }
+            placement
         }
         _ => RankDepths::default(),
     };
     let rank_tokens = rank_tokens(ctx, worker, model.dp_rank_policy);
-    let rank = select_dp_rank(
-        worker,
-        key,
-        &placement.depths,
-        placement.preferred,
-        &rank_tokens,
-        model.dp_rank_policy,
-    );
+    let rank = cold_prefill_dp_rank
+        .filter(|&r| {
+            model.dp_rank_policy == DpRankPolicy::RoundRobin
+                && key.is_none()
+                && placement.query_blocks > 0
+                && placement.depths.is_empty()
+                && placement.media_winners.is_empty()
+                && r < worker.dp_ranks() as usize
+        })
+        .map(|r| r as u32)
+        .or_else(|| {
+            select_dp_rank(
+                worker,
+                key,
+                &placement.depths,
+                placement.preferred,
+                &rank_tokens,
+                model.dp_rank_policy,
+            )
+        });
     if let (Some(rank), Some(provider), Some(tokens)) =
         (rank, &ctx.dp_rank_prefix_provider, &request.tokens)
     {
         provider.record_rank(&tokens.ids, &request.cache_namespace, &worker.url, rank);
     }
     rank
+}
+
+/// Resolve this replica's `(index, count)` coordinates for decode rank striping:
+/// explicit `--replica-index`/`--replica-count` take precedence; otherwise fall
+/// back to peer-discovered coordinates (`--kv-peer-selector`).
+fn decode_replica_coordinates(ctx: &AppContext) -> Option<(usize, usize)> {
+    if let Some((index, count)) = ctx
+        .config
+        .model
+        .affinity
+        .as_ref()
+        .and_then(|a| a.replica_index.zip(a.replica_count))
+    {
+        return (index < count).then_some((index, count));
+    }
+    ctx.kv_index
+        .as_deref()
+        .and_then(|idx| idx.peers().position())
+        .filter(|p| p.ordinal < p.count)
+        .map(|p| (p.ordinal, p.count))
+}
+
+/// Allow for the publisher's one-second heartbeat, but never compare a partial set.
+fn live_decode_rank(ctx: &AppContext, worker: &Worker, now: Instant) -> Option<u32> {
+    let n = worker.dp_ranks() as usize;
+    let rows = ctx.engine_reported_load.rank_loads(
+        &worker.url,
+        now,
+        Some((n, Duration::from_millis(1500))),
+    );
+    // A complete set has at least two ranks, so the full scan always yields a rank.
+    ctx.metrics
+        .record_live_decode_rank(rows.as_ref().err().copied());
+    let rows = rows.ok()?;
+
+    // Full-scan every rank using a phase-locked, replica-staggered tie-break and
+    // scale this replica's unreported dispatches by the replica count so
+    // independent routers do not herd onto the same ZMQ minimum between updates.
+    let (start, count) = match decode_replica_coordinates(ctx) {
+        Some((index, count)) => {
+            let sum_reqs: u64 = rows
+                .iter()
+                .map(|row| row.num_reqs)
+                .fold(0u64, u64::wrapping_add);
+            let start = (((sum_reqs % n as u64) as usize) + index.saturating_mul(n) / count) % n;
+            (start, count)
+        }
+        None => (rand::random::<usize>() % n, 1),
+    };
+    let count_i64 = i64::try_from(count).unwrap_or(i64::MAX);
+
+    (0..n)
+        .map(|offset| &rows[(start + offset) % n])
+        .min_by_key(|row| {
+            let sent = i64::try_from(worker.dp_rank_dispatched_since(row.rank, row.at))
+                .unwrap_or(i64::MAX);
+            let done =
+                i64::try_from(worker.dp_rank_completed_since(row.rank, row.at)).unwrap_or(i64::MAX);
+            i64::try_from(row.num_reqs)
+                .unwrap_or(i64::MAX)
+                .saturating_add(sent.saturating_mul(count_i64))
+                .saturating_sub(done)
+        })
+        .map(|row| row.rank)
 }
 
 /// KV tokens per rank of `worker` when `policy` is `least_tokens`: what each
@@ -896,10 +1021,15 @@ fn rank_tokens(ctx: &AppContext, worker: &Worker, policy: DpRankPolicy) -> Vec<(
         .map_or_else(Vec::new, |loads| expected_rank_tokens(worker, &loads))
 }
 
-/// Holds the rank slot; stamped under `least_tokens` so later selections can
-/// count it against the engine's last reading.
-fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
-    if policy == DpRankPolicy::LeastTokens {
+/// Keep dispatch timestamps during transient fallback once the worker has
+/// published or advertised load, while keeping unmonitored decode workers
+/// lock-free.
+fn rank_guard(ctx: &AppContext, worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
+    if policy == DpRankPolicy::LeastTokens
+        || (worker.mode() == WorkerMode::Decode
+            && policy == DpRankPolicy::LeastInFlight
+            && ctx.engine_reported_load.has_worker(&worker.url))
+    {
         worker.dp_rank_timestamped_guard(rank)
     } else {
         worker.dp_rank_guard(rank)
@@ -1407,10 +1537,11 @@ impl Drop for RequestDurationGuard {
 mod tests {
     use super::*;
     use crate::discovery::WorkerSpec;
+    use crate::state::load_monitor::engine_reported_load::LoadStat;
     use crate::workers::worker::EngineProfile;
     use axum::http::StatusCode;
 
-    fn worker(mode: WorkerMode, prefill_answers_alone: bool) -> Worker {
+    fn worker(mode: WorkerMode, prefill_answers_alone: bool, dp_ranks: u32) -> Worker {
         let spec = WorkerSpec {
             id: WorkerId("p".into()),
             url: "http://p:30000".into(),
@@ -1420,9 +1551,263 @@ mod tests {
         };
         let profile = EngineProfile {
             prefill_answers_alone,
+            dp_ranks,
             ..EngineProfile::from(crate::workers::WireProtocol::default())
         };
         Worker::with_cb_config(spec, None, profile)
+    }
+
+    fn decode_load(waiting: u64) -> LoadStat {
+        LoadStat {
+            num_running_reqs: 1,
+            num_waiting_reqs: waiting,
+            num_tokens: 0,
+            max_total_num_tokens: 100,
+            native_cache: None,
+            telemetry: None,
+        }
+    }
+
+    #[test]
+    fn cold_prefill_rank_preserves_warm_turns_and_defers_to_existing_placement() {
+        use crate::state::kv_events::{
+            compute_block_hashes, HashTree, KvWorkerId, RadixTreePrefixProvider,
+        };
+        let w = worker(WorkerMode::Prefill, false, 4);
+        let mut ctx = AppContext::stub();
+        let tree = Arc::new(HashTree::new());
+        ctx.block_size_oracle.try_set(1).unwrap();
+        ctx.dp_rank_prefix_provider = Some(RadixTreePrefixProvider::new(
+            tree.clone(),
+            ctx.block_size_oracle.clone(),
+        ));
+        ctx.config.model.dp_aware = true;
+        ctx.config.model.dp_rank_policy = DpRankPolicy::RoundRobin;
+        ctx.config.model.policy = PolicyKind::CacheAware;
+        ctx.config.model.affinity = Some(crate::config::AffinityConfig {
+            session_id_header: "x-session".into(),
+            cache_affinity_min_matched_tokens: Some(1),
+            ..Default::default()
+        });
+        let mut request = PreparedRequest::test_generate(Some(1));
+        request.tokens = Some(crate::tokenizer::prompt::RequestTokens {
+            ids: vec![1, 2, 3, 4],
+            rendered_from_chat: false,
+        });
+        let rank = |ctx: &AppContext, headers: &HeaderMap, hint| {
+            prompt_dp_rank(ctx, &request, headers, &w, hint)
+        };
+        let none = HeaderMap::new();
+        let start = w.next_dp_rank_turn();
+        assert_eq!(rank(&ctx, &none, Some(2)), Some(2));
+        assert_eq!(w.next_dp_rank_turn(), start.wrapping_add(1));
+        assert_eq!(
+            rank(&ctx, &none, Some(4)),
+            Some((start.wrapping_add(2) % 4) as u32)
+        );
+        let mut keyed = HeaderMap::new();
+        keyed.insert("x-session", "existing".parse().unwrap());
+        let pinned = rank(&ctx, &keyed, None).unwrap();
+        let other = (pinned as usize + 1) % 4;
+        assert_eq!(rank(&ctx, &keyed, Some(other)), Some(pinned));
+        let _guard = w.dp_rank_guard(2);
+        for policy in [DpRankPolicy::LeastInFlight, DpRankPolicy::LeastTokens] {
+            ctx.config.model.dp_rank_policy = policy;
+            assert_ne!(rank(&ctx, &none, Some(2)), Some(2));
+        }
+        ctx.config.model.dp_rank_policy = DpRankPolicy::RoundRobin;
+        let hashes = compute_block_hashes(&[1, 2, 3, 4], 1);
+        tree.insert(&KvWorkerId::new(w.url.clone(), 3), None, &hashes);
+        assert_eq!(rank(&ctx, &none, Some(2)), Some(3));
+    }
+
+    #[test]
+    fn live_decode_rank_requires_complete_heartbeat_fresh_load() {
+        let ctx = AppContext::stub();
+        let w = worker(WorkerMode::Decode, false, 32);
+        let table = &ctx.engine_reported_load;
+        let now = Instant::now();
+        let at = now - Duration::from_millis(900);
+        assert_eq!(
+            live_decode_rank(&ctx, &worker(WorkerMode::Decode, false, 1), now),
+            None
+        );
+        assert_eq!(live_decode_rank(&ctx, &w, now), None);
+        for rank in 0..32 {
+            table.mark_expected_rank(&w.url, rank);
+        }
+        assert_eq!(live_decode_rank(&ctx, &w, now), None);
+        for rank in 0..31 {
+            table.set(&w.url, rank, decode_load(u64::from(rank < 7)), at);
+        }
+        // Incomplete wins over stale when a required rank is missing.
+        assert_eq!(
+            live_decode_rank(&ctx, &w, now + Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(live_decode_rank(&ctx, &w, now), None);
+        table.set(&w.url, 31, decode_load(0), at);
+        // Every sample of eight distinct ranks includes at least one without a queue.
+        for _ in 0..32 {
+            assert!(matches!(live_decode_rank(&ctx, &w, now), Some(7..=31)));
+        }
+        for ms in [1501, 5000, 5001, 1500] {
+            table.set(&w.url, 31, decode_load(0), now - Duration::from_millis(ms));
+            assert_eq!(live_decode_rank(&ctx, &w, now).is_some(), ms == 1500);
+            assert_eq!(table.fresh_rank_loads(&w.url, now).is_some(), ms <= 5000);
+        }
+        table.forget_worker(&w.url);
+        table.set(&w.url, 1, decode_load(0), now);
+        assert_eq!(live_decode_rank(&ctx, &w, now), None);
+        for rank in 2..=32 {
+            table.set(&w.url, rank, decode_load(0), now);
+        }
+        assert_eq!(live_decode_rank(&ctx, &w, now), None);
+        assert_eq!(table.fresh_rank_loads(&w.url, now).unwrap()[0].rank, 1);
+        let metrics = ctx.metrics.render();
+        let outcomes: Vec<_> = metrics
+            .lines()
+            .filter_map(|line| line.strip_prefix("sgl_router_live_decode_rank_total"))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                r#"{outcome="fallback_single_rank"} 1"#,
+                r#"{outcome="fallback_no_load"} 2"#,
+                r#"{outcome="fallback_incomplete_ranks"} 4"#,
+                r#"{outcome="fallback_stale_ttl"} 3"#,
+                r#"{outcome="hit"} 33"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn live_decode_rank_counts_only_recent_unreported_dispatches() {
+        let ctx = AppContext::stub();
+        let w = worker(WorkerMode::Decode, false, 2);
+        let table = &ctx.engine_reported_load;
+        let at = Instant::now() - Duration::from_millis(600);
+        // Without any advertised or reported load, rank_guard stays lock-free.
+        let unmonitored = rank_guard(&ctx, &w, 0, DpRankPolicy::LeastInFlight);
+        assert_eq!(w.dp_rank_dispatched_since(0, at), 0);
+        drop(unmonitored);
+        table.mark_expected_rank(&w.url, 0);
+        table.mark_expected_rank(&w.url, 1);
+        let guards = [0, 0].map(|r| rank_guard(&ctx, &w, r, DpRankPolicy::LeastInFlight));
+        let now = Instant::now();
+        table.set(&w.url, 0, decode_load(0), at);
+        assert_eq!(
+            live_decode_rank(&ctx, &worker(WorkerMode::Decode, false, 1), now),
+            None
+        );
+        table.set(&w.url, 1, decode_load(1), at);
+        assert_eq!(live_decode_rank(&ctx, &w, now), Some(1));
+        // Unreported dispatches stay counted across the full 1,500 ms freshness window
+        // until a newer snapshot supersedes them.
+        let later = now + Duration::from_millis(800);
+        assert_eq!(live_decode_rank(&ctx, &w, later), Some(1));
+        let next = now + Duration::from_millis(1);
+        table.set(&w.url, 0, decode_load(0), next);
+        assert_eq!(live_decode_rank(&ctx, &w, next), Some(0));
+        drop(guards);
+        assert_eq!(w.dp_rank_dispatched_since(0, at), 0);
+        assert_eq!(w.dp_rank_completed_since(0, at), 0);
+    }
+
+    #[tokio::test]
+    async fn live_decode_rank_full_scan_scales_by_replica_count_and_staggers_ties() {
+        use crate::state::kv_events::KvEventIndex;
+
+        let make_ctx = |replica: Option<(usize, usize)>| {
+            let mut ctx = AppContext::stub();
+            if let Some((index, count)) = replica {
+                ctx.config.model.affinity = Some(crate::config::AffinityConfig {
+                    replica_index: Some(index),
+                    replica_count: Some(count),
+                    ..Default::default()
+                });
+            }
+            ctx
+        };
+
+        // 1. Uniform snapshot across 32 ranks: 3 replicas pick disjoint staggered ranks
+        // shifted by `sum_num_reqs % 32`.
+        let w = worker(WorkerMode::Decode, false, 32);
+        let pre_ctx = make_ctx(Some((0, 3)));
+        pre_ctx.engine_reported_load.mark_expected_rank(&w.url, 12);
+        let pre_guard = rank_guard(&pre_ctx, &w, 12, DpRankPolicy::LeastInFlight);
+        std::thread::sleep(Duration::from_millis(5));
+        let at = Instant::now();
+        let now = at + Duration::from_millis(10);
+
+        let picks: Vec<_> = (0..3)
+            .map(|index| {
+                let ctx = make_ctx(Some((index, 3)));
+                for rank in 0..32 {
+                    ctx.engine_reported_load
+                        .set(&w.url, rank, decode_load(29), at);
+                }
+                live_decode_rank(&ctx, &w, now)
+            })
+            .collect();
+        // sum_num_reqs = 32 * 30 = 960 (0 mod 32) -> offsets 0, 10, 21.
+        assert_eq!(picks, vec![Some(0), Some(10), Some(21)]);
+
+        // Raising one rank by +1 shifts the phase-locked rotation by +1 across all replicas.
+        let shifted: Vec<_> = (0..3)
+            .map(|index| {
+                let ctx = make_ctx(Some((index, 3)));
+                for rank in 0..32 {
+                    let waiting = if rank == 5 { 30 } else { 29 };
+                    ctx.engine_reported_load
+                        .set(&w.url, rank, decode_load(waiting), at);
+                }
+                live_decode_rank(&ctx, &w, now)
+            })
+            .collect();
+        assert_eq!(shifted, vec![Some(1), Some(11), Some(22)]);
+
+        // Priority 2: peer-discovered coordinates match explicit replica coordinates.
+        let mut peer_ctx = make_ctx(None);
+        let index = KvEventIndex::new();
+        index.peers().seed_static_at(
+            vec![
+                "http://127.0.0.1:9000".into(),
+                "http://127.0.0.1:9002".into(),
+            ],
+            "127.0.0.1",
+            9001,
+        );
+        peer_ctx.kv_index = index.snapshot_source();
+        for rank in 0..32 {
+            peer_ctx
+                .engine_reported_load
+                .set(&w.url, rank, decode_load(29), at);
+        }
+        assert_eq!(live_decode_rank(&peer_ctx, &w, now), Some(10));
+
+        // 2. Scaling unreported dispatches by replica_count prevents herding on a -2 rank:
+        // rank 5 starts at 28 vs 30; after 1 local dispatch its score is 28 + 3*1 = 31 > 30.
+        let ctx = make_ctx(Some((0, 3)));
+        for rank in 0..32 {
+            let waiting = if rank == 5 { 27 } else { 29 };
+            ctx.engine_reported_load
+                .set(&w.url, rank, decode_load(waiting), at);
+        }
+        assert_eq!(live_decode_rank(&ctx, &w, now), Some(5));
+        let _post_guard = rank_guard(&ctx, &w, 5, DpRankPolicy::LeastInFlight);
+        assert_ne!(live_decode_rank(&ctx, &w, Instant::now()), Some(5));
+
+        // 3. Releasing a pre-existing guard after `at` decrements rank 12's score (30 - 1 = 29)
+        // so it is preferred immediately.
+        for rank in 0..32 {
+            ctx.engine_reported_load
+                .set(&w.url, rank, decode_load(29), at);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        drop(pre_guard);
+        assert_eq!(w.dp_rank_completed_since(12, at), 1);
+        assert_eq!(live_decode_rank(&ctx, &w, Instant::now()), Some(12));
     }
 
     /// Skipping decode needs the operator's flag and a prefill engine that
@@ -1431,7 +1816,7 @@ mod tests {
     fn prefill_answers_alone_needs_the_flag_and_the_engine() {
         let mut ctx = AppContext::stub();
         let mut request = PreparedRequest::test_generate(Some(1));
-        let capable = worker(WorkerMode::Prefill, true);
+        let capable = worker(WorkerMode::Prefill, true, 1);
         assert!(!prefill_answers_alone(&ctx, &request, &capable));
 
         ctx.config.proxy.one_token_on_prefill_only = true;
@@ -1439,12 +1824,12 @@ mod tests {
         assert!(!prefill_answers_alone(
             &ctx,
             &request,
-            &worker(WorkerMode::Prefill, false)
+            &worker(WorkerMode::Prefill, false, 1)
         ));
         assert!(!prefill_answers_alone(
             &ctx,
             &request,
-            &worker(WorkerMode::Plain, true)
+            &worker(WorkerMode::Plain, true, 1)
         ));
 
         request.output_tokens = Some(2);
@@ -1461,7 +1846,7 @@ mod tests {
             let done = Arc::new(AtomicBool::new(false));
             let finished = Arc::clone(&done);
             let task = tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 finished.store(true, Ordering::SeqCst);
                 PrefillOutcome::Completed(Some(Bytes::from_static(b"p")))
             });

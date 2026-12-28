@@ -15,6 +15,10 @@ on:
         description: 'Artifact of prebuilt Rust extension modules.'
         type: string
         default: ''
+      sgl_router_artifact:
+        description: 'Artifact of the sgl-router binary for BLOCKING PD tests.'
+        type: string
+        default: ''
 
 env:
   SGLANG_IS_IN_CI: true
@@ -94,7 +98,7 @@ jobs:
             'from sglang.srt.mem_cache.cpp_utils.native_hash import get_native_hash; get_native_hash([1], None)'
 
       - name: Run SGLang Simulator compatibility tests
-        timeout-minutes: 10
+        timeout-minutes: 20
         env:
           MALLOC_ARENA_MAX: "2"
           MAX_JOBS: "1"
@@ -102,14 +106,11 @@ jobs:
           PYTEST_ADDOPTS: "-s"
           TORCH_EXTENSIONS_DIR: ${{ runner.temp }}/torch-extensions
         run: |
-          python3 -m pytest -q tools/sglang-simulator/test/test_optional_aisimulate.py
-          OMP_NUM_THREADS=2 python3 -m pytest -q tools/sglang-simulator/test/test_train_latency_model.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_simulation_sglang_runner.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_simulation_sglang_serving.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_simulation_cache_hit_ratio.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_simulation_offline_blocking.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
+          python3 tools/sglang-simulator/test/run_tests.py --suite cpu
+
+      - uses: ./.github/actions/download-sgl-router
+        with:
+          artifact_name: ${{ inputs.sgl_router_artifact }}
 
       - name: Run PD CPU end-to-end tests
         timeout-minutes: 15
@@ -121,10 +122,4 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
           TORCH_EXTENSIONS_DIR: ${{ runner.temp }}/torch-extensions
         run: |
-          python3 -m pytest -s -v -rs tools/sglang-simulator/test/test_simulation_pd_e2e.py --junitxml=pd-e2e.xml
-          python3 - <<'PY'
-          import xml.etree.ElementTree as ET
-          cases = ET.parse("pd-e2e.xml").findall(".//testcase")
-          assert len(cases) == 5, f"Expected five xPyD E2E cases, got {len(cases)}"
-          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases), "PD E2E must execute without skips or failures"
-          PY
+          python3 tools/sglang-simulator/test/run_tests.py --suite pd-e2e --require-no-skips

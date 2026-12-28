@@ -187,6 +187,14 @@ def test_scale_shift_3d_tiling_is_bit_exact(shape, scale_constant):
     )
 
 
+def test_scale_shift_scalar_zero_honors_scale_constant():
+    """Zero scalar scale and shift with scale_constant=0 give zeros, not x."""
+    x = torch.randn(2, 4, 16, device=DEVICE)
+    zero = torch.zeros(1, device=DEVICE)
+    out = fuse_scale_shift_kernel(x, zero, zero, scale_constant=0)
+    assert torch.equal(out, torch.zeros_like(x))
+
+
 # ---------------------------------------------------------------------------
 # residual + gate * update
 # ---------------------------------------------------------------------------
@@ -521,10 +529,16 @@ def test_layernorm_scale_shift_gate_select01(dtype, shape, with_residual):
     x = torch.randn(batch_size, seq_len, hidden_size, device=DEVICE, dtype=dtype)
     weight = torch.randn(hidden_size, device=DEVICE, dtype=dtype)
     bias = torch.randn(hidden_size, device=DEVICE, dtype=dtype)
-    index = torch.randint(0, 2, (batch_size, seq_len), device=DEVICE, dtype=torch.int32)
+    # Strided index and adaLN chunk views; the kernels must use the caller's strides.
+    index = torch.randint(
+        0, 2, (batch_size, 2 * seq_len), device=DEVICE, dtype=torch.int32
+    )[:, ::2]
     mods = tuple(
-        torch.randn(batch_size, hidden_size, device=DEVICE, dtype=dtype)
-        for _ in range(6)
+        chunk
+        for _ in range(2)
+        for chunk in torch.randn(
+            batch_size, 3 * hidden_size, device=DEVICE, dtype=dtype
+        ).chunk(3, dim=-1)
     )
     scale0, shift0, gate0, scale1, shift1, gate1 = mods
 

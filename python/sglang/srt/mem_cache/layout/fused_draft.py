@@ -1,4 +1,4 @@
-"""Draft-model regions nested inside unified sub-pools' slot entries.
+"""Draft-model parts nested inside unified sub-pools' slot entries.
 
 The nesting, outermost first:
 
@@ -9,9 +9,10 @@ The nesting, outermost first:
             every slot, after the host's own parts, so ONE slot id per token
             covers target and draft: one allocation, one free, one whole-page
             relocation carry both.
-  region    the draft geometry inside one host's entries. A region is not a
-            `SubPoolSpec`: no grow direction, no frontier logic, only geometry.
-  lane      one position in the region's layer dimension -- one draft layer of
+  part      the draft's layers of one lifetime inside one host's entries
+            (`DraftPartDecl`). A part is not a `SubPoolSpec`: no grow
+            direction, no frontier logic, only geometry and lanes.
+  lane      one position in the part's layer dimension -- one draft layer of
             one runner, present in every slot.
   range     the contiguous lanes one runner owns in one host.
 
@@ -20,7 +21,7 @@ replicated head gives EVERY runner all the draft's layers, on lanes of its own
 so runners do not clobber each other's KV (3 runners x 2 layers = 6 lanes),
 while a per-depth head (one block per predicted position) gives each runner
 ONE depth (8 layers across 2 runners = 2 lanes). The runners' ranges tile
-each region in runner order, with no gap and no overlap.
+each part in runner order, with no gap and no overlap.
 
 A draft LAYER kind (`LAYER_*`) is what the draft checkpoint has; a HOST is
 the sub-pool whose entries carry its lanes. `place_fused_draft` declares each layer kind as a draft part
@@ -49,11 +50,7 @@ from sglang.srt.mem_cache.kv.decl import (
     sub_pool_name,
     window_sub_pool_name,
 )
-from sglang.srt.mem_cache.layout.token_major import (
-    DensePart,
-    align_part_offset,
-    store_dtype_for,
-)
+from sglang.srt.mem_cache.layout.token_major import draft_rows_bytes, store_dtype_for
 
 LAYER_FULL = "full"
 LAYER_WINDOW = "window"
@@ -64,111 +61,6 @@ _LAYER_KIND_NOUN = {
     LAYER_WINDOW: "sliding-window",
     LAYER_STATE: "recurrent-state",
 }
-
-
-class DenseDraftRegion(msgspec.Struct, frozen=True, kw_only=True):
-    """Geometry of the DRAFT model's K/V rows fused into every slot of a host
-    sub-pool. The draft is a separate checkpoint, so its head geometry and
-    layer count can differ from the host's; its K and V rows are two more parts
-    of the host entry, indexed by the host's physical token id."""
-
-    lane_num: int
-    head_num: int
-    head_dim: int
-    store_dtype: torch.dtype
-    v_head_dim: Optional[int] = None
-    # The KV cache dtype the rows hold, where it differs from how they are
-    # stored: fp8 rows are stored as uint8.
-    kv_dtype: Optional[torch.dtype] = None
-    token_replicas: int = 1
-
-    def validate(self) -> None:
-        assert self.token_replicas >= 1
-        assert self.lane_num > 0, f"lane_num must be positive; got {self.lane_num}"
-        assert self.head_num > 0, f"head_num must be positive; got {self.head_num}"
-        assert self.head_dim > 0, f"head_dim must be positive; got {self.head_dim}"
-        v = self.resolved_v_head_dim()
-        assert v > 0, f"v_head_dim must be positive; got {v}"
-
-    def resolved_v_head_dim(self) -> int:
-        return self.head_dim if self.v_head_dim is None else self.v_head_dim
-
-    def resolved_kv_dtype(self) -> torch.dtype:
-        return self.store_dtype if self.kv_dtype is None else self.kv_dtype
-
-    def k_row_bytes(self) -> int:
-        return self.head_num * self.head_dim * self.store_dtype.itemsize
-
-    def v_row_bytes(self) -> int:
-        return self.head_num * self.resolved_v_head_dim() * self.store_dtype.itemsize
-
-    def entry_bytes(self) -> int:
-        """Draft bytes per slot, before the host entry's alignment."""
-        return self.lane_num * (
-            align_part_offset(self.k_row_bytes())
-            + align_part_offset(self.v_row_bytes())
-        )
-
-    def parts(self, offset_bytes: int) -> Tuple[DensePart, DensePart]:
-        """The draft's K and V parts, laid out from ``offset_bytes`` inside
-        the host entry."""
-        layer_stride = align_part_offset(self.k_row_bytes()) + align_part_offset(
-            self.v_row_bytes()
-        )
-        return (
-            DensePart(
-                name="draft_k",
-                offset_bytes=offset_bytes,
-                layer_stride_bytes=layer_stride,
-                layer_num=self.lane_num,
-                row_shape=(self.head_num, self.head_dim),
-                dtype=self.store_dtype,
-            ),
-            DensePart(
-                name="draft_v",
-                offset_bytes=offset_bytes + align_part_offset(self.k_row_bytes()),
-                layer_stride_bytes=layer_stride,
-                layer_num=self.lane_num,
-                row_shape=(self.head_num, self.resolved_v_head_dim()),
-                dtype=self.store_dtype,
-            ),
-        )
-
-
-class MLADraftRegion(msgspec.Struct, frozen=True, kw_only=True):
-    """A draft latent row, including its RoPE suffix, in each token entry."""
-
-    lane_num: int
-    kv_lora_rank: int
-    qk_rope_head_dim: int
-    store_dtype: torch.dtype
-    kv_dtype: Optional[torch.dtype] = None
-    token_replicas: int = 1
-
-    def validate(self):
-        assert self.lane_num > 0 and self.token_replicas > 0
-        assert self.kv_lora_rank > 0 and self.qk_rope_head_dim > 0
-
-    def resolved_kv_dtype(self):
-        return self.store_dtype if self.kv_dtype is None else self.kv_dtype
-
-    def entry_bytes(self):
-        return self.lane_num * align_part_offset(
-            (self.kv_lora_rank + self.qk_rope_head_dim) * self.store_dtype.itemsize
-        )
-
-    def parts(self, offset_bytes):
-        width = self.kv_lora_rank + self.qk_rope_head_dim
-        return (
-            DensePart(
-                name="draft_kv",
-                offset_bytes=offset_bytes,
-                layer_stride_bytes=align_part_offset(width * self.store_dtype.itemsize),
-                layer_num=self.lane_num,
-                row_shape=(1, width),
-                dtype=self.store_dtype,
-            ),
-        )
 
 
 class DraftMLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
@@ -204,55 +96,6 @@ class DraftStateGeometry(msgspec.Struct, frozen=True, kw_only=True):
     def layer_bytes(self) -> int:
         conv = sum(self.conv_row_bytes(i) for i in range(len(self.conv_state_shapes)))
         return conv + self.temporal_row_bytes()
-
-
-class DraftStateRegion(msgspec.Struct, frozen=True, kw_only=True):
-    """The draft's recurrent state fused into every slot of a host state
-    sub-pool: one block per fused (runner, layer), laid out stream-major like
-    the host's own block, after it. The host's whole-entry clear and copy then
-    carry the draft's state with the target's."""
-
-    lane_num: int
-    state: DraftStateGeometry
-
-    def validate(self) -> None:
-        assert self.lane_num > 0, f"lane_num must be positive; got {self.lane_num}"
-        assert len(self.state.conv_state_shapes) > 0, (
-            "conv_state_shapes must be non-empty"
-        )
-
-    def entry_bytes(self) -> int:
-        """Draft state bytes per slot, before the host entry's alignment."""
-        return self.entry_layout().entry_bytes
-
-    def entry_layout(self, address_granule: int = 1):
-        from sglang.srt.mem_cache.kv.decl import TensorPartDecl
-        from sglang.srt.mem_cache.kv.layout.state import state_entry_layout
-
-        layers = tuple(range(self.lane_num))
-        return state_entry_layout(
-            (
-                *(
-                    TensorPartDecl(
-                        name=f"conv.{i}",
-                        shape=shape,
-                        dtype=self.state.conv_dtype,
-                        layer_ids=layers,
-                    )
-                    for i, shape in enumerate(self.state.conv_state_shapes)
-                ),
-                TensorPartDecl(
-                    name="temporal",
-                    shape=self.state.temporal_state_shape,
-                    dtype=self.state.temporal_dtype,
-                    layer_ids=layers,
-                ),
-            ),
-            address_granule=address_granule,
-        )
-
-
-DraftRegion = Union[DenseDraftRegion, MLADraftRegion, DraftStateRegion]
 
 
 class DraftLayerSet(msgspec.Struct, frozen=True, kw_only=True):
@@ -374,36 +217,38 @@ def describe_draft_parts(
 ) -> str:
     """The boot-log line for the draft part ``host`` stores and each runner's
     lanes in it."""
-    region = _region_for(part)
-    if isinstance(region, DraftStateRegion):
-        state = region.state
+    geometry = part.geometry
+    if isinstance(geometry, StateGeometry):
+        from sglang.srt.mem_cache.kv.layout.state import draft_state_entry_layout
+
         return (
-            f"fused draft state in {host!r}: {region.lane_num} lane(s) x "
-            f"{len(state.conv_state_shapes)} conv stream(s) @ {state.conv_dtype} + "
-            f"temporal {tuple(state.temporal_state_shape)} @ {state.temporal_dtype} "
-            f"= {region.entry_bytes()} B/slot; runner lanes {list(lanes)}"
+            f"fused draft state in {host!r}: {part.lane_num} lane(s) x "
+            f"{len(geometry.conv_state_shapes)} conv stream(s) @ "
+            f"{geometry.conv_dtype} + temporal "
+            f"{tuple(geometry.temporal_state_shape)} @ {geometry.temporal_dtype} "
+            f"= {draft_state_entry_layout(part).entry_bytes} B/slot; "
+            f"runner lanes {list(lanes)}"
         )
     replicas = (
         f" x {part.token_replicas} token replicas" if part.token_replicas > 1 else ""
     )
-    if isinstance(region, MLADraftRegion):
+    kv_dtype = geometry.kv_cache_dtype
+    if isinstance(geometry, MLAGeometry):
         return (
-            f"fused draft latent region in {host!r}: {region.lane_num} lanes "
-            f"of {region.kv_lora_rank}+{region.qk_rope_head_dim} elements "
-            f"@ {region.resolved_kv_dtype()}{replicas}; {region.entry_bytes()} "
+            f"fused draft latent region in {host!r}: {part.lane_num} lanes "
+            f"of {geometry.kv_lora_rank}+{geometry.qk_rope_head_dim} elements "
+            f"@ {kv_dtype}{replicas}; {draft_rows_bytes(part)} "
             f"B/token; runner lanes {list(lanes)}"
         )
-    kv_dtype = region.resolved_kv_dtype()
+    store_dtype = store_dtype_for(kv_dtype)
     stored = (
-        kv_dtype
-        if kv_dtype == region.store_dtype
-        else f"{kv_dtype} (stored as {region.store_dtype})"
+        kv_dtype if kv_dtype == store_dtype else f"{kv_dtype} (stored as {store_dtype})"
     )
     return (
-        f"fused draft region in {host!r}: {region.lane_num} lane(s) x "
-        f"{region.head_num} kv head(s) x {region.head_dim}/"
-        f"{region.resolved_v_head_dim()} k/v head_dim @ {stored}{replicas} "
-        f"= {region.entry_bytes()} B/token; runner lanes {list(lanes)}"
+        f"fused draft region in {host!r}: {part.lane_num} lane(s) x "
+        f"{geometry.head_num} kv head(s) x {geometry.head_dim}/"
+        f"{geometry.v_head_dim} k/v head_dim @ {stored}{replicas} "
+        f"= {draft_rows_bytes(part)} B/token; runner lanes {list(lanes)}"
     )
 
 
@@ -415,77 +260,33 @@ _CANONICAL_HOSTS = (
 )
 
 
-def _region_for(part: DraftPartDecl) -> DraftRegion:
-    """The region a draft part occupies in its host's entries."""
+def check_draft_part(part: DraftPartDecl) -> None:
+    """Assert that ``part`` is one a host entry can carry after its own block:
+    plain K/V rows, plain token-major latent rows, or conv and temporal state."""
     geometry = part.geometry
+    assert part.lane_num > 0, f"{part.name}: a draft part needs at least one lane"
+    assert part.token_replicas >= 1, f"{part.name}: token_replicas must be positive"
     if isinstance(geometry, MHAGeometry):
-        assert not geometry.is_mxfp8, f"{part.name}: a draft region stores no scales"
-        return DenseDraftRegion(
-            lane_num=part.lane_num,
-            head_num=geometry.head_num,
-            head_dim=geometry.head_dim,
-            v_head_dim=geometry.v_head_dim,
-            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
-            kv_dtype=geometry.kv_cache_dtype,
-            token_replicas=part.token_replicas,
+        assert not geometry.is_mxfp8, f"{part.name}: a draft part stores no scales"
+        assert min(geometry.head_num, geometry.head_dim, geometry.v_head_dim) > 0, (
+            f"{part.name}: head counts and dims must be positive; got {geometry}"
         )
+        return
     if isinstance(geometry, MLAGeometry):
         assert geometry.row_format is None and not geometry.layer_major, (
-            f"{part.name}: a draft region stores plain token-major latent rows"
+            f"{part.name}: a draft part stores plain token-major latent rows"
         )
-        return MLADraftRegion(
-            lane_num=part.lane_num,
-            kv_lora_rank=geometry.kv_lora_rank,
-            qk_rope_head_dim=geometry.qk_rope_head_dim,
-            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
-            kv_dtype=geometry.kv_cache_dtype,
-            token_replicas=part.token_replicas,
-        )
+        assert geometry.kv_lora_rank > 0 and geometry.qk_rope_head_dim > 0
+        return
     assert isinstance(geometry, StateGeometry), geometry
     assert part.token_replicas == 1, f"{part.name}: state is not token-replicated"
-    state = DraftStateGeometry(
+    assert len(geometry.conv_state_shapes) > 0, "conv_state_shapes must be non-empty"
+    assert geometry == StateGeometry(
         conv_state_shapes=geometry.conv_state_shapes,
         conv_dtype=geometry.conv_dtype,
         temporal_state_shape=geometry.temporal_state_shape,
         temporal_dtype=geometry.temporal_dtype,
-    )
-    assert geometry == _geometry_of(DraftStateRegion(lane_num=1, state=state)), (
-        f"{part.name}: a draft state region carries only conv and temporal state"
-    )
-    return DraftStateRegion(lane_num=part.lane_num, state=state)
-
-
-def _geometry_of(region: DraftRegion) -> Union[MHAGeometry, MLAGeometry, StateGeometry]:
-    """The declared geometry a region holds; the inverse of `_region_for`."""
-    if isinstance(region, MLADraftRegion):
-        return MLAGeometry(
-            kv_lora_rank=region.kv_lora_rank,
-            qk_rope_head_dim=region.qk_rope_head_dim,
-            kv_cache_dtype=region.resolved_kv_dtype(),
-        )
-    if isinstance(region, DenseDraftRegion):
-        return MHAGeometry(
-            head_num=region.head_num,
-            head_dim=region.head_dim,
-            v_head_dim=region.resolved_v_head_dim(),
-            kv_cache_dtype=region.resolved_kv_dtype(),
-        )
-    assert isinstance(region, DraftStateRegion), region
-    return StateGeometry(
-        conv_state_shapes=region.state.conv_state_shapes,
-        conv_dtype=region.state.conv_dtype,
-        temporal_state_shape=region.state.temporal_state_shape,
-        temporal_dtype=region.state.temporal_dtype,
-    )
-
-
-def _holds(region: DraftRegion, part: DraftPartDecl) -> bool:
-    """Whether ``region`` lays out exactly ``part``'s bytes."""
-    return (
-        _geometry_of(region) == part.geometry
-        and region.lane_num == part.lane_num
-        and getattr(region, "token_replicas", 1) == part.token_replicas
-    )
+    ), f"{part.name}: a draft state part carries only conv and temporal state"
 
 
 def _named_lifetime(name: str) -> Optional[KVLifetime]:
@@ -501,7 +302,7 @@ def _named_lifetime(name: str) -> Optional[KVLifetime]:
 
 
 class RunnerLanes(msgspec.Struct, frozen=True, kw_only=True):
-    """One draft runner's lanes inside each host region: host -> (start, count)."""
+    """One draft runner's lanes inside each host part: host -> (start, count)."""
 
     ranges: Dict[str, Tuple[int, int]] = {}
 
@@ -513,37 +314,32 @@ class RunnerLanes(msgspec.Struct, frozen=True, kw_only=True):
 class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
     """Where every draft runner's layers live inside the host sub-pools.
 
-    One region per host sub-pool that carries draft lanes plus each runner's
-    lane range into it. Built once on the target, stored on its KV storage
+    One draft part per host sub-pool that carries draft lanes plus each
+    runner's lane range into it. Built once on the target, stored on its KV storage
     plan, and read back by each draft runner, so the two sides
     cannot disagree on a lane.
     """
 
     runners: Tuple[RunnerLanes, ...]
-    # The declared draft parts, by host; ``regions`` is derived from them.
+    # The declared draft parts, by host.
     parts: Dict[str, DraftPartDecl] = {}
-    regions: Dict[str, DraftRegion] = {}
     source: Optional[Tuple[str, Optional[str]]] = None
 
     def __post_init__(self):
         assert len(self.runners) > 0, "a placement needs at least one draft runner"
-        assert set(self.regions) == set(self.parts) and all(
-            _holds(self.regions[h], p) for h, p in self.parts.items()
-        ), "draft regions must be the ones their declared parts occupy"
-        hosts = set(self.regions).union(*(r.ranges for r in self.runners))
+        for part in self.parts.values():
+            check_draft_part(part)
+        hosts = set(self.parts).union(*(r.ranges for r in self.runners))
         for host in sorted(hosts):
-            region = self.regions.get(host)
+            part = self.parts.get(host)
             lanes = [s for r in self.runners for s in r.range_for(host)]
-            if region is None:
-                assert not lanes, f"host {host!r} has draft lanes but no region"
+            if part is None:
+                assert not lanes, f"host {host!r} has draft lanes but no part"
                 continue
-            assert lanes == list(range(region.lane_num)), (
+            assert lanes == list(range(part.lane_num)), (
                 f"host {host!r}: runner lane ranges {lanes} must tile "
-                f"range({region.lane_num}) in runner order"
+                f"range({part.lane_num}) in runner order"
             )
-
-    def region(self, host: str) -> Optional[DraftRegion]:
-        return self.regions.get(host)
 
     def hosts(self) -> Tuple[str, ...]:
         """The hosts carrying draft lanes: the canonical sub-pools, in that
@@ -566,8 +362,7 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
 
     @classmethod
     def from_parts(cls, parts: Mapping[str, DraftPartDecl]) -> "FusedDraftPlacement":
-        """Tile each host's region with the runners' lanes, in runner order.
-        Each region is the one its part occupies."""
+        """Tile each host's part with the runners' lanes, in runner order."""
         num_runners = {len(part.runner_layers) for part in parts.values()}
         assert len(num_runners) == 1, (
             "every draft part needs one layer tuple per runner; got "
@@ -585,7 +380,6 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
         return cls(
             runners=tuple(RunnerLanes(ranges=r) for r in ranges),
             parts=dict(parts),
-            regions={h: _region_for(p) for h, p in parts.items()},
         )
 
     @classmethod
@@ -593,21 +387,21 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
         cls,
         *,
         counts: Mapping[str, Sequence[int]],
-        regions: Mapping[str, DraftRegion],
+        geometries: Mapping[str, Union[MHAGeometry, MLAGeometry, StateGeometry]],
         lifetimes: Optional[Mapping[str, KVLifetime]] = None,
+        token_replicas: Optional[Mapping[str, int]] = None,
     ) -> "FusedDraftPlacement":
-        """A placement from each host's region geometry and the runners' layer
+        """A placement from each host's draft geometry and the runners' layer
         counts.
 
-        Each host declares the draft part its region holds, with consecutive
-        layer ids per runner; the placement's regions are derived from those
-        parts. A host's lifetime comes from ``lifetimes``, else from its
-        canonical sub-pool name."""
+        Each host declares a draft part with consecutive layer ids per runner.
+        A host's lifetime comes from ``lifetimes``, else from its canonical
+        sub-pool name; its token replicas from ``token_replicas``, else 1."""
         lifetimes = {} if lifetimes is None else dict(lifetimes)
+        token_replicas = {} if token_replicas is None else dict(token_replicas)
         parts = {}
         for host, per_runner in counts.items():
-            assert host in regions, f"host {host!r} has layer counts but no region"
-            region = regions[host]
+            assert host in geometries, f"host {host!r} has layer counts but no geometry"
             lifetime = lifetimes.get(host) or _named_lifetime(host)
             assert lifetime is not None, (
                 f"host {host!r}: pass its lifetime; its name does not state one"
@@ -615,9 +409,9 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
             parts[host] = DraftPartDecl(
                 name=f"draft.{host}",
                 lifetime=lifetime,
-                geometry=_geometry_of(region),
+                geometry=geometries[host],
                 runner_layers=tuple(tuple(range(count)) for count in per_runner),
-                token_replicas=getattr(region, "token_replicas", 1),
+                token_replicas=token_replicas.get(host, 1),
             )
         return cls.from_parts(parts)
 

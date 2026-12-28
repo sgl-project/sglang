@@ -61,6 +61,9 @@ class SlotPrefetcher:
             torch.cuda.current_stream(self._device)
         )
 
+    def drop_issued(self) -> None:
+        self._issued = []
+
     def wait_issued(self) -> None:
         issued, self._issued = self._issued, []
         current = torch.cuda.current_stream(self._device)
