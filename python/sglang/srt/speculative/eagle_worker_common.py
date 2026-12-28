@@ -37,6 +37,7 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
+    compact_verify_max_top_k,
     eagle_prepare_for_verify,
     eagle_sample,
 )
@@ -142,6 +143,26 @@ def bind_eagle_runtime_hooks(
             is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
         )
     return hooks
+
+
+def init_eagle_verify_runtime(
+    target_worker: TpModelWorker,
+    *,
+    topk: int,
+    enable_post_verify_graphs: bool,
+) -> tuple[Any, Optional[EaglePostVerifyGraphs], Optional[torch.Generator]]:
+    hooks = bind_eagle_runtime_hooks(target_worker, supports_sharded_verify=topk == 1)
+    if (
+        enable_post_verify_graphs
+        and envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
+    ):
+        post_verify_graphs, simulated_acc_len_rng = init_eagle_post_verify_graphs(
+            target_worker,
+            topk=topk,
+            speculative_runtime_hooks=hooks,
+        )
+        return hooks, post_verify_graphs, simulated_acc_len_rng
+    return hooks, None, None
 
 
 if TYPE_CHECKING:
@@ -379,7 +400,7 @@ def prepare_for_draft_extend(
         # On NPU with --disable-decode-cuda-graph --disable-prefill-cuda-graph, block_table shape won't match
         # after prepare_mlp_sync_batch padding; defer re-init to
         # forward_extend (post-pad) instead.
-        if not is_npu() or can_run_decode_cuda_graph:
+        if not _is_npu:
             forward_batch.mark_forward_metadata_ready()
     return forward_batch
 
@@ -388,7 +409,7 @@ def prepare_for_draft(
     draft_input: EagleDraftInput,
     req_to_token_pool: ReqToTokenPool,
     batch: ScheduleBatch,
-    cuda_graph_runner: EAGLEDraftCudaGraphRunner,
+    cuda_graph_runner: Optional[EAGLEDraftCudaGraphRunner],
     draft_model_runner: ModelRunner,
     topk: int,
     num_steps: int,
@@ -1037,4 +1058,36 @@ def run_eagle_verify(
         kv_weight_version_record=forward_batch_output.kv_weight_version_record,
         extra_keep_alive_refs=[verify_forward_batch],
         prepared_draft_extend_inputs=prepared_draft_inputs,
+    )
+
+
+def run_eagle_worker_verify(
+    worker: Any,
+    batch: ScheduleBatch,
+    *,
+    pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    finalize_tree_path: bool = True,
+    use_compact_verify: bool = True,
+    post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
+    simulated_acc_len_rng: Optional[torch.Generator] = None,
+) -> GenerationBatchResult:
+    max_top_k = compact_verify_max_top_k(batch) if use_compact_verify else None
+    return run_eagle_verify(
+        batch,
+        speculative_runtime_hooks=worker._speculative_runtime_hooks,
+        pp_proxy_tensors=pp_proxy_tensors,
+        target_worker=worker.target_worker,
+        req_to_token_pool=worker.req_to_token_pool,
+        token_to_kv_pool_allocator=worker.token_to_kv_pool_allocator,
+        plan_stream=worker.plan_stream,
+        plan_stream_ctx=worker.plan_stream_ctx,
+        topk=worker.topk,
+        num_draft_tokens=worker.speculative_num_draft_tokens,
+        device=worker.device,
+        finalize_tree_path=finalize_tree_path,
+        sampling_barrier=worker.target_worker.sampling_barrier,
+        uno_target_max_top_k=max_top_k,
+        post_verify_graphs=post_verify_graphs,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        sparse_bonus_argmax=max_top_k is not None,
     )

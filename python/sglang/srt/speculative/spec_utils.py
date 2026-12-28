@@ -28,6 +28,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.distributed.parallel_state import (
     get_self_pp_group,
     patch_pipeline_parallel_group,
@@ -901,6 +902,17 @@ def _draft_without_cp(tp_context):
         ),
         disable_cp_strategy(),
     ):
+        yield
+
+
+@contextmanager
+def draft_scope(
+    layout: DraftParallelLayout,
+    *,
+    isolate_pp: bool = False,
+):
+    pp_ctx = draft_pp_context() if isolate_pp else contextlib.nullcontext()
+    with pp_ctx, draft_tp_context(layout), draft_model_scope():
         yield
 
 
