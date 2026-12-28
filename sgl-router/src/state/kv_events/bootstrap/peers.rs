@@ -103,13 +103,9 @@ impl PeerRegistry {
         }
     }
 
-    /// Seed the set from a static list that nothing will update. Marks the
-    /// registry synced like any delivery, so an empty-set verdict never waits
-    /// on a watch that does not exist.
-    pub fn seed_static(&self, peers: Vec<String>) {
-        self.seed_static_at(peers, "", 0);
-    }
-
+    /// Seed the set from a static list that nothing will update, positioned at
+    /// this router's own address. Marks the registry synced like any delivery,
+    /// so an empty-set verdict never waits on a watch that does not exist.
     pub fn seed_static_at(&self, peers: Vec<String>, host: &str, port: u16) {
         let me = host
             .parse::<IpAddr>()
@@ -117,11 +113,6 @@ impl PeerRegistry {
             .map(|ip| SocketAddr::new(ip, port));
         self.state.lock().is_static = true;
         self.publish(peers, me);
-    }
-
-    /// Whether the set came from [`Self::seed_static`].
-    pub fn is_static(&self) -> bool {
-        self.state.lock().is_static
     }
 
     pub fn len(&self) -> usize {

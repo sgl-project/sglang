@@ -6,8 +6,8 @@
 use serde_json::Value;
 
 use super::{
-    call_item, message_item, new_id, now_secs, reasoning_item, response_object, usage_from_chat,
-    EchoContext, Finish,
+    call_id_prefix, call_item, message_item, new_id, now_secs, reasoning_item, response_object,
+    usage_from_chat, EchoContext, Finish,
 };
 
 /// Output order: reasoning, message, function calls.
@@ -78,7 +78,7 @@ pub fn chat_to_response(chat: &Value, echo: &EchoContext) -> Value {
             .and_then(Value::as_str)
             .unwrap_or("");
         output.push(call_item(
-            &new_id("fc"),
+            &new_id(call_id_prefix(name, &echo.tools)),
             &call_id,
             name,
             args,
@@ -185,6 +185,46 @@ mod tests {
         assert_eq!(out[0]["name"], "get_weather");
         assert_eq!(out[0]["arguments"], "{\"city\":\"bj\"}");
         assert!(out[0]["id"].as_str().unwrap().starts_with("fc_"));
+    }
+
+    #[test]
+    fn tool_search_calls_become_tool_search_call_items() {
+        let echo = to_chat(
+            json!({"model": "m", "input": "x", "tools": [
+                {"type": "tool_search", "execution": "client"},
+                {"type": "function", "name": "f"}]}),
+            false,
+        )
+        .unwrap()
+        .echo;
+        let call = |name: &str, args: &str| {
+            json!({"id": name, "type": "function",
+                                                   "function": {"name": name, "arguments": args}})
+        };
+        let r = chat_to_response(
+            &json!({"choices": [{"finish_reason": "tool_calls",
+                                 "message": {"role": "assistant", "content": null,
+                                             "tool_calls": [call("tool_search", "{\"query\":\"cal\"}"),
+                                                            call("f", "{}")]}}]}),
+            &echo,
+        );
+        let out = r["output"].as_array().unwrap();
+        assert_eq!(
+            out[0],
+            json!({"id": out[0]["id"], "type": "tool_search_call", "call_id": "tool_search",
+                   "execution": "client", "arguments": {"query": "cal"}, "status": "completed"})
+        );
+        assert!(out[0]["id"].as_str().unwrap().starts_with("tsc_"));
+        assert_eq!(out[1]["type"], "function_call");
+
+        let r = chat_to_response(
+            &json!({"choices": [{"finish_reason": "tool_calls",
+                                 "message": {"role": "assistant", "content": null,
+                                             "tool_calls": [call("tool_search", "not json")]}}]}),
+            &echo,
+        );
+        assert_eq!(r["output"][0]["status"], "incomplete");
+        assert_eq!(r["output"][0]["arguments"], json!({}));
     }
 
     #[test]
