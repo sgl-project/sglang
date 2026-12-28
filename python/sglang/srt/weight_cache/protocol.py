@@ -3,7 +3,7 @@
 
 The daemon and its engines compare LoadSpec dicts (msgspec.to_builtins) with
 load_spec_mismatches. Also: quantization checks, the environment stamp, rank and
-GPU ids, and the socket paths and messages.
+GPU ids, and the socket paths and length-prefixed MessagePack messages.
 """
 
 from __future__ import annotations
@@ -12,12 +12,12 @@ import functools
 import hashlib
 import importlib.metadata
 import json
-import pickle
 import struct
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+import msgspec
+
 from sglang.srt.environ import envs
-from sglang.srt.utils.serialization import safe_pickle_loads
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -285,7 +285,7 @@ def check_ipc_quant_support(
 
 
 MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 
 class ProtocolVersionError(RuntimeError):
@@ -328,14 +328,14 @@ def handshake_with_daemon(
 
 
 def send_msg(sock, obj: Any) -> None:
-    """Send a length-prefixed pickled message over a socket."""
-    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    """Send a MessagePack payload prefixed by its 4-byte big-endian length."""
+    data = msgspec.msgpack.encode(obj)
     header = struct.pack("!I", len(data))
     sock.sendall(header + data)
 
 
 def recv_msg(sock) -> Any:
-    """Receive a length-prefixed pickled message from a socket."""
+    """Receive one length-prefixed MessagePack message from a socket."""
     header = _recv_exact(sock, 4)
     if header is None:
         raise ConnectionError("Connection closed while reading message header")
@@ -345,7 +345,7 @@ def recv_msg(sock) -> Any:
     data = _recv_exact(sock, length)
     if data is None:
         raise ConnectionError("Connection closed while reading message body")
-    return safe_pickle_loads(data)
+    return msgspec.msgpack.decode(data)
 
 
 def _recv_exact(sock, n: int) -> Optional[bytes]:

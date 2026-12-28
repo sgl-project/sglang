@@ -21,6 +21,7 @@ import contextlib
 import copy
 import json
 import os
+import pickle
 import socket
 import struct
 import tempfile
@@ -44,6 +45,7 @@ from sglang.srt.weight_cache.config import build_load_spec, path_checkpoint_id
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
 from sglang.srt.weight_cache.protocol import (
+    MAX_MSG_SIZE,
     PROTOCOL_VERSION,
     ProtocolVersionError,
     check_protocol_version,
@@ -126,17 +128,55 @@ def _make_message(**overrides):
 
 
 class TestProtocolFraming(CustomTestCase):
-    """Length-prefixed pickle framing over a real socket pair."""
+    """Length-prefixed MessagePack framing over a real socket pair."""
 
     def test_round_trip(self):
+        payload = {
+            "handles": [1, 2, 3],
+            "meta": ["x", 4.5, None, b"\x00\xff"],
+            "flag": True,
+        }
         a, b = socket.socketpair()
-        try:
-            payload = {"handles": [1, 2, 3], "meta": ("x", 4.5), "flag": True}
+        with a, b:
             send_msg(a, payload)
             self.assertEqual(recv_msg(b), payload)
-        finally:
-            a.close()
-            b.close()
+
+    def test_rejects_pickle_without_running_reducer(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = Path(tmpdir) / "unpickled"
+
+            class Probe:
+                def __reduce__(self):
+                    return Path.touch, (marker,)
+
+            for obj in ({"type": "ping"}, Probe()):
+                data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+                a, b = socket.socketpair()
+                with self.subTest(obj=obj), a, b:
+                    a.sendall(struct.pack("!I", len(data)) + data)
+                    with self.assertRaises(msgspec.DecodeError):
+                        recv_msg(b)
+                    self.assertFalse(marker.exists())
+
+    def test_rejects_malformed_msgpack(self):
+        a, b = socket.socketpair()
+        with a, b:
+            a.sendall(struct.pack("!I", 1) + b"\xc1")
+            with self.assertRaises(msgspec.DecodeError):
+                recv_msg(b)
+
+    def test_rejects_oversized_header_before_reading_body(self):
+        a, b = socket.socketpair()
+        with a, b:
+            a.sendall(struct.pack("!I", MAX_MSG_SIZE + 1))
+            a.shutdown(socket.SHUT_WR)
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                recv_msg(b)
+
+    def test_rejects_unsupported_object(self):
+        a, b = socket.socketpair()
+        with a, b, self.assertRaises(TypeError):
+            send_msg(a, {"value": object()})
 
     def test_multiple_messages_are_framed_independently(self):
         a, b = socket.socketpair()
