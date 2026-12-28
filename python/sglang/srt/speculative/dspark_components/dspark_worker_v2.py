@@ -422,8 +422,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         self.num_folded_verify_ids_steps = 0
         self.num_relayed_in_graph_steps = 0
+        draft_window = getattr(self.draft_model, "draft_context_window_size", None)
+        if (
+            draft_window is not None
+            and bundle.resolved_attention_backend != "flashinfer"
+        ):
+            raise ValueError(
+                "DSpark draft SWA requires FlashInfer MLA. "
+                "Set --speculative-draft-attention-backend flashinfer."
+            )
         self._draft_block_spec_info = make_draft_block_spec_info(
-            draft_token_num=int(self.query_token_num), device=self.device
+            draft_token_num=int(self.query_token_num),
+            device=self.device,
+            draft_context_window_size=draft_window,
         )
 
         if getattr(self.draft_model, "uses_own_vocab_modules", False):
