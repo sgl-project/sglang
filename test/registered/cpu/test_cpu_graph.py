@@ -1035,9 +1035,14 @@ class TestCPUGraph(CustomTestCase):
 
         runner.prefill_dynamic_graph_bs1 = None
         self.assertFalse(runner._can_run_prefill_graph(forward_batch))
+        padded_batch = _make_cpu_prefill_forward_batch(num_tokens=120, batch_size=1)
+        self.assertTrue(runner._can_run_prefill_graph(padded_batch))
+
+        runner.is_generation = False
+        self.assertFalse(runner._can_run_prefill_graph(padded_batch))
         self.assertTrue(
             runner._can_run_prefill_graph(
-                _make_cpu_prefill_forward_batch(num_tokens=120, batch_size=1)
+                _make_cpu_prefill_forward_batch(num_tokens=128, batch_size=1)
             )
         )
 
