@@ -40,6 +40,8 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     labels: torch.Tensor
     real_kv_sources: tuple[RealKvSource, ...]
     kv_token_id_vs_position_offset: int
+    # An indexed latent row also has two sources, but its second is not V.
+    fingerprints_v: bool = False
     sub_pool: Optional[str] = None
     first_slot: int = 1
     swa_index_lut: Optional[torch.Tensor] = None
