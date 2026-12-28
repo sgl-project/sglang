@@ -327,24 +327,6 @@ sglang serve --model-path "$MODEL_PATH" \
 ```
 </Accordion>
 
-### Ascend 950
-
-On eight Ascend 950 devices, start with MXFP8 and use MXFP4 for the routed experts in selected MoE blocks if the DiT needs more memory headroom. The example uses 16 of the 36 MoE blocks. Attention, shared experts and modality projections keep MXFP8. Use `quality="high"` in the request. Add `"ulysses_comm_quantization": "fp8"` to opt into lossy MXFP8 Ulysses communication.
-
-```bash Ascend 950 with a resident DiT
-SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16 \
-sglang serve --model-path "$MODEL_PATH" --pipeline-class-name Magi2BasePipeline \
-  --num-gpus 8 --ulysses-degree 8 --quantization mxfp8 \
-  --attention-backend ascend_sparse_attn --attention-backend-config sparsity=0.8 \
-  --component-residency transformer=resident text_encoder=component-offload \
-    vae=component-offload turbo_vae=component-offload audio_vae=component-offload \
-  --use-fsdp-inference false --warmup-mode off
-```
-
-Use `off` for MXFP8 throughout the quantized layers, `gate_up_down` for all routed experts, or `gate_up_down:2-5,20,37` for explicit block indices. More MXFP4 blocks reduce weight memory and can affect quality. ModelSlim checkpoints supply their own recipe.
-
-The sparse attention backend requires MindIE-SD EagleQBSA. Install matching Python and operator builds for the native learnable sink. MHMoE uses the d512 W4A4 or W8A8 operator when supported and falls back to grouped matmul otherwise.
-
 ### Fit longer clips
 
 Layerwise offload trades GPU memory for host RAM and PCIe transfers. Budget about **1 TiB of host RAM** across ranks plus loading overhead for a full BF16 CPU copy. Keep `--dit-offload-prefetch-size 1` and `--dit-layerwise-residency-policy strided` while tuning the resident block count.
