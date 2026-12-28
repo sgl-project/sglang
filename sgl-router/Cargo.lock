@@ -3906,6 +3906,7 @@ dependencies = [
  "dynamo-renderer",
  "futures",
  "hf-hub",
+ "jsonschema",
  "minijinja",
  "regex",
  "serde",
