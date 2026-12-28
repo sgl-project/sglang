@@ -71,7 +71,11 @@ from sglang.srt.layers.attention.dsa.utils import (
     dsa_use_prefill_cp,
     is_dsa_enable_prefill_cp,
 )
-from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
+from sglang.srt.layers.cp.base import (
+    ContextParallelStrategyKind,
+    CPAttentionBackendKind,
+    get_cp_strategy,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import (
     DcpPackedReadPlan,
@@ -2416,7 +2420,13 @@ class AscendAttnBackend(AttentionBackend):
             shard_bound = int(
                 getattr(forward_batch.attn_cp_metadata, "total_seq_lens", num_tokens)
             )
-            local_idx = local_idx[local_idx < shard_bound]
+            # Interleave arange stops before num_tokens. Boolean indexing
+            # otherwise introduces a data-dependent output size on the NPU.
+            if (
+                strategy.kind != ContextParallelStrategyKind.INTERLEAVE
+                or shard_bound < num_tokens
+            ):
+                local_idx = local_idx[local_idx < shard_bound]
         local_positions = global_positions.index_select(0, local_idx)
 
         from sglang.srt.layers.cp.padding import pad_local_rows
@@ -2438,32 +2448,35 @@ class AscendAttnBackend(AttentionBackend):
         extend_lens = [int(x) for x in extend_lens]
         real_num_tokens = min(sum(extend_lens), num_tokens)
 
-        batch_ids_parts = []
-        for batch_id, length in enumerate(extend_lens):
-            if length <= 0:
-                continue
-            batch_ids_parts.append(
-                torch.full((length,), batch_id, dtype=torch.long, device=device)
-            )
-        if batch_ids_parts:
-            batch_ids = torch.cat(batch_ids_parts, dim=0)
+        if len(extend_lens) == 1:
+            local_batch_ids = torch.zeros_like(local_idx)
         else:
-            batch_ids = torch.empty(0, dtype=torch.long, device=device)
-        if batch_ids.shape[0] < num_tokens:
-            batch_ids = torch.cat(
-                [
-                    batch_ids,
-                    torch.zeros(
-                        num_tokens - batch_ids.shape[0],
-                        dtype=torch.long,
-                        device=device,
-                    ),
-                ]
-            )
-        elif batch_ids.shape[0] > num_tokens:
-            batch_ids = batch_ids[:num_tokens]
+            batch_ids_parts = []
+            for batch_id, length in enumerate(extend_lens):
+                if length <= 0:
+                    continue
+                batch_ids_parts.append(
+                    torch.full((length,), batch_id, dtype=torch.long, device=device)
+                )
+            if batch_ids_parts:
+                batch_ids = torch.cat(batch_ids_parts, dim=0)
+            else:
+                batch_ids = torch.empty(0, dtype=torch.long, device=device)
+            if batch_ids.shape[0] < num_tokens:
+                batch_ids = torch.cat(
+                    [
+                        batch_ids,
+                        torch.zeros(
+                            num_tokens - batch_ids.shape[0],
+                            dtype=torch.long,
+                            device=device,
+                        ),
+                    ]
+                )
+            elif batch_ids.shape[0] > num_tokens:
+                batch_ids = batch_ids[:num_tokens]
 
-        local_batch_ids = batch_ids.index_select(0, local_idx)
+            local_batch_ids = batch_ids.index_select(0, local_idx)
         valid_rows = local_idx < real_num_tokens
         pad_rows = local_positions.shape[0] - local_batch_ids.shape[0]
         if pad_rows > 0:
