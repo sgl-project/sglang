@@ -659,6 +659,7 @@ def create_sglang_python_pipeline(
         ServerArgs,
         set_global_server_args,
     )
+    from sglang.multimodal_gen.runtime.utils.common import ensure_srt_runtime_context
 
     kwargs: dict[str, Any] = {
         "model_path": model_path,
@@ -668,6 +669,7 @@ def create_sglang_python_pipeline(
     if pipeline_config_path:
         kwargs["pipeline_config_path"] = pipeline_config_path
     server_args = ServerArgs.from_kwargs(**kwargs)
+    ensure_srt_runtime_context(tp_size=server_args.tp_size)
     set_global_server_args(server_args)
     pipeline = Pi05Pipeline(
         model_path,

@@ -27,6 +27,26 @@ def add_prefix(name: str, prefix: str) -> str:
     return name if not prefix else f"{prefix}.{name}"
 
 
+def ensure_srt_runtime_context(
+    tp_size: int, *, role: str = "diffusion_gpu_worker"
+) -> None:
+    """Publish a placeholder SRT config when this process has none.
+
+    SRT model components read parallel widths while they are constructed. The
+    GPU worker publishes a placeholder before loading a pipeline; in-process
+    callers such as benchmarks have no worker, so they publish the same
+    placeholder here. An already published context is left untouched.
+    """
+    from sglang.srt.runtime_context import get_context, publish
+    from sglang.srt.server_args import ServerArgs as SrtServerArgs
+
+    if get_context()._server_args is None:
+        publish(
+            SrtServerArgs(model_path="dummy", tp_size=tp_size),
+            role=role,
+        )
+
+
 def upload_without_sync(batch, device):
     """Move a batch of host tensors to `device` without waiting for the GPU work already queued.
 
