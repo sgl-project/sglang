@@ -63,20 +63,6 @@ def _schedule(n: int, k: int, gated: bool) -> SmallMSchedule | None:
     return None if best is None else best[1]
 
 
-@cache_once
-def _jit_module(n: int, k: int, gated: bool, schedule: SmallMSchedule) -> Module:
-    epilogue = "SmallMEpilogue::kSwiGLU" if gated else "SmallMEpilogue::kIdentity"
-    args = f"{make_cpp_args(n, k, *schedule)}, {epilogue}, {make_cpp_args(is_arch_support_pdl())}"
-    return load_jit(
-        "hopper_small_m_gemm",
-        *(str(a) for a in (n, k, *schedule, int(gated), int(is_arch_support_pdl()))),
-        cuda_files=["gemm/hopper_small_m_gemm.cuh"],
-        cuda_wrappers=[("run", f"HopperSmallMGemm<{args}>::run")],
-        cuda_arch_policy="specific",
-    )
-
-
-@cache_once
 def can_use_hopper_small_m_gemm(n: int, k: int, *, gated: bool = False) -> bool:
     """Whether an ``[n, k]`` weight has a one-wave schedule on this device."""
     return _schedule(n, k, gated) is not None
@@ -87,7 +73,14 @@ def build_hopper_small_m_gemm(n: int, k: int, gated: bool = False) -> Module:
     schedule = _schedule(n, k, gated)
     if schedule is None:
         raise ValueError(f"hopper_small_m_gemm: unsupported weight shape [{n}, {k}]")
-    return _jit_module(n, k, gated, schedule)
+    args = make_cpp_args(n, k, *schedule, gated, is_arch_support_pdl())
+    return load_jit(
+        "hopper_small_m_gemm",
+        *args,
+        cuda_files=["gemm/hopper_small_m_gemm.cuh"],
+        cuda_wrappers=[("run", f"HopperSmallMGemm<{args}>::run")],
+        cuda_arch_policy="specific",
+    )
 
 
 def _run(x: torch.Tensor, w: torch.Tensor, gated: bool) -> torch.Tensor:

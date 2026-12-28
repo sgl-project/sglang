@@ -106,7 +106,7 @@ def test_scaled_heads(k):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("k", [2048, 4096, 9216])
+@pytest.mark.parametrize("k", [2048, 3840, 4096, 9216])
 def test_residual_norm_feeds_next_gemv(k):
     torch.manual_seed(42)
     n = 2560

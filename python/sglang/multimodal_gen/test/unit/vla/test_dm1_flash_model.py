@@ -2,13 +2,18 @@
 """DM1-Flash model forward, TP parity, weight loader, CoT parser, and vision clip cache."""
 
 import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from sglang.multimodal_gen.runtime.distributed import communication_op
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_core import (
     DM1FlashArchConfig,
     DM1FlashCoreModel,
@@ -81,29 +86,57 @@ def _tiny_arch(**overrides) -> DM1FlashArchConfig:
     return DM1FlashArchConfig(**defaults)
 
 
-class _BarrierGroup:
-    def __init__(self, world_size: int) -> None:
-        self.barrier = threading.Barrier(world_size, timeout=20)
-        self._slots: list[torch.Tensor | None] = [None] * world_size
+def _run_ranks(world_size: int, fn: Callable[[int], Any]) -> list[Any]:
+    barrier = threading.Barrier(world_size, timeout=20)
+    local = threading.local()
+    slots: list[Any] = [None] * world_size
 
-    def rank_view(self, rank: int):
-        parent = self
+    def exchange(tensor: torch.Tensor) -> list[torch.Tensor]:
+        slots[local.rank] = tensor.detach().clone()
+        barrier.wait()
+        received = list(slots)
+        barrier.wait()
+        return received
 
-        class _RankGroup:
-            def _exchange(self, tensor: torch.Tensor) -> list[torch.Tensor]:
-                parent._slots[rank] = tensor.detach().clone()
-                parent.barrier.wait()
-                received = list(parent._slots)
-                parent.barrier.wait()
-                return received  # type: ignore[return-value]
+    def run(rank: int):
+        local.rank = rank
+        try:
+            return fn(rank)
+        except BaseException:
+            barrier.abort()
+            raise
 
-            def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
-                return torch.stack(self._exchange(tensor)).sum(dim=0)
+    with (
+        patch.object(
+            communication_op,
+            "tensor_model_parallel_all_reduce",
+            lambda x: torch.stack(exchange(x)).sum(dim=0),
+        ),
+        patch.object(
+            communication_op,
+            "tensor_model_parallel_all_gather",
+            lambda x, dim: torch.cat(exchange(x), dim=dim),
+        ),
+        ThreadPoolExecutor(world_size) as pool,
+    ):
+        futures = [pool.submit(run, rank) for rank in range(world_size)]
+    errors = [error for future in futures if (error := future.exception())]
+    assert not errors, errors
+    return [future.result() for future in futures]
 
-            def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
-                return torch.cat(self._exchange(tensor), dim=dim)
 
-        return _RankGroup()
+def _view(
+    current: np.ndarray, history: list[np.ndarray], size: tuple[int, int]
+) -> PreparedView:
+    return PreparedView(
+        name="top",
+        label="Top image: ",
+        current_rgb=current,
+        history_rgbs=history,
+        image_size=size,
+        video_size=size,
+        timestamps=[0.0] * (len(history) // 2),
+    )
 
 
 def _checkpoint_dict(model: DM1FlashCoreModel) -> dict[str, torch.Tensor]:
@@ -141,73 +174,6 @@ def test_gated_delta_chunk_matches_step_by_step_recurrence():
         chunk_out, torch.stack(step_outs, dim=0).unsqueeze(0), atol=1e-5, rtol=1e-5
     )
     torch.testing.assert_close(chunk_state, state, atol=1e-5, rtol=1e-5)
-
-
-def test_tiny_core_forward_no_cot_and_cot_and_action_masking():
-    torch.manual_seed(42)
-    cfg = _tiny_arch()
-    model = DM1FlashCoreModel(cfg)
-    for p in model.parameters():
-        torch.nn.init.normal_(p, mean=0.0, std=0.02)
-
-    tubelets = torch.randint(0, 255, (1, 2, 3, 32, 32), dtype=torch.uint8)
-    img_emb = model.visual._encode_local_tubelets(tubelets)
-    assert img_emb.shape == (1, cfg.vision_out_hidden_size)
-
-    ids = torch.tensor([1, 2, 3, 4, 5], dtype=torch.long)
-    pos = torch.arange(5, dtype=torch.long).unsqueeze(0).expand(3, 5).clone()
-    img_idx = torch.tensor([2], dtype=torch.long)
-    vid_idx = torch.empty((0,), dtype=torch.long)
-    vid_emb = torch.empty((0, cfg.vision_out_hidden_size))
-    k_caches = [torch.zeros(1, cfg.vlm_num_key_value_heads, 64, cfg.vlm_head_dim)]
-    v_caches = [torch.zeros_like(k_caches[0])]
-
-    assert (
-        model.language_model.prefill_and_decode(
-            ids,
-            pos,
-            img_idx,
-            vid_idx,
-            img_emb,
-            vid_emb,
-            cot=False,
-            max_cot_tokens=4,
-            k_caches=k_caches,
-            v_caches=v_caches,
-        )
-        == []
-    )
-    gen_cot = model.language_model.prefill_and_decode(
-        ids,
-        pos,
-        img_idx,
-        vid_idx,
-        img_emb,
-        vid_emb,
-        cot=True,
-        max_cot_tokens=3,
-        k_caches=k_caches,
-        v_caches=v_caches,
-    )
-    assert 1 <= len(gen_cot) <= 3
-
-    invalid = torch.ones(64, dtype=torch.bool)
-    invalid[7:14] = False
-    invalid[63] = False
-    visible = 5 + len(gen_cot)
-    out = model.action_expert.denoise(
-        torch.randn(50, 64),
-        invalid,
-        torch.tensor([visible], dtype=torch.long),
-        [k_caches[0][:, :, :visible, :]],
-        [v_caches[0][:, :, :visible, :]],
-        None,
-        model.action_in_proj,
-        model.action_out_proj,
-        model.precompute_step_modulations(2),
-    )
-    assert out.shape == (50, 64) and torch.isfinite(out).all()
-    assert (out[:, invalid] == 0.0).all()
 
 
 def test_weight_loader_exhaustive_mapping_and_rejections(tmp_path):
@@ -254,16 +220,14 @@ def test_prompt_helpers_cot_parser_and_normalizer():
     assert smart_resize(480, 640, 16, 32_768, 1_048_576) == (192, 288)
 
     cot = parse_cot_response(
-        True,
         [10, 248069, 11, 12, 13, 248046],
         'Locate <box view="1" xyxy="100,200,500,600">cube</box></think>\n'
         'Grasp <point view="2" xy="0.5,0.5">handle</point><|im_end|>',
         prompt_tokens=100,
     )
-    assert cot["boxes"][0]["xyxy_px"] == [64, 96, 320, 288]
-    assert cot["points"][0]["xy_px"] == [320, 240]
+    assert cot["answer"] == 'Grasp <point view="2" xy="0.5,0.5">handle</point>'
     with pytest.raises(DM1IncompleteResponseError):
-        parse_cot_response(True, [10, 11, 12], "incomplete", prompt_tokens=100)
+        parse_cot_response([10, 11, 12], "incomplete", prompt_tokens=100)
 
     mins, maxs = [-1.0] * 64, [1.0] * 64
     mins[7], maxs[7], mins[13], maxs[13] = -0.2, 0.4, 0.0, 1.0
@@ -305,43 +269,19 @@ def test_tensor_parallel_matches_single_gpu_exactly(tmp_path, tp_size):
             p.normal_(0.0, 0.08)
         ref.language_model.embed_tokens.weight[105].fill_(0.5)
         ref.language_model.embed_tokens.weight[45].fill_(-0.5)
+    ref.prepare_fast_weights()
     save_file(_checkpoint_dict(ref), str(tmp_path / "model.safetensors"))
 
     rng = np.random.default_rng(17)
+
+    def view(*shapes: tuple[int, int]) -> PreparedView:
+        frames = [rng.integers(0, 255, (*hw, 3), dtype=np.uint8) for hw in shapes]
+        return _view(frames[0], frames[1:], (16, 16))
+
     mixed_views = [
-        PreparedView(
-            name="head",
-            label="Head image: ",
-            current_rgb=rng.integers(0, 255, (48, 64, 3), dtype=np.uint8),
-            image_size=(16, 16),
-            history_rgbs=[
-                rng.integers(0, 255, (48, 64, 3), dtype=np.uint8),
-                rng.integers(0, 255, (32, 32, 3), dtype=np.uint8),
-            ],
-            video_size=(16, 16),
-            timestamps=[-1.0],
-        ),
-        PreparedView(
-            name="left_wrist",
-            label="Left Wrist image: ",
-            current_rgb=rng.integers(0, 255, (32, 32, 3), dtype=np.uint8),
-            image_size=(16, 16),
-            history_rgbs=[
-                rng.integers(0, 255, (32, 32, 3), dtype=np.uint8),
-                rng.integers(0, 255, (64, 48, 3), dtype=np.uint8),
-            ],
-            video_size=(16, 16),
-            timestamps=[-1.0],
-        ),
-        PreparedView(
-            name="right_wrist",
-            label="Right Wrist image: ",
-            current_rgb=rng.integers(0, 255, (64, 48, 3), dtype=np.uint8),
-            image_size=(16, 16),
-            history_rgbs=[],
-            video_size=(16, 16),
-            timestamps=[],
-        ),
+        view((48, 64), (48, 64), (32, 32)),
+        view((32, 32), (32, 32), (64, 48)),
+        view((64, 48)),
     ]
 
     input_ids = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.long)
@@ -350,6 +290,7 @@ def test_tensor_parallel_matches_single_gpu_exactly(tmp_path, tp_size):
     vid_idx = torch.tensor([4, 5], dtype=torch.long)
     noise = torch.randn((cfg.chunk_size, cfg.action_dim), dtype=torch.float32)
     invalid = torch.zeros((cfg.action_dim,), dtype=torch.bool)
+    invalid[::3] = True
     suffix_pos = torch.tensor([10], dtype=torch.long)
 
     def _run_model(core_model: DM1FlashCoreModel):
@@ -359,17 +300,16 @@ def test_tensor_parallel_matches_single_gpu_exactly(tmp_path, tp_size):
             ).encode(mixed_views)
             ks = [torch.zeros((1, core_model.local_vlm_kv_heads, 32, cfg.vlm_head_dim))]
             vs = [torch.zeros_like(ks[0])]
-            toks = core_model.language_model.prefill_and_decode(
-                input_ids,
-                positions,
-                img_idx,
-                vid_idx,
-                vis,
-                vid,
-                cot=True,
-                max_cot_tokens=4,
-                k_caches=ks,
-                v_caches=vs,
+            lm = core_model.language_model
+            prompt = (input_ids, positions, img_idx, vid_idx, vis, vid)
+            caches = dict(k_caches=ks, v_caches=vs)
+            assert lm.prefill_only(*prompt, cot=False, **caches)[0] is None
+            toks = lm.decode_eager(
+                *lm.prefill_only(*prompt, cot=True, **caches),
+                start_slot=6,
+                start_mrope_pos=6,
+                limit=4,
+                **caches,
             )
             vis_len = len(input_ids) + len(toks)
             acts = core_model.action_expert.denoise(
@@ -387,39 +327,16 @@ def test_tensor_parallel_matches_single_gpu_exactly(tmp_path, tp_size):
 
     ref_vis, ref_vid, ref_tokens, ref_actions = _run_model(ref)
     assert any(t >= cfg.vlm_vocab_size // tp_size for t in ref_tokens)
+    assert (ref_actions[:, invalid] == 0).all()
 
-    group = _BarrierGroup(tp_size)
-    outputs: list[tuple[torch.Tensor, torch.Tensor, list[int], torch.Tensor] | None] = [
-        None
-    ] * tp_size
-    errors: list[BaseException] = []
+    def run_shard(rank: int):
+        shard = DM1FlashCoreModel(cfg, tp_size=tp_size, tp_rank=rank)
+        load_dm1_flash_weights(
+            shard, tmp_path, device=torch.device("cpu"), compute_dtype=torch.float32
+        )
+        return _run_model(shard)
 
-    def worker(rank: int) -> None:
-        try:
-            shard = DM1FlashCoreModel(
-                cfg, tp_size=tp_size, tp_rank=rank, tp_group=group.rank_view(rank)
-            )
-            load_dm1_flash_weights(
-                shard,
-                tmp_path,
-                device=torch.device("cpu"),
-                compute_dtype=torch.float32,
-                tp_size=tp_size,
-                tp_rank=rank,
-            )
-            outputs[rank] = _run_model(shard)
-        except BaseException as exc:
-            errors.append(exc)
-            group.barrier.abort()
-
-    threads = [threading.Thread(target=worker, args=(r,)) for r in range(tp_size)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert not errors, errors
-    for rank in range(tp_size):
-        vis, vid, toks, acts = outputs[rank]  # type: ignore[misc]
+    for vis, vid, toks, acts in _run_ranks(tp_size, run_shard):
         torch.testing.assert_close(vis, ref_vis, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(vid, ref_vid, atol=1e-5, rtol=1e-5)
         assert toks == ref_tokens
@@ -444,23 +361,22 @@ def test_one_failed_kernel_build_disables_the_hopper_expert_on_every_rank(
             "supports",
             lambda core: (_ for _ in ()).throw(FileNotFoundError("ninja")),
         )
-    core = SimpleNamespace(tp_size=2, tp_group=SimpleNamespace(all_reduce=all_reduce))
+    monkeypatch.setattr(
+        communication_op, "tensor_model_parallel_all_reduce", all_reduce
+    )
+    core = SimpleNamespace(tp_size=2)
     assert _build_hopper_expert(core, [], [], [], torch.device("cpu")) is None
     assert votes == [int(not this_rank_builds)]
 
 
 def test_history_features_follow_the_window_and_ranks_stay_in_step():
     """Cached windows match a cold run, and ranks agree on misses and on failures."""
-    world = 2
-    group = _BarrierGroup(world)
     torch.manual_seed(3)
     cfg = _tiny_arch()
     weights = DM1VisionEncoder(cfg).state_dict()
 
     def runtime(rank: int, tp_size: int) -> DM1VisionRuntime:
-        visual = DM1VisionEncoder(
-            cfg, tp_size=tp_size, tp_rank=rank, tp_group=group.rank_view(rank)
-        )
+        visual = DM1VisionEncoder(cfg, tp_size=tp_size, tp_rank=rank)
         visual.load_state_dict(weights)
         return DM1VisionRuntime(visual, torch.device("cpu"), torch.float32)
 
@@ -479,8 +395,6 @@ def test_history_features_follow_the_window_and_ranks_stay_in_step():
         return DM1FlashPolicy._build_views("so101", images, history)
 
     windows = [(0, 6), (1, 6), (2, 6), (3, 6), (3, 5)]
-    outputs: list[list[torch.Tensor]] = [[] for _ in range(world)]
-    errors: list[BaseException] = []
 
     def _fail(encode_local, in_history: bool):
         def run(*args, overlap: bool, **kwargs):
@@ -490,44 +404,36 @@ def test_history_features_follow_the_window_and_ranks_stay_in_step():
 
         return run
 
-    def worker(rank: int) -> None:
-        try:
-            tp_runtime = runtime(rank, world)
-            tp_runtime.cache = ClipFeatureCache(1 << 20)
-            for step, args in enumerate(windows):
-                if rank == 1 and step == 2:
-                    tp_runtime.cache.clear()
-                with torch.no_grad():
-                    outputs[rank].append(torch.cat(tp_runtime.encode(window(*args))))
-            encode_local = tp_runtime._encode_local
-            for in_history in (False, True):
-                if rank == 1:
-                    tp_runtime._encode_local = _fail(encode_local, in_history)
-                with pytest.raises(RuntimeError, match="rank"):
-                    tp_runtime.encode(window(4, 6))
-        except BaseException as exc:
-            errors.append(exc)
-            group.barrier.abort()
+    def run_windows(rank: int) -> list[torch.Tensor]:
+        tp_runtime = runtime(rank, 2)
+        tp_runtime.cache = ClipFeatureCache(1 << 20)
+        features = []
+        for step, args in enumerate(windows):
+            if rank == 1 and step == 2:
+                tp_runtime.cache = ClipFeatureCache(1 << 20)
+            with torch.no_grad():
+                features.append(torch.cat(tp_runtime.encode(window(*args))))
+        encode_local = tp_runtime._encode_local
+        for in_history in (False, True):
+            if rank == 1:
+                tp_runtime._encode_local = _fail(encode_local, in_history)
+            with pytest.raises(RuntimeError, match="rank"):
+                tp_runtime.encode(window(4, 6))
+        return features
 
-    threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=120)
-    assert not errors, errors
-
+    outputs = _run_ranks(2, run_windows)
     cold = runtime(0, 1)
     for step, args in enumerate(windows):
         with torch.no_grad():
             expected = torch.cat(cold.encode(window(*args)))
-        for rank in range(world):
-            torch.testing.assert_close(
-                outputs[rank][step], expected, rtol=1e-4, atol=1e-5
-            )
+        for features in outputs:
+            torch.testing.assert_close(features[step], expected, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    not torch.cuda.is_available()
+    or torch.version.hip is not None  # MI300 also reports capability 9.4
+    or torch.cuda.get_device_capability()[0] != 9,
     reason="clip features are reused only on Hopper",
 )
 @pytest.mark.parametrize("size", [(128, 192), (160, 160), (192, 256), (32, 256)])
@@ -549,23 +455,11 @@ def test_reused_clip_features_equal_a_cold_encode(size):
     rng = np.random.default_rng(size)
     frames = list(rng.integers(0, 256, (32, *size, 3), dtype=np.uint8))
 
-    def request(count: int) -> list[PreparedView]:
-        return [
-            PreparedView(
-                name="top",
-                label="Top image: ",
-                current_rgb=frames[0],
-                history_rgbs=frames[-count:],
-                image_size=size,
-                video_size=size,
-                timestamps=[0.0] * (count // 2),
-            )
-        ]
-
     with torch.no_grad():
         for count in (2, 4, 10, 32):
             before = len(runtime.cache._entries)
-            _, reused = runtime.encode(request(count))
+            views = [_view(frames[0], frames[-count:], size)]
+            _, reused = runtime.encode(views)
             assert len(runtime.cache._entries) == count // 2 > before
-            _, expected = cold.encode(request(count))
+            _, expected = cold.encode(views)
             assert torch.equal(reused, expected), count

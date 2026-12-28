@@ -1612,6 +1612,8 @@ class Scheduler(
             self.worker.defer_cache_release = True
 
         while self._running:
+            # loop variables would keep the inputs of a finished request mapped while idle
+            item = req = req_or_group = None
             self._reap_finalizes()
 
             # Update queue depth for metrics
@@ -1773,8 +1775,6 @@ class Scheduler(
                 if self.metrics is not None:
                     for _, req in items:
                         self.metrics.finish(id(req), error=True)
-            # loop variables would keep the inputs of this request mapped while idle
-            item = req = None
 
         self._drain_deferred_replies()
         self._log_batch_metrics_summary()

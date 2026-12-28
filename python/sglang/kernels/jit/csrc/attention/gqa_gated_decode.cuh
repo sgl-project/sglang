@@ -53,15 +53,6 @@ inline constexpr float kNoScore = -1.0e30f;  // finite, so merging empty splits 
 using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
 using fvec_t = AlignedVector<fp32x2_t, 2>;
 
-/// Reduce over the lanes that share lane % kStride within kSize lanes.
-template <uint32_t kStride, uint32_t kSize, typename F>
-SGL_DEVICE float reduce_stride(float value, const F& op) {
-#pragma unroll
-  for (uint32_t i = kStride; i < kSize; i *= 2)
-    value = op(value, __shfl_xor_sync(warp::kFullMask, value, i));
-  return value;
-}
-
 }  // namespace device::gqa_gated_decode
 
 template <uint32_t kGroup, uint32_t kSplits, uint32_t kWarps, bool kUsePDL>
@@ -73,8 +64,6 @@ __global__ void __launch_bounds__(kWarps* device::kWarpThreads)
   constexpr uint32_t kStride = kSplits * kWarps;
   static_assert(kWarps > kGroup, "one warp per query head and one for the key");
   static_assert(kScores <= kWarpThreads && kWarps * kGroup <= kWarpThreads, "one lane per score and per warp state");
-  const auto max_op = [](float x, float y) { return fmaxf(x, y); };
-  const auto sum_op = [](float x, float y) { return x + y; };
   __shared__ alignas(16) float s_row[kGroup + 1][kDim];
   __shared__ float2 s_weight[kWarps][kGroup];
   __shared__ alignas(16) float s_value[kWarps][kGroup][kDim];
@@ -208,11 +197,11 @@ __global__ void __launch_bounds__(kWarps* device::kWarpThreads)
     }
     const float total = warp::reduce_sum_scatter(score);
     const bool valid = first + lane % kScores / kGroup * kStride <= slot;
-    const float next = fmaxf(max, reduce_stride<kGroup, kScores>(valid ? total : kNoScore, max_op));
+    const float next = fmaxf(max, warp::reduce_max<kGroup, kScores>(valid ? total : kNoScore));
     const float alpha = expf(max - next);
     const float p = valid ? expf(total - next) : 0.0f;
     max = next;
-    sum = fmaf(sum, alpha, reduce_stride<kGroup, kScores>(p, sum_op));
+    sum = fmaf(sum, alpha, warp::reduce_sum<kGroup, kScores>(p));
 #pragma unroll
     for (uint32_t h = 0; h < kGroup; ++h) {
       const float a = warp::broadcast(alpha, h);
@@ -244,7 +233,7 @@ __global__ void __launch_bounds__(kWarps* device::kWarpThreads)
   if (lane < kGroup) s_weight[warp_id][lane] = {max, sum};
   __syncthreads();
   const float2 other = s_weight[lane / kGroup % kWarps][lane % kGroup];
-  const float block_max = reduce_stride<kGroup, kWarps * kGroup>(other.x, max_op);
+  const float block_max = warp::reduce_max<kGroup, kWarps * kGroup>(other.x);
   const float alpha = expf(max - block_max);
 #pragma unroll
   for (uint32_t h = 0; h < kGroup; ++h) {
@@ -259,7 +248,7 @@ __global__ void __launch_bounds__(kWarps* device::kWarpThreads)
     }
   }
   if (warp_id == 0) {
-    const float total = reduce_stride<kGroup, kWarps * kGroup>(other.y * expf(other.x - block_max), sum_op);
+    const float total = warp::reduce_sum<kGroup, kWarps * kGroup>(other.y * expf(other.x - block_max));
     if (lane < kGroup) params.weight[(kv * kGroup + lane) * kSplits + split] = {block_max, total};
   }
   __syncthreads();

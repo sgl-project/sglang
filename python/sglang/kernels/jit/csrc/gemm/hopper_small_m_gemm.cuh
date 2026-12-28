@@ -22,17 +22,15 @@
 
 namespace sglang {
 
-/// What a CTA does with its accumulators. kSwiGLU treats w as gate rows then up rows and stores silu(gate) * up.
-enum class SmallMEpilogue { kIdentity, kSwiGLU };
-
-template <uint32_t N_, uint32_t K_, uint32_t kTileN_, uint32_t kSplits_, uint32_t kStages_, SmallMEpilogue kEpilogue_>
+/// kGated treats w as gate rows then up rows and stores silu(gate) * up.
+template <uint32_t N_, uint32_t K_, uint32_t kTileN_, uint32_t kSplits_, uint32_t kStages_, bool kGated_>
 struct SmallMGemmTrait {
   static constexpr uint32_t N = N_;
   static constexpr uint32_t K = K_;
   static constexpr uint32_t kTileN = kTileN_;
   static constexpr uint32_t kSplits = kSplits_;
   static constexpr uint32_t kStages = kStages_;
-  static constexpr bool kGated = kEpilogue_ == SmallMEpilogue::kSwiGLU;
+  static constexpr bool kGated = kGated_;
 
   static constexpr uint32_t kMaxM = 64;
   static constexpr uint32_t kBlockK = 64;  // one 128-byte swizzle span
@@ -238,16 +236,9 @@ __global__ __launch_bounds__(Trait::kNumThreads, 1) void hopper_small_m_gemm_ker
   }
 }
 
-template <
-    uint32_t N,
-    uint32_t K,
-    uint32_t kTileN,
-    uint32_t kSplits,
-    uint32_t kStages,
-    SmallMEpilogue kEpilogue,
-    bool kUsePDL>
+template <uint32_t N, uint32_t K, uint32_t kTileN, uint32_t kSplits, uint32_t kStages, bool kGated, bool kUsePDL>
 struct HopperSmallMGemm {
-  using Trait = SmallMGemmTrait<N, K, kTileN, kSplits, kStages, kEpilogue>;
+  using Trait = SmallMGemmTrait<N, K, kTileN, kSplits, kStages, kGated>;
 
   static void run(const tvm::ffi::TensorView x, const tvm::ffi::TensorView w, const tvm::ffi::TensorView out) {
     using namespace host;

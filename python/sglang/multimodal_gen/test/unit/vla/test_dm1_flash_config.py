@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    DM1_FLASH_MODEL_TYPE,
     DM1FlashPipelineConfig,
     is_dm1_flash_package,
     validate_dm1_flash_checkpoint_dir,
@@ -25,12 +24,14 @@ from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
 )
 
 
-def _make_checkpoint(tmp_path):
+def _make_checkpoint(
+    tmp_path, model_type="dm1_flash", architecture="DM1FlashForCausalLM"
+):
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
-                "model_type": DM1_FLASH_MODEL_TYPE,
-                "architectures": ["DM05Qwen35ForCausalLM"],
+                "model_type": model_type,
+                "architectures": [architecture],
                 "action_dim": 64,
                 "chunk_size": 50,
                 "vlm_config": {
@@ -68,6 +69,23 @@ def _make_server_args(tmp_path, **cfg_overrides):
     cfg = DM1FlashPipelineConfig(**cfg_overrides)
     args = SimpleNamespace(
         num_gpus=1,
+        tp_size=1,
+        dp_size=1,
+        sp_degree=1,
+        pp_size=1,
+        disagg_role="monolithic",
+        disagg_mode=False,
+        enable_cfg_parallel=False,
+        quantization=None,
+        dit_cpu_offload=False,
+        dit_layerwise_offload=False,
+        image_encoder_cpu_offload=False,
+        text_encoder_cpu_offload=False,
+        enable_torch_compile=False,
+        webui=False,
+        lora_path=None,
+        attention_backend=None,
+        cache_dit_config=None,
         model_path=str(ckpt),
         served_model_name="Dexmal/DM1-Flash",
         revision=None,
@@ -76,13 +94,22 @@ def _make_server_args(tmp_path, **cfg_overrides):
         output_path=None,
         comfyui_mode=False,
     )
+    cfg.check_pipeline_config()
     cfg.validate_server_args(args)
     return args
 
 
-def test_registry_and_package_detection(tmp_path):
-    ckpt = _make_checkpoint(tmp_path)
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("dm1_flash", "DM1FlashForCausalLM"),
+        ("dexbotic_dm05_qwen35", "DM05Qwen35ForCausalLM"),
+    ],
+)
+def test_registry_and_package_detection(tmp_path, names):
+    ckpt = _make_checkpoint(tmp_path, *names)
     assert is_dm1_flash_package(str(ckpt))
+    validate_dm1_flash_checkpoint_dir(ckpt)
     assert get_non_diffusers_pipeline_name(str(ckpt)) == "DM1FlashPipeline"
     assert get_non_diffusers_pipeline_name("Dexmal/DM1-Flash") == "DM1FlashPipeline"
     assert is_registered_diffusion_model_path("Dexmal/DM1-Flash")
@@ -109,9 +136,7 @@ def test_checkpoint_validation_rejects_missing_and_mismatched_files(tmp_path):
 
     (ckpt / "norm_stats.json").write_text("{}")
     (ckpt / "config.json").write_text(
-        json.dumps(
-            {"model_type": DM1_FLASH_MODEL_TYPE, "action_dim": 32, "chunk_size": 50}
-        )
+        json.dumps({"model_type": "dm1_flash", "action_dim": 32, "chunk_size": 50})
     )
     with pytest.raises(ValueError, match="action_dim=64"):
         validate_dm1_flash_checkpoint_dir(ckpt)
@@ -137,6 +162,7 @@ def test_validate_server_args_accepts_valid_tp_and_dp(
         ({"disagg_role": "encode"}, "monolithic"),
         ({"quantization": "fp8"}, "autocast and quantization disabled"),
         ({"dit_cpu_offload": True}, "offload"),
+        ({"lora_path": "adapter"}, "lora-path"),
     ],
 )
 def test_validate_server_args_rejects_unsupported_flags(tmp_path, overrides, match):
@@ -202,6 +228,22 @@ def test_sampling_params_contract_and_defaults(tmp_path):
         so101_req.build_request_extra()["vla"]["observation"]["joint_units"]
         == "lerobot_degrees"
     )
+
+    # The router sends pose requests with their units already resolved to radians.
+    pose_req = build_action_sampling_params(
+        {
+            "prompt": "pick up the block",
+            "images": {"top": frame, "wrist": frame},
+            "state": [0.1] * 7,
+            "robot": "so101",
+            "control": "tcp",
+            "state_space": "tcp",
+            "joint_units": "radians",
+        },
+        args,
+    )
+    pose_obs = pose_req.build_request_extra()["vla"]["observation"]
+    assert pose_obs["joint_units"] == "radians"
 
 
 @pytest.mark.parametrize(

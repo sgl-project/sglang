@@ -14,6 +14,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.mm.process import resize_rgb
 from sglang.multimodal_gen.runtime.ipc.shared_frames import frame_digest
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_core import (
     DM1VisionEncoder,
@@ -38,23 +39,6 @@ _HOST_THREADS = 8
 # cuBLAS sums a matmul with few rows in another order (splitK, seen up to 124 rows in
 # version 13.4), so smaller batches are padded to keep a clip's features independent of its batch.
 _MIN_BATCH_PATCHES = 512
-
-
-def resize_bicubic_uint8_cpu(
-    frames_nhwc: np.ndarray, out_h: int, out_w: int
-) -> torch.Tensor:
-    """Antialiased bicubic uint8 resize of ``[N, H, W, 3]`` to ``[N, 3, out_h, out_w]``."""
-    writable = np.array(frames_nhwc, dtype=np.uint8, copy=True, order="C")
-    tensor = torch.from_numpy(writable).permute(0, 3, 1, 2)
-    if tensor.shape[-2] == out_h and tensor.shape[-1] == out_w:
-        return tensor
-    return F.interpolate(
-        tensor,
-        size=(out_h, out_w),
-        mode="bicubic",
-        align_corners=False,
-        antialias=True,
-    )
 
 
 class ClipFeatureCache:
@@ -86,10 +70,6 @@ class ClipFeatureCache:
         while self.used_bytes > self.max_bytes:
             _, evicted = self._entries.popitem(last=False)
             self.used_bytes -= evicted.nbytes
-
-    def clear(self) -> None:
-        self._entries.clear()
-        self.used_bytes = 0
 
 
 class _RotaryTables(msgspec.Struct):
@@ -293,7 +273,6 @@ class DM1VisionRuntime:
             max_workers=min(_HOST_THREADS, os.cpu_count() or 1),
             thread_name_prefix="dm1-vision",
         )
-        self._resize_rgb: Callable[..., torch.Tensor] | None = None
         self._fused: FusedVit | None = None
         self._side_stream: torch.cuda.Stream | None = None
         self._pixel_lut: torch.Tensor | None = None
@@ -309,12 +288,6 @@ class DM1VisionRuntime:
 
     def _init_cuda(self) -> None:
         self._side_stream = torch.cuda.Stream(device=self.device)
-        try:
-            from sglang.kernels.ops.mm.process import resize_rgb
-        except ImportError as exc:
-            logger.warning("DM1-Flash resizes frames on the CPU: %s", exc)
-            return
-        self._resize_rgb = resize_rgb
         if self.compute_dtype != torch.bfloat16:
             return
         try:
@@ -333,15 +306,18 @@ class DM1VisionRuntime:
         return staging.to(self.device, non_blocking=True)
 
     def _resize_group(self, frames: list[np.ndarray], size: Size) -> torch.Tensor:
-        if self._resize_rgb is None:
-            return resize_bicubic_uint8_cpu(np.stack(frames), *size).to(self.device)
+        if self._side_stream is None:
+            pixels = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2)
+            return F.interpolate(
+                pixels, size=size, mode="bicubic", align_corners=False, antialias=True
+            ).to(self.device)
         source = self._upload(frames)
         if self._pixel_lut is None:
-            return self._resize_rgb(
+            return resize_rgb(
                 source, *size, filter="bicubic", reference="torchvision"
             ).permute(0, 3, 1, 2)
         patch = self.visual.patch_size
-        return self._resize_rgb(
+        return resize_rgb(
             source,
             *size,
             filter="bicubic",
@@ -454,7 +430,7 @@ class DM1VisionRuntime:
             # The side stream keeps this exchange from waiting for queued ViT work.
             with torch.cuda.stream(self._side_stream):
                 votes = torch.tensor([ok, *hits], dtype=torch.int32, device=self.device)
-                votes = _tp_all_reduce(votes, self.visual.tp_size, self.visual.tp_group)
+                votes = _tp_all_reduce(votes, self.visual.tp_size)
                 all_ok, *hits = [
                     count == self.visual.tp_size for count in votes.tolist()
                 ]

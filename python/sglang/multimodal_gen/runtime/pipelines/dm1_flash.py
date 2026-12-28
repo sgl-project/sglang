@@ -9,7 +9,6 @@ import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
     DM1FlashPipelineConfig,
-    dm1_flash_default_joint_units,
 )
 from sglang.multimodal_gen.configs.sample.dm1_flash import DM1FlashSamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
@@ -54,32 +53,10 @@ class DM1FlashActionStage(PipelineStage):
         if not frames_attached(frames, group):
             raise RuntimeError("DM1-Flash could not map the shared camera frames")
         result = self.policy.predict(
-            instruction=obs["prompt"],
-            images=obs["images"],
-            state=obs["state"],
-            robot=obs["robot"],
-            mode=obs["mode"],
-            control=obs["control"],
-            state_space=obs["state_space"],
-            history_frames=obs.get("history_frames"),
-            history_steps=obs.get("history_steps"),
-            current_action_step=obs.get("current_action_step", 0),
-            noise=obs.get("noise"),
+            **obs,
             seed=batch.seed,
             num_inference_steps=batch.num_inference_steps,
-            max_cot_tokens=obs["max_cot_tokens"],
-            enable_cuda_graph=options.get("enable_cuda_graph", True),
-            joint_units=obs.get(
-                "joint_units",
-                dm1_flash_default_joint_units(obs["robot"], obs["state_space"]),
-            ),
-            calibration=obs.get("calibration"),
-            franka_rpy=obs.get("franka_rpy", False),
-            yam_joint_values=obs.get("yam_joint_values"),
-            include_joint_commands=obs.get("include_joint_commands", False),
-            include_ik_diagnostics=obs.get("include_ik_diagnostics", False),
-            include_history_diagnostics=obs.get("include_history_diagnostics", False),
-            so101_eef_joint=obs.get("so101_eef_joint", False),
+            enable_cuda_graph=options["enable_cuda_graph"],
         )
         actions = result["actions"]
         payload = {

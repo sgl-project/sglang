@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native PyTorch implementation of Dexmal DM1-Flash (DM05Qwen35ForCausalLM).
+"""Native PyTorch implementation of Dexmal DM1-Flash (DM1FlashForCausalLM).
 
 Implements the exact Qwen3.5 vision encoder, 32-layer hybrid GatedDeltaNet plus
 full-attention VLM backbone with greedy CoT decoding, and 8-layer AdaRMSNorm
@@ -9,17 +9,15 @@ conditional Flow Matching action expert.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from typing import Any
 
 import msgspec
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers.vision_utils import get_vision_position_ids
 
-from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    validate_dm1_flash_tp_dims,
-)
+from sglang.multimodal_gen.runtime.distributed import communication_op
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_decode import (
     fused_decode_layers,
     fused_lm_head,
@@ -255,12 +253,7 @@ def _offset_rmsnorm(
         and target_dtype == torch.bfloat16
     ):
         x_2d = x.to(torch.bfloat16).reshape(-1, x.shape[-1]).contiguous()
-        w_bf16 = (
-            weight_compute
-            if weight_compute is not None
-            else weight.to(torch.bfloat16).contiguous()
-        )
-        return _sgl_kernel.gemma_rmsnorm(x_2d, w_bf16, eps).view(x.shape)
+        return _sgl_kernel.gemma_rmsnorm(x_2d, weight_compute, eps).view(x.shape)
     xf = x.float()
     inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     y = xf * inv * (1.0 + weight.float())
@@ -298,40 +291,14 @@ def _interleaved_mrope_cos_sin(
     return angles.cos(), angles.sin()
 
 
-def _merge_order(
-    grid: torch.Tensor, height: int, width: int, merge: int
-) -> torch.Tensor:
-    return (
-        grid.view(height // merge, merge, width // merge, merge)
-        .permute(0, 2, 1, 3)
-        .reshape(height * width)
-    )
+def _tp_all_reduce(x: torch.Tensor, tp_size: int) -> torch.Tensor:
+    return x if tp_size <= 1 else communication_op.tensor_model_parallel_all_reduce(x)
 
 
-def _tp_all_reduce(x: torch.Tensor, tp_size: int, tp_group: Any = None) -> torch.Tensor:
+def _tp_all_gather(x: torch.Tensor, dim: int, tp_size: int) -> torch.Tensor:
     if tp_size <= 1:
         return x
-    if tp_group is not None:
-        return tp_group.all_reduce(x)
-    from sglang.multimodal_gen.runtime.distributed.communication_op import (
-        tensor_model_parallel_all_reduce,
-    )
-
-    return tensor_model_parallel_all_reduce(x)
-
-
-def _tp_all_gather(
-    x: torch.Tensor, dim: int, tp_size: int, tp_group: Any = None
-) -> torch.Tensor:
-    if tp_size <= 1:
-        return x
-    if tp_group is not None:
-        return tp_group.all_gather(x, dim)
-    from sglang.multimodal_gen.runtime.distributed.communication_op import (
-        tensor_model_parallel_all_gather,
-    )
-
-    return tensor_model_parallel_all_gather(x, dim)
+    return communication_op.tensor_model_parallel_all_gather(x, dim)
 
 
 def kv_shard_spec(
@@ -351,22 +318,6 @@ def kv_shard_spec(
         )
     kv_idx = tp_rank // (tp_size // num_kv_heads)
     return 1, kv_idx, kv_idx + 1
-
-
-def validate_arch_tp_size(cfg: DM1FlashArchConfig, tp_size: int) -> None:
-    """Validate that tp_size cleanly divides all sharded DM1FlashArchConfig dimensions."""
-    validate_dm1_flash_tp_dims(
-        tp_size,
-        vlm_linear_num_key_heads=cfg.vlm_linear_num_key_heads,
-        vlm_linear_num_value_heads=cfg.vlm_linear_num_value_heads,
-        vlm_num_attention_heads=cfg.vlm_num_attention_heads,
-        vlm_num_key_value_heads=cfg.vlm_num_key_value_heads,
-        vlm_intermediate_size=cfg.vlm_intermediate_size,
-        vlm_vocab_size=cfg.vlm_vocab_size,
-        action_num_attention_heads=cfg.action_num_attention_heads,
-        action_num_key_value_heads=cfg.action_num_key_value_heads,
-        action_intermediate_size=cfg.action_intermediate_size,
-    )
 
 
 class _VisionBlock(nn.Module):
@@ -445,13 +396,11 @@ class DM1VisionEncoder(nn.Module):
         *,
         tp_size: int = 1,
         tp_rank: int = 0,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.tp_size = tp_size
         self.tp_rank = tp_rank
-        self.tp_group = tp_group
         self.patch_size = cfg.vision_patch_size
         self.temporal_patch = cfg.vision_temporal_patch_size
         self.merge_size = cfg.vision_spatial_merge_size
@@ -503,9 +452,12 @@ class DM1VisionEncoder(nn.Module):
         if cached is not None and cached[0].device == device:
             return cached
         side = self.pos_side
-        merge = self.merge_size
-        y = torch.linspace(0, side - 1, grid_h, dtype=torch.float32).unsqueeze(1)
-        x = torch.linspace(0, side - 1, grid_w, dtype=torch.float32).unsqueeze(0)
+        coords = get_vision_position_ids(
+            torch.tensor([[1, grid_h, grid_w]]), self.merge_size
+        )
+        rows, cols = coords.unbind(1)
+        y = torch.linspace(0, side - 1, grid_h, dtype=torch.float32)[rows]
+        x = torch.linspace(0, side - 1, grid_w, dtype=torch.float32)[cols]
         y0 = y.long()
         x0 = x.long()
         y1 = (y0 + 1).clamp(max=side - 1)
@@ -513,39 +465,17 @@ class DM1VisionEncoder(nn.Module):
         dy = y - y0
         dx = x - x0
         index = torch.stack(
-            (
-                _merge_order(y0 * side + x0, grid_h, grid_w, merge),
-                _merge_order(y0 * side + x1, grid_h, grid_w, merge),
-                _merge_order(y1 * side + x0, grid_h, grid_w, merge),
-                _merge_order(y1 * side + x1, grid_h, grid_w, merge),
-            )
+            (y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1)
         ).to(device)
         frac = torch.stack(
-            (
-                _merge_order((1.0 - dy) * (1.0 - dx), grid_h, grid_w, merge),
-                _merge_order((1.0 - dy) * dx, grid_h, grid_w, merge),
-                _merge_order(dy * (1.0 - dx), grid_h, grid_w, merge),
-                _merge_order(dy * dx, grid_h, grid_w, merge),
-            )
+            ((1.0 - dy) * (1.0 - dx), (1.0 - dy) * dx, dy * (1.0 - dx), dy * dx)
         ).to(device)
         table = self.pos_embed.weight.float()
         corners = F.embedding(index, table) * frac.unsqueeze(-1)
         learned = corners[0] + corners[1] + corners[2] + corners[3]
 
-        y_pos = (
-            torch.arange(grid_h, dtype=torch.float32)
-            .unsqueeze(1)
-            .expand(grid_h, grid_w)
-        )
-        x_pos = (
-            torch.arange(grid_w, dtype=torch.float32)
-            .unsqueeze(0)
-            .expand(grid_h, grid_w)
-        )
-        inv = self.inv_freq.to(device)
-        y_ang = torch.outer(_merge_order(y_pos, grid_h, grid_w, merge).to(device), inv)
-        x_ang = torch.outer(_merge_order(x_pos, grid_h, grid_w, merge).to(device), inv)
-        angle = torch.cat((y_ang, x_ang, y_ang, x_ang), dim=-1)
+        angle = (coords.to(device)[..., None] * self.inv_freq.to(device)).flatten(1)
+        angle = torch.cat((angle, angle), dim=-1)
         cos = angle.cos().unsqueeze(1)
         sin = angle.sin().unsqueeze(1)
         if len(self._pos_cache) >= 16:
@@ -613,9 +543,7 @@ class DM1VisionEncoder(nn.Module):
         """Collect every rank's equally sized tubelet features in rank order."""
         # Every rank holds the whole ViT and encodes its own tubelets, so one gather
         # replaces 49 all-reduces per forward.
-        return _tp_all_gather(
-            local, dim=0, tp_size=self.tp_size, tp_group=self.tp_group
-        )
+        return _tp_all_gather(local, dim=0, tp_size=self.tp_size)
 
 
 def _pytorch_chunk_gated_delta_rule(
@@ -761,11 +689,9 @@ class _DM1GatedDeltaNet(nn.Module):
         cfg: DM1FlashArchConfig,
         *,
         tp_size: int = 1,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
         self.tp_size = tp_size
-        self.tp_group = tp_group
         self.num_k_heads = cfg.vlm_linear_num_key_heads // tp_size
         self.num_v_heads = cfg.vlm_linear_num_value_heads // tp_size
         self.head_k_dim = cfg.vlm_linear_key_head_dim
@@ -829,33 +755,19 @@ class _DM1GatedDeltaNet(nn.Module):
     def _project_inputs(
         self, normed: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self._packed_in_proj is not None:
-            all_proj = F.linear(normed, self._packed_in_proj)
-            conv_dim = 2 * self.key_dim + self.value_dim
-            return all_proj.split(
-                [conv_dim, self.value_dim, self.num_v_heads, self.num_v_heads],
-                dim=-1,
-            )
-        return (
-            self.in_proj_qkv(normed),
-            self.in_proj_z(normed),
-            self.in_proj_b(normed),
-            self.in_proj_a(normed),
+        conv_dim = 2 * self.key_dim + self.value_dim
+        return F.linear(normed, self._packed_in_proj).split(
+            [conv_dim, self.value_dim, self.num_v_heads, self.num_v_heads], dim=-1
         )
 
     def _gated_norm(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         if x.device.type == "cuda" and self.out_proj.weight.dtype == torch.bfloat16:
             from sglang.kernels.ops.attention.fla.fused_norm_gate import rms_norm_gated
 
-            w = (
-                self._norm_weight_compute
-                if self._norm_weight_compute is not None
-                else self.norm.weight.to(torch.bfloat16).contiguous()
-            )
             return rms_norm_gated(
                 x.reshape(-1, self.head_v_dim).contiguous(),
                 z.reshape(-1, self.head_v_dim).contiguous(),
-                w,
+                self._norm_weight_compute,
                 None,
                 activation="silu",
                 eps=self.rms_norm_eps,
@@ -903,7 +815,7 @@ class _DM1GatedDeltaNet(nn.Module):
         z = raw_z.view(length, self.num_v_heads, self.head_v_dim)
         gated = self._gated_norm(core[0], z).reshape(length, self.value_dim)
         return (
-            _tp_all_reduce(self.out_proj(gated), self.tp_size, self.tp_group),
+            _tp_all_reduce(self.out_proj(gated), self.tp_size),
             state_vk,
             conv_tail,
         )
@@ -927,14 +839,9 @@ class _DM1GatedDeltaNet(nn.Module):
                 fused_recurrent_gated_delta_rule_packed_decode,
             )
 
-            conv_w = (
-                self._conv_weight_2d
-                if self._conv_weight_2d is not None
-                else self.conv1d.weight.squeeze(1).to(normed.dtype).contiguous()
-            )
             raw_3d = raw_qkv.unsqueeze(-1).contiguous()
             _sgl_kernel.causal_conv1d_update(
-                raw_3d, conv_tail, conv_w, None, True, None, None, -1
+                raw_3d, conv_tail, self._conv_weight_2d, None, True, None, None, -1
             )
             if out_buf is None:
                 out_buf = torch.empty(
@@ -958,7 +865,7 @@ class _DM1GatedDeltaNet(nn.Module):
             )
             z = raw_z.view(self.num_v_heads, self.head_v_dim)
             gated = self._gated_norm(out_buf[0, 0], z).reshape(1, self.value_dim)
-            return _tp_all_reduce(self.out_proj(gated), self.tp_size, self.tp_group)
+            return _tp_all_reduce(self.out_proj(gated), self.tp_size)
 
         tail_2d = conv_tail[0].transpose(0, 1)
         window = torch.cat((tail_2d, raw_qkv), dim=0)
@@ -980,7 +887,7 @@ class _DM1GatedDeltaNet(nn.Module):
         state_vk[0].copy_(next_kv.transpose(-1, -2))
         z = raw_z.view(self.num_v_heads, self.head_v_dim)
         gated = self._gated_norm(core, z).reshape(1, self.value_dim)
-        return _tp_all_reduce(self.out_proj(gated), self.tp_size, self.tp_group)
+        return _tp_all_reduce(self.out_proj(gated), self.tp_size)
 
 
 class _DM1FullAttention(nn.Module):
@@ -995,11 +902,9 @@ class _DM1FullAttention(nn.Module):
         *,
         tp_size: int = 1,
         tp_rank: int = 0,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
         self.tp_size = tp_size
-        self.tp_group = tp_group
         self.num_heads = num_heads // tp_size
         self.num_kv_heads, _, _ = kv_shard_spec(num_kv_heads, tp_size, tp_rank)
         self.head_dim = head_dim
@@ -1054,15 +959,10 @@ class _DM1FullAttention(nn.Module):
         self, normed: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         length = normed.shape[0]
-        if self._packed_qkv is not None:
-            q_dim = 2 * self.num_heads * self.head_dim
-            kv_dim = self.num_kv_heads * self.head_dim
-            qkv = F.linear(normed, self._packed_qkv)
-            qg_raw, k_raw, v_raw = qkv.split([q_dim, kv_dim, kv_dim], dim=-1)
-        else:
-            qg_raw = self.q_proj(normed)
-            k_raw = self.k_proj(normed)
-            v_raw = self.v_proj(normed)
+        q_dim = 2 * self.num_heads * self.head_dim
+        kv_dim = self.num_kv_heads * self.head_dim
+        qkv = F.linear(normed, self._packed_qkv)
+        qg_raw, k_raw, v_raw = qkv.split([q_dim, kv_dim, kv_dim], dim=-1)
         qg = qg_raw.view(length, self.num_heads, 2, self.head_dim)
         q = _offset_rmsnorm(
             qg[:, :, 0],
@@ -1119,7 +1019,6 @@ class _DM1FullAttention(nn.Module):
         return _tp_all_reduce(
             self.o_proj(out.reshape(length, self.num_heads * self.head_dim)),
             self.tp_size,
-            self.tp_group,
         )
 
     def _triton_decode_attn(
@@ -1213,7 +1112,6 @@ class _DM1FullAttention(nn.Module):
         return _tp_all_reduce(
             self.o_proj(out.reshape(1, self.num_heads * self.head_dim)),
             self.tp_size,
-            self.tp_group,
         )
 
     def decode_step(
@@ -1276,7 +1174,6 @@ class _DM1FullAttention(nn.Module):
         return _tp_all_reduce(
             self.o_proj(out.reshape(horizon, self.num_heads * self.head_dim)),
             self.tp_size,
-            self.tp_group,
         )
 
 
@@ -1287,11 +1184,9 @@ class _SwiGLUMLP(nn.Module):
         intermediate_size: int,
         *,
         tp_size: int = 1,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
         self.tp_size = tp_size
-        self.tp_group = tp_group
         self.local_inter = intermediate_size // tp_size
         self.gate_proj = nn.Linear(hidden_size, self.local_inter, bias=False)
         self.up_proj = nn.Linear(hidden_size, self.local_inter, bias=False)
@@ -1312,25 +1207,20 @@ class _SwiGLUMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._packed_gate_up is not None:
-            gu = F.linear(x, self._packed_gate_up)
-            if (
-                _sgl_kernel is not None
-                and x.device.type == "cuda"
-                and x.dtype == torch.bfloat16
-            ):
-                act = torch.empty(
-                    (x.shape[0], self.local_inter), dtype=x.dtype, device=x.device
-                )
-                _sgl_kernel.silu_and_mul(gu, act)
-            else:
-                gate, up = gu.split(self.local_inter, dim=-1)
-                act = F.silu(gate.float()).to(x.dtype) * up
-            return _tp_all_reduce(self.down_proj(act), self.tp_size, self.tp_group)
-        out = self.down_proj(
-            F.silu(self.gate_proj(x).float()).to(x.dtype) * self.up_proj(x)
-        )
-        return _tp_all_reduce(out, self.tp_size, self.tp_group)
+        gu = F.linear(x, self._packed_gate_up)
+        if (
+            _sgl_kernel is not None
+            and x.device.type == "cuda"
+            and x.dtype == torch.bfloat16
+        ):
+            act = torch.empty(
+                (x.shape[0], self.local_inter), dtype=x.dtype, device=x.device
+            )
+            _sgl_kernel.silu_and_mul(gu, act)
+        else:
+            gate, up = gu.split(self.local_inter, dim=-1)
+            act = F.silu(gate.float()).to(x.dtype) * up
+        return _tp_all_reduce(self.down_proj(act), self.tp_size)
 
 
 class _DM1VlmLayer(nn.Module):
@@ -1341,7 +1231,6 @@ class _DM1VlmLayer(nn.Module):
         *,
         tp_size: int = 1,
         tp_rank: int = 0,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
         self.layer_type = cfg.vlm_layer_types[layer_idx]
@@ -1362,19 +1251,15 @@ class _DM1VlmLayer(nn.Module):
                 rotary_dim,
                 tp_size=tp_size,
                 tp_rank=tp_rank,
-                tp_group=tp_group,
             )
         elif self.layer_type == "linear_attention":
-            self.linear_attn = _DM1GatedDeltaNet(
-                cfg, tp_size=tp_size, tp_group=tp_group
-            )
+            self.linear_attn = _DM1GatedDeltaNet(cfg, tp_size=tp_size)
         else:
             raise ValueError(f"Unsupported DM1 VLM layer type: {self.layer_type}")
         self.mlp = _SwiGLUMLP(
             cfg.vlm_hidden_size,
             cfg.vlm_intermediate_size,
             tp_size=tp_size,
-            tp_group=tp_group,
         )
         self._in_norm_w_compute: torch.Tensor | None = None
         self._post_norm_w_compute: torch.Tensor | None = None
@@ -1404,19 +1289,15 @@ class DM1VlmBackbone(nn.Module):
         *,
         tp_size: int = 1,
         tp_rank: int = 0,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.tp_size = tp_size
         self.tp_rank = tp_rank
-        self.tp_group = tp_group
         self.embed_tokens = nn.Embedding(cfg.vlm_vocab_size, cfg.vlm_hidden_size)
         self.layers = nn.ModuleList(
             [
-                _DM1VlmLayer(
-                    cfg, i, tp_size=tp_size, tp_rank=tp_rank, tp_group=tp_group
-                )
+                _DM1VlmLayer(cfg, i, tp_size=tp_size, tp_rank=tp_rank)
                 for i in range(cfg.vlm_num_layers)
             ]
         )
@@ -1460,7 +1341,7 @@ class DM1VlmBackbone(nn.Module):
         table = local_logits.new_zeros((2, self.tp_size), dtype=torch.float32)
         table[0, self.tp_rank] = local_max_val[0]
         table[1, self.tp_rank] = local_max_idx[0] + v_start
-        table = _tp_all_reduce(table, self.tp_size, self.tp_group)
+        table = _tp_all_reduce(table, self.tp_size)
         best_rank = table[0].argmax(dim=0, keepdim=True)
         return table[1].index_select(0, best_rank).long()
 
@@ -1469,7 +1350,7 @@ class DM1VlmBackbone(nn.Module):
 
     def _fused_decode_layers(self, *args: Any) -> torch.Tensor:
         def all_reduce(x: torch.Tensor) -> torch.Tensor:
-            return _tp_all_reduce(x, self.tp_size, self.tp_group)
+            return _tp_all_reduce(x, self.tp_size)
 
         return fused_decode_layers(
             self, *args, all_reduce if self.tp_size > 1 else None
@@ -1491,9 +1372,6 @@ class DM1VlmBackbone(nn.Module):
         torch.Tensor | None, list[torch.Tensor | None], list[torch.Tensor | None]
     ]:
         """Run VLM prefill, populate full-attention KV caches, and return initial token + recurrent states."""
-        length = int(input_ids.shape[0])
-        if length == 0 or length > _MAX_CONTEXT:
-            raise ValueError(f"DM1 prompt length {length} outside [1, {_MAX_CONTEXT}]")
         hidden = self.embed_tokens(input_ids).float()
         if img_idx.numel() > 0:
             hidden.index_copy_(0, img_idx, image_embeds.float())
@@ -1662,42 +1540,24 @@ class DM1VlmBackbone(nn.Module):
             )
         return self._predict_next_token_tensor(step_h)
 
-    def prefill_and_decode(
+    def decode_eager(
         self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        img_idx: torch.Tensor,
-        vid_idx: torch.Tensor,
-        image_embeds: torch.Tensor,
-        video_embeds: torch.Tensor,
+        first_token: torch.Tensor,
+        recurrent_states: list[torch.Tensor | None],
+        conv_tails: list[torch.Tensor | None],
         *,
-        cot: bool,
-        max_cot_tokens: int,
+        start_slot: int,
+        start_mrope_pos: int,
+        limit: int,
         k_caches: list[torch.Tensor],
         v_caches: list[torch.Tensor],
-        prefill: Callable[..., Any] | None = None,
     ) -> list[int]:
-        first_token, recurrent_states, conv_tails = (prefill or self.prefill_only)(
-            input_ids,
-            positions,
-            img_idx,
-            vid_idx,
-            image_embeds,
-            video_embeds,
-            cot=cot,
-            k_caches=k_caches,
-            v_caches=v_caches,
-        )
-        if not cot or first_token is None:
-            return []
-
-        length = int(input_ids.shape[0])
+        """Greedy decode from the state of a CoT prefill, updated in place."""
         generated: list[int] = []
         token_id = int(first_token.item())
-        slot = length
-        mrope_pos = int(positions.max().item()) + 1
-        limit = min(max_cot_tokens, _MAX_CONTEXT - length)
-        device = input_ids.device
+        slot = start_slot
+        mrope_pos = start_mrope_pos
+        device = first_token.device
 
         for _ in range(limit):
             generated.append(token_id)
@@ -1748,7 +1608,6 @@ class _DM1ActionLayer(nn.Module):
         *,
         tp_size: int = 1,
         tp_rank: int = 0,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
         rotary_dim = int(cfg.action_head_dim * cfg.action_partial_rotary_factor)
@@ -1767,13 +1626,11 @@ class _DM1ActionLayer(nn.Module):
             rotary_dim,
             tp_size=tp_size,
             tp_rank=tp_rank,
-            tp_group=tp_group,
         )
         self.mlp = _SwiGLUMLP(
             cfg.action_hidden_size,
             cfg.action_intermediate_size,
             tp_size=tp_size,
-            tp_group=tp_group,
         )
 
 
@@ -1786,16 +1643,13 @@ class DM1ActionExpert(nn.Module):
         *,
         tp_size: int = 1,
         tp_rank: int = 0,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         h = cfg.action_hidden_size
         self.layers = nn.ModuleList(
             [
-                _DM1ActionLayer(
-                    cfg, tp_size=tp_size, tp_rank=tp_rank, tp_group=tp_group
-                )
+                _DM1ActionLayer(cfg, tp_size=tp_size, tp_rank=tp_rank)
                 for _ in range(cfg.action_num_layers)
             ]
         )
@@ -1917,16 +1771,13 @@ class DM1FlashCoreModel(nn.Module):
         *,
         tp_size: int = 1,
         tp_rank: int = 0,
-        tp_group: Any = None,
     ) -> None:
         super().__init__()
-        validate_arch_tp_size(cfg, tp_size)
         if not (0 <= tp_rank < tp_size):
             raise ValueError(f"DM1-Flash tp_rank={tp_rank} outside [0, {tp_size})")
         self.cfg = cfg
         self.tp_size = tp_size
         self.tp_rank = tp_rank
-        self.tp_group = tp_group
         self.local_vlm_kv_heads, _, _ = kv_shard_spec(
             cfg.vlm_num_key_value_heads, tp_size, tp_rank
         )
@@ -1936,15 +1787,9 @@ class DM1FlashCoreModel(nn.Module):
             + cfg.vlm_linear_num_value_heads * cfg.vlm_linear_value_head_dim
         ) // tp_size
         h = cfg.action_hidden_size
-        self.visual = DM1VisionEncoder(
-            cfg, tp_size=tp_size, tp_rank=tp_rank, tp_group=tp_group
-        )
-        self.language_model = DM1VlmBackbone(
-            cfg, tp_size=tp_size, tp_rank=tp_rank, tp_group=tp_group
-        )
-        self.action_expert = DM1ActionExpert(
-            cfg, tp_size=tp_size, tp_rank=tp_rank, tp_group=tp_group
-        )
+        self.visual = DM1VisionEncoder(cfg, tp_size=tp_size, tp_rank=tp_rank)
+        self.language_model = DM1VlmBackbone(cfg, tp_size=tp_size, tp_rank=tp_rank)
+        self.action_expert = DM1ActionExpert(cfg, tp_size=tp_size, tp_rank=tp_rank)
         self.action_in_proj = nn.Linear(cfg.action_dim, h, bias=True)
         self.action_out_proj = nn.Linear(h, cfg.action_dim, bias=True)
         self.time_mlp_in = nn.Linear(h, h, bias=True)

@@ -60,9 +60,9 @@ SGL_DEVICE void wgmma_pin(float (&acc)[kNum]) {
   ",%80,%81,%82,%83,%84,%85,%86,%87,%88,%89,%90,%91,%92,%93,%94,%95,%96,%97,%98,%99"                     \
   ",%100,%101,%102,%103,%104,%105,%106,%107,%108,%109,%110,%111,%112,%113,%114,%115,%116,%117,%118,%119" \
   ",%120,%121,%122,%123,%124,%125,%126,%127"
-#define SGL_WG_ASM(n, regs, a, b, p, tb, outs, ...)                                               \
+#define SGL_WG_ASM(n, regs, a, b, p, outs, ...)                                                   \
   asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, " p ", 0;\nwgmma.mma_async.sync.aligned.m64n" #n \
-               "k16.f32.bf16.bf16 {" regs "}, " a ", " b ", p, 1, 1" tb ";\n}"                    \
+               "k16.f32.bf16.bf16 {" regs "}, " a ", " b ", p, 1, 1, 0, 0;\n}"                    \
                : outs                                                                             \
                : __VA_ARGS__)
 
@@ -75,20 +75,12 @@ SGL_DEVICE void wgmma_m64k16_bf16(float (&acc)[N / 2], uint64_t desc_a, uint64_t
 #define SGL_WG_IN "l"(desc_a), "l"(desc_b), "r"(flag)
 #define SGL_WG_ARGS(...) __VA_ARGS__
   if constexpr (N == 16) {
-    SGL_WG_ASM(16, SGL_WG_S0, "%8", "%9", "%10", ", 0, 0", SGL_WG_ARGS(SGL_WG_R8(acc, 0)), SGL_WG_IN);
+    SGL_WG_ASM(16, SGL_WG_S0, "%8", "%9", "%10", SGL_WG_ARGS(SGL_WG_R8(acc, 0)), SGL_WG_IN);
   } else if constexpr (N == 32) {
     SGL_WG_ASM(
-        32,
-        SGL_WG_S0 SGL_WG_S8,
-        "%16",
-        "%17",
-        "%18",
-        ", 0, 0",
-        SGL_WG_ARGS(SGL_WG_R8(acc, 0), SGL_WG_R8(acc, 8)),
-        SGL_WG_IN);
+        32, SGL_WG_S0 SGL_WG_S8, "%16", "%17", "%18", SGL_WG_ARGS(SGL_WG_R8(acc, 0), SGL_WG_R8(acc, 8)), SGL_WG_IN);
   } else if constexpr (N == 64) {
-    SGL_WG_ASM(
-        64, SGL_WG_S0 SGL_WG_S8 SGL_WG_S16, "%32", "%33", "%34", ", 0, 0", SGL_WG_ARGS(SGL_WG_R32(acc, 0)), SGL_WG_IN);
+    SGL_WG_ASM(64, SGL_WG_S0 SGL_WG_S8 SGL_WG_S16, "%32", "%33", "%34", SGL_WG_ARGS(SGL_WG_R32(acc, 0)), SGL_WG_IN);
   } else if constexpr (N == 80) {
     SGL_WG_ASM(
         80,
@@ -96,39 +88,17 @@ SGL_DEVICE void wgmma_m64k16_bf16(float (&acc)[N / 2], uint64_t desc_a, uint64_t
         "%40",
         "%41",
         "%42",
-        ", 0, 0",
         SGL_WG_ARGS(SGL_WG_R32(acc, 0), SGL_WG_R8(acc, 32)),
         SGL_WG_IN);
-  } else if constexpr (N == 128) {
+  } else {
+    static_assert(N == 128, "unsupported wgmma N");
     SGL_WG_ASM(
         128,
         SGL_WG_S0 SGL_WG_S8 SGL_WG_S16 SGL_WG_S32 SGL_WG_S40,
         "%64",
         "%65",
         "%66",
-        ", 0, 0",
         SGL_WG_ARGS(SGL_WG_R32(acc, 0), SGL_WG_R32(acc, 32)),
-        SGL_WG_IN);
-  } else if constexpr (N == 160) {
-    SGL_WG_ASM(
-        160,
-        SGL_WG_S0 SGL_WG_S8 SGL_WG_S16 SGL_WG_S32 SGL_WG_S40 SGL_WG_S64,
-        "%80",
-        "%81",
-        "%82",
-        ", 0, 0",
-        SGL_WG_ARGS(SGL_WG_R32(acc, 0), SGL_WG_R32(acc, 32), SGL_WG_R8(acc, 64), SGL_WG_R8(acc, 72)),
-        SGL_WG_IN);
-  } else {
-    static_assert(N == 256, "unsupported wgmma N");
-    SGL_WG_ASM(
-        256,
-        SGL_WG_S0 SGL_WG_S8 SGL_WG_S16 SGL_WG_S32 SGL_WG_S40 SGL_WG_S64 SGL_WG_S80,
-        "%128",
-        "%129",
-        "%130",
-        ", 0, 0",
-        SGL_WG_ARGS(SGL_WG_R32(acc, 0), SGL_WG_R32(acc, 32), SGL_WG_R32(acc, 64), SGL_WG_R32(acc, 96)),
         SGL_WG_IN);
   }
 #undef SGL_WG_IN

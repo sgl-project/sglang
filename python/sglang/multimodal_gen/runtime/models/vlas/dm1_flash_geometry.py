@@ -15,26 +15,24 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import msgspec
 
 from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    DM1_FLASH_SO101_MOTORS as SO101_MOTORS,
+    DM1_FLASH_SO101_MOTORS,
+    DM1_FLASH_SO101_NEXARM_CALIBRATION_SHA256,
+    dm1_flash_robot_cameras,
+    dm1_flash_robot_width,
 )
-from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    DM1_FLASH_SO101_NEXARM_CALIBRATION_SHA256 as SO101_NEXARM_CALIBRATION_SHA256,
+from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_ik import (
+    compose,
+    conjugate,
+    multiply,
+    rotate,
+    solve_joint_plan,
 )
-from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    dm1_flash_robot_cameras as robot_cameras,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    dm1_flash_robot_width as robot_width,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    dm1_flash_validate_so101_calibration,
-)
-from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_ik import solve_joint_plan
 
 CHUNK_SIZE = 50
 ACTION_WIDTH = 64
@@ -56,12 +54,6 @@ ROBOT_SOURCES: dict[str, str] = {
 }
 
 
-def robot_source(robot: str) -> str:
-    if robot not in ROBOT_SOURCES:
-        raise ValueError(f"Unknown DM1-Flash robot: {robot!r}")
-    return ROBOT_SOURCES[robot]
-
-
 def canonical_robot_name(name: str) -> str:
     lowered = name.strip().lower()
     aliases = {
@@ -74,199 +66,107 @@ def canonical_robot_name(name: str) -> str:
     return aliases.get(lowered, lowered)
 
 
-class Vec3(msgspec.Struct, frozen=True):
-    x: float
-    y: float
-    z: float
+# Position xyz then rotation wxyz.
+Pose = tuple[float, float, float, float, float, float, float]
 
-    def as_list(self) -> list[float]:
-        return [self.x, self.y, self.z]
+_X, _Y, _Z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+_IDENTITY = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
 
-    def add(self, other: Vec3) -> Vec3:
-        return Vec3(self.x + other.x, self.y + other.y, self.z + other.z)
 
-    def sub(self, other: Vec3) -> Vec3:
-        return Vec3(self.x - other.x, self.y - other.y, self.z - other.z)
+def _norm(vec: Sequence[float]) -> float:
+    return math.hypot(vec[0], math.hypot(vec[1], vec[2]))
 
-    def scale(self, factor: float) -> Vec3:
-        return Vec3(self.x * factor, self.y * factor, self.z * factor)
 
-    def dot(self, other: Vec3) -> float:
-        return self.x * other.x + self.y * other.y + self.z * other.z
+def _scale(vec: Sequence[float], factor: float) -> tuple[float, float, float]:
+    return (vec[0] * factor, vec[1] * factor, vec[2] * factor)
 
-    def cross(self, other: Vec3) -> Vec3:
-        return Vec3(
-            self.y * other.z - self.z * other.y,
-            self.z * other.x - self.x * other.z,
-            self.x * other.y - self.y * other.x,
+
+def _axis_angle(axis: Sequence[float], angle: float) -> tuple[float, ...]:
+    return (math.cos(0.5 * angle), *_scale(axis, math.sin(0.5 * angle)))
+
+
+def _from_vector(vec: Sequence[float]) -> tuple[float, ...]:
+    angle = _norm(vec)
+    if angle < 1e-8:
+        a2 = angle * angle
+        return (1.0 - a2 / 8.0, *_scale(vec, 0.5 - a2 / 48.0))
+    return _axis_angle(_scale(vec, 1.0 / angle), angle)
+
+
+def _from_rpy(rpy: Sequence[float]) -> tuple[float, ...]:
+    roll, pitch, yaw = rpy
+    return multiply(
+        multiply(_axis_angle(_Z, yaw), _axis_angle(_Y, pitch)), _axis_angle(_X, roll)
+    )
+
+
+def _rotation_vector(rotation: Sequence[float]) -> tuple[float, float, float]:
+    w, *vec = rotation
+    # Pick the principal rotation with a deterministic sign at exactly pi.
+    leading = w or next((comp for comp in vec if comp), 0.0)
+    sign = -1.0 if leading < 0.0 else 1.0
+    length = _norm(vec)
+    if length < 1e-8:
+        return _scale(vec, 2.0 * sign)
+    return _scale(vec, sign * 2.0 * math.atan2(length, abs(w)) / length)
+
+
+def _nearest_rpy(
+    rotation: Sequence[float], previous: Sequence[float]
+) -> tuple[float, float, float]:
+    r0, r1, r2 = (rotate(rotation, axis) for axis in (_X, _Y, _Z))
+    horizontal = math.hypot(r0[0], r0[1])
+    pitch = math.atan2(-r0[2], horizontal)
+    sign_p = 1.0 if pitch >= 0.0 else -1.0
+    if horizontal < 1e-7:
+        principal = (math.atan2(r1[0], r1[1]) * sign_p, pitch, 0.0)
+    else:
+        principal = (math.atan2(r1[2], r2[2]), pitch, math.atan2(r0[1], r0[0]))
+
+    def lift(branch: Sequence[float]) -> tuple[float, ...]:
+        return tuple(
+            angle + math.tau * round((prior - angle) / math.tau)
+            for angle, prior in zip(branch, previous)
         )
 
-    def magnitude(self) -> float:
-        return math.hypot(self.x, math.hypot(self.y, self.z))
+    def score(angles: Sequence[float]) -> float:
+        a, b, c = (angle - prior for angle, prior in zip(angles, previous))
+        return a**2 + b**2 + c**2
+
+    a = lift(principal)
+    b = lift((principal[0] + math.pi, math.pi - principal[1], principal[2] + math.pi))
+    result = a if score(a) <= score(b) else b
+    if abs(math.cos(pitch)) < 1e-10:
+        prior = previous[0] - sign_p * previous[2]
+        inv = principal[0] + math.tau * round((prior - principal[0]) / math.tau)
+        adjust = (inv - prior) * 0.5
+        c = (previous[0] + adjust, a[1], previous[2] - sign_p * adjust)
+        if score(c) < score(result):
+            result = c
+    return result
 
 
-VEC3_ZERO = Vec3(0.0, 0.0, 0.0)
-VEC3_X = Vec3(1.0, 0.0, 0.0)
-VEC3_Y = Vec3(0.0, 1.0, 0.0)
-VEC3_Z = Vec3(0.0, 0.0, 1.0)
+def _values(target: Sequence[float], opening_range: float) -> list[float]:
+    # A pose row ends in the gripper opening.
+    return [*target[:3], *_rotation_vector(target[3:7]), target[7] * opening_range]
 
 
-class Rotation(msgspec.Struct, frozen=True):
-    w: float
-    v: Vec3
-
-    @classmethod
-    def identity(cls) -> Rotation:
-        return cls(1.0, VEC3_ZERO)
-
-    @classmethod
-    def axis_angle(cls, axis: Vec3, angle: float) -> Rotation:
-        half = 0.5 * angle
-        return cls(math.cos(half), axis.scale(math.sin(half)))
-
-    @classmethod
-    def from_vector(cls, vec: Vec3) -> Rotation:
-        angle = vec.magnitude()
-        if angle < 1e-8:
-            a2 = angle * angle
-            return cls(1.0 - a2 / 8.0, vec.scale(0.5 - a2 / 48.0))
-        return cls.axis_angle(vec.scale(1.0 / angle), angle)
-
-    @classmethod
-    def from_rpy(cls, rpy: tuple[float, float, float]) -> Rotation:
-        roll, pitch, yaw = rpy
-        return (
-            cls.axis_angle(VEC3_Z, yaw)
-            .compose(cls.axis_angle(VEC3_Y, pitch))
-            .compose(cls.axis_angle(VEC3_X, roll))
-        )
-
-    def compose(self, other: Rotation) -> Rotation:
-        return Rotation(
-            self.w * other.w - self.v.dot(other.v),
-            other.v.scale(self.w).add(self.v.scale(other.w)).add(self.v.cross(other.v)),
-        )
-
-    def inverse(self) -> Rotation:
-        return Rotation(self.w, self.v.scale(-1.0))
-
-    def apply(self, vec: Vec3) -> Vec3:
-        twice_cross = self.v.cross(vec).scale(2.0)
-        return vec.add(twice_cross.scale(self.w)).add(self.v.cross(twice_cross))
-
-    def vector(self) -> Vec3:
-        # Pick the principal rotation with a deterministic sign at exactly pi.
-        sign = 1.0
-        if self.w < 0.0:
-            sign = -1.0
-        elif self.w == 0.0:
-            for comp in (self.v.x, self.v.y, self.v.z):
-                if comp != 0.0:
-                    if comp < 0.0:
-                        sign = -1.0
-                    break
-        length = self.v.magnitude()
-        if length < 1e-8:
-            return self.v.scale(2.0 * sign)
-        return self.v.scale(sign * 2.0 * math.atan2(length, abs(self.w)) / length)
-
-    def nearest_rpy(
-        self, previous: tuple[float, float, float]
-    ) -> tuple[float, float, float]:
-        r0 = self.apply(VEC3_X)
-        r1 = self.apply(VEC3_Y)
-        r2 = self.apply(VEC3_Z)
-        horizontal = math.hypot(r0.x, r0.y)
-        pitch = math.atan2(-r0.z, horizontal)
-        if horizontal < 1e-7:
-            sign_p = 1.0 if pitch >= 0.0 else -1.0
-            principal = (math.atan2(r1.x, r1.y) * sign_p, pitch, 0.0)
-        else:
-            principal = (math.atan2(r1.z, r2.z), pitch, math.atan2(r0.y, r0.x))
-
-        def lift(branch: tuple[float, float, float]) -> tuple[float, float, float]:
-            return (
-                branch[0] + math.tau * round((previous[0] - branch[0]) / math.tau),
-                branch[1] + math.tau * round((previous[1] - branch[1]) / math.tau),
-                branch[2] + math.tau * round((previous[2] - branch[2]) / math.tau),
-            )
-
-        def score(angles: tuple[float, float, float]) -> float:
-            return (
-                (angles[0] - previous[0]) ** 2
-                + (angles[1] - previous[1]) ** 2
-                + (angles[2] - previous[2]) ** 2
-            )
-
-        a = lift(principal)
-        b = lift(
-            (principal[0] + math.pi, math.pi - principal[1], principal[2] + math.pi)
-        )
-        result = a if score(a) <= score(b) else b
-        if abs(math.cos(pitch)) < 1e-10:
-            sign_p = 1.0 if pitch >= 0.0 else -1.0
-            prior = previous[0] - sign_p * previous[2]
-            inv = principal[0] + math.tau * round((prior - principal[0]) / math.tau)
-            adjust = (inv - prior) * 0.5
-            c = (previous[0] + adjust, a[1], previous[2] - sign_p * adjust)
-            if score(c) < score(result):
-                result = c
-        return result
+def _chain(
+    links: Sequence[Sequence[float]], angles: Sequence[float], *tail: Pose
+) -> Pose:
+    position, rotation = _IDENTITY[:3], _IDENTITY[3:]
+    for link, angle in zip(links, angles):
+        position, rotation = compose(position, rotation, link)
+        rotation = multiply(rotation, _axis_angle(link[7:10], angle))
+    for pose in tail:
+        position, rotation = compose(position, rotation, pose)
+    return (*position, *rotation)
 
 
-class Pose(msgspec.Struct, frozen=True):
-    position: Vec3
-    rotation: Rotation
-
-    @classmethod
-    def identity(cls) -> Pose:
-        return cls(VEC3_ZERO, Rotation.identity())
-
-    @classmethod
-    def from_quaternion(
-        cls, pos: tuple[float, float, float], quat: tuple[float, float, float, float]
-    ) -> Pose:
-        return cls(Vec3(*pos), Rotation(quat[0], Vec3(quat[1], quat[2], quat[3])))
-
-    @classmethod
-    def from_values(cls, vals: tuple[float, ...]) -> Pose:
-        return cls(
-            Vec3(vals[0], vals[1], vals[2]),
-            Rotation.from_vector(Vec3(vals[3], vals[4], vals[5])),
-        )
-
-    def compose(self, other: Pose) -> Pose:
-        return Pose(
-            self.position.add(self.rotation.apply(other.position)),
-            self.rotation.compose(other.rotation),
-        )
-
-    def inverse(self) -> Pose:
-        inv_rot = self.rotation.inverse()
-        return Pose(inv_rot.apply(self.position.scale(-1.0)), inv_rot)
-
-
-class Target(msgspec.Struct, frozen=True):
-    pose: Pose
-    opening: float
-
-    def values(self, opening_range: float) -> list[float]:
-        rotvec = self.pose.rotation.vector()
-        return [
-            self.pose.position.x,
-            self.pose.position.y,
-            self.pose.position.z,
-            rotvec.x,
-            rotvec.y,
-            rotvec.z,
-            self.opening * opening_range,
-        ]
-
-
-class JointDef(msgspec.Struct, frozen=True):
-    origin: Pose
-    axis: Vec3
-    bounds: tuple[float, float]
+def _pose(
+    pos: tuple[float, float, float], quat: tuple[float, float, float, float]
+) -> Pose:
+    return (*pos, *quat)
 
 
 def _j(
@@ -274,26 +174,30 @@ def _j(
     quat: tuple[float, float, float, float],
     axis: tuple[float, float, float],
     bounds: tuple[float, float],
-) -> JointDef:
-    return JointDef(Pose.from_quaternion(pos, quat), Vec3(*axis), bounds)
+) -> tuple[float, ...]:
+    return (*pos, *quat, *axis, *bounds)
 
 
-class ArmModel(msgspec.Struct, frozen=True):
+class ArmModel(msgspec.Struct, frozen=True, kw_only=True):
     name: str
-    joints: tuple[JointDef, ...]
-    end_from_joint: Pose
+    # Rows of origin xyz, origin wxyz, axis xyz, lower and upper limit.
+    joints: tuple[tuple[float, ...], ...]
+    end_from_joint: Pose = _IDENTITY
     flange_from_contact: Pose
     native_link: str
-    base_link: str
+    base_link: str = "base_link"
     frame_key: str
-    tool_rotation: tuple[tuple[int, int, int], ...]
-    calibration_kind: str | None
-    axis_convention: str | None
-    tcp_gripper_max: float
-    tcp_gripper_unit: str
-    joint_step_rad: float
-    position_tolerance_m: float
-    rotation_tolerance_rad: float
+    calibration_kind: str | None = None
+    axis_convention: str | None = None
+    # A range of 1.0 is a unitless opening fraction, any other range is metres.
+    tcp_gripper_max: float = 1.0
+    joint_step_rad: float = 0.08
+    position_tolerance_m: float = 0.003
+    rotation_tolerance_rad: float = 0.05
+
+    @property
+    def tcp_gripper_unit(self) -> str:
+        return "fraction" if self.tcp_gripper_max == 1.0 else "metres"
 
 
 _DOSW1 = ArmModel(
@@ -343,7 +247,7 @@ _DOSW1 = ArmModel(
             (-3.0107, 3.0107),
         ),
     ),
-    end_from_joint=Pose.from_quaternion(
+    end_from_joint=_pose(
         (0.0, 0.0, 0.2466),
         (
             0.49999816339744835,
@@ -352,18 +256,11 @@ _DOSW1 = ArmModel(
             0.5000018366025517,
         ),
     ),
-    flange_from_contact=Pose.from_quaternion((0.0049, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
+    flange_from_contact=_pose((0.0049, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
     native_link="end_link",
-    base_link="base_link",
     frame_key="dosw1_play_g2",
-    tool_rotation=((1, 0, 0), (0, 1, 0), (0, 0, 1)),
     calibration_kind="nominal_mesh_geometry",
-    axis_convention=None,
     tcp_gripper_max=0.07,
-    tcp_gripper_unit="metres",
-    joint_step_rad=0.08,
-    position_tolerance_m=0.003,
-    rotation_tolerance_rad=0.05,
 )
 
 _ALOHA = ArmModel(
@@ -406,22 +303,13 @@ _ALOHA = ArmModel(
             (-2.0944, 2.0944),
         ),
     ),
-    end_from_joint=Pose.from_quaternion((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
-    flange_from_contact=Pose.from_quaternion(
+    flange_from_contact=_pose(
         (0.0, 0.0, 0.1358),
         (-0.7071067811865475, 0.0, 0.7071067811865475, 0.0),
     ),
     native_link="link6",
-    base_link="base_link",
     frame_key="piper_virtual",
-    tool_rotation=((0, 0, -1), (0, 1, 0), (1, 0, 0)),
-    calibration_kind=None,
-    axis_convention=None,
     tcp_gripper_max=0.1,
-    tcp_gripper_unit="metres",
-    joint_step_rad=0.08,
-    position_tolerance_m=0.003,
-    rotation_tolerance_rad=0.05,
 )
 
 _YAM = ArmModel(
@@ -484,22 +372,14 @@ _YAM = ArmModel(
             (-2.0944, 2.0944),
         ),
     ),
-    end_from_joint=Pose.from_quaternion((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
-    flange_from_contact=Pose.from_quaternion(
+    flange_from_contact=_pose(
         (-3.8898e-05, -9.681e-05, 0.14707299999999998),
         (-0.5, 0.5, 0.5, 0.5),
     ),
     native_link="link_6",
-    base_link="base_link",
     frame_key="yam_collection_linear4310",
-    tool_rotation=((0, 1, 0), (0, 0, 1), (1, 0, 0)),
     calibration_kind="nominal_linear4310_mesh_transfer",
-    axis_convention=None,
-    tcp_gripper_max=1.0,
-    tcp_gripper_unit="fraction",
     joint_step_rad=0.06,
-    position_tolerance_m=0.003,
-    rotation_tolerance_rad=0.05,
 )
 
 _NEXARM = ArmModel(
@@ -536,20 +416,11 @@ _NEXARM = ArmModel(
             (-2.0933724484, 2.0943951024),
         ),
     ),
-    end_from_joint=Pose.from_quaternion(
-        (0.035032, 0.0, -0.00022027), (1.0, 0.0, 0.0, 0.0)
-    ),
-    flange_from_contact=Pose.from_quaternion(
-        (0.04595012, 0.0, -0.00029905), (1.0, 0.0, 0.0, 0.0)
-    ),
+    end_from_joint=_pose((0.035032, 0.0, -0.00022027), (1.0, 0.0, 0.0, 0.0)),
+    flange_from_contact=_pose((0.04595012, 0.0, -0.00029905), (1.0, 0.0, 0.0, 0.0)),
     native_link="gripper_link",
-    base_link="base_link",
     frame_key="nexarm_gripper_contact",
-    tool_rotation=((1, 0, 0), (0, 1, 0), (0, 0, 1)),
     calibration_kind="nominal_mesh_geometry",
-    axis_convention=None,
-    tcp_gripper_max=1.0,
-    tcp_gripper_unit="fraction",
     joint_step_rad=0.15,
     position_tolerance_m=0.005,
     rotation_tolerance_rad=0.35,
@@ -596,22 +467,15 @@ _FRANKA = ArmModel(
             (-2.8973, 2.8973),
         ),
     ),
-    end_from_joint=Pose.from_quaternion((0.0, 0.0, 0.107), (1.0, 0.0, 0.0, 0.0)),
-    flange_from_contact=Pose.from_quaternion(
+    end_from_joint=_pose((0.0, 0.0, 0.107), (1.0, 0.0, 0.0, 0.0)),
+    flange_from_contact=_pose(
         (0.0, 0.0, 0.185),
         (-0.7071067811865475, 0.0, 0.7071067811865475, 0.0),
     ),
     native_link="panda_link8",
     base_link="panda_link0",
     frame_key="franka_robotiq_droid_axes",
-    tool_rotation=((0, 0, -1), (0, 1, 0), (1, 0, 0)),
     calibration_kind="estimated_mounting_geometry",
-    axis_convention=None,
-    tcp_gripper_max=1.0,
-    tcp_gripper_unit="fraction",
-    joint_step_rad=0.08,
-    position_tolerance_m=0.003,
-    rotation_tolerance_rad=0.05,
 )
 
 _PIPERX = ArmModel(
@@ -664,22 +528,14 @@ _PIPERX = ArmModel(
             (-2.8797932657906435, 2.8797932657906435),
         ),
     ),
-    end_from_joint=Pose.from_quaternion((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
-    flange_from_contact=Pose.from_quaternion(
+    flange_from_contact=_pose(
         (0.0, 0.0, 0.14223999999999998),
         (0.5, 0.5, -0.5, 0.5),
     ),
     native_link="link6",
-    base_link="base_link",
     frame_key="piper_x_virtual",
-    tool_rotation=((0, -1, 0), (0, 0, -1), (1, 0, 0)),
     calibration_kind="estimated_mounting_geometry",
-    axis_convention=None,
     tcp_gripper_max=0.07,
-    tcp_gripper_unit="metres",
-    joint_step_rad=0.08,
-    position_tolerance_m=0.003,
-    rotation_tolerance_rad=0.05,
 )
 
 _ARX5 = ArmModel(
@@ -712,19 +568,10 @@ _ARX5 = ArmModel(
             (-1.57, 1.57),
         ),
     ),
-    end_from_joint=Pose.from_quaternion((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
-    flange_from_contact=Pose.from_quaternion((0.14657, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
+    flange_from_contact=_pose((0.14657, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
     native_link="link6",
-    base_link="base_link",
     frame_key="robodojo_arx_x5_virtual",
-    tool_rotation=((1, 0, 0), (0, 1, 0), (0, 0, 1)),
-    calibration_kind=None,
-    axis_convention=None,
     tcp_gripper_max=0.088,
-    tcp_gripper_unit="metres",
-    joint_step_rad=0.08,
-    position_tolerance_m=0.003,
-    rotation_tolerance_rad=0.05,
 )
 
 _SO101 = ArmModel(
@@ -786,54 +633,32 @@ _SO101 = ArmModel(
             (-2.74385, 2.84121),
         ),
     ),
-    end_from_joint=Pose.from_quaternion((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
-    flange_from_contact=Pose.from_quaternion(
+    flange_from_contact=_pose(
         (-0.0079, -0.000218121, -0.0981274),
         (-0.5, 0.5, -0.5, -0.5),
     ),
     native_link="gripper_link",
-    base_link="base_link",
     frame_key="so_follower_gripper_frame",
-    tool_rotation=((0, -1, 0), (0, 0, 1), (-1, 0, 0)),
     calibration_kind="nominal_manufacturer_gripper_frame",
     axis_convention="approach_fixed_jaw_up_v2",
-    tcp_gripper_max=1.0,
-    tcp_gripper_unit="fraction",
     joint_step_rad=0.06,
     position_tolerance_m=0.005,
     rotation_tolerance_rad=0.35,
 )
 
-_ARX5_SITE_FROM_CONTACT = Pose.from_quaternion(
-    (0.0015700000000000158, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)
-)
+_ARX5_SITE_FROM_CONTACT = _pose((0.0015700000000000158, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))
 
 _HALF_SQRT2 = math.sqrt(0.5)
-_YAM_SITE_ORIGINS = (
-    (
-        Pose.from_quaternion((0.0, 0.0, 0.068), (0.0, _HALF_SQRT2, 0.0, -_HALF_SQRT2)),
-        Vec3(-1.0, 0.0, 0.0),
-    ),
-    (Pose.from_quaternion((-0.0455, -0.0339, -0.02), (0.0, 0.0, 0.0, 1.0)), VEC3_Y),
-    (Pose.from_quaternion((0.0, -0.0688, 0.264), (0.0, 0.0, 0.0, 1.0)), VEC3_Y),
-    (
-        Pose.from_quaternion((-0.0600003, -0.0688, -0.244999), (1.0, 0.0, 0.0, 0.0)),
-        VEC3_Y,
-    ),
-    (
-        Pose.from_quaternion((-0.0405003, 0.0338995, -0.0739989), (1.0, 0.0, 0.0, 0.0)),
-        VEC3_X,
-    ),
-    (
-        Pose.from_quaternion(
-            (0.0404996, 0.0, -0.0356), (0.0, _HALF_SQRT2, _HALF_SQRT2, 0.0)
-        ),
-        VEC3_Z,
-    ),
+# Origin xyz, origin wxyz, and axis xyz of each joint.
+_YAM_SITE_LINKS = (
+    (0.0, 0.0, 0.068, 0.0, _HALF_SQRT2, 0.0, -_HALF_SQRT2, -1.0, 0.0, 0.0),
+    (-0.0455, -0.0339, -0.02, 0.0, 0.0, 0.0, 1.0, *_Y),
+    (0.0, -0.0688, 0.264, 0.0, 0.0, 0.0, 1.0, *_Y),
+    (-0.0600003, -0.0688, -0.244999, 1.0, 0.0, 0.0, 0.0, *_Y),
+    (-0.0405003, 0.0338995, -0.0739989, 1.0, 0.0, 0.0, 0.0, *_X),
+    (0.0404996, 0.0, -0.0356, 0.0, _HALF_SQRT2, _HALF_SQRT2, 0.0, *_Z),
 )
-_YAM_GRASP_SITE = Pose.from_quaternion(
-    (0.000038898, 0.00009681, 0.146773), (1.0, 0.0, 0.0, 0.0)
-)
+_YAM_GRASP_SITE = _pose((0.000038898, 0.00009681, 0.146773), (1.0, 0.0, 0.0, 0.0))
 
 _ROBOT_ARMS: dict[str, tuple[ArmModel, ...]] = {
     "dosw1": (_DOSW1, _DOSW1),
@@ -848,39 +673,23 @@ _ROBOT_ARMS: dict[str, tuple[ArmModel, ...]] = {
 }
 
 
-def yam_site(joints: list[float]) -> Pose:
-    pose = Pose.identity()
-    for (origin, axis), angle in zip(_YAM_SITE_ORIGINS, joints):
-        pose = pose.compose(origin)
-        pose = Pose(
-            pose.position, pose.rotation.compose(Rotation.axis_angle(axis, angle))
-        )
-    return pose.compose(_YAM_GRASP_SITE)
-
-
 def _encoder_scale(span: float) -> float:
     return span * math.tau / 4095.0 / 200.0
 
 
 def _calibration_scales(calibration: dict[str, Any]) -> list[float]:
-    dm1_flash_validate_so101_calibration(calibration)
     return [
         _encoder_scale(
             float(calibration[motor]["range_max"] - calibration[motor]["range_min"])
         )
         * (1.0 if calibration[motor]["drive_mode"] == 0 else -1.0)
-        for motor in SO101_MOTORS[:5]
+        for motor in DM1_FLASH_SO101_MOTORS[:5]
     ]
 
 
 def calibration_digest(calibration: dict[str, Any]) -> str:
     canonical = json.dumps(calibration, sort_keys=True, ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-class JointAngles(msgspec.Struct):
-    q: list[float]
-    opening: float
 
 
 class _Arm:
@@ -894,11 +703,9 @@ class _Arm:
         self.model = model
         self.units = units
         n = len(model.joints)
-        self.scales = [1.0] * 7
+        self.scales = [1.0] * n
         self.joint_gripper_max = model.tcp_gripper_max
-        self.limits = [
-            list(model.joints[i].bounds) if i < n else [0.0, 0.0] for i in range(7)
-        ]
+        self.limits = [list(joint[10:]) for joint in model.joints]
         if model.name != "so101":
             return
         spans: list[float] | None = None
@@ -914,8 +721,6 @@ class _Arm:
                     min(self.limits[i][1], radius),
                 ]
         if units == "lerobot_normalized":
-            if spans is None:
-                raise ValueError("Normalized SO101 state requires calibration")
             for i in range(n):
                 self.scales[i] = spans[i]
             self.joint_gripper_max = 100.0
@@ -924,16 +729,15 @@ class _Arm:
             for i in range(n):
                 self.scales[i] = deg_to_rad
             self.joint_gripper_max = 100.0
-        elif units not in ("urdf_radians", "radians"):
-            raise ValueError(f"Unsupported SO101 joint_units: {units!r}")
 
-    def decode_joints(self, observed: list[float]) -> JointAngles:
-        n = len(self.model.joints)
-        q = [observed[i] * self.scales[i] if i < n else 0.0 for i in range(7)]
-        opening = observed[n] / self.joint_gripper_max
-        if not (all(math.isfinite(v) for v in q) and math.isfinite(opening)):
+    def decode_joints(self, observed: list[float]) -> list[float]:
+        """Return the joint angles followed by the gripper opening."""
+        *q, grip = observed
+        joints = [value * scale for value, scale in zip(q, self.scales)]
+        joints.append(grip / self.joint_gripper_max)
+        if not all(math.isfinite(v) for v in joints):
             raise ValueError("Invalid joint observation")
-        return JointAngles(q=q, opening=opening)
+        return joints
 
     def encode_joints(
         self, joints: list[float], opening: float, output: list[float]
@@ -947,11 +751,7 @@ class _Arm:
 
     def ik_links(self) -> list[list[float]]:
         return [
-            [
-                *_pose_values(joint.origin),
-                *joint.axis.as_list(),
-                *limits,
-            ]
+            [*joint[:10], *limits]
             for joint, limits in zip(self.model.joints, self.limits)
         ]
 
@@ -963,41 +763,28 @@ class _Arm:
             model.rotation_tolerance_rad,
             model.position_tolerance_m**-2,
             model.rotation_tolerance_rad**-2,
-            *_pose_values(model.end_from_joint),
-            *_pose_values(model.flange_from_contact),
+            *model.end_from_joint,
+            *model.flange_from_contact,
         ]
 
-    def contact_from_joints(self, joints: list[float]) -> Pose:
-        pose = Pose.identity()
-        for joint, angle in zip(self.model.joints, joints):
-            pose = pose.compose(joint.origin)
-            pose = Pose(
-                pose.position,
-                pose.rotation.compose(Rotation.axis_angle(joint.axis, angle)),
-            )
-        return pose.compose(self.model.end_from_joint).compose(
-            self.model.flange_from_contact
+    def contact_from_joints(self, joints: list[float]) -> list[float]:
+        """Return the contact pose row, which ends in the gripper opening."""
+        model = self.model
+        pose = _chain(
+            model.joints, joints, model.end_from_joint, model.flange_from_contact
         )
+        return [*pose, joints[-1]]
 
 
-def _pose_values(pose: Pose) -> list[float]:
-    return [
-        *pose.position.as_list(),
-        pose.rotation.w,
-        *pose.rotation.v.as_list(),
-    ]
-
-
-def _read_pose(observed: list[float], rpy: bool, gripper_range: float) -> Target:
-    x, y, z, a, b, c, grip = observed
-    if not all(abs(v) <= 4.0 for v in (x, y, z)):
+def _read_pose(observed: list[float], rpy: bool, gripper_range: float) -> list[float]:
+    *position, a, b, c, grip = observed
+    if not all(abs(v) <= 4.0 for v in position):
         raise ValueError("Invalid position units: coordinates must be within +/- 4.0 m")
-    vec = Vec3(a, b, c)
+    vec = (a, b, c)
     opening = grip / gripper_range
-    if not (math.isfinite(vec.magnitude()) and math.isfinite(opening)):
+    if not (math.isfinite(_norm(vec)) and math.isfinite(opening)):
         raise ValueError("Invalid pose feedback")
-    rot = Rotation.from_rpy((a, b, c)) if rpy else Rotation.from_vector(vec)
-    return Target(pose=Pose(Vec3(x, y, z), rot), opening=opening)
+    return [*position, *(_from_rpy(vec) if rpy else _from_vector(vec)), opening]
 
 
 class JointPlan(msgspec.Struct):
@@ -1024,7 +811,7 @@ class RobotObservation:
         franka_rpy: bool = False,
         yam_joint_values: list[float] | None = None,
     ) -> None:
-        if len(state_values) != robot_width(robot, state_space) or not all(
+        if len(state_values) != dm1_flash_robot_width(robot, state_space) or not all(
             math.isfinite(v) for v in state_values
         ):
             raise ValueError("Invalid measured state")
@@ -1038,8 +825,6 @@ class RobotObservation:
             )
 
         self.robot = robot
-        self.control = control
-        self.state_space = state_space
         self.arms: list[_Arm] = []
         for idx, model in enumerate(_ROBOT_ARMS[robot]):
             composite = robot == "so101_nexarm" and idx == 0
@@ -1051,72 +836,63 @@ class RobotObservation:
                 units = "radians"
             self.arms.append(_Arm(model, units, calibration, composite))
 
-        self.anchors: list[Target] = []
-        self.joints: list[JointAngles] | None = None
-        self._franka_rpy: tuple[float, float, float] | None = None
-        self._yam_sites: list[Pose] | None = None
+        # Rows of contact position xyz, rotation wxyz, and gripper opening.
+        self.anchors: list[list[float]] = []
+        self.joints: list[list[float]] | None = None
+        self._franka_rpy: tuple[float, ...] | None = None
+        self._yam_sites: list[list[float]] | None = None
 
         if state_space == "joint":
             offset = 0
-            decoded: list[JointAngles] = []
+            self.joints = []
             for arm in self.arms:
                 width = len(arm.model.joints) + 1
-                q = arm.decode_joints(state_values[offset : offset + width])
-                pose = arm.contact_from_joints(q.q)
-                self.anchors.append(Target(pose=pose, opening=q.opening))
-                decoded.append(q)
+                joints = arm.decode_joints(state_values[offset : offset + width])
+                self.joints.append(joints)
+                self.anchors.append(arm.contact_from_joints(joints))
                 offset += width
-            self.joints = decoded
         else:
             for idx, arm in enumerate(self.arms):
-                chunk = state_values[idx * 7 : (idx + 1) * 7]
-                target = _read_pose(chunk, franka_rpy, arm.model.tcp_gripper_max)
+                target = _read_pose(
+                    state_values[idx * 7 : (idx + 1) * 7],
+                    franka_rpy,
+                    arm.model.tcp_gripper_max,
+                )
                 if robot == "arx5" and state_space == "eef" and control == "tcp":
                     contact = _ARX5_SITE_FROM_CONTACT
                 elif state_space == "eef":
                     contact = arm.model.flange_from_contact
                 else:
-                    contact = Pose.identity()
-                self.anchors.append(
-                    Target(pose=target.pose.compose(contact), opening=target.opening)
-                )
+                    contact = _IDENTITY
+                position, rotation = compose(target[:3], target[3:7], contact)
+                self.anchors.append([*position, *rotation, target[7]])
             if franka_rpy:
-                self._franka_rpy = (
-                    state_values[3],
-                    state_values[4],
-                    state_values[5],
-                )
+                self._franka_rpy = tuple(state_values[3:6])
             if yam_joint_values is not None:
                 if robot != "yam" or len(yam_joint_values) != 14:
                     raise ValueError("Invalid YAM joint feedback")
-                sites: list[Pose] = []
+                self._yam_sites = []
                 for idx, arm in enumerate(self.arms):
-                    q = arm.decode_joints(yam_joint_values[idx * 7 : (idx + 1) * 7])
-                    obs_pose = _read_pose(
+                    joints = arm.decode_joints(
+                        yam_joint_values[idx * 7 : (idx + 1) * 7]
+                    )
+                    observed = _read_pose(
                         state_values[idx * 7 : (idx + 1) * 7], False, 1.0
                     )
-                    site = yam_site(q.q)
+                    site = _chain(_YAM_SITE_LINKS, joints, _YAM_GRASP_SITE)
+                    turn = multiply(conjugate(site[3:]), observed[3:7])
                     if (
-                        site.position.sub(obs_pose.pose.position).magnitude() > 0.001
-                        or abs(obs_pose.opening - q.opening) > 1e-4
-                        or site.rotation.inverse()
-                        .compose(obs_pose.pose.rotation)
-                        .vector()
-                        .magnitude()
-                        >= 0.001
+                        _norm([a - b for a, b in zip(site[:3], observed)]) > 0.001
+                        or abs(observed[7] - joints[-1]) > 1e-4
+                        or _norm(_rotation_vector(turn)) >= 0.001
                     ):
                         raise ValueError("YAM grasp_site and joint feedback disagree")
-                    sites.append(obs_pose.pose)
-                    anchor_pose = arm.contact_from_joints(q.q)
-                    self.anchors[idx] = Target(pose=anchor_pose, opening=q.opening)
-                self._yam_sites = sites
+                    self._yam_sites.append(observed)
+                    self.anchors[idx] = arm.contact_from_joints(joints)
 
-        if robot == "so101_nexarm":
-            self.calibration_sha256: Any = {"left": SO101_NEXARM_CALIBRATION_SHA256}
-        elif calibration is not None:
-            self.calibration_sha256 = calibration_digest(calibration)
-        else:
-            self.calibration_sha256 = None
+        self.calibration_sha256 = (
+            None if calibration is None else calibration_digest(calibration)
+        )
 
     def eef_frame(self) -> list[str]:
         if self._yam_sites is not None:
@@ -1125,63 +901,47 @@ class RobotObservation:
 
     def tcp_anchor(self) -> list[float]:
         out: list[float] = []
-        for target, arm in zip(self.anchors, self.arms):
-            clamped = Target(
-                pose=target.pose, opening=max(0.0, min(1.0, target.opening))
-            )
-            out.extend(clamped.values(arm.model.tcp_gripper_max))
+        for (*pose, opening), arm in zip(self.anchors, self.arms):
+            clamped = [*pose, max(0.0, min(1.0, opening))]
+            out.extend(_values(clamped, arm.model.tcp_gripper_max))
         return out
 
-    def restore_tcp(self, actions: list[list[float]]) -> list[list[float]]:
-        return self._restore(actions, eef=False)
-
-    def restore(self, actions: list[list[float]]) -> list[list[float]]:
-        return self._restore(actions, eef=self.control == "eef")
-
-    def _restore(self, actions: list[list[float]], *, eef: bool) -> list[list[float]]:
-        if len(actions) != CHUNK_SIZE:
-            raise ValueError(f"Expected {CHUNK_SIZE} DM1 action steps")
+    def restore(self, actions: list[list[float]], *, eef: bool) -> list[list[float]]:
         rpy = self._franka_rpy if eef else None
         result: list[list[float]] = []
         for row in actions:
-            if len(row) != ACTION_WIDTH or not all(math.isfinite(v) for v in row):
-                raise ValueError("Expected 64 finite DM1 action values")
             out_row: list[float] = []
             for idx, (arm, anchor, start) in enumerate(
                 zip(self.arms, self.anchors, ACTION_OFFSETS)
             ):
-                delta = tuple(float(row[start + k]) for k in range(6))
-                target_pose = anchor.pose.compose(Pose.from_values(delta))
-                opening = max(0.0, min(1.0, anchor.opening + float(row[start + 6])))
-                if eef:
-                    if self._yam_sites is not None:
-                        site = self._yam_sites[idx]
-                        target_pose = Pose(
-                            position=target_pose.position.add(
-                                site.position.sub(anchor.pose.position)
-                            ),
-                            rotation=target_pose.rotation.compose(
-                                anchor.pose.rotation.inverse()
-                            ).compose(site.rotation),
-                        )
-                    else:
-                        target_pose = target_pose.compose(
-                            arm.model.flange_from_contact.inverse()
-                        )
-                vals = Target(pose=target_pose, opening=opening).values(
-                    arm.model.tcp_gripper_max
+                *delta, grip = map(float, row[start : start + 7])
+                position, rotation = compose(
+                    anchor[:3], anchor[3:7], (*delta[:3], *_from_vector(delta[3:]))
+                )
+                opening = max(0.0, min(1.0, anchor[7] + grip))
+                if eef and self._yam_sites is not None:
+                    site = self._yam_sites[idx]
+                    position = [p + (s - a) for p, s, a in zip(position, site, anchor)]
+                    rotation = multiply(
+                        multiply(rotation, conjugate(anchor[3:7])), site[3:7]
+                    )
+                elif eef:
+                    flange = arm.model.flange_from_contact
+                    inverse = conjugate(flange[3:])
+                    position, rotation = compose(
+                        position,
+                        rotation,
+                        (*rotate(inverse, _scale(flange, -1.0)), *inverse),
+                    )
+                vals = _values(
+                    [*position, *rotation, opening], arm.model.tcp_gripper_max
                 )
                 if rpy is not None:
-                    rpy = target_pose.rotation.nearest_rpy(rpy)
-                    err = (
-                        Rotation.from_rpy(rpy)
-                        .compose(target_pose.rotation.inverse())
-                        .vector()
-                        .magnitude()
-                    )
-                    if err > 5e-7:
+                    rpy = _nearest_rpy(rotation, rpy)
+                    turn = multiply(_from_rpy(rpy), conjugate(rotation))
+                    if _norm(_rotation_vector(turn)) > 5e-7:
                         raise ValueError("Invalid equivalent EEF rotation")
-                    vals[3], vals[4], vals[5] = rpy
+                    vals[3:6] = rpy
                 out_row.extend(vals)
             result.append(out_row)
         return result
@@ -1189,20 +949,13 @@ class RobotObservation:
     def plan_joint(self, tcp: list[list[float]]) -> JointPlan:
         if self.joints is None:
             raise ValueError("Joint output requires measured joint input")
-        if len(tcp) != CHUNK_SIZE:
-            raise ValueError(f"Expected {CHUNK_SIZE} TCP targets")
-        waypoints = [
-            [[*_pose_values(anchor.pose), anchor.opening] for anchor in self.anchors]
-        ]
+        waypoints = [self.anchors]
         for row in tcp:
-            if len(row) != len(self.arms) * 7 or not all(math.isfinite(v) for v in row):
-                raise ValueError("Invalid TCP targets")
             waypoints.append(
                 [
                     [
-                        *_pose_values(
-                            Pose.from_values(tuple(row[idx * 7 : idx * 7 + 6]))
-                        ),
+                        *row[idx * 7 : idx * 7 + 3],
+                        *_from_vector(row[idx * 7 + 3 : idx * 7 + 6]),
                         row[idx * 7 + 6] / arm.model.tcp_gripper_max,
                     ]
                     for idx, arm in enumerate(self.arms)
@@ -1214,17 +967,8 @@ class RobotObservation:
             arms=[arm.ik_settings() for arm in self.arms],
             levels=_IK_ADVANCE_LEVELS,
             waypoints=waypoints,
-            joints=[
-                [*state.q[: len(arm.model.joints)], state.opening]
-                for arm, state in zip(self.arms, self.joints)
-            ],
-            poses=[
-                [
-                    *anchor.pose.position.as_list(),
-                    *anchor.pose.rotation.vector().as_list(),
-                ]
-                for anchor in self.anchors
-            ],
+            joints=self.joints,
+            poses=[_values(anchor, 1.0)[:6] for anchor in self.anchors],
             steps=CHUNK_SIZE,
         )
         response: list[list[float]] = []
@@ -1289,8 +1033,16 @@ def robot_metadata(robot: str) -> dict[str, Any]:
             for i in range(n)
         ]
         tool: dict[str, Any] = {
-            "translation_native_from_canonical": model.flange_from_contact.position.as_list(),
-            "rotation_native_from_canonical": [list(r) for r in model.tool_rotation],
+            "translation_native_from_canonical": list(model.flange_from_contact[:3]),
+            "rotation_native_from_canonical": [
+                [round(value) for value in row]
+                for row in zip(
+                    *(
+                        rotate(model.flange_from_contact[3:], axis)
+                        for axis in (_X, _Y, _Z)
+                    )
+                )
+            ],
         }
         if model.calibration_kind is not None:
             tool["calibration_kind"] = model.calibration_kind
@@ -1318,22 +1070,22 @@ def robot_metadata(robot: str) -> dict[str, Any]:
                 "rotation_tolerance_rad": model.rotation_tolerance_rad,
             }
         )
-    cams = list(robot_cameras(robot))
+    cams = list(dm1_flash_robot_cameras(robot))
     return {
         "robot": robot,
         "images": cams,
         "model_keys": cams,
-        "source": robot_source(robot),
+        "source": ROBOT_SOURCES[robot],
         "composite": robot == "so101_nexarm",
         "order": ["left", "right"] if len(models) == 2 else ["single"],
         "arms": arms_info,
         "tcp_rotation": "rotvec_rad",
         "tcp_position": "metres",
         "reference": "each_arm_base",
-        "joint_shape": [CHUNK_SIZE, robot_width(robot, "joint")],
-        "tcp_shape": [CHUNK_SIZE, robot_width(robot, "tcp")],
+        "joint_shape": [CHUNK_SIZE, dm1_flash_robot_width(robot, "joint")],
+        "tcp_shape": [CHUNK_SIZE, dm1_flash_robot_width(robot, "tcp")],
         "calibration_sha256": (
-            {"left": SO101_NEXARM_CALIBRATION_SHA256}
+            {"left": DM1_FLASH_SO101_NEXARM_CALIBRATION_SHA256}
             if robot == "so101_nexarm"
             else None
         ),

@@ -26,7 +26,6 @@ from sglang.kernels.jit.utils.occupancy import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-MAX_ROWS = 64
 HEAD_DIM = 256
 ROTARY_DIM = 64
 _STAGES = 3
@@ -35,8 +34,7 @@ _STAGES = 3
 @cache_once
 def _cluster_size(heads: int) -> int | None:
     # Most CTAs per query head such that all heads run at once, one CTA per SM.
-    cuda = current_arch().cuda
-    if cuda is None or cuda.major != 9:
+    if not current_arch().is_sm(9, 0):
         return None
     for size in range(8, 1, -1):
         try:
@@ -45,19 +43,6 @@ def _cluster_size(heads: int) -> int | None:
         except NoSchedulableClustersError:
             continue
     return None
-
-
-@cache_once
-def _jit_module(heads: int, kv_heads: int, cluster: int) -> Module:
-    pdl = is_arch_support_pdl()
-    args = make_cpp_args(heads, kv_heads, cluster, _STAGES, pdl)
-    return load_jit(
-        "hopper_prefix_attention",
-        *(str(int(a)) for a in (heads, kv_heads, cluster, _STAGES, pdl)),
-        cuda_files=["attention/hopper_prefix_attention.cuh"],
-        cuda_wrappers=[("run", f"HopperPrefixAttention<{args}>::run")],
-        cuda_arch_policy="specific",
-    )
 
 
 @cache_once
@@ -74,7 +59,16 @@ def can_use_hopper_prefix_attention(
 
 @cache_once
 def build_hopper_prefix_attention(heads: int, kv_heads: int) -> Module:
-    return _jit_module(heads, kv_heads, _cluster_size(heads))
+    args = make_cpp_args(
+        heads, kv_heads, _cluster_size(heads), _STAGES, is_arch_support_pdl()
+    )
+    return load_jit(
+        "hopper_prefix_attention",
+        *args,
+        cuda_files=["attention/hopper_prefix_attention.cuh"],
+        cuda_wrappers=[("run", f"HopperPrefixAttention<{args}>::run")],
+        cuda_arch_policy="specific",
+    )
 
 
 def hopper_prefix_attention(

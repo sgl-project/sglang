@@ -12,19 +12,8 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 DM1_FLASH_HF_PATHS = ["Dexmal/DM1-Flash"]
-DM1_FLASH_MODEL_TYPE = "dexbotic_dm05_qwen35"
-DM1_FLASH_ARCHITECTURES = ("DM05Qwen35ForCausalLM",)
-DM1_FLASH_ROBOTS = (
-    "dosw1",
-    "aloha",
-    "yam",
-    "nexarm",
-    "franka",
-    "so101_nexarm",
-    "so101",
-    "arx5",
-    "piperx",
-)
+# The first checkpoint release used the second name.
+DM1_FLASH_MODEL_TYPES = ("dm1_flash", "dexbotic_dm05_qwen35")
 DM1_FLASH_MODES = ("no_cot", "cot")
 DM1_FLASH_CONTROLS = ("tcp", "joint", "eef")
 DM1_FLASH_MAX_INFERENCE_STEPS = 100
@@ -57,6 +46,7 @@ DM1_FLASH_ROBOT_CAMERAS: dict[str, tuple[str, ...]] = {
     "arx5": _THREE_CAMERAS,
     "piperx": _THREE_CAMERAS,
 }
+DM1_FLASH_ROBOTS = tuple(DM1_FLASH_ROBOT_CAMERAS)
 _SINGLE_ARM_ROBOTS = frozenset(("nexarm", "franka", "so101"))
 
 
@@ -81,19 +71,7 @@ def dm1_flash_robot_width(robot: str, space: str) -> int:
 
 
 def dm1_flash_is_dual_arm(robot: str) -> bool:
-    if robot not in DM1_FLASH_ROBOT_CAMERAS:
-        raise ValueError(f"Unknown DM1-Flash robot: {robot!r}")
     return robot not in _SINGLE_ARM_ROBOTS
-
-
-def dm1_flash_default_joint_units(robot: str, state_space: str) -> str:
-    if robot not in DM1_FLASH_ROBOT_CAMERAS:
-        raise ValueError(f"Unknown DM1-Flash robot: {robot!r}")
-    if robot == "so101" and state_space == "joint":
-        return "lerobot_degrees"
-    if robot == "so101_nexarm" and state_space == "joint":
-        return "mixed"
-    return "radians"
 
 
 def dm1_flash_validate_so101_calibration(
@@ -131,13 +109,10 @@ def dm1_flash_resolve_joint_units(
     joint_units: Any = None,
     calibration: Any = None,
 ) -> tuple[str, dict[str, Any] | None]:
-    if robot not in DM1_FLASH_ROBOT_CAMERAS:
-        raise ValueError(f"Unknown DM1-Flash robot: {robot!r}")
+    """Check units and calibration. The function accepts the units it returned."""
     if robot == "so101" and state_space == "joint":
         resolved = (
-            dm1_flash_default_joint_units(robot, state_space)
-            if joint_units is None
-            else str(joint_units).strip()
+            "lerobot_degrees" if joint_units is None else str(joint_units).strip()
         )
         if resolved not in ("lerobot_degrees", "lerobot_normalized", "urdf_radians"):
             raise ValueError("Unsupported SO101 joint_units")
@@ -145,27 +120,19 @@ def dm1_flash_resolve_joint_units(
         if resolved == "lerobot_normalized" and cal is None:
             raise ValueError("Normalized SO101 state requires calibration")
         return resolved, cal
-    if robot == "so101":
-        if joint_units is not None or calibration is not None:
-            raise ValueError("Do not mix joint units with poses")
-        return "radians", None
     if robot == "so101_nexarm" and state_space == "joint":
         if calibration is not None:
             raise ValueError("so101_nexarm uses fixed embedded SO101 calibration")
-        if joint_units is None or joint_units == "mixed":
-            return "mixed", None
-        if joint_units == {"left": "lerobot_degrees", "right": "urdf_radians"}:
-            return "mixed", None
-        raise ValueError("Confirm SO101 left calibration hash and joint units")
-    if robot == "so101_nexarm":
-        if joint_units is not None or calibration is not None:
+        per_arm = {"left": "lerobot_degrees", "right": "urdf_radians"}
+        if joint_units not in (None, "mixed", per_arm):
+            raise ValueError("Confirm SO101 left calibration hash and joint units")
+        return "mixed", None
+    if robot in ("so101", "so101_nexarm"):
+        if joint_units not in (None, "radians") or calibration is not None:
             raise ValueError("Do not mix joint units with poses")
-        return "radians", None
-    if calibration is not None:
+    elif calibration is not None:
         raise ValueError(f"Calibration is only supported for so101, got {robot!r}")
-    if joint_units is None:
-        return "radians", None
-    if not isinstance(joint_units, str) or joint_units not in ("rad", "radians"):
+    elif joint_units not in (None, "rad", "radians"):
         raise ValueError("Joint angles in radians only")
     return "radians", None
 
@@ -173,23 +140,14 @@ def dm1_flash_resolve_joint_units(
 def is_dm1_flash_package(model_path: str) -> bool:
     """Identify local DM1-Flash checkpoints from checkpoint metadata."""
     try:
-        path = Path(model_path).expanduser()
-        if not path.is_dir():
-            return False
-        config_path = path / "config.json"
-        if not config_path.is_file():
-            return False
-        config = json.loads(config_path.read_bytes())
-        if not isinstance(config, dict):
-            return False
-        if config.get("model_type") == DM1_FLASH_MODEL_TYPE:
-            return True
-        architectures = config.get("architectures")
-        return isinstance(architectures, (list, tuple)) and any(
-            arch in DM1_FLASH_ARCHITECTURES for arch in architectures
+        config = json.loads(
+            (Path(model_path).expanduser() / "config.json").read_bytes()
         )
     except (OSError, ValueError):
         return False
+    return (
+        isinstance(config, dict) and config.get("model_type") in DM1_FLASH_MODEL_TYPES
+    )
 
 
 def validate_dm1_flash_checkpoint_dir(path: Path) -> dict[str, Any]:
@@ -200,9 +158,12 @@ def validate_dm1_flash_checkpoint_dir(path: Path) -> dict[str, Any]:
             f"DM1-Flash checkpoint at {path} is missing required files: {missing}"
         )
     config = json.loads((path / "config.json").read_bytes())
-    if not isinstance(config, dict) or config.get("model_type") != DM1_FLASH_MODEL_TYPE:
+    if (
+        not isinstance(config, dict)
+        or config.get("model_type") not in DM1_FLASH_MODEL_TYPES
+    ):
         raise ValueError(
-            f"Expected DM1-Flash model_type={DM1_FLASH_MODEL_TYPE!r} in {path / 'config.json'}"
+            f"Expected DM1-Flash model_type in {DM1_FLASH_MODEL_TYPES} in {path / 'config.json'}"
         )
     if config.get("action_dim") != 64 or config.get("chunk_size") != 50:
         raise ValueError(
@@ -212,65 +173,27 @@ def validate_dm1_flash_checkpoint_dir(path: Path) -> dict[str, Any]:
     return config
 
 
-def validate_dm1_flash_tp_dims(
-    tp_size: int,
-    *,
-    vlm_linear_num_key_heads: int,
-    vlm_linear_num_value_heads: int,
-    vlm_num_attention_heads: int,
-    vlm_num_key_value_heads: int,
-    vlm_intermediate_size: int,
-    vlm_vocab_size: int,
-    action_num_attention_heads: int,
-    action_num_key_value_heads: int,
-    action_intermediate_size: int,
-) -> None:
-    """Validate that tp_size cleanly divides all sharded DM1-Flash dimensions."""
-    if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
-        raise ValueError(
-            f"DM1-Flash tp_size must be a positive integer, got {tp_size!r}"
-        )
-    if tp_size == 1:
-        return
-    checks = (
-        ("vlm_linear_num_key_heads", vlm_linear_num_key_heads),
-        ("vlm_linear_num_value_heads", vlm_linear_num_value_heads),
-        ("vlm_num_attention_heads", vlm_num_attention_heads),
-        ("vlm_intermediate_size", vlm_intermediate_size),
-        ("vlm_vocab_size", vlm_vocab_size),
-        ("action_num_attention_heads", action_num_attention_heads),
-        ("action_intermediate_size", action_intermediate_size),
-    )
-    for name, value in checks:
-        if value % tp_size != 0:
-            raise ValueError(f"DM1-Flash tp_size={tp_size} must divide {name}={value}")
-    for name, kv_heads in (
-        ("vlm_num_key_value_heads", vlm_num_key_value_heads),
-        ("action_num_key_value_heads", action_num_key_value_heads),
-    ):
-        if kv_heads % tp_size != 0 and tp_size % kv_heads != 0:
+def validate_dm1_flash_tp_size(cfg: dict[str, Any], tp_size: int) -> None:
+    """Check that tp_size splits every sharded dimension. KV heads may replicate."""
+    text = cfg["vlm_config"]["text_config"]
+    dims = [
+        (text, "linear_num_key_heads"),
+        (text, "linear_num_value_heads"),
+        (text, "vocab_size"),
+    ]
+    for part in (text, cfg["action_config"]):
+        dims += [(part, "num_attention_heads"), (part, "intermediate_size")]
+        kv_heads = part["num_key_value_heads"]
+        if kv_heads % tp_size and tp_size % kv_heads:
             raise ValueError(
                 f"DM1-Flash tp_size={tp_size} must divide or be a multiple of "
-                f"{name}={kv_heads}"
+                f"num_key_value_heads={kv_heads}"
             )
-
-
-def validate_dm1_flash_tp_size(cfg: dict[str, Any], tp_size: int) -> None:
-    """Validate that tp_size cleanly divides all sharded DM1-Flash dimensions."""
-    txt = cfg["vlm_config"]["text_config"]
-    act = cfg["action_config"]
-    validate_dm1_flash_tp_dims(
-        tp_size,
-        vlm_linear_num_key_heads=int(txt["linear_num_key_heads"]),
-        vlm_linear_num_value_heads=int(txt["linear_num_value_heads"]),
-        vlm_num_attention_heads=int(txt["num_attention_heads"]),
-        vlm_num_key_value_heads=int(txt["num_key_value_heads"]),
-        vlm_intermediate_size=int(txt["intermediate_size"]),
-        vlm_vocab_size=int(txt["vocab_size"]),
-        action_num_attention_heads=int(act["num_attention_heads"]),
-        action_num_key_value_heads=int(act["num_key_value_heads"]),
-        action_intermediate_size=int(act["intermediate_size"]),
-    )
+    for part, name in dims:
+        if part[name] % tp_size:
+            raise ValueError(
+                f"DM1-Flash tp_size={tp_size} must divide {name}={part[name]}"
+            )
 
 
 @dataclass
@@ -301,10 +224,10 @@ class DM1FlashPipelineConfig(PipelineConfig):
     )
     image_size: tuple[int, int] = field(init=False, default=(480, 640))
     state_dim: int = field(init=False, default=14)
-    action_dim: int = field(init=False, default=64)
+    action_dim: ClassVar[int] = 64
     output_action_dim: int = field(init=False, default=14)
-    action_horizon: int = field(init=False, default=50)
-    default_num_inference_steps: int = field(init=False, default=10)
+    action_horizon: ClassVar[int] = 50
+    default_num_inference_steps: ClassVar[int] = 10
 
     def check_pipeline_config(self) -> None:
         super().check_pipeline_config()
@@ -335,70 +258,55 @@ class DM1FlashPipelineConfig(PipelineConfig):
             raise ValueError(
                 "vision_feature_cache_bytes must be a non-negative integer"
             )
-        self._sync_default_robot_contract()
-
-    def _sync_default_robot_contract(self) -> None:
         default_state_space = "eef" if self.default_control == "eef" else "joint"
         self.image_keys = dm1_flash_robot_cameras(self.default_robot)
         self.state_dim = dm1_flash_robot_width(self.default_robot, default_state_space)
         self.output_action_dim = dm1_flash_robot_width(
             self.default_robot, self.default_control
         )
-        self.action_dim = 64
-        self.action_horizon = 50
-        self.default_num_inference_steps = 10
 
     def validate_server_args(self, server_args: Any) -> None:
-        self.check_pipeline_config()
-        args = vars(server_args)
-        tp_size = int(args.get("tp_size") or 1)
-        dp_size = int(args.get("dp_size") or 1)
-        sp_degree = int(args.get("sp_degree") or 1)
-        pp_size = int(args.get("pp_size") or 1)
-        num_gpus = int(server_args.num_gpus)
+        tp_size = server_args.tp_size
         if (
-            tp_size < 1
-            or dp_size < 1
-            or num_gpus != dp_size * tp_size
-            or sp_degree != 1
-            or pp_size != 1
-            or args.get("disagg_role", "monolithic") != "monolithic"
-            or args.get("disagg_mode", False)
-            or args.get("enable_cfg_parallel", False)
+            server_args.num_gpus != server_args.dp_size * tp_size
+            or server_args.sp_degree != 1
+            or server_args.pp_size != 1
+            or server_args.disagg_role != "monolithic"
+            or server_args.disagg_mode
+            or server_args.enable_cfg_parallel
         ):
             raise ValueError(
                 "DM1-Flash supports monolithic tensor parallelism (--tp-size) and "
                 "data parallelism (--dp-size) with num_gpus == dp_size * tp_size "
                 "(SP, PP, and CFG parallelism disabled)"
             )
-        if self.enable_autocast or args.get("quantization") is not None:
+        if self.enable_autocast or server_args.quantization is not None:
             raise ValueError(
                 "DM1-Flash supports BF16 or FP32 weights with autocast and quantization disabled"
             )
-        if any(
-            args.get(name, False)
-            for name in (
-                "dit_cpu_offload",
-                "dit_layerwise_offload",
-                "image_encoder_cpu_offload",
-                "text_encoder_cpu_offload",
-                "enable_torch_compile",
-                "webui",
-            )
+        if (
+            server_args.dit_cpu_offload
+            or server_args.dit_layerwise_offload
+            or server_args.image_encoder_cpu_offload
+            or server_args.text_encoder_cpu_offload
+            or server_args.enable_torch_compile
+            or server_args.webui
         ):
             raise ValueError(
                 "DM1-Flash requires resident GPU weights with offload, torch.compile, and webui disabled"
+            )
+        if (
+            server_args.lora_path is not None
+            or server_args.attention_backend is not None
+            or server_args.cache_dit_config is not None
+        ):
+            raise ValueError(
+                "DM1-Flash does not support --lora-path, --attention-backend, or --cache-dit-config"
             )
         model_path = Path(server_args.model_path).expanduser()
         if model_path.is_dir():
             cfg = validate_dm1_flash_checkpoint_dir(model_path)
             validate_dm1_flash_tp_size(cfg, tp_size)
-
-    def supports_openpi_endpoint(self) -> bool:
-        return False
-
-    def supports_dynamic_batching(self) -> bool:
-        return False
 
     def estimate_request_cost(self, batch: Any) -> float:
         steps = batch.num_inference_steps or self.default_num_inference_steps
@@ -410,7 +318,6 @@ class DM1FlashPipelineConfig(PipelineConfig):
         return router
 
     def action_metadata(self, server_args: Any) -> dict[str, Any]:
-        self._sync_default_robot_contract()
         default_state_space = "eef" if self.default_control == "eef" else "joint"
         return {
             "object": "action.metadata",
@@ -448,9 +355,9 @@ class DM1FlashPipelineConfig(PipelineConfig):
                 "robot": self.default_robot,
                 "control": self.default_control,
                 "state_space": default_state_space,
-                "joint_units": dm1_flash_default_joint_units(
+                "joint_units": dm1_flash_resolve_joint_units(
                     self.default_robot, default_state_space
-                ),
+                )[0],
             },
             "capabilities": {
                 "realtime_websocket": True,
@@ -476,9 +383,6 @@ def register() -> None:
         sampling_param_cls=DM1FlashSamplingParams,
         pipeline_config_cls=DM1FlashPipelineConfig,
         hf_model_paths=DM1_FLASH_HF_PATHS,
-        model_detectors=[
-            lambda name: name.lower() in ("dm1flashpipeline", "dexmal/dm1-flash")
-        ],
     )
     for path in DM1_FLASH_HF_PATHS:
         KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS[path.lower()] = "DM1FlashPipeline"

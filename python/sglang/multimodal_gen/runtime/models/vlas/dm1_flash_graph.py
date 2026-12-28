@@ -3,43 +3,79 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any
 
 import torch
 
+from sglang.multimodal_gen.runtime.distributed import communication_op
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
+    GraphCaptureContext,
+)
+from sglang.multimodal_gen.runtime.distributed.parallel_state import get_tp_group
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
-def tp_graph_capture_ctx(stream: torch.cuda.Stream, tp_size: int, tp_group: Any = None):
-    if tp_size <= 1:
-        return nullcontext()
-    from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
-        GraphCaptureContext,
-    )
-
-    if tp_group is not None:
-        return tp_group.graph_capture(GraphCaptureContext(stream))
-    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
-        get_tp_group,
-        model_parallel_is_initialized,
-    )
-
-    if model_parallel_is_initialized() and get_tp_group().world_size > 1:
-        return get_tp_group().graph_capture(GraphCaptureContext(stream))
-    return nullcontext()
+logger = init_logger(__name__)
 
 
-def tp_sync_any_failed(
-    failed: bool, device: torch.device, tp_size: int, tp_group: Any = None
-) -> bool:
-    if tp_size <= 1:
-        return failed
-    flag = torch.tensor([1 if failed else 0], dtype=torch.int32, device=device)
-    if tp_group is not None:
-        flag = tp_group.all_reduce(flag)
-    else:
-        from sglang.multimodal_gen.runtime.distributed.communication_op import (
-            tensor_model_parallel_all_reduce,
-        )
+def build_on_every_rank(
+    what: str,
+    build: Callable[[], Any],
+    device: torch.device,
+    tp_size: int,
+) -> Any:
+    """Return ``build()``, or None on every rank when one rank fails or builds nothing."""
+    built = None
+    try:
+        built = build()
+    except Exception as exc:  # the other ranks wait for this rank's vote below
+        logger.warning("DM1-Flash runs without the %s: %s", what, exc)
+    if tp_size > 1:
+        failed = torch.tensor([int(not built)], dtype=torch.int32, device=device)
+        if communication_op.tensor_model_parallel_all_reduce(failed).item():
+            return None
+    return built or None
 
-        flag = tensor_model_parallel_all_reduce(flag)
-    return int(flag.item()) > 0
+
+def capture_or_none(what: str, capture: Callable[[], Any], tp_size: int) -> Any:
+    """Return ``capture()``, or None when it fails and no other rank takes part."""
+    try:
+        return capture()
+    except Exception as exc:
+        # The peers still wait in this capture's collectives, so startup must abort.
+        if tp_size > 1:
+            raise
+        logger.warning("DM1-Flash runs without the %s: %s", what, exc)
+        return None
+
+
+def capture_graph(
+    run: Callable[[], Any],
+    device: torch.device,
+    tp_size: int,
+    *,
+    warm_runs: int = 2,
+    stream: torch.cuda.Stream | None = None,
+    pool: Any = None,
+) -> tuple[torch.cuda.CUDAGraph, Any]:
+    """Settle lazy allocations with eager runs, then record one run and its output."""
+    stream = stream or torch.cuda.Stream(device=device)
+    current = torch.cuda.current_stream(device)
+    stream.wait_stream(current)
+    with torch.cuda.stream(stream):
+        for _ in range(warm_runs):
+            run()
+    current.wait_stream(stream)
+    if tp_size > 1:
+        torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with (
+        get_tp_group().graph_capture(GraphCaptureContext(stream))
+        if tp_size > 1
+        else nullcontext(),
+        torch.cuda.graph(graph, pool=pool, stream=stream),
+    ):
+        output = run()
+    current.wait_stream(stream)
+    return graph, output

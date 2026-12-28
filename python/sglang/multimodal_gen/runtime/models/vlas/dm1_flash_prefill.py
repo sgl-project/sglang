@@ -10,7 +10,7 @@ The eager path and the CUDA graph path run the same padded forward.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -24,8 +24,9 @@ from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_core import (
     _tp_all_reduce,
 )
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_graph import (
-    tp_graph_capture_ctx,
-    tp_sync_any_failed,
+    build_on_every_rank,
+    capture_graph,
+    capture_or_none,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -34,11 +35,6 @@ logger = init_logger(__name__)
 # One delta-rule chunk, so only the last chunk of a bucket can be partial.
 _BUCKET_ROWS = 64
 _HEAD_DIM = 128
-
-
-def prefill_bucket(length: int) -> int:
-    """Rows in the smallest whole number of delta-rule chunks that holds the prompt."""
-    return -(-length // _BUCKET_ROWS) * _BUCKET_ROWS
 
 
 class DM1VlmPrefillRunner:
@@ -57,10 +53,9 @@ class DM1VlmPrefillRunner:
         self.v_caches = v_caches
         self.device = device
         self.tp_size = language_model.tp_size
-        self.tp_group = language_model.tp_group
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._attn_seqlens: dict[int, torch.Tensor] = {}
-        self._pool: Any = None
+        self._pool = torch.cuda.graph_pool_handle()
         # The allocator keeps free blocks per stream, so graphs share memory only on one stream.
         self._stream = torch.cuda.Stream(device=device)
 
@@ -116,11 +111,12 @@ class DM1VlmPrefillRunner:
         return (
             device.type == "cuda"
             and language_model.embed_tokens.weight.dtype == torch.bfloat16
-            and language_model.layers[0].mlp._packed_gate_up is not None
             and cfg.vlm_hidden_size % 256 == 0
             and cfg.vlm_linear_key_head_dim == _HEAD_DIM
             and cfg.vlm_linear_value_head_dim == _HEAD_DIM
             and cfg.vlm_linear_conv_kernel_dim == 4
+            # gdn_prefill_inputs reads packed rows of whole 16-byte units.
+            and cfg.vlm_linear_num_value_heads // language_model.tp_size % 4 == 0
             and "linear_attention" in cfg.vlm_layer_types
             and cfg.vlm_layer_types[-1] == "full_attention"
         )
@@ -136,20 +132,19 @@ class DM1VlmPrefillRunner:
         """Build the runner, or return None on every rank when one rank cannot."""
         if not cls.supports(language_model, device):
             return None
-        runner: DM1VlmPrefillRunner | None = None
-        try:
+
+        def build() -> DM1VlmPrefillRunner:
             _build_jit_kernels(language_model.cfg.vlm_hidden_size)
-            candidate = cls(language_model, k_caches, v_caches, device)
-            candidate._build_delta_rule()
-            runner = candidate
-        except Exception as exc:  # the other ranks wait for this rank's vote below
-            logger.warning(
-                "DM1-Flash fused prefill unavailable, using the unfused path: %s", exc
-            )
-        failed = tp_sync_any_failed(
-            runner is None, device, language_model.tp_size, language_model.tp_group
+            runner = cls(language_model, k_caches, v_caches, device)
+            runner._build_delta_rule()
+            return runner
+
+        return build_on_every_rank(
+            "fused prefill",
+            build,
+            device,
+            language_model.tp_size,
         )
-        return None if failed else runner
 
     # The first call compiles the delta rule, which must happen outside graph capture.
     def _build_delta_rule(self) -> None:
@@ -228,7 +223,6 @@ class DM1VlmPrefillRunner:
         return _tp_all_reduce(
             attn.out_proj(gated.view(rows, attn.value_dim)),
             self.tp_size,
-            self.tp_group,
         )
 
     def _store_kv(
@@ -297,7 +291,7 @@ class DM1VlmPrefillRunner:
             seqlens,
         )
         out = fused_sigmoid_mul(out.view(rows, -1), gate.view(rows, -1), inplace=True)
-        return _tp_all_reduce(attn.o_proj(out), self.tp_size, self.tp_group)
+        return _tp_all_reduce(attn.o_proj(out), self.tp_size)
 
     # Fill KV caches, recurrent states, conv tails, and the input of the last layer.
     def _forward(self, bucket: int) -> None:
@@ -364,41 +358,23 @@ class DM1VlmPrefillRunner:
         )
         return lm._predict_next_token_tensor(hidden + layer.mlp(mlp_in).float())
 
-    def _capture(self, bucket: int) -> None:
-        stream = self._stream
-        stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(stream):
-            self._forward(bucket)
-        torch.cuda.current_stream(self.device).wait_stream(stream)
-        if self.tp_size > 1:
-            torch.cuda.synchronize(self.device)
-        if self._pool is None:
-            self._pool = torch.cuda.graph_pool_handle()
-        graph = torch.cuda.CUDAGraph()
-        with (
-            tp_graph_capture_ctx(stream, self.tp_size, self.tp_group),
-            torch.cuda.graph(graph, pool=self._pool, stream=stream),
-        ):
-            self._forward(bucket)
-        torch.cuda.current_stream(self.device).wait_stream(stream)
-        self._graphs[bucket] = graph
-
     def capture_graphs(self) -> None:
         """Capture every bucket, largest first, so all graphs share one memory pool."""
         for bucket in range(_MAX_CONTEXT, 0, -_BUCKET_ROWS):
-            failed = False
-            try:
-                self._capture(bucket)
-            except Exception as exc:  # the other ranks wait for this rank's vote below
-                logger.warning(
-                    "DM1-Flash prefill CUDA graph capture failed for %d rows, "
-                    "prompts of this size run eagerly: %s",
-                    bucket,
-                    exc,
-                )
-                failed = True
-            if tp_sync_any_failed(failed, self.device, self.tp_size, self.tp_group):
-                self._graphs.pop(bucket, None)
+            capture = partial(
+                capture_graph,
+                partial(self._forward, bucket),
+                self.device,
+                self.tp_size,
+                warm_runs=1,
+                stream=self._stream,
+                pool=self._pool,
+            )
+            captured = capture_or_none(
+                f"prefill graph for {bucket} rows", capture, self.tp_size
+            )
+            if captured is not None:
+                self._graphs[bucket] = captured[0]
 
     def run(
         self,
@@ -420,9 +396,7 @@ class DM1VlmPrefillRunner:
         tails are the runner's buffers and stay valid until the next call."""
         assert k_caches is self.k_caches and v_caches is self.v_caches
         length = int(input_ids.shape[0])
-        if length == 0 or length > _MAX_CONTEXT:
-            raise ValueError(f"DM1 prompt length {length} outside [1, {_MAX_CONTEXT}]")
-        bucket = prefill_bucket(length)
+        bucket = -(-length // _BUCKET_ROWS) * _BUCKET_ROWS
         embeds = self.embeds[:length]
         torch.index_select(
             self.language_model.embed_tokens.weight, 0, input_ids, out=embeds
@@ -442,10 +416,8 @@ class DM1VlmPrefillRunner:
             graph.replay()
         else:
             self._forward(bucket)
-        if not cot:
-            empty: list[torch.Tensor | None] = [None] * len(self.recurrent_states)
-            return None, empty, empty
-        return self._first_token(), self.recurrent_states, self.conv_tails
+        first_token = self._first_token() if cot else None
+        return first_token, self.recurrent_states, self.conv_tails
 
 
 def _build_jit_kernels(hidden_size: int) -> None:

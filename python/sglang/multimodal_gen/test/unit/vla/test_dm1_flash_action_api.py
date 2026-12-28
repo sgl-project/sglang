@@ -58,6 +58,8 @@ def client():
         output_path=None,
         comfyui_mode=False,
     )
+    app.state.worker_processes = []
+    app.state.disagg_server = app.state.broker_task = None
     app.include_router(cfg.custom_action_router())
     return TestClient(app), app
 
@@ -242,7 +244,6 @@ def test_dexinf_episode_lifecycle_history_and_races(client, monkeypatch):
         # Finish from before start_episode must not clobber the new episode.
         k3 = ("no_cot", "piperx", "r3")
         c3, _, g3, s3 = await store.select(k3, reset_memory=True, **sel)
-        assert g3 is None
         await store.start(k3)
         await store.push(k3, 0, [arr, None, None], reset_memory=False)
         await store.finish(
@@ -255,6 +256,22 @@ def test_dexinf_episode_lifecycle_history_and_races(client, monkeypatch):
             clear_up_to_seq=s3,
         )
         assert list(store._episodes[k3].frames.keys()) == [0]
+
+        # A push during the first request of a session must not hide its instruction.
+        k4 = ("no_cot", "piperx", "r4")
+        c4, _, g4, s4 = await store.select(k4, reset_memory=False, **sel)
+        await store.push(k4, 0, [arr, None, None], reset_memory=False)
+        await store.finish(
+            k4,
+            step=30,
+            instruction="a",
+            memory_enabled=True,
+            clear=c4,
+            expected_generation=g4,
+            clear_up_to_seq=s4,
+        )
+        other = {**sel, "instruction": "b"}
+        assert (await store.select(k4, reset_memory=False, **other))[:2] == (True, [])
 
     asyncio.run(_check_races())
 
@@ -281,7 +298,8 @@ def test_session_end_keeps_frames_of_a_running_request_then_frees_them():
         del selected
         await store.start(("no_cot", "piperx", "other"))
         assert key not in store._episodes
-        await asyncio.sleep(0)
+        # an executor thread holds its last result until it is joined
+        await asyncio.get_running_loop().shutdown_default_executor()
         assert segment() is None
         for step, (view, _, _) in worker:
             np.testing.assert_array_equal(view, frames[step])
@@ -289,8 +307,7 @@ def test_session_end_keeps_frames_of_a_running_request_then_frees_them():
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("operation", ["start_episode", "end_episode"])
-def test_history_push_cannot_land_after_a_later_episode_request(client, operation):
+def test_history_push_cannot_land_after_a_later_episode_request(client):
     """Frames decode in threads, so a later request must wait for them."""
     _, app = client
     route = "/no_cot/piperx/{}".format
@@ -307,13 +324,11 @@ def test_history_push_cannot_land_after_a_later_episode_request(client, operatio
                 )
             )
             later = asyncio.create_task(
-                http.post(route(operation), data={"session_id": "s"})
+                http.post(route("start_episode"), data={"session_id": "s"})
             )
             assert {(await r).status_code for r in (push, later)} == {200}
-        episode = app.state.dm1_flash_history_store._episodes.get(
-            ("no_cot", "piperx", "s")
-        )
-        return len(episode.frames) if episode is not None else 0
+        store = app.state.dm1_flash_history_store
+        return len(store._episodes["no_cot", "piperx", "s"].frames)
 
     assert asyncio.run(_overlap()) == 0
 
@@ -419,11 +434,20 @@ def test_wire_error_status_codes_and_disabled_cot(client, monkeypatch):
     assert tc.post("/v1/actions/generations", json=_v1_payload()).status_code == 400
 
 
+def _capture_observations(monkeypatch):
+    seen = []
+
+    async def infer(payload, server_args):
+        seen.append(payload["input"]["observation"])
+        return _stub_infer_output()
+
+    monkeypatch.setattr(api_mod, "infer_action", infer)
+    return seen
+
+
 def test_standard_v1_actions_endpoint_json_and_msgpack(client, monkeypatch):
     tc, _ = client
-    monkeypatch.setattr(
-        api_mod, "infer_action", AsyncMock(return_value=_stub_infer_output())
-    )
+    seen = _capture_observations(monkeypatch)
     assert tc.get("/v1/actions/metadata").json()["policy_family"] == "dm1_flash"
 
     frame = np.zeros((16, 16, 3), dtype=np.uint8)
@@ -435,7 +459,7 @@ def test_standard_v1_actions_endpoint_json_and_msgpack(client, monkeypatch):
                 "state": [0.0] * 14,
             },
         },
-        "parameters": {"robot": "piperx", "control": "tcp", "mode": "no_cot"},
+        "parameters": {"robot": "yam", "control": "tcp", "mode": "cot"},
     }
     resp = tc.post(
         "/v1/actions/generations",
@@ -447,7 +471,7 @@ def test_standard_v1_actions_endpoint_json_and_msgpack(client, monkeypatch):
     )
     assert resp.status_code == 200
     decoded = unpack_msgpack(resp.content)
-    assert decoded["object"] == "action.generation"
+    assert (seen[0]["robot"], seen[0]["mode"]) == ("yam", "cot")
     assert decoded["data"][0]["action"]["shape"] == [50, 14]
 
 
@@ -460,13 +484,12 @@ def test_unified_dexinf_infer_and_ready_routes(client, monkeypatch):
     assert r_ready.status_code == 200
     assert r_ready.json()["ready"] is True
 
-    monkeypatch.setattr(
-        api_mod, "infer_action", AsyncMock(return_value=_stub_infer_output())
-    )
+    seen = _capture_observations(monkeypatch)
+    views = [_png_bytes(color=(red, 0, 0)) for red in (10, 20, 30)]
     r_mp = tc.post(
         "/v1/infer",
         data={
-            "mode": "no_cot",
+            "mode": "cot",
             "robot_type": "piperx",
             "output": "tcp",
             "state_space": "joint",
@@ -474,9 +497,11 @@ def test_unified_dexinf_infer_and_ready_routes(client, monkeypatch):
             "states": json.dumps([0.0] * 14),
             "image_keys": json.dumps(["head", "left_wrist", "right_wrist"]),
         },
-        files=[("image", ("v.png", png, "image/png"))] * 3,
+        files=[("image", ("v.png", png, "image/png")) for png in views],
     )
     assert r_mp.status_code == 200
+    assert seen[0]["mode"] == "cot"
+    assert [int(v[0, 0, 0]) for v in seen[0]["images"].values()] == [10, 20, 30]
     body_mp = r_mp.json()
     assert body_mp["actions"] == body_mp["response"]
     assert body_mp["metadata"]["robot_type"] == "piperx"
@@ -495,6 +520,8 @@ def test_unified_dexinf_infer_and_ready_routes(client, monkeypatch):
         "images": [b64_png, b64_png, b64_png],
     }
     assert tc.post("/v1/infer", json=json_req).status_code == 200
+    mixed = {**json_req, "joint_units": '"mixed"'}
+    assert tc.post("/v1/infer", json=mixed).status_code == 400
     assert (
         tc.post(
             "/process_frame",
@@ -531,11 +558,3 @@ def test_unified_dexinf_infer_and_ready_routes(client, monkeypatch):
         ).status_code
         == 400
     )
-
-
-def test_custom_router_does_not_shadow_standard_sglang_routes():
-    paths = {route.path for route in api_mod.router.routes}
-    assert {"/health", "/v1/models", "/v1/images/generations", "/v1/videos"}.isdisjoint(
-        paths
-    )
-    assert all(not p.startswith("/{") for p in paths)

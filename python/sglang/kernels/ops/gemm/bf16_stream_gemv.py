@@ -41,7 +41,10 @@ class GemvEpilogue(enum.Enum):
 
 def bf16_stream_gemv_supported(k: int) -> bool:
     """Whether [N, k] weights fit the kernel: SM90 and rows made of whole 512-byte chunks."""
-    return current_arch().is_sm(9, 0) and 0 < k <= _MAX_K and k % _CHUNK == 0
+    if not current_arch().is_sm(9, 0) or not 0 < k <= _MAX_K or k % _CHUNK:
+        return False
+    # A row whose chunk count is a large prime needs one warp per chunk.
+    return _tile(k, 1)[1] <= 32
 
 
 def _tile(k: int, parts: int) -> tuple[int, int]:
@@ -49,7 +52,9 @@ def _tile(k: int, parts: int) -> tuple[int, int]:
     slices = 1
     while chunks % slices or chunks // slices * parts > _MAX_STEPS:
         slices += 1
-    return max(1, 16 // slices // parts), slices
+    # RESIDUAL_NORM adds over the row groups with warp shuffles, which need a power of two.
+    groups = max(1, 16 // slices // parts)
+    return 1 << (groups.bit_length() - 1), slices
 
 
 @cache_once
@@ -60,6 +65,8 @@ def _jit_bf16_stream_gemv_module(
     epilogue: GemvEpilogue,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> Module:
+    if not bf16_stream_gemv_supported(k):
+        raise ValueError(f"bf16_stream_gemv needs SM90 and a supported K, got K={k}")
     parts = 2 if epilogue is GemvEpilogue.SWIGLU else 1
     args = make_cpp_args(
         n, k, *_tile(k, parts), prologue.name, epilogue.name, True, out_dtype

@@ -267,7 +267,6 @@ void gdn_prefill_inputs(
   const int32_t conv_heads = 2 * num_k + num_v;
   CHECK_HOST(C.unwrap() == conv_heads * kHeadDim) << "gdn_prefill_inputs: conv channels must be (2 * HK + HV) * 128";
   CHECK_HOST(P.unwrap() == (conv_heads + num_v) * kHeadDim + 2 * num_v) << "gdn_prefill_inputs: unexpected proj width";
-  CHECK_HOST(P.unwrap() % kVec == 0) << "gdn_prefill_inputs: rows of proj must be 16-byte aligned";
   CHECK_HOST(num_v <= 32 && conv_heads % 2 == 0) << "gdn_prefill_inputs: at most 32 value heads, even head count";
   // Eight channels of three taps fill 48 bytes, so only the base address needs the alignment.
   CHECK_HOST(reinterpret_cast<uintptr_t>(conv_tail.data_ptr()) % 16 == 0)

@@ -203,4 +203,4 @@ class HopperActionExpert:
         return x
 
     def _reduce(self, x: torch.Tensor) -> torch.Tensor:
-        return _tp_all_reduce(x, self.core.tp_size, self.core.tp_group)
+        return _tp_all_reduce(x, self.core.tp_size)

@@ -25,6 +25,7 @@ import numpy as np
 
 try:
     from numba import njit
+    from numba.extending import register_jitable
 except ImportError:
     njit = None
 
@@ -33,12 +34,17 @@ _MIN_ROTATION_W = math.sqrt(0.005)
 _OPENING_STEP = 0.05
 
 
+def _jitable(function: Callable[..., Any]) -> Callable[..., Any]:
+    # A direct call runs in the interpreter. Numba compiles calls from _plan.
+    return function if njit is None else register_jitable(function)
+
+
 def _compile(function: Callable[..., Any]) -> Callable[..., Any]:
     # The Numba disk cache stays off because a failed cache write raises from the first call.
     return function if njit is None else njit(function)
 
 
-@_compile
+@_jitable
 def _square(x):
     # (x * x, its rounding error)
     split = 134217729.0 * x
@@ -48,7 +54,7 @@ def _square(x):
     return product, ((high * high - product) + 2.0 * high * low) + low * low
 
 
-@_compile
+@_jitable
 def _hypot(x, y):
     # The scaled and corrected algorithm of CPython math.hypot.
     largest = max(abs(x), abs(y))
@@ -75,12 +81,12 @@ def _hypot(x, y):
     return root / scale
 
 
-@_compile
+@_jitable
 def _norm(vec):
     return _hypot(vec[0], _hypot(vec[1], vec[2]))
 
 
-@_compile
+@_jitable
 def _add(total, carry, value):
     # The Neumaier carry that sum() applies to floats since CPython 3.12.
     following = total + value
@@ -91,7 +97,7 @@ def _add(total, carry, value):
     return following, carry
 
 
-@_compile
+@_jitable
 def _half_angles(angles, count, terms):
     # terms holds (cos, sin) of half of each angle.
     # Separate cos and sin loops keep LLVM from emitting sincos, which rounds differently.
@@ -101,7 +107,7 @@ def _half_angles(angles, count, terms):
         terms[i][1] = math.sin(0.5 * angles[i])
 
 
-@_compile
+@_jitable
 def _cross(a, b):
     return (
         a[1] * b[2] - a[2] * b[1],
@@ -110,13 +116,13 @@ def _cross(a, b):
     )
 
 
-@_compile
+@_jitable
 def _dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-@_compile
-def _multiply(a, b):
+@_jitable
+def multiply(a, b):
     aw, ax, ay, az = a
     bw, bx, by, bz = b
     return (
@@ -127,13 +133,13 @@ def _multiply(a, b):
     )
 
 
-@_compile
-def _conjugate(q):
+@_jitable
+def conjugate(q):
     return (q[0], -q[1], -q[2], -q[3])
 
 
-@_compile
-def _rotate(q, vec):
+@_jitable
+def rotate(q, vec):
     w, x, y, z = q
     a, b, c = vec
     tx = 2.0 * (y * c - z * b)
@@ -146,7 +152,7 @@ def _rotate(q, vec):
     )
 
 
-@_compile
+@_jitable
 def _rotation_vector(q):
     w, x, y, z = q
     # At exactly pi the first nonzero component is made positive.
@@ -165,17 +171,17 @@ def _rotation_vector(q):
     return (x * scale, y * scale, z * scale)
 
 
-@_compile
-def _compose(position, rotation, pose):
+@_jitable
+def compose(position, rotation, pose):
     # Poses are xyz then wxyz.
-    x, y, z = _rotate(rotation, (pose[0], pose[1], pose[2]))
+    x, y, z = rotate(rotation, (pose[0], pose[1], pose[2]))
     return (
         (position[0] + x, position[1] + y, position[2] + z),
-        _multiply(rotation, (pose[3], pose[4], pose[5], pose[6])),
+        multiply(rotation, (pose[3], pose[4], pose[5], pose[6])),
     )
 
 
-@_compile
+@_jitable
 def _forward_kinematics(links, arm, q, terms, jacobian):
     # jacobian rows are (linear, angular).
     n = len(links)
@@ -184,14 +190,14 @@ def _forward_kinematics(links, arm, q, terms, jacobian):
     rotation = (1.0, 0.0, 0.0, 0.0)
     for i in range(n):
         link = links[i]
-        position, rotation = _compose(position, rotation, link)
+        position, rotation = compose(position, rotation, link)
         row = jacobian[i]
         row[0], row[1], row[2] = position
-        row[3], row[4], row[5] = _rotate(rotation, (link[7], link[8], link[9]))
+        row[3], row[4], row[5] = rotate(rotation, (link[7], link[8], link[9]))
         c, s = terms[i][0], terms[i][1]
-        rotation = _multiply(rotation, (c, link[7] * s, link[8] * s, link[9] * s))
-    position, rotation = _compose(position, rotation, arm[5:12])
-    position, rotation = _compose(position, rotation, arm[12:19])
+        rotation = multiply(rotation, (c, link[7] * s, link[8] * s, link[9] * s))
+    position, rotation = compose(position, rotation, arm[5:12])
+    position, rotation = compose(position, rotation, arm[12:19])
     for i in range(n):
         row = jacobian[i]
         row[0], row[1], row[2] = _cross(
@@ -201,7 +207,7 @@ def _forward_kinematics(links, arm, q, terms, jacobian):
     return position, rotation
 
 
-@_compile
+@_jitable
 def _fill_normal_equations(jacobian, arm, p, r, damping, equation):
     # The last column holds the right side.
     position_weight, rotation_weight = arm[3], arm[4]
@@ -220,7 +226,7 @@ def _fill_normal_equations(jacobian, arm, p, r, damping, equation):
         row[n] = position_weight * _dot(linear, p) + rotation_weight * _dot(angular, r)
 
 
-@_compile
+@_jitable
 def _solve_normal_equations(equation, n, delta):
     # No pivoting. False means a pivot below 1e-14 or a non-finite value.
     for i in range(n):
@@ -245,7 +251,7 @@ def _solve_normal_equations(equation, n, delta):
     return True
 
 
-@_compile
+@_jitable
 def _solve_arm(
     links, arm, previous, target, equation, jacobian, terms, work, joints, pose
 ):
@@ -272,7 +278,7 @@ def _solve_arm(
     for _ in range(_MAX_ITERATIONS):
         position, rotation = _forward_kinematics(links, arm, q, terms, jacobian)
         p = (goal[0] - position[0], goal[1] - position[1], goal[2] - position[2])
-        residual = _multiply(goal_rotation, _conjugate(rotation))
+        residual = multiply(goal_rotation, conjugate(rotation))
         if abs(residual[0]) < _MIN_ROTATION_W:
             return failed
         r = _rotation_vector(residual)
@@ -324,7 +330,7 @@ def _solve_arm(
         )
     )
     rotation_error = _norm(
-        _rotation_vector(_multiply(goal_rotation, _conjugate(best_rotation)))
+        _rotation_vector(multiply(goal_rotation, conjugate(best_rotation)))
     )
     if position_error > position_tolerance or rotation_error > rotation_tolerance:
         return failed
@@ -337,7 +343,7 @@ def _solve_arm(
     return position_error, rotation_error
 
 
-@_compile
+@_jitable
 def _interpolate(current, following, fraction, terms, angles, targets):
     arms = len(current)
     for i in range(arms):
@@ -345,7 +351,7 @@ def _interpolate(current, following, fraction, terms, angles, targets):
         for k in range(8):
             target[k] = a[k] + (b[k] - a[k]) * fraction
         x, y, z = _rotation_vector(
-            _multiply((a[3], -a[4], -a[5], -a[6]), (b[3], b[4], b[5], b[6]))
+            multiply((a[3], -a[4], -a[5], -a[6]), (b[3], b[4], b[5], b[6]))
         )
         target[4], target[5], target[6] = x * fraction, y * fraction, z * fraction
         angles[i] = _norm((target[4], target[5], target[6]))
@@ -358,7 +364,7 @@ def _interpolate(current, following, fraction, terms, angles, targets):
         else:
             w = terms[i][0]
             unit, s = 1.0 / angle, terms[i][1]
-        target[3], target[4], target[5], target[6] = _multiply(
+        target[3], target[4], target[5], target[6] = multiply(
             (a[3], a[4], a[5], a[6]),
             (
                 w,
@@ -387,13 +393,10 @@ def _plan(
 ):
     # Row 0 of joints, poses, and at holds the measured state.
     # A step counts once every arm reaches its target.
-    last = len(waypoints) - 1
     for step in range(len(joints) - 1):
         solved = False
         for level in range(len(levels)):
             time = at[step] + levels[level]
-            if time > last:
-                continue
             base = int(time)
             goals = waypoints[base]
             if time > base:

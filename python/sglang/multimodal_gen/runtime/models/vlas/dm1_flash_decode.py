@@ -25,8 +25,6 @@ def fused_decode_supported(backbone: DM1VlmBackbone) -> bool:
 
     widths = {weight.shape[1]}
     for layer in backbone.layers:
-        if layer.mlp._packed_gate_up is None:
-            return False
         widths.add(layer.mlp.local_inter)
         if layer.layer_type == "full_attention":
             attn = layer.self_attn

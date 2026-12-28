@@ -3,10 +3,7 @@ export const config = {
   github: { cookbookModel: "Dexmal/DM1-Flash" },
   supportedHardware: ["h200"],
   groupHardware: false,
-  runModes: () => ["python", "docker"],
-  dockerImages: {
-    h200: "lmsysorg/sglang-nightly:dev",
-  },
+  runModes: () => ["python"],
   showPlaygroundLink: false,
   matchDims: [],
   overlayDims: [
@@ -84,13 +81,8 @@ export const config = {
           label: "FP32",
           flags: ["--dit-precision fp32"],
           soft: (s) => {
-            const gpus = Number(s.gpus_per_node || 1)
-            const par = s.parallelism || "tp"
-            return !(
-              gpus === 1
-              || (gpus === 2 && par === "tp")
-              || (gpus === 4 && (par === "tp" || par === "dp"))
-            )
+            const { autoTopology, verifiedTp } = config.commandBuilder.resource
+            return !verifiedTp.fp32[s.gpus_per_node]?.includes(autoTopology(s).tp_size)
           },
           softReason: "Full FP32 projection serving was verified end to end on 1x H200, 2x H200 TP 2, 4x H200 TP 4, and 4x H200 DP 4.",
         },
@@ -132,79 +124,25 @@ export const config = {
         nodes: { min: 1, max: 1, disabledWhen: () => true, disabledValue: 1 },
         gpus_per_node: { min: 1, max: 8 },
       },
+      // TP sizes served end to end on H200, by precision and GPU count.
+      verifiedTp: { bf16: { 1: [1], 2: [1, 2], 4: [1, 2, 4] }, fp32: { 1: [1], 2: [2], 4: [1, 4] } },
       verifiedRecipes: [
-        {
-          id: "h200-1gpu-no_cot",
-          hw: "h200", mode: "no_cot", robot: "piperx", parallelism: "tp",
-          nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1,
-          default: true,
-        },
-        {
-          id: "h200-1gpu-cot",
-          hw: "h200", mode: "cot", robot: "piperx", parallelism: "tp",
-          nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-2gpu-tp2-no_cot",
-          hw: "h200", mode: "no_cot", robot: "piperx", parallelism: "tp",
-          nodes: 1, gpus_per_node: 2, tp_size: 2, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-2gpu-tp2-cot",
-          hw: "h200", mode: "cot", robot: "piperx", parallelism: "tp",
-          nodes: 1, gpus_per_node: 2, tp_size: 2, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-2gpu-dp2-no_cot",
-          hw: "h200", mode: "no_cot", robot: "piperx", parallelism: "dp",
-          nodes: 1, gpus_per_node: 2, tp_size: 1, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-2gpu-dp2-cot",
-          hw: "h200", mode: "cot", robot: "piperx", parallelism: "dp",
-          nodes: 1, gpus_per_node: 2, tp_size: 1, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-4gpu-tp4-no_cot",
-          hw: "h200", mode: "no_cot", robot: "piperx", parallelism: "tp",
-          nodes: 1, gpus_per_node: 4, tp_size: 4, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-4gpu-tp4-cot",
-          hw: "h200", mode: "cot", robot: "piperx", parallelism: "tp",
-          nodes: 1, gpus_per_node: 4, tp_size: 4, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-4gpu-dp4-no_cot",
-          hw: "h200", mode: "no_cot", robot: "piperx", parallelism: "dp",
-          nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-4gpu-dp4-cot",
-          hw: "h200", mode: "cot", robot: "piperx", parallelism: "dp",
-          nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-4gpu-dp2-tp2-no_cot",
-          hw: "h200", mode: "no_cot", robot: "piperx", parallelism: "hybrid",
-          nodes: 1, gpus_per_node: 4, tp_size: 2, ulysses_degree: 1, ring_degree: 1,
-        },
-        {
-          id: "h200-4gpu-dp2-tp2-cot",
-          hw: "h200", mode: "cot", robot: "piperx", parallelism: "hybrid",
-          nodes: 1, gpus_per_node: 4, tp_size: 2, ulysses_degree: 1, ring_degree: 1,
-        },
-      ],
+        ["1gpu", 1, "tp", 1],
+        ["2gpu-tp2", 2, "tp", 2],
+        ["2gpu-dp2", 2, "dp", 1],
+        ["4gpu-tp4", 4, "tp", 4],
+        ["4gpu-dp4", 4, "dp", 1],
+        ["4gpu-dp2-tp2", 4, "hybrid", 2],
+      ].flatMap(([layout, gpus, parallelism, tp]) => ["no_cot", "cot"].map((mode) => ({
+        id: `h200-${layout}-${mode}`,
+        hw: "h200", mode, robot: "piperx", parallelism,
+        nodes: 1, gpus_per_node: gpus, tp_size: tp, ulysses_degree: 1, ring_degree: 1,
+        default: gpus === 1 && mode === "no_cot",
+      }))),
       autoTopology: (s) => {
         const gpus = Number(s.gpus_per_node) || 1
-        const par = s.parallelism || "tp"
-        if (gpus === 1 || par === "dp") {
-          return { tp_size: 1, ulysses_degree: 1, ring_degree: 1 }
-        }
-        if (par === "hybrid") {
-          return { tp_size: Math.max(1, Math.floor(gpus / 2)), ulysses_degree: 1, ring_degree: 1 }
-        }
-        return { tp_size: gpus, ulysses_degree: 1, ring_degree: 1 }
+        const tp = { dp: 1, hybrid: Math.max(1, Math.floor(gpus / 2)) }[s.parallelism] ?? gpus
+        return { tp_size: tp, ulysses_degree: 1, ring_degree: 1 }
       },
       validateTopology: (s, t) => {
         const errors = []
@@ -241,21 +179,10 @@ export const config = {
       const gpus = Number(s.gpus_per_node) || 1
       const tp = Number(topology.tp_size) || 1
       const dp = errors.length === 0 && gpus % tp === 0 ? gpus / tp : 1
-      const mode = s.mode || "no_cot"
-      const robot = s.robot || "piperx"
       const precision = s.precision || "bf16"
-
-      const verifiedSingleBf16 = gpus === 1 && tp === 1 && dp === 1 && precision === "bf16"
-        && ["no_cot", "cot"].includes(mode)
-      const verifiedMultiBf16 = precision === "bf16" && robot === "piperx" && ["no_cot", "cot"].includes(mode)
-        && ((gpus === 2 && ((tp === 2 && dp === 1) || (tp === 1 && dp === 2)))
-          || (gpus === 4 && ((tp === 4 && dp === 1) || (tp === 1 && dp === 4) || (tp === 2 && dp === 2))))
-      const verifiedFp32 = precision === "fp32" && robot === "piperx" && ["no_cot", "cot"].includes(mode)
-        && ((gpus === 1 && tp === 1 && dp === 1)
-          || (gpus === 2 && tp === 2 && dp === 1)
-          || (gpus === 4 && ((tp === 4 && dp === 1) || (tp === 1 && dp === 4))))
-      const verified = errors.length === 0 && s.hw === "h200"
-        && (verifiedSingleBf16 || verifiedMultiBf16 || verifiedFp32)
+      // One BF16 GPU was verified with every robot, all other layouts with PiperX.
+      const verified = errors.length === 0 && !!resource.verifiedTp[precision][gpus]?.includes(tp)
+        && ((s.robot || "piperx") === "piperx" || (gpus === 1 && precision === "bf16"))
 
       const flags = [`--model-path ${config.modelNames.default}`]
       if (gpus > 1) flags.push(`--num-gpus ${gpus}`)

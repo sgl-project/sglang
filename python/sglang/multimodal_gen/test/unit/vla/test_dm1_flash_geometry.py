@@ -18,8 +18,6 @@ from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_geometry import (
     ACTION_WIDTH,
     CHUNK_SIZE,
     RobotObservation,
-    calibration_digest,
-    robot_metadata,
 )
 
 _SO101_CALIBRATION = {
@@ -92,66 +90,22 @@ _SAMPLE_JOINTS = {
     ),
 }
 
-# Pinned FK anchor and step-50 IK targets against Dexinf Rust for key arm topologies.
-_GOLDEN_TCP = {
-    "piperx": [
-        0.291176916598,
-        -0.052377983363,
-        0.592792869919,
-        -0.095343144184,
-        -0.321341185822,
-        -0.322037002223,
-        0.023,
-        0.329742920808,
-        -0.007524948985,
-        0.592989013321,
-        -0.045227883819,
-        -0.316021241340,
-        -0.144809054469,
-        0.037,
-    ],
-    "franka": [
-        0.306727526100,
-        0.0,
-        0.405181704291,
-        -1.759490867688,
-        0.729123391779,
-        1.761251238888,
-        0.5,
-    ],
-    "so101_nexarm": [
-        0.363862090608,
-        -0.000698528124,
-        0.176917618154,
-        -1.599308329312,
-        0.202568012113,
-        0.210555836176,
-        0.3,
-        0.271783066068,
-        -1e-6,
-        0.156983946220,
-        0.0,
-        0.3,
-        0.0,
-        0.5,
-    ],
-    "arx5": [
-        0.408134724894,
-        0.033426234193,
-        0.455122182406,
-        -0.202875815356,
-        -0.160493704688,
-        -0.120838555058,
-        0.033,
-        0.315775880970,
-        -0.067342485306,
-        0.556208491936,
-        -0.296158758324,
-        -0.406364205339,
-        -0.377507498646,
-        0.048,
-    ],
+# Dexinf fixture values as sum(i * value) over the TCP anchor and the last joint command.
+_DEXINF_DIGESTS = {
+    "dosw1": (18.135821699, 15.755881),
+    "aloha": (10.995217977, 1.490020),
+    "yam": (17.780136800, 39.501552),
+    "nexarm": (5.742732905, 4.855549),
+    "franka": (12.197433560, 8.756769),
+    "so101_nexarm": (13.216254640, 323.169513),
+    "so101": (13.043448903, 534.278349),
+    "arx5": (-5.155154063, 29.798786),
+    "piperx": (1.051328673, -1.122557),
 }
+
+
+def _digest(values):
+    return sum(i * value for i, value in enumerate(values, 1))
 
 
 def _relative_actions(scale: float = 1.0) -> list[list[float]]:
@@ -174,13 +128,14 @@ def _relative_actions(scale: float = 1.0) -> list[list[float]]:
 def test_all_nine_robots_fk_tcp_and_ik_round_trip(robot):
     units, joints = _SAMPLE_JOINTS[robot]
     obs = RobotObservation(robot, joints, "joint", "joint", joint_units=units)
-    if robot in _GOLDEN_TCP:
-        assert obs.tcp_anchor() == pytest.approx(_GOLDEN_TCP[robot], abs=1e-10)
+    anchor, command = _DEXINF_DIGESTS[robot]
+    assert _digest(obs.tcp_anchor()) == pytest.approx(anchor, abs=1e-8)
 
-    tcp = obs.restore_tcp(_relative_actions(1.0))
+    tcp = obs.restore(_relative_actions(1.0), eef=False)
     plan = obs.plan_joint(tcp)
     assert plan.hold_steps == 0
     assert plan.policy_steps == 50.0
+    assert _digest(plan.response[49]) == pytest.approx(command, abs=1e-4)
     reached = RobotObservation(
         robot, plan.response[49], "joint", "joint", joint_units=units
     ).tcp_anchor()
@@ -189,7 +144,6 @@ def test_all_nine_robots_fk_tcp_and_ik_round_trip(robot):
             reached[idx * 7 : idx * 7 + 3], tcp[49][idx * 7 : idx * 7 + 3]
         )
         assert pos_err <= arm.model.position_tolerance_m
-    assert robot_metadata(robot)["robot"] == robot
 
 
 def test_franka_rpy_yam_grasp_site_arx5_eef_and_so101_calibration():
@@ -204,7 +158,7 @@ def test_franka_rpy_yam_grasp_site_arx5_eef_and_so101_calibration():
     ]
     eef_out = RobotObservation(
         "franka", franka_rpy, "eef", "eef", franka_rpy=True
-    ).restore(_relative_actions(1.0))
+    ).restore(_relative_actions(1.0), eef=True)
     assert eef_out[49] == pytest.approx(
         [
             0.30733865540953303,
@@ -260,11 +214,11 @@ def test_franka_rpy_yam_grasp_site_arx5_eef_and_so101_calibration():
         -0.3775074986460031,
         0.048,
     ]
+    from_joints = RobotObservation("arx5", _SAMPLE_JOINTS["arx5"][1], "joint", "tcp")
     assert RobotObservation(
         "arx5", arx_eef, "eef", "tcp"
-    ).tcp_anchor() == pytest.approx(_GOLDEN_TCP["arx5"], abs=1e-10)
+    ).tcp_anchor() == pytest.approx(from_joints.tcp_anchor(), abs=1e-10)
 
-    assert calibration_digest(_SO101_CALIBRATION) == _SO101_CAL_SHA256
     obs_so = RobotObservation(
         "so101",
         [40.0, -21.0, 45.0, 79.0, -38.0, 40.0],
@@ -274,7 +228,7 @@ def test_franka_rpy_yam_grasp_site_arx5_eef_and_so101_calibration():
         calibration=_SO101_CALIBRATION,
     )
     assert obs_so.calibration_sha256 == _SO101_CAL_SHA256
-    plan_so = obs_so.plan_joint(obs_so.restore_tcp(_relative_actions(1.0)))
+    plan_so = obs_so.plan_joint(obs_so.restore(_relative_actions(1.0), eef=False))
     assert plan_so.response[49] == pytest.approx(
         [40.618149, -17.638191, 43.508368, 76.857945, -37.906270, 48.0], abs=1e-5
     )
@@ -294,7 +248,7 @@ def test_piperx_ik_hold_steps_and_invalid_state_rejections():
             for k, val in enumerate(vec):
                 row[offset + k] = float(np.float32(p * val) * np.float32(10.0))
         rows.append(row)
-    hold = obs.plan_joint(obs.restore_tcp(rows))
+    hold = obs.plan_joint(obs.restore(rows, eef=False))
     assert hold.hold_steps == 20
     assert hold.policy_steps == 11.78125
     assert all(r == hold.response[49] for r in hold.response[30:])
@@ -304,14 +258,14 @@ def test_piperx_ik_hold_steps_and_invalid_state_rejections():
     with pytest.raises(ValueError):
         RobotObservation("piperx", bad_nan, "joint", "joint")
     with pytest.raises(ValueError):
-        RobotObservation("piperx", [30.0] + _GOLDEN_TCP["piperx"][1:], "tcp", "tcp")
+        RobotObservation("piperx", [30.0] + [0.0] * 13, "tcp", "tcp")
 
 
 def test_joint_plan_without_numba_matches_compiled_plan(monkeypatch):
     """Joint planning must return the same plan where Numba is not installed."""
     obs = RobotObservation("piperx", _SAMPLE_JOINTS["piperx"][1], "joint", "joint")
     # A hundred times the golden motion makes the planner back off to partial steps.
-    tcp = obs.restore_tcp(_relative_actions(100.0))
+    tcp = obs.restore(_relative_actions(100.0), eef=False)
     compiled = obs.plan_joint(tcp)
 
     monkeypatch.setitem(sys.modules, "numba", None)

@@ -14,17 +14,27 @@ from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
     DM1_FLASH_MAX_INFERENCE_STEPS,
     DM1_FLASH_MODES,
     DM1_FLASH_ROBOTS,
-    dm1_flash_default_joint_units,
     dm1_flash_resolve_joint_units,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    dm1_flash_robot_cameras as robot_cameras,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
-    dm1_flash_robot_width as robot_width,
+    dm1_flash_robot_cameras,
+    dm1_flash_robot_width,
 )
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.runtime.ipc.shared_frames import SharedFrame
+
+# Observation fields that _adjust resolves and the policy takes by keyword.
+_OBSERVATION_FIELDS = (
+    "joint_units",
+    "calibration",
+    "franka_rpy",
+    "yam_joint_values",
+    "include_joint_commands",
+    "include_ik_diagnostics",
+    "include_history_diagnostics",
+    "so101_eef_joint",
+    "history_frames",
+    "history_steps",
+    "current_action_step",
+)
 
 
 def _parse_bool_flag(value: Any, name: str) -> bool:
@@ -243,7 +253,7 @@ class DM1FlashSamplingParams(ActionSamplingParams):
         if self.action_dim not in (None, config.action_dim):
             raise ValueError(f"DM1-Flash padded action_dim must be {config.action_dim}")
 
-        expected_state_dim = robot_width(robot, state_space)
+        expected_state_dim = dm1_flash_robot_width(robot, state_space)
         self.state = _finite_1d(self.state, expected_state_dim, "state")
         if self.noise is not None:
             self.noise = _finite_noise(self.noise)
@@ -262,12 +272,11 @@ class DM1FlashSamplingParams(ActionSamplingParams):
             raise ValueError("current_action_step must be a non-negative integer")
         obs["current_action_step"] = raw_step
 
-        yam_joint_values = obs.get("yam_joint_values")
-        yam_vals: list[float] | None = None
-        if yam_joint_values is not None:
+        yam_vals = obs.get("yam_joint_values")
+        if yam_vals is not None:
             if robot != "yam":
                 raise ValueError("yam_joint_values is only supported for robot 'yam'")
-            yam_vals = _finite_1d(yam_joint_values, 14, "yam_joint_values").tolist()
+            yam_vals = _finite_1d(yam_vals, 14, "yam_joint_values").tolist()
             obs["yam_joint_values"] = yam_vals
 
         for flag_name in (
@@ -281,7 +290,6 @@ class DM1FlashSamplingParams(ActionSamplingParams):
             obs[flag_name] = (
                 _parse_bool_flag(raw_flag, flag_name) if raw_flag is not None else False
             )
-        franka_rpy = obs["franka_rpy"]
 
         if obs["include_joint_commands"] and not (
             control == "tcp" and state_space == "joint"
@@ -299,7 +307,6 @@ class DM1FlashSamplingParams(ActionSamplingParams):
                 raise ValueError(
                     "history_steps must be a list of non-negative integers"
                 )
-            obs["history_steps"] = list(raw_history_steps)
 
         from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_geometry import (
             RobotObservation,
@@ -312,14 +319,12 @@ class DM1FlashSamplingParams(ActionSamplingParams):
             control,
             joint_units=resolved_units,
             calibration=resolved_cal,
-            franka_rpy=franka_rpy,
+            franka_rpy=obs["franka_rpy"],
             yam_joint_values=yam_vals,
         )
 
-        expected_cameras = robot_cameras(robot)
-        raw_images = self.images if isinstance(self.images, dict) else {}
-        if not raw_images and isinstance(obs.get("images"), dict):
-            raw_images = obs["images"]
+        expected_cameras = dm1_flash_robot_cameras(robot)
+        raw_images = self.images or obs.get("images") or {}
         if not isinstance(raw_images, dict):
             raise ValueError(
                 "DM1-Flash images must be a mapping from camera name to RGB image"
@@ -342,52 +347,55 @@ class DM1FlashSamplingParams(ActionSamplingParams):
         self.images = {cam: frames[cam] for cam in expected_cameras}
 
         raw_history = obs.get("history_frames")
-        normalized_history: dict[str, list[tuple[int, np.ndarray]]] = {}
-        if raw_history is not None:
-            if not isinstance(raw_history, dict):
+        if raw_history is None:
+            raw_history = {}
+        if not isinstance(raw_history, dict):
+            raise ValueError(
+                "history_frames must map camera names to lists of (step, image)"
+            )
+        history_by_cam: dict[str, list[tuple[int, np.ndarray]]] = {}
+        for key, entries in raw_history.items():
+            if not isinstance(key, str):
+                raise ValueError("DM1-Flash history camera names must be strings")
+            cam = key.removeprefix("observation.images.")
+            if cam not in expected_cameras:
                 raise ValueError(
-                    "history_frames must map camera names to lists of (step, image)"
+                    f"Unknown history camera {key!r} for robot {robot!r}, expected {expected_cameras}"
                 )
-            history_by_cam: dict[str, list[tuple[int, np.ndarray]]] = {}
-            for key, entries in raw_history.items():
-                if not isinstance(key, str):
-                    raise ValueError("DM1-Flash history camera names must be strings")
-                cam = key.removeprefix("observation.images.")
-                if cam not in expected_cameras:
+            if cam in history_by_cam:
+                raise ValueError(f"Duplicate history camera {cam!r}")
+            if not isinstance(entries, list) or len(entries) > 16:
+                raise ValueError(
+                    f"history_frames[{key!r}] must contain at most 16 entries"
+                )
+            norm_entries = []
+            for entry in entries:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
                     raise ValueError(
-                        f"Unknown history camera {key!r} for robot {robot!r}, expected {expected_cameras}"
+                        "history_frames entries must be (step, image) pairs"
                     )
-                if cam in history_by_cam:
-                    raise ValueError(f"Duplicate history camera {cam!r}")
-                if not isinstance(entries, list) or len(entries) > 16:
+                step, img = entry
+                if isinstance(step, bool) or not isinstance(step, int) or step < 0:
                     raise ValueError(
-                        f"history_frames[{key!r}] must contain at most 16 entries"
+                        "history frame step must be a non-negative integer"
                     )
-                norm_entries = []
-                for entry in entries:
-                    if not isinstance(entry, (list, tuple)) or len(entry) != 2:
-                        raise ValueError(
-                            "history_frames entries must be (step, image) pairs"
-                        )
-                    step, img = entry
-                    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
-                        raise ValueError(
-                            "history frame step must be a non-negative integer"
-                        )
-                    norm_entries.append((step, _rgb_uint8_frame(img, f"{cam}_history")))
-                history_by_cam[cam] = norm_entries
-            normalized_history = {
-                cam: history_by_cam.get(cam, []) for cam in expected_cameras
-            }
-        obs["history_frames"] = normalized_history
-        self.observation = obs
+                norm_entries.append((step, _rgb_uint8_frame(img, f"{cam}_history")))
+            history_by_cam[cam] = norm_entries
+        history = (img for rows in history_by_cam.values() for _, img in rows)
+        for frame in (*self.images.values(), *history):
+            if max(frame.shape[:2]) > 200 * min(frame.shape[:2]):
+                raise ValueError("Camera aspect ratio exceeds 200:1")
+        obs["history_frames"] = {
+            cam: history_by_cam.get(cam, []) for cam in expected_cameras
+        }
+        self.observation = {name: obs.get(name) for name in _OBSERVATION_FIELDS}
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()
-        obs = dict(self.observation or {})
         extra["vla"] = {
             "observation": {
-                "prompt": self.prompt,
+                **self.observation,
+                "instruction": self.prompt,
                 "images": self.images,
                 "state": self.state,
                 "noise": self.noise,
@@ -395,28 +403,6 @@ class DM1FlashSamplingParams(ActionSamplingParams):
                 "robot": self.robot,
                 "control": self.control,
                 "state_space": self.state_space,
-                "joint_units": obs.get(
-                    "joint_units",
-                    dm1_flash_default_joint_units(
-                        self.robot or "piperx", self.state_space or "joint"
-                    ),
-                ),
-                "calibration": obs.get("calibration"),
-                "franka_rpy": bool(obs.get("franka_rpy", False)),
-                "yam_joint_values": obs.get("yam_joint_values"),
-                "include_joint_commands": bool(
-                    obs.get("include_joint_commands", False)
-                ),
-                "include_ik_diagnostics": bool(
-                    obs.get("include_ik_diagnostics", False)
-                ),
-                "include_history_diagnostics": bool(
-                    obs.get("include_history_diagnostics", False)
-                ),
-                "so101_eef_joint": bool(obs.get("so101_eef_joint", False)),
-                "history_frames": obs.get("history_frames", {}),
-                "history_steps": obs.get("history_steps", []),
-                "current_action_step": int(obs.get("current_action_step", 0)),
                 "max_cot_tokens": self.max_cot_tokens,
             },
             "options": {

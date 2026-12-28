@@ -16,15 +16,13 @@ from sglang.kernels.jit.utils import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-# A row maps to one warp of 16-byte fp32 vectors, held in registers.
-_ROW_ALIGN = 128
-_MAX_WIDTH = 2048
 _ROWS_PER_CTA = 4
 
 
 @cache_once
 def _jit_residual_layernorm_module(width: int) -> Module:
-    if not can_use_residual_layernorm(width):
+    # A row maps to one warp of 16-byte fp32 vectors, held in registers.
+    if width % 128 or not 0 < width <= 2048:
         raise RuntimeError(f"residual_layernorm does not support width {width}")
     args = make_cpp_args(width, _ROWS_PER_CTA, is_arch_support_pdl())
     return load_jit(
@@ -33,10 +31,6 @@ def _jit_residual_layernorm_module(width: int) -> Module:
         cuda_files=["layernorm/residual_layernorm.cuh"],
         cuda_wrappers=[("residual_layernorm", f"residual_layernorm<{args}>")],
     )
-
-
-def can_use_residual_layernorm(width: int) -> bool:
-    return width % _ROW_ALIGN == 0 and 0 < width <= _MAX_WIDTH
 
 
 def residual_layernorm(

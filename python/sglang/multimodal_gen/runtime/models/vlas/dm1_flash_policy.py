@@ -7,7 +7,6 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from time import perf_counter
@@ -19,6 +18,7 @@ import torch
 from safetensors import safe_open
 from tokenizers import Tokenizer
 
+from sglang.media_input.vision_geometry import resize_to_pixel_budget
 from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
     dm1_flash_is_dual_arm as is_dual_arm,
 )
@@ -27,13 +27,14 @@ from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
 )
 from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
     validate_dm1_flash_checkpoint_dir,
+    validate_dm1_flash_tp_size,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_core import (
     DM1FlashArchConfig,
     DM1FlashCoreModel,
     StepModulations,
     kv_shard_spec,
-    validate_arch_tp_size,
 )
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_decode import (
     compile_fused_decode,
@@ -46,8 +47,9 @@ from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_geometry import (
     RobotObservation,
 )
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_graph import (
-    tp_graph_capture_ctx,
-    tp_sync_any_failed,
+    build_on_every_rank,
+    capture_graph,
+    capture_or_none,
 )
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_prefill import (
     DM1VlmPrefillRunner,
@@ -56,6 +58,7 @@ from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_vision import (
     DM1VisionRuntime,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.multimodal.mrope_rope_index import get_image_mrope_positions
 
 logger = init_logger(__name__)
 
@@ -80,6 +83,7 @@ THINK_CLOSE_ID = 248069
 MESSAGE_END_ID = 248046
 ACTION_ROWS = 50
 ACTION_DIM = 64
+DEFAULT_STEPS = 10
 
 _CHAT_START = (
     "<|im_start|>system\n"
@@ -90,13 +94,6 @@ _HISTORY_SEPARATOR = "\u2014"
 _STRIP_TAIL_CHARS = ".!?。！？…"
 _TASK_PREFIX_RE = re.compile(r"\A(?:task\s*:\s*)+", re.IGNORECASE)
 _LINE_SPLIT_RE = re.compile(r"[ \t\r\x0c\x0b]+")
-_TAG_RE = re.compile(r"<(box|point)\b([^<>]*)>")
-_ATTR_RE = re.compile(r"""\b(view|xyxy|xy)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-_LABEL_RE = re.compile(r"\A([^<>]*)</(box|point)\s*>")
-_DECIMAL_RE = re.compile(r"\A(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
-_MARKUP_RE = re.compile(r"</?(?:box|point|think)\b[^<>]*>|<\|im_end\|>")
-_GROUNDING_PUNCT = frozenset("\n,.!?，。：" + chr(59) + "\uff1b")
-_GROUNDING_LABEL_SPACE = " :："
 _CUDA_GRAPH_PREFIX_BUCKETS = (1024, 2048, 3072, 4096)
 
 
@@ -130,21 +127,10 @@ def smart_resize(
         raise ValueError(f"Invalid image dimensions: {(height, width)}")
     if max(height, width) > 200 * min(height, width):
         raise ValueError("Camera aspect ratio exceeds 200:1")
-    h_src = float(height) / float(PATCH_MERGE)
-    w_src = float(width) / float(PATCH_MERGE)
-    h_out = max(PATCH_MERGE, _round_ties_even(h_src) * PATCH_MERGE)
-    w_out = max(PATCH_MERGE, _round_ties_even(w_src) * PATCH_MERGE)
-    pixels = frames * h_out * w_out
-    source_pixels = float(frames * height * width)
-    if pixels > max_pixels:
-        beta = math.sqrt(source_pixels / float(max_pixels))
-        h_out = max(PATCH_MERGE, int(math.floor(h_src / beta)) * PATCH_MERGE)
-        w_out = max(PATCH_MERGE, int(math.floor(w_src / beta)) * PATCH_MERGE)
-    elif pixels < min_pixels:
-        beta = math.sqrt(float(min_pixels) / source_pixels)
-        h_out = int(math.ceil(h_src * beta)) * PATCH_MERGE
-        w_out = int(math.ceil(w_src * beta)) * PATCH_MERGE
-    return h_out, w_out
+    rows, cols = resize_to_pixel_budget(
+        height, width, PATCH_MERGE, min_pixels, max_pixels, num_frames=frames
+    )
+    return max(PATCH_MERGE, rows), max(PATCH_MERGE, cols)
 
 
 def camera_label(name: str) -> str:
@@ -167,7 +153,7 @@ def history_timestamps_from_steps(steps: list[int], origin_step: int) -> list[fl
 
 class EncodedPrompt(msgspec.Struct):
     ids: list[int]
-    positions: list[list[int]]
+    positions: torch.Tensor
     img_idx: list[int]
     vid_idx: list[int]
     visible: int
@@ -195,10 +181,7 @@ class DM1PromptProcessor:
 
     @classmethod
     def from_checkpoint(cls, checkpoint_dir: Path) -> DM1PromptProcessor:
-        tok_path = checkpoint_dir / "tokenizer.json"
-        if not tok_path.is_file():
-            raise ValueError(f"Missing DM1 tokenizer at {tok_path}")
-        return cls(Tokenizer.from_file(str(tok_path)))
+        return cls(Tokenizer.from_file(str(checkpoint_dir / "tokenizer.json")))
 
     def _require_token(self, token: str) -> int:
         tid = self.tokenizer.token_to_id(token)
@@ -261,213 +244,76 @@ class DM1PromptProcessor:
             if visible <= 0:
                 raise ValueError("Missing DM1 user message end token")
 
-        pos_t = [0] * length
-        pos_h = [0] * length
-        pos_w = [0] * length
-        img_idx: list[int] = []
-        vid_idx: list[int] = []
-        img_iter = iter(image_grids)
-        vid_iter = iter(video_grids)
-        index = 0
-        pos = 0
-
-        while index < length:
-            tid = ids[index]
-            if tid == self.image_id:
-                grid = next(img_iter, None)
-                target_idx = img_idx
-            elif tid == self.video_id:
-                grid = next(vid_iter, None)
-                target_idx = vid_idx
-            else:
-                pos_t[index] = pos
-                pos_h[index] = pos
-                pos_w[index] = pos
-                pos += 1
-                index += 1
-                continue
-
-            if grid is None:
-                raise ValueError("Unexpected DM1 visual tokens in prompt")
-            rows, cols = grid
-            end = index + rows * cols
-            if end > length or any(ids[k] != tid for k in range(index, end)):
-                raise ValueError("DM1 visual tokens do not match the patch grid")
-            for offset, i in enumerate(range(index, end)):
-                pos_t[i] = pos
-                pos_h[i] = pos + (offset // cols)
-                pos_w[i] = pos + (offset % cols)
-                target_idx.append(i)
-            index = end
-            pos += max(rows, cols)
-
-        if next(img_iter, None) is not None or next(vid_iter, None) is not None:
-            raise ValueError("DM1 visual token counts do not match the observations")
-
-        max_vis = max(max(pos_t[:visible]), max(pos_h[:visible]), max(pos_w[:visible]))
+        tokens = np.asarray(ids)
+        img_idx = np.flatnonzero(tokens == self.image_id).tolist()
+        vid_idx = np.flatnonzero(tokens == self.video_id).tolist()
+        # Vision markers separate the pad runs, so every run is one patch grid.
+        visual = np.isin(tokens, (self.image_id, self.video_id))
+        edges = np.flatnonzero(np.diff(visual, prepend=False, append=False))
+        rope = get_image_mrope_positions(
+            length,
+            edges.reshape(-1, 2).tolist(),
+            [[1, *grid] for grid in video_grids + image_grids],
+            spatial_merge_size=1,
+            dtype=torch.long,
+            device=torch.device("cpu"),
+        )
+        if rope is None:
+            raise ValueError("DM1 visual tokens do not match the observations")
+        positions = rope[0][:, 0]
         return EncodedPrompt(
             ids=ids,
-            positions=[pos_t, pos_h, pos_w],
+            positions=positions,
             img_idx=img_idx,
             vid_idx=vid_idx,
             visible=visible,
-            suffix_pos=max_vis + 1,
+            suffix_pos=int(positions[:, :visible].max()) + 1,
         )
 
     def decode(self, ids: list[int]) -> str:
         return self.tokenizer.decode(ids, skip_special_tokens=False)
 
 
-def _parse_grounding_tag(
-    text: str, match: re.Match[str]
-) -> tuple[bool, dict[str, Any]] | None:
-    kind = match.group(1)
-    is_box = kind == "box"
-    coord_key = "xyxy" if is_box else "xy"
-    view_val = ""
-    coords_val = ""
-    for attr in _ATTR_RE.finditer(match.group(2)):
-        val = attr.group(2) if attr.group(2) is not None else attr.group(3)
-        if attr.group(1) == "view":
-            view_val = val
-        elif attr.group(1) == coord_key:
-            coords_val = val
-    view_map = {"1": (1, "front"), "2": (2, "left_wrist"), "3": (3, "right_wrist")}
-    if view_val not in view_map:
-        return None
-    view_id, camera = view_map[view_val]
-    expected_len = len(coord_key)
-    normalized: list[float] = []
-    for raw in coords_val.split(","):
-        tok = raw.strip()
-        if not _DECIMAL_RE.match(tok) or len(normalized) == expected_len:
-            return None
-        normalized.append(float(tok))
-    if len(normalized) != expected_len:
-        return None
-    max_val = max(normalized)
-    if max_val > 1000.0:
-        return None
-    if max_val > 1.0:
-        normalized = [v / 1000.0 for v in normalized]
-    if is_box and (normalized[0] >= normalized[2] or normalized[1] >= normalized[3]):
-        return None
-    sizes = (640, 480, 640, 480)
-    pixels = [
-        min(sizes[i] - 1, _round_ties_even(normalized[i] * sizes[i]))
-        for i in range(expected_len)
-    ]
-
-    close = _LABEL_RE.match(text[match.end() :])
-    if close is not None and close.group(2) != kind:
-        close = None
-    end = match.end() + close.end() if close is not None else match.end()
-    before = text[max(0, match.start() - 64) : match.start()]
-    after = text[end : end + 64]
-    label = close.group(1).strip() if close is not None else ""
-    if not label:
-        cut_before = before
-        for idx in range(len(before) - 1, -1, -1):
-            if before[idx] == ">" or before[idx] in _GROUNDING_PUNCT:
-                cut_before = before[idx + 1 :]
-                break
-        label = cut_before.strip(_GROUNDING_LABEL_SPACE)
-        if not label:
-            cut_after = after
-            for idx, ch in enumerate(after):
-                if ch == "<" or ch in _GROUNDING_PUNCT:
-                    cut_after = after[:idx]
-                    break
-            label = cut_after.strip(_GROUNDING_LABEL_SPACE)
-
-    gt = before.find(">")
-    if gt != -1 and "<" not in before[:gt]:
-        before = before[gt + 1 :]
-    lt = after.rfind("<")
-    if lt != -1 and ">" not in after[lt + 1 :]:
-        after = after[:lt]
-    context = _MARKUP_RE.sub("", f"{before}{text[match.start() : end]}{after}").strip()
-    item: dict[str, Any] = {
-        "view": view_id,
-        "camera": camera,
-        "label": label,
-        "context": context,
-    }
-    if is_box:
-        item["xyxy_norm"] = normalized
-        item["xyxy_px"] = pixels
-    else:
-        item["xy_norm"] = normalized
-        item["xy_px"] = pixels
-    return is_box, item
-
-
 def parse_cot_response(
-    enabled: bool, token_ids: list[int], decoded_text: str, prompt_tokens: int
+    token_ids: list[int], decoded_text: str, prompt_tokens: int
 ) -> dict[str, Any]:
-    """Validate and parse DM1-Flash CoT thinking, plan, and grounding tags."""
-    if enabled:
-        if THINK_CLOSE_ID not in token_ids:
-            raise DM1IncompleteResponseError("DM1 CoT omitted closing </think> token")
-        think_end = token_ids.index(THINK_CLOSE_ID)
-        if (
-            not token_ids
-            or token_ids[-1] != MESSAGE_END_ID
-            or MESSAGE_END_ID in token_ids[:-1]
-            or len(token_ids) - think_end < 4
-            or THINK_OPEN_ID in token_ids
-        ):
-            raise DM1IncompleteResponseError(
-                "DM1 CoT structure incomplete before <|im_end|>"
-            )
-        text = (
-            decoded_text
-            if decoded_text.lstrip().startswith("<think>")
-            else f"<think>\n{decoded_text}"
+    """Validate and parse DM1-Flash CoT thinking and plan."""
+    if THINK_CLOSE_ID not in token_ids:
+        raise DM1IncompleteResponseError("DM1 CoT omitted closing </think> token")
+    think_end = token_ids.index(THINK_CLOSE_ID)
+    if (
+        token_ids[-1] != MESSAGE_END_ID
+        or MESSAGE_END_ID in token_ids[:-1]
+        or len(token_ids) - think_end < 4
+        or THINK_OPEN_ID in token_ids
+    ):
+        raise DM1IncompleteResponseError(
+            "DM1 CoT structure incomplete before <|im_end|>"
         )
-        trimmed = text.strip()
-        if not trimmed.startswith("<think>") or not trimmed.endswith(IM_END):
-            raise DM1IncompleteResponseError(
-                "DM1 CoT missing <think> or <|im_end|> wrapper"
-            )
-        body = trimmed[len("<think>") : -len(IM_END)]
-        if (
-            IM_END in body
-            or THINK_CLOSE not in body
-            or "<think>" in body
-            or "<|im_start|>" in body
-        ):
-            raise DM1IncompleteResponseError(
-                "DM1 CoT contains nested or malformed chat markers"
-            )
-        thinking_raw, plan_raw = body.split(THINK_CLOSE, 1)
-        plan = plan_raw.strip()
-        thinking = thinking_raw.strip()
-        if not plan or not thinking or THINK_CLOSE in plan:
-            raise DM1IncompleteResponseError(
-                "DM1 CoT thinking or plan segment is empty"
-            )
-    else:
-        if token_ids:
-            raise ValueError("Unexpected DM1 token generation with CoT disabled")
-        text = ""
-        thinking = ""
-        plan = ""
-
-    boxes: list[dict[str, Any]] = []
-    points: list[dict[str, Any]] = []
-    for segment in (thinking, plan):
-        for match in _TAG_RE.finditer(segment):
-            parsed = _parse_grounding_tag(segment, match)
-            if parsed is not None:
-                is_box, item = parsed
-                if is_box:
-                    boxes.append(item)
-                else:
-                    points.append(item)
+    text = (
+        decoded_text
+        if decoded_text.lstrip().startswith("<think>")
+        else f"<think>\n{decoded_text}"
+    )
+    trimmed = text.strip()
+    if not trimmed.endswith(IM_END):
+        raise DM1IncompleteResponseError("DM1 CoT missing <|im_end|> wrapper")
+    body = trimmed[len("<think>") : -len(IM_END)]
+    if (
+        IM_END in body
+        or THINK_CLOSE not in body
+        or "<think>" in body
+        or "<|im_start|>" in body
+    ):
+        raise DM1IncompleteResponseError(
+            "DM1 CoT contains nested or malformed chat markers"
+        )
+    thinking, plan = (part.strip() for part in body.split(THINK_CLOSE, 1))
+    if not plan or not thinking or THINK_CLOSE in plan:
+        raise DM1IncompleteResponseError("DM1 CoT thinking or plan segment is empty")
 
     return {
-        "enabled": enabled,
+        "enabled": True,
         "text": text,
         "raw_text": text,
         "token_ids": list(token_ids),
@@ -477,12 +323,14 @@ def parse_cot_response(
         "thinking": thinking,
         "answer": plan,
         "plan": plan,
-        "stopped": enabled,
-        "structure_valid": enabled,
+        "stopped": True,
+        "structure_valid": True,
         "reused_cached_cot": False,
-        "boxes": boxes,
-        "points": points,
     }
+
+
+def _active_dims(dual_arm: bool) -> list[int]:
+    return [*range(7, 14), *(range(21, 28) if dual_arm else ())]
 
 
 class DM1ActionNormalizer:
@@ -499,10 +347,7 @@ class DM1ActionNormalizer:
 
     @classmethod
     def from_checkpoint(cls, checkpoint_dir: Path) -> DM1ActionNormalizer:
-        norm_path = checkpoint_dir / "norm_stats.json"
-        if not norm_path.is_file():
-            raise ValueError(f"Missing DM1 normalization stats at {norm_path}")
-        payload = json.loads(norm_path.read_bytes())
+        payload = json.loads((checkpoint_dir / "norm_stats.json").read_bytes())
         action = payload["norm_stats"]["action"]
         return cls(
             [float(x) for x in action["min"]],
@@ -515,11 +360,10 @@ class DM1ActionNormalizer:
         arr = np.asarray(raw_actions, dtype=np.float32)
         if arr.shape != (ACTION_ROWS, ACTION_DIM) or not np.isfinite(arr).all():
             raise ValueError("Expected finite [50, 64] float32 DM1 actions")
-        active_dims = list(range(7, 14)) + (list(range(21, 28)) if dual_arm else [])
         out: list[list[float]] = []
         for row in arr:
             physical = [0.0] * ACTION_DIM
-            for dim in active_dims:
+            for dim in _active_dims(dual_arm):
                 lo = self.mins[dim]
                 hi = self.maxs[dim]
                 val = float(row[dim])
@@ -534,49 +378,30 @@ class DM1ActionNormalizer:
         return out
 
 
-def _map_checkpoint_key(key: str) -> str:
-    if key.startswith("model.vlm.model.visual."):
-        return "visual." + key[len("model.vlm.model.visual.") :]
-    if key.startswith("model.vlm.model.language_model."):
-        return "language_model." + key[len("model.vlm.model.language_model.") :]
-    if key.startswith("model.action_expert."):
-        return "action_expert." + key[len("model.action_expert.") :]
-    if key.startswith("model."):
-        return key[len("model.") :]
-    raise ValueError(f"Unrecognized DM1-Flash checkpoint tensor key: {key}")
-
-
-def _parameter_should_stay_fp32(mapped_key: str) -> bool:
-    if mapped_key.startswith(
-        (
-            "action_in_proj.",
-            "action_out_proj.",
-            "time_mlp_in.",
-            "time_mlp_out.",
-            "visual.pos_embed.",
-        )
-    ):
-        return True
-    if "time_modulator" in mapped_key:
-        return True
-    if mapped_key.endswith((".A_log", ".dt_bias", ".conv1d.weight")):
-        return True
-    if any(
-        token in mapped_key
-        for token in (
-            ".norm1.",
-            ".norm2.",
-            ".merger.norm.",
-            "layernorm.",
-            ".q_norm.",
-            ".k_norm.",
-            ".linear_attn.norm.",
-            "language_model.norm.",
-            "action_expert.norm.",
-        )
-    ):
-        return True
-    return False
+_FP32_KEY_PARTS = (
+    "action_in_proj.",
+    "action_out_proj.",
+    "time_mlp_",
+    "time_modulator",
+    "pos_embed.",
+    "norm",
+    ".A_log",
+    ".dt_bias",
+    ".conv1d.",
+)
+_TP_SHARD_DIMS = {
+    "linear_attn.in_proj_z.weight": 0,
+    "linear_attn.in_proj_b.weight": 0,
+    "linear_attn.in_proj_a.weight": 0,
+    "linear_attn.A_log": 0,
+    "linear_attn.dt_bias": 0,
+    "linear_attn.out_proj.weight": 1,
+    "self_attn.q_proj.weight": 0,
+    "self_attn.o_proj.weight": 1,
+    "mlp.gate_proj.weight": 0,
+    "mlp.up_proj.weight": 0,
+    "mlp.down_proj.weight": 1,
+}
 
 
 def slice_dm1_flash_tensor(
@@ -587,92 +412,25 @@ def slice_dm1_flash_tensor(
     tp_rank: int,
 ) -> torch.Tensor:
     """Slice one full DM1-Flash checkpoint tensor for tensor-parallel rank tp_rank."""
-    if tp_size <= 1:
+    stack, _, layer_name = mapped_key.partition(".layers.")
+    if tp_size <= 1 or not layer_name:
         return tensor
-
-    def _chunk_dim(t: torch.Tensor, dim: int) -> torch.Tensor:
-        size = t.shape[dim]
-        local = size // tp_size
-        start = tp_rank * local
-        return t.narrow(dim, start, local)
-
-    if mapped_key.startswith("language_model.layers."):
-        if ".linear_attn." in mapped_key:
-            if mapped_key.endswith((".in_proj_qkv.weight", ".conv1d.weight")):
-                full_k = arch.vlm_linear_num_key_heads * arch.vlm_linear_key_head_dim
-                full_v = (
-                    arch.vlm_linear_num_value_heads * arch.vlm_linear_value_head_dim
-                )
-                q_part, k_part, v_part = tensor.split([full_k, full_k, full_v], dim=0)
-                return torch.cat(
-                    (
-                        _chunk_dim(q_part, 0),
-                        _chunk_dim(k_part, 0),
-                        _chunk_dim(v_part, 0),
-                    ),
-                    dim=0,
-                )
-            if mapped_key.endswith(
-                (
-                    ".in_proj_z.weight",
-                    ".in_proj_b.weight",
-                    ".in_proj_a.weight",
-                    ".A_log",
-                    ".dt_bias",
-                )
-            ):
-                return _chunk_dim(tensor, 0)
-            if mapped_key.endswith(".out_proj.weight"):
-                return _chunk_dim(tensor, 1)
-            return tensor
-        if ".self_attn." in mapped_key:
-            if mapped_key.endswith(".q_proj.weight"):
-                return _chunk_dim(tensor, 0)
-            if mapped_key.endswith((".k_proj.weight", ".v_proj.weight")):
-                local_kv, kv0, kv1 = kv_shard_spec(
-                    arch.vlm_num_key_value_heads, tp_size, tp_rank
-                )
-                return tensor.view(
-                    arch.vlm_num_key_value_heads,
-                    arch.vlm_head_dim,
-                    arch.vlm_hidden_size,
-                )[kv0:kv1].reshape(local_kv * arch.vlm_head_dim, arch.vlm_hidden_size)
-            if mapped_key.endswith(".o_proj.weight"):
-                return _chunk_dim(tensor, 1)
-            return tensor
-        if ".mlp." in mapped_key:
-            if mapped_key.endswith((".gate_proj.weight", ".up_proj.weight")):
-                return _chunk_dim(tensor, 0)
-            if mapped_key.endswith(".down_proj.weight"):
-                return _chunk_dim(tensor, 1)
-            return tensor
-
-    if mapped_key.startswith("action_expert.layers."):
-        if ".self_attn." in mapped_key:
-            if mapped_key.endswith(".q_proj.weight"):
-                return _chunk_dim(tensor, 0)
-            if mapped_key.endswith((".k_proj.weight", ".v_proj.weight")):
-                local_kv, kv0, kv1 = kv_shard_spec(
-                    arch.action_num_key_value_heads, tp_size, tp_rank
-                )
-                return tensor.view(
-                    arch.action_num_key_value_heads,
-                    arch.action_head_dim,
-                    arch.action_hidden_size,
-                )[kv0:kv1].reshape(
-                    local_kv * arch.action_head_dim, arch.action_hidden_size
-                )
-            if mapped_key.endswith(".o_proj.weight"):
-                return _chunk_dim(tensor, 1)
-            return tensor
-        if ".mlp." in mapped_key:
-            if mapped_key.endswith((".gate_proj.weight", ".up_proj.weight")):
-                return _chunk_dim(tensor, 0)
-            if mapped_key.endswith(".down_proj.weight"):
-                return _chunk_dim(tensor, 1)
-            return tensor
-
-    return tensor
+    name = layer_name.partition(".")[2]
+    if name in ("linear_attn.in_proj_qkv.weight", "linear_attn.conv1d.weight"):
+        key = arch.vlm_linear_num_key_heads * arch.vlm_linear_key_head_dim
+        value = arch.vlm_linear_num_value_heads * arch.vlm_linear_value_head_dim
+        parts = tensor.split([key, key, value])
+        return torch.cat([part.chunk(tp_size)[tp_rank] for part in parts])
+    if name in ("self_attn.k_proj.weight", "self_attn.v_proj.weight"):
+        kv_heads = (
+            arch.vlm_num_key_value_heads
+            if stack == "language_model"
+            else arch.action_num_key_value_heads
+        )
+        _, start, end = kv_shard_spec(kv_heads, tp_size, tp_rank)
+        return tensor.unflatten(0, (kv_heads, -1))[start:end].flatten(0, 1)
+    dim = _TP_SHARD_DIMS.get(name)
+    return tensor if dim is None else tensor.chunk(tp_size, dim)[tp_rank]
 
 
 def load_dm1_flash_weights(
@@ -681,21 +439,15 @@ def load_dm1_flash_weights(
     *,
     device: torch.device,
     compute_dtype: torch.dtype,
-    tp_size: int | None = None,
-    tp_rank: int | None = None,
 ) -> int:
     """Exhaustively load and validate all tensors from model.safetensors."""
     weights_file = checkpoint_path / "model.safetensors"
-    if not weights_file.is_file():
-        raise ValueError(f"Missing DM1-Flash weights at {weights_file}")
-    resolved_tp_size = model.tp_size if tp_size is None else tp_size
-    resolved_tp_rank = model.tp_rank if tp_rank is None else tp_rank
     params = dict(model.named_parameters())
     seen: set[str] = set()
     with safe_open(str(weights_file), framework="pt", device="cpu") as reader:
         raw_keys = list(reader.keys())
         for raw_key in raw_keys:
-            mapped = _map_checkpoint_key(raw_key)
+            mapped = raw_key.removeprefix("model.").removeprefix("vlm.model.")
             if mapped not in params:
                 raise ValueError(
                     f"Unexpected DM1-Flash checkpoint tensor {raw_key!r} (mapped to {mapped!r})"
@@ -706,8 +458,8 @@ def load_dm1_flash_weights(
                 mapped,
                 reader.get_tensor(raw_key),
                 model.cfg,
-                resolved_tp_size,
-                resolved_tp_rank,
+                model.tp_size,
+                model.tp_rank,
             )
             param = params[mapped]
             if tuple(tensor.shape) != tuple(param.shape):
@@ -715,7 +467,9 @@ def load_dm1_flash_weights(
                     f"Shape mismatch for {raw_key}: expected {tuple(param.shape)}, got {tuple(tensor.shape)}"
                 )
             target_dtype = (
-                torch.float32 if _parameter_should_stay_fp32(mapped) else compute_dtype
+                torch.float32
+                if any(part in mapped for part in _FP32_KEY_PARTS)
+                else compute_dtype
             )
             materialized = tensor.to(device=device, dtype=target_dtype).contiguous()
             parent_path, _, attr_name = mapped.rpartition(".")
@@ -743,17 +497,6 @@ def _select_bucket(visible: int, buckets: tuple[int, ...]) -> int:
     raise ValueError(f"Visible prefix length {visible} exceeds {MAX_SEQUENCE}")
 
 
-def _builds_on_every_rank(
-    what: str, build: Callable[[], bool], core: DM1FlashCoreModel, device: torch.device
-) -> bool:
-    built = False
-    try:
-        built = build()
-    except Exception as exc:  # the other ranks wait for this rank's vote below
-        logger.warning("DM1-Flash %s kernels are unavailable: %s", what, exc)
-    return not tp_sync_any_failed(not built, device, core.tp_size, core.tp_group)
-
-
 def _build_hopper_expert(
     core: DM1FlashCoreModel,
     k_caches: list[torch.Tensor],
@@ -762,8 +505,11 @@ def _build_hopper_expert(
     device: torch.device,
 ) -> HopperActionExpert | None:
     # None on every rank when one rank cannot build the kernels.
-    if not _builds_on_every_rank(
-        "action expert", partial(HopperActionExpert.build_kernels, core), core, device
+    if not build_on_every_rank(
+        "fused action expert",
+        partial(HopperActionExpert.build_kernels, core),
+        device,
+        core.tp_size,
     ):
         return None
     return HopperActionExpert(core, k_caches, v_caches, default_mods)
@@ -786,9 +532,8 @@ class _ActionExpertGraphRunner:
         self.device = device
         self.hopper = hopper
         self.tp_size = core.tp_size
-        self.tp_group = core.tp_group
-        self._graphs: dict[int, dict[str, Any]] = {}
-        self._failed_buckets: set[int] = set()
+        # None marks a bucket whose capture failed.
+        self._graphs: dict[int, dict[str, Any] | None] = {}
 
     def _capture_bucket(self, bucket: int) -> dict[str, Any]:
         cfg = self.core.cfg
@@ -841,25 +586,9 @@ class _ActionExpertGraphRunner:
                 self.step_mods,
             )
 
-        stream = torch.cuda.Stream(device=self.device)
-        stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(stream):
-            for _ in range(2):
-                _ = run_expert()
-        torch.cuda.current_stream(self.device).wait_stream(stream)
-        if self.tp_size > 1:
-            torch.cuda.synchronize(self.device)
-
-        graph = torch.cuda.CUDAGraph()
-        with (
-            tp_graph_capture_ctx(stream, self.tp_size, self.tp_group),
-            torch.cuda.graph(graph, stream=stream),
-        ):
-            entry["out"] = run_expert()
-        torch.cuda.current_stream(self.device).wait_stream(stream)
-
-        entry["graph"] = graph
-        self._graphs[bucket] = entry
+        entry["graph"], entry["out"] = capture_graph(
+            run_expert, self.device, self.tp_size
+        )
         return entry
 
     @property
@@ -869,26 +598,14 @@ class _ActionExpertGraphRunner:
             return (MAX_SEQUENCE,)
         return _CUDA_GRAPH_PREFIX_BUCKETS
 
-    def ensure_bucket(self, bucket: int) -> bool:
-        if bucket in self._failed_buckets:
-            return False
-        if bucket in self._graphs:
-            return True
-        failed = False
-        try:
-            self._capture_bucket(bucket)
-        except RuntimeError as exc:
-            logger.warning(
-                "DM1-Flash action expert CUDA graph capture failed for bucket %d, falling back to eager: %s",
-                bucket,
-                exc,
+    def ensure_bucket(self, bucket: int) -> dict[str, Any] | None:
+        if bucket not in self._graphs:
+            self._graphs[bucket] = capture_or_none(
+                f"action expert graph for {bucket} rows",
+                partial(self._capture_bucket, bucket),
+                self.tp_size,
             )
-            failed = True
-        if tp_sync_any_failed(failed, self.device, self.tp_size, self.tp_group):
-            self._graphs.pop(bucket, None)
-            self._failed_buckets.add(bucket)
-            return False
-        return True
+        return self._graphs[bucket]
 
     def run(
         self,
@@ -898,9 +615,9 @@ class _ActionExpertGraphRunner:
         suffix_pos: int,
     ) -> torch.Tensor | None:
         bucket = _select_bucket(visible, self.buckets)
-        if not self.ensure_bucket(bucket):
+        entry = self.ensure_bucket(bucket)
+        if entry is None:
             return None
-        entry = self._graphs[bucket]
         entry["noise"].copy_(noise)
         entry["invalid"].copy_(invalid_action)
         entry["suffix_pos"].fill_(suffix_pos)
@@ -929,9 +646,6 @@ class _VlmDecodeGraphRunner:
         self.device = device
         self.compute_dtype = compute_dtype
         self.tp_size = core.tp_size
-        self.tp_group = core.tp_group
-        self._captured = False
-        self._failed = False
         cfg = core.cfg
         conv_dim = core.local_vlm_linear_conv_dim
         self.token_buf = torch.zeros((1,), dtype=torch.long, device=device)
@@ -972,12 +686,12 @@ class _VlmDecodeGraphRunner:
         self._host_tokens = torch.zeros(
             (2, 1), dtype=torch.long, pin_memory=device.type == "cuda"
         )
-        self._graph: torch.cuda.CUDAGraph | None = None
+        self._captured: tuple[torch.cuda.CUDAGraph, None] | None = None
+        self._tried = False
 
-    def _capture(self) -> None:
-        # Save live KV prefix slice before warmup writes to slot 0 so capture never corrupts active prefix.
-        saved_k0 = [k[:, :, :1, :].clone() for k in self.k_caches]
-        saved_v0 = [v[:, :, :1, :].clone() for v in self.v_caches]
+    def _capture(self) -> tuple[torch.cuda.CUDAGraph, None]:
+        # The two warm runs write KV slots 0 and 1, which can hold a live prefix.
+        saved = [c[:, :, :2].clone() for c in (*self.k_caches, *self.v_caches)]
         self.token_buf.zero_()
         self.slot_buf.zero_()
         self.mrope_pos_buf.zero_()
@@ -999,53 +713,19 @@ class _VlmDecodeGraphRunner:
             self.slot_buf.add_(1)
             self.mrope_pos_buf.add_(1)
 
-        stream = torch.cuda.Stream(device=self.device)
-        stream.wait_stream(torch.cuda.current_stream(self.device))
         try:
-            with torch.cuda.stream(stream):
-                for _ in range(2):
-                    self.slot_buf.zero_()
-                    run_step()
-            torch.cuda.current_stream(self.device).wait_stream(stream)
-            if self.tp_size > 1:
-                torch.cuda.synchronize(self.device)
-
-            self.slot_buf.zero_()
-            graph = torch.cuda.CUDAGraph()
-            with (
-                tp_graph_capture_ctx(stream, self.tp_size, self.tp_group),
-                torch.cuda.graph(graph, stream=stream),
-            ):
-                run_step()
-            torch.cuda.current_stream(self.device).wait_stream(stream)
-            self._graph = graph
-            self._captured = True
+            return capture_graph(run_step, self.device, self.tp_size)
         finally:
-            for k, sk in zip(self.k_caches, saved_k0):
-                k[:, :, :1, :].copy_(sk)
-            for v, sv in zip(self.v_caches, saved_v0):
-                v[:, :, :1, :].copy_(sv)
+            for cache, rows in zip((*self.k_caches, *self.v_caches), saved):
+                cache[:, :, :2].copy_(rows)
 
     def ensure_captured(self) -> bool:
-        if self._failed:
-            return False
-        if self._captured:
-            return True
-        failed = False
-        try:
-            self._capture()
-        except RuntimeError as exc:
-            logger.warning(
-                "DM1-Flash VLM CoT CUDA graph capture failed, falling back to eager: %s",
-                exc,
+        if not self._tried:
+            self._tried = True
+            self._captured = capture_or_none(
+                "CoT decode graph", self._capture, self.tp_size
             )
-            failed = True
-        if tp_sync_any_failed(failed, self.device, self.tp_size, self.tp_group):
-            self._graph = None
-            self._captured = False
-            self._failed = True
-            return False
-        return True
+        return self._captured is not None
 
     def decode(
         self,
@@ -1056,11 +736,9 @@ class _VlmDecodeGraphRunner:
         start_slot: int,
         start_mrope_pos: int,
         limit: int,
-        eos_token_id: int,
-    ) -> list[int] | None:
-        if not self.ensure_captured():
-            return None
-        assert self._graph is not None
+    ) -> list[int]:
+        assert self._captured is not None
+        graph, _ = self._captured
         for live, init in (
             (self.recurrent_states, init_states),
             (self.conv_tails, init_tails),
@@ -1085,12 +763,12 @@ class _VlmDecodeGraphRunner:
         copy_token_to_host(0)
         generated: list[int] = []
         for step in range(limit):
-            self._graph.replay()
+            graph.replay()
             copy_token_to_host((step + 1) % 2)
             copied[step % 2].synchronize()
             tok_id = int(host_tokens[step % 2])
             generated.append(tok_id)
-            if tok_id == eos_token_id:
+            if tok_id == self.core.cfg.eos_token_id:
                 break
         return generated
 
@@ -1107,7 +785,6 @@ class DM1FlashPolicy:
         device: torch.device,
         compute_dtype: torch.dtype,
         enable_action_cuda_graph: bool = True,
-        default_num_steps: int = 10,
         vision_feature_cache_bytes: int = 256 << 20,
     ) -> None:
         self.core = core
@@ -1116,11 +793,9 @@ class DM1FlashPolicy:
         self.device = device
         self.compute_dtype = compute_dtype
         self.tp_size = core.tp_size
-        self.tp_rank = core.tp_rank
         self.enable_action_cuda_graph = (
             enable_action_cuda_graph and device.type == "cuda"
         )
-        self.default_num_steps = default_num_steps
         self.vision = DM1VisionRuntime(
             core.visual,
             device,
@@ -1138,22 +813,16 @@ class DM1FlashPolicy:
         ]
         self.v_caches = [torch.zeros_like(k) for k in self.k_caches]
         with torch.no_grad():
-            self._step_mods_cache: dict[int, list[Any]] = {
-                default_num_steps: core.precompute_step_modulations(default_num_steps)
-            }
+            self._step_mods = core.precompute_step_modulations(DEFAULT_STEPS)
         self._hopper_expert = _build_hopper_expert(
-            core,
-            self.k_caches,
-            self.v_caches,
-            self._step_mods_cache[default_num_steps],
-            device,
+            core, self.k_caches, self.v_caches, self._step_mods, device
         )
         self._graph_runner = (
             _ActionExpertGraphRunner(
                 core,
                 self.k_caches,
                 self.v_caches,
-                self._step_mods_cache[default_num_steps],
+                self._step_mods,
                 device,
                 self._hopper_expert,
             )
@@ -1161,11 +830,13 @@ class DM1FlashPolicy:
             else None
         )
         vlm = core.language_model
-        vlm.fused_decode = _builds_on_every_rank(
-            "decode",
-            partial(compile_fused_decode, vlm, self.k_caches, self.v_caches),
-            core,
-            device,
+        vlm.fused_decode = bool(
+            build_on_every_rank(
+                "fused decode",
+                partial(compile_fused_decode, vlm, self.k_caches, self.v_caches),
+                device,
+                core.tp_size,
+            )
         )
         self._vlm_decode_graph = (
             _VlmDecodeGraphRunner(
@@ -1188,15 +859,11 @@ class DM1FlashPolicy:
         if not self.enable_action_cuda_graph or self.device.type != "cuda":
             return
         cfg = self.core.cfg
-        # Warm up eager Conv3d and FLA kernels only when their fused replacements are inactive.
-        if self.vision._fused is None:
-            _ = self.core.visual._encode_local_tubelets(
-                torch.zeros(
-                    (1, cfg.vision_temporal_patch_size, 3, 64, 64),
-                    dtype=torch.uint8,
-                    device=self.device,
-                )
-            )
+        # Kernels that no graph capture runs would otherwise compile in the first request.
+        frame = np.zeros((64, 96, 3), dtype=np.uint8)
+        self.vision._encode_local(
+            [(frame, frame)], (96, 64), use_graph=False, overlap=False
+        )
         if self._prefill_runner is None:
             for layer in self.core.language_model.layers:
                 if layer.layer_type == "linear_attention":
@@ -1207,23 +874,16 @@ class DM1FlashPolicy:
                     )
                     layer.linear_attn.prefill(dummy)
                     break
-        if self.tp_size > 1:
-            from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_core import (
-                _tp_all_gather,
+        self.core.visual.gather_tubelets(
+            torch.zeros(
+                (1, cfg.vision_out_hidden_size),
+                dtype=self.compute_dtype,
+                device=self.device,
             )
-
-            _ = _tp_all_gather(
-                torch.zeros(
-                    (1, cfg.vision_out_hidden_size),
-                    dtype=self.compute_dtype,
-                    device=self.device,
-                ),
-                dim=0,
-                tp_size=self.tp_size,
-                tp_group=self.core.tp_group,
-            )
+        )
         if self._prefill_runner is not None:
             self._prefill_runner.capture_graphs()
+            self._prefill_runner._first_token()
         if self._vlm_decode_graph is not None:
             self._vlm_decode_graph.ensure_captured()
         if self._graph_runner is not None:
@@ -1232,13 +892,6 @@ class DM1FlashPolicy:
         for k, v in zip(self.k_caches, self.v_caches):
             k.zero_()
             v.zero_()
-        if self._vlm_decode_graph is not None:
-            for st in self._vlm_decode_graph.recurrent_states:
-                if st is not None:
-                    st.zero_()
-            for tail in self._vlm_decode_graph.conv_tails:
-                if tail is not None:
-                    tail.zero_()
         torch.cuda.synchronize(self.device)
 
     @classmethod
@@ -1252,35 +905,18 @@ class DM1FlashPolicy:
         revision: str | None = None,
         tp_size: int = 1,
         tp_rank: int = 0,
-        tp_group: Any = None,
         vision_feature_cache_bytes: int = 256 << 20,
     ) -> DM1FlashPolicy:
-        path = Path(model_path).expanduser()
-        if not path.is_dir():
-            from sglang.multimodal_gen.runtime.loader.weights.hub import (
-                maybe_download_model,
-            )
-
-            path = Path(maybe_download_model(str(model_path), revision=revision))
+        local_or_repo = str(Path(model_path).expanduser())
+        path = Path(maybe_download_model(local_or_repo, revision=revision))
         cfg_dict = validate_dm1_flash_checkpoint_dir(path)
+        validate_dm1_flash_tp_size(cfg_dict, tp_size)
         arch = DM1FlashArchConfig.from_config_dict(cfg_dict)
-        validate_arch_tp_size(arch, tp_size)
-        if dtype not in (torch.bfloat16, torch.float32):
-            raise ValueError(f"DM1-Flash supports bfloat16 or float32, got {dtype}")
         with torch.device("meta"):
-            core = DM1FlashCoreModel(
-                arch, tp_size=tp_size, tp_rank=tp_rank, tp_group=tp_group
-            )
+            core = DM1FlashCoreModel(arch, tp_size=tp_size, tp_rank=tp_rank)
         core.reset_buffers(device)
 
-        load_dm1_flash_weights(
-            core,
-            path,
-            device=device,
-            compute_dtype=dtype,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-        )
+        load_dm1_flash_weights(core, path, device=device, compute_dtype=dtype)
         core.eval()
         processor = DM1PromptProcessor.from_checkpoint(path)
         normalizer = DM1ActionNormalizer.from_checkpoint(path)
@@ -1294,17 +930,6 @@ class DM1FlashPolicy:
             vision_feature_cache_bytes=vision_feature_cache_bytes,
         )
 
-    def _get_step_mods(self, num_steps: int) -> list[Any]:
-        if num_steps == 10:
-            mods = self._step_mods_cache.get(10)
-            if mods is None:
-                with torch.no_grad():
-                    mods = self.core.precompute_step_modulations(10)
-                self._step_mods_cache[10] = mods
-            return mods
-        with torch.no_grad():
-            return self.core.precompute_step_modulations(num_steps)
-
     def _denoise_eager(
         self,
         noise: torch.Tensor,
@@ -1314,11 +939,17 @@ class DM1FlashPolicy:
         num_steps: int,
     ) -> torch.Tensor:
         suffix_t = torch.tensor([suffix_pos], dtype=torch.long, device=self.device)
+        default = num_steps == DEFAULT_STEPS
+        step_mods = (
+            self._step_mods
+            if default
+            else self.core.precompute_step_modulations(num_steps)
+        )
         if self._hopper_expert is not None:
             steps = (
                 self._hopper_expert.default_steps
-                if num_steps == self.default_num_steps
-                else self._hopper_expert.fuse(self._get_step_mods(num_steps))
+                if default
+                else self._hopper_expert.fuse(step_mods)
             )
             prefix_len = torch.tensor([visible], dtype=torch.int32, device=self.device)
             return self._hopper_expert.denoise(
@@ -1333,7 +964,7 @@ class DM1FlashPolicy:
             None,
             self.core.action_in_proj,
             self.core.action_out_proj,
-            self._get_step_mods(num_steps),
+            step_mods,
         )
 
     @staticmethod
@@ -1390,17 +1021,6 @@ class DM1FlashPolicy:
             )
         return views
 
-    @staticmethod
-    def _invalid_action_mask(dual_arm: bool, device: torch.device) -> torch.Tensor:
-        invalid = [True] * ACTION_DIM
-        for d in range(7, 14):
-            invalid[d] = False
-        if dual_arm:
-            for d in range(21, 28):
-                invalid[d] = False
-        invalid[63] = False
-        return torch.tensor(invalid, dtype=torch.bool, device=device)
-
     @torch.no_grad()
     def predict(
         self,
@@ -1453,9 +1073,7 @@ class DM1FlashPolicy:
                 np.ascontiguousarray(noise, dtype=np.float32)
             ).to(device=self.device)
         else:
-            gen = torch.Generator(device="cpu").manual_seed(
-                int(seed) & 0xFFFFFFFFFFFFFFFF
-            )
+            gen = torch.Generator(device="cpu").manual_seed(seed)
             noise_tensor = torch.randn(
                 (ACTION_ROWS, ACTION_DIM), generator=gen, dtype=torch.float32
             ).to(device=self.device)
@@ -1480,7 +1098,7 @@ class DM1FlashPolicy:
             ev_vision.record()
         t_after_vision = perf_counter()
         input_ids = torch.tensor(prompt.ids, dtype=torch.long, device=self.device)
-        positions = torch.tensor(prompt.positions, dtype=torch.long, device=self.device)
+        positions = prompt.positions.to(self.device)
         img_idx = torch.tensor(prompt.img_idx, dtype=torch.long, device=self.device)
         vid_idx = torch.tensor(prompt.vid_idx, dtype=torch.long, device=self.device)
 
@@ -1489,46 +1107,36 @@ class DM1FlashPolicy:
             if self._prefill_runner is None
             else partial(self._prefill_runner.run, use_graph=enable_cuda_graph)
         )
-        use_decode_graph = (
-            cot and enable_cuda_graph and self._vlm_decode_graph is not None
+        first_token, states, tails = prefill(
+            input_ids,
+            positions,
+            img_idx,
+            vid_idx,
+            image_embeds,
+            video_embeds,
+            cot=cot,
+            k_caches=self.k_caches,
+            v_caches=self.v_caches,
         )
-        generated_ids: list[int] | None = None
-        if use_decode_graph:
-            assert self._vlm_decode_graph is not None
-            first_token, init_states, init_tails = prefill(
-                input_ids,
-                positions,
-                img_idx,
-                vid_idx,
-                image_embeds,
-                video_embeds,
-                cot=True,
-                k_caches=self.k_caches,
-                v_caches=self.v_caches,
+        generated_ids: list[int] = []
+        if first_token is not None:
+            graph = self._vlm_decode_graph if enable_cuda_graph else None
+            decode = (
+                graph.decode
+                if graph is not None and graph.ensure_captured()
+                else partial(
+                    self.core.language_model.decode_eager,
+                    k_caches=self.k_caches,
+                    v_caches=self.v_caches,
+                )
             )
-            assert first_token is not None
-            generated_ids = self._vlm_decode_graph.decode(
+            generated_ids = decode(
                 first_token,
-                init_states,
-                init_tails,
+                states,
+                tails,
                 start_slot=len(prompt.ids),
                 start_mrope_pos=prompt.suffix_pos,
                 limit=min(max_cot_tokens, MAX_SEQUENCE - len(prompt.ids)),
-                eos_token_id=self.core.cfg.eos_token_id,
-            )
-        if generated_ids is None:
-            generated_ids = self.core.language_model.prefill_and_decode(
-                input_ids,
-                positions,
-                img_idx,
-                vid_idx,
-                image_embeds,
-                video_embeds,
-                cot=cot,
-                max_cot_tokens=max_cot_tokens,
-                k_caches=self.k_caches,
-                v_caches=self.v_caches,
-                prefill=prefill,
             )
         if ev_vlm is not None:
             ev_vlm.record()
@@ -1541,18 +1149,18 @@ class DM1FlashPolicy:
                     "DM1 CoT reached token limit before <|im_end|>"
                 )
             decoded = self.processor.decode(generated_ids)
-            cot_parsed = parse_cot_response(
-                True, generated_ids, decoded, len(prompt.ids)
-            )
+            cot_parsed = parse_cot_response(generated_ids, decoded, len(prompt.ids))
 
         visible = prompt.visible + len(generated_ids)
         suffix_pos = prompt.suffix_pos + len(generated_ids)
-        invalid_mask = self._invalid_action_mask(dual_arm, self.device)
+        invalid_mask = torch.ones(ACTION_DIM, dtype=torch.bool)
+        invalid_mask[[*_active_dims(dual_arm), 63]] = False
+        invalid_mask = invalid_mask.to(self.device)
 
         use_graph = (
             enable_cuda_graph
             and self._graph_runner is not None
-            and num_inference_steps == self.default_num_steps
+            and num_inference_steps == DEFAULT_STEPS
         )
         raw_actions_t: torch.Tensor | None = None
         if use_graph:
@@ -1589,7 +1197,7 @@ class DM1FlashPolicy:
         denorm_actions = self.normalizer.denormalize_masked(
             raw_actions, dual_arm=dual_arm
         )
-        tcp_targets = geometry.restore_tcp(denorm_actions)
+        tcp_targets = geometry.restore(denorm_actions, eef=False)
 
         dexinf_body: dict[str, Any] = {
             "mode": mode,
@@ -1621,8 +1229,6 @@ class DM1FlashPolicy:
             dexinf_body["answer"] = cot_parsed["answer"]
             dexinf_body["thinking_truncated"] = False
             dexinf_body["answer_truncated"] = False
-            dexinf_body["boxes"] = cot_parsed["boxes"]
-            dexinf_body["points"] = cot_parsed["points"]
 
         if control != "joint":
             rotation = "rpy" if franka_rpy else "rotation_vector"
@@ -1669,7 +1275,7 @@ class DM1FlashPolicy:
                     "command_tcp": plan.command_tcp,
                 }
         elif control == "eef":
-            primary_actions = geometry.restore(denorm_actions)
+            primary_actions = geometry.restore(denorm_actions, eef=True)
             dexinf_body["response"] = primary_actions
             dexinf_body["eef_frame"] = geometry.eef_frame()
             dexinf_body["reference"] = "each_arm_base"
