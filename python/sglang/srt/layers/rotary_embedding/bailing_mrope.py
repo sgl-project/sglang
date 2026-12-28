@@ -132,9 +132,10 @@ class BailingMRotaryEmbedding(RotaryEmbedding):
         # shot to keep every row on the same scale.
         align = envs.SGLANG_ROPE_CACHE_ALIGN.get()
         self.max_position_embeddings = ((needed_max_pos + align) // align) * align
-        self.cos_sin_cache = self._compute_cos_sin_cache().to(
-            device=self.cos_sin_cache.device, dtype=self.cos_sin_cache.dtype
-        )
+        with torch.device(self.cos_sin_cache.device):
+            self.cos_sin_cache = self._compute_cos_sin_cache().to(
+                device=self.cos_sin_cache.device, dtype=self.cos_sin_cache.dtype
+            )
 
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         # The 1D path drops fused_set_kv_buffer_arg; the 2D path rejects it.

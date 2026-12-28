@@ -12,7 +12,7 @@ from torch import nn
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTArchConfig
 from sglang.multimodal_gen.runtime.layers import linear
 from sglang.multimodal_gen.runtime.loader import fsdp_load
-from sglang.multimodal_gen.runtime.loader import rank_local_checkpoint as local
+from sglang.multimodal_gen.runtime.loader.checkpoints import rank_local as local
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3Attention
 
 
