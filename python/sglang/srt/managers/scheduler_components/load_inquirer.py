@@ -51,7 +51,7 @@ class SchedulerLoadInquirer:
     get_max_running_requests: Callable[[], int]
     pool_stats_observer: SchedulerPoolStatsObserver
     tp_worker: BaseTpWorker
-    draft_worker: BaseSpecWorker | None = None
+    spec_worker: BaseSpecWorker | None = None
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     spec_algorithm: SpeculativeAlgorithm
     get_running_batch: Callable
@@ -207,8 +207,8 @@ class SchedulerLoadInquirer:
                 self.tp_worker.graph_memory_usage,
                 (
                     None
-                    if self.draft_worker is None
-                    else self.draft_worker.graph_memory_usage
+                    if self.spec_worker is None
+                    else self.spec_worker.graph_memory_usage
                 ),
             )
             memory = MemoryMetrics(

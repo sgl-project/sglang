@@ -120,6 +120,7 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
             if local_prefill
             else None
         )
+        scheduler.disagg_decode_admit_cap = None
         scheduler.disagg_decode_prealloc_queue = MagicMock()
         scheduler.disagg_decode_transfer_queue = MagicMock()
         scheduler.tree_cache = MagicMock()
