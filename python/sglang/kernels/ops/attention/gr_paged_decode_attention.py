@@ -26,8 +26,23 @@ def gr_paged_decode_attention(
     history_lens,
     page_size,
     scale,
+    current_key=None,
+    current_value=None,
+    persist_current=None,
+    row_indices=None,
+    beam_widths=None,
     _workspace=None,
 ):
+    if (current_key is None) != (current_value is None):
+        raise ValueError("current_key and current_value must be provided together")
+    direct_current = current_key is not None
+    if not direct_current and any(
+        t is not None for t in (persist_current, row_indices, beam_widths)
+    ):
+        raise ValueError("current KV is required for persistence or row mapping")
+    write_current = direct_current and persist_current is not None
+    mapped_current_rows = direct_current and row_indices is not None
+    bounded_current_beams = direct_current and beam_widths is not None
     inputs = (
         q,
         key_pool,
@@ -37,15 +52,37 @@ def gr_paged_decode_attention(
         ancestor_columns,
         context_lens,
         history_lens,
+        current_key if direct_current else key_pool,
+        current_value if direct_current else value_pool,
+        persist_current if write_current else history_lens,
+        row_indices if mapped_current_rows else context_lens,
+        beam_widths if bounded_current_beams else context_lens,
+    )
+    tensor_specs = tuple((t.dtype, t.shape, t.stride()) for t in inputs)
+    # Base alignment can change even when a pool's shape and strides do not.
+    aligned_kv = ((key_pool.data_ptr() | value_pool.data_ptr()) & 15) == 0
+    copy_current_vectorized = write_current and all(
+        t.dtype == torch.bfloat16
+        and t.data_ptr() % 16 == 0
+        and t.stride(-1) == 1
+        and all(s % 8 == 0 for s in t.stride()[:-1])
+        for t in (key_pool, value_pool, current_key, current_value)
+    )
+    cache_key = (
+        q.device,
+        page_size,
+        aligned_kv,
+        direct_current,
+        write_current,
+        mapped_current_rows,
+        bounded_current_beams,
+        copy_current_vectorized,
+        tensor_specs,
     )
     # The backend owns this scratch for one forward over its static KV pool.
     if _workspace is not None and not torch.cuda.is_current_stream_capturing():
         workspace_key = (
-            q.device,
-            q.dtype,
-            q.shape,
-            q.stride(),
-            page_size,
+            cache_key,
             torch.cuda.current_stream(q.device).cuda_stream,
         )
         prepared = _workspace.get(workspace_key)
@@ -56,10 +93,6 @@ def gr_paged_decode_attention(
             return out
     else:
         _workspace = None
-    tensor_specs = tuple((t.dtype, t.shape, t.stride()) for t in inputs)
-    # Base alignment can change even when a pool's shape and strides do not.
-    aligned_kv = ((key_pool.data_ptr() | value_pool.data_ptr()) & 15) == 0
-    cache_key = (q.device, page_size, aligned_kv, tensor_specs)
     compiled, num_splits = _COMPILED.get(cache_key, (None, 0))
     batch, width, q_heads, dim = tensor_specs[0][1]
 
@@ -105,7 +138,9 @@ def gr_paged_decode_attention(
                 from_dlpack(
                     t.detach(),
                     assumed_align=(
-                        16 if (tma_kv and i in (1, 2)) or i == 8 else t.element_size()
+                        16
+                        if (tma_kv and i in (1, 2)) or i == len(inputs)
+                        else t.element_size()
                     ),
                     use_32bit_stride=False,
                     enable_tvm_ffi=True,
@@ -120,6 +155,11 @@ def gr_paged_decode_attention(
                 num_splits,
                 async_kv,
                 tma_kv,
+                direct_current,
+                write_current,
+                mapped_current_rows,
+                bounded_current_beams,
+                copy_current_vectorized,
             )
 
             compiled = cute.compile(
@@ -153,6 +193,11 @@ class _GRPagedDecode:
         num_splits,
         async_kv,
         tma_kv=False,
+        direct_current=False,
+        write_current=False,
+        mapped_current_rows=False,
+        bounded_current_beams=False,
+        copy_current_vectorized=False,
     ):
         self.head_dim = head_dim
         self.q_heads_per_kv_head = q_heads_per_kv_head
@@ -162,6 +207,11 @@ class _GRPagedDecode:
         self.combine_group_size = 1 << self.combine_group_bits
         self.async_kv = async_kv
         self.tma_kv = tma_kv
+        self.direct_current = direct_current
+        self.write_current = write_current
+        self.mapped_current_rows = mapped_current_rows
+        self.bounded_current_beams = bounded_current_beams
+        self.copy_current_vectorized = copy_current_vectorized
         self.num_stages = 2 if async_kv else 1
         self.tile_m = 128 if tma_kv else 64
         self.tile_n = 128 if tma_kv else 64
@@ -181,11 +231,34 @@ class _GRPagedDecode:
         ancestor_columns: cute.Tensor,
         context_lens: cute.Tensor,
         history_lens: cute.Tensor,
+        current_key: cute.Tensor,
+        current_value: cute.Tensor,
+        persist_current: cute.Tensor,
+        row_indices: cute.Tensor,
+        beam_widths: cute.Tensor,
         partials: cute.Tensor,
         out: cute.Tensor,
         scale: cutlass.Float32,
         stream: cuda.CUstream,
     ):
+        if cutlass.const_expr(self.write_current):
+            self.copy_current(
+                key_pool,
+                value_pool,
+                beam_pages,
+                history_lens,
+                current_key,
+                current_value,
+                persist_current,
+                row_indices,
+                beam_widths,
+                q.shape[1],
+            ).launch(
+                grid=(q.shape[1], q.shape[0], 1),
+                block=(128, 1, 1),
+                stream=stream,
+            )
+
         smem_atom = warpgroup.make_smem_layout_atom(
             warpgroup.SmemLayoutAtomKind.K_SW128,
             cutlass.BFloat16,
@@ -271,6 +344,9 @@ class _GRPagedDecode:
             ancestor_columns,
             context_lens,
             history_lens,
+            current_key,
+            current_value,
+            row_indices,
             partials,
             out,
             # Keep context, history and split maxima in the same log2 domain.
@@ -309,6 +385,111 @@ class _GRPagedDecode:
             )
 
     @cute.kernel
+    def copy_current(
+        self,
+        key_pool: cute.Tensor,
+        value_pool: cute.Tensor,
+        beam_pages: cute.Tensor,
+        history_lens: cute.Tensor,
+        current_key: cute.Tensor,
+        current_value: cute.Tensor,
+        persist_current: cute.Tensor,
+        row_indices: cute.Tensor,
+        beam_widths: cute.Tensor,
+        width: cutlass.Constexpr,
+    ):
+        beam, batch, _ = cute.arch.block_idx()
+        thread, _, _ = cute.arch.thread_idx()
+        # Each CTA owns one beam, independently of attention heads and splits.
+        # Terminal groups do not read the K/V sources or touch the pool.
+        if persist_current[batch] != 0:
+            valid = beam < width
+            if cutlass.const_expr(self.bounded_current_beams):
+                valid = valid and beam < beam_widths[batch]
+            step = cutlass.Int64(history_lens[batch]) - 1
+            if valid and step >= 0:
+                row = cutlass.Int64(batch * width + beam)
+                if cutlass.const_expr(self.mapped_current_rows):
+                    row = cutlass.Int64(row_indices[batch, beam])
+                page = cutlass.Int64(beam_pages[batch, step, beam // self.page_size])
+                slot = page * cutlass.Int64(self.page_size) + beam % self.page_size
+                if cutlass.const_expr(
+                    self.copy_current_vectorized and self.head_dim % 8 == 0
+                ):
+                    copy_atom = cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(),
+                        cutlass.BFloat16,
+                        num_bits_per_copy=128,
+                    )
+                    for i in cutlass.range_constexpr(
+                        cute.ceil_div(key_pool.shape[1] * self.head_dim, 128 * 8)
+                    ):
+                        chunk = thread + i * 128
+                        if chunk < key_pool.shape[1] * (self.head_dim // 8):
+                            head = chunk // (self.head_dim // 8)
+                            dim = chunk % (self.head_dim // 8) * 8
+                            key = cute.make_rmem_tensor((8,), cutlass.BFloat16)
+                            key_src = cute.make_tensor(
+                                cute.make_ptr(
+                                    cutlass.BFloat16,
+                                    cute.domain_offset(
+                                        (row, head, dim), current_key
+                                    ).iterator.toint(),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=16,
+                                ),
+                                cute.make_layout((8,), stride=(1,)),
+                            )
+                            key_dst = cute.make_tensor(
+                                cute.make_ptr(
+                                    cutlass.BFloat16,
+                                    cute.domain_offset(
+                                        (slot, head, dim), key_pool
+                                    ).iterator.toint(),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=16,
+                                ),
+                                cute.make_layout((8,), stride=(1,)),
+                            )
+                            cute.copy(copy_atom, key_src, key)
+                            cute.copy(copy_atom, key, key_dst)
+                            value = cute.make_rmem_tensor((8,), cutlass.BFloat16)
+                            value_src = cute.make_tensor(
+                                cute.make_ptr(
+                                    cutlass.BFloat16,
+                                    cute.domain_offset(
+                                        (row, head, dim), current_value
+                                    ).iterator.toint(),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=16,
+                                ),
+                                cute.make_layout((8,), stride=(1,)),
+                            )
+                            value_dst = cute.make_tensor(
+                                cute.make_ptr(
+                                    cutlass.BFloat16,
+                                    cute.domain_offset(
+                                        (slot, head, dim), value_pool
+                                    ).iterator.toint(),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=16,
+                                ),
+                                cute.make_layout((8,), stride=(1,)),
+                            )
+                            cute.copy(copy_atom, value_src, value)
+                            cute.copy(copy_atom, value, value_dst)
+                else:
+                    for i in cutlass.range_constexpr(
+                        cute.ceil_div(key_pool.shape[1] * self.head_dim, 128)
+                    ):
+                        element = thread + i * 128
+                        if element < key_pool.shape[1] * self.head_dim:
+                            head = element // self.head_dim
+                            dim = element % self.head_dim
+                            key_pool[slot, head, dim] = current_key[row, head, dim]
+                            value_pool[slot, head, dim] = current_value[row, head, dim]
+
+    @cute.kernel
     def kernel(
         self,
         q: cute.Tensor,
@@ -319,6 +500,9 @@ class _GRPagedDecode:
         ancestor_columns: cute.Tensor,
         context_lens: cute.Tensor,
         history_lens: cute.Tensor,
+        current_key: cute.Tensor,
+        current_value: cute.Tensor,
+        row_indices: cute.Tensor,
         partials: cute.Tensor,
         out: cute.Tensor,
         scale: cutlass.Float32,
@@ -822,27 +1006,44 @@ class _GRPagedDecode:
             # Distribute private history across splits; four threads share a beam row.
             quad_lane = thread_idx % 4
             for history_step in cutlass.range(split, history_len, self.num_splits):
+                read_current = cutlass.Boolean(False)
+                if cutlass.const_expr(self.direct_current):
+                    read_current = history_step == history_len - 1
                 for r in cutlass.range_constexpr(num_rows):
                     local_beam = output_coordinates_mn[r, 0][0]
                     beam = beam_begin + local_beam
-                    slot = cutlass.Int64(0)
                     score = cutlass.Float32(0.0)
+                    current_row = cutlass.Int64(0)
+                    slot = cutlass.Int64(0)
                     if beam < q.shape[1]:
-                        column = cutlass.Int64(
-                            ancestor_columns[batch, beam, history_step]
-                        )
-                        page = cutlass.Int64(
-                            beam_pages[batch, history_step, column // self.page_size]
-                        )
-                        slot = (
-                            page * cutlass.Int64(self.page_size)
-                            + column % self.page_size
-                        )
-                        for k in cutlass.range_constexpr(self.head_dim // 4):
-                            dim = quad_lane + k * 4
-                            score += cutlass.Float32(
-                                sQ[local_beam, dim]
-                            ) * cutlass.Float32(key_pool[slot, kv_head, dim])
+                        if read_current:
+                            current_row = cutlass.Int64(batch * q.shape[1] + beam)
+                            if cutlass.const_expr(self.mapped_current_rows):
+                                current_row = cutlass.Int64(row_indices[batch, beam])
+                            for k in cutlass.range_constexpr(self.head_dim // 4):
+                                dim = quad_lane + k * 4
+                                key = current_key[current_row, kv_head, dim]
+                                score += cutlass.Float32(
+                                    sQ[local_beam, dim]
+                                ) * cutlass.Float32(key)
+                        else:
+                            column = cutlass.Int64(
+                                ancestor_columns[batch, beam, history_step]
+                            )
+                            page = cutlass.Int64(
+                                beam_pages[
+                                    batch, history_step, column // self.page_size
+                                ]
+                            )
+                            slot = (
+                                page * cutlass.Int64(self.page_size)
+                                + column % self.page_size
+                            )
+                            for k in cutlass.range_constexpr(self.head_dim // 4):
+                                dim = quad_lane + k * 4
+                                score += cutlass.Float32(
+                                    sQ[local_beam, dim]
+                                ) * cutlass.Float32(key_pool[slot, kv_head, dim])
                     # Keep shuffles outside the tail-beam predicate.
                     for i in cutlass.range_constexpr(2):
                         score += cute.arch.shuffle_sync_bfly(score, offset=1 << i)
@@ -855,7 +1056,13 @@ class _GRPagedDecode:
                         row_max[r] = new_max
                         for c in cutlass.range_constexpr(num_output_columns):
                             dim = output_coordinates_mn[r, c][1]
-                            value = cutlass.Float32(value_pool[slot, kv_head, dim])
+                            value = cutlass.Float32(0.0)
+                            if read_current:
+                                value = cutlass.Float32(
+                                    current_value[current_row, kv_head, dim]
+                                )
+                            else:
+                                value = cutlass.Float32(value_pool[slot, kv_head, dim])
                             accum_mn[r, c] = (
                                 accum_mn[r, c] * old_weight + token_weight * value
                             )

@@ -312,6 +312,166 @@ class TestCuTeGRPagedAttention(CustomTestCase):
     def setUp(self):
         torch.manual_seed(17)
 
+    @torch.inference_mode()
+    def test_current_kv_direct_read_separate_store_and_graph_runtime_persistence(self):
+        batch, heads, kv_heads, dim, page_size = 2, 4, 2, 128, 128
+        # The first case has multiple context splits; the second has one split
+        # and an incomplete beam CTA. Its D stride also exercises scalar copy.
+        # Both use fragmented physical pages.
+        for width, context_lens, source_step in (
+            (17, (513, 769), 1),
+            (129, (17, 35), 2),
+        ):
+            with self.subTest(width=width):
+                rows = torch.cat(
+                    (
+                        torch.arange(batch)[:, None],
+                        torch.arange(batch, batch * width).reshape(batch, width - 1),
+                    ),
+                    dim=1,
+                )
+                q = torch.randn(batch, width, heads, dim).bfloat16()
+                expected = torch.empty_like(q)
+                source_storage = torch.randn(
+                    batch * width, (heads + 2 * kv_heads) * dim * source_step
+                ).bfloat16()
+                source = source_storage[:, ::source_step]
+                current_k = source[:, heads * dim : (heads + kv_heads) * dim].view(
+                    -1, kv_heads, dim
+                )
+                current_v = source[:, (heads + kv_heads) * dim :].view(
+                    -1, kv_heads, dim
+                )
+                keys, values, groups, current_slots = [], [], [], []
+                page_offset = 0
+                for b, (length, steps) in enumerate(zip(context_lens, (1, 3))):
+                    context_k = torch.randn(length, kv_heads, dim).bfloat16()
+                    context_v = torch.randn_like(context_k)
+                    beam_k = torch.randn(steps, width, kv_heads, dim).bfloat16()
+                    beam_v = torch.randn_like(beam_k)
+                    ancestry = torch.arange(width)[:, None].expand(width, steps).clone()
+                    ancestry[:, :-1] //= 2
+                    current_k[rows[b]] = beam_k[-1]
+                    current_v[rows[b]] = beam_v[-1]
+                    for beam in range(width):
+                        indices = torch.arange(steps), ancestry[beam]
+                        expected[b, beam : beam + 1] = dense_attention(
+                            q[b, beam : beam + 1],
+                            torch.cat((context_k, beam_k[indices])),
+                            torch.cat((context_v, beam_v[indices])),
+                            dim**-0.5,
+                        )
+                    key, value, meta = layout(
+                        context_k, context_v, beam_k, beam_v, page_size, ancestry
+                    )
+                    groups.append(
+                        replace(
+                            meta,
+                            context_pages=meta.context_pages + page_offset,
+                            beam_pages=meta.beam_pages + page_offset,
+                        )
+                    )
+                    current_slots.append(meta.out_cache_loc + page_offset * page_size)
+                    page_offset += key.shape[0] // page_size
+                    keys.append(key)
+                    values.append(value)
+
+                key, value = torch.cat(keys).cuda(), torch.cat(values).cuda()
+                metadata = GRPagedBatchMetadata.from_groups(groups)
+                pages, beam_pages, ancestors = (x.cuda() for x in metadata.decode_views)
+                inputs = dict(
+                    q=q.cuda(),
+                    key_pool=key,
+                    value_pool=value,
+                    context_pages=pages,
+                    beam_pages=beam_pages,
+                    ancestor_columns=ancestors,
+                    context_lens=torch.tensor(
+                        context_lens, dtype=torch.int32, device="cuda"
+                    ),
+                    history_lens=torch.tensor([1, 3], dtype=torch.int32, device="cuda"),
+                    page_size=page_size,
+                    scale=dim**-0.5,
+                    _workspace={},
+                )
+                # Also exercise sharing a workspace with the pool-read interface.
+                legacy = gr_paged_decode_attention(**inputs)
+                torch.testing.assert_close(
+                    legacy.cpu(), expected, atol=0.002, rtol=0.008
+                )
+                source_storage = source_storage.cuda()
+                source = source_storage[:, ::source_step]
+                current_k = source[:, heads * dim : (heads + kv_heads) * dim].view(
+                    -1, kv_heads, dim
+                )
+                current_v = source[:, (heads + kv_heads) * dim :].view(
+                    -1, kv_heads, dim
+                )
+                self.assertFalse(current_k.is_contiguous())
+                self.assertFalse(current_v.is_contiguous())
+                self.assertEqual(current_k.stride(-1), source_step)
+                self.assertEqual(current_v.stride(-1), source_step)
+                current_slots = torch.stack(current_slots).cuda()
+                key[current_slots.flatten()] = torch.nan
+                value[current_slots.flatten()] = torch.nan
+                before_k, before_v = key.clone(), value.clone()
+                persist = torch.zeros(batch, dtype=torch.int32, device="cuda")
+                valid_widths = torch.full_like(persist, width)
+                rows = rows.cuda()
+                inputs.update(
+                    current_key=current_k,
+                    current_value=current_v,
+                    persist_current=persist,
+                    row_indices=rows,
+                    beam_widths=valid_widths,
+                )
+                for _ in range(3):
+                    gr_paged_decode_attention(**inputs)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    output = gr_paged_decode_attention(**inputs)
+                cases = (
+                    ((0, 0), (width, width)),
+                    ((1, 0), (width, width)),
+                    ((0, 1), (width, width)),
+                    ((1, 1), (width - 1, width - 2)),
+                )
+                for flags, widths in cases:
+                    key.copy_(before_k)
+                    value.copy_(before_v)
+                    persist.copy_(
+                        torch.tensor(flags, dtype=persist.dtype, device="cuda")
+                    )
+                    valid_widths.copy_(
+                        torch.tensor(widths, dtype=valid_widths.dtype, device="cuda")
+                    )
+                    graph.replay()
+                    actual = output.cpu()
+                    for b, limit in enumerate(widths):
+                        torch.testing.assert_close(
+                            actual[b, :limit],
+                            expected[b, :limit],
+                            atol=0.002,
+                            rtol=0.008,
+                        )
+                    want_k, want_v = before_k.clone(), before_v.clone()
+                    for b, (keep, limit) in enumerate(zip(flags, widths)):
+                        if keep:
+                            want_k[current_slots[b, :limit]] = current_k[
+                                rows[b, :limit]
+                            ]
+                            want_v[current_slots[b, :limit]] = current_v[
+                                rows[b, :limit]
+                            ]
+                    # Compare every slot, including context, past, and padding.
+                    torch.testing.assert_close(
+                        key, want_k, atol=0, rtol=0, equal_nan=True
+                    )
+                    torch.testing.assert_close(
+                        value, want_v, atol=0, rtol=0, equal_nan=True
+                    )
+
     def test_split_one_output_with_transposed_head_and_dim(self):
         width, heads, kv_heads, steps = 17, 4, 2, 2
         for dim in (64, 128):
