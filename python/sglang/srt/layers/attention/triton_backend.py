@@ -105,8 +105,15 @@ def _mla_decode_kv_splits_cap(
 
 
 def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv):
-    if not is_gfx95_supported() or topk != 1:
+    if topk != 1:
         return False
+    if not is_gfx95_supported():
+        # gfx942: measured on the MiniMax-M3.1 draft only
+        return (
+            _is_gfx942
+            and not use_mla
+            and _hip.is_minimax_m31_dspark_draft(model_config.hf_config)
+        )
     if use_mla:
         return is_kimi_k3(model_config.hf_config)
     if is_dspark_draft(model_config.hf_config):

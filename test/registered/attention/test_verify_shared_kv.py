@@ -16,7 +16,9 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 
+_BACKEND = "sglang.srt.layers.attention.triton_backend"
 BF16_ATOL = 2e-2
 BF16_RTOL = 1e-2
 FP8_ATOL = 8e-2
@@ -223,18 +225,22 @@ class TestVerifySharedKV(CustomTestCase):
     def test_windowed_verify_matches_the_extend_kernel(self):
         """Windowed verify must match the extend kernel at the M3.1 draft's window;
         prefix lists are pre-windowed by the backend, at most one window long."""
-        for prefix_lens, window in (
-            ((300, 4095), 4095),
+        for prefix_lens, window, h_q, h_kv in (
+            ((300, 4095), 4095, 16, 1),
             # The short window hides 0-6 of 16 keys per query, so an off-by-one shows.
-            ((16, 13), 16),
+            ((16, 13), 16, 16, 1),
             # Past 16 requests the combine merges several draft rows per program.
-            ((300, 4095) * 9, 4095),
+            ((300, 4095) * 9, 4095, 16, 1),
+            # One TP2 and one TP8 rank.
+            ((300, 4095), 4095, 32, 2),
+            ((300, 4095), 4095, 8, 1),
         ):
-            with self.subTest(window=window):
+            with self.subTest(window=window, h_q=h_q):
                 self._run_parity(
                     head_dim=128,
                     v_head_dim=128,
-                    h_q=16,
+                    h_q=h_q,
+                    h_kv=h_kv,
                     is_causal=False,
                     l_ext=7,
                     prefix_lens=prefix_lens,
@@ -384,6 +390,28 @@ class TestVerifySharedKV(CustomTestCase):
             return_value=False,
         ):
             self.assertFalse(_should_use_verify_shared_kv(qwen, 1, False, True))
+            # gfx942 takes the MiniMax-M3.1 draft alone.
+            m31_draft = SimpleNamespace(hf_config=SimpleNamespace())
+            kimi = model_config("KimiK3ForConditionalGeneration")
+            for is_gfx942, is_m31, config, topk, use_mla, expected in (
+                (True, True, m31_draft, 1, False, True),
+                (True, True, m31_draft, 2, False, False),
+                (True, False, kimi, 1, True, False),
+                (True, False, qwen, 1, False, False),
+                (False, True, m31_draft, 1, False, False),
+            ):
+                with (
+                    self.subTest(is_gfx942=is_gfx942, is_m31=is_m31, topk=topk),
+                    patch(f"{_BACKEND}._is_gfx942", is_gfx942),
+                    patch(
+                        f"{_BACKEND}._hip.is_minimax_m31_dspark_draft",
+                        return_value=is_m31,
+                    ),
+                ):
+                    self.assertEqual(
+                        _should_use_verify_shared_kv(config, topk, use_mla, True),
+                        expected,
+                    )
 
 
 if __name__ == "__main__":

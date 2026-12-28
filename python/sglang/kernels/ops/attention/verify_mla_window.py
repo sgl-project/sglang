@@ -13,10 +13,12 @@ from sglang.kernels.ops.attention.verify_mla import (
     VerifyMLA,
     _active_splits,
 )
+from sglang.srt.utils import is_gfx942_supported
 
 _BLOCK_CONFIG = {
-    # M3.1 DSpark draft, 16 q heads per KV head; measured on gfx950 at bs 8 / 32
-    128: (8, 32, 4),
+    # M3.1 DSpark draft, 16 q heads per KV head; measured on gfx950 at bs 8 / 32, and on
+    # gfx942 at bs 1-128 for the TP2, TP4 and TP8 ranks (4 warps: up to 2.6x slower there)
+    128: (8, 32, 8 if is_gfx942_supported() else 4),
 }
 
 
