@@ -271,7 +271,7 @@ pub(super) fn answering_app_state_built(
             peer_endpoints: Vec::new(),
             metadata: crate::api_server::handlers::CoreMetadata::from(server_args.as_ref()),
             metrics: None,
-            request_log,
+            request_log: request_log.map(crate::api_server::core::RequestLogControl::fixed),
             generate_validator: None,
             abort_hook: None,
         },

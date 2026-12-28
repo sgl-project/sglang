@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
     ResolvingConfig,
     attention_backends_of,
     dspark_dp_a2a_backends,
+    intel_xpu_mha_limits,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -258,9 +259,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 "--speculative-use-block-verification only supports EAGLE / EAGLE3 / "
                 "NEXTN / DFLASH / DSPARK."
             )
-        if cfg.device != "cuda":
+        if cfg.device not in ("cuda", "npu"):
             raise ValueError(
-                "--speculative-use-block-verification only supports CUDA or ROCm."
+                "--speculative-use-block-verification only supports CUDA, ROCm, or NPU."
             )
         # Block verification needs sampled proposals and their full distributions.
         # The DFLASH family's sampled drafts always carry them.
@@ -1678,11 +1679,6 @@ def _handle_iquest_q1_mtp_draft(server_args: ServerArgs) -> bool:
     return True
 
 
-# Head sizes the paged prefill/decode kernels behind intel_xpu accept (sgl-kernel-xpu
-# src/sycl/flash_attention.cpp); any other head size raises on the first draft forward.
-_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
-
-
 def _fall_back_xpu_draft_attention_for_head_size(server_args: ServerArgs) -> None:
     """Give an EAGLE draft the triton backend when intel_xpu cannot run its head size."""
     cfg = resolving_view(server_args)
@@ -1708,7 +1704,8 @@ def _fall_back_xpu_draft_attention_for_head_size(server_args: ServerArgs) -> Non
     head_dim = getattr(draft_hf_config, "head_dim", None) or (
         draft_hf_config.hidden_size // draft_hf_config.num_attention_heads
     )
-    if head_dim in _INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
+    limits = intel_xpu_mha_limits()
+    if limits is not None and head_dim in limits.paged_head_sizes:
         return
     logger.info(
         "intel_xpu attention does not support the draft model's head size %d; "
