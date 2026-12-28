@@ -65,11 +65,14 @@ numpy = "0.29.0"
 # Pinned EXACTLY: this crate's accepted grammar defines the
 # "anything Rust admits, Python can compile" invariant in `message::sampling`.
 # A minor bump can widen it and silently reopen a scheduler-killing hole.
-regex-syntax = "=0.8.11"
+regex-syntax = "=0.8.12"
 # Plain HTTP only: the client that relays control requests to the other DP
 # ranks' listeners (`api_server::core::peer`). Already in the tree via dynamo.
 reqwest = { version = "0.12", default-features = false }
 rmp-serde = "1"
+# The `--ssl-port` listener (`api_server::http::tls`): TLS 1.3 with required,
+# verified client certificates. Already in the tree via hyper-rustls (reqwest).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 rmpv = { version = "1", features = ["with-serde"] }
 # Already in the tree; `/weights_checker`'s `per_engine_checksum`.
 sha2 = "0.10"
@@ -77,13 +80,19 @@ sha2 = "0.10"
 # pyo3 bindings so it links as a plain rlib; renamed so `use sglang_mm::…` reads
 # naturally while the crate keeps its own artifact name in the shared target/.
 sglang_mm = { package = "sglang-mm", path = "../sglang-mm", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 tonic = { workspace = true }
 tower = { workspace = true }
 tokio-stream = { workspace = true }
 # Request bodies tagged `x-body-compressed: zstd`
 # (`SGLANG_ENABLE_REQUEST_DECOMPRESSION`).
 zstd = { version = "0.13", default-features = false }
+# The default client-identity extractor reads a client certificate's URI SANs.
+x509-parser = "0.18"
 sglang_api_types = { package = "sglang-api-types", path = "../sglang-api-types" }
+# The KV event relay's SUB socket to the scheduler's publisher, which binds it
+# on a private ipc:// address.
+zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "ipc-transport"] }
 
 # Hardware SHA-256 extensions; identical digests. sha2 0.10 compiles its
 # aarch64 backend only with `asm` (x86 already uses SHA-NI without it).
@@ -93,5 +102,7 @@ sha2 = { version = "0.10", features = ["asm"] }
 [dev-dependencies]
 # An HTTP/2 client that can reset its streams, for the h2c listener's tests.
 h2 = "0.4"
+# Test CAs and client certificates for the TLS listener's tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 # Paused virtual time for deadline tests.
 tokio = { workspace = true, features = ["test-util"] }
