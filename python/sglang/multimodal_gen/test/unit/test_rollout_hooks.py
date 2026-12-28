@@ -26,6 +26,7 @@ def _rollout_batch(*, collect_env: bool) -> SimpleNamespace:
     return SimpleNamespace(
         rollout=True,
         rollout_return_denoising_env=collect_env,
+        rollout_stop_step_index=None,
         _rollout_denoising_env_state=None,
     )
 

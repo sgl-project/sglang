@@ -170,9 +170,7 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import 
 class TestSerializeStreamAndEnv(unittest.TestCase):
     def test_log_probs_only(self):
         stream_data = RolloutStreamData(rollout_log_probs=torch.tensor([-1.0, -2.0]))
-        serialized = _serialize_stream(
-            stream_data, serialized_dit_timesteps=None, serialized_dit_sigmas=None
-        )
+        serialized = _serialize_stream(stream_data, serialized_schedule={})
         self.assertIsNotNone(serialized["rollout_log_probs"])
         self.assertTrue(serialized["rollout_log_probs"]["__tensor__"])
         self.assertIsNone(serialized["rollout_debug_tensors"])
@@ -180,9 +178,7 @@ class TestSerializeStreamAndEnv(unittest.TestCase):
 
     def test_log_probs_none(self):
         stream_data = RolloutStreamData(rollout_log_probs=None)
-        serialized = _serialize_stream(
-            stream_data, serialized_dit_timesteps=None, serialized_dit_sigmas=None
-        )
+        serialized = _serialize_stream(stream_data, serialized_schedule={})
         self.assertIsNone(serialized["rollout_log_probs"])
         self.assertIsNone(serialized["rollout_debug_tensors"])
         self.assertIsNone(serialized["dit_trajectory"])
@@ -198,9 +194,7 @@ class TestSerializeStreamAndEnv(unittest.TestCase):
             rollout_log_probs=torch.tensor([-0.5, -0.6]),
             rollout_debug_tensors=dt,
         )
-        serialized = _serialize_stream(
-            stream_data, serialized_dit_timesteps=None, serialized_dit_sigmas=None
-        )
+        serialized = _serialize_stream(stream_data, serialized_schedule={})
         debug_tensors = serialized["rollout_debug_tensors"]
         self.assertIsNotNone(serialized["rollout_log_probs"])
         self.assertIsNotNone(debug_tensors)
@@ -222,9 +216,7 @@ class TestSerializeStreamAndEnv(unittest.TestCase):
             rollout_log_probs=torch.tensor([-0.3]),
             rollout_debug_tensors=dt,
         )
-        serialized = _serialize_stream(
-            stream_data, serialized_dit_timesteps=None, serialized_dit_sigmas=None
-        )
+        serialized = _serialize_stream(stream_data, serialized_schedule={})
         debug_tensors = serialized["rollout_debug_tensors"]
         self.assertIsNotNone(debug_tensors)
         self.assertIsNone(debug_tensors["rollout_variance_noises"])
@@ -246,10 +238,10 @@ class TestSerializeStreamAndEnv(unittest.TestCase):
         env = _serialize_denoising_env(denoising_env)
         dit_trajectory = _serialize_stream(
             stream_data,
-            serialized_dit_timesteps=_maybe_serialize(
-                stream_data.dit_trajectory.timesteps
-            ),
-            serialized_dit_sigmas=_maybe_serialize(stream_data.dit_trajectory.sigmas),
+            serialized_schedule={
+                "timesteps": _maybe_serialize(stream_data.dit_trajectory.timesteps),
+                "sigmas": _maybe_serialize(stream_data.dit_trajectory.sigmas),
+            },
         )["dit_trajectory"]
         self.assertIsNotNone(env)
         self.assertIn("pos_cond_kwargs", env)
@@ -261,6 +253,54 @@ class TestSerializeStreamAndEnv(unittest.TestCase):
         self.assertTrue(dit_trajectory["latents"]["__tensor__"])
         self.assertTrue(dit_trajectory["timesteps"]["__tensor__"])
         self.assertTrue(dit_trajectory["sigmas"]["__tensor__"])
+
+    def test_zero_step_uncut_schedule_serialized_inline_and_via_store(self):
+        uncut_timesteps = torch.tensor([1000.0, 750.0, 500.0, 250.0])
+        uncut_sigmas = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0])
+        batch = OutputBatch(
+            output=None,
+            generated_output_skipped=True,
+            rollout_trajectory_data=RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(
+                    pos_cond_kwargs={"encoder_hidden_states": torch.randn(2, 4)},
+                    neg_cond_kwargs=None,
+                ),
+                streams={
+                    PRIMARY_STREAM: RolloutStreamData(
+                        rollout_log_probs=torch.empty(2, 0),
+                        dit_trajectory=RolloutDitTrajectory(
+                            latents=torch.randn(2, 1, 4, 2, 2),
+                            timesteps=torch.tensor([1000.0]),
+                            sigmas=torch.tensor([1.0]),
+                            latent_step_indices=torch.tensor([0]),
+                            uncut_timesteps=uncut_timesteps,
+                            uncut_sigmas=uncut_sigmas,
+                        ),
+                    )
+                },
+            ),
+        )
+        batch.metrics = None
+        for use_store in (False, True):
+            stored = {} if use_store else None
+            resps = _build_response(
+                "r", "p", 0, True, batch, stored=stored, num_outputs=2
+            )
+            self.assertEqual(len(resps), 2)
+            for resp in resps:
+                traj = resp.dit_trajectory
+                self.assertTrue(
+                    torch.equal(
+                        bytes_to_tensor(traj["uncut_timesteps"]["data"]),
+                        uncut_timesteps,
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        bytes_to_tensor(traj["uncut_sigmas"]["data"]),
+                        uncut_sigmas,
+                    )
+                )
 
 
 class TestBuildResponse(unittest.TestCase):

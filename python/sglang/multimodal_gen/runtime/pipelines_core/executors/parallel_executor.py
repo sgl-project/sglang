@@ -211,6 +211,10 @@ class ParallelExecutor(PipelineExecutor):
                     torch.distributed.barrier()
                 # every rank is back here, whichever ranks ran the stage
                 self._check_peer_waits(stage)
+                early_output = self._zero_step_rollout_output_if_done(batch)
+                if early_output is not None:
+                    raise_if_cancelled(requests)
+                    return early_output
             raise_if_cancelled(requests)
         return batch
 

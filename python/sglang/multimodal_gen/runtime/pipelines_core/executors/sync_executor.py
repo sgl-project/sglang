@@ -46,6 +46,10 @@ class SyncExecutor(PipelineExecutor):
                 )
                 self._check_peer_waits(stage)
                 self._step_stage_profiler()
+                early_output = self._zero_step_rollout_output_if_done(payload)
+                if early_output is not None:
+                    raise_if_cancelled(requests)
+                    return early_output
             raise_if_cancelled(requests)
         return payload
 
