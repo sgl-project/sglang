@@ -87,8 +87,24 @@ def _dspark_swa_sizing_scope(server_args, model_config):
     if draft_layers > 0:
         StateManager.set_dspark_draft_swa_layers(draft_layers)
 
-    import sglang.srt.model_executor.pool_configurator as pool_configurator
+    import importlib
     from sglang.srt.runtime_context import get_context
+
+    pool_configurator = None
+    for mod_name in (
+        "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing",
+        "sglang.srt.model_executor.pool_configurator",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        if hasattr(mod, "compute_swa_request_cap"):
+            pool_configurator = mod
+            break
+    if pool_configurator is None:
+        yield
+        return
 
     original_cap = pool_configurator.compute_swa_request_cap
 

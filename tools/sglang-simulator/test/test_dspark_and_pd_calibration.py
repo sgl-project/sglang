@@ -1,17 +1,28 @@
-"""Focused unit tests for PP_PD_LOCAL_RESULT handoff, DSPARK SWA sizing/transfer, and CPU mamba stubs."""
+"""Focused unit tests for DeepSeek-V4.1 DSPARK sizing/transfer, eager PD handoff, and Decode rebootstrap."""
 
 from types import SimpleNamespace
 
 import pytest
 from sglang_simulator.simulation.manager import StateManager
-from sglang_simulator.simulation.sglang.disaggregation import _PrefillLink, _Room
 from sglang_simulator.simulation.sglang.mem_pool_host import get_transfer_size_per_unit
 from sglang_simulator.simulation.sglang.model_runner import _dspark_swa_sizing_scope
 
 
 def test_dspark_swa_sizing_scope_and_draft_layer_transfer_scaling(monkeypatch):
-    import sglang.srt.model_executor.pool_configurator as pool_configurator
-    from sglang.srt.runtime_context import get_context
+    import importlib
+    from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
+        install_load_utils_stub,
+    )
+
+    install_load_utils_stub()
+    try:
+        pool_configurator = importlib.import_module(
+            "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing"
+        )
+    except ImportError:
+        pool_configurator = importlib.import_module(
+            "sglang.srt.model_executor.pool_configurator"
+        )
 
     StateManager.reset()
     seen_overrides = []
