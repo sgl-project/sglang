@@ -12,12 +12,12 @@ use super::pydantic_dump::{
 };
 use super::template_context::{
     CONTEXT_TOKENS, DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, decline_unrepresentable_numbers,
-    has_unrepresentable_raw_numbers, prepare_model_jinja_args, render_model_jinja, template_tools,
+    has_unrepresentable_raw_numbers, prepare_model_jinja_args, render_model_jinja,
+    request_chat_template_error, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::py::py_truthy;
 use crate::render::RenderError;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort};
 
 /// StepFun's templates (Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview):
 /// Qwen3-Coder's tool-call format, tool results in a `tool_response` turn, and
@@ -51,16 +51,17 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    validate_tool_choice(&request, &messages)?;
-    coerce_effort(&mut request)?;
     let args = prepare_model_jinja_args(&request, defaults, |kwargs| {
-        validate_kwargs(&request, kwargs)
+        validate_kwargs(&request, defaults, kwargs)
     })?;
     if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    let tools = template_tools(&request, true)?;
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let tools = template_tools(&request)?;
+    let mut messages: Vec<Value> = messages
+        .iter()
+        .map(engine_message)
+        .collect::<Result<_, _>>()?;
     let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     for message in &mut messages {
         parse_tool_arguments(message)?;
@@ -81,13 +82,11 @@ pub(crate) fn render(
 
 fn validate_kwargs(
     request: &Value,
+    defaults: &HashMap<String, Value>,
     kwargs: &mut HashMap<String, Value>,
 ) -> Result<(), RenderError> {
-    if request["chat_template_kwargs"]
-        .as_object()
-        .is_some_and(|own| own.contains_key("chat_template"))
-    {
-        return Err("Request-supplied chat_template is not allowed.".into());
+    if let Some(message) = request_chat_template_error(request, Some(defaults)) {
+        return Err(message.into());
     }
     let mut declined = None;
     for key in RESERVED_KWARGS {
@@ -107,77 +106,6 @@ fn validate_kwargs(
     if let Some(key) = declined {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    Ok(())
-}
-
-/// `_validate_request`'s `tool_choice` checks, over the request's tools and the
-/// tools `root`, `system` and `developer` messages carry (`_effective_tools`).
-fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), String> {
-    let message_tools: Vec<&Value> = messages
-        .iter()
-        .filter(|message| {
-            let role = message["role"].as_str().unwrap_or_default().to_lowercase();
-            ["root", "system", "developer"].contains(&role.as_str())
-        })
-        .filter_map(|message| message["tools"].as_array())
-        .flatten()
-        .collect();
-    let tools: Vec<&Value> = request["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(message_tools.iter().copied())
-        .collect();
-    let name = |tool: &Value| tool["function"]["name"].clone();
-    match &request["tool_choice"] {
-        Value::String(choice) if choice.eq_ignore_ascii_case("required") && tools.is_empty() => {
-            return Err("Tools cannot be empty if tool choice is set to required.".into());
-        }
-        Value::Null | Value::String(_) => {}
-        choice => {
-            if tools.is_empty() {
-                return Err(
-                    "Tools cannot be empty if tool choice is set to a specific tool.".into(),
-                );
-            }
-            let wanted = &choice["function"]["name"];
-            if !tools.iter().any(|tool| name(tool) == *wanted) {
-                let wanted = wanted.as_str().unwrap_or_default();
-                return Err(format!("Tool '{wanted}' not found in tools list."));
-            }
-        }
-    }
-    if message_tools.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<Value> = tools.iter().map(|tool| name(tool)).collect();
-    if (1..names.len()).any(|i| names[..i].contains(&names[i])) {
-        return Err("Tool names must be unique across request and message tools.".into());
-    }
-    Ok(())
-}
-
-/// pydantic's `ReasoningEffortType` on the request's own effort (`reasoning`'s
-/// first, as `normalize_reasoning_inputs` reads it): a tier, or a float in
-/// [0, 0.99], numeric strings included. The float reaches the template, which
-/// cannot print it unless a kwargs effort replaces it.
-fn coerce_effort(request: &mut Value) -> Result<(), String> {
-    let Some(effort) = requested_effort(request).cloned() else {
-        return Ok(());
-    };
-    let float = match &effort {
-        Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => return Ok(()),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        Value::Number(number) => number.as_f64(),
-        _ => None,
-    }
-    .filter(|f| (0.0..=0.99).contains(f))
-    .ok_or_else(|| format!("invalid reasoning effort: {effort}"))?;
-    if let Some(reasoning) = request.get_mut("reasoning").and_then(Value::as_object_mut) {
-        reasoning.remove("effort");
-        reasoning.remove("reasoning_effort");
-    }
-    request["reasoning_effort"] = float.into();
     Ok(())
 }
 
