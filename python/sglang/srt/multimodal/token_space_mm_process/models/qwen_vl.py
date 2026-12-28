@@ -9,6 +9,7 @@ from transformers import BatchFeature
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.mrope_rope_index import (
     _get_feat_extract_output_lengths,
+    get_image_mrope_positions,
     get_rope_index,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
@@ -601,13 +602,20 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         mrope_result = None
         # The scheduler fallback has no mm_spans and, like legacy's, takes get_rope_index.
         if (
-            video_grid_thw is None
+            self._qwen3_vl_family
+            and image_grid_thw is not None
+            and video_grid_thw is None
             and second_per_grid_ts is None
             and audio_feature_lengths is None
             and "mm_spans" in output
         ):
-            mrope_result = self._image_only_mrope_positions(
-                input_ids, image_grid_thw, output["mm_spans"]
+            mrope_result = get_image_mrope_positions(
+                input_ids.numel(),
+                [span for spans in output["mm_spans"] for span in spans],
+                image_grid_thw.tolist(),
+                self.mm_token_expansion_params["spatial_merge_size"],
+                input_ids.dtype,
+                input_ids.device,
             )
         if mrope_result is None:
             mrope_result = get_rope_index(
@@ -617,7 +625,8 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 vision_start_token_id=self.mm_token_expansion_params[
                     "vision_start_token_id"
                 ],
-                model_type=self.model_type,
+                # Use the same layout as frame expansion for new Qwen3-VL variants.
+                model_type="qwen3_vl" if self._qwen3_vl_family else self.model_type,
                 tokens_per_second=self._tokens_per_second,
                 input_ids=input_ids.unsqueeze(0),
                 image_grid_thw=image_grid_thw,
@@ -634,82 +643,7 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             mrope_positions = mrope_positions.squeeze(1)
         return mrope_positions, mrope_position_delta
 
-    # Adapted from sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor._compute_image_only_mrope_positions_from_offsets;
-    # spans come from the core's mm_spans, not mm_items offsets.
-    def _image_only_mrope_positions(self, input_ids, image_grid_thw, mm_spans):
-        """get_rope_index for image-only prompts, from each image's [start, end) span.
 
-        Returns None when the model or the prompt layout is outside this fast path.
-        """
-        if image_grid_thw is None or self.model_type not in (
-            "qwen3_vl",
-            "qwen3_vl_moe",
-            "qwen3_5",
-            "qwen3_5_moe",
-            "qwen4_exp",
-        ):
-            return None
-        spans = [span for media_spans in mm_spans for span in media_spans]
-        if len(spans) != image_grid_thw.shape[0]:
-            return None
-
-        merge_size = self.mm_token_expansion_params["spatial_merge_size"]
-        input_len = input_ids.numel()
-        dtype, device = input_ids.dtype, input_ids.device
-        position_segments = []
-        st = 0
-        next_pos = 0
-        for (start, end), grid in zip(spans, image_grid_thw):
-            text_len = start - st
-            if text_len > 0:
-                position_segments.append(
-                    torch.arange(text_len, dtype=dtype, device=device)
-                    .view(1, -1)
-                    .expand(3, -1)
-                    + next_pos
-                )
-                next_pos += text_len
-            llm_grid_t, h, w = [int(x) for x in grid.tolist()]
-            llm_grid_h, llm_grid_w = h // merge_size, w // merge_size
-            if llm_grid_t * llm_grid_h * llm_grid_w != end - start:
-                return None
-            t_index = (
-                torch.arange(llm_grid_t, dtype=dtype, device=device)
-                .view(-1, 1)
-                .expand(llm_grid_t, llm_grid_h * llm_grid_w)
-                .reshape(-1)
-            )
-            h_index = (
-                torch.arange(llm_grid_h, dtype=dtype, device=device)
-                .view(1, -1, 1)
-                .expand(llm_grid_t, llm_grid_h, llm_grid_w)
-                .reshape(-1)
-            )
-            w_index = (
-                torch.arange(llm_grid_w, dtype=dtype, device=device)
-                .view(1, 1, -1)
-                .expand(llm_grid_t, llm_grid_h, llm_grid_w)
-                .reshape(-1)
-            )
-            position_segments.append(
-                torch.stack([t_index, h_index, w_index]) + next_pos
-            )
-            next_pos += max(llm_grid_t, llm_grid_h, llm_grid_w)
-            st = end
-        if st < input_len:
-            position_segments.append(
-                torch.arange(input_len - st, dtype=dtype, device=device)
-                .view(1, -1)
-                .expand(3, -1)
-                + next_pos
-            )
-        mrope_positions = torch.cat(position_segments, dim=1).unsqueeze(1)
-        mrope_position_delta = (mrope_positions.max() + 1 - input_len).reshape(1, 1)
-        return mrope_positions, mrope_position_delta
-
-
-# Adapted from sglang.srt.disaggregation.encoder.preprocessor.EncoderPreprocessor._calculate_timestamps;
-# keyword-only, and the caller's frame indices are not extended in place.
 def _frame_timestamps(*, frame_indices, fps, temporal_patch_size):
     """Seconds per temporal patch: the mean of its first and last frame."""
     frame_indices = list(frame_indices)

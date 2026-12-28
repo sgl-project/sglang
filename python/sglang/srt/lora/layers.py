@@ -1179,6 +1179,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             from sglang.srt.layers.quantization.modelopt_quant import (
                 ModelOptNvFp4FusedMoEMethod,
             )
+            from sglang.srt.lora.lora_moe_runner_marlin import (
+                check_lora_fits_marlin_width,
+            )
 
             assert isinstance(
                 base_layer.quant_method,
@@ -1188,6 +1191,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 f"get_marlin_quant_info, got {type(base_layer.quant_method).__name__}"
             )
             self._quant_info = base_layer.quant_method.get_marlin_quant_info(base_layer)
+            check_lora_fits_marlin_width(
+                self._quant_info,
+                intermediate_size=self.intermediate_size_per_partition,
+                is_gated=base_layer.moe_runner_config.is_gated,
+            )
         elif runner_backend.is_triton():
             assert base_layer.quant_method is not None, "Quant method must be set"
             self._quant_info = base_layer.quant_method.get_triton_quant_info(base_layer)
@@ -1397,15 +1405,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         if target_module != "down_proj_moe":
             return A
         if isinstance(A, dict):
-            return {
-                eid: self._slice_moe_a(w, tp_rank, target_module)
-                for eid, w in A.items()
-            }
-        return self._slice_moe_a(A, tp_rank, target_module)
+            return {eid: self._slice_moe_a(w, tp_rank) for eid, w in A.items()}
+        return self._slice_moe_a(A, tp_rank)
 
-    def _slice_moe_a(
-        self, A: torch.Tensor, tp_rank: int, target_module: str
-    ) -> torch.Tensor:
+    def _slice_moe_a(self, A: torch.Tensor, tp_rank: int) -> torch.Tensor:
         shard_size = self.intermediate_size_per_partition
         start = tp_rank * shard_size
         end = start + shard_size
