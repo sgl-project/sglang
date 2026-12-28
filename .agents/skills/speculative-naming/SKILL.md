@@ -1,6 +1,6 @@
 ---
 name: speculative-naming
-description: Naming conventions for SGLang speculative decoding identifiers. Use when adding, renaming, or reviewing identifiers in speculative decoding code — anything under `python/sglang/srt/speculative/`, related attention backends, scheduler accumulators, IPC fields, observability metrics, or CLI flags.
+description: Naming conventions for speculative decoding code, attention backends, IPC, metrics, CLI flags.
 ---
 
 # Speculative Decoding — Naming Conventions
@@ -19,7 +19,7 @@ Use the verb form `accept` everywhere. Don't use the past-participle form `accep
 
 ## Rule 2 — The extra/bonus token is `bonus_token` / `bonus_tokens`
 
-The "+1" token that the target model always emits in addition to verifying drafts is the **bonus token**. Use `bonus_token` / `bonus_tokens` per Rule 7.
+The "+1" token that the target model always emits in addition to verifying drafts is the **bonus token**. Use `bonus_token` / `bonus_tokens` per Rule 6.
 
 | Don't | Do |
 |---|---|

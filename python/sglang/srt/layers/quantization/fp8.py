@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -291,6 +292,7 @@ class Fp8Config(QuantizationConfig):
         is_fp4_experts: bool = False,
         kv_cache_quant_algo: Optional[str] = None,
         scale_fmt: Optional[str] = None,
+        require_online_shape_alignment: bool = False,
     ) -> None:
         super().__init__()
         # DSV4 mxfp4-packed (True) vs converted FP8 (False); injected by
@@ -299,6 +301,8 @@ class Fp8Config(QuantizationConfig):
         self.dequant_fp4_to_fp8 = False
         self.is_dsv4_fp4_experts = False
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
+        self.require_online_shape_alignment = require_online_shape_alignment
+        self._logged_online_shape_fallback = False
         if is_checkpoint_fp8_serialized:
             log_info_on_rank0(logger, "Detected fp8 checkpoint.")
         if activation_scheme not in ACTIVATION_SCHEMES:
@@ -341,6 +345,44 @@ class Fp8Config(QuantizationConfig):
     def get_name(self) -> str:
         return "mxfp8" if self.use_mxfp8 else "fp8"
 
+    def can_fuse_shared_expert(self) -> bool:
+        if not self.ignored_layers:
+            return True
+        prefixes = set()
+        max_id = -1
+        for raw in self.ignored_layers:
+            entry = raw.rstrip(".")
+            if entry.startswith("layers."):
+                entry = f"model.{entry}"
+            if m := re.match(r"^(.*?(?:^|\.)(?:mlp|block_sparse_moe))(?:\.|$)", entry):
+                prefixes.add(m.group(1))
+            if lm := re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", entry):
+                max_id = max(max_id, int(lm.group(1)))
+                base = entry[: lm.end()].rstrip(".")
+                prefixes.update((f"{base}.mlp", f"{base}.block_sparse_moe"))
+        prefixes.update(
+            (
+                f"model.layers.{max_id + 1}.mlp",
+                f"model.layers.{max_id + 1}.block_sparse_moe",
+            )
+        )
+        for prefix in prefixes:
+            routed = is_layer_skipped(
+                f"{prefix}.experts", self.ignored_layers, self.packed_modules_mapping
+            )
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                shared = any(
+                    is_layer_skipped(
+                        f"{prefix}.{name}.{proj}",
+                        self.ignored_layers,
+                        self.packed_modules_mapping,
+                    )
+                    for name in ("shared_experts", "shared_expert")
+                )
+                if routed != shared:
+                    return False
+        return True
+
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.bfloat16, torch.half]
@@ -379,7 +421,7 @@ class Fp8Config(QuantizationConfig):
             cls.get_from_keys_or(config, ["packed_modules_mapping"], {}) or {}
         )
         ignored_layers = cls.get_from_keys_or(
-            config, ["ignored_layers", "modules_to_not_convert"], None
+            config, ["ignored_layers", "modules_to_not_convert", "ignore"], None
         )
         if ignored_layers:
             # Keep both "model." and non-"model." variants for robust prefix matching.
@@ -413,6 +455,45 @@ class Fp8Config(QuantizationConfig):
             scale_fmt=scale_fmt,
         )
 
+    def _online_fp8_shape_supported(self, layer: torch.nn.Module, prefix: str) -> bool:
+        from sglang.srt.distributed.utils import get_group_rank_size
+        from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+        # online FP8 CUTLASS requires 16-aligned local (K, N); unaligned shards
+        # fall onto slow triton_scaled_mm or fail K % 4 quant, and channelwise
+        # Marlin FP8 supports (thread_k, thread_n) tiles (128, 64) and (64, 128)
+        tp_rank, tp_size = get_group_rank_size(layer.tp_group)
+        if isinstance(layer, RowParallelLinear):
+            local_k = layer.input_size // tp_size
+            local_n = layer.output_size
+        elif isinstance(layer, ColumnParallelLinear):
+            local_k = layer.input_size
+            local_n = layer.output_size // tp_size
+        else:
+            local_k = layer.input_size
+            local_n = layer.output_size
+        use_marlin = _use_marlin_fp8()
+        if use_marlin:
+            supported = any(
+                local_k % tk == 0 and local_n % tn == 0
+                for tk, tn in _MARLIN_FP8_TILE_SHAPES
+            )
+        else:
+            supported = local_k % 16 == 0 and local_n % 16 == 0
+        if not supported and not self._logged_online_shape_fallback:
+            self._logged_online_shape_fallback = True
+            if tp_rank == 0:
+                backend = "Marlin FP8" if use_marlin else "online FP8"
+                logger.info(
+                    "Keeping unaligned layer %s (local K=%d, N=%d) in source "
+                    "precision for %s; subsequent unaligned layers will follow silently.",
+                    prefix or "<unnamed>",
+                    local_k,
+                    local_n,
+                    backend,
+                )
+        return supported
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
@@ -423,6 +504,14 @@ class Fp8Config(QuantizationConfig):
         if isinstance(layer, LinearBase):
             if is_layer_skipped(
                 prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
+            ):
+                return UnquantizedLinearMethod()
+            if (
+                self.require_online_shape_alignment
+                and not self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and self.weight_block_size is None
+                and not self._online_fp8_shape_supported(layer, prefix)
             ):
                 return UnquantizedLinearMethod()
             if is_npu() and self.use_mxfp8:
@@ -550,6 +639,16 @@ class Fp8Config(QuantizationConfig):
             )
 
 
+# channelwise FP8 Marlin tiles (thread_k, thread_n) instantiated in gptq_marlin.cuh
+_MARLIN_FP8_TILE_SHAPES = ((128, 64), (64, 128))
+
+
+def _use_marlin_fp8() -> bool:
+    return _is_cuda and (
+        envs.SGLANG_FORCE_FP8_MARLIN.get() or can_auto_enable_marlin_fp8()
+    )
+
+
 def _loading_presharded() -> bool:
     """Whether the weights being processed come from a presharded cache.
 
@@ -592,11 +691,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
         # For GPUs that lack FP8 hardware support, we can leverage the Marlin
         # kernel for fast weight-only FP8 quantization
-        self.use_marlin = False
-        if _is_cuda:
-            force_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
-            auto_enable = can_auto_enable_marlin_fp8()
-            self.use_marlin = force_marlin or auto_enable
+        self.use_marlin = _use_marlin_fp8()
 
         # On XPU devices without an FP8 matrix engine, sgl-kernel-xpu runs the
         # dense GEMM weight-only (W8A16), the XPU counterpart of Marlin.
@@ -3552,6 +3647,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "use_mxfp8": self.use_mxfp8,
                 }
             )
+
+        if get_moe_runner_backend().is_gluon():
+            from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
+
+            prepare_gluon_moe_weights(layer)
 
     def _prepare_flashinfer_trtllm_activation_params(self, layer: Module) -> None:
         """Materialize optional TRT-LLM SwiGLU parameters once per expert."""
