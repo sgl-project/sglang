@@ -88,6 +88,7 @@ from sglang.srt.elastic_ep.topology import (
     physical_ep_size_to_dp_size,
 )
 from sglang.srt.entrypoints.request_headers import prefill_received_ts
+from sglang.srt.entrypoints.warmups import serving_shapes
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -1447,6 +1448,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if has_health_check_rid(obj.rid):
             # Before any state is created for the request.
             self._health_check_rids.admit(obj.rid)
+        if serving_shapes.should_run_before_request(obj):
+            await serving_shapes.run_serving_warmup(self)
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
@@ -4702,6 +4705,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     async def freeze_gc(self):
         """Send a freeze_gc message to the scheduler first, then freeze locally."""
+        # launch_server and engine callers (e.g. Dynamo) run this after their own
+        # warmup and before serving.
+        if envs.SGLANG_ENABLE_SERVING_WARMUP.get():
+            await serving_shapes.run_serving_warmup(self)
         gc_threshold = get_device().gc_threshold
         self._dispatch_to_scheduler(FreezeGCReq(gc_threshold=gc_threshold))
         freeze_gc("Tokenizer Manager", gc_threshold)

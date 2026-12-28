@@ -1,6 +1,7 @@
 import functools
 import logging
 import math
+import time
 from array import array
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple, Union
@@ -165,6 +166,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_schedule,
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
@@ -2520,6 +2522,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             self._prepare_fused_decode_layers()
+            if envs.SGLANG_ENABLE_MHC_PREFILL_PREWARM.get():
+                self._prewarm_mhc_prefill_buckets()
 
         if getattr(self, "encoder_only", False):
             run_post = False
@@ -2543,6 +2547,77 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # call only this.
         if not is_nextn:
             self._prepare_fused_decode_layers()
+
+    def _prewarm_mhc_prefill_buckets(self) -> None:
+        """Build the mHC pre-norm kernels of every split-K bucket at load.
+
+        ``mhc_pre`` picks its split-K count from the token count, and the
+        DeepGEMM pre-norm GEMM and the TileLang big-fuse kernel are specialized on
+        it: about 25 buckets up to the prefill chunk, each a ~13 s build on first
+        use, which would otherwise block the scheduler on the first prefill that
+        lands in a new bucket. Runs the layer's own hc_attn_pre / hc_ffn_pre on
+        zero inputs; the builds are split over the node-local TP ranks, which then
+        load all of them from the shared on-disk JIT caches.
+        """
+        if self.model is None or not self.config.mhc or is_npu():
+            return
+        from sglang.kernels.ops.layernorm import mhc as mhc_ops
+
+        if not mhc_ops._use_tilelang_mhc_pre():
+            return
+        layer = next(
+            (m for m in self.model.layers if isinstance(m, Glm5NextDecoderLayer)),
+            None,
+        )
+        if layer is None:
+            return
+        schedule = get_schedule()
+        max_tokens = max(
+            schedule.chunked_prefill_size or 0, schedule.max_prefill_tokens or 0, 2048
+        )
+        hc_hidden = self.config.hc_mult * self.config.hidden_size
+        counts = sorted(
+            set(range(64, max_tokens + 1, 64)) | {max_tokens, 1, 2, 4, 8, 16, 17, 32}
+        )
+        buckets = {}
+        for n in counts:
+            buckets.setdefault(mhc_ops._compute_num_split_for_mhc_pre(n, hc_hidden), n)
+        reps = sorted(buckets.values())
+        tp_group = get_parallel().tp_group
+        shards = max(1, min(tp_group.world_size, torch.cuda.device_count()))
+        rank_shard = tp_group.rank_in_group % shards
+        attn_norm = layer.input_layernorm
+        ffn_norm = layer.post_attention_layernorm
+
+        def run(n: int) -> None:
+            x = torch.zeros(
+                (n, hc_hidden), dtype=torch.bfloat16, device=layer.hc_attn_fn.device
+            )
+            layer.hc_attn_pre(x, attn_norm.weight.data, attn_norm.variance_epsilon)
+            layer.hc_ffn_pre(x, ffn_norm.weight.data, ffn_norm.variance_epsilon)
+
+        tic = time.perf_counter()
+        with torch.inference_mode():
+            for i, n in enumerate(reps):
+                if i % shards == rank_shard:
+                    run(n)
+            torch.cuda.synchronize()
+            t_own = time.perf_counter() - tic
+            tp_group.barrier()
+            for n in counts:
+                run(n)
+            torch.cuda.synchronize()
+        tp_group.barrier()
+        torch.cuda.empty_cache()
+        logger.info(
+            "GLM mHC prefill prewarm: %d split-K buckets over %d token counts "
+            "(max %d), own share %.1f s, total %.1f s",
+            len(reps),
+            len(counts),
+            max_tokens,
+            t_own,
+            time.perf_counter() - tic,
+        )
 
     def _prepare_fused_decode_layers(self) -> None:
         if self.model is None:
