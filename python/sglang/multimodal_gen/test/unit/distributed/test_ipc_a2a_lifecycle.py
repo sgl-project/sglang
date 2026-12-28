@@ -186,6 +186,50 @@ def test_ipc_buffers_are_allocated_outside_expandable_segments(expandable):
     assert calls == (expected if expandable else ["alloc"])
 
 
+def test_ipc_staging_reuses_capacity_without_overlapping_slots():
+    state = IpcA2AMultiState()
+    state.world, state.max_buffers = 4, 2
+    with (
+        patch(f"{_MULTI}.ipc_shareable_zeros", side_effect=torch.zeros),
+        patch(
+            f"{_MULTI}.torch.cuda.is_current_stream_capturing", return_value=False
+        ) as capturing,
+        patch(f"{_MULTI}.torch.cuda.synchronize"),
+        patch.object(state, "_share", side_effect=lambda x, group: [x]),
+        patch.object(state, "_release_shared") as release,
+    ):
+        for n in (16, 7, 24, 9):
+            buf = state.get_staging(n, torch.bfloat16)[0]
+            assert len(state.staging) == 1
+            base = next(iter(state.staging.values()))[0]
+            for i in range(2):
+                assert buf[i].shape == (4, n) and buf[i].is_contiguous()
+                assert buf[i].data_ptr() == base[i].data_ptr()
+        release.assert_called_once()
+
+        capturing.return_value = True
+        assert (
+            state.get_staging(9, torch.bfloat16)[0][1].data_ptr() == base[1].data_ptr()
+        )
+        assert state.get_staging(25, torch.bfloat16) is None
+        assert state.get_staging(8, torch.float16) is None
+
+        capturing.return_value = False
+        state.get_staging(32, torch.bfloat16)
+        assert state.staging[24, torch.bfloat16][0] is base
+        state.get_staging(8, torch.float16)
+        assert list(state.staging) == [(24, torch.bfloat16), (8, torch.float16)]
+
+        capturing.return_value = True
+        state.get_staging(8, torch.float16)
+        capturing.return_value = False
+        assert state.get_staging(32, torch.bfloat16) is None
+        state.drop_staging()
+        assert state.get_staging(24, torch.bfloat16)[0] is base
+        state.reset()
+        assert not state.staging and not state._captured_staging
+
+
 def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
     # under expandable segments a plain allocation exports a handle whose import
     # needs pidfd_getfd, so one such buffer sends the whole group to NCCL
