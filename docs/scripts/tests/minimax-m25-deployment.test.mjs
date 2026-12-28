@@ -4,23 +4,23 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-const source = readFileSync(new URL('../../src/snippets/autoregressive/minimax-m25-deployment.jsx', import.meta.url), 'utf8');
-const hooksStart = source.indexOf('  const [values, setValues]');
-assert.ok(hooksStart > 0, 'The component must expose its pure setup before React hooks');
-const setup = source.slice(0, hooksStart).replace(/^export /, '');
-const { options, generateCommand, getInitialState, getUpdatedValues } = new Function(
-  `${setup}\nreturn { options, generateCommand, getInitialState, getUpdatedValues };\n};\nreturn MiniMaxM25Deployment();`
-)();
-const defaults = getInitialState();
-const build = (selection) => generateCommand({ ...defaults, ...selection });
+const source = readFileSync(new URL('../../src/snippets/configs/MiniMaxAI/minimax-m25.jsx', import.meta.url), 'utf8');
+const { config } = await import('data:text/javascript,' + encodeURIComponent(source));
+const findDim = (id) => config.matchDims.find((d) => d.id === id);
+const defaults = config.defaultSelection;
+const update = (prev, dimId, value) => config.normalizeSelection({ ...prev, [dimId]: value }, dimId, value, prev);
+const build = (selection) => {
+  const { hardware, ...rest } = selection || {};
+  return config.resolveCommand({ ...defaults, ...(hardware !== undefined ? { hw: hardware } : {}), ...rest });
+};
 
 test('A2 exposes editable paths and hides A3-only fields', () => {
-  assert.ok(options.hardware.items.some((item) => item.id === 'a2'));
+  assert.ok(config.supportedHardware.includes('a2'));
   for (const name of ['ascendPreset', 'draftModelPath', 'networkInterface']) {
-    assert.equal(options[name].condition({ hardware: 'a2' }), false, name);
+    assert.equal(findDim(name).showWhen({ hw: 'a2' }), false, name);
   }
   for (const name of ['modelPath', 'tokenizerPath']) {
-    assert.equal(options[name].condition({ hardware: 'a2' }), true, name);
+    assert.equal(findDim(name).showWhen({ hw: 'a2' }), true, name);
   }
 });
 
@@ -50,16 +50,16 @@ test('A2 quotes both editable directories and refuses incomplete or multiline pa
   for (const input of [
     { modelPath: '' }, { modelPath: 'relative/model' }, { modelPath: '/models/main\nextra' },
     { tokenizerPath: '' }, { tokenizerPath: 'relative/tokenizer' }, { tokenizerPath: '/models/tokenizer\nextra' },
-  ]) assert.doesNotMatch(build({ hardware: 'a2', ...input }), /python3? -m sglang\.launch_server/);
+  ]) assert.doesNotMatch(build({ hardware: 'a2', ...input }), /(?:python3? -m sglang\.launch_server|sglang serve)/);
 });
 
 test('switching through A2 preserves A3 and restores a valid NVIDIA count', () => {
-  const a2 = getUpdatedValues({ ...defaults, hardware: 'mi300x', gpuCount: '2gpu' }, 'hardware', 'a2');
-  assert.match(generateCommand(a2), /--tp-size 8/);
-  assert.match(generateCommand(getUpdatedValues(a2, 'hardware', 'a3')), /--tp-size 16/);
-  const nvidia = getUpdatedValues(a2, 'hardware', 'h200');
+  const a2 = update({ ...defaults, hw: 'mi300x', gpuCount: '2gpu' }, 'hw', 'a2');
+  assert.match(config.resolveCommand(a2), /--tp-size 8/);
+  assert.match(config.resolveCommand(update(a2, 'hw', 'a3')), /--tp-size 16/);
+  const nvidia = update(a2, 'hw', 'h200');
   assert.equal(nvidia.gpuCount, '4gpu');
-  assert.doesNotMatch(generateCommand(nvidia), /TOKENIZER_PATH|HCCL_BUFFSIZE|modelslim|--device npu/);
+  assert.doesNotMatch(config.resolveCommand(nvidia), /TOKENIZER_PATH|HCCL_BUFFSIZE|modelslim|--device npu/);
 });
 
 test('the existing default NVIDIA recipe retains its fusion and tensor parallel flags', () => {
@@ -81,15 +81,16 @@ test('the AMD two-GPU recipe remains reachable and keeps its AMD backends', () =
 });
 
 test('NPU keeps shared rows visible with fixed values matching its command', () => {
-  for (const hardware of ['a2', 'a3']) {
-    const state = { ...defaults, hardware };
+  for (const hw of ['a2', 'a3']) {
+    const state = { ...defaults, hw };
     for (const [name, expected] of [['gpuCount', '8gpu'], ['thinking', 'enabled'], ['toolcall', 'enabled']]) {
-      assert.notEqual(options[name].condition?.(state), false);
-      assert.equal(options[name].getValue(state), expected);
-      assert.ok(options[name].getDynamicItems(state).every((item) => item.disabled));
-      const changed = getUpdatedValues(state, name, name === 'gpuCount' ? '2gpu' : 'disabled');
-      assert.equal(options[name].getValue(changed), expected);
-      assert.equal(generateCommand(changed), generateCommand(state));
+      const dim = findDim(name);
+      assert.notEqual(dim.showWhen?.(state), false);
+      assert.equal(dim.getValue(state), expected);
+      assert.ok(dim.options(state).every((item) => item.disabled));
+      const changed = update(state, name, name === 'gpuCount' ? '2gpu' : 'disabled');
+      assert.equal(dim.getValue(changed), expected);
+      assert.equal(config.resolveCommand(changed), config.resolveCommand(state));
     }
   }
 });
@@ -139,13 +140,13 @@ test('A3 shell assignments preserve apostrophes and shell expansion characters l
 });
 
 test('switching AMD two-GPU to A3 and then NVIDIA selects a valid NVIDIA count', () => {
-  const amd = { ...defaults, hardware: 'mi300x', gpuCount: '2gpu' };
-  const ascend = getUpdatedValues(amd, 'hardware', 'a3');
-  assert.match(generateCommand(ascend), /--tp-size 16/);
-  const nvidia = getUpdatedValues(ascend, 'hardware', 'h200');
+  const amd = { ...defaults, hw: 'mi300x', gpuCount: '2gpu' };
+  const ascend = update(amd, 'hw', 'a3');
+  assert.match(config.resolveCommand(ascend), /--tp-size 16/);
+  const nvidia = update(ascend, 'hw', 'h200');
   assert.equal(nvidia.gpuCount, '4gpu');
-  assert.match(generateCommand(nvidia), /--tp 4/);
-  assert.doesNotMatch(generateCommand(nvidia), /--device npu|modelslim/);
+  assert.match(config.resolveCommand(nvidia), /--tp 4/);
+  assert.doesNotMatch(config.resolveCommand(nvidia), /--device npu|modelslim/);
 });
 
 test('returning from A3 to NVIDIA does not retain Ascend environment or paths', () => {
