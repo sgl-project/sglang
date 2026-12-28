@@ -20,7 +20,14 @@ def _olmo2_overrides(server_args: Any, hf_config: Any) -> dict:
         if get_platform().is_cuda and get_platform().is_sm100:
             overrides["attention_backend"] = "trtllm_mha"
         elif get_platform().is_cuda and 80 <= get_platform().device_sm < 100:
-            overrides["attention_backend"] = "fa3"
+            # FA3 FP8 KV is Hopper-only. Ampere/Ada FA kernels accept fp16/bf16,
+            # so an FP8 cache on SM80/SM89 falls back to Triton (SWA + FP8 KV).
+            if get_platform().device_sm < 90 and str(cfg.kv_cache_dtype).startswith(
+                "fp8"
+            ):
+                overrides["attention_backend"] = "triton"
+            else:
+                overrides["attention_backend"] = "fa3"
         else:
             overrides["attention_backend"] = "triton"
     return overrides

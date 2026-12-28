@@ -3197,5 +3197,78 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
             declare(attn_dp_size=2)
 
 
+class TestOlmo2ExaoneFa3Fp8KvFallback(CustomTestCase):
+    """Olmo2 and Exaone4 keep FA3 on Ampere/Ada only when the KV cache is not FP8.
+
+    FA3 reads an FP8 KV cache on Hopper (SM90+). Ampere and Ada FA kernels accept
+    only fp16/bf16, so an FP8 KV cache on SM80/SM89 must select Triton, which
+    serves both sliding-window attention and FP8 KV on those GPUs.
+    """
+
+    _EXAONE_HF = SimpleNamespace(
+        sliding_window_pattern="LLLG",
+        architectures=["Exaone4ForCausalLM"],
+    )
+
+    def _attention_backend(self, family, *, sm, kv_cache_dtype):
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            kv_cache_dtype=kv_cache_dtype,
+        )
+        with override_platform(
+            is_cuda=True,
+            is_hip=False,
+            is_sm100=False,
+            device_sm=sm,
+        ):
+            if family == "olmo2":
+                from sglang.srt.arg_groups.model_overrides.olmo2 import (
+                    _olmo2_overrides,
+                )
+
+                declared = _olmo2_overrides(args, None)
+            else:
+                from sglang.srt.arg_groups.model_overrides.exaone import (
+                    _exaone_overrides,
+                )
+
+                declared = _exaone_overrides(args, self._EXAONE_HF)
+        return declared.get("attention_backend")
+
+    def test_fp8_kv_on_ampere_ada_selects_triton(self):
+        for family in ("olmo2", "exaone"):
+            for sm in (80, 89):
+                for kv_cache_dtype in ("fp8_e4m3", "fp8_e5m2"):
+                    with self.subTest(
+                        family=family, sm=sm, kv_cache_dtype=kv_cache_dtype
+                    ):
+                        self.assertEqual(
+                            self._attention_backend(
+                                family, sm=sm, kv_cache_dtype=kv_cache_dtype
+                            ),
+                            "triton",
+                        )
+
+    def test_bf16_kv_on_ada_keeps_fa3(self):
+        for family in ("olmo2", "exaone"):
+            for kv_cache_dtype in ("auto", "bf16"):
+                with self.subTest(family=family, kv_cache_dtype=kv_cache_dtype):
+                    self.assertEqual(
+                        self._attention_backend(
+                            family, sm=89, kv_cache_dtype=kv_cache_dtype
+                        ),
+                        "fa3",
+                    )
+
+    def test_fp8_kv_on_hopper_keeps_fa3(self):
+        for family in ("olmo2", "exaone"):
+            with self.subTest(family=family):
+                self.assertEqual(
+                    self._attention_backend(family, sm=90, kv_cache_dtype="fp8_e4m3"),
+                    "fa3",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
