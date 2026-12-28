@@ -1,4 +1,4 @@
-"""A draft-private NVFP4 copy of the lm_head for MTP drafts on SM120.
+"""Draft-private NVFP4 lm_head for MTP.
 
 The draft reads the full lm_head once per draft step. The target keeps its own
 BF16 head for verification, so only the acceptance length can change.
@@ -54,18 +54,36 @@ def derived_weights_region(
     )
 
 
-def nvfp4_draft_lm_head_applies(head: nn.Module) -> bool:
-    """A BF16 ParallelLMHead of a Qwen draft on SM 12.0 (not 12.1), unless disabled."""
-    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+def nvfp4_draft_lm_head_applies(head: nn.Module, *, draft_arch: str) -> bool:
+    from sglang.srt.layers.quantization.unquant import (
+        get_bf16_gemm_backend,
+        sm120_qwen_request_rows,
+    )
     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+    from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
+
+    is_qwen = sm120_qwen_request_rows() > 0
+    if not is_qwen and draft_arch not in ("Mistral5ForCausalLMMTP", "MistralLarge5MTP"):
+        return False
+    if envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get() or not isinstance(
+        head, ParallelLMHead
+    ):
+        return False
+    weight = getattr(head, "weight", None)
+    if weight is None or weight.dtype != torch.bfloat16 or not weight.is_cuda:
+        return False
+
+    capability = torch.cuda.get_device_capability(weight.device)
+    if is_qwen:
+        return capability == (12, 0)
 
     return (
-        not envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
-        and sm120_qwen_request_rows() > 0
-        and isinstance(head, ParallelLMHead)
-        and head.weight.dtype == torch.bfloat16
-        and head.weight.is_cuda
-        and torch.cuda.get_device_capability(head.weight.device) == (12, 0)
+        capability in ((12, 0), (12, 1))
+        and weight.shape == (262144, 3072)
+        and get_parallel().tp_size == 1
+        and 0 < (get_schedule().max_running_requests or 0) <= 128
+        and get_bf16_gemm_backend().is_auto()
+        and not get_exec().deterministic.enable_deterministic_inference
     )
 
 
@@ -77,7 +95,8 @@ def quantize_nvfp4(
     rows, cols = weight.shape
     if cols % _BLOCK:
         raise ValueError(f"NVFP4 needs K % {_BLOCK} == 0, got K={cols}.")
-    amax = weight.abs().amax().float()
+    chunks = weight.split(chunk_rows)
+    amax = torch.stack([chunk.abs().amax() for chunk in chunks]).amax().float()
     global_scale = torch.where(
         amax > 0, amax / (_E4M3_MAX * _FP4_MAX), torch.ones_like(amax)
     )
@@ -86,8 +105,9 @@ def quantize_nvfp4(
     block_scales = torch.empty(
         rows, cols // _BLOCK, dtype=torch.float8_e4m3fn, device=weight.device
     )
-    for start in range(0, rows, chunk_rows):
-        w = weight[start : start + chunk_rows].float().view(-1, cols // _BLOCK, _BLOCK)
+    for i, chunk in enumerate(chunks):
+        start = i * chunk_rows
+        w = chunk.float().view(-1, cols // _BLOCK, _BLOCK)
         scale = (w.abs().amax(-1) / _FP4_MAX / global_scale).to(torch.float8_e4m3fn)
         block_scales[start : start + chunk_rows] = scale
         step = (scale.float() * global_scale).unsqueeze(-1)
