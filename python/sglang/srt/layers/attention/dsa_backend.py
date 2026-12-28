@@ -894,6 +894,10 @@ class DeepseekSparseAttnBackend(
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
     _uses_paged_mqa_indexer: bool = True
+    _paged_mqa_logits_backend: DSAPagedMQALogitsBackend = (
+        DSAPagedMQALogitsBackend.DEEPGEMM
+    )
+    _paged_mqa_num_heads: int | None = None
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
