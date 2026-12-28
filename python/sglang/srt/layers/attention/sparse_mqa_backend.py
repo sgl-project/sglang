@@ -635,9 +635,10 @@ class SparseMqaAttnBackend(AttentionBackend):
             self._enable_flash_tp_split
             and decode is None
             and not self.ordered
-            and not forward_batch.forward_mode.is_decode()
+            and forward_batch.forward_mode.is_extend_without_speculative()
             and not get_is_capture_mode()
             and not torch.cuda.is_current_stream_capturing()
+            and forward_batch.seq_lens_cpu is not None
             and forward_batch.extend_seq_lens_cpu is not None
         ):
             parallel = get_parallel()
