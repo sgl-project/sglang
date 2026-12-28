@@ -289,7 +289,7 @@ fn media_parts(messages: &serde_json::Value) -> impl Iterator<Item = &str> {
         .filter(|kind| sglang_processor::is_media_part_type(kind))
 }
 
-pub(crate) use sglang_processor::has_media_parts as contains_media;
+use sglang_processor::has_media_parts as contains_media;
 
 /// Media the multimodal pipeline does not take yet: audio and files.
 fn contains_audio_or_file(messages: &serde_json::Value) -> bool {

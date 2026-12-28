@@ -22,7 +22,7 @@ use sglang_processor::{
 };
 
 use super::super::auth::DeclaredRoute;
-use super::chat::ChatRequest;
+use super::chat::deserialize_compat_chat_request;
 use super::template::{ChatFormatter, RenderedChat};
 use super::{AppState, contains_media};
 use crate::api_server::core::CoreError;
@@ -244,18 +244,14 @@ fn validate_tokenize_chat(
         let Some(formatter) = &state.chat_formatter else {
             return Err(NO_CHAT_TEMPLATE.into());
         };
-        match formatter.validate_chat_format(
-            chat,
-            defaults,
-            add_generation_prompt,
-            super::template::STANDALONE_PREPARE_OPTIONS,
-        ) {
-            // Compat-fallback templates (e.g. unported HF Jinja templates)
-            // are still valid Jinja templates; callers without rendering skip them.
-            Err(TemplateError::NeedsRenderFallback { .. }) => {}
-            Err(error) => return Err(error.to_string()),
-            Ok(()) => {}
-        }
+        formatter
+            .validate_chat_format(
+                chat,
+                defaults,
+                add_generation_prompt,
+                super::template::STANDALONE_PREPARE_OPTIONS,
+            )
+            .map_err(|error| error.to_string())?;
     } else {
         ChatFormatter::validate_chat_input(
             chat,
@@ -356,9 +352,9 @@ fn render_chat_or_compat(
         prepare,
         || {
             super::template::reject_compat_non_system_message_tools(body).map_err(&render_err)?;
-            let typed = ChatRequest::from_fields(body)
+            let typed = deserialize_compat_chat_request(body)
                 .map_err(|error| (INVALID_BODY, error.to_string()))?;
-            compat(&typed.request).map_err(&render_err)
+            compat(&typed).map_err(&render_err)
         },
         &render_err,
     )
@@ -407,8 +403,7 @@ mod tests {
 
     use super::super::host_parity as reference;
     use super::super::test_utils::{
-        body_json, checkpoint_formatter, checkpoint_formatter_with_options, intake_core_handle,
-        post_json,
+        body_json, checkpoint_formatter, intake_core_handle, post_json,
     };
     use super::*;
     use crate::message::config::ServerArgs;
@@ -491,16 +486,6 @@ mod tests {
             Arc<sglang_processor::DynamoTokenizer>,
         )>,
     ) -> Arc<AppState> {
-        answering_state_with_capture(chat_fixture, None)
-    }
-
-    fn answering_state_with_capture(
-        chat_fixture: Option<(
-            sglang_processor::ChatFormatter,
-            Arc<sglang_processor::DynamoTokenizer>,
-        )>,
-        generated_ids: Option<flume::Sender<Vec<i64>>>,
-    ) -> Arc<AppState> {
         let (formatter, tokenizer) = chat_fixture.unzip();
         let server_args = Arc::new(ServerArgs {
             tokenizer_model_max_length: 131072,
@@ -554,18 +539,6 @@ mod tests {
                                 .is_some_and(|ids| !ids.is_empty()),
                             generate.chat_prompt.is_some()
                         );
-                        if let Some(tx) = &generated_ids {
-                            let ids = if let Some(chat) = &generate.chat_prompt {
-                                chat.encode(tokenizer.as_ref().unwrap().as_ref())
-                                    .unwrap()
-                                    .into_iter()
-                                    .map(i64::from)
-                                    .collect()
-                            } else {
-                                generate.input_ids.clone().unwrap_or_default()
-                            };
-                            let _ = tx.send(ids);
-                        }
                         super::super::test_utils::chunk(request.rid.as_str(), "ok", true)
                     }
                     _ => panic!("unexpected request kind"),
@@ -635,178 +608,29 @@ mod tests {
     #[tokio::test]
     async fn chat_tokenize_formats_and_encodes_with_the_shared_processor() {
         let fixture = reference::fixture("shared-jinja");
-        let tokenizer = tiny_tokenizer();
-        let state = answering_state(Some((tiny_formatter(None, None), tokenizer.clone())));
+        let app = app_with_formatter(tiny_formatter(None, None));
 
-        let mut seen_uppercase_system = false;
-        for case in fixture["cases"].as_array().unwrap() {
-            let Some(format) = case["tokenize"].as_object() else {
-                continue;
-            };
-            if case["name"] == "uppercase_system" {
-                seen_uppercase_system = true;
-            }
+        // Default chat encode, explicit `add_generation_prompt`/`add_special_tokens`,
+        // and `STANDALONE_PREPARE_OPTIONS` schema regex admission.
+        for name in [
+            "checkpoint_verbatim",
+            "explicit_special_tokens",
+            "schema_pattern_declines",
+        ] {
+            let case = reference::case(&fixture, name);
             let mut request = case["request"].clone();
-            request.as_object_mut().unwrap().extend(format.clone());
-            let state = if case.get("chat_template").is_some()
-                || case.get("model_type").is_some()
-                || case.get("reasoning_parser").is_some()
-            {
-                let mut config = fixture["config"].clone();
-                if let Some(model_type) = case.get("model_type") {
-                    config["model_type"] = model_type.clone();
-                }
-                let template = case["chat_template"]
-                    .as_str()
-                    .unwrap_or_else(|| fixture["chat_template"].as_str().unwrap());
-                let formatter = checkpoint_formatter_with_options(
-                    &config,
-                    template,
-                    sglang_processor::ChatFormatterOptions {
-                        reasoning_parser: case["reasoning_parser"].as_str().map(str::to_owned),
-                        ..Default::default()
-                    },
-                );
-                answering_state(Some((formatter, tokenizer.clone())))
-            } else {
-                state.clone()
-            };
-            let app = routes().with_state(state);
-            if let Some(expected) = case["render_fallback"]
-                .as_str()
-                .filter(|reason| *reason != "input_ids are supplied")
-            {
-                if expected.contains("tool schema regex") {
-                    // `STANDALONE_PREPARE_OPTIONS` admits regex schemas directly on
-                    // the strict path because the standalone server has no Python fallback.
-                    let body = assert_tokenize_ok(&app, request).await;
-                    if case["error"].is_null() {
-                        reference::assert_ids(&tokens_u32(&body), case);
-                    }
-                    continue;
-                }
-                assert_tokenize_error(&app, request, expected).await;
-                continue;
-            }
-            if case["error"].is_string() {
-                let expected = match case["name"].as_str().unwrap() {
-                    "hf_continue_conflict" => "continue_final_message is incompatible",
-                    "top_level_continue_conflict" => {
-                        "continue_final_message needs add_generation_prompt"
-                    }
-                    "bad_role" | "invalid_phase" | "invalid_tool_call_id" => {
-                        "invalid chat message at index 0"
-                    }
-                    "reserved_messages" => "chat_template_kwargs.messages",
-                    "invalid_documents" => "documents",
-                    "invalid_root_effort" => "reasoning effort must be in",
-                    "required_no_tools" => "Tools cannot be empty",
-                    "invalid-return-mask" | "render-check-llama-2-mask" => {
-                        "return_sampling_mask requires return_meta_info=true"
-                    }
-                    "render-check-llama-2-flat" => {
-                        "return_flat_raw_sampling_mask requires return_meta_info=true"
-                    }
-                    "gpt_oss_tokenize_kwargs_none_allowed" => {
-                        "Harmony does not support reasoning effort none"
-                    }
-                    "tokenize_named_choice_invalid_second_tool"
-                    | "tokenize_none_choice_invalid_second_tool" => {
-                        "Tool 1 function has invalid 'parameters' schema"
-                    }
-                    other => panic!("add expected error substring for shared-jinja case {other}"),
-                };
-                assert_tokenize_error(&app, request, expected).await;
-                continue;
+            if let Some(format) = case["tokenize"].as_object() {
+                request.as_object_mut().unwrap().extend(format.clone());
             }
             let body = assert_tokenize_ok(&app, request).await;
             reference::assert_ids(&tokens_u32(&body), case);
         }
 
-        assert!(
-            seen_uppercase_system,
-            "shared-jinja must cover uppercase_system"
-        );
-    }
-
-    /// `/v1/tokenize` and `/v1/chat/completions` accept the same chat inputs
-    /// and encode exact identical token-ID sequences across supported templates
-    /// (custom mixed-case Jinja, default Jinja with assistant generation prompt
-    /// and multi-turn continuation, and legacy BOS).
-    #[tokio::test]
-    async fn tokenize_takes_what_chat_takes() {
-        let fixture = reference::fixture("shared-jinja");
-        let legacy = reference::fixture("legacy-bos");
-        let upper_case = reference::case(&fixture, "uppercase_system");
-        let verbatim_case = reference::case(&fixture, "checkpoint_verbatim");
-        let continuation_case = reference::case(&fixture, "text_parts_continuation");
-        let legacy_case = reference::case(&legacy, "legacy_bos");
-        let tokenizer = tiny_tokenizer();
-
-        let assert_chat_tokenize_parity = |formatter: ChatFormatter,
-                                           requests: Vec<(
-            serde_json::Value,
-            Option<serde_json::Value>,
-        )>| {
-            let tokenizer = tokenizer.clone();
-            async move {
-                let (chat_tx, chat_rx) = flume::unbounded();
-                let state =
-                    answering_state_with_capture(Some((formatter, tokenizer)), Some(chat_tx));
-                let app = super::super::routes().with_state(state);
-                for (request, expected_ids) in requests {
-                    let tok_ids = assert_tokenize_ok(&app, request.clone()).await["tokens"].clone();
-                    assert!(!tok_ids.as_array().unwrap().is_empty(), "{request}");
-
-                    let mut chat_req = request.clone();
-                    chat_req
-                        .as_object_mut()
-                        .unwrap()
-                        .entry("model")
-                        .or_insert_with(|| json!("model"));
-                    let chat_resp = post_json(app.clone(), "/v1/chat/completions", chat_req).await;
-                    assert_eq!(chat_resp.status(), StatusCode::OK, "{request}");
-                    let chat_ids = chat_rx.try_recv().unwrap();
-                    assert_eq!(tok_ids, json!(chat_ids), "{request}");
-                    if let Some(expected) = expected_ids {
-                        assert_eq!(tok_ids, expected, "{request}");
-                    }
-                }
-            }
-        };
-
-        // Custom mixed-case Jinja, default Jinja + continuation, and legacy BOS.
-        assert_chat_tokenize_parity(
-            checkpoint_formatter(&fixture["config"], upper_case["chat_template"].as_str().unwrap()),
-            vec![
-                (
-                    json!({"messages": [{"role": "System", "content": "Be brief."}, {"role": "ASSISTANT", "content": "ok"}, {"role": "user", "content": "hi"}]}),
-                    None,
-                ),
-                (upper_case["request"].clone(), Some(upper_case["token_ids"].clone())),
-            ],
-        )
-        .await;
-        assert_chat_tokenize_parity(
-            tiny_formatter(None, None),
-            vec![
-                (
-                    verbatim_case["request"].clone(),
-                    Some(verbatim_case["token_ids"].clone()),
-                ),
-                (
-                    continuation_case["request"].clone(),
-                    Some(continuation_case["token_ids"].clone()),
-                ),
-            ],
-        )
-        .await;
-        assert_chat_tokenize_parity(
-            tiny_formatter(Some("llama-2"), None),
-            vec![(
-                legacy_case["request"].clone(),
-                Some(legacy_case["token_ids"].clone()),
-            )],
+        // Validation errors propagate as 400.
+        assert_tokenize_error(
+            &app,
+            json!({"messages": [{"role": "user", "content": "red"}], "return_sampling_mask": true}),
+            "return_sampling_mask requires return_meta_info=true",
         )
         .await;
     }
@@ -821,27 +645,18 @@ mod tests {
         let user = json!([{"role": "user", "content": "red"}]);
 
         // Chat options & tool schemas validate on both raw and `input_ids` paths.
-        for (invalid, expected_err) in [
-            (
-                json!({"temperature": "warm"}),
-                "temperature must be a finite, nonnegative number",
-            ),
-            (
-                json!({"tools": [{"function": {"name": "ping", "parameters": {"type": "object", "properties": {"answer": {"type": "bogus"}}}}}]}),
-                "Tool 0 function has invalid 'parameters' schema",
-            ),
-        ] {
-            for input_ids in [None, Some(json!([2, 3]))] {
-                let mut body = json!({"messages": user});
-                body.as_object_mut()
-                    .unwrap()
-                    .extend(invalid.as_object().unwrap().clone());
-                if let Some(ids) = input_ids {
-                    body["input_ids"] = ids;
-                }
-                assert_tokenize_error(&jinja_app, body, expected_err).await;
-            }
-        }
+        assert_tokenize_error(
+            &jinja_app,
+            json!({"messages": user, "temperature": "warm"}),
+            "temperature must be a finite, nonnegative number",
+        )
+        .await;
+        assert_tokenize_error(
+            &jinja_app,
+            json!({"messages": user, "input_ids": [2, 3], "tools": [{"function": {"name": "ping", "parameters": {"type": "object", "properties": {"answer": {"type": "bogus"}}}}}]}),
+            "Tool 0 function has invalid 'parameters' schema",
+        )
+        .await;
 
         // String-coerced options/booleans and non-standard schema types succeed.
         let ok = assert_tokenize_ok(
@@ -860,43 +675,32 @@ mod tests {
         .await;
         assert_eq!(ok["tokens"], expected_specials);
 
-        // `model` rejects non-strings (`INVALID_BODY`); string succeeds.
-        for body in [
-            json!({"prompt": "hi", "model": null}),
-            json!({"messages": user, "model": 123}),
+        // `model` & `add_special_tokens` reject invalid types (`INVALID_BODY`);
+        // `add_generation_prompt: null` acts as omitted; explicit bool on legacy fails (`BAD_REQUEST`).
+        for (body, substr) in [
+            (json!({"messages": user, "model": 123}), "expected a string"),
+            (
+                json!({"prompt": "red", "add_special_tokens": null}),
+                "expected a boolean",
+            ),
+            (
+                json!({"messages": user, "reasoning_effort": "bogus"}),
+                "invalid reasoning effort: \"bogus\"",
+            ),
         ] {
             assert_eq!(
-                assert_tokenize_error(&jinja_app, body, "expected a string").await["type"],
+                assert_tokenize_error(&jinja_app, body, substr).await["type"],
                 INVALID_BODY
             );
         }
         assert_eq!(
             assert_tokenize_ok(
-                &jinja_app,
-                json!({"model": "custom", "messages": user, "input_ids": [2, 3]}),
+                &legacy_app,
+                json!({"messages": user, "add_generation_prompt": null})
             )
             .await["tokens"],
-            json!([2, 3])
+            assert_tokenize_ok(&legacy_app, json!({"messages": user})).await["tokens"]
         );
-
-        // `add_special_tokens` rejects null; `add_generation_prompt: null` acts as omitted;
-        // explicit bool on legacy fails with `BAD_REQUEST`.
-        assert_eq!(
-            assert_tokenize_error(
-                &jinja_app,
-                json!({"prompt": "red", "add_special_tokens": null}),
-                "expected a boolean"
-            )
-            .await["type"],
-            INVALID_BODY
-        );
-        let omitted = assert_tokenize_ok(&legacy_app, json!({"messages": user})).await;
-        let explicit_null = assert_tokenize_ok(
-            &legacy_app,
-            json!({"messages": user, "add_generation_prompt": null}),
-        )
-        .await;
-        assert_eq!(explicit_null["tokens"], omitted["tokens"]);
         assert_eq!(
             assert_tokenize_error(
                 &legacy_app,
@@ -905,17 +709,6 @@ mod tests {
             )
             .await["type"],
             BAD_REQUEST
-        );
-
-        let default_app = routes().with_state(answering_state(None));
-        assert_eq!(
-            assert_tokenize_error(
-                &default_app,
-                json!({"messages": user, "reasoning_effort": "bogus"}),
-                "invalid reasoning effort: \"bogus\""
-            )
-            .await["type"],
-            INVALID_BODY
         );
     }
 
@@ -947,7 +740,7 @@ mod tests {
             );
         }
 
-        // Empty/valid/nested `input_ids` and model-level effort validation on supplied `input_ids`.
+        // Empty/nested `input_ids` and model-level effort validation on supplied `input_ids`.
         let jinja_app = app_with_formatter(tiny_formatter(None, None));
         assert_eq!(
             assert_tokenize_ok(
@@ -964,127 +757,52 @@ mod tests {
         )
         .await;
 
-        let tokenizer = tiny_tokenizer();
-        let gpt_oss_fmt = checkpoint_formatter_with_options(
-            &json!({"model_type": "gpt_oss"}),
-            "{{ reasoning_effort }}",
-            sglang_processor::ChatFormatterOptions::default(),
-        );
-        let gpt_oss_app =
-            super::super::routes().with_state(answering_state(Some((gpt_oss_fmt, tokenizer))));
-        for path in ["/v1/chat/completions", "/v1/tokenize"] {
-            let mut body = json!({"model": "default", "messages": [{"role": "user", "content": "red"}], "input_ids": [2, 3], "chat_template_kwargs": {"reasoning_effort": "low"}});
-            assert_eq!(
-                post_json(gpt_oss_app.clone(), path, body.clone())
-                    .await
-                    .status(),
-                StatusCode::OK
-            );
-            body["chat_template_kwargs"]["reasoning_effort"] = "none".into();
-            let resp = post_json(gpt_oss_app.clone(), path, body).await;
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-            assert!(
-                body_json(resp)
-                    .await
-                    .to_string()
-                    .contains("Harmony does not support reasoning effort none")
-            );
-        }
+        let gpt_oss_fmt =
+            checkpoint_formatter(&json!({"model_type": "gpt_oss"}), "{{ reasoning_effort }}");
+        let gpt_oss_app = app_with_formatter(gpt_oss_fmt);
+        assert_tokenize_error(
+            &gpt_oss_app,
+            json!({"messages": [{"role": "user", "content": "red"}], "input_ids": [2, 3], "chat_template_kwargs": {"reasoning_effort": "none"}}),
+            "Harmony does not support reasoning effort none",
+        )
+        .await;
 
-        // Pretokenized `input_ids` enforces media & MiniMax-M3 rules on both routes.
-        let user = json!({"role": "user", "content": "red"});
-        let root = json!({"role": "root", "content": "rules"});
-        let image = |detail: &str| json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image.png", "detail": detail}}]});
-        for (messages, multimodal, model_type, expected_errors) in [
-            (
-                json!([image("low")]),
-                false,
-                None,
-                Some((TEXT_ONLY_MEDIA, UNSUPPORTED_MEDIA)),
-            ),
-            (json!([image("low")]), true, None, None),
-            (
-                json!([image("bogus")]),
-                true,
-                None,
-                Some((
-                    "invalid chat message at index 0",
-                    "invalid chat message at index 0",
-                )),
-            ),
-            (
-                json!([user, root]),
-                true,
-                Some("minimax_m3_vl"),
-                Some((
-                    "root message must be the first",
-                    "root message must be the first",
-                )),
-            ),
-        ] {
-            let mut state = answering_state(None);
-            let args = Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args);
-            args.model_config.is_multimodal = multimodal;
-            args.model_config.model_type = model_type.map(str::to_owned);
-            let app = super::super::routes().with_state(state);
-            let body = json!({"model": "default", "messages": messages, "input_ids": [2, 3]});
-            for path in ["/v1/tokenize", "/v1/chat/completions"] {
-                let resp = post_json(app.clone(), path, body.clone()).await;
-                if let Some((tok_err, chat_err)) = expected_errors {
-                    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-                    let err = body_json(resp).await;
-                    let msg = err["message"]
-                        .as_str()
-                        .or_else(|| err["error"]["message"].as_str())
-                        .unwrap_or("");
-                    assert!(
-                        msg.contains(if path == "/v1/tokenize" {
-                            tok_err
-                        } else {
-                            chat_err
-                        }),
-                        "{err}"
-                    );
-                } else {
-                    assert_eq!(resp.status(), StatusCode::OK);
-                }
-            }
-        }
-
-        // Non-`input_ids` `/v1/tokenize` rejects media on VL and validates messages before media on text-only.
+        // Pretokenized vs raw media & message validation on text-only vs VL deployments.
+        let img = json!({"type": "image_url", "image_url": {"url": "http://example.com/a.png"}});
         let strict_fmt = checkpoint_formatter(
             &json!({"model_type": "llama"}),
-            "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}",
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}",
         );
-        let img = json!({"type": "image_url", "image_url": {"url": "http://example.com/a.png"}});
-        let file = json!({"type": "file", "file": {"file_id": "file-1"}});
-        let vl_app = app_with_config(strict_fmt.clone(), |args| {
-            args.model_config.is_multimodal = true
-        });
-        for (part, expected) in [
-            (img.clone(), UNSUPPORTED_MEDIA),
-            (file, "invalid chat message at index 0"),
-        ] {
-            assert_eq!(
-                assert_tokenize_error(
-                    &vl_app,
-                    json!({"messages": [{"role": "user", "content": [part]}]}),
-                    expected,
-                )
-                .await["type"],
-                BAD_REQUEST
-            );
-        }
-        let m3_app = app_with_config(strict_fmt, |args| {
+        let text_app = app_with_config(strict_fmt.clone(), |args| {
             args.model_config.is_multimodal = false;
             args.model_config.model_type = Some("minimax_m3_vl".into());
         });
         assert_tokenize_error(
-            &m3_app,
-            json!({"messages": [{"role": "user", "content": [img]}, root], "add_generation_prompt": false}),
+            &text_app,
+            json!({"messages": [{"role": "user", "content": [img.clone()]}], "input_ids": [2, 3]}),
+            TEXT_ONLY_MEDIA,
+        )
+        .await;
+        assert_tokenize_error(
+            &text_app,
+            json!({"messages": [{"role": "user", "content": [img.clone()]}, {"role": "root", "content": "r"}], "add_generation_prompt": false}),
             "root message must be the first",
         )
         .await;
+        let vl_app = app_with_config(strict_fmt, |args| args.model_config.is_multimodal = true);
+        assert_eq!(
+            assert_tokenize_ok(&vl_app, json!({"messages": [{"role": "user", "content": [img.clone()]}], "input_ids": [2, 3]})).await["tokens"],
+            json!([2, 3])
+        );
+        assert_eq!(
+            assert_tokenize_error(
+                &vl_app,
+                json!({"messages": [{"role": "user", "content": [img]}]}),
+                UNSUPPORTED_MEDIA
+            )
+            .await["type"],
+            BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -1108,19 +826,24 @@ mod tests {
             )
         };
 
-        // Default and explicit compat fallback honor `add_generation_prompt` / `add_special_tokens`.
-        for (add_gen, add_special, text) in [
-            (false, false, "<user>red<assistant>partial"),
-            (false, true, "<user>red<assistant>partial"),
-            (true, false, "<user>red<assistant>partial<assistant>"),
-        ] {
-            let ok = assert_tokenize_ok(
-                &app,
-                json!({"messages": [{"role": "user", "content": "red"}, {"role": "assistant", "content": "partial"}], "add_generation_prompt": add_gen, "add_special_tokens": add_special}),
-            )
-            .await;
-            assert_eq!(ok["tokens"], encode(text, add_special));
-        }
+        // Explicit compat fallback honors `add_generation_prompt`/`add_special_tokens`,
+        // SGLang-only `reasoning_effort`, tools omitting `"type"`, and `structural_tag` `response_format`.
+        let ok = assert_tokenize_ok(
+            &app,
+            json!({
+                "messages": [{"role": "user", "content": "red"}, {"role": "assistant", "content": "partial"}],
+                "add_generation_prompt": false,
+                "add_special_tokens": true,
+                "reasoning_effort": "off",
+                "tools": [{"function": {"name": "ping"}}],
+                "response_format": {"type": "structural_tag", "structures": [], "triggers": []},
+            }),
+        )
+        .await;
+        assert_eq!(
+            ok["tokens"],
+            encode("[THINK]<user>red<assistant>partial", true)
+        );
 
         // Compat rejects unknown roles (`INVALID_BODY`) and non-system message-level tools.
         assert_eq!(

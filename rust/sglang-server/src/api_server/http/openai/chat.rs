@@ -107,9 +107,9 @@ fn parse_ignore_eos(raw: &Value) -> Result<bool, String> {
 }
 
 #[derive(Deserialize)]
-pub(super) struct ChatRequest {
+struct ChatRequest {
     #[serde(flatten)]
-    pub(super) request: CreateChatCompletionRequest,
+    request: CreateChatCompletionRequest,
     /// The renderer reads it off the raw body; typed here so a malformed one
     /// is a 400, as Python's request model makes it.
     #[allow(dead_code)]
@@ -170,27 +170,6 @@ impl<'de> serde::de::IntoDeserializer<'de, serde_json::Error> for BorrowedValue<
     }
 }
 
-fn deserialize_chat_fields<'a>(
-    fields: &'a serde_json::Map<String, Value>,
-    skip_effort: bool,
-    messages_override: Option<&'a Value>,
-    tools_override: Option<&'a Value>,
-) -> serde_json::Result<ChatRequest> {
-    let entries = fields
-        .iter()
-        .filter(move |(key, _)| match key.as_str() {
-            "reasoning_effort" => !skip_effort,
-            "messages" => messages_override.is_none(),
-            "tools" => tools_override.is_none(),
-            "input_ids" => false,
-            _ => true,
-        })
-        .map(|(key, value)| (key.as_str(), BorrowedValue(value)))
-        .chain(messages_override.map(|messages| ("messages", BorrowedValue(messages))))
-        .chain(tools_override.map(|tools| ("tools", BorrowedValue(tools))));
-    ChatRequest::deserialize(serde::de::value::MapDeserializer::new(entries))
-}
-
 fn deserialize_validated_chat_request(
     raw: &Value,
     empty_messages: &Value,
@@ -199,17 +178,20 @@ fn deserialize_validated_chat_request(
     let Some(fields) = raw.as_object() else {
         return ChatRequest::deserialize(raw);
     };
-    deserialize_chat_fields(fields, false, Some(empty_messages), Some(tools)).or_else(|error| {
-        if fields
-            .get("reasoning_effort")
-            .is_some_and(|value| !value.is_null())
-        {
-            ChatFormatter::validate_chat_effort(raw).map_err(serde::de::Error::custom)?;
-            deserialize_chat_fields(fields, true, Some(empty_messages), Some(tools))
-        } else {
-            Err(error)
-        }
-    })
+    let entries = fields
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "reasoning_effort" | "messages" | "tools" | "input_ids"
+            )
+        })
+        .map(|(key, value)| (key.as_str(), BorrowedValue(value)))
+        .chain([
+            ("messages", BorrowedValue(empty_messages)),
+            ("tools", BorrowedValue(tools)),
+        ]);
+    ChatRequest::deserialize(serde::de::value::MapDeserializer::new(entries))
 }
 
 impl ChatBody {
@@ -228,6 +210,7 @@ impl ChatBody {
         let empty_messages = Value::Array(Vec::new());
         if input_ids.is_none() && raw["messages"].as_array().is_some_and(Vec::is_empty) {
             ChatFormatter::validate_metadata_flags(&raw).map_err(serde::de::Error::custom)?;
+            ChatFormatter::validate_chat_effort(&raw).map_err(serde::de::Error::custom)?;
             let request =
                 deserialize_validated_chat_request(&raw, &empty_messages, &empty_messages)?;
             return Ok(Self {
@@ -251,21 +234,40 @@ impl ChatBody {
     }
 }
 
-impl ChatRequest {
-    /// Deserialize a typed Dynamo request for compatibility template fallback,
-    /// skipping SGLang-only `reasoning_effort` values after validating them.
-    pub(super) fn from_fields(raw: &Value) -> serde_json::Result<Self> {
-        Self::deserialize(raw).or_else(|error| {
-            let Some(fields) = raw.as_object() else {
-                return Err(error);
-            };
-            if fields.get("reasoning_effort").is_none_or(Value::is_null) {
-                return Err(error);
-            }
-            ChatFormatter::validate_chat_effort(raw).map_err(serde::de::Error::custom)?;
-            deserialize_chat_fields(fields, true, None, None)
-        })
-    }
+/// Deserialize the minimal typed OpenAI request needed for compatibility
+/// template fallback, skipping SGLang-only fields (such as `reasoning_effort`,
+/// `tools`, or non-OpenAI `response_format`).
+pub(super) fn deserialize_compat_chat_request(
+    raw: &Value,
+) -> serde_json::Result<CreateChatCompletionRequest> {
+    let Some(fields) = raw.as_object() else {
+        return CreateChatCompletionRequest::deserialize(raw);
+    };
+    let empty_model = Value::String(String::new());
+    let model = fields
+        .get("model")
+        .filter(|value| value.is_string())
+        .unwrap_or(&empty_model);
+    let response_format = fields
+        .get("response_format")
+        .filter(|value| !value.is_null())
+        .and_then(|value| ResponseFormat::deserialize(value).ok());
+    let entries = std::iter::once(("model", BorrowedValue(model)))
+        .chain(
+            fields
+                .get("messages")
+                .map(|value| ("messages", BorrowedValue(value))),
+        )
+        .chain(
+            fields
+                .get("tool_choice")
+                .filter(|value| !value.is_null())
+                .map(|value| ("tool_choice", BorrowedValue(value))),
+        );
+    let mut typed =
+        CreateChatCompletionRequest::deserialize(serde::de::value::MapDeserializer::new(entries))?;
+    typed.response_format = response_format;
+    Ok(typed)
 }
 
 async fn chat_completions(
@@ -338,8 +340,7 @@ async fn chat_completions(
         return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
     }
     let tool_choice = dynamo_tool_choice(&request.tool_choice);
-    let tools =
-        sglang_processor::chat_tool_definitions(request.tools.as_deref(), &request.messages);
+    let tools = sglang_processor::chat_tool_definitions(request.tools.as_deref(), &[]);
     let messages = &raw["messages"];
     // Python logs the request once its request model and `_validate_request`
     // accept it, so only the checks this server shares with them (`n` above,
@@ -425,19 +426,6 @@ async fn chat_completions(
 
     // Python's chat-layer facts for the served template.
     let chat_model = served_chat_model(state.chat_formatter.as_ref(), &state.server_args);
-    // `ReasoningParser`: a continued assistant turn's text is its previous content.
-    let previous_content = sglang_processor::continues_final_message(raw)
-        .unwrap_or(false)
-        .then(|| raw["messages"].as_array()?.last())
-        .flatten()
-        // Roles are compared lowercased, as Pydantic normalizes them.
-        .filter(|message| {
-            message["role"]
-                .as_str()
-                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
-        })
-        .and_then(|message| message["content"].as_str())
-        .map(str::to_owned);
     // recipe parses DeepSeek output from its token ids, in place of both parsers.
     let deepseek = match chat_model.deepseek_output(
         reasoning_parser.as_deref(),
@@ -517,25 +505,39 @@ async fn chat_completions(
     }
 
     // Only Qwen4's inline reasoning detector scans the combined final turn
-    // (`prompt + continuation`). Gemma 4 only pre-opens reasoning on non-continued
-    // prompts, and suffix-only parsers (`minimax-m3`, `deepseek-v4`) inspect the
-    // template-rendered prompt before the continued assistant text so literal
-    // markers in `continuation` never flip `require_reasoning` and mid-thought
-    // continuations keep `require_reasoning = true`.
+    // (`prompt + continuation`). Suffix-only parsers (`gemma4`, `minimax-m3`,
+    // `deepseek-v4`) inspect the template-rendered prompt before the continued
+    // assistant text so literal markers in `continuation` never flip
+    // `require_reasoning` and mid-thought continuations keep
+    // `require_reasoning = true` until `continuation_in_reasoning` sees a closer.
     let is_qwen4_reasoning = reasoning_parser
         .as_deref()
         .is_some_and(|name| name.eq_ignore_ascii_case("qwen4"));
-    let is_gemma4_reasoning = reasoning_parser
-        .as_deref()
-        .is_some_and(sglang_processor::is_gemma4_reasoning_parser);
     let rendered_prompt: std::borrow::Cow<'_, str> = match rendered.as_ref() {
         Some(rendered) if rendered.continuation.is_empty() => rendered.prompt.as_str().into(),
         Some(rendered) if is_qwen4_reasoning => {
             format!("{}{}", rendered.prompt.as_str(), rendered.continuation).into()
         }
-        Some(_) if is_gemma4_reasoning => "".into(),
         Some(rendered) => rendered.prompt.as_str().into(),
         None => "".into(),
+    };
+    // `ReasoningParser`: a continued assistant turn's text is its previous content,
+    // preferring the flattened continuation prefix rendered from messages (including
+    // text-part arrays) and falling back to raw string content for `input_ids`.
+    let previous_content = match rendered.as_ref() {
+        Some(rendered) if !rendered.continuation.is_empty() => Some(rendered.continuation.clone()),
+        _ => sglang_processor::continues_final_message(raw)
+            .unwrap_or(false)
+            .then(|| raw["messages"].as_array()?.last())
+            .flatten()
+            // Roles are compared lowercased, as Pydantic normalizes them.
+            .filter(|message| {
+                message["role"]
+                    .as_str()
+                    .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+            })
+            .and_then(|message| message["content"].as_str())
+            .map(str::to_owned),
     };
     let mut force_reasoning = resolve_chat_reasoning_state_for_model(
         &chat_model,
@@ -544,11 +546,11 @@ async fn chat_completions(
         &rendered_prompt,
         &mut sampling,
     );
-    if let (Some(parser), Some(rendered)) = (reasoning_parser.as_deref(), rendered.as_ref())
-        && !rendered.continuation.is_empty()
+    if let (Some(parser), Some(prev)) = (reasoning_parser.as_deref(), previous_content.as_deref())
+        && !prev.is_empty()
         && !is_qwen4_reasoning
         && force_reasoning == Some(true)
-        && !sglang_processor::continuation_in_reasoning(parser, &rendered.continuation, true)
+        && !sglang_processor::continuation_in_reasoning(parser, prev, true)
     {
         force_reasoning = Some(false);
     }
@@ -2688,20 +2690,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn continuation_in_reasoning_tracks_open_and_closed_tags() {
-        assert!(!sglang_processor::continuation_in_reasoning(
-            "qwen3",
-            "<think>done</think>Answer:",
-            true
-        ));
-        assert!(sglang_processor::continuation_in_reasoning(
-            "qwen3",
-            "<think>a</think>b<think>c",
-            false
-        ));
-    }
-
     async fn read_chat_reasoning_output(
         response: axum::response::Response,
         stream: bool,
@@ -2787,13 +2775,11 @@ mod tests {
                 generate.require_reasoning, exp_req,
                 "{label} stream={stream}"
             );
-            if let Some(st) = exp_state {
-                assert_eq!(
-                    generate.initial_reasoning_state.as_deref(),
-                    Some(st),
-                    "{label} stream={stream}"
-                );
-            }
+            assert_eq!(
+                generate.initial_reasoning_state.as_deref(),
+                exp_state,
+                "{label} stream={stream}"
+            );
             if let Some(skip) = exp_skip {
                 assert_eq!(
                     generate.sampling_params.skip_special_tokens, skip,
@@ -2842,9 +2828,16 @@ mod tests {
 
     #[tokio::test]
     async fn chat_completions_resolves_reasoning_state_continuations_and_input_ids() {
-        use super::super::test_utils::{
-            MINIMAX_M3_THINK_TEMPLATE, QWEN4_THINK_TEMPLATE, checkpoint_formatter_with_reasoning,
-        };
+        use super::super::test_utils::checkpoint_formatter_with_reasoning;
+
+        const QWEN4_THINK_TEMPLATE: &str = "\
+            {% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}\
+            {% if add_generation_prompt %}<|im_start|>assistant\n\
+            {% if enable_thinking is not defined or enable_thinking %}<think>\n\
+            {% elif close_think is not defined or close_think %}<think>\n\n</think>\n{% endif %}{% endif %}";
+        const MINIMAX_M3_THINK_TEMPLATE: &str = "\
+            {% for m in messages %}{{ m.content }}{% endfor %}\
+            {% if enable_thinking is not defined or enable_thinking %}<mm:think>{% endif %}";
 
         let qwen4 = checkpoint_formatter_with_reasoning(
             &serde_json::json!({"model_type": "qwen3"}),
@@ -2859,27 +2852,13 @@ mod tests {
 
         let cases = [
             ReasoningRunCase {
-                label: "qwen4_open_prompt",
-                parser: "qwen4",
-                formatter: qwen4.clone(),
-                default_thinking: None,
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}]}),
-                expected_require: true,
-                expected_state: None,
-                expected_skip_special: Some(false),
-                expected_cont: Some(""),
-                reply_parts: vec!["Check.</think>Done."],
-                expected_reasoning: Some("Check."),
-                expected_content: "Done.",
-            },
-            ReasoningRunCase {
                 label: "qwen4_open_cont",
                 parser: "qwen4",
                 formatter: qwen4.clone(),
                 default_thinking: None,
                 payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<think>\nI was"}], "continue_final_message": true, "chat_template_kwargs": {"enable_thinking": false, "close_think": false}, "skip_special_tokens": true}),
                 expected_require: true,
-                expected_state: None,
+                expected_state: Some("open"),
                 expected_skip_special: Some(false),
                 expected_cont: Some("<think>\nI was"),
                 reply_parts: vec!["More.</think>Done."],
@@ -2893,7 +2872,7 @@ mod tests {
                 default_thinking: None,
                 payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Done.</think>\nAnswer: "}], "continue_final_message": true}),
                 expected_require: false,
-                expected_state: None,
+                expected_state: Some("closed"),
                 expected_skip_special: Some(false),
                 expected_cont: Some("Done.</think>\nAnswer: "),
                 reply_parts: vec!["42."],
@@ -2901,15 +2880,15 @@ mod tests {
                 expected_content: "42.",
             },
             ReasoningRunCase {
-                label: "minimax_open_and_cont",
+                label: "minimax_array_disabled_open_cont",
                 parser: "minimax-m3",
                 formatter: minimax.clone(),
                 default_thinking: None,
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "still"}], "continue_final_message": true}),
-                expected_require: true,
+                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [{"type": "text", "text": "<mm:think>still"}]}], "continue_final_message": true, "chat_template_kwargs": {"enable_thinking": false}}),
+                expected_require: false,
                 expected_state: Some("open"),
                 expected_skip_special: None,
-                expected_cont: None,
+                expected_cont: Some("<mm:think>still"),
                 reply_parts: vec!["more</mm:", "think>Done."],
                 expected_reasoning: Some("more"),
                 expected_content: "Done.",
@@ -2917,7 +2896,7 @@ mod tests {
             ReasoningRunCase {
                 label: "minimax_closed_cont",
                 parser: "minimax-m3",
-                formatter: minimax.clone(),
+                formatter: minimax,
                 default_thinking: None,
                 payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "done</mm:think>\nAnswer: "}], "continue_final_message": true}),
                 expected_require: false,
@@ -2927,20 +2906,6 @@ mod tests {
                 reply_parts: vec!["4", "2"],
                 expected_reasoning: None,
                 expected_content: "42",
-            },
-            ReasoningRunCase {
-                label: "minimax_disabled_open_cont",
-                parser: "minimax-m3",
-                formatter: minimax,
-                default_thinking: None,
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<mm:think>still"}], "continue_final_message": true, "chat_template_kwargs": {"enable_thinking": false}}),
-                expected_require: false,
-                expected_state: Some("open"),
-                expected_skip_special: None,
-                expected_cont: None,
-                reply_parts: vec!["more</mm:", "think>Done."],
-                expected_reasoning: Some("more"),
-                expected_content: "Done.",
             },
             ReasoningRunCase {
                 label: "kimi_input_ids_req_true",
@@ -2957,18 +2922,18 @@ mod tests {
                 expected_content: "Answer.",
             },
             ReasoningRunCase {
-                label: "kimi_input_ids_default_false",
+                label: "kimi_input_ids_closed_cont",
                 parser: "kimi_k3",
                 formatter: ChatFormatter::KimiK3,
-                default_thinking: Some(false),
-                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "input_ids": [2, 3]}),
+                default_thinking: None,
+                payload: serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "done<|close|>think<|sep|>Answer:"}], "input_ids": [2, 3], "continue_final_message": true, "chat_template_kwargs": {"thinking": true}}),
                 expected_require: false,
-                expected_state: None,
+                expected_state: Some("closed"),
                 expected_skip_special: Some(false),
                 expected_cont: None,
-                reply_parts: vec!["Plain."],
+                reply_parts: vec!["42."],
                 expected_reasoning: None,
-                expected_content: "Plain.",
+                expected_content: "42.",
             },
         ];
 

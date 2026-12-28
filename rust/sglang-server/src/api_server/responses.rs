@@ -819,7 +819,7 @@ struct Submitted {
 
 /// The chat request's own fields, for the typed request; the body also
 /// carries SGLang extensions the chat route reads from the raw JSON.
-const CHAT_REQUEST_KEYS: [&str; 16] = [
+const CHAT_REQUEST_KEYS: [&str; 15] = [
     "model",
     "messages",
     "stream",
@@ -835,7 +835,6 @@ const CHAT_REQUEST_KEYS: [&str; 16] = [
     "logprobs",
     "top_logprobs",
     "response_format",
-    "reasoning_effort",
 ];
 
 impl Responses<'_> {
@@ -2156,6 +2155,7 @@ mod tests {
         };
         for (reasoning, expected_force, expected_require) in [
             (Some(json!({"effort": "none"})), Some(false), false),
+            (Some(json!({"effort": "off"})), Some(false), false),
             (None, Some(true), true),
         ] {
             let mut payload =

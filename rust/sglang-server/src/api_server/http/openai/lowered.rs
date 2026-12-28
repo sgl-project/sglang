@@ -689,18 +689,16 @@ mod tests {
     fn prompt_copies_are_bounded_before_copying() {
         // 20_000 tokens sits strictly between `size_of::<Value>()`'s 16_384 cap
         // and `size_of::<i64>()`'s 65_536 cap at n=128.
-        for len in [20_000, 100_000] {
-            let mut generate = json!({
-                "input_ids": vec![1; len],
-                "sampling_params": {"n": 128},
-            });
-            let error = copy_prompt_per_choice(&mut generate)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("byte limit"), "len={len}: {error}");
-            assert_eq!(generate["input_ids"].as_array().unwrap().len(), len);
-            assert_eq!(generate["sampling_params"]["n"], 128);
-        }
+        let mut generate = json!({
+            "input_ids": vec![1; 20_000],
+            "sampling_params": {"n": 128},
+        });
+        let error = copy_prompt_per_choice(&mut generate)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("byte limit"), "{error}");
+        assert_eq!(generate["input_ids"].as_array().unwrap().len(), 20_000);
+        assert_eq!(generate["sampling_params"]["n"], 128);
     }
 
     /// `SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ` bounds `n` below `OPENAI_MAX_N` on

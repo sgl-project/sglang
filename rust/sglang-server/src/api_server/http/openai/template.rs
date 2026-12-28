@@ -88,9 +88,12 @@ fn prepare_validated_chat_compat(
     reject_compat_non_system_message_tools(chat.body())?;
     // Re-deserialize the original history for compat rendering; Dynamo's
     // typed developer message omits message-level `tools`.
-    let typed = super::chat::ChatRequest::from_fields(chat.body())
-        .map_err(|source| TemplateError::Config { source })?;
-    formatter.prepare_chat_compat(&typed.request, chat.body(), defaults)
+    let typed = super::chat::deserialize_compat_chat_request(chat.body()).map_err(|error| {
+        TemplateError::Renderer {
+            message: error.to_string(),
+        }
+    })?;
+    formatter.prepare_chat_compat(&typed, chat.body(), defaults)
 }
 
 pub(super) fn render_or_compat<E>(
