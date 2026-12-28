@@ -104,6 +104,7 @@ def gdn_fused(x, z, w, weights):
         is_rms_norm=True,
         activation="sigmoid",
         quant_heads=GDN_HEADS,
+        return_stats=False,
     )
     return linear(pair, weights)
 
