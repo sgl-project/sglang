@@ -389,9 +389,9 @@ class XPUAttentionBackend(AttentionBackend):
         self.num_attention_heads = (
             model_runner.model_config.hf_text_config.num_attention_heads
         )
-        self.tp_size = get_parallel().tp_size
-        assert self.num_attention_heads % self.tp_size == 0
-        self.num_local_heads = self.num_attention_heads // self.tp_size
+        attn_tp_size = get_parallel().attn_tp_size
+        assert self.num_attention_heads % attn_tp_size == 0
+        self.num_local_heads = self.num_attention_heads // attn_tp_size
         self.device = model_runner.device
         self.decode_cuda_graph_metadata = {}
         self.target_verify_metadata = {}
@@ -1172,7 +1172,9 @@ class XPUAttentionBackend(AttentionBackend):
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
         kwargs = {}
         if sinks is not None:
-            kwargs["sinks"] = sinks
+            # sgl_kernel reads the sink buffer as q's dtype, so a bf16 sink
+            # under fp16 q would be reinterpreted rather than converted.
+            kwargs["sinks"] = sinks.to(q.dtype)
         if slopes is not None:
             kwargs["alibi_slopes"] = slopes
 
@@ -2020,7 +2022,9 @@ class XPUAttentionBackend(AttentionBackend):
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
         kwargs = {}
         if sinks is not None:
-            kwargs["sinks"] = sinks
+            # sgl_kernel reads the sink buffer as q's dtype, so a bf16 sink
+            # under fp16 q would be reinterpreted rather than converted.
+            kwargs["sinks"] = sinks.to(q.dtype)
         if slopes is not None:
             kwargs["alibi_slopes"] = slopes
 
