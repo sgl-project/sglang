@@ -328,6 +328,10 @@ class UnifiedCacheLinker(ABC):
         """
         return 0
 
+    def deferred_slots(self, pool: PoolName) -> int:
+        """Evicted source slots withheld from the allocator by external readers."""
+        return 0
+
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
@@ -952,6 +956,13 @@ class UnifiedCacheLinkerWrapper:
             total_prefetch_tokens=self.cache_linker.total_prefetch_tokens,
             total_prefetch_busy_us=self.cache_linker.total_prefetch_busy_us,
             total_prefetch_reqs=self.cache_linker.total_prefetch_reqs,
+        )
+
+    def held_size(self, pool: PoolName) -> int:
+        """Device tokens or state slots held outside both the tree and the allocator."""
+        slot_size = 1 if pool == PoolName.MAMBA else self.cache.page_size
+        return self.prefetch_size(pool) + slot_size * self.cache_linker.deferred_slots(
+            pool
         )
 
     def prefetch_size(self, pool: PoolName) -> int:

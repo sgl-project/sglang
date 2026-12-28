@@ -6682,7 +6682,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def full_protected_size(self) -> int:
         return self.tree_core.full_protected_size() + (
-            self.linker.prefetch_size(PoolName.KV) if self.linker is not None else 0
+            self.linker.held_size(PoolName.KV) if self.linker is not None else 0
         )
 
     def window_evictable_size(self, sub_pool: str) -> int:
@@ -6712,14 +6712,14 @@ class UnifiedRadixCache(BasePrefixCache):
         except KeyError:
             return 0
         return self.tree_core.component_protected_size(component) + (
-            self.linker.prefetch_size(self.components[component].pool_name)
+            self.linker.held_size(self.components[component].pool_name)
             if self.linker is not None
             else 0
         )
 
     def mamba_protected_size(self) -> int:
         size = self.tree_core.mamba_protected_size() + (
-            self.linker.prefetch_size(PoolName.MAMBA) if self.linker is not None else 0
+            self.linker.held_size(PoolName.MAMBA) if self.linker is not None else 0
         )
         if self._mamba_host_only_checkpoint():
             # Parked slots (a finished request's checkpoint still copying to host)

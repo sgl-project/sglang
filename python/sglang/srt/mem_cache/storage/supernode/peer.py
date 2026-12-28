@@ -600,6 +600,10 @@ class PeerTier:
         # double-deducted during state-slot admission accounting.
         return self.guard.resident_pinned_slots_by_pool[pool]
 
+    def deferred_slots(self, pool: PoolName) -> int:
+        # Only the scheduler thread, which calls this, changes deferred_releases.
+        return sum(slot_pool == pool for slot_pool, _ in self.guard.deferred_releases)
+
     def _call(self, endpoint: str, action: str, **fields) -> dict:
         return rpc(
             endpoint,
