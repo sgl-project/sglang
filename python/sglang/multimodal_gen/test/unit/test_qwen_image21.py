@@ -779,7 +779,7 @@ def test_vae_tiling_platform_default_and_python_override(
     monkeypatch, gfx1151, override
 ):
     module = "sglang.multimodal_gen.configs.pipeline_configs.qwen_image21"
-    monkeypatch.setattr(f"{module}.current_platform.is_gfx1151", lambda: gfx1151)
+    monkeypatch.setattr(f"{module}.current_platform.is_gfx115", lambda: gfx1151)
     kwargs = {} if override is None else {"vae_tiling": override}
     config = QwenImage21PipelineConfig(**kwargs)
     assert config.vae_tiling is (gfx1151 if override is None else override)
@@ -796,7 +796,7 @@ def test_vae_tiling_cli_overrides_config_file_and_platform_default(
     monkeypatch, tmp_path, gfx1151, cli_value, file_value
 ):
     module = "sglang.multimodal_gen.configs.pipeline_configs.qwen_image21"
-    monkeypatch.setattr(f"{module}.current_platform.is_gfx1151", lambda: gfx1151)
+    monkeypatch.setattr(f"{module}.current_platform.is_gfx115", lambda: gfx1151)
     monkeypatch.setattr(
         registry,
         "get_model_info",
@@ -827,12 +827,12 @@ def test_vae_tiling_default_without_visible_rocm_device(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     module = "sglang.multimodal_gen.configs.pipeline_configs.qwen_image21"
     monkeypatch.setattr(f"{module}.current_platform", RocmPlatform)
-    RocmPlatform.is_gfx1151.cache_clear()
+    RocmPlatform.is_gfx115.cache_clear()
     try:
         assert not QwenImage21PipelineConfig().vae_tiling
         properties.assert_not_called()
     finally:
-        RocmPlatform.is_gfx1151.cache_clear()
+        RocmPlatform.is_gfx115.cache_clear()
 
 
 def test_default_image_output_format_preserves_rgba():
@@ -899,7 +899,7 @@ def test_native_vae_roundtrip_shapes_and_checkpoint_names(
         assert output.shape == (1, channels, 1, 32, 64)
         # Exercise the serving decoder on gfx1151 with an explicit tiling choice.
         monkeypatch.setattr(
-            "sglang.multimodal_gen.configs.pipeline_configs.qwen_image21.current_platform.is_gfx1151",
+            "sglang.multimodal_gen.configs.pipeline_configs.qwen_image21.current_platform.is_gfx115",
             lambda: True,
         )
         args = SimpleNamespace(

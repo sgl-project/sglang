@@ -6,6 +6,7 @@ from typing import Any
 from sglang.srt.arg_groups.model_override_base import _register_for, resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.device import is_gfx115_supported
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +18,7 @@ logger = logging.getLogger(__name__)
     "Lfm3OmniForConditionalGeneration",
 )
 def _lfm3_overrides(server_args: Any, hf_config: Any) -> dict:
-    """LFM3 attention defaults: FlashInfer on CUDA, aiter on HIP."""
+    """LFM3 attention defaults: FlashInfer on CUDA, aiter on CDNA HIP, Triton on gfx115x."""
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm is not None:
         raise ValueError("LFM3 does not support speculative decoding yet.")
@@ -26,7 +27,10 @@ def _lfm3_overrides(server_args: Any, hf_config: Any) -> dict:
     updates = {}
     backend = cfg.attention_backend
     if backend is None:
-        backend = "aiter" if get_platform().is_hip else "flashinfer"
+        if get_platform().is_hip:
+            backend = "triton" if is_gfx115_supported() else "aiter"
+        else:
+            backend = "flashinfer"
         updates["attention_backend"] = backend
         logger.info(f"Use {backend} as attention backend for LFM3")
 

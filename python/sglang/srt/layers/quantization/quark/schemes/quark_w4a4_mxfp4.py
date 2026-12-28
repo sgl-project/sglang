@@ -161,7 +161,16 @@ def _dequant_mxfp4_to_bf16(
     return w.to(torch.bfloat16)
 
 
+_has_aiter_mxfp4 = False
 if _is_hip:
+    try:
+        import aiter  # noqa: F401
+
+        _has_aiter_mxfp4 = True
+    except ImportError:
+        _has_aiter_mxfp4 = False
+
+if _has_aiter_mxfp4:
     from aiter import gemm_a4w4 as _gemm_a4w4_orig
     from aiter import per_1x32_f4_quant_hip as _per_1x32_f4_quant_hip_orig
     from aiter.ops.shuffle import shuffle_weight
@@ -394,6 +403,11 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
         self.input_quant_spec = input_quant_spec
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.dequantization_config = dequantization_config
+
+        if _is_hip and not _has_aiter_mxfp4:
+            raise NotImplementedError(
+                "Quark MXFP4 dense linear requires aiter on ROCm."
+            )
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():

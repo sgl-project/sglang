@@ -28,7 +28,10 @@ _is_hip = is_hip()
 
 
 if _is_hip:
-    from aiter.ops.shuffle import shuffle_weight
+    try:
+        from aiter.ops.shuffle import shuffle_weight
+    except ImportError:
+        shuffle_weight = None
 
     ON_GFX950 = "gfx950" in torch.cuda.get_device_properties("cuda").gcnArchName
 
@@ -360,6 +363,10 @@ class QuarkInt4Fp8MoEMethod(FusedMoEMethodBase):
         # TODO: and use_aiter_moe: add after triton kernel added
         # INT4-FP8 (INT4 MoE Weight, FP8 Compute)
         # Weight Permutation
+        if shuffle_weight is None:
+            raise NotImplementedError(
+                "Quark INT4-FP8 MoE requires aiter's shuffle_weight on ROCm."
+            )
         layer.w13_weight = torch.nn.Parameter(
             shuffle_weight(layer.w13_weight.data, (16, 16)),
             requires_grad=False,

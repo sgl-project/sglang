@@ -35,9 +35,9 @@ class QwenImage21PipelineConfig(ImagePipelineConfig):
     task_type: ModelTaskType = ModelTaskType.TI2I
     should_use_guidance: bool = False
     enable_autocast: bool = False
-    # Avoid high-resolution full-frame decode hangs on gfx1151 by default.
+    # Avoid high-resolution full-frame decode hangs on gfx115x by default.
     # Explicit CLI, config-file, and Python API values still take precedence.
-    vae_tiling: bool = field(default_factory=lambda: current_platform.is_gfx1151())
+    vae_tiling: bool = field(default_factory=lambda: current_platform.is_gfx115())
     vae_sp: bool = False
     vae_precision: str = "bf16"
     generator_device: str = "cpu"
@@ -49,9 +49,9 @@ class QwenImage21PipelineConfig(ImagePipelineConfig):
 
     def validate_server_args(self, server_args: Any) -> None:
         super().validate_server_args(server_args)
-        if not self.vae_tiling and current_platform.is_gfx1151():
+        if not self.vae_tiling and current_platform.is_gfx115():
             logger.warning(
-                "VAE tiling is disabled for Qwen-Image 2.1 on gfx1151. "
+                "VAE tiling is disabled for Qwen-Image 2.1 on gfx115x. "
                 "Full-frame decoding may hang at resolutions of 896px or higher; "
                 "use --vae-tiling true to enable tiling."
             )

@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.device import is_gfx115_supported
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,8 @@ def _llama4_overrides(server_args: Any, hf_config: Any) -> dict:
         elif get_platform().is_sm90:
             backend, platform = "fa3", "sm90"
         elif get_platform().is_hip:
-            backend, platform = "aiter", "hip"
+            backend = "triton" if is_gfx115_supported() else "aiter"
+            platform = "hip"
         elif cfg.device == "xpu":
             backend, platform = "intel_xpu", "xpu"
         else:

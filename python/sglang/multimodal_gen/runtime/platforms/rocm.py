@@ -69,6 +69,13 @@ class RocmPlatform(Platform):
 
     @classmethod
     @lru_cache(maxsize=1)
+    def is_gfx115(cls) -> bool:
+        return torch.cuda.is_available() and cls.get_gcn_arch_name().startswith(
+            "gfx115"
+        )
+
+    @classmethod
+    @lru_cache(maxsize=1)
     def get_device_total_memory(cls, device_id: int = 0) -> int:
         return torch.cuda.get_device_properties(device_id).total_memory
 
