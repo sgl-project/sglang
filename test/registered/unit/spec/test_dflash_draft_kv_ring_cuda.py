@@ -4,12 +4,14 @@ from types import SimpleNamespace
 import torch
 from test_dflash_draft_kv_ring import _ml4_config
 
-from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    KVCacheConfigurator,
+    MemoryPoolConfig,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
     SpecAuxHiddenStateConfig,
 )
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_server_args, get_spec
 from sglang.srt.speculative.dflash_draft_ring import build_draft_kv_ring
 from sglang.srt.speculative.dspark_components.dspark_config import (
