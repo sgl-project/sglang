@@ -439,6 +439,7 @@ class Mxfp4Config(QuantizationConfig):
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     # Keep optional backends off for tests that construct methods via __new__.
+    use_native_humming = False
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
     use_prims_ts: bool = False
@@ -453,6 +454,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self.prefix = prefix
         self.with_bias = False
+        self.use_native_humming = get_moe_runner_backend().is_humming()
         self.use_flashinfer = get_moe_runner_backend().is_flashinfer_mxfp4()
         self.use_marlin = get_moe_runner_backend().is_marlin()
         self.use_cutedsl = get_moe_runner_backend().is_flashinfer_cutedsl()
@@ -582,7 +584,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # pad the intermediate size to be a multiple of 2 * mxfp4_block
         # for to hold non-uniform sharded tensor as well as swizzling
         intermediate_size_per_partition_after_pad = intermediate_size_per_partition
-        if (self.use_marlin and not self.use_mega_moe) or (
+        if self.use_native_humming:
+            # Keep checkpoint dimensions through loading. The Humming repacker
+            # applies its own padding after both expert matrices are complete.
+            if self.use_mega_moe or with_bias:
+                raise ValueError(
+                    "Native MXFP4 Humming requires bias-free, non-MegaMoE experts"
+                )
+            if (
+                hidden_size % mxfp4_block
+                or intermediate_size_per_partition % mxfp4_block
+            ):
+                raise ValueError(
+                    "Native MXFP4 Humming requires whole scale groups per shard"
+                )
+        elif (self.use_marlin and not self.use_mega_moe) or (
             self.use_deepgemm_mxfp4_w4a16_valu
         ):
             intermediate_size_per_partition_after_pad = round_up(
@@ -876,6 +892,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer._mxfp4_backend = "hpc_ops_sm120"
 
     def process_weights_after_loading(self, layer):
+        if self.use_native_humming:
+            from sglang.srt.layers.quantization.humming_utils import (
+                prepare_humming_moe_layer,
+            )
+
+            prepare_humming_moe_layer(layer, {"quant_method": "mxfp4"})
+            layer._mxfp4_backend = "humming"
+            return
+
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
@@ -1949,6 +1974,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         elif (
             moe_runner_backend.is_triton()
             or moe_runner_backend.is_marlin()
+            or moe_runner_backend.is_humming()
             or moe_runner_backend.is_deep_gemm()
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
@@ -2190,6 +2216,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 sm120_mx=True,
             )
             return self.runner.run(dispatch_output, quant_info)
+
+        if self.use_native_humming:
+            from sglang.srt.layers.moe.moe_runner.humming import HummingMoeQuantInfo
+
+            return self.runner.run(dispatch_output, HummingMoeQuantInfo(layer=layer))
 
         if self.use_deep_gemm:
             # Covers every DeepGEMM flavor: NVIDIA's W4A8 and SAIL's W4A16 /
