@@ -158,9 +158,11 @@ async def get_weights_checksum(request: Request):
 
 
 @router.post("/release_memory_occupation")
-async def release_memory_occupation():
+async def release_memory_occupation(request: Request):
     """Release GPU memory occupation (sleep the engine)."""
-    return await _forward_weight_command(ReleaseMemoryOccupationReqInput())
+    if not await request.body():
+        return await _forward_weight_command(ReleaseMemoryOccupationReqInput())
+    return await _parse_and_forward(request, ReleaseMemoryOccupationReqInput)
 
 
 @router.post("/resume_memory_occupation")

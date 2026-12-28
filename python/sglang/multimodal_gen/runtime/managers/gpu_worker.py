@@ -512,6 +512,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def is_sleeping(self) -> bool:
         return self.memory_occupation.is_sleeping() if self.memory_occupation else False
 
+    def require_written_weights(self) -> None:
+        self._get_memory_occupation().require_written_weights()
+
     def _get_memory_occupation(self) -> MemoryOccupationController:
         if self.memory_occupation is None:
             self.memory_occupation = MemoryOccupationController(
@@ -2805,8 +2808,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             logger.error(f"Failed to stop profiler: {e}")
             return OutputBatch(error=str(e))
 
-    def release_memory_occupation(self) -> dict:
-        return self._get_memory_occupation().release_memory_occupation()
+    def release_memory_occupation(self, drop_weights: list[str] | None = None) -> dict:
+        return self._get_memory_occupation().release_memory_occupation(drop_weights)
 
     def resume_memory_occupation(self) -> dict:
         if self.memory_occupation is None:

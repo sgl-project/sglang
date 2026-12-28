@@ -50,7 +50,9 @@ class GetWeightsChecksumReqInput:
 class ReleaseMemoryOccupationReqInput:
     """Request to release (sleep) GPU memory occupation for the diffusion engine."""
 
-    pass
+    # Modules whose parameters are freed without a host copy; a full weight update
+    # must follow resume_memory_occupation.
+    drop_weights: list[str] | None = None
 
 
 @dataclass
