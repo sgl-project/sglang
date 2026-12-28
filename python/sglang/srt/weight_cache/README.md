@@ -87,7 +87,8 @@ Owner (raw load)                                  Reader (snapshot hit)
    - pack unique storages (preserving aliases,       - leaves skeleton & process state untouched
      offsets, dtypes, shapes, strides)            3. transport.fetch() -> uint8 storages
    - compute per-storage BLAKE3 digests           4. install(skeleton, manifest, storages, spec)
-   - emit msgpack Manifest (FORMAT_VERSION)          - rebuild tensor views & swap_tensors() when possible
+   - emit msgpack Manifest (FORMAT_VERSION)          - resolve moved objects and attach new modules
+                                                     - rebuild tensor views & swap_tensors() when possible
                                                      - update parameter/buffer registries
                                                      - allocate zeroed reader-owned process-local tensors
                                                      - replay attribute ops (set / fill / del)
@@ -204,12 +205,36 @@ written before use. Check those declarations and compare raw and installed
 inference outputs in CI. Transport checks own mapping permissions and
 provenance. A matching digest alone cannot prove zero-copy sharing.
 
+### Helpers created during weight loading
+
+MiniMax-M3 combines two projections after loading their weights. The resulting
+`_FusedQKVIndexProj` is both `fused_qkv_index_proj` and `_fused_qkv_index` on the
+attention layer. Its `_qm` is the original `qkv_proj.quant_method`, which loading
+then clears. A fresh reader has the method but no fused projection.
+
+The version 2 manifest records two changes so the reader can skip the fusion work.
+
+- `NewModule` identifies a helper by class, training mode and all its names.
+  The reader creates one empty module per entry and attaches every alias to it.
+  Only already imported, allowlisted classes qualify. These include the MiniMax-M3
+  projection and Muse-Spark's `FusedPostExpertNormWeightedSumTRTLLM`.
+  The reader initializes PyTorch's module bookkeeping without running the
+  helper's constructor. Normal replay restores its weights and attributes.
+- `["built", n]` refers to an original path and expected class in the `built`
+  table. The reader saves its own object at that path before applying changes,
+  so clearing the old field cannot lose the object. Export rejects a moved
+  object if its recorded state changed or an internal container would lose
+  its sharing.
+
+Preflight checks the planned names, parent links, registrations and object
+paths without attaching helpers to the reader. Cycles and conflicting children
+are checked across aliases, even when the names differ.
+
 ## Rebuildable NamedTuples & Shared Scratch Storage (Part D1 Extension)
 
-The load-diff format stays at version 1. Readers accept existing snapshots, and
-writers keep the original four-field `Local` array unless an entry shares
-storage with an earlier one. Older readers reject snapshots that use the fifth
-`same_as` field or the new `ntuple` tag.
+Version 2 retains the four-field `Local` array from version 1 unless an entry
+shares storage with an earlier one. Shared entries use a fifth field, `same_as`.
+Readers require the manifest version to match `FORMAT_VERSION`.
 
 The model walk rejects NamedTuples with an instance `__dict__`, even when
 loading retains the original tuple. Otherwise changes to attributes outside

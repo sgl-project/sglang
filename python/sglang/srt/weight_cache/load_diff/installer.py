@@ -11,7 +11,13 @@ from torch import nn
 
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
 
-from .checks import _check_storages, _check_structure, _dry_run
+from .checks import (
+    _built_objects,
+    _check_storages,
+    _check_structure,
+    _dry_run,
+    _prepare_modules,
+)
 from .format import (
     Manifest,
     ModuleLevel,
@@ -65,8 +71,8 @@ def install(
         _dry_run(skeleton, m, manifest.storages, storages)
         return skeleton
     device = _check_storages(m, manifest.storages, storages)
-    tensors, swapped = _install(skeleton, m, storages, device)
-    stats = _verify_install(skeleton, m, tensors, device)
+    tensors, swapped, built = _install(skeleton, m, storages, device)
+    stats = _verify_install(skeleton, m, tensors, device, built)
     stats.update(
         tensors=len(tensors), swapped=swapped, ops=len(m.ops), local=len(m.local)
     )
@@ -79,11 +85,7 @@ def _install(
     m: Manifest,
     given: Mapping[str, torch.Tensor],
     device: torch.device,
-) -> Tuple[List[torch.Tensor], int]:
-    """Install ``m`` in ``model``: the tensors (views of the storages), the
-    registries, the modules loading removed, then the places and operations.
-    Returns the tensors by tensor id, and how many kept the identity of the
-    tensor the reader built."""
+) -> tuple[list[torch.Tensor], int, list[Any]]:
     _check_structure(model, m.structure)
     modules = dict(model.named_modules(remove_duplicate=False))
     module_level = ModuleLevel()
@@ -91,6 +93,18 @@ def _install(
 
     def is_global(value: Any) -> bool:
         return is_module_level_object(value, module_level, module_ids)
+
+    # The original path may disappear when an attribute becomes a child module.
+    built = (
+        _built_objects(modules, m, is_global, _protected_ids(modules))
+        if m.built
+        else []
+    )
+    for parent, leaf, child in _prepare_modules(modules, m):
+        _dict_pop(vars_of(parent), leaf)
+        # Replacing a None slot in place would keep its old iteration position.
+        _dict_pop(parent._modules, leaf)
+        _dict_set(parent._modules, leaf, child)
 
     storages = [
         given[str(sid)]
@@ -109,8 +123,8 @@ def _install(
         if parent in modules:
             _dict_pop(modules[parent]._modules, leaf)
     protected = _protected_ids(modules)
-    _apply_changes(modules, m, tensors, device, is_global, protected)
-    return tensors, swapped
+    _apply_changes(modules, m, tensors, device, is_global, protected, built)
+    return tensors, swapped, built
 
 
 def _build_tensors(

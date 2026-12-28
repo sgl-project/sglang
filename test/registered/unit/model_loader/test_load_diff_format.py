@@ -329,6 +329,8 @@ def manifest(**overrides):
         "boundaries": [],
         "removed_modules": [],
         "local": [],
+        "new_modules": [],
+        "built": [],
     }
     m.update(overrides)
     return m
@@ -403,12 +405,12 @@ class TestValidateManifest(CustomTestCase):
 
 
 class TestManifestBytes(CustomTestCase):
-    def test_v1_local_wire_layout(self):
+    def test_local_wire_layout(self):
         root = ["uint8", [8], "cpu", [["a", [["a", "workspace"]]]]]
         alias = ["uint8", [8], "cpu", [["a", [["a", "offsets"]]]], 0]
         for local in ([root], [root, alias]):
             with self.subTest(local=local):
-                data = msgspec.msgpack.encode(manifest(version=1, local=local))
+                data = msgspec.msgpack.encode(manifest(local=local))
                 decoded = decode_manifest(data)
                 self.assertIsNone(decoded.local[0].same_as)
                 if len(local) == 2:

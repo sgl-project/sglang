@@ -15,11 +15,12 @@ installs it.
 - Every plain value that loading changed since construction is encoded as
   data. Decoding never imports and never runs arbitrary model or library
   constructors; it only looks up classes already present in ``sys.modules``
-  and restricts reconstruction to an explicit allowlist of NamedTuple
-  subclasses (``REBUILDABLE_CLASSES`` via ``tuple.__new__``). Besides data, an
-  encoding may name an object the reader already has: one of its modules, an
-  object at a path in its model, or a member of an enum its process has
-  already imported.
+  and only rebuilds allowlisted classes in ``REBUILDABLE_CLASSES``:
+  ``nn.Module`` subclasses via ``object.__new__`` and NamedTuples via
+  ``tuple.__new__``. Besides data, an encoding may name an object the reader
+  already has: one of its modules, an object at a path in its model (including
+  an unchanged construction-time object moved by loading), or a member of an
+  enum its process has already imported.
 
 ``walk_model`` decides where to look, the same way for owner and reader: the
 registered parameters and buffers of every module, then its plain attributes
@@ -47,6 +48,7 @@ import struct
 import sys
 import types
 from collections import OrderedDict, defaultdict
+from graphlib import CycleError, TopologicalSorter
 from typing import (
     Annotated,
     Any,
@@ -66,7 +68,7 @@ from torch import nn
 
 logger = logging.getLogger(__name__)
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 # nn.Module's own bookkeeping (_parameters, _buffers, _modules, hooks, ...):
 # never a module's plain attribute.
@@ -389,6 +391,49 @@ def _global_state(value: Any) -> tuple:
         return (kind, id(v), tuple(pairs) if ordered else frozenset(pairs))
 
     return state(value, 0)
+
+
+def object_state(value: Any) -> Optional[tuple]:
+    """What the object ``value`` holds itself: its ``__dict__``,
+    with data by value, builtin containers item by item (preserving internal
+    aliasing between containers), and anything else (tensors, modules,
+    functions, other objects) by identity. Equal before and after loading for
+    an object that loading left as it was built. None for one it cannot say
+    that of: too large or too deep, with ``__slots__``, or holding a value
+    that is none of these."""
+    budget = [_MAX_ITEMS]
+    seen_containers: set[int] = set()
+
+    def state(v: Any, depth: int) -> tuple:
+        budget[0] -= 1
+        if budget[0] < 0 or depth > MAX_DEPTH:
+            raise OverflowError
+        if is_data_leaf(v):
+            return ("v", leaf_key(v))
+        kind = type(v)
+        if issubclass(kind, functools.partial):  # what it calls, and with what
+            parts = (v.func, v.args, v.keywords)
+            return ("partial", tuple(state(x, depth + 1) for x in parts))
+        if issubclass(kind, (tuple, list, dict)):
+            # A same-valued replacement can create or break an external alias.
+            if id(v) in seen_containers:
+                return ("alias", id(v))
+            seen_containers.add(id(v))
+            factory = id(v.default_factory) if issubclass(kind, defaultdict) else 0
+            items = tuple((k, state(x, depth + 1)) for k, x in items_of(v))
+            return (kind, id(v), factory, items)
+        if issubclass(kind, (torch.Tensor, nn.Module) + _OPAQUE) or _has_dict(v):
+            return ("x", kind, id(v))
+        raise TypeError  # e.g. a bytearray: it may change in place, unseen
+
+    if any(
+        _TYPE_DICT.__get__(k).get("__slots__") for k in _TYPE_MRO.__get__(type(value))
+    ):
+        return None  # state outside its __dict__
+    try:
+        return type(value), tuple((k, state(x, 1)) for k, x in vars_of(value).items())
+    except (TypeError, OverflowError):
+        return None
 
 
 class Walk(msgspec.Struct):
@@ -792,12 +837,15 @@ def _lookup_enum(module_name: Any, qualname: Any) -> type:
     return obj
 
 
-# NamedTuple subclasses that loading may rebuild, as (module, qualname): a
-# reader makes one again from its tuple items via tuple.__new__, without
-# running a custom constructor. Each was read (holds no state outside its
-# tuple items) and its model measured against a load from the checkpoint.
+# Each class was audited for state outside its registries and __dict__
+# (modules) or tuple items (NamedTuples), and measured against a checkpoint load.
 REBUILDABLE_CLASSES = {
     ("sglang.srt.models.deepseek_v4_mhc", "HcSubLayer"),
+    ("sglang.srt.models.minimax_m3", "_FusedQKVIndexProj"),
+    (
+        "sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce",
+        "FusedPostExpertNormWeightedSumTRTLLM",
+    ),
 }
 
 
@@ -810,16 +858,25 @@ def _stateful_tuple(kind: type) -> bool:
     return is_named_tuple(kind) and _TYPE_DICT_OFFSET.__get__(kind) != 0
 
 
-def rebuildable_namedtuple(module_name: Any, qualname: Any) -> type:
-    """An allowlisted NamedTuple subclass that a module this process has
-    already imported defines. Raises KeyError."""
+def _rebuildable_class(module_name: Any, qualname: Any) -> Any:
     if (
         type(module_name) is not str
         or type(qualname) is not str
         or (module_name, qualname) not in REBUILDABLE_CLASSES
     ):
         raise KeyError(f"{module_name}:{qualname} is not a class a reader makes again")
-    cls = _lookup(module_name, qualname)
+    return _lookup(module_name, qualname)
+
+
+def rebuildable_module(module_name: Any, qualname: Any) -> type:
+    cls = _rebuildable_class(module_name, qualname)
+    if not (isinstance(cls, type) and issubclass(cls, nn.Module)):
+        raise KeyError(f"{module_name}:{qualname} is not an nn.Module class")
+    return cls
+
+
+def rebuildable_namedtuple(module_name: Any, qualname: Any) -> type:
+    cls = _rebuildable_class(module_name, qualname)
     fields = getattr(cls, "_fields", None)
     if not (
         isinstance(cls, type)
@@ -847,6 +904,9 @@ class EncodeContext(msgspec.Struct, kw_only=True):
     ``addresses``: sorted (start, end) byte ranges of the model's storages
     (exported or process-local); an int inside one is refused, as an address
     that means nothing elsewhere.
+    ``built_paths``: id(object) -> the path where the model held it when it
+    was built; ``moved`` collects those that loading moved to a place where
+    nothing else describes them: built path -> (number, new path).
     """
 
     tensor_ids: Dict[int, int] = {}
@@ -855,6 +915,8 @@ class EncodeContext(msgspec.Struct, kw_only=True):
     device: torch.device = torch.device("cpu")
     keep: Optional[Callable[[tuple, Any], bool]] = None
     addresses: Sequence[Tuple[int, int]] = ()
+    built_paths: Dict[int, tuple] = {}
+    moved: Dict[tuple, Tuple[int, tuple]] = {}
 
 
 def _in_ranges(value: int, ranges: Sequence[Tuple[int, int]]) -> bool:
@@ -978,6 +1040,9 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
                 return ["odict" if kind is OrderedDict else "dict", pairs]
             finally:
                 building.pop()
+        built = ctx.built_paths.get(id(v))
+        if built is not None:  # the object built there, which loading moved here
+            return ["built", ctx.moved.setdefault(built, (len(ctx.moved), here))[0]]
         raise Unencodable(f"a {kind.__module__}.{kind.__qualname__}")
 
     return enc(value, path)
@@ -1025,11 +1090,13 @@ def encode_path(path: tuple, ctx: Optional[EncodeContext] = None) -> list:
 
 class DecodeContext(msgspec.Struct):
     """What a reader's decoder refers to: its modules by every name, the
-    tensors it installed by number, and its model's device."""
+    tensors it installed by number, its model's device, and the objects its
+    model was built with at the manifest's ``built`` paths."""
 
     modules: Dict[str, nn.Module] = {}
     tensors: Sequence[torch.Tensor] = ()
     device: torch.device = torch.device("cpu")
+    built: Sequence[Any] = ()
 
 
 def decode_path(encoded: list) -> tuple:
@@ -1083,6 +1150,8 @@ def decode_value(encoded: Any, path: tuple, ctx: DecodeContext) -> Any:
             if target in made:
                 return made[target]
             return resolve_path(ctx.modules, target)
+        if tag == "built":
+            return ctx.built[args[0]]
         if tag == "ntuple":
             cls = rebuildable_namedtuple(args[0], args[1])
             items = [dec(item, here + (("i", i),)) for i, item in enumerate(args[2])]
@@ -1192,13 +1261,29 @@ class Structure(
     registrations: Count
 
 
+class NewModule(
+    msgspec.Struct, array_like=True, frozen=True, forbid_unknown_fields=True
+):
+    """A module that loading added: every name the model holds it by (the
+    first one first) and its class. A reader makes it empty, without running
+    its constructor; its parameters, buffers and attributes are installed
+    like any other module's."""
+
+    names: List[str]
+    module: str
+    qualname: str
+    training: bool
+
+
 class Manifest(msgspec.Struct, kw_only=True):
     """What a reader installs. ``ops`` are what loading changed, in the
     owner's walk order: ["set", path, value], ["fill", path, value] or
     ["del", path], with paths from encode_path and values from encode_value.
     ``boundaries`` are the paths of the module-level objects the walk did not
     enter; ``removed_modules`` the modules loading removed; ``local`` the
-    process-local tensors."""
+    process-local tensors; ``new_modules`` the allowlisted modules loading
+    added; ``built`` the original paths and qualified types of objects
+    that ``["built", n]`` values refer to (moved by loading)."""
 
     version: int
     structure: Structure
@@ -1210,6 +1295,8 @@ class Manifest(msgspec.Struct, kw_only=True):
     boundaries: List[list]
     removed_modules: List[str]
     local: List[Local]
+    new_modules: List[NewModule] = []
+    built: list[tuple[list, str]] = []
 
 
 def encode_manifest(manifest: Manifest) -> bytes:
@@ -1306,15 +1393,49 @@ def validate_manifest(m: Manifest) -> None:
     for tid, view in enumerate(m.tensors):
         if (repr(view.home), tid) not in owned:
             problems.append(f"tensors[{tid}]: its home is not its place")
+    n_built = len(m.built)
     op_paths: Set[str] = set()
     for i, op in enumerate(m.ops):
-        if not _valid_op(op, n, op_paths):
+        if not _valid_op(op, n, op_paths, n_built):
             problems.append(f"ops[{i}]")
     for i, path in enumerate(m.boundaries):
         if not _valid_path(path):
             problems.append(f"boundaries[{i}]")
+    for i, (path, _) in enumerate(m.built):
+        if not _valid_path(path):
+            problems.append(f"built[{i}]")
+    problems.extend(_module_name_problems(m.new_modules))
     if problems:
         raise SnapshotError("invalid load-diff manifest", problems[:20])
+
+
+def _module_name_problems(added: Sequence[NewModule]) -> list[str]:
+    if not added:
+        return []
+    owners = {}
+    for i, new in enumerate(added):
+        if not new.names:
+            return [f"new_modules[{i}]: missing name"]
+        for name in new.names:
+            if any(not seg or seg in MODULE_FIELDS for seg in name.split(".")):
+                return [f"new_modules[{i}]: invalid name {name!r}"]
+            if name in owners:
+                return [f"new_modules[{i}]: duplicate name {name!r}"]
+            owners[name] = i
+
+    # Different paths can name one module. Check cycles on identities, not paths.
+    graph = TopologicalSorter()
+    for name, child in owners.items():
+        parent = owners.get(name.rpartition(".")[0])
+        if child == parent:
+            return [f"new_modules[{child}]: cyclic alias {name!r}"]
+        if parent is not None:
+            graph.add(child, parent)
+    try:
+        graph.prepare()
+    except CycleError:
+        return ["cyclic added module graph"]
+    return []
 
 
 def _is_int(value: Any) -> bool:
@@ -1337,7 +1458,7 @@ def _valid_view(view: TensorEntry, storages: List[StorageEntry]) -> bool:
     return needed <= storages[view.sid].nbytes
 
 
-def _valid_op(op: list, n_tensors: int, seen: Set[str]) -> bool:
+def _valid_op(op: list, n_tensors: int, seen: Set[str], n_built: int = 0) -> bool:
     """["set" | "fill", path, value] or ["del", path], each path once."""
     if not (len(op) >= 2 and op[0] in ("set", "fill", "del") and _valid_path(op[1])):
         return False
@@ -1347,7 +1468,7 @@ def _valid_op(op: list, n_tensors: int, seen: Set[str]) -> bool:
     seen.add(path)
     if op[0] == "del":
         return len(op) == 2
-    return len(op) == 3 and _valid_encoding(op[2], n_tensors, 0)
+    return len(op) == 3 and _valid_encoding(op[2], n_tensors, 0, n_built)
 
 
 def _valid_path(path: Any, depth: int = 0) -> bool:
@@ -1356,12 +1477,12 @@ def _valid_path(path: Any, depth: int = 0) -> bool:
     steps = path[1]
     if type(steps) is not list or len(steps) > MAX_DEPTH + 2 or depth > MAX_DEPTH:
         return False
-    for step in steps:
+    for i, step in enumerate(steps):
         if not (type(step) is list and len(step) == 2):
             return False
         kind, key = step
         if kind in ("p", "a"):
-            ok = type(key) is str
+            ok = type(key) is str and (kind != "p" or i == 0)
         elif kind == "i":
             ok = _is_int(key)
         elif kind == "k":
@@ -1386,11 +1507,11 @@ def _valid_key(e: Any, depth: int) -> bool:
 _TAGS = {
     "keep": 0, "dtype": 1, "device": 1, "size": 1, "enum": 3, "set": 1,
     "fset": 1, "tensor": 1, "module": 1, "ref": 1, "tuple": 1, "list": 1,
-    "dict": 1, "odict": 1, "ddict": 2, "ntuple": 3,
+    "dict": 1, "odict": 1, "ddict": 2, "built": 1, "ntuple": 3,
 }  # fmt: skip
 
 
-def _valid_encoding(e: Any, n_tensors: int, depth: int) -> bool:
+def _valid_encoding(e: Any, n_tensors: int, depth: int, n_built: int = 0) -> bool:
     if depth > MAX_DEPTH:
         return False
     kind = type(e)
@@ -1421,16 +1542,18 @@ def _valid_encoding(e: Any, n_tensors: int, depth: int) -> bool:
         return type(args[0]) is str
     if tag == "ref":
         return _valid_path(args[0], depth + 1)
+    if tag == "built":
+        return _is_int(args[0]) and args[0] < n_built
     if tag == "ntuple":
         return (
             type(args[0]) is str
             and type(args[1]) is str
             and type(args[2]) is list
-            and all(_valid_encoding(v, n_tensors, depth + 1) for v in args[2])
+            and all(_valid_encoding(v, n_tensors, depth + 1, n_built) for v in args[2])
         )
     if tag in ("tuple", "list"):
         return type(args[0]) is list and all(
-            _valid_encoding(v, n_tensors, depth + 1) for v in args[0]
+            _valid_encoding(v, n_tensors, depth + 1, n_built) for v in args[0]
         )
     if tag == "ddict" and not (
         args[0] is None or (type(args[0]) is str and args[0] in FACTORIES)
@@ -1441,6 +1564,6 @@ def _valid_encoding(e: Any, n_tensors: int, depth: int) -> bool:
         type(p) is list
         and len(p) == 2
         and _valid_key(p[0], depth + 1)
-        and _valid_encoding(p[1], n_tensors, depth + 1)
+        and _valid_encoding(p[1], n_tensors, depth + 1, n_built)
         for p in pairs
     )

@@ -7,6 +7,7 @@ import sys
 import types
 import unittest
 from collections import OrderedDict, defaultdict
+from functools import partial
 from typing import Any, NamedTuple, Optional
 from unittest import mock
 
@@ -20,6 +21,8 @@ from sglang.srt.weight_cache.load_diff.format import (
     REBUILDABLE_CLASSES,
     Local,
     Manifest,
+    NewModule,
+    Registry,
     SnapshotError,
     decode_manifest,
     encode_manifest,
@@ -179,8 +182,7 @@ def _check_manifest(storages, manifest):
 def installed_tensors(model, out):
     """Install without the self-test, for a test that changes the model
     before running it: the tensors by tensor id."""
-    tensors, _ = load_diff._install(model, out.manifest, copies_of(out.storages), CPU)
-    return tensors
+    return load_diff._install(model, out.manifest, copies_of(out.storages), CPU)[0]
 
 
 def snapshot(storages, payload):
@@ -1502,6 +1504,344 @@ class TestRebuildableNamedTuple(CustomTestCase):
                 )
             ),
         )
+
+
+class _AmMethod:
+    """Like a quant method: built with its layer, moved unchanged into a fused module."""
+
+    def __init__(self):
+        self.kernel = nn.functional.linear
+        self.use_mxfp8 = False
+
+
+class _AmFused(nn.Module):
+    """Like MiniMax-M3's fused projection."""
+
+    made = 0
+
+    def __init__(self, method, weight, widths):
+        super().__init__()
+        type(self).made += 1
+        self._qm = method
+        self.weight = nn.Parameter(weight, requires_grad=False)
+        self.weight.format_ue8m0 = True
+        self.widths = widths
+
+    def forward(self, x):
+        return self._qm.kernel(x, self.weight)
+
+
+class _AmOp(nn.Module):
+    """Like Muse-Spark's finalize op."""
+
+    def __init__(self, topk, eps):
+        super().__init__()
+        self.topk, self.eps = topk, eps
+        self._forward_method = None
+
+
+class _AmUnlisted(nn.Module):
+    pass
+
+
+class _AmLayer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.q = nn.Linear(4, 2, bias=False)
+        self.idx = nn.Linear(4, 3, bias=False)
+        self.q.quant_method, self.idx.quant_method = _AmMethod(), _AmMethod()
+        self.add_module("fused", None)
+        self._fused = None
+        self._op = None
+        self.norm = nn.LayerNorm(4)
+
+    def forward(self, x):
+        return self._fused(self.norm(x)).sum() * self._op.topk
+
+
+class _AmToy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([_AmLayer(), _AmLayer()])
+
+    def forward(self, x):
+        return sum(layer(x) for layer in self.layers)
+
+
+class TestAddedModulesAndMovedObjects(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        added = {
+            (__name__, c.__qualname__) for c in (_AmFused, _AmOp)
+        } - REBUILDABLE_CLASSES
+        REBUILDABLE_CLASSES.update(added)
+        cls.addClassCleanup(REBUILDABLE_CLASSES.difference_update, added)
+
+    @staticmethod
+    def _export(change=None, prepare=None):
+        owner = _AmToy()
+        if prepare is not None:
+            prepare(owner.layers[0])
+        constructed = load_diff.record_construction(owner)
+        torch.manual_seed(0)
+        for layer in owner.layers:
+            with torch.no_grad():
+                layer.q.weight.copy_(torch.randn(2, 4))
+                layer.idx.weight.copy_(torch.randn(3, 4))
+            weight = torch.cat(
+                [layer.q.weight.data, layer.idx.weight.data]
+            ).contiguous()
+            fused = _AmFused(layer.q.quant_method, weight, [2, 3])
+            del layer.fused
+            layer.add_module("fused", fused)
+            layer._fused = fused
+            for linear in (layer.q, layer.idx):
+                linear.quant_method = None
+                linear.weight.data = torch.empty(0)
+            layer._op = _AmOp(topk=2, eps=1e-6).eval()
+        if change is not None:
+            change(owner.layers[0])
+        return owner, export_of(owner, constructed)
+
+    @staticmethod
+    def _skeleton():
+        with torch.device("meta"):
+            return _AmToy()
+
+    def _owner_refused(self, change, prepare=None):
+        with self.assertRaises(SnapshotError) as caught:
+            self._export(change, prepare)
+        return "\n".join(caught.exception.problems)
+
+    def _reader_refused(self, m, storages, reason):
+        snap = snapshot(storages, encode_manifest(m))
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run, reason=reason):
+                skel = self._skeleton()
+                with self.assertRaisesRegex(SnapshotError, reason):
+                    if dry_run:
+                        load_diff.check_install(skeleton=skel, manifest=snap, spec=SPEC)
+                    else:
+                        install(skel, m, storages)
+                self.assertIsNone(skel.layers[0]._fused)
+                self.assertTrue(all(p.is_meta for p in skel.parameters()))
+
+    def test_dry_run_and_round_trip_without_running_constructors(self):
+        owner, out = self._export()
+        self.assertEqual(
+            [(new.names, new.qualname) for new in out.manifest.new_modules[:2]],
+            [
+                (["layers.0.fused", "layers.0._fused"], "_AmFused"),
+                (["layers.0._op"], "_AmOp"),
+            ],
+        )
+        self.assertEqual(
+            [path for path, _ in out.manifest.built],
+            [[f"layers.{i}.q", [["a", "quant_method"]]] for i in range(2)],
+        )
+
+        skel = self._skeleton()
+        methods = [layer.q.quant_method for layer in skel.layers]
+        made = _AmFused.made
+        load_diff.check_install(
+            skeleton=skel,
+            manifest=snapshot(out.storages, encode_manifest(out.manifest)),
+            spec=SPEC,
+        )
+        self.assertEqual(_AmFused.made, made)
+        self.assertEqual(
+            [name for name, _ in skel.layers[0].named_children()], ["q", "idx", "norm"]
+        )
+        self.assertIsNone(skel.layers[0]._fused)
+        self.assertIsNotNone(skel.layers[0].q.quant_method)
+        self.assertTrue(all(p.is_meta for p in skel.parameters()))
+
+        install(skel, out.manifest, out.storages)
+        self.assertEqual(_AmFused.made, made)
+        x = torch.randn(5, 4)
+        self.assertTrue(torch.equal(skel(x), owner(x)))
+        for layer, method in zip(skel.layers, methods):
+            self.assertEqual(list(layer._modules), list(owner.layers[0]._modules))
+            self.assertIs(type(layer.fused), _AmFused)
+            self.assertIs(layer._fused, layer.fused)
+            self.assertNotIn("_fused", vars(layer))
+            self.assertNotIn("_op", vars(layer))
+            self.assertIs(layer.fused._qm, method)
+            self.assertIsNone(layer.q.quant_method)
+            self.assertEqual(layer.q.weight.numel(), 0)
+            self.assertIs(layer.fused.weight.format_ue8m0, True)
+            self.assertEqual(layer.fused.widths, [2, 3])
+            self.assertIs(layer.fused.training, True)
+            self.assertIs(layer._op.training, False)
+            self.assertEqual(
+                (type(layer._op), layer._op.topk, layer._op.eps), (_AmOp, 2, 1e-6)
+            )
+
+    def test_owner_refuses_unsupported_module_edits(self):
+        cases = {
+            "a Linear module that loading added": lambda layer: setattr(
+                layer, "extra", nn.Linear(2, 2)
+            ),
+            "a _AmUnlisted module that loading added": lambda layer: setattr(
+                layer, "extra", _AmUnlisted()
+            ),
+            "a LayerNorm module that loading replaced": lambda layer: setattr(
+                layer, "norm", nn.LayerNorm(4)
+            ),
+            "put under another name": lambda layer: setattr(layer, "alias", layer.norm),
+            "reordered hooks": lambda layer: layer.fused.register_forward_hook(
+                lambda *args: None
+            ),
+            "added modules among its children": lambda layer: layer.add_module(
+                "again", layer.fused
+            ),
+            "empty child slot": lambda layer: layer.fused.register_module("post", None),
+        }
+        for reason, change in cases.items():
+            with self.subTest(reason=reason):
+                self.assertIn(reason, self._owner_refused(change))
+        self.assertIn(
+            "put under another name",
+            self._owner_refused(
+                lambda layer: setattr(layer, "later", layer.pending.pop()),
+                lambda layer: setattr(layer, "pending", [_AmOp(topk=1, eps=0.0)]),
+            ),
+        )
+
+    def test_owner_refuses_changed_moved_objects(self):
+        class OtherMethod(_AmMethod):
+            pass
+
+        def prepare(layer):
+            method = layer.q.quant_method
+            method.scale = partial(torch.mul, other=2)
+            method.cache = defaultdict(int)
+            method.config = SETTINGS
+            method.sizes, method.other, layer.sizes = [2], [2], [2]
+
+        cases = {
+            "flag": lambda layer: setattr(layer.fused._qm, "use_mxfp8", True),
+            "partial": lambda layer: layer.fused._qm.scale.keywords.update(other=5),
+            "factory": lambda layer: setattr(
+                layer.fused._qm.cache, "default_factory", list
+            ),
+            "external alias": lambda layer: setattr(
+                layer.fused._qm, "sizes", layer.sizes
+            ),
+            "internal alias": lambda layer: setattr(
+                layer.fused._qm, "other", layer.fused._qm.sizes
+            ),
+            "class": lambda layer: setattr(layer.fused._qm, "__class__", OtherMethod),
+            "global": lambda layer: setattr(layer.fused._qm.config, "scale", 2),
+        }
+        for name, change in cases.items():
+            with self.subTest(name=name), mock.patch.object(SETTINGS, "scale", 1):
+                self.assertIn("changed it", self._owner_refused(change, prepare))
+        self.assertIn(
+            "layers.0.sizes: loading put here what the moved object",
+            self._owner_refused(
+                lambda layer: setattr(layer, "sizes", layer.fused._qm.sizes), prepare
+            ),
+        )
+
+    def test_alias_follows_replaced_target(self):
+        """An alias can keep the same target path while its target changes."""
+
+        def model():
+            layer = nn.Linear(2, 2)
+            layer.a, layer.b = _AmMethod(), _AmMethod()
+            layer.alias = layer.a
+            return layer
+
+        owner = model()
+        built = load_diff.record_construction(owner)
+        owner.a = owner.alias = owner.b
+        owner.b = None
+        out = export_of(owner, built)
+        with torch.device("meta"):
+            skel = model()
+        original_b = skel.b
+        install(skel, out.manifest, out.storages)
+        self.assertIs(skel.a, original_b)
+        self.assertIs(skel.alias, skel.a)
+
+    def test_reject_invalid_module_graphs_before_attachment(self):
+        _, out = self._export()
+
+        def new(*names):
+            return NewModule(list(names), __name__, "_AmOp", True)
+
+        cases = {
+            "collides with existing module": [new("layers.0")],
+            "duplicate name": [new("a"), new("a")],
+            "missing parent": [new("missing.child")],
+            "cyclic alias": [new("a", "a.loop")],
+            "cyclic added module graph": [new("a", "b.child"), new("b", "a.child")],
+            "conflicting children": [new("layers.0.fused.x"), new("layers.0._fused.x")],
+            "conflicts with registration": [new("layers.0._fused.weight")],
+            "new_modules": [new("layers.0._parameters")],
+            "is not a class a reader makes again": [
+                NewModule(["added"], "torch.nn.modules.linear", "Linear", True)
+            ],
+        }
+        for reason, children in cases.items():
+            m = copy.deepcopy(out.manifest)
+            m.new_modules.extend(children)
+            self._reader_refused(m, out.storages, reason)
+
+        REBUILDABLE_CLASSES.add((__name__, "Missing"))
+        try:
+            m = copy.deepcopy(out.manifest)
+            m.new_modules.append(NewModule(["added"], __name__, "Missing", True))
+            self._reader_refused(m, out.storages, "Missing does not exist here")
+        finally:
+            REBUILDABLE_CLASSES.discard((__name__, "Missing"))
+
+    def test_preflight_blocks_writing_an_added_parameter_through_an_alias(self):
+        _, out = self._export()
+        out.manifest.ops.append(["set", ["layers.0._fused", [["a", "weight"]]], 0])
+        with self.assertRaisesRegex(SnapshotError, "not a place to write"):
+            load_diff.check_install(
+                skeleton=self._skeleton(),
+                manifest=snapshot(out.storages, encode_manifest(out.manifest)),
+                spec=SPEC,
+            )
+
+    def test_reject_invalid_built_references_before_attachment(self):
+        _, out = self._export()
+        path, cls = out.manifest.built[0]
+        for reason, source in (
+            ("layers.0.q.missing", (["layers.0.q", [["a", "missing"]]], cls)),
+            ("not a construction-time object", (["layers.0", [["a", "_op"]]], cls)),
+            ("not a construction-time object", (path, "other.Class")),
+            ("built", (["layers.0.q", [["a", "quant_method"], ["p", "x"]]], cls)),
+        ):
+            m = copy.deepcopy(out.manifest)
+            m.built[0] = source
+            self._reader_refused(m, out.storages, reason)
+        m = copy.deepcopy(out.manifest)
+        m.ops.append(["set", ["", [["a", "x"]]], ["built", len(m.built)]])
+        self._reader_refused(m, out.storages, "ops")
+
+    def test_alias_can_reference_a_later_parent(self):
+        _, out = self._export()
+        m = out.manifest
+        m.new_modules.extend(
+            [
+                NewModule(["a", "b.shared"], __name__, "_AmOp", True),
+                NewModule(["b"], __name__, "_AmOp", True),
+            ]
+        )
+        m.registered.extend([Registry("a", []), Registry("b", [])])
+        skel = self._skeleton()
+        load_diff.check_install(
+            skeleton=skel,
+            manifest=snapshot(out.storages, encode_manifest(m)),
+            spec=SPEC,
+        )
+        install(skel, m, out.storages)
+        self.assertIs(skel.a, skel.b.shared)
 
 
 if __name__ == "__main__":

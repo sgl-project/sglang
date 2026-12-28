@@ -142,7 +142,7 @@ def _writable(
     in_place: bool = False,
     protected: Optional[Set[int]] = None,
     dry_run: bool = False,
-    kept_regs: Optional[Set[Tuple[str, str]]] = None,
+    reserved: Optional[set[tuple[int, str]]] = None,
     removed_mods: Optional[Set[str]] = None,
 ) -> None:
     """Refuse an operation that would write a module's own bookkeeping, a
@@ -165,10 +165,10 @@ def _writable(
             in_reg = key in holder._parameters or key in holder._buffers
             in_mod = key in holder._modules
             if dry_run and n == 0:
-                # A registration removed by m.registered or child removed by
-                # m.removed_modules will be cleared before ops replay.
-                if in_reg and kept_regs is not None and (path[0], key) not in kept_regs:
-                    in_reg = False
+                # Check the final registrations and added children by parent
+                # identity so a second name for the module cannot bypass them.
+                if reserved is not None:
+                    in_reg = (id(holder), key) in reserved
                 child_full = f"{path[0]}.{key}" if path[0] else key
                 if in_mod and removed_mods is not None and child_full in removed_mods:
                     in_mod = False

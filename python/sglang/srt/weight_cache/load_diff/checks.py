@@ -16,12 +16,15 @@ from .format import (
     ModuleLevel,
     SnapshotError,
     Structure,
+    _has_dict,
     decode_path,
     is_data_leaf,
     is_module_level_object,
     path_str,
+    rebuildable_module,
     resolve_path,
     structure_digest,
+    vars_of,
 )
 from .guards import (
     _check_ntuples,
@@ -31,6 +34,7 @@ from .guards import (
     _valid_ref_path,
     _writable,
 )
+from .replay import _at
 
 
 def _dry_run(
@@ -61,20 +65,6 @@ def _dry_run(
         raise SnapshotError("the storages are not the manifest's", problems)
     _check_structure(model, m.structure)
     modules = dict(model.named_modules(remove_duplicate=False))
-    paths = itertools.chain(
-        (e.home for e in m.tensors),
-        (place.path for place in m.places),
-        (op[1] for op in m.ops),
-        (path for e in m.local for path in e.places),
-    )
-    names = {registry.module for registry in m.registered}
-    names.update(decode_path(path)[0] for path in paths)
-    missing = sorted(name for name in names if name not in modules)
-    if missing:
-        raise SnapshotError(
-            "cannot install",
-            [f"{name or '<model>'}: no such module here" for name in missing[:20]],
-        )
     module_ids = {id(mod) for mod in modules.values()}
     module_level: Optional[ModuleLevel] = None
 
@@ -98,14 +88,116 @@ def _dry_run(
         return is_module_level_object(value, module_level, module_ids)
 
     protected = _protected_ids(modules)
-    unreachable = _unreachable(modules, m, is_global, protected)
+    _built_objects(modules, m, is_global, protected)
+    bindings = _prepare_modules(modules, m)
+    paths = itertools.chain(
+        (e.home for e in m.tensors),
+        (place.path for place in m.places),
+        (op[1] for op in m.ops),
+        (path for e in m.local for path in e.places),
+    )
+    names = {registry.module for registry in m.registered}
+    names.update(decode_path(path)[0] for path in paths)
+    missing = sorted(names - modules.keys())
+    if missing:
+        raise SnapshotError(
+            "cannot install",
+            [f"{name or '<model>'}: no such module here" for name in missing[:20]],
+        )
+    unreachable = _unreachable(modules, m, bindings, is_global, protected)
     if unreachable:
         raise SnapshotError("cannot install", unreachable[:20])
+
+
+def _prepare_modules(
+    modules: dict[str, nn.Module], m: Manifest
+) -> list[tuple[nn.Module, str, nn.Module]]:
+    """Populate the local name map without attaching anything to the skeleton."""
+    if not m.new_modules:
+        return []
+    added = {}
+    for new in m.new_modules:
+        with _at((new.names[0],)):
+            cls = rebuildable_module(new.module, new.qualname)
+            child = object.__new__(cls)
+            nn.Module.__init__(child)
+            vars_of(child)["training"] = new.training
+        for name in new.names:
+            if name in modules:
+                raise SnapshotError(
+                    "cannot install",
+                    [f"{name}: added module collides with existing module"],
+                )
+            added[name] = child
+    # Resolve forward references and aliases before attaching any children.
+    modules.update(added)
+    removed = set(m.removed_modules)
+    slots = {}
+    bindings = []
+    for name, child in added.items():
+        parent_name, _, leaf = name.rpartition(".")
+        parent = modules.get(parent_name)
+        if parent is None or parent_name in removed or name in removed:
+            raise SnapshotError(
+                "cannot install", [f"{name}: missing parent or removed module"]
+            )
+        slot = id(parent), leaf
+        if slot in slots:
+            if slots[slot] is not child:
+                raise SnapshotError(
+                    "cannot install",
+                    [f"{name}: conflicting children of aliased parent"],
+                )
+            continue
+        slots[slot] = child
+        bindings.append((parent, leaf, child))
+    for registry in m.registered:
+        parent = modules.get(registry.module)
+        for entry in registry.entries:
+            if (id(parent), entry.name) in slots:
+                raise SnapshotError(
+                    "cannot install",
+                    [
+                        f"{registry.module}.{entry.name}: added module conflicts with registration"
+                    ],
+                )
+    return bindings
+
+
+def _built_objects(
+    modules: dict[str, nn.Module],
+    m: Manifest,
+    is_global: Callable[[Any], bool],
+    protected: set[int],
+) -> list[Any]:
+    if not m.built:
+        return []
+    boundaries = {decode_path(path) for path in m.boundaries}
+    out = []
+    for encoded, expected_type in m.built:
+        path = decode_path(encoded)
+        _valid_ref_path(modules, path, boundaries, is_global, protected)
+        with _at(path):
+            obj = resolve_path(modules, path)
+        if (
+            f"{type(obj).__module__}.{type(obj).__qualname__}" != expected_type
+            or issubclass(type(obj), (torch.Tensor, nn.Module))
+            or not _has_dict(obj)
+        ):
+            raise SnapshotError(
+                "cannot install",
+                [
+                    f"{path_str(path)}: not a construction-time object of type {expected_type}"
+                ],
+            )
+        out.append(obj)
+    return out
 
 
 def _unreachable(
     modules: Dict[str, nn.Module],
     m: Manifest,
+    bindings: list[tuple[nn.Module, str, nn.Module]],
     is_global: Optional[Callable[[Any], bool]] = None,
     protected: Optional[Set[int]] = None,
 ) -> List[str]:
@@ -114,11 +206,12 @@ def _unreachable(
     boundaries / globals), every ``["ref", path]`` & ``["module", name]``, and
     every allowlisted ``["ntuple", mod, qual, items]`` class and field count."""
     boundaries = {decode_path(path) for path in m.boundaries}
-    kept_regs = {
-        (registry.module, entry.name)
+    reserved = {
+        (id(modules[registry.module]), entry.name)
         for registry in m.registered
         for entry in registry.entries
     }
+    reserved.update((id(parent), leaf) for parent, leaf, _ in bindings)
     removed_mods = set(m.removed_modules)
     made = {
         (registry.module, ("p", entry.name))
@@ -147,7 +240,7 @@ def _unreachable(
                 in_place=in_place,
                 protected=protected,
                 dry_run=True,
-                kept_regs=kept_regs,
+                reserved=reserved,
                 removed_mods=removed_mods,
             )
         except SnapshotError as e:
