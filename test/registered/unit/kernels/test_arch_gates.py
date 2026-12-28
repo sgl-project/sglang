@@ -15,6 +15,8 @@ from sglang.kernels.ops.attention import (
     inkling2_decode_attention_sm90,
     inkling2_rel_verify_mxfp8_sm120,
 )
+from sglang.kernels.ops.diffusion.gemm import magi2_moe_triton
+from sglang.kernels.ops.diffusion.modulate import indexed_modulation_triton
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -43,7 +45,9 @@ _ARCHS = {
     "sm121": (_cuda_arch(12, 1), (12, 1)),
     "sm122": (_cuda_arch(12, 2), (12, 2)),
     "sm130": (_cuda_arch(13, 0), (13, 0)),
+    "gfx942": (_hip_arch("gfx942"), (9, 4)),
     "gfx950": (_hip_arch("gfx950"), (9, 5)),
+    "gfx1030": (_hip_arch("gfx1030"), (10, 3)),
     "cpu": (DeviceArch(), None),
 }
 
@@ -176,6 +180,117 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
     if not expected:
         with pytest.raises(RuntimeError, match="SM120 or SM121"):
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
+
+
+@pytest.mark.parametrize(
+    "arch,hip,has_gluon,expected",
+    [
+        ("sm90", None, True, True),
+        ("sm90", None, False, False),
+        ("sm100", None, False, True),
+        ("sm120", None, True, False),
+        ("gfx942", "6.3.0", True, False),
+        ("gfx950", "6.3.0", True, False),
+        ("gfx1030", "6.3.0", False, False),
+        ("cpu", None, True, False),
+    ],
+)
+def test_magi2_moe_ranked_supported_rejects_hip(
+    fake_arch, monkeypatch, arch, hip, has_gluon, expected
+):
+    fake_arch(arch)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(
+        torch.version, "cuda", "12.4" if (hip is None and arch != "cpu") else None
+    )
+    monkeypatch.setattr(magi2_moe_triton, "_HAS_GLUON", has_gluon)
+    dev = torch.device("cpu" if arch == "cpu" else "cuda")
+    assert magi2_moe_triton.magi2_moe_ranked_supported(dev, 256, 384) is expected
+    fake_a = SimpleNamespace(is_cuda=arch != "cpu", shape=(128, 256), device=dev)
+    fake_w13 = SimpleNamespace(shape=(1, 512, 256))
+    expected_gluon = arch == "sm90" and hip is None and has_gluon
+    assert magi2_moe_triton._gluon_up_ok(fake_a, fake_w13, 128) is expected_gluon
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "gfx1030"])
+def test_magi2_moe_bf16_ranked_and_grouped_experts_reject_hip(
+    fake_arch, monkeypatch, arch
+):
+    fake_arch(arch)
+    monkeypatch.setattr(torch.version, "hip", "6.3.0")
+    monkeypatch.setattr(magi2_moe_triton, "_HAS_GLUON", True)
+
+    tokens = torch.empty((1, 256), dtype=torch.bfloat16)
+    ids = torch.zeros((1, 1), dtype=torch.int32)
+    ranks = torch.zeros((1, 1), dtype=torch.int32)
+    counts = torch.ones((1,), dtype=torch.int32)
+    weights = torch.ones((1, 1), dtype=torch.float32)
+    w13 = torch.empty((1, 512, 256), dtype=torch.bfloat16)
+    w2 = torch.empty((1, 256, 256), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="magi2_moe_ranked_supported"):
+        magi2_moe_triton.magi2_moe_bf16_ranked(
+            tokens, ids, ranks, counts, weights, w13, w2, alpha=1.7, limit=7.0
+        )
+
+    a = torch.empty((128, 256), dtype=torch.bfloat16)
+    blk_e = torch.zeros((1,), dtype=torch.int32)
+    npp = torch.tensor([128], dtype=torch.int32)
+    pos = torch.zeros((1,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="magi2_moe_ranked_supported"):
+        magi2_moe_triton._grouped_experts(
+            a,
+            blk_e,
+            npp,
+            pos,
+            weights,
+            w13,
+            w2,
+            1,
+            torch.bfloat16,
+            1.7,
+            7.0,
+            128,
+            256,
+            64,
+            (8, 3),
+        )
+
+
+def test_indexed_fp32_modulation_rejects_hip_while_bf16_stays_enabled(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "6.3.0")
+    x = torch.zeros((2, 16), dtype=torch.bfloat16)
+    t_fp32 = torch.zeros((1, 16), dtype=torch.float32)
+    idx = torch.zeros((2,), dtype=torch.int64)
+
+    with pytest.raises(ValueError, match="NVIDIA CUDA"):
+        indexed_modulation_triton.indexed_scale_shift_fp32_(x, t_fp32, t_fp32, idx)
+    with pytest.raises(ValueError, match="NVIDIA CUDA"):
+        indexed_modulation_triton.indexed_gate_fp32_(x, t_fp32, x, idx)
+    with pytest.raises(ValueError, match="NVIDIA CUDA"):
+        indexed_modulation_triton.indexed_gate_fp32(x, t_fp32, x, idx)
+
+    empty_x = torch.empty((0, 16), dtype=torch.bfloat16)
+    t_bf16 = torch.empty((1, 16), dtype=torch.bfloat16)
+    empty_idx = torch.empty((0,), dtype=torch.int64)
+    assert (
+        indexed_modulation_triton.indexed_scale_shift_bf16_(
+            empty_x, t_bf16, t_bf16, empty_idx
+        )
+        is empty_x
+    )
+    assert (
+        indexed_modulation_triton.indexed_gate_bf16_(
+            empty_x, t_bf16, empty_x, empty_idx
+        )
+        is empty_x
+    )
+    assert (
+        indexed_modulation_triton.indexed_gate_bf16(
+            empty_x, t_bf16, empty_x, empty_idx
+        ).shape
+        == empty_x.shape
+    )
 
 
 if __name__ == "__main__":

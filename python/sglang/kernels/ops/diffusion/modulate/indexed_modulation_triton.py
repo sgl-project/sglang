@@ -257,6 +257,13 @@ def _indexed_gate_fp32_kernel(
     )
 
 
+def _require_nvidia_cuda() -> None:
+    if torch.version.hip is not None:
+        raise ValueError(
+            "FP32 indexed modulation kernels use PTX mul.rn.f32 and require NVIDIA CUDA"
+        )
+
+
 def indexed_scale_shift_fp32_(
     x: torch.Tensor,
     shift: torch.Tensor,
@@ -264,6 +271,7 @@ def indexed_scale_shift_fp32_(
     indices: torch.Tensor,
 ) -> torch.Tensor:
     """In place: x = bf16(x * (1 + scale[idx]) + shift[idx]) with FP32 shift/scale."""
+    _require_nvidia_cuda()
     rows, hidden_size = x.shape
     if rows == 0:
         return x
@@ -286,12 +294,15 @@ def indexed_scale_shift_fp32_(
 
 
 def _indexed_gate_fp32(
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     x: torch.Tensor,
     gate: torch.Tensor,
     other: torch.Tensor,
     indices: torch.Tensor,
 ) -> torch.Tensor:
+    _require_nvidia_cuda()
+    if output is None:
+        output = torch.empty_like(x)
     rows, hidden_size = x.shape
     if rows == 0:
         return output
@@ -329,4 +340,4 @@ def indexed_gate_fp32(
     other: torch.Tensor,
     indices: torch.Tensor,
 ) -> torch.Tensor:
-    return _indexed_gate_fp32(torch.empty_like(x), x, gate, other, indices)
+    return _indexed_gate_fp32(None, x, gate, other, indices)
