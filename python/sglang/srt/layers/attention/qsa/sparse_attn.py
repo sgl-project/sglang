@@ -1303,7 +1303,7 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
     assert q.shape[0] == batch and counts.shape[0] >= batch
     for t in (k, v, k_scales, v_scales, out_k, out_v, out_k_scales, out_v_scales):
         assert t.is_contiguous() and t.dtype == torch.uint8
-    block_topk = 16
+    block_topk = 64
     _gather_fp4_kv_paged[(batch, heads, triton.cdiv(stride, block_topk))](
         k,
         v,
@@ -1333,7 +1333,7 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
         BLOCK_TOPK=block_topk,
         BLOCK_COUNT=min(triton.next_power_of_2(topk), 1024),
         BLOCK_GROUP=max(triton.next_power_of_2(group), 2),
-        num_warps=4,
+        num_warps=2,
     )
 
 

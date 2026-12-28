@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 import msgspec
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -376,6 +378,90 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     npu_attention: Optional[NPUQSAAttentionMetadata] = None
 
 
+@triton.jit
+def _qsa_mtp_capture_kernel(
+    topk_ptr,
+    req_pool_ptr,
+    ext_lens_ptr,
+    accept_ptr,
+    seqlens_ptr,
+    dst_indices_ptr,
+    dst_len_ptr,
+    dst_valid_ptr,
+    stride_topk,
+    stride_dst,
+    BS,
+    FRONT,
+    TRASH_ROW,
+    MAX_TOPK_ROW,
+    HAS_ACCEPT: tl.constexpr,
+    TOPK_W: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    i = tl.program_id(0)
+    offs_b = tl.arange(0, 256)
+    mask_b = (offs_b <= i) & (offs_b < BS)
+    el_all = tl.load(ext_lens_ptr + offs_b, mask=mask_b, other=0).to(tl.int32)
+    block_end = tl.sum(el_all, axis=0) - 1
+    my_el = tl.load(ext_lens_ptr + i).to(tl.int32)
+    if HAS_ACCEPT:
+        acc = tl.load(accept_ptr + i).to(tl.int32)
+        anchor = block_end - (my_el - FRONT - acc)
+    else:
+        anchor = block_end
+    anchor = tl.maximum(0, tl.minimum(anchor, MAX_TOPK_ROW))
+    rp = tl.load(req_pool_ptr + i).to(tl.int32)
+    req_row = tl.where((my_el > 0) & (rp > 0), rp, TRASH_ROW)
+    cap_len = tl.load(seqlens_ptr + anchor).to(tl.int32)
+    tl.store(dst_len_ptr + req_row, cap_len)
+
+    valid_cnt = 0
+    src_base = topk_ptr + anchor.to(tl.int64) * stride_topk
+    dst_base = dst_indices_ptr + req_row.to(tl.int64) * stride_dst
+    for off in range(0, TOPK_W, BLOCK_W):
+        cols = off + tl.arange(0, BLOCK_W)
+        m = cols < TOPK_W
+        v = tl.load(src_base + cols, mask=m, other=-1).to(tl.int32)
+        tl.store(dst_base + cols, v, mask=m)
+        valid_cnt += tl.sum((v >= 0).to(tl.int32), axis=0)
+    tl.store(dst_valid_ptr + req_row, valid_cnt)
+
+
+@triton.jit
+def _qsa_mtp_lookup_kernel(
+    src_indices_ptr,
+    src_len_ptr,
+    src_valid_ptr,
+    req_pool_ptr,
+    cur_pos_ptr,
+    out_ptr,
+    stride_src,
+    stride_out,
+    FROZEN_W: tl.constexpr,
+    TAIL_W: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    i = tl.program_id(0)
+    row = tl.load(req_pool_ptr + i).to(tl.int64)
+    base = tl.load(src_len_ptr + row).to(tl.int32)
+    fcnt = tl.load(src_valid_ptr + row).to(tl.int32)
+    cpos = tl.load(cur_pos_ptr + i).to(tl.int32)
+
+    src_base = src_indices_ptr + row * stride_src
+    out_base = out_ptr + i.to(tl.int64) * stride_out
+    TOTAL_W: tl.constexpr = FROZEN_W + TAIL_W
+    for off in range(0, TOTAL_W, BLOCK_W):
+        cols = off + tl.arange(0, BLOCK_W)
+        in_total = cols < TOTAL_W
+        in_frozen = cols < FROZEN_W
+        v = tl.load(src_base + cols, mask=in_frozen, other=-1)
+        in_tail = (cols >= fcnt) & (cols < fcnt + TAIL_W)
+        tail_val = base + (cols - fcnt)
+        tail_out = tl.where(tail_val <= cpos, tail_val, -1)
+        out_v = tl.where(in_tail, tail_out, tl.where(in_frozen, v, -1))
+        tl.store(out_base + cols, out_v, mask=in_total)
+
+
 class QSAMTPSharedSparseIndices:
     """Draft-extend top-k reused by one MTP iteration's decode steps,
     causally valid because a draft moves at most speculative_num_steps positions.
@@ -386,6 +472,7 @@ class QSAMTPSharedSparseIndices:
     ) -> None:
         self.layer_slots = {int(l): i for i, l in enumerate(sorted(layer_ids))}
         self.tail_width = tail_width
+        self.token_topk = token_topk
         self.trash_row = num_requests
         # Logical index 0 keeps never-captured rows (graph warmup dummies)
         # attending exactly the first token instead of an empty/invalid set.
@@ -396,6 +483,12 @@ class QSAMTPSharedSparseIndices:
         )
         self.captured_len = torch.ones(
             (len(self.layer_slots), num_requests + 1),
+            dtype=torch.int32,
+            device=device,
+        )
+        self.valid_count = torch.full(
+            (len(self.layer_slots), num_requests + 1),
+            token_topk,
             dtype=torch.int32,
             device=device,
         )
@@ -410,10 +503,52 @@ class QSAMTPSharedSparseIndices:
     ) -> None:
         slot = self.layer_slots[int(layer_id)]
         rows = req_pool_indices.to(torch.long)
-        self.indices[slot, :, : topk_indices.shape[1]].index_copy_(
+        w = topk_indices.shape[1]
+        self.indices[slot, :, :w].index_copy_(
             0, rows, topk_indices.to(self.indices.dtype)
         )
         self.captured_len[slot].index_copy_(0, rows, captured_lens.to(torch.int32))
+        frozen_w = self.indices.shape[2] - self.tail_width
+        vc = (self.indices[slot, :, :frozen_w].index_select(0, rows) >= 0).sum(
+            dim=1, dtype=torch.int32
+        )
+        self.valid_count[slot].index_copy_(0, rows, vc)
+
+    def capture_fused_extend_lens(
+        self,
+        topk_indices: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        extend_lens: torch.Tensor,
+        accept_tokens: Optional[torch.Tensor],
+        front_tokens: int,
+        seqlens_expanded: torch.Tensor,
+        bs: int,
+        layer_id: int,
+    ) -> None:
+        assert bs <= 256, f"capture_fused_extend_lens expects bs <= 256, got {bs}"
+        slot = self.layer_slots[int(layer_id)]
+        topk_w = int(topk_indices.shape[1])
+        has_accept = accept_tokens is not None and accept_tokens.numel() >= bs
+        _qsa_mtp_capture_kernel[(bs,)](
+            topk_indices,
+            req_pool_indices,
+            extend_lens,
+            accept_tokens if has_accept else extend_lens,
+            seqlens_expanded,
+            self.indices[slot],
+            self.captured_len[slot],
+            self.valid_count[slot],
+            topk_indices.stride(0),
+            self.indices.stride(1),
+            bs,
+            front_tokens,
+            self.trash_row,
+            int(topk_indices.shape[0]) - 1,
+            HAS_ACCEPT=has_accept,
+            TOPK_W=topk_w,
+            BLOCK_W=512,
+            num_warps=4,
+        )
 
     def lookup(
         self,
@@ -424,9 +559,37 @@ class QSAMTPSharedSparseIndices:
         """Frozen selection plus the positions drafted since the capture, up to
         current_position; the rest of the row holds -1, which downstream drops."""
         slot = self.layer_slots[int(layer_id)]
+        bs = int(req_pool_indices.shape[0])
+        width = int(self.indices.shape[2])
+        frozen_width = width - self.tail_width
+        if (
+            bs > 0
+            and self.indices.is_cuda
+            and req_pool_indices.is_cuda
+            and req_pool_indices.is_contiguous()
+            and current_positions.is_contiguous()
+            and self.tail_width <= 16
+        ):
+            out = torch.empty(
+                (bs, width), dtype=self.indices.dtype, device=self.indices.device
+            )
+            _qsa_mtp_lookup_kernel[(bs,)](
+                self.indices[slot],
+                self.captured_len[slot],
+                self.valid_count[slot],
+                req_pool_indices,
+                current_positions,
+                out,
+                self.indices.stride(1),
+                out.stride(0),
+                FROZEN_W=frozen_width,
+                TAIL_W=self.tail_width,
+                BLOCK_W=512,
+                num_warps=4,
+            )
+            return out
         rows = req_pool_indices.to(torch.long)
         out = self.indices[slot, rows]
-        frozen_width = out.shape[1] - self.tail_width
         base = self.captured_len[slot, rows].to(torch.int64)
         tail = base.unsqueeze(1) + self._tail_offsets.unsqueeze(0)
         valid = tail <= current_positions.to(torch.int64).unsqueeze(1)
@@ -536,7 +699,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_dummy_out_cache_loc = None
         self._graph_row_req_pool_indices = None
         self._trtllm_sparse_tables = {}
-        self._mtp_shared_sparse_indices = None
+        self._mtp_shared_sparse_indices: Optional[QSAMTPSharedSparseIndices] = None
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
@@ -563,9 +726,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 )
                 from sglang.srt.runtime_context import get_model
 
-                scoring_dtype = resolve_qsa_indexer_dtype(
-                    get_model().qsa_indexer_dtype
-                )
+                scoring_dtype = resolve_qsa_indexer_dtype(get_model().qsa_indexer_dtype)
                 if (
                     scoring_dtype == torch.float8_e4m3fn
                     and self.qsa_profile.n_heads == 4
@@ -1614,7 +1775,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         assert self.forward_metadata is not None
         return self.forward_metadata.indexer_metadata
 
-    def set_mtp_shared_sparse_indices(self, state) -> None:
+    def set_mtp_shared_sparse_indices(
+        self, state: Optional[QSAMTPSharedSparseIndices]
+    ) -> None:
         self._mtp_shared_sparse_indices = state
 
     def megakernel_step_view(self, forward_batch) -> QSAStepView:
@@ -1716,16 +1879,41 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         state = self._mtp_shared_sparse_indices
         bs = int(forward_batch.batch_size)
-        if bs == 0 or forward_batch.req_pool_indices.numel() < bs:
+        if state is None or bs == 0 or forward_batch.req_pool_indices.numel() < bs:
             return
-        request_extend_lens = self._capture_extend_seq_lens(forward_batch)[:bs].long()
-        block_ends = request_extend_lens.cumsum(0) - 1
+        raw_extend_lens = self._capture_extend_seq_lens(forward_batch)
         spec_info = forward_batch.spec_info
         num_accept_tokens = getattr(spec_info, "num_accept_tokens", None)
+        front_tokens = (
+            int(spec_info.num_front_tokens)
+            if (num_accept_tokens is not None and num_accept_tokens.numel() >= bs)
+            else 0
+        )
+        seqlens_exp = metadata.get_seqlens_expanded()
+        if (
+            bs <= 256
+            and topk_indices.is_cuda
+            and topk_indices.stride(1) == 1
+            and raw_extend_lens.is_contiguous()
+            and forward_batch.req_pool_indices.is_contiguous()
+            and seqlens_exp.is_contiguous()
+            and (num_accept_tokens is None or num_accept_tokens.is_contiguous())
+            and topk_indices.shape[1] == state.indices.shape[2] - state.tail_width
+        ):
+            state.capture_fused_extend_lens(
+                topk_indices,
+                forward_batch.req_pool_indices,
+                raw_extend_lens,
+                num_accept_tokens,
+                front_tokens,
+                seqlens_exp,
+                bs,
+                layer_id,
+            )
+            return
+        request_extend_lens = raw_extend_lens[:bs].long()
+        block_ends = request_extend_lens.cumsum(0) - 1
         if num_accept_tokens is not None and num_accept_tokens.numel() >= bs:
-            # Only EagleDraftExtendInput carries accept counts;
-            # prefill-side EXTEND has no draft window, so its rows end at the seed.
-            front_tokens = int(spec_info.num_front_tokens)
             anchor_rows = block_ends - (
                 request_extend_lens - front_tokens - num_accept_tokens[:bs].long()
             )
@@ -1738,7 +1926,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_pool_rows,
             state.trash_row,
         )
-        captured_lens = metadata.get_seqlens_expanded()[anchor_rows]
+        captured_lens = seqlens_exp[anchor_rows]
         state.capture(
             topk_indices.index_select(0, anchor_rows),
             req_rows,
@@ -2241,6 +2429,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 cu_seqlens_k,
                 sequence_lens_tensor,
                 layer.scaling,
+                max_q=max(extend_lens, default=1),
             )
         return self._pad_extend_output(output, num_output_rows)
 
@@ -3140,7 +3329,9 @@ class QwenSparseMultiStepDraftBackend:
         step_forward_batch.out_cache_loc = self._step_out_cache_loc(forward_batch, step)
         return step_forward_batch
 
-    def set_mtp_shared_sparse_indices(self, state) -> None:
+    def set_mtp_shared_sparse_indices(
+        self, state: Optional[QSAMTPSharedSparseIndices]
+    ) -> None:
         for backend in self.attn_backends:
             backend.set_mtp_shared_sparse_indices(state)
 
