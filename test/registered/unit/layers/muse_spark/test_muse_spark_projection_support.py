@@ -184,7 +184,7 @@ class TestMuseSparkTpGates(CustomTestCase):
             for tp, expected in ((4, True), (8, True), (16, False)):
                 moe.tp_size = tp
                 self.assertEqual(
-                    muse_spark.MuseSpark1xMoE._fuse_ag_norm_quant(moe, None), expected
+                    muse_spark.MuseSpark1xMoE._fuse_ag_norm_quant(moe), expected
                 )
 
     def test_projection_slot_tp_worlds(self):
