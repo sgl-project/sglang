@@ -122,6 +122,10 @@ handles before graph capture and log the active routes. After packing or a
 partial write, propagate errors. Switching layouts requires reloading the
 checkpoint.
 
+Use this registry for stateful, load-time prepared plugin operations (such as
+weight packing or graph warmup); expose stateless generic kernels through
+`ops/<group>` and `KernelSpec` below.
+
 ## Operators
 
 An external kernel exposed as an operator registers into its logical group
