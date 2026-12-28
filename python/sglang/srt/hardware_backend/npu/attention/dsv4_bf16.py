@@ -22,17 +22,7 @@ def _smla_attention(
     topk: torch.Tensor | None,
 ) -> torch.Tensor:
     """Run one A5 BF16 SparseFlashMla launch for SWA, CSA, or HCA."""
-    tokens, heads, dim = q.shape
-    if dim != 512 or not (1 <= heads <= 64 or heads == 128):
-        raise ValueError(
-            "A5 BF16 sparse flash MLA requires [T, 1..64 or 128, 512]"
-        )
-    if metadata is None:
-        raise ValueError("A5 BF16 sparse flash MLA requires attention metadata")
-    if ratio not in (0, 4, 128):
-        raise ValueError(f"Unsupported BF16 compression ratio {ratio}")
-    if ratio and (compressed is None or compressed_table is None):
-        raise ValueError(f"Missing C{ratio} BF16 cache or page table")
+    tokens, heads = q.shape[:2]
 
     from sgl_kernel_npu.operators.attention import sparse_flash_mla
 
@@ -63,17 +53,24 @@ def _smla_attention(
     if ratio:
         kwargs.update(
             cmp_kv=compressed,
-            cmp_block_table=compressed_table.to(dtype=torch.int32).contiguous(),
+            cmp_block_table=(
+                compressed_table.to(dtype=torch.int32).contiguous()
+                if compressed_table is not None
+                else None
+            ),
             seqused_cmp_kv=kv_lens // ratio,
             cmp_residual_kv=kv_lens.remainder(ratio),
         )
         if ratio == 4:
-            if topk is None or topk.shape[0] < tokens:
-                raise ValueError("Missing C4 indices for BF16 query rows")
             kwargs["cmp_sparse_indices"] = (
-                topk[:tokens].reshape(tokens, 1, -1).to(torch.int32).contiguous()
+                topk[:tokens]
+                .unsqueeze(1)
+                .to(torch.int32)
+                .contiguous()
+                if topk is not None
+                else None
             )
-            kwargs["cmp_topk"] = topk.shape[-1]
+            kwargs["cmp_topk"] = topk.shape[-1] if topk is not None else 0
         else:
             kwargs["cmp_topk"] = 0
     return sparse_flash_mla(q.contiguous(), **kwargs)[0]
@@ -96,12 +93,8 @@ def bf16_sparse_attention(
     topk: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Attend to SWA and causal compressed rows with one A5 BF16 SMLA call."""
-    if q.dtype != torch.bfloat16 or ratio not in (0, 4, 128):
-        raise ValueError("Expected BF16 queries and compression ratio 0, 4 or 128")
     if not q.shape[0] or not kv_lens.numel():
         return torch.zeros_like(q)
-    if window <= 0:
-        raise ValueError("Sliding-window size must be positive")
     return _smla_attention(
         q,
         swa,
@@ -123,10 +116,6 @@ def write_rows(buf, loc, cache):
     """Scatter complete rows while skipping negative graph padding slots."""
     slots = loc.reshape(-1).long()
     dim = buf.shape[-1]
-    if buf.dtype != torch.bfloat16 or cache.dtype != torch.bfloat16:
-        raise TypeError("Expected BF16 cache and BF16 source rows")
-    if cache.shape[-1] != dim or cache.numel() != slots.numel() * dim:
-        raise ValueError(f"Expected one {dim}-wide row per slot")
     if not slots.numel():
         return
     from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_

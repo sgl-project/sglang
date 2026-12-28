@@ -51,8 +51,6 @@ def bf16_c4_topk(
     wrapper from ``sgl-kernel-npu``. ``metadata`` is accepted so graph capture
     can reuse a stable schedule prepared outside the captured region.
     """
-    if q.dtype != torch.bfloat16 or k_cache.dtype != torch.bfloat16:
-        raise ValueError("DeepSeek-V4 BF16 indexer requires BF16 Q and cached K")
     tokens = q.shape[0]
     out = torch.full((tokens, topk), -1, dtype=torch.int32, device=q.device)
     if (
@@ -82,8 +80,6 @@ def bf16_c4_topk(
     )
     if metadata is None:
         metadata = lightning_metadata(q.shape[1], q.shape[2], cu_q, kv_lens, topk)
-    elif metadata.dtype != torch.int32 or metadata.device != q.device:
-        raise ValueError("LightningIndexerV2 metadata must be int32 on q.device")
     options["metadata"] = metadata
 
     indices, _ = lightning_indexer_v2(
