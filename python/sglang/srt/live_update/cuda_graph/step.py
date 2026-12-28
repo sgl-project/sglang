@@ -27,6 +27,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphDispatchRefused,
     GraphPlan,
+    GraphRollbackError,
     GraphSwap,
     GraphUpdateRefused,
     KernelCommunication,
@@ -175,17 +176,31 @@ def _check_limit(name: str, value: int) -> None:
 class GraphStep:
     """Own the local plan and rollback history. No method initiates a rank vote."""
 
-    def __init__(self, updater: Optional[CudaGraphUpdater] = None):
+    def __init__(
+        self,
+        updater: Optional[CudaGraphUpdater] = None,
+        *,
+        global_refs_fn: Optional[Callable[[], collections.Counter]] = None,
+        global_unpatchable_fn: Optional[Callable[[], tuple[str, ...]]] = None,
+    ):
         if updater is None:
             # The updater's probes use rank coordination. Keep the import out of module initialization.
             from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater
 
             updater = CudaGraphUpdater()
         self.updater = updater
+        self._global_refs_fn = global_refs_fn
+        self._global_unpatchable_fn = global_unpatchable_fn
         self.graph_plan: Optional[GraphPlan] = None
         self.rollback_error: Optional[str] = None
         self._receipts: list[GraphReceipt] = []
         self.has_retired_graph_edits = False
+        self._restore_bindings: dict[int, Callable[[], None]] = {}
+
+    @property
+    def receipts(self) -> tuple[GraphReceipt, ...]:
+        """Read-only view of unretired receipts on this step."""
+        return tuple(self._receipts)
 
     def decide(
         self,
@@ -193,9 +208,15 @@ class GraphStep:
         plan: Plan,
         swaps: Optional[Sequence[GraphSwap]] = None,
         edits: Sequence[TopologyEdit] = (),
+        verified_unused_modules: Sequence[int] = (),
     ) -> GraphPlan:
         """This rank's graph action for ``plan``, before anything changes."""
-        self.graph_plan = self.updater.plan(plan=plan, swaps=swaps, edits=edits)
+        self.graph_plan = self.updater.plan(
+            plan=plan,
+            swaps=swaps,
+            edits=edits,
+            verified_unused_modules=verified_unused_modules,
+        )
         return self.graph_plan
 
     def agree(self, plans: Sequence[GraphPlan]) -> GraphPlan:
@@ -258,7 +279,57 @@ class GraphStep:
         self._receipts.append(receipt)
         return receipt
 
-    def undo(self, *, recapture: Optional[Callable[[], None]] = None) -> GraphReceipt:
+    def commit_prepared(
+        self,
+        decision: GraphPlan,
+        *,
+        op_impls: Mapping[str, Callable],
+        owners: Sequence[object],
+        activate: Optional[Callable] = None,
+        restore: Optional[Callable] = None,
+    ) -> GraphReceipt:
+        """Bind eager and graph changes to one receipt, including peer compensation."""
+        if decision is not self.graph_plan or self.rollback_error:
+            raise GraphUpdateRefused("stale operator decision")
+        if decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+            raise GraphUpdateRefused("operator requires full recapture")
+        if (activate is None) != (restore is None):
+            raise GraphUpdateRefused("missing inverse binding")
+        if activate is not None:
+            activate()  # Providers must switch atomically or leave the old binding.
+        try:
+            receipt = self.rebuild(op_impls=op_impls)
+        except Exception:
+            if restore is not None:
+                self._restore(restore)
+            raise
+        receipt._keep.extend(owners)
+        if restore is not None:
+            self._restore_bindings[id(receipt)] = restore
+        return receipt
+
+    def _restore(self, restore):
+        try:
+            restore()
+        except Exception as exc:
+            self.rollback_error = f"eager rollback failed: {exc}"
+            self.graph_plan = GraphPlan(
+                action=GraphAction.RECAPTURE, reasons=(self.rollback_error,)
+            )
+            raise GraphRollbackError(self.rollback_error) from exc
+
+    def is_latest(self, receipt: GraphReceipt) -> bool:
+        """Never compensate an earlier transaction by undoing a later one."""
+        return bool(self._receipts) and self._receipts[-1] is receipt
+
+    def undo(
+        self,
+        *,
+        expected: Optional[GraphReceipt] = None,
+        recapture: Optional[Callable[[], None]] = None,
+    ) -> GraphReceipt:
+        if expected is not None and not self.is_latest(expected):
+            raise GraphUpdateRefused("operator undo is not at the top of the stack")
         receipt = self._receipts[-1]
         if recapture is not None:
             if receipt.action is not GraphAction.RECAPTURE:
@@ -268,7 +339,11 @@ class GraphStep:
             raise GraphUpdateRefused("undo requires another decode recapture")
         else:
             self.updater.undo(receipt)
-        return self._receipts.pop()
+        self._receipts.pop()
+        restore = self._restore_bindings.pop(id(receipt), None)
+        if restore is not None:
+            self._restore(restore)
+        return receipt
 
     @property
     def pending(self) -> int:
@@ -286,6 +361,7 @@ class GraphStep:
             if receipt.action in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
                 # The RPC cannot reconstruct arbitrary permanent graph-only edits.
                 self.has_retired_graph_edits = True
+            self._restore_bindings.pop(id(receipt), None)
         del self._receipts[:n]
         return n
 
@@ -351,12 +427,21 @@ class GraphStep:
 
     def _module_refs(self) -> dict[int, collections.Counter]:
         """One snapshot for the entire release pass, valid only on this idle rank."""
-        reasons = self.updater.registry.unpatchable()
+        reasons = (
+            self._global_unpatchable_fn()
+            if self._global_unpatchable_fn is not None
+            else self.updater.registry.unpatchable()
+        )
         if reasons:
             raise GraphUpdateRefused("; ".join(reasons))
         gc.collect()  # discard graphs held only by garbage before scanning templates
         modules = collections.defaultdict(collections.Counter)
-        for func, n in self.references().items():
+        refs = (
+            self._global_refs_fn()
+            if self._global_refs_fn is not None
+            else self.references()
+        )
+        for func, n in refs.items():
             modules[driver.func_module(func)][func] += n
         return modules
 

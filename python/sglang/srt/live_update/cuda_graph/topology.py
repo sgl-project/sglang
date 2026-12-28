@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+import hashlib
+from graphlib import TopologicalSorter
+from typing import Callable, Optional, Sequence
 
 from sglang.srt.live_update.cuda_graph import driver
 
@@ -108,20 +110,53 @@ def chain_edges(graph, chains: Sequence) -> list:
     return groups
 
 
-def ordered_subgraph_nodes(graph, subset, *, incident=None) -> list:
-    """Order ``subset`` of nodes in ``graph`` as a single-entry, single-exit linear chain of kernel/memset nodes.
+_PREFIX = frozenset(("event_wait", "semaphore_wait", "host", "batch_mem_op", "h2d"))
+_SUFFIX = frozenset(("event_record", "semaphore_signal", "host", "batch_mem_op", "d2h"))
+BOUNDARY_KINDS = _PREFIX | _SUFFIX
 
-    Raises ``ValueError`` if any node is neither kernel nor memset, if internal edges are not a single chain,
-    or if any external edge enters/exits an interior node of the chain.
+
+def ordered_subgraph_nodes(
+    graph,
+    subset,
+    *,
+    incident=None,
+    region=False,
+    preserve_boundaries=False,
+    preserve_host_callbacks=False,
+    preserve_batch_mem_ops=False,
+    preserved_copies=None,
+    internal_barriers: frozenset[int] = frozenset(),
+) -> list:
+    """Order a single-entry, single-exit linear chain.
+
+    Only original, recorded regions may leave waits, signals and declared
+    side effects outside the edit. Validate the full chain first: never
+    move an interior side effect or side edge across a computation.
     """
     subset = list(subset)
     if not subset:
         return []
     by_id = {}
+    boundaries = {}
     for n in subset:
-        if driver.node_kind(n) not in ("kernel", "memset"):
-            raise ValueError("op recorded a node that is neither kernel nor memset")
+        kind = driver.node_kind(n)
+        if kind == "memcpy" and preserved_copies:
+            kind = preserved_copies.get(int(n), kind)
+        if region and preserve_boundaries and kind in BOUNDARY_KINDS:
+            if kind == "host" and not preserve_host_callbacks:
+                raise ValueError("host callback requires preserve_host_callbacks=True")
+            if kind == "batch_mem_op" and not preserve_batch_mem_ops:
+                raise ValueError(
+                    "batch memory operation requires preserve_batch_mem_ops=True"
+                )
+            boundaries[int(n)] = kind
+        elif kind not in ("kernel", "memset", "empty") and not (
+            region and kind == "memcpy"
+        ):
+            raise ValueError(f"unsupported node in recorded chain: {kind}")
         by_id[int(n)] = n
+    if len(boundaries) == len(by_id):
+        raise ValueError("boundary-only region has no replaceable body")
     if len(subset) == 1:
         return [subset[0]]
     nxt: dict[int, int] = {}
@@ -153,7 +188,133 @@ def ordered_subgraph_nodes(graph, subset, *, incident=None) -> list:
     entry_id, exit_id = ordered_ids[0], ordered_ids[-1]
     if ext_in - {entry_id} or ext_out - {exit_id}:
         raise ValueError("external edges connect to an interior node of the op chain")
+    if boundaries:
+        start, end = 0, len(ordered_ids)
+        while boundaries.get(ordered_ids[start]) in _PREFIX:
+            start += 1
+        while boundaries.get(ordered_ids[end - 1]) in _SUFFIX:
+            end -= 1
+        ordered_ids = ordered_ids[start:end]
+        if any(n in boundaries and n not in internal_barriers for n in ordered_ids):
+            raise ValueError(
+                "expected leading waits or H2D, trailing signals or D2H, "
+                "or explicitly preserved boundary operations; mark interior barriers"
+            )
     return [by_id[nid] for nid in ordered_ids]
+
+
+def region_segments(
+    graph,
+    nodes,
+    barriers,
+    *,
+    preserve_host_callbacks=False,
+    preserve_batch_mem_ops=False,
+    preserved_copies=None,
+):
+    """Partition one finished chain at explicit, nonempty groups of side effects.
+
+    Validate the full chain before separating it. Checking the bodies in
+    isolation would miss a branch into a barrier or a bypass around it.
+    """
+    marked = frozenset().union(*barriers)
+    ordered = ordered_subgraph_nodes(
+        graph,
+        nodes,
+        region=True,
+        preserve_boundaries=True,
+        preserve_host_callbacks=preserve_host_callbacks,
+        preserve_batch_mem_ops=preserve_batch_mem_ops,
+        preserved_copies=preserved_copies,
+        internal_barriers=marked,
+    )
+    positions = {int(n): i for i, n in enumerate(ordered)}
+    parts = []
+    start = 0
+    for group in barriers:
+        if not group or not group <= positions.keys():
+            raise ValueError("expected a nonempty interior region barrier")
+        first = min(positions[n] for n in group)
+        end = first + len(group)
+        gap = ordered[first:end]
+        if first <= start or {int(n) for n in gap} != group:
+            raise ValueError("expected disjoint ordered barriers between computations")
+        if any(
+            driver.node_kind(n) not in BOUNDARY_KINDS
+            and not (preserved_copies and int(n) in preserved_copies)
+            for n in gap
+        ):
+            raise ValueError(
+                "region barrier may only contain synchronization, callbacks or declared host transfers"
+            )
+        parts.append(tuple(ordered[start:first]))
+        start = end
+    if start >= len(ordered):
+        raise ValueError("missing computation after region barrier")
+    parts.append(tuple(ordered[start:]))
+    return parts
+
+
+MAX_CHILD_DEPTH = 8
+
+
+def child_fingerprint(
+    node,
+    describe: Callable[[driver.KernelNode], tuple],
+    *,
+    describe_memory: Optional[Callable] = None,
+    depth: int = 1,
+) -> str:
+    """Bind a whole child DAG without depending on driver handles or enumeration order."""
+    if depth > MAX_CHILD_DEPTH:
+        raise ValueError("child graph nesting limit exceeded")
+    child = driver.child_graph(node)
+    nodes = {int(n): n for n in driver.nodes(child)}
+    if not nodes:
+        raise ValueError("expected a nonempty child graph")
+    parents = {key: set() for key in nodes}
+    sinks = set(nodes)
+    for src, dst, data in driver.edges(child):
+        if driver.is_programmatic(data) or data.from_port or data.to_port:
+            raise ValueError("child graph requires ordinary dependencies")
+        a, b = int(src), int(dst)
+        if a not in nodes or b not in nodes or a in parents[b]:
+            raise ValueError("invalid or duplicate child graph edge")
+        parents[b].add(a)
+        sinks.discard(a)
+    if len(sinks) != 1 or sum(not p for p in parents.values()) != 1:
+        raise ValueError("child graph needs a single entry and exit")
+
+    # The single sink covers every ancestor. Reject indistinguishable siblings:
+    # their hashes alone would lose which branch is shared by two successors.
+    hashes = {}
+    seen = set()
+    has_compute = False
+    for key in TopologicalSorter(parents).static_order():
+        n = nodes[key]
+        kind = driver.node_kind(n)
+        if kind == "kernel":
+            value = describe(driver.kernel_node_at(n))
+        elif kind == "child":
+            value = child_fingerprint(
+                n, describe, describe_memory=describe_memory, depth=depth + 1
+            )
+        elif kind in ("memcpy", "memset") and describe_memory is not None:
+            value = describe_memory(kind, n)
+        elif kind == "empty":
+            value = None
+        else:
+            raise ValueError(f"unsupported child graph node: {kind}")
+        has_compute |= kind in ("kernel", "child")
+        deps = sorted(hashes[p] for p in parents[key])
+        digest = hashlib.sha256(repr((kind, value, deps)).encode()).hexdigest()
+        if digest in seen:
+            raise ValueError("ambiguous parallel child graph nodes")
+        seen.add(digest)
+        hashes[key] = digest
+    if not has_compute:
+        raise ValueError("child graph contains no computation")
+    return hashes[sinks.pop()]
 
 
 def splice_chain(
@@ -166,7 +327,7 @@ def splice_chain(
 ) -> list:
     """Replace a single-entry, single-exit linear chain ``old_nodes`` in ``graph`` with ``new_specs`` (N -> M).
 
-    Each item in ``new_specs`` must expose ``.kind`` (``"kernel"`` or ``"memset"``), ``.params``, and (for
+    Each item in ``new_specs`` must expose ``.kind``, ``.params``, and (for
     kernels) ``.src_node``. Returns the newly created ``CUgraphNode`` handles in launch order.
     """
     return splice_chains(
@@ -242,6 +403,10 @@ def _add_chain(graph, new_specs: Sequence) -> list:
                 driver.add_edge(graph, created[-1], n, pdl)
         elif spec.kind == "memset":
             n = driver.add_memset_node(graph, deps, spec.params)
+        elif spec.kind == "memcpy":
+            n = driver.add_memcpy_node(graph, deps, spec.params)
+        elif spec.kind == "empty":
+            n = driver.add_empty_node(graph, deps)
         else:
             raise ValueError(f"unsupported spliced node kind: {spec.kind}")
         created.append(n)

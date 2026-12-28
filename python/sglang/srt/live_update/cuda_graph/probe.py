@@ -35,6 +35,11 @@ from sglang.srt.live_update.cuda_graph.region_swap import (
     verify_region_swap,
     verify_schedule_swap,
 )
+from sglang.srt.live_update.cuda_graph.route_warp import (
+    build_route_warp_swaps,
+    is_local_route_warp,
+)
+from sglang.srt.live_update.cuda_graph.triton_moe import build_triton_moe_swaps
 
 __all__ = [
     "CapturedNode",
@@ -42,9 +47,12 @@ __all__ = [
     "StatefulSample",
     "activation_pdl_canary",
     "activation_site",
+    "build_route_warp_swaps",
+    "build_triton_moe_swaps",
     "canary",
     "capture_op_params",
     "capture_region_templates",
+    "is_local_route_warp",
     "probe",
     "probe_collective",
     "region_launch",

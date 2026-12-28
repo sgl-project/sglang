@@ -15,14 +15,14 @@ from sglang.srt.live_update.cuda_graph.capture import (
     _same_bytes,
     capture_op_params,
 )
-from sglang.srt.live_update.cuda_graph.registry import (
+from sglang.srt.live_update.cuda_graph.recording import (
     OpSite,
     _freeze_value,
     _map_argument,
     _Unfreezable,
-    get_registry,
     stage_signature,
 )
+from sglang.srt.live_update.cuda_graph.registry import get_registry
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     KernelCommunication,

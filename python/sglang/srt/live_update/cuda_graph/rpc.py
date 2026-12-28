@@ -149,17 +149,25 @@ def _commit(
     if gp.release_graphs:
         return out  # graph-only edits cannot be reproduced by running forward
 
+    binding = None
+
     def apply():
+        nonlocal binding
         if _rank() == p.get("fail_apply_on_rank", -1):
             raise GraphUpdateRefused("forced apply failure (fail_apply_on_rank)")
+        # Resolve under the same failure vote as the graph install. An invalid
+        # symbol on one rank must not leave the other ranks with extra receipts.
+        if site and site[0]:
+            module, attr = _resolve(site[0])
+            target, name = _resolve(site[1])
+            binding = module, attr, getattr(module, attr), getattr(target, name)
         return step.rebuild()
 
     receipt = rank.agree_apply_results(step, apply, gather=_gather)
-    if site and site[0]:
-        module, attr = _resolve(site[0])
-        new_module, new_attr = _resolve(site[1])
-        _SITES.append((module, attr, getattr(module, attr)))
-        setattr(module, attr, getattr(new_module, new_attr))
+    if binding is not None:
+        module, attr, previous, replacement = binding
+        setattr(module, attr, replacement)
+        _SITES.append((module, attr, previous))
     else:
         _SITES.append(None)
     return dict(out, applied=True, receipt=receipt.summary())
@@ -176,7 +184,9 @@ def _launch_override(p: dict) -> Optional[LaunchOverride]:
     return LaunchOverride(**fields) if fields else None
 
 
-def _verify_activations(step: GraphStep, swap: KernelSwap, p: dict) -> KernelSwap:
+def _verify_activations(
+    step: GraphStep, swap: KernelSwap, p: dict, *, inferred: bool = False
+) -> KernelSwap:
     """Probe unique captured shapes plus explicit samples, with one shape's scratch live at a time."""
     if (
         swap.communication is not KernelCommunication.LOCAL
@@ -208,7 +218,10 @@ def _verify_activations(step: GraphStep, swap: KernelSwap, p: dict) -> KernelSwa
         ):
             raise GraphUpdateRefused(f"activation specialization changed at {r}x{c}")
         src, dst = old[0][1], new[0][1]
-        if swap.launch is None and src != dst:
+        resolved = swap.launch.resolve(src) if swap.launch else src
+        # A rounded grid can fit the initial probes yet overlaunch elsewhere.
+        # Only an explicit override may intentionally differ from the launcher.
+        if (swap.launch is None or inferred) and resolved != dst:
             raise GraphUpdateRefused(f"activation launch changed at {r}x{c}")
         bad.extend(
             canary(
@@ -220,7 +233,6 @@ def _verify_activations(step: GraphStep, swap: KernelSwap, p: dict) -> KernelSwa
             )
         )
         if keep_pdl and (r, c) in captured:
-            resolved = swap.launch.resolve(src) if swap.launch else src
             observed = (
                 activation_pdl_canary(
                     x, new_call, swap.new, dst, communication=swap.communication
@@ -276,7 +288,7 @@ def _prepare_decode_swap(step, p):
 def _swap(step: GraphStep, p: dict, *, model_runner=None, flush_cache=None) -> dict:
     """Check the captured dense activation shapes by default. Never canary a collective locally."""
     launch = _launch_override(p)
-    infer = bool(p.get("infer_launch", False))
+    infer = launch is None and bool(p.get("infer_launch", False))
     covered = tuple(p.get("covered_functions", ()))
 
     def inputs() -> dict:
@@ -291,8 +303,10 @@ def _swap(step: GraphStep, p: dict, *, model_runner=None, flush_cache=None) -> d
             pdl_safe=p.get("pdl_safe") is True and p.get("canary", True) is True,
             covered_functions=covered,
         )
+        if infer and swap.launch is not None and not p.get("canary", True):
+            raise GraphUpdateRefused("inferred activation launch requires a canary")
         if p.get("canary", True):
-            swap = _verify_activations(step, swap, p)
+            swap = _verify_activations(step, swap, p, inferred=infer)
             if _rank() == p.get("mismatch_on_rank", -1):
                 swap = msgspec.structs.replace(
                     swap,

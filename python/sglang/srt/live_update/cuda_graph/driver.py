@@ -10,7 +10,7 @@ import ctypes
 import functools
 from dataclasses import dataclass
 
-from sglang.srt.live_update.cuda_graph.spec import Launch
+from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused, Launch
 
 try:
     from cuda.bindings import driver as cu
@@ -102,14 +102,20 @@ class KernelNode:
 
 
 def kernel_nodes(graph) -> list[KernelNode]:
-    kernel = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
-    return [
-        KernelNode(
-            x, ok(cu.cuGraphKernelNodeGetParams(x), "cuGraphKernelNodeGetParams")
-        )
-        for x in nodes(graph)
-        if ok(cu.cuGraphNodeGetType(x), "cuGraphNodeGetType") == kernel
-    ]
+    """Flat scans must neither miss a child launch nor edit it via its parent."""
+    kernels = []
+    for node in nodes(graph):
+        kind = ok(cu.cuGraphNodeGetType(node), "cuGraphNodeGetType")
+        if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH:
+            raise GraphUpdateRefused("flat kernel scan cannot cover a child graph")
+        if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            kernels.append(kernel_node_at(node))
+    return kernels
+
+
+def child_graph(node):
+    """Borrow the embedded graph. Its parent node owns it, including on a clone."""
+    return ok(cu.cuGraphChildGraphNodeGetGraph(node), "cuGraphChildGraphNodeGetGraph")
 
 
 def edges(graph) -> list[tuple[object, object, object]]:
@@ -242,14 +248,22 @@ def node_kind(node) -> str:
         return "memset"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY:
         return "memcpy"
-    if t in (
-        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY,
-        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT,
-        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD,
-    ):
-        return "sync"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY:
+        return "empty"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT:
+        return "event_wait"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD:
+        return "event_record"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT:
+        return "semaphore_wait"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL:
+        return "semaphore_signal"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH:
+        return "child"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_HOST:
         return "host"
+    if t == getattr(cu.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_BATCH_MEM_OP", None):
+        return "batch_mem_op"
     return f"other ({t})"
 
 
@@ -266,6 +280,119 @@ def kernel_node_at(node) -> KernelNode:
 
 def memset_params(node):
     return ok(cu.cuGraphMemsetNodeGetParams(node), "cuGraphMemsetNodeGetParams")
+
+
+def memcpy_params(node):
+    return ok(cu.cuGraphMemcpyNodeGetParams(node), "cuGraphMemcpyNodeGetParams")
+
+
+def _check_linear_copy(p) -> None:
+    if (
+        p.Height != 1
+        or p.Depth != 1
+        or not p.WidthInBytes
+        or p.srcXInBytes
+        or p.dstXInBytes
+        or p.srcY
+        or p.dstY
+        or p.srcZ
+        or p.dstZ
+        or p.srcLOD
+        or p.dstLOD
+    ):
+        raise ValueError("region memcpy requires a nonempty linear copy")
+
+
+def check_table_upload(p, src: int, dst: int, size: int) -> None:
+    """Only remove the exact H2D node created by the region table helper."""
+    _check_linear_copy(p)
+    if (
+        p.srcMemoryType != cu.CUmemorytype.CU_MEMORYTYPE_HOST
+        or p.dstMemoryType != cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
+        or int(p.srcHost) != src
+        or int(p.dstDevice) != dst
+        or p.WidthInBytes != size
+    ):
+        raise ValueError("region table upload descriptor mismatch")
+
+
+def host_transfer(p):
+    """Return direction, CPU address, GPU address and byte count, or None for D2D."""
+    host = cu.CUmemorytype.CU_MEMORYTYPE_HOST
+    device = cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    kinds = p.srcMemoryType, p.dstMemoryType
+    if kinds == (device, device):
+        return None
+    _check_linear_copy(p)
+    if kinds == (host, device):
+        return "h2d", int(p.srcHost), int(p.dstDevice), int(p.WidthInBytes)
+    if kinds == (device, host):
+        return "d2h", int(p.dstHost), int(p.srcDevice), int(p.WidthInBytes)
+    raise ValueError("unsupported region transfer direction")
+
+
+@dataclass(frozen=True)
+class DeviceCopy:
+    src: int
+    dst: int
+    width: int
+    rows: int = 1
+    depth: int = 1
+    # X (bytes), Y, Z, row pitch (bytes), rows per slice.
+    source: tuple = ()
+    target: tuple = ()
+
+    def extent(self, layout: tuple) -> int:
+        """From the declared base through the last byte, including all gaps."""
+        if not layout:
+            return self.width
+        x, y, z, pitch, height = layout
+        if min(layout) < 0 or x + self.width > pitch:
+            raise ValueError("region memcpy exceeds row pitch")
+        if (z or self.depth > 1 or height) and y + self.rows > height:
+            raise ValueError("region memcpy exceeds slice height")
+        last_row = (z + self.depth - 1) * height + y + self.rows - 1
+        return last_row * pitch + x + self.width
+
+
+def device_copy(p) -> DeviceCopy:
+    """Decode a D2D descriptor. The caller must bind both full spans to known buffers."""
+    device = cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    if p.srcMemoryType != device or p.dstMemoryType != device:
+        raise ValueError("region memcpy requires device-to-device memory")
+    src, dst, width = int(p.srcDevice), int(p.dstDevice), int(p.WidthInBytes)
+    if min(src, dst, width, p.Height, p.Depth) <= 0 or p.srcLOD or p.dstLOD:
+        raise ValueError("invalid device memcpy dimensions or base")
+    if p.Height == p.Depth == 1:
+        _check_linear_copy(p)
+        return DeviceCopy(src, dst, width)
+    return DeviceCopy(
+        src,
+        dst,
+        width,
+        p.Height,
+        p.Depth,
+        (p.srcXInBytes, p.srcY, p.srcZ, p.srcPitch, p.srcHeight),
+        (p.dstXInBytes, p.dstY, p.dstZ, p.dstPitch, p.dstHeight),
+    )
+
+
+def check_local_allocation(ptr: int, size: int) -> None:
+    """Check a transient read from the old graph. Never use this to bind a new copy."""
+    addr = cu.CUdeviceptr(ptr)
+    try:
+        owner = ok(
+            cu.cuPointerGetAttribute(
+                cu.CUpointer_attribute.CU_POINTER_ATTRIBUTE_CONTEXT, addr
+            ),
+            "cuPointerGetAttribute",
+        )
+        ctx = ok(cu.cuCtxGetCurrent(), "cuCtxGetCurrent")
+        base, length = ok(cu.cuMemGetAddressRange(addr), "cuMemGetAddressRange")
+    except RuntimeError as exc:
+        raise ValueError(f"unverified region memcpy source: {exc}") from exc
+    if int(owner) != int(ctx) or not 0 <= ptr - int(base) <= length - size:
+        raise ValueError("old region memcpy outside local allocation")
 
 
 def set_memset_params(node, params) -> None:
@@ -285,6 +412,18 @@ def add_memset_node(graph, deps: list, params):
         cu.cuGraphAddMemsetNode(graph, deps, len(deps), params, ctx),
         "cuGraphAddMemsetNode",
     )
+
+
+def add_memcpy_node(graph, deps: list, params):
+    ctx = ok(cu.cuCtxGetCurrent(), "cuCtxGetCurrent")
+    return ok(
+        cu.cuGraphAddMemcpyNode(graph, deps, len(deps), params, ctx),
+        "cuGraphAddMemcpyNode",
+    )
+
+
+def add_empty_node(graph, deps: list):
+    return ok(cu.cuGraphAddEmptyNode(graph, deps, len(deps)), "cuGraphAddEmptyNode")
 
 
 def destroy_node(node) -> None:

@@ -8,13 +8,13 @@ from typing import Callable, Optional, Sequence
 import torch
 
 from sglang.srt.live_update.cuda_graph import arguments, driver, rank, topology
-from sglang.srt.live_update.cuda_graph.registry import (
+from sglang.srt.live_update.cuda_graph.recording import (
     OpSite,
     _argument_signature,
-    get_registry,
     materialize_value,
     scratch_value,
 )
+from sglang.srt.live_update.cuda_graph.registry import get_registry
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     KernelCommunication,
@@ -97,9 +97,9 @@ def _warmup_key(site: OpSite) -> tuple:
 
 @dataclass
 class CapturedNode:
-    """One kernel or memset node captured from a re-launched op host launcher."""
+    """One node captured from a re-launched op or region."""
 
-    kind: str  # "kernel" or "memset"
+    kind: str  # kernel, memset, empty, or a region-only memcpy
     params: object
     args_buf: Optional[arguments.OwnedArgs] = None
     src_node: object = None
@@ -109,12 +109,21 @@ class CapturedNode:
 
 
 def _build_captured_chain(
-    op: str, graph, added: list, *, allow_collective: bool = False, incident=None
+    op: str,
+    graph,
+    added: list,
+    *,
+    allow_collective: bool = False,
+    incident=None,
+    region=False,
+    canonicalize_aten=False,
 ) -> list[CapturedNode]:
     if not added:
         raise GraphUpdateRefused(f"op {op}: new host launcher emitted no nodes")
     try:
-        ordered = topology.ordered_subgraph_nodes(graph, added, incident=incident)
+        ordered = topology.ordered_subgraph_nodes(
+            graph, added, incident=incident, region=region
+        )
     except ValueError as exc:
         raise GraphUpdateRefused(f"op {op}: {exc}") from exc
     chain: list[CapturedNode] = []
@@ -130,7 +139,7 @@ def _build_captured_chain(
                 raise GraphUpdateRefused(
                     f"op {op}: {k.name} is a collective kernel: every rank must verify and change it together"
                 )
-            args_buf = arguments.OwnedArgs(k)
+            args_buf = arguments.OwnedArgs(k, canonicalize_aten=canonicalize_aten)
             chain.append(
                 CapturedNode(
                     kind="kernel",
@@ -143,6 +152,11 @@ def _build_captured_chain(
             )
         elif kind == "memset":
             chain.append(CapturedNode(kind="memset", params=driver.memset_params(n)))
+        elif kind == "empty":
+            chain.append(CapturedNode(kind="empty", params=None))
+        elif region and kind == "memcpy":
+            # region_launch must bind both endpoints before splicing.
+            chain.append(CapturedNode(kind="memcpy", params=driver.memcpy_params(n)))
         else:
             raise GraphUpdateRefused(
                 f"op {op}: new host launcher emitted unsupported node kind {kind}"
@@ -159,13 +173,14 @@ def capture_op_params(
     communication=KernelCommunication.UNKNOWN,
     strict_stage: bool = False,
     preserve_internal_pdl: bool = False,
+    canonicalize_aten: bool = False,
 ) -> tuple[list[torch.cuda.CUDAGraph], list[list[CapturedNode]]]:
     """Re-run ``new_fn``'s host launcher on every recorded ``OpSite`` inside throwaway stream captures.
 
-    Supports both 1-to-1 and N-to-M node chains of kernel and memset nodes (e.g. fusing a multi-kernel op
-    into a single-CTA kernel). Returns ``(throwaway_graphs, [chain_for_site_0, ...])`` in exact ``sites``
+    Supports linear chains of kernels, memsets and empty nodes, plus copies in verified regions.
+    Returns ``(throwaway_graphs, [chain_for_site_0, ...])`` in exact ``sites``
     order; callers must keep ``throwaway_graphs`` alive while copying kernel launch attributes.
-    Refuses if ``new_fn`` allocates temporary CUDA memory during capture, emits non-kernel/memset nodes or
+    Refuses if ``new_fn`` allocates temporary CUDA memory during capture, emits unsupported nodes or
     branches, emits zero nodes, or launches an unverified/unpatchable collective kernel.
     """
     collective = communication is KernelCommunication.COLLECTIVE
@@ -175,6 +190,15 @@ def capture_op_params(
         raise GraphUpdateRefused("unsupported collective launcher")
     if not sites:
         return [], []
+    if canonicalize_aten and (
+        torch.__version__ != "2.15.0+cu134"
+        or collective
+        or strict_stage
+        or any(
+            not site.region_signature or "scratch" not in site.kwargs for site in sites
+        )
+    ):
+        raise GraphUpdateRefused("expected a local PyTorch 2.15.0+cu134 scratch region")
     op = sites[0].op
     if warmup:
         # Warm up once per distinct shape/dtype/scalar signature on scratch tensors so lazy JIT builds,
@@ -227,9 +251,17 @@ def capture_op_params(
         # A batched capture also has edges *between* sites. Never import
         # those, even if the last kernel of the previous site signals early.
         incident = topology.chain_edges(raw, chunk_added)
-        for added, links in zip(chunk_added, incident, strict=True):
+        for site, added, links in zip(chunk, chunk_added, incident, strict=True):
             chain = _build_captured_chain(
-                op, raw, added, allow_collective=collective, incident=links
+                op,
+                raw,
+                added,
+                allow_collective=collective,
+                incident=links,
+                region=bool(site.region_signature)
+                and not strict_stage
+                and not collective,
+                canonicalize_aten=canonicalize_aten,
             )
             if preserve_internal_pdl and len(chain) > 1:
                 internal = {
@@ -266,9 +298,13 @@ class ReplayCheck:
         _require_local(self.communication)
         if rank.world_size() > 1:
             raise GraphUpdateRefused("whole-graph check requires a single rank")
+        if getattr(graph, "_live_update_host_buffers", ()):
+            raise GraphUpdateRefused(
+                "whole-graph check cannot replay dynamic host transfers"
+            )
         for node in driver.nodes(template):
             kind = driver.node_kind(node)
-            if kind in ("memset", "memcpy"):
+            if kind in ("memset", "memcpy", "empty"):
                 continue
             if kind != "kernel":
                 raise GraphUpdateRefused("whole-graph check requires a flat graph")

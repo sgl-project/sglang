@@ -82,18 +82,20 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
             disable_flashinfer_autotune=True,
             cuda_graph_backend_prefill="disabled",
             cuda_graph_backend_decode="full",
+            enable_tokenizer_batch_encode=True,
         )
+        cls.addClassCleanup(cls.llm.shutdown)
         h = ARGS.intermediate_size // ARGS.tp_size
         cls.shapes = [[8, 2 * h], [256, 2 * h]]
         cls.base = cls._gen()
         cls.silu_nodes = [c["silu"] for c in cls._per_rank()]
 
     @classmethod
-    def tearDownClass(cls):
-        cls.llm.shutdown()
-
-    @classmethod
     def _gen(cls):
+        # Match the cold baseline even after a repeated call or a failed update.
+        result = cls.llm.flush_cache()
+        if not result.success:
+            raise RuntimeError(result.message or "Cache flush failed before generation")
         params = {"temperature": 0, "max_new_tokens": 16}
         return [o["text"] for o in cls.llm.generate(PROMPTS, params)]
 

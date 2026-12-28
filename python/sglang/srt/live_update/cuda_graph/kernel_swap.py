@@ -80,6 +80,40 @@ def swap_from_probes(
     )
 
 
+def _replay_matches(
+    template,
+    k: driver.KernelNode,
+    new_ref: KernelRef,
+    got: torch.Tensor,
+    want: torch.Tensor,
+    launch: Optional[LaunchOverride] = None,
+) -> bool:
+    """Consume one private capture; its owner and scratch buffers must still be live."""
+    resolved = launch.resolve(k.launch) if launch is not None else k.launch
+    # Check ABI and hardware limits before launching: repointing a single-struct node at a kernel
+    # with a larger parameter struct otherwise reads past the buffer and kills the CUDA context.
+    if arguments.swap_incompatibilities(
+        k.func,
+        new_ref.func,
+        name=new_ref.name,
+        smem=resolved.smem,
+        block=resolved.block,
+    ):
+        return False
+    args = arguments.OwnedArgs(k)
+    driver.set_params(
+        k.node, arguments.node_params(k, args, func=new_ref.func, launch=launch)
+    )
+    graph_exec = driver.instantiate(template)
+    try:
+        got.zero_()
+        driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        return torch.equal(got, want)
+    finally:
+        driver.destroy_exec(graph_exec)
+
+
 def canary(
     old: Sequence[Callable[[], torch.Tensor]],
     new: Sequence[Callable[[], torch.Tensor]],
@@ -111,31 +145,8 @@ def canary(
         (k,) = driver.kernel_nodes(template)
         _require_local(communication, k.name)
         label = labels[i] if i < len(labels) else str(i)
-        resolved = launch.resolve(k.launch) if launch is not None else k.launch
-        # Check ABI and hardware limits before launching: repointing a single-struct node at a kernel
-        # with a larger parameter struct otherwise reads past the buffer and kills the CUDA context.
-        if arguments.swap_incompatibilities(
-            k.func,
-            new_ref.func,
-            name=new_ref.name,
-            smem=resolved.smem,
-            block=resolved.block,
-        ):
+        if not _replay_matches(template, k, new_ref, got, want, launch):
             bad.append(label)
-            continue
-        args = arguments.OwnedArgs(k)
-        driver.set_params(
-            k.node, arguments.node_params(k, args, func=new_ref.func, launch=launch)
-        )
-        graph_exec = driver.instantiate(template)
-        try:
-            got.zero_()
-            driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
-            torch.cuda.synchronize()
-            if not torch.equal(got, want):
-                bad.append(label)
-        finally:
-            driver.destroy_exec(graph_exec)
     return tuple(bad)
 
 

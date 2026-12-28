@@ -261,6 +261,8 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     verified_pdl: Optional[tuple[int, int, int]] = None
     # Rank-local old CUmodules for an adapter switching entire builds, not just one op.
     source_modules: tuple[int, ...] = ()
+    # Only verified, retained mappings can cover a source in a mixed transaction.
+    covered_kernel_paths: tuple[str, ...] = ()
 
 
 class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
@@ -291,6 +293,9 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
     covered_kernel_paths: tuple[str, ...] = ()
     # For a build switch, every recorded kernel must belong to this adapter.
     source_modules: tuple[int, ...] = ()
+    # A verified forward slot cannot be dropped as unused: another slot may
+    # claim the same function, but covers a different part of its edit.
+    expected_sites: Optional[int] = None
 
     def stage_refusal(self, signatures: Sequence[str]) -> Optional[str]:
         if self.stage_launches is None:
@@ -346,12 +351,27 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # No implicit padding, inferred pointers, mutable state or opaque tails.
     template_chain: tuple[tuple[TemplateArg, ...], ...] = ()
     source_modules: tuple[int, ...] = ()
+    # Alternative implementations that passed the same samples as the primary
+    # launcher. Never use this to learn an unseen fingerprint during apply.
+    verified_variants: dict[str, tuple[str, ...]] = {}
+    # Opt into the reviewed ATen 2.15 scratch reduction ABI only.
+    canonicalize_aten: bool = False
+    # A matching layout does not prove all automatic forward calls survived.
+    expected_sites: Optional[int] = None
+
+    def accepts_launch(self, signature: str, launch: str) -> bool:
+        return signature in self.verified and (
+            launch == self.verified[signature]
+            or launch in self.verified_variants.get(signature, ())
+        )
 
     @property
     def templated(self) -> bool:
         return bool(self.template_args or self.template_chain)
 
     def scratch_error(self) -> Optional[str]:
+        if self.canonicalize_aten and (not self.scratch_bytes or self.templated):
+            return "ATen canonicalization requires a non-template scratch region"
         if self.template_chain and (
             self.template_args or self.schedule_only or self.private_modules is not None
         ):
@@ -376,6 +396,8 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
             return "canary failed: " + ", ".join(self.mismatches)
         if not signatures:
             return "no recorded region"
+        if self.expected_sites is not None and len(signatures) != self.expected_sites:
+            return "stale region site count"
         if self.schedule_only and (
             self.covered_kernel_paths or self.preserve_internal_pdl
         ):
@@ -384,6 +406,16 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
             return "wrong region verification mode"
         if any(sig not in self.verified for sig in signatures):
             return "not all recorded I/O signatures passed the canary"
+        if self.verified_variants:
+            if not (self.templated or self.scratch_bytes) or self.schedule_only:
+                return "launch variants require a template or a scratch fingerprint"
+            for sig, variants in self.verified_variants.items():
+                primary = self.verified.get(sig)
+                if not primary or any(
+                    fp.rpartition(":")[0] != primary.rpartition(":")[0]
+                    for fp in variants
+                ):
+                    return "launch variant differs from the verified mode"
         private_prefix = None
         if self.private_modules is not None:
             src, dst = self.private_modules
@@ -513,6 +545,8 @@ class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):
     # One per recorded call. A single invalid call disqualifies the whole region.
     region_signatures: dict[str, tuple[str, ...]] = {}
     region_errors: dict[str, str] = {}
+    # Missing means not inspected, not an empty region. Used only for mixed plans.
+    region_kernel_funcs: dict[str, tuple[int, ...]] = {}
     # Why the template copies cannot stand for the executables; any reason forces RECAPTURE.
     unpatchable: tuple[str, ...] = ()
 

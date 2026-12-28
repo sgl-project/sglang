@@ -1,8 +1,13 @@
 """Single-GPU live update checks using the current checkout, without model weights."""
 
+import json
 import os
+import runpy
+import sys
+import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -16,7 +21,10 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     silu_and_mul,
 )
 from sglang.srt.live_update.cuda_graph import driver, rank, recapture, rpc  # noqa: E402
-from sglang.srt.live_update.cuda_graph.capture import _warmup_key  # noqa: E402
+from sglang.srt.live_update.cuda_graph.capture import (  # noqa: E402
+    CapturedNode,
+    _warmup_key,
+)
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     ReplayCheck,
     probe,
@@ -28,12 +36,17 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.rank import graph_swaps  # noqa: E402
+from sglang.srt.live_update.cuda_graph.recording import _freeze_value  # noqa: E402
+from sglang.srt.live_update.cuda_graph.region_swap import (  # noqa: E402
+    _check_region_tensor,
+    region_launch,
+)
 from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     OpSite,
     TensorMeta,
-    _freeze_value,
     get_registry,
     materialize_value,
+    region_copy_binding,
     scratch_value,
 )
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
@@ -42,6 +55,8 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphRollbackError,
     GraphUpdateRefused,
     KernelCommunication,
+    KernelRef,
+    Launch,
     OpSwap,
     RegionSwap,
     is_random,
@@ -66,6 +81,308 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 
 class TestGraphCoordination(CustomTestCase):
+    def test_cuda_graph_demo_batching_and_failed_flush(self):
+        playground = Path(__file__).resolve().parents[4] / "scripts/playground"
+        for script in (
+            playground / "live_update_cuda_graph_demo.py",
+            playground / "live_update_cuda_graph_newso/demo.py",
+        ):
+            with (
+                self.subTest(script=script),
+                patch.object(sys, "path", sys.path.copy()),
+                patch.dict(sys.modules, newso_silu=Mock()),
+            ):
+                self._check_demo_batching(script)
+
+    def _check_demo_batching(self, script):
+        flag = "enable_tokenizer_batch_encode"
+        with tempfile.TemporaryDirectory() as out:
+            argv = [str(script), "--out-dir", out, "--tp-size", "2"]
+            for options, expected in [
+                ({}, True),
+                ({flag: False}, False),
+                ({"enable_dynamic_batch_tokenizer": True}, None),
+                ({"dp_size": 2}, None),
+                ({"attn_dp_size": 2}, None),
+                ({"dwdp_size": 2}, None),
+            ]:
+                args = argv + ["--engine-kwargs", json.dumps(options)]
+                with (
+                    self.subTest(options=options),
+                    patch.dict(os.environ),
+                    patch.object(sys, "argv", args),
+                    patch("sglang.Engine", new_callable=Mock) as engine,
+                ):
+                    llm = engine.return_value
+                    llm.flush_cache.return_value = Mock(success=False, message="busy")
+                    llm.generate.side_effect = AssertionError(
+                        "generated after failed flush"
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "busy"):
+                        runpy.run_path(str(script), run_name="__main__")
+                    kwargs = engine.call_args.kwargs
+                    if expected is None:
+                        self.assertNotIn(flag, kwargs)
+                    else:
+                        self.assertIs(kwargs[flag], expected)
+                    llm.shutdown.assert_called_once_with()
+
+    def test_inferred_grid_must_match_the_captured_shape_before_replay(self):
+        # The initial shapes fit a 2x rule, but a partially filled last CTA
+        # needs just three blocks at the additional captured shape.
+        def launch(n):
+            return Launch(grid=(n, 1, 1), block=(128, 1, 1))
+
+        old, new = KernelRef(name="old", func=1), KernelRef(name="new", func=2)
+        step = GraphStep(updater=Mock())
+        step.updater.registry.entries.return_value = [Mock()]
+        with (
+            patch.object(rpc, "_rank", return_value=0),
+            patch.object(rpc, "_gather", side_effect=lambda vote: [vote]),
+            patch.object(
+                rpc,
+                "_calls",
+                side_effect=[
+                    [[(old, launch(1))], [(old, launch(4))]],
+                    [[(new, launch(2))], [(new, launch(8))]],
+                ]
+                * 2,
+            ),
+            patch.object(driver, "kernel_nodes", return_value=[Mock(func=1)]),
+            patch.object(rpc, "activation_site", return_value=(3, 128, launch(2))),
+            patch.object(rpc, "_activation_calls", return_value=(None, Mock(), Mock())),
+            patch.object(
+                rpc, "probe", side_effect=[[(old, launch(2))], [(new, launch(3))]]
+            ),
+            patch.object(rpc, "canary") as canary,
+        ):
+            params = dict(PARAMS, shapes=[[4, 128], [16, 128]], infer_launch=True)
+            for enabled, reason in (
+                (True, "launch changed at 3x128"),
+                (False, "requires a canary"),
+            ):
+                result = rpc._swap(step, dict(params, canary=enabled))
+                self.assertFalse(result["applied"])
+                self.assertIs(step.graph_plan.action, GraphAction.RECAPTURE)
+                self.assertIn(reason, step.graph_plan.reasons[0])
+            canary.assert_not_called()
+
+    def test_registry_adapter_and_recording_share_dispatch_and_sites(self):
+        from sglang.srt.live_update.cuda_graph import recording, region_record, registry
+
+        # Adapters import the decorator from registry; verification reads it
+        # through recording and must recognize the same specialization.
+        dispatch = registry.RegionDispatch("silu", static=True)
+
+        @dispatch
+        def launcher(x):
+            return x
+
+        self.assertIs(recording.region_dispatch(launcher), dispatch)
+        self.assertIs(registry.OpSite, recording.OpSite)
+        self.assertIs(registry.TensorMeta, recording.TensorMeta)
+        self.assertIs(registry.region_barrier, region_record.region_barrier)
+        self.assertIs(registry.upload_region_table, region_record.upload_region_table)
+
+    def test_private_copy_mapping_only_authorizes_removal_in_original_site(self):
+        src = TensorMeta(100, (16,), (1,), torch.float32, 0)
+        dst = replace(src, ptr=500, shape=(32,))
+        site = OpSite(
+            "pad",
+            (),
+            (src,),
+            {"out": (replace(src, ptr=200),)},
+            private_copies=((src, dst),),
+        )
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0) as device,
+            patch.object(
+                driver, "device_copy", return_value=driver.DeviceCopy(100, 564, 64)
+            ) as desc,
+        ):
+            region_copy_binding(site, None, removing=True)
+            with self.assertRaises(ValueError):
+                region_copy_binding(site, None)
+            with self.assertRaises(ValueError):
+                region_copy_binding(replace(site, replaced=True), None, removing=True)
+            device.return_value = 1
+            with self.assertRaises(ValueError):
+                region_copy_binding(site, None, removing=True)
+            device.return_value = 0
+            for invalid in (
+                (100, 565, 64),
+                (100, 499, 64),
+                (101, 500, 64),
+                (100, 500, 63),
+                (500, 100, 64),
+                (100, 100, 64),
+            ):
+                desc.return_value = driver.DeviceCopy(*invalid)
+                with self.assertRaises(ValueError):
+                    region_copy_binding(site, None, removing=True)
+
+    def test_removed_copy_may_read_but_not_import_an_old_intermediate(self):
+        src = TensorMeta(100, (16,), (1,), torch.float32, 0)
+        site = OpSite("copy", (), (src,), {"out": (replace(src, ptr=200),)})
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(
+                driver, "device_copy", return_value=driver.DeviceCopy(500, 200, 64)
+            ) as desc,
+            patch.object(driver, "check_local_allocation") as check,
+        ):
+            region_copy_binding(site, None, removing=True)
+            check.assert_called_once_with(500, 64)
+            with self.assertRaisesRegex(ValueError, "outside allowed"):
+                region_copy_binding(site, None)
+            for start, end in ((140, 200), (500, 100), (500, 800)):
+                desc.return_value = driver.DeviceCopy(start, end, 48)
+                with self.assertRaises(ValueError):
+                    region_copy_binding(site, None, removing=True)
+            check.assert_called_once()
+
+    def test_region_copy_binds_slots_offsets_size_and_scratch(self):
+        def launch(src, dst, size, base=0, device=0):
+            def tensor(ptr):
+                return TensorMeta(base + ptr, (16,), (1,), torch.float32, device)
+
+            site = OpSite(
+                "copy",
+                (),
+                (tensor(100),),
+                {"out": (tensor(200),), "scratch": tensor(300)},
+            )
+            node = CapturedNode("memcpy", None)
+            with (
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(
+                    driver,
+                    "device_copy",
+                    return_value=driver.DeviceCopy(base + src, base + dst, size),
+                ),
+            ):
+                return region_launch(site, [node])
+
+        key = launch(100, 200, 32)
+        self.assertEqual(key, launch(100, 200, 32, base=4096))
+        for copy in (
+            (104, 200, 32),
+            (100, 204, 32),
+            (100, 200, 16),
+            (100, 300, 32),
+            (300, 200, 32),
+        ):
+            self.assertNotEqual(key, launch(*copy))
+        for copy in (
+            (100, 100, 4),
+            (200, 100, 32),
+            (132, 200, 33),
+            (100, 240, 25),
+            (50, 200, 16),
+            (100, 900, 16),
+            (300, 316, 32),
+        ):
+            with self.subTest(copy=copy), self.assertRaises(GraphUpdateRefused):
+                launch(*copy)
+        with self.assertRaisesRegex(GraphUpdateRefused, "current CUDA device"):
+            launch(100, 200, 32, device=1)
+
+    def test_pitched_copy_binds_geometry_and_both_full_spans(self):
+        x = TensorMeta(100, (32,), (1,), torch.float32, 0)
+        site = OpSite("box", (), (x,), {"out": (replace(x, ptr=400),)})
+        layout = (0, 0, 0, 16, 4)
+        box = driver.DeviceCopy(100, 400, 8, 4, 2, layout, layout)
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(driver, "device_copy") as desc,
+        ):
+
+            def key(copy):
+                desc.return_value = copy
+                return region_launch(site, [CapturedNode("memcpy", None)])
+
+            for change in (
+                dict(rows=3),
+                dict(depth=1),
+                dict(width=4),
+                dict(source=(8, 0, 0, 16, 4)),
+                dict(target=(0, 0, 0, 12, 4)),
+            ):
+                self.assertNotEqual(key(box), key(replace(box, **change)))
+            for change in (
+                dict(src=109),
+                dict(dst=409),
+                dict(dst=100),
+                dict(src=900),
+                dict(source=(9, 0, 0, 16, 4)),
+                dict(target=(0, 1, 0, 16, 4)),
+                dict(source=(0, 0, 1, 16, 4)),
+                dict(target=(0, 0, 0, 16, 0)),
+            ):
+                with self.subTest(change=change), self.assertRaises(GraphUpdateRefused):
+                    key(replace(box, **change))
+
+    def test_region_output_tolerance_only_accepts_bounded_finite_error(self):
+        want = torch.tensor([0.0, 100.0])
+        got = torch.tensor([0.001, 100.5])
+        with self.assertRaisesRegex(ValueError, "max_abs=0.5, max_rel=inf"):
+            _check_region_tensor(got, want, "out")
+        _check_region_tensor(got, want, "out", (0.002, 0.005))
+        with self.assertRaisesRegex(ValueError, "max_abs"):
+            _check_region_tensor(got, want, "out", (0.002, 0.001))
+        for v in (float("inf"), float("nan")):
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                t = torch.tensor([v])
+                _check_region_tensor(t, t, "out", (1.0, 1.0))
+        with self.assertRaisesRegex(ValueError, "byte-exact"):
+            _check_region_tensor(got.int(), want.int(), "ids", (1, 1))
+        with self.assertRaisesRegex(ValueError, "max_abs=0"):
+            _check_region_tensor(torch.tensor([-0.0]), torch.tensor([0.0]), "state")
+
+    def test_invalid_region_tolerance_is_refused_before_capture(self):
+        swap = RegionSwap(region="test", communication=KernelCommunication.LOCAL)
+        for policy in (
+            {-1: (0, 1)},
+            {0: (0, float("nan"))},
+            {0: (True, 0)},
+            {0: (-1, 0)},
+            {0: (0, float("inf"))},
+        ):
+            with self.assertRaisesRegex(GraphUpdateRefused, "nonnegative"):
+                verify_region_swap(swap, abs, abs, [], output_tolerances=policy)
+
+    def test_region_variants_require_complete_fresh_canaries(self):
+        swap = RegionSwap(
+            region="test",
+            communication=KernelCommunication.LOCAL,
+            scratch_bytes=256,
+            verified_variants={"a": ("scratch:256:stale",)},
+        )
+        primary = {"a": "scratch:256:0", "b": "scratch:256:1"}
+        other = {"a": "scratch:256:2", "b": "scratch:256:1"}
+        samples = [(torch.ones(2),), (torch.ones(3),)]
+
+        def check(second):
+            def canary(spec, ref, fn, inputs, *args):
+                self.assertIs(inputs, samples)
+                self.assertFalse(spec.verified_variants)
+                return msgspec.structs.replace(
+                    spec, verified=primary if fn is abs else second
+                )
+
+            with patch(
+                "sglang.srt.live_update.cuda_graph.region_swap._verify_region_launcher",
+                side_effect=canary,
+            ):
+                return verify_region_swap(
+                    swap, abs, abs, samples, alternate_launchers=(torch.abs,)
+                )
+
+        self.assertEqual(check(other).verified_variants, {"a": ("scratch:256:2",)})
+        incomplete = check({"a": other["a"]})
+        self.assertFalse(incomplete.verified)
+        self.assertIn("incomplete", incomplete.mismatches[0])
+
     def test_warmup_key_ignores_addresses_and_keyword_order(self):
         meta = TensorMeta(1024, (2, 3), (8, 1), torch.float32, 0)
         site = OpSite("op", (), ([meta],), {"out": meta, "scale": 2})
@@ -263,6 +580,22 @@ class TestGraphCoordination(CustomTestCase):
         self.assertEqual(step.pending, 1)
         self.assertIs(step.undo(), previous)
 
+    def test_missing_binding_participates_in_apply_and_cleanup_votes(self):
+        step = GraphStep(Mock())
+        step.graph_plan = GraphPlan(action=GraphAction.PATCH)
+        bindings = SimpleNamespace(active="original")
+        with (
+            patch.object(rpc, "_SITES", []),
+            patch.object(rpc, "_resolve", side_effect=lambda key: (bindings, key)),
+            patch.object(rpc, "_gather", side_effect=lambda x: [x, None]) as vote,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "commit undone.*missing"):
+                rpc._commit(step, step.graph_plan, {}, site=("active", "missing"))
+            self.assertEqual(vote.call_count, 2)
+            self.assertEqual((step.pending, len(rpc._SITES)), (0, 0))
+            self.assertEqual(bindings.active, "original")
+            step.updater.apply.assert_not_called()
+
     def test_removed_rpc_options_cannot_publish_a_swap(self):
         step = GraphStep(Mock())
         with (
@@ -356,6 +689,246 @@ class TestGraphSafety(CustomTestCase):
             communication=KernelCommunication.LOCAL,
         )
 
+    def test_automatic_forward_return_replay_and_undo(self):
+        self._exercise_forward_boundary(interior=False)
+
+    def test_automatic_ffn_input_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(interior=True)
+
+    def test_automatic_unary_region_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(interior=False, region=True)
+
+    def test_automatic_gate_region_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(interior=False, region=True, gate=True)
+
+    def test_automatic_paired_region_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(
+            interior=False, region=True, gate=True, paired=True
+        )
+
+    def test_automatic_linear_region_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(interior=False, region=True, linear=True)
+
+    def _exercise_forward_boundary(
+        self, *, interior, region=False, gate=False, paired=False, linear=False
+    ):
+        import sys
+
+        from sglang.srt.live_update import recorder
+        from sglang.srt.live_update.cuda_graph import observer
+        from sglang.srt.live_update.cuda_graph.forward import (
+            STAGE_PREPARE,
+            forward_swaps,
+            prepare_op,
+            return_op,
+        )
+        from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
+
+        if not hasattr(sys, "monitoring"):
+            self.skipTest("live update requires Python 3.12")
+        root = observer._ROOT
+        path = "srt/layers/example.py"
+        key = path + "::Layer.forward"
+        old = """class Layer:
+    def forward(self, x):
+        y = x.neg()
+        return y
+"""
+        new = old.replace("return y", "y.add_(3)\n        return y")
+        if region:
+            new = old.replace("x.neg()", "x.tanh()\n        y.neg_()")
+        if linear:
+            old = old.replace(
+                "y = x.neg()", "a = x.neg()\n        b = a.abs()\n        y = b.neg()"
+            )
+            new = old.replace("x.neg()", "x.tanh()\n        a.neg_()").replace(
+                "b.neg()", "b.sigmoid()"
+            )
+        if gate:
+            old = old.replace(
+                "y = x.neg()",
+                "g = x.sigmoid()\n        t = g.mul(x)\n        y = t.neg()",
+            )
+            new = old.replace("g.mul(x)", "g.sub(x)\n        t.tanh_()")
+            if paired:
+                new = new.replace("y = t.neg()", "y = t.abs()\n        y.neg_()")
+        ns = {}
+        if interior:
+            producer = """class StageBoundary:
+    def prepare(self, x, batch):
+        return x + 1
+"""
+            exec(compile(producer, root + STAGE_PREPARE.split("::")[0], "exec"), ns)
+            old = """class Layer:
+    def forward(self, hidden_states, forward_batch=None):
+        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        y = hidden_states.neg()
+        return y
+"""
+            new = old.replace(
+                "y = hidden_states.neg()",
+                "hidden_states.mul_(2)\n        y = hidden_states.neg()",
+            ).replace(
+                "hidden_states = self.ffn_boundary",
+                "hidden_states.mul_(3)\n        hidden_states = self.ffn_boundary",
+            )
+        exec(compile(old, root + path, "exec"), ns)  # noqa: S102 - fixed fixture
+        layer = ns["Layer"]()
+        if interior:
+            layer.attn_boundary = layer.ffn_boundary = ns["StageBoundary"]()
+        x = torch.arange(32, device="cuda", dtype=torch.float32).view(2, 16)
+        layer.forward(x)
+        g = torch.cuda.CUDAGraph()
+        self.addCleanup(g.reset)
+        with (
+            get_registry().scope("decode"),
+            torch.cuda.graph(g),
+        ):
+            a = layer.forward(x)
+            b = layer.forward(x)
+            y = a + b
+
+        entries = get_registry().entries()
+        entry = next(e for e in entries if e.graph() is g)
+        self.assertEqual(entry.forward_returns[return_op(key)], 2)
+        mappings = forward_swaps(key, old, new, entries)
+        if interior:
+            expected = [prepare_op(key, n) for n in ("attn_boundary", "ffn_boundary")]
+            self.assertEqual([swap.op for swap, _ in mappings], expected)
+            for name in expected:
+                self.assertEqual(entry.forward_returns[name], 2)
+        fn = FunctionPlan(
+            function=key, level=Level.MODEL_FORWARD, stages={recorder.Stage.GRAPHS: ()}
+        )
+        plan = Plan(
+            level=Level.MODEL_FORWARD, functions=(fn,), rerun=(recorder.Stage.GRAPHS,)
+        )
+        gp = self.step.decide(plan=plan, swaps=[swap for swap, _ in mappings])
+        if region:
+            self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+            self.assertEqual(len(mappings), 2 if paired or linear else 1)
+            impls = {swap.region: launch for swap, launch in mappings}
+            for name in impls:
+                self.assertEqual(sum(s.op == name for s in entry.sites), 2)
+            if paired:
+                stale = list(entry.sites)
+                stale.remove(next(s for s in stale if s.op == mappings[0][0].region))
+                with patch.object(entry, "sites", stale):
+                    with self.assertRaisesRegex(
+                        GraphUpdateRefused, "stale region site count"
+                    ):
+                        self.step.updater.apply(gp, op_impls=impls)
+            self.step.rebuild(op_impls=impls)
+            expected = -2 * (x.sigmoid() - x).tanh() if gate else -2 * x.tanh()
+            if paired:
+                expected = -expected.abs()
+            if linear:
+                expected = 2 * x.tanh().neg().abs().sigmoid()
+        else:
+            self.assertIs(gp.action, GraphAction.PATCH, gp.reasons)
+            self.step.rebuild(op_impls={swap.op: launch for swap, launch in mappings})
+            expected = -4 * (3 * (x + 1) + 1) if interior else 2 * (3 - x)
+        g.replay()
+        self.assertTrue(torch.equal(y, expected))
+        self.step.undo()
+        g.replay()
+        initial = -2 * (x + 2) if interior else -2 * x
+        if gate:
+            initial = -2 * (x.sigmoid() * x)
+        self.assertTrue(torch.equal(y, initial))
+
+    def test_local_jit_replay_rejects_equal_eager_with_different_arguments(self):
+        from sglang.srt.live_update.cuda_graph.local_mapping import LocalMapping
+
+        x = torch.full((128,), 2.0, device="cuda")
+        y, z = x + 2, x + 1
+        a, b = torch.empty_like(x), torch.empty_like(x)
+
+        def old():
+            return torch.add(x, y, out=a)
+
+        def new():
+            return torch.mul(x, z, out=b)
+
+        # 2 + 4 == 2 * 3, but repointing the captured operands yields 2 * 4.
+        self.assertTrue(torch.equal(old(), new()))
+        ((ref, launch),) = probe(old, communication=KernelCommunication.LOCAL)
+        mapping = LocalMapping([(ref.func, launch)])
+        with self.assertRaisesRegex(GraphUpdateRefused, "repointed JIT launch"):
+            mapping.check(old, new, original=ref)
+        self.assertFalse(mapping.swaps)
+        mapping.check(old, lambda: torch.add(x, y, out=b), original=ref)
+        self.assertTrue(mapping.finish()[0].canary_verified)
+
+    def test_triton_reprobe_after_cache_eviction_uses_captured_function(self):
+        import gc
+        from pathlib import Path
+
+        from sglang.kernels.ops.moe import fused_moe_triton_kernels as moe
+        from sglang.srt.live_update.cuda_graph.triton_moe import (
+            MOE_PATH,
+            build_triton_moe_swaps,
+        )
+
+        cache = moe._moe_sum_reduce_kernel.device_caches
+        isolated = patch.dict(cache, clear=True)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        self.addCleanup(get_registry().entries)
+        x = torch.ones((4, 2, 128), device="cuda", dtype=torch.bfloat16)
+        out = torch.empty((4, 128), dtype=x.dtype, device=x.device)
+        moe.moe_sum_reduce_triton(x, out, 1.0)
+        g = torch.cuda.CUDAGraph()
+        self.addCleanup(g.reset)
+        with get_registry().scope("decode"), torch.cuda.graph(g):
+            moe.moe_sum_reduce_triton(x, out, 1.0)
+        entry = next(e for e in get_registry().entries() if e.graph() is g)
+        self.assertEqual(len(entry.triton.launches), 1)
+        (original,) = entry.triton.owners
+        source = Path(moe.__file__).read_bytes()
+        for _ in range(2):
+            # Simulate activate/undo clearing the JIT cache between probes.
+            cache.clear()
+            gc.collect()
+            swaps, targets = build_triton_moe_swaps(
+                path=MOE_PATH,
+                old_source=source,
+                new_source=source,
+                candidate=moe,
+                entries=[entry],
+                communication=KernelCommunication.LOCAL,
+            )
+            (swap,) = swaps
+            self.assertEqual(swap.old.func, original)
+            self.assertEqual(swap.covered_kernel_paths, (MOE_PATH,))
+            self.assertIn(swap.new.func, targets)
+            self.assertTrue(swap.canary_verified)
+            self.assertFalse(swap.mismatches)
+            out.zero_()
+            g.replay()
+            self.assertTrue(torch.equal(out, x.sum(dim=1)))
+
     def test_scratch_is_independent_but_materialize_reuses_storage(self):
         live = torch.ones((2, 8), device="cuda")[:, 1:4]
         frozen = _freeze_value(([live], 3))
@@ -428,6 +1001,27 @@ class TestGraphSafety(CustomTestCase):
         self.assertTrue(is_random("at::PhiloxCudaState"))
         self.assertTrue(is_random("CuRand"))
         self.assertFalse(is_random(self.swap.old.name))
+
+    def test_patch_reuses_coverage_but_verifies_the_updated_template(self):
+        g, x, y = self.capture(2)
+        swap = rpc._verify_activations(self.step, self.swap, PARAMS)
+        gp = self.step.decide(plan=PLAN, swaps=[swap])
+        self.assertIs(gp.action, GraphAction.PATCH)
+        # A write that silently did nothing must be caught by the real verify().
+        with patch.object(driver, "set_params"):
+            with self.assertRaisesRegex(RuntimeError, "still launch a replaced kernel"):
+                self.step.updater.apply(gp)
+        with patch.object(driver, "kernel_nodes", wraps=driver.kernel_nodes) as scan:
+            receipt = self.step.updater.apply(gp)
+        try:
+            # Only verification needs a second full traversal after coverage.
+            scan.assert_called_once()
+            g.replay()
+            self.assertTrue(torch.equal(y, gelu_tanh_and_mul(x).neg()))
+        finally:
+            self.step.updater.undo(receipt)
+        g.replay()
+        self.assertTrue(torch.equal(y, silu_and_mul(x).neg()))
 
     def test_partial_patch_restores_templates_and_replay(self):
         graphs = [self.capture(2), self.capture(3)]
@@ -711,6 +1305,69 @@ class TestGraphSafety(CustomTestCase):
         with self.assertRaisesRegex(GraphUpdateRefused, "source coverage"):
             self.step.rebuild(op_impls=impls)
         self.assertTrue(self.step.decide(plan=PLAN, swaps=swaps).release_graphs)
+
+    def test_mixed_region_kernel_replay_and_undo(self):
+        def launch(x, *, out):
+            torch.tanh(x, out=out[0])
+            out[0].neg_()
+
+        x = torch.randn(1, 128, device="cuda", dtype=torch.bfloat16)
+        original = silu_and_mul(x).neg()
+        expected = gelu_tanh_and_mul(x).tanh().neg()
+        sample = silu_and_mul(x)
+        launch(sample, out=(torch.empty_like(sample),))
+        region = verify_region_swap(
+            RegionSwap(region="neg", communication=KernelCommunication.LOCAL),
+            lambda t: t.tanh().neg(),
+            launch,
+            [(sample,)],
+        )
+        self.assertFalse(region.mismatches, region.mismatches)
+        reg = get_registry()
+        g = torch.cuda.CUDAGraph()
+        self.addCleanup(g.reset)
+        with reg.scope("decode"), torch.cuda.graph(g):
+            y = reg.record_region("neg", torch.neg, silu_and_mul(x))
+        entry = next(e for e in reg.entries() if e.graph() is g)
+        checked = rpc._verify_activations(self.step, self.swap, PARAMS)
+        kernel = msgspec.structs.replace(
+            checked,
+            verified_launches=tuple(s[2] for s in checked.verified_activations),
+            covered_kernel_paths=PLAN.kernel_paths,
+            # Direct mappings must be checked even without module metadata.
+            source_modules=(),
+        )
+        swaps = [region, kernel]
+        gp = self.step.decide(plan=PLAN, swaps=swaps)
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        (node,) = (
+            k.node
+            for k in driver.kernel_nodes(entry.template)
+            if k.func == kernel.old.func
+        )
+        (site,) = (s for s in entry.sites if s.op == "neg")
+        with patch.object(entry, "sites", [replace(site, nodes=(node,))]):
+            self.assertTrue(
+                self.step.updater.plan(plan=PLAN, swaps=swaps).release_graphs
+            )
+            with self.assertRaisesRegex(GraphUpdateRefused, "overlapping source"):
+                self.step.updater.apply(gp, op_impls={"neg": self.fail})
+        stale = msgspec.structs.replace(kernel, verified_launches=())
+        with self.assertRaises(GraphUpdateRefused):
+            self.step.updater.apply(
+                msgspec.structs.replace(gp, swaps=(stale,)), op_impls={"neg": self.fail}
+            )
+        g.replay()
+        self.assertTrue(torch.equal(y, original))
+        self.step.rebuild(op_impls={"neg": launch})
+        try:
+            g.replay()
+            self.assertTrue(torch.equal(y, expected))
+            self.assertFalse(torch.equal(y, sample.tanh().neg()))
+        finally:
+            self.step.undo()
+        g.replay()
+        self.assertTrue(torch.equal(y, original))
 
     def test_build_region_uses_only_its_own_module(self):
         def launch(x, *, out):
