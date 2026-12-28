@@ -11,6 +11,7 @@ from sgl_kernel_npu.operators.mamba import (
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
+    Mamba2AttnBackend,
     MambaAttnBackendBase,
 )
 from sglang.srt.layers.attention.linear.utils import verify_scratch_source_rows
@@ -248,7 +249,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         return 0  # Mamba attn does not use seq lens to index kv cache
 
 
-class AscendMamba2AttnBackend(AscendMambaAttnBackendBase):
+class AscendMamba2AttnBackend(AscendMambaAttnBackendBase, Mamba2AttnBackend):
     pass
 
 

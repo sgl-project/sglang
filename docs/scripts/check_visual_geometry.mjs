@@ -864,19 +864,61 @@ const run = async () => {
         JSON.stringify(mobSel),
       );
 
-      // Autoregressive Intro Dark Mode: Cookbook <Card> logo backing
+      // Section overviews: every provider mark loads, matches its theme, and has no backing slab
       await page.setViewportSize({ width: 1440, height: 900 });
-      await gotoPage(page, "/cookbook/autoregressive/intro", true, '.card > img[src*="cards/logos/"]');
-      const logoBg = await page.evaluate(() => {
-        const logoImg = document.querySelector('.card > img[src*="cards/logos/"]');
-        return logoImg ? getComputedStyle(logoImg).backgroundColor : null;
-      });
+      for (const section of ["autoregressive", "diffusion"]) {
+        for (const isDark of [false, true]) {
+          await gotoPage(page, `/cookbook/${section}/intro`, isDark, ".sgc-provider .sgc-mark");
+          const marks = await page.evaluate(async () => {
+            const shown = [...document.querySelectorAll(".sgc-provider .sgc-mark img")].filter(
+              (img) => getComputedStyle(img).display !== "none",
+            );
+            await Promise.all(shown.map((img) => img.decode().catch(() => {})));
+            const isBare = (el) => ["rgba(0, 0, 0, 0)", "transparent"].includes(getComputedStyle(el).backgroundColor);
+            return {
+              tiles: document.querySelectorAll(".sgc-provider").length,
+              withMark: shown.length + document.querySelectorAll(".sgc-provider .sgc-mark-initial").length,
+              broken: shown.filter((img) => !img.naturalWidth).map((img) => img.src),
+              wrongTheme: shown
+                .filter((img) => img.classList.contains(
+                  document.documentElement.classList.contains("dark") ? "sgc-mark-light" : "sgc-mark-dark",
+                ))
+                .map((img) => img.src),
+              backed: shown.filter((img) => !isBare(img) || !isBare(img.parentElement)).map((img) => img.src),
+              oversized: shown
+                .filter((img) => img.getBoundingClientRect().height > 32.5 || img.getBoundingClientRect().width > 80.5)
+                .map((img) => img.src),
+            };
+          });
+          record(
+            `${section} overview ${isDark ? "Dark" : "Light"}: one themed, transparent mark per provider`,
+            marks.tiles > 0 && marks.withMark === marks.tiles
+              && !marks.broken.length && !marks.wrongTheme.length && !marks.backed.length && !marks.oversized.length,
+            JSON.stringify(marks),
+          );
+          if (section === "autoregressive" && isDark) {
+            await saveShot(page.locator("#content-area").first(), "intro-dark-logos.png");
+          }
+        }
+      }
+
+      // Provider view: opens in place, and Back returns to the shelf
+      await gotoPage(page, "/cookbook/autoregressive/intro", false, ".sgc-provider");
+      await page.locator(".sgc-provider", { hasText: "Google" }).click();
+      const providerView = await page.evaluate(() => ({
+        search: location.search,
+        heading: document.activeElement?.textContent,
+        vendors: [...new Set([...document.querySelectorAll(".sgc-model-card-vendor")].map((el) => el.textContent.trim()))],
+      }));
+      await page.goBack();
+      await page.waitForSelector(".sgc-provider-shelf", { timeout: 10000 }).catch(() => {});
+      const shelfBack = await page.locator(".sgc-provider-shelf").count();
       record(
-        "Autoregressive Intro Dark: Cookbook card logos have crisp #ffffff tile backing",
-        logoBg === "rgb(255, 255, 255)",
-        `bg=${logoBg}`,
+        "Provider view: filters by vendor, focuses its heading, and Back restores the shelf",
+        providerView.search === "?provider=Google" && providerView.heading === "Google"
+          && providerView.vendors.join() === "Google" && shelfBack === 1,
+        JSON.stringify({ ...providerView, shelfBack }),
       );
-      await saveShot(page.locator("#content-area").first(), "intro-dark-logos.png");
 
       // Cookbook Overview (/cookbook/intro): PopularModels SVG chevrons + 320px & 24px font-scale zero overflow
       await gotoPage(page, "/cookbook/intro", true, 'button[aria-label="Previous model"]');
@@ -1386,12 +1428,13 @@ const run = async () => {
         const katexErrs = document.querySelectorAll(".katex-error").length;
         const sb = document.querySelector(".code-block .base-ui-disable-scrollbar");
         const wkDisp = sb ? getComputedStyle(sb, "::-webkit-scrollbar").display : null;
+        const sbWidth = sb ? getComputedStyle(sb).scrollbarWidth : null;
         const emFlags = [...document.querySelectorAll(".prose table td code")].filter((c) => /—[a-z]/.test(c.textContent || "")).length;
-        return { katexErrs, wkDisp, emFlags };
+        return { katexErrs, wkDisp, sbWidth, emFlags };
       });
       record(
-        "Advanced Features (Round-4): zero KaTeX errors, Base-UI scrollbar display:block, zero Smartypants --flag corruption",
-        specDecR4.katexErrs === 0 && specDecR4.wkDisp === "block" && specDecR4.emFlags === 0,
+        "Advanced Features (Round-4): zero KaTeX errors, single Base-UI code scrollbar (native hidden), zero Smartypants --flag corruption",
+        specDecR4.katexErrs === 0 && specDecR4.wkDisp === "none" && specDecR4.sbWidth === "none" && specDecR4.emFlags === 0,
         JSON.stringify(specDecR4),
       );
 
@@ -1688,6 +1731,11 @@ const run = async () => {
 
       await ctx.close();
     }
+    // Printing: a crash closes the page, so this check stays last
+    const printPage = await browser.newPage();
+    await gotoPage(printPage, "/docs/advanced_features/hicache_design", false, "#pagination");
+    const printed = await printPage.pdf().then((pdf) => pdf.length, (err) => String(err).slice(0, 120));
+    record("Guide page prints", typeof printed === "number", `result=${printed}`);
   } finally {
     await browser.close();
   }

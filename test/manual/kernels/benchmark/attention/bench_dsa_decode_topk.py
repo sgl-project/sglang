@@ -126,6 +126,7 @@ def bench_fp8():
                 c["logits"],
                 c["ghist"],
                 loader.LOGITS_BLOCKS_PER_ROW,
+                0,  # the per-row logits kernel, as the dispatch passes
             )
             topk_mod.topk_transform(
                 c["logits"],

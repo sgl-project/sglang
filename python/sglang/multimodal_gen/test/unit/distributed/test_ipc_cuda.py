@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
+from sglang.multimodal_gen.runtime.ipc.cuda import (
     CudaIpcRef,
     _map_tree,
     attach_cuda_tensors,
