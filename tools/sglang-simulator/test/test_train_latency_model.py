@@ -450,3 +450,44 @@ def test_dp_step_regressor_legacy_two_coef_backward_compatible():
         0.0,
     )
     assert np.allclose(pred, expected, rtol=0.0, atol=1e-12)
+
+
+def test_dp_step_regressor_decode_decouples_kv_and_clamps_peak_kv():
+    import numpy as np
+    from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
+
+    # Case 1: KV grows with batch across groups, but within each (total, peak)
+    # group latency is independent of KV. Within-group centering must prevent
+    # batch scaling from leaking into the KV slopes.
+    rng = np.random.RandomState(123)
+    rows = []
+    lat = []
+    for _ in range(400):
+        lbs = int(rng.choice([1, 2, 3]))
+        tot = lbs * 4
+        # Make KV strongly correlated with lbs across groups, noisy within group.
+        kv = lbs * 50_000.0 + rng.uniform(-10_000.0, 10_000.0)
+        rows.append([tot, lbs, tot * kv, lbs * kv, 0.0, 1.0])
+        lat.append(0.007 + 0.0015 * np.log1p(tot) + rng.normal(0.0, 5e-5))
+    reg_no_kv = DPStepRegressor(decode=True).fit(np.asarray(rows), np.asarray(lat), seed=42)
+    assert reg_no_kv.coef[3] < 1e-10 and reg_no_kv.coef[4] < 1e-10
+
+    # Case 2: genuine within-group KV slope is clamped above observed kv_max so
+    # OOD peak_attn cannot extrapolate linearly without bound.
+    rows2 = []
+    lat2 = []
+    for _ in range(400):
+        lbs = int(rng.choice([1, 2]))
+        tot = lbs * 4
+        kv = rng.uniform(20_000.0, 100_000.0)
+        rows2.append([tot, lbs, tot * kv, lbs * kv, 0.0, 1.0])
+        lat2.append(0.007 + 0.001 * np.log1p(tot) + 2e-8 * (lbs * kv))
+    reg_kv = DPStepRegressor(decode=True).fit(np.asarray(rows2), np.asarray(lat2), seed=42)
+    assert reg_kv.coef[4] > 1e-8
+    p_at_cap = float(
+        reg_kv.predict(np.array([[16.0, 4.0, 16.0 * 100_000.0, 250_000.0, 0.0, 1.0]]))[0]
+    )
+    p_far_ood = float(
+        reg_kv.predict(np.array([[16.0, 4.0, 16.0 * 100_000.0, 2_000_000.0, 0.0, 1.0]]))[0]
+    )
+    assert p_far_ood == pytest.approx(p_at_cap, rel=0.0, abs=1e-12)
