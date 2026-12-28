@@ -12,6 +12,10 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
     cumulative,
     plan_dsa_token_shard,
 )
+from sglang.srt.layers.cp.interleave import (
+    attn_cp_interleave_gather,
+    is_interleave_extend,
+)
 from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dp_attention import attn_tp_all_gather_into_tensor
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
@@ -754,6 +758,36 @@ def _try_fused_prep_qwk(
     )
 
 
+def _gather_cp_index_k(
+    k: torch.Tensor, forward_batch: ForwardBatch
+) -> tuple[torch.Tensor, torch.Tensor]:
+    loc = forward_batch.out_cache_loc
+    meta = forward_batch.attn_cp_metadata
+    parallel = get_parallel()
+    size = parallel.attn_cp_size
+    if (
+        is_interleave_extend(forward_batch)
+        and not parallel.dcp_enabled
+        and meta.gather_index is None
+        and meta.graph_num_tokens is None
+        and meta.total_seq_lens == loc.numel() == size * k.shape[0]
+        and forward_batch.extend_seq_lens_cpu == [meta.total_seq_lens]
+        and meta.per_rank_actual_token == [k.shape[0]] * size
+        and (
+            meta.per_rank_logical_token is None
+            or meta.per_rank_logical_token == meta.per_rank_actual_token
+        )
+    ):
+        # Gathered row (rank, i) belongs to token i * size + rank.
+        # Permute its scalar slot instead of the entire index key.
+        rank_locs = loc.reshape(-1, size).t().contiguous().view(-1)
+        return attn_cp_interleave_gather(k), rank_locs
+
+    return cp_gather_full_sequence_states(
+        k, forward_batch, torch.npu.current_stream()
+    ), loc
+
+
 class DSANPUIndexerMixin:
     def _forward_npu_lsa_indexer(
         self,
@@ -1046,15 +1080,10 @@ class DSANPUIndexerMixin:
             q = torch.cat([q_pe, q_nope], dim=-1)
             k = torch.cat([k_pe, k_nope], dim=-1)
 
-        if (
-            is_prefill
-            and self.dsa_enable_prefill_cp
-            and forward_batch.attn_cp_metadata is not None
-        ):
-            k = cp_gather_full_sequence_states(
-                k.contiguous().view(-1, self.head_dim),
-                forward_batch,
-                torch.npu.current_stream(),
+        indexer_cache_loc = forward_batch.out_cache_loc
+        if is_prefill and uses_prefill_cp:
+            k, indexer_cache_loc = _gather_cp_index_k(
+                k.contiguous().view(-1, self.head_dim), forward_batch
             )
 
         pool = get_token_to_kv_pool()
@@ -1064,7 +1093,6 @@ class DSANPUIndexerMixin:
             layer_id = pool._transfer_full_attention_id(layer_id)
             pool = pool.full_kv_pool
         shard_index_k = getattr(pool, "shard_index_k", False)
-        indexer_cache_loc = forward_batch.out_cache_loc
         parallel = get_parallel()
         if (
             parallel.dcp_enabled
@@ -1112,11 +1140,7 @@ class DSANPUIndexerMixin:
             # the write only completes a one-layer-ahead prefix broadcast.
             prefix_lens = forward_batch.extend_prefix_lens_cpu
             no_prefix = prefix_lens is not None and all(n == 0 for n in prefix_lens)
-            gather_ran = (
-                is_prefill
-                and self.dsa_enable_prefill_cp
-                and forward_batch.attn_cp_metadata is not None
-            )
+            gather_ran = is_prefill and uses_prefill_cp
             pool.set_index_k_buffer(
                 layer_id,
                 indexer_cache_loc,
