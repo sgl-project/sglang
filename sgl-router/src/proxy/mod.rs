@@ -132,6 +132,7 @@ pub struct Proxy {
     /// is used only for workers whose `/server_info` reported `--enable-http2`
     /// on a cleartext URL.
     h2c_client: Client,
+    abort_auth: Option<HeaderValue>,
     /// Wall-clock timeout for a non-streaming upstream request, and for a
     /// streaming one's response headers, which SGLang's chat endpoint sends with
     /// the first token. A stream's body is not bounded by it
@@ -218,10 +219,16 @@ impl Proxy {
         Ok(Self {
             default_client: build_client(WireProtocol::Http1)?,
             h2c_client: build_client(WireProtocol::H2c)?,
+            abort_auth: None,
             request_timeout,
             stream_idle_timeout: None,
             metrics: Mutex::new(None),
         })
+    }
+
+    pub fn with_abort_auth(mut self, auth: Option<HeaderValue>) -> Self {
+        self.abort_auth = auth;
+        self
     }
 
     pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
@@ -296,7 +303,23 @@ impl Proxy {
     ) -> AbortOnDrop {
         Url::parse(worker_url).map_or_else(
             |_| AbortOnDrop::default(),
-            |worker| AbortOnDrop::new(self.client_for(protocol), &worker, headers, rid),
+            |worker| self.abort_guard(&worker, protocol, headers, rid),
+        )
+    }
+
+    fn abort_guard(
+        &self,
+        worker: &Url,
+        protocol: WireProtocol,
+        headers: &HeaderMap,
+        rid: Option<&str>,
+    ) -> AbortOnDrop {
+        AbortOnDrop::new(
+            self.client_for(protocol),
+            worker,
+            self.abort_auth.as_ref(),
+            headers,
+            rid,
         )
     }
 
@@ -392,8 +415,7 @@ impl Proxy {
         req = req
             .header("content-type", "application/json")
             .timeout(self.request_timeout);
-        let mut abort =
-            AbortOnDrop::new(self.client_for(protocol), &worker_url, headers, abort_rid);
+        let mut abort = self.abort_guard(&worker_url, protocol, headers, abort_rid);
         let resp = self
             .send_handling_closed_connection(req, worker, protocol, on_closed)
             .await
@@ -495,8 +517,7 @@ impl Proxy {
         req = req
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
-        let mut abort =
-            AbortOnDrop::new(self.client_for(protocol), &worker_url, headers, abort_rid);
+        let mut abort = self.abort_guard(&worker_url, protocol, headers, abort_rid);
         // A worker that never answers is a fault, unlike a long stream once it answers.
         let resp = match tokio::time::timeout(
             self.request_timeout,

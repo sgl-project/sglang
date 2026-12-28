@@ -69,6 +69,13 @@ fn config_for(_worker_url: &str) -> Config {
 }
 
 fn build_ctx_with_worker(url: &str) -> Arc<AppContext> {
+    build_ctx_with_abort_auth(url, None)
+}
+
+fn build_ctx_with_abort_auth(
+    url: &str,
+    abort_auth: Option<axum::http::HeaderValue>,
+) -> Arc<AppContext> {
     let cfg = config_for(url);
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
     let registry = Arc::new(WorkerRegistry::default());
@@ -83,7 +90,11 @@ fn build_ctx_with_worker(url: &str) -> Arc<AppContext> {
     let policies = Arc::new(build_policy_registry(&cfg).unwrap());
     // Per-request worker URLs flow from the registry through
     // `forward_*_to(&worker.url, ...)`; the proxy itself is URL-less.
-    let proxy = Arc::new(Proxy::new(TEST_TIMEOUT).unwrap());
+    let proxy = Arc::new(
+        Proxy::new(TEST_TIMEOUT)
+            .unwrap()
+            .with_abort_auth(abort_auth),
+    );
     Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
 }
 

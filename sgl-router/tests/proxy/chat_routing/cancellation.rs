@@ -9,7 +9,12 @@ use tokio::sync::mpsc;
 type Event = (&'static str, Value);
 type Events = mpsc::UnboundedSender<Event>;
 
-async fn chat(State(events): State<Events>, Json(body): Json<Value>) -> (StatusCode, Body) {
+async fn chat(
+    State(events): State<Events>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Body) {
+    assert_eq!(headers["authorization"], "Bearer test");
     events.send(("chat", body.clone())).unwrap();
     if body["before_headers"] == true || (body["hold"] == true && body["stream"] != true) {
         std::future::pending::<()>().await;
@@ -30,11 +35,11 @@ async fn chat(State(events): State<Events>, Json(body): Json<Value>) -> (StatusC
 }
 
 async fn abort(
-    State(events): State<Events>,
+    State((events, expected_auth)): State<(Events, &'static str)>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> StatusCode {
-    assert_eq!(headers["authorization"], "Bearer test");
+    assert_eq!(headers["authorization"], expected_auth);
     events.send(("abort", body)).unwrap();
     StatusCode::INTERNAL_SERVER_ERROR // Abort failures must not affect the worker's breaker.
 }
@@ -47,16 +52,31 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
+        Self::with_abort_auth(None, "Bearer test").await
+    }
+
+    async fn with_abort_auth(
+        abort_auth: Option<axum::http::HeaderValue>,
+        expected_abort_auth: &'static str,
+    ) -> Self {
         let (events, rx) = mpsc::unbounded_channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ctx = build_ctx_with_worker(&format!("http://{}", listener.local_addr().unwrap()));
+        let ctx = build_ctx_with_abort_auth(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            abort_auth,
+        );
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
                 Router::new()
-                    .route("/v1/chat/completions", post(chat))
-                    .route("/abort_request", post(abort))
-                    .with_state(events),
+                    .route(
+                        "/v1/chat/completions",
+                        post(chat).with_state(events.clone()),
+                    )
+                    .route(
+                        "/abort_request",
+                        post(abort).with_state((events, expected_abort_auth)),
+                    ),
             )
             .await
             .unwrap();
@@ -202,4 +222,37 @@ async fn concurrent_requests_with_the_same_header_get_distinct_abort_ids() {
         rids.remove(index);
     }
     h.quiet().await;
+}
+
+#[tokio::test]
+async fn abort_uses_worker_admin_auth_while_chat_forwards_caller_auth() {
+    let mut h = Harness::with_abort_auth(
+        Some(axum::http::HeaderValue::from_static("Bearer admin")),
+        "Bearer admin",
+    )
+    .await;
+    for stream in [false, true] {
+        let task = tokio::spawn(build_router(h.ctx.clone()).oneshot(request(json!({
+            "stream": stream,
+            "hold": true,
+            "before_headers": false,
+        }))));
+        let forwarded = h.event("chat").await;
+        if stream {
+            let response = tokio::time::timeout(TEST_TIMEOUT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            drop(response);
+        } else {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        assert_eq!(
+            h.event("abort").await,
+            json!({"rid": forwarded["rid"], "abort_all": false})
+        );
+        h.quiet().await;
+    }
 }

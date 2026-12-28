@@ -366,6 +366,8 @@ pub struct ServerConfig {
     pub termination_grace_secs: Option<u64>,
     /// `Authorization` for the router's own requests to workers, from `--worker-api-key`.
     pub worker_auth: Option<HeaderValue>,
+    /// Engine `Authorization` for router-initiated HTTP aborts.
+    pub worker_admin_auth: Option<HeaderValue>,
     /// `Authorization` required by Worker management mutation endpoints.
     pub worker_management_auth: Option<HeaderValue>,
 }
@@ -400,6 +402,7 @@ impl Default for ServerConfig {
             shutdown_drain_secs: default_shutdown_drain_secs(),
             termination_grace_secs: None,
             worker_auth: None,
+            worker_admin_auth: None,
             worker_management_auth: None,
         }
     }

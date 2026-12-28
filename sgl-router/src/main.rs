@@ -388,6 +388,7 @@ fn build_app_context(
     let proxy = Arc::new(
         Proxy::new(Duration::from_secs(config.proxy.request_timeout_secs))
             .context("build proxy client")?
+            .with_abort_auth(config.server.worker_admin_auth.clone())
             .with_stream_idle_timeout(Duration::from_secs(config.proxy.stream_idle_timeout_secs)),
     );
 
