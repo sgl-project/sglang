@@ -313,9 +313,10 @@ class SRTPlatform(DeviceMixin):
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
-        """Return hardware-specific quantization config for the specific
-        quantization scheme, raise an error if not supported or return None
-        to use the default config."""
+        """Return a config class, including for methods absent from the registry.
+
+        Return None to fall back to the registry or raise to reject the method.
+        """
         return None
 
     # ------------------------------------------------------------------

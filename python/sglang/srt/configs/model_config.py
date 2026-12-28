@@ -2675,9 +2675,11 @@ class ModelConfig:
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
         # Deferred: the registry imports every quantization method's kernels.
-        from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+        from sglang.srt.layers.quantization import (
+            QUANTIZATION_METHODS,
+            get_quantization_config,
+        )
 
-        supported_quantization = [*QUANTIZATION_METHODS]
         rocm_supported_quantization = [
             "awq",
             "fp8",
@@ -2851,11 +2853,9 @@ class ModelConfig:
                     )
 
         if self.quantization is not None:
-            if self.quantization not in supported_quantization:
-                raise ValueError(
-                    f"Unknown quantization method: {self.quantization}. Must "
-                    f"be one of {supported_quantization}."
-                )
+            if self.quantization not in QUANTIZATION_METHODS:
+                # A platform can supply a checkpoint method absent from the registry.
+                get_quantization_config(self.quantization)
             if is_hip() and self.quantization not in rocm_supported_quantization:
                 raise ValueError(
                     f"{self.quantization} quantization is currently not "
