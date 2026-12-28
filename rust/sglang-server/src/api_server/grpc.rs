@@ -12,6 +12,7 @@
 
 pub(crate) mod app;
 pub(crate) mod encoder;
+pub(crate) mod health;
 mod info;
 pub(crate) mod kv_events;
 mod native_api;

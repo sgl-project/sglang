@@ -492,6 +492,13 @@ def handle_environment_variables(server_args: Any):
             )
         if not supported:
             envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
+    elif get_platform().is_xpu and envs.SGLANG_OPT_FP8_WO_A_GEMM.get():
+        # DeepGEMM has no XPU build: dequantize wo_a to BF16 at load instead.
+        if envs.SGLANG_OPT_FP8_WO_A_GEMM.is_set():
+            logger.warning(
+                "Disabling SGLANG_OPT_FP8_WO_A_GEMM: DeepGEMM is not available on XPU."
+            )
+        envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
 
 
 def handle_other_validations(server_args: Any):
