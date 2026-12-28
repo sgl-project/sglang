@@ -31,7 +31,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
@@ -260,9 +261,17 @@ class UnifiedCacheLinker(ABC):
             self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
         )
 
+    def eviction_scope(self, transfers: list[PoolTransfer]):
+        """Wrap the allocator frees for a node's resident device rows."""
+        return nullcontext()
+
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
         return None
+
+    def prefetch_direct(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+        """Read all layers directly from storage, bypassing peer fanout."""
+        return self.prefetch(transfers)
 
     def select_prefetch_path(
         self,
@@ -545,6 +554,11 @@ class UnifiedCacheLinkerWrapper:
         if self.metrics is not None:
             self.metrics.init_linker_metrics()
 
+    def eviction_scope(self, node_id: NodeId):
+        if not self.cache_linker.publishes_inserted_kv:
+            return nullcontext()
+        return self.cache_linker.eviction_scope(self._resident_transfers(node_id))
+
     @property
     def layer_done_counter(self) -> object:
         return self.cache_linker.layer_done_counter
@@ -710,7 +724,7 @@ class UnifiedCacheLinkerWrapper:
         assert self._ingress_match_capture is None
         captured = self._ingress_match_capture = []
         try:
-            req.init_next_round_input(self.cache, cow_mamba=False)
+            req.init_next_round_input(self.cache, match_mode=PrefixMatchMode.PROBE)
         finally:
             self._ingress_match_capture = None
         assert len(captured) <= 1, "Ingress preparation matched the store twice."
@@ -781,7 +795,7 @@ class UnifiedCacheLinkerWrapper:
                 self._cancel_prefetch(previous, reason="released")
         if self.cache.disable or request in self.prefetches:
             return
-        req.init_next_round_input(self.cache, cow_mamba=False)
+        req.init_next_round_input(self.cache, match_mode=PrefixMatchMode.PROBE)
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
         page = self.cache.page_size
@@ -1134,7 +1148,9 @@ class UnifiedCacheLinkerWrapper:
             if future is not None:
                 assert future.done()
         end = len(state.key)
-        if self.metrics is not None:
+        if self.metrics is not None and (
+            state.load_future is not None or state.stop_reason
+        ):
             outcome = "published" if publish else (state.stop_reason or "failed")
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
@@ -1451,7 +1467,7 @@ class UnifiedCacheLinkerWrapper:
         """Publish newly inserted resident KV rows to a peer-sharing linker."""
         if not self.cache_linker.publishes_inserted_kv or node_id is None:
             return
-        transfers = self._build_publish_transfers(node_id)
+        transfers = self._resident_transfers(node_id)
         if not transfers:
             return
         lock = self.cache.inc_lock_ref(node_id).to_dec_params()
@@ -1468,7 +1484,7 @@ class UnifiedCacheLinkerWrapper:
             node_id, lock, _ = self.pending_publications.popleft()
             self.cache.dec_lock_ref(node_id, lock)
 
-    def _build_publish_transfers(self, node_id: NodeId) -> list[PoolTransfer]:
+    def _resident_transfers(self, node_id: NodeId) -> list[PoolTransfer]:
         tree = self.cache.tree_core
         hashes = tree.get_hash_values(node_id)
         if not hashes:
@@ -1483,7 +1499,7 @@ class UnifiedCacheLinkerWrapper:
 
             hit_policy = PoolHitPolicy.TRAILING_PAGES
             if ct == ComponentType.FULL:
-                name, indices, keys = PoolName.KV, value.to(torch.int64), list(hashes)
+                name, indices, keys = PoolName.KV, value, list(hashes)
                 hit_policy = PoolHitPolicy.ALL_PAGES
             elif ct == ComponentType.MAMBA:
                 name, indices, keys = PoolName.MAMBA, value, [hashes[-1]]

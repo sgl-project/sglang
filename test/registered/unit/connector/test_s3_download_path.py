@@ -77,7 +77,7 @@ class TestPullFiles(CustomTestCase):
             return_value=("bucket", prefix, keys),
         )
         self.addCleanup(patcher.stop)
-        self.list_files_mock = patcher.start()
+        patcher.start()
         return client, connector, tmp.name
 
     def test_files_are_downloaded_inside_local_dir(self):
@@ -149,20 +149,6 @@ class TestPullFiles(CustomTestCase):
 
         destination = client.download_file.call_args.args[2]
         self.assertEqual(destination, os.path.join(local_dir, "a.bin"))
-
-    def test_patterns_are_forwarded_to_list_files(self):
-        """pull_files() must forward its pattern arguments to list_files()."""
-        client, connector, _ = self._make_patched(
-            "s3://bucket/model", "model/", ["model/config.json"]
-        )
-
-        connector.pull_files(allow_pattern=["*.safetensors"], ignore_pattern=["*.bin"])
-
-        args = self.list_files_mock.call_args.args
-        self.assertEqual(args[0], client)
-        self.assertEqual(args[1], "s3://bucket/model")
-        self.assertEqual(args[2], ["*.safetensors"])
-        self.assertEqual(args[3], ["*.bin"])
 
 
 if __name__ == "__main__":

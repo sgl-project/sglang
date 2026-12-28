@@ -128,6 +128,18 @@ def _make_backend_and_batch(
     )
 
 
+def _forward_extend(case, *, save_kv_cache=True):
+    return case.backend.forward_extend(
+        case.q,
+        case.k,
+        case.v,
+        case.layer,
+        case.batch,
+        save_kv_cache=save_kv_cache,
+        topk_indices=case.topk,
+    )
+
+
 class TestQSAPagedPrefillDispatch(CustomTestCase):
     def test_cached_prefix_uses_paged_prefill_and_reuses_metadata_slot_table(self):
         case = _make_backend_and_batch(with_metadata=True, sharded=False)
@@ -152,15 +164,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
             ),
             patch.object(qsa_backend_module, "pack_qsa_prefill_kv", pack_mock),
         ):
-            out = case.backend.forward_extend(
-                case.q,
-                case.k,
-                case.v,
-                case.layer,
-                case.batch,
-                save_kv_cache=True,
-                topk_indices=case.topk,
-            )
+            out = _forward_extend(case)
 
         pack_mock.assert_not_called()
         self.assertEqual(case.pool.store_calls, 1)
@@ -186,15 +190,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         with patch.object(
             qsa_backend_module, "sparse_gqa_paged_prefill_triton", fake_paged
         ):
-            case.backend.forward_extend(
-                case.q,
-                case.k,
-                case.v,
-                case.layer,
-                case.batch,
-                save_kv_cache=True,
-                topk_indices=case.topk,
-            )
+            _forward_extend(case)
 
         expected_slots = case.req_to_token[
             torch.tensor(case.req_indices), : max(case.seq_lens)
@@ -215,15 +211,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         with patch.object(
             qsa_backend_module, "sparse_gqa_paged_prefill_triton", fake_paged
         ):
-            case.backend.forward_extend(
-                case.q,
-                case.k,
-                case.v,
-                case.layer,
-                case.batch,
-                save_kv_cache=True,
-                topk_indices=case.topk,
-            )
+            _forward_extend(case)
 
         torch.testing.assert_close(captured["slot_table"], case.kv_shard_slot_table)
 
@@ -240,15 +228,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         with patch.object(
             qsa_backend_module, "sparse_gqa_paged_prefill_triton", fake_paged
         ):
-            out = case.backend.forward_extend(
-                case.q,
-                case.k,
-                case.v,
-                case.layer,
-                case.batch,
-                save_kv_cache=True,
-                topk_indices=case.topk,
-            )
+            out = _forward_extend(case)
 
         self.assertEqual(tuple(out.shape), (total_valid + 4, 4 * 16))
         torch.testing.assert_close(
@@ -275,15 +255,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
                 qsa_backend_module, "sparse_gqa_fwd_interface_triton_ck", ck_mock
             ),
         ):
-            out = case.backend.forward_extend(
-                case.q,
-                case.k,
-                case.v,
-                case.layer,
-                case.batch,
-                save_kv_cache=False,
-                topk_indices=case.topk,
-            )
+            out = _forward_extend(case, save_kv_cache=False)
 
         paged_mock.assert_not_called()
         pack_mock.assert_called_once()

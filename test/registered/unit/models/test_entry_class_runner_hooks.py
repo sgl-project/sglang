@@ -25,7 +25,7 @@ HEAD_DIM = HIDDEN // HEADS
 INTERMEDIATE = 48
 
 
-def _exaone4():
+def _exaone4(**config_overrides):
     config = Exaone4Config(
         hidden_size=HIDDEN,
         intermediate_size=INTERMEDIATE,
@@ -41,6 +41,7 @@ def _exaone4():
         pad_token_id=0,
         bos_token_id=1,
         eos_token_id=2,
+        **config_overrides,
     )
     model = Exaone4ForCausalLM(config)
     for param in model.parameters():
@@ -116,6 +117,15 @@ class TestExaone4GetWeightsByName(_ContextTestCase):
                 got = model.get_weights_by_name(f"model.layers.0.{name}.weight")
                 self.assertIsNotNone(got)
                 self.assertEqual(got, rows.to(torch.float32).numpy().tolist())
+
+
+class TestExaone4QkNormEpsilon(_ContextTestCase):
+    def test_qk_norm_uses_the_config_epsilon(self):
+        """The query/key norms use `rms_norm_eps` like the other norms of the
+        layer, not the RMSNorm default."""
+        attn = _exaone4(rms_norm_eps=1e-3).model.layers[0].self_attn
+        self.assertEqual(attn.q_norm.variance_epsilon, 1e-3)
+        self.assertEqual(attn.k_norm.variance_epsilon, 1e-3)
 
 
 class TestKvScaleFileRefused(_ContextTestCase):

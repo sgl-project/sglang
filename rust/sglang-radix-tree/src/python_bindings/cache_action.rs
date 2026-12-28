@@ -28,7 +28,8 @@ impl FreeDeviceKVFullOnly {
 }
 
 impl BackupKV {
-    pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[doc(hidden)]
+    pub fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
         (tag, self.node_ids).into_py_any(py)
     }
