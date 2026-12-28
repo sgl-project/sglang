@@ -462,7 +462,6 @@ class HiCacheNixl(HiCacheStorage):
         # enable zero-copy automatically if mem layout is page_first or page_first_direct
         self.is_zero_copy = mem_pool_host.layout in _ZERO_COPY_LAYOUTS
 
-        pin_memory = mem_pool_host.pin_memory
         kv = mem_pool_host.kv_buffer
         if kv is None:
             # DeepSeek V4 uses a LogicalHostPool as the KV anchor. It has no
@@ -476,10 +475,10 @@ class HiCacheNixl(HiCacheStorage):
             self._bounce_page_bytes = marker_numel
             self._bounce_page_numel = marker_numel
             self._bounce_set = self._alloc_registered(
-                marker_numel, torch.uint8, pin_memory, "logical_anchor_set"
+                marker_numel, torch.uint8, "logical_anchor_set"
             )
             self._bounce_get = self._alloc_registered(
-                marker_numel, torch.uint8, pin_memory, "logical_anchor_get"
+                marker_numel, torch.uint8, "logical_anchor_get"
             )
             self._bounce_set.fill_(1)
             self._fall_back_if_bounce_unusable(self._bounce_set, self._bounce_get)
@@ -543,10 +542,10 @@ class HiCacheNixl(HiCacheStorage):
             self._bounce_page_numel = page_numel
             self._bounce_page_bytes = slot_numel * page_dtype.itemsize
             self._bounce_set = self._alloc_registered(
-                slot_numel, page_dtype, pin_memory, "bounce_set"
+                slot_numel, page_dtype, "bounce_set"
             )
             self._bounce_get = self._alloc_registered(
-                slot_numel, page_dtype, pin_memory, "bounce_get"
+                slot_numel, page_dtype, "bounce_get"
             )
             self._fall_back_if_bounce_unusable(self._bounce_set, self._bounce_get)
 
@@ -579,12 +578,11 @@ class HiCacheNixl(HiCacheStorage):
             slot_numel = self._bounce_slot_numel(page_numel, page_dtype.itemsize)
             slot_bytes = slot_numel * page_dtype.itemsize
 
-            pin_memory = host_pool.pin_memory
             bounce_set = self._alloc_registered(
-                slot_numel, page_dtype, pin_memory, f"{host_pool_name}_bounce_set"
+                slot_numel, page_dtype, f"{host_pool_name}_bounce_set"
             )
             bounce_get = self._alloc_registered(
-                slot_numel, page_dtype, pin_memory, f"{host_pool_name}_bounce_get"
+                slot_numel, page_dtype, f"{host_pool_name}_bounce_get"
             )
             self._fall_back_if_bounce_unusable(bounce_set, bounce_get)
             self._hybrid_pool_ctx[host_pool_name] = _HybridPoolContext(
@@ -904,14 +902,12 @@ class HiCacheNixl(HiCacheStorage):
         self,
         page_numel: int,
         dtype: torch.dtype,
-        pin_memory: bool,
         kind: str,
     ) -> torch.Tensor:
         """Allocate a ``(STORAGE_BATCH_SIZE, page_numel)`` bounce buffer and
         pre-register it as a DRAM region with NIXL. Uses alloc_mmap so the
-        buffer is page-aligned -- required by O_DIRECT file backends and
-        DOCA_MEMOS. pin_memory is currently unused (alloc_mmap does not support
-        it)."""
+        buffer is page-aligned -- required when O_DIRECT is on for any
+        file-based backend (POSIX/GDS/GDS_MT/3FS), and by DOCA_MEMOS."""
         buf = alloc_mmap((STORAGE_BATCH_SIZE, page_numel), dtype)
         if (
             self.backend_selector.backend_name == "DOCA_MEMOS"

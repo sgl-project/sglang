@@ -87,7 +87,11 @@ from sglang.srt.mem_cache.kv.track_slots import (
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
-from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
+from sglang.srt.mem_cache.prefill_match import (
+    PendingStateInit,
+    reused_cow_rows,
+    take_pending_state_init,
+)
 from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
@@ -204,12 +208,13 @@ def retract_all(
         if not request_retirer.retract(
             req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
-            req.request_finish(
-                FINISH_ABORT(
-                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            if not isinstance(req.to_finish, FINISH_ABORT):
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
                 )
-            )
             reqs_to_abort.append(req)
     return reqs_to_abort
 
@@ -238,6 +243,8 @@ def retract_victim(
         req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
+    if isinstance(req.to_finish, FINISH_ABORT):
+        return False
     # No backup or rebuild exists and the device KV is already freed.
     if get_disagg().disaggregation_mode != "decode":
         message = unresumable_abort_message()
@@ -474,6 +481,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The step every attention-DP rank launches together (see DPStepCounter);
     # None when no MLP-sync gather numbered this step.
     dp_step_id: Optional[int] = None
+    # Requests every attention-DP rank runs in this step when each decodes,
+    # idles or runs a prebuilt batch (the gang's batch), from the MLP-sync
+    # gather, on the rank in gather slot 0; None when a rank runs another
+    # mode, with one DP rank or PP, and on every other rank.
+    dp_gang_decode_reqs: Optional[int] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
@@ -647,7 +659,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
         has_bidir_reqs: Optional[bool] = None,
+        *,
+        device: Union[str, torch.device],
     ):
+        """``device`` is the model runner's: a request pool kept on the host does
+        not say where the forward runs."""
         return_logprob = any(req.return_logprob for req in reqs)
 
         return_hidden_states_mode = get_batch_return_hidden_states_mode(reqs)
@@ -665,7 +681,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 if has_bidir_reqs is None
                 else has_bidir_reqs
             ),
-            device=req_to_token_pool.device,
+            device=device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
             return_hidden_states_mode=return_hidden_states_mode,
@@ -901,6 +917,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets
+        cow_rows = reused_cow_rows(reqs)
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
@@ -1098,7 +1115,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self._prepare_prefill_tracking()
         self.pending_state_init = take_pending_state_init(
-            reqs, previous=self.pending_state_init
+            reqs, previous=self.pending_state_init, cow_rows=cow_rows
         )
 
         if self.model_config.is_encoder_decoder:
@@ -1393,6 +1410,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 and not beam_launch_complete(self.reqs[i])
                 and self.reqs[i] not in reqs_to_exclude
             ]
+            unchanged = len(keep_indices) == len(self.reqs)
+        else:
+            unchanged = keep_indices == list(range(len(self.reqs)))
 
         if keep_indices is None or len(keep_indices) == 0:
             # Filter out all requests. Stale tensors are left as-is: is_empty()
@@ -1406,7 +1426,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return
 
-        if len(keep_indices) == len(self.reqs):
+        if unchanged:
             # No need to filter
             return
 
@@ -1457,6 +1477,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 new_indices=keep_indices_device,
                 new_indices_cpu=keep_indices,
             )
+
+    def sort_longest_kv_first(self) -> None:
+        """Reorder the rows longest KV first. The stable sort keeps equal
+        lengths in their order, so every rank gets the same rows."""
+        order = sorted(
+            range(len(self.reqs)), key=lambda i: self.reqs[i].seqlen, reverse=True
+        )
+        if order != list(range(len(order))):
+            self.filter_batch(keep_indices=order)
 
     def _clear_tracking(self) -> None:
         self.state_track_metadata = EMPTY_TRACKING
@@ -1574,6 +1603,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
             dp_step_id=self.dp_step_id,
+            dp_gang_decode_reqs=self.dp_gang_decode_reqs,
             extend_num_tokens=self.extend_num_tokens,
         )
 
