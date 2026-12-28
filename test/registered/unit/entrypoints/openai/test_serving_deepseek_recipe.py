@@ -86,14 +86,6 @@ class TestHandlerRequestSemantics(CustomTestCase):
     def _token(self, token):
         return self.tokenizer.convert_tokens_to_ids(token)
 
-    def _prompt(self, chat, **fields):
-        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-
-        request = ChatCompletionRequest(
-            messages=[{"role": "user", "content": "hi"}], **fields
-        )
-        return chat._process_messages(request, False)
-
     def test_tool_result_images_follow_prompt_order(self):
         """Out-of-order tool results render in call order; their images must follow."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
@@ -287,6 +279,68 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 )
                 self.assertEqual(logprob.bytes, [0xF0])
 
+    def test_default_thinking_sets_the_grammar_gate(self):
+        """The prompt's thinking opener must agree with the scheduler's grammar gate."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        for kwargs, expected in (
+            (None, True),
+            ({"thinking": False}, False),
+        ):
+            with (
+                self.subTest(kwargs=kwargs),
+                envs.SGLANG_DEFAULT_THINKING.override(True),
+            ):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    chat_template_kwargs=kwargs,
+                )
+                processed = chat._process_messages(request, False)
+                token = "<think>" if expected else "</think>"
+                self.assertEqual(processed.prompt_ids[-1], self._token(token))
+                self.assertEqual(processed.require_reasoning, expected)
+
+    def test_null_thinking_gates_like_false(self):
+        """``thinking: null`` must gate exactly like ``false``: the prompt side
+        coerces it to the chat recipe, and ``require_reasoning`` is a wire bool
+        the gate may not leak the raw kwarg value into."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        with envs.SGLANG_DEFAULT_THINKING.override(True):
+            request = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "hi"}],
+                chat_template_kwargs={"thinking": None},
+            )
+            processed = chat._process_messages(request, False)
+            self.assertEqual(processed.prompt_ids[-1], self._token("</think>"))
+            self.assertIs(processed.require_reasoning, False)
+
+    def test_tasks_gate_like_their_rendering(self):
+        """A task outside TASKS_AFTER_HEADER replaces the think header with the
+        task token (answer-only output), so the grammar gate must stay closed;
+        ``action`` keeps the header and gates like a plain thinking request."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        think = self._token("<think>")
+        for task, expected in (("title", False), ("action", True)):
+            with (
+                self.subTest(task=task),
+                envs.SGLANG_DEFAULT_THINKING.override(True),
+            ):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    task=task,
+                )
+                processed = chat._process_messages(request, False)
+                self.assertEqual(think in processed.prompt_ids, expected)
+                self.assertEqual(processed.require_reasoning, expected)
+
     def test_reasoning_effort_matches_across_endpoints(self):
         from sglang.srt.entrypoints.openai.protocol import (
             ChatCompletionRequest,
@@ -367,8 +421,6 @@ WEATHER_TOOL = {
 }
 DEFERRED_WEATHER = {**WEATHER_TOOL, "defer_loading": True}
 NAMED_WEATHER = {"type": "function", "name": "get_weather"}
-APPLY_PATCH_TOOL = {"type": "custom", "name": "apply_patch"}
-SHELL_TOOL = {"type": "custom", "name": "shell_exec", "description": "Run a command"}
 SEARCH_DOCS_TOOL = {
     "name": "search_docs",
     "description": "Search",
@@ -386,7 +438,6 @@ TICKET_TOOL = {
     "defer_loading": True,
 }
 ASK_TICKET = {"role": "user", "content": "Open a ticket for A-1"}
-SAID = {"role": "assistant", "content": "Done"}
 SEARCHED_DOCS = {
     "role": "assistant",
     "content": [{"type": "tool_use", "id": "t", "name": "search_docs", "input": {}}],
@@ -403,7 +454,6 @@ def _crm(*members, **fields):
 
 
 TICKET_MEMBER = {**_function("create_ticket", order=STRING), "description": "Ticket"}
-CRM_NAMESPACE = _crm(TICKET_MEMBER, description="CRM")
 
 
 def _addition(tool):
@@ -411,12 +461,6 @@ def _addition(tool):
 
 
 ADD_TICKET = _addition({"type": "tool_reference", "name": "create_ticket"})
-DEFINE_TICKET = _addition(
-    {
-        "type": "tool_definition",
-        "definition": {k: v for k, v in TICKET_TOOL.items() if k != "defer_loading"},
-    }
-)
 
 
 def _tool_result(content):
@@ -602,12 +646,6 @@ class TestNativeToolLoading(CustomTestCase):
         return AnthropicMessagesRequest(
             model="dummy", max_tokens=64, messages=messages, **fields
         )
-
-    def _assert_rejected(self, response, param, error):
-        self.assertEqual(response.status_code, 400)
-        rejected = json.loads(response.body)["error"]
-        self.assertEqual(rejected["param"], param)
-        self.assertIn(error, rejected["message"])
 
     def test_prompt_is_recipes_rendering_in_sglang_settings(self):
         """The prompt is recipe's encoding of the request in SGLang's settings: the

@@ -15,7 +15,7 @@ from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
 from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
 
 def init_sparse_backend(backend, spec) -> None:
@@ -23,10 +23,10 @@ def init_sparse_backend(backend, spec) -> None:
     from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 
     backend.kv_is_nvfp4 = isinstance(backend.kv_pool, MiniMaxM3Nvfp4KVPool)
-    # ROCm verify scores each draft row as a decode row; the grouped kernel scores max
-    # only, and was measured on gfx950 only.
+    # ROCm verify scores each draft row as a decode row;
+    # the grouped kernel scores max only. Measured on gfx950 and gfx942.
     backend._use_grouped_verify_indexer = (
-        is_gfx95_supported()
+        (is_gfx95_supported() or is_gfx942_supported())
         and spec.speculative_algorithm is not None
         and backend.score_type == "max"
     )
@@ -71,7 +71,7 @@ def dense_metadata_unused(sparse_backend) -> bool:
 
 
 class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
-    """ROCm sparse attention backend extending the Triton pipeline with gfx950 optimizations."""
+    """ROCm sparse attention backend extending the Triton pipeline for gfx950 and gfx942."""
 
     def _init_platform_extensions(self, spec) -> None:
         init_sparse_backend(self, spec)
