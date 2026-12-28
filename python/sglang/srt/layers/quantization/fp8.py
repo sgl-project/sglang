@@ -2824,6 +2824,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # Only aiter-shuffle when the MoE runner is aiter; the triton runner
             # consumes un-shuffled weights (shuffling the wrong runner corrupts output).
             self._convert_mxfp8_moe_to_block_fp8(layer)
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for MXFP8 experts "
+                "converted to block-FP8 at load. Restart to load new weights."
+            )
             self.use_mxfp8 = False
             self.convert_mxfp8_to_block = False
             self.weight_block_size = [128, 128]
@@ -4222,7 +4226,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 symm_output = torch.empty_like(x)
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
-            use_mxfp8 = getattr(self.quant_config, "use_mxfp8", False)
             output = cutlass_fused_experts_fp8(
                 x,
                 layer.w13_weight.transpose(1, 2),
@@ -4245,9 +4248,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 self.problem_sizes1,
                 self.problem_sizes2,
                 use_fp8_blockscale=True,
-                use_mxfp8=use_mxfp8,
+                use_mxfp8=self.use_mxfp8,
                 output=symm_output,
-                enable_es=(use_mxfp8, use_mxfp8),
+                enable_es=(self.use_mxfp8, self.use_mxfp8),
                 swiglu_limit=self.moe_runner_config.swiglu_limit,
             )
             return StandardCombineInput(hidden_states=output)
