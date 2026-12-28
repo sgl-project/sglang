@@ -1540,7 +1540,7 @@ class LowRatioCompressAscendBackendMixin:
         positions = getattr(fm, f"positions_cmp_padding_c{ratio}")
         table = Dsv4NpuRoPE.for_freqs(layer.freqs_cis, layer.rotary_emb)
         if (
-            self._uses_paged_indexer(forward_batch)
+            self._uses_mqa_indexer(forward_batch)
             and layer.indexer is not None
             and layer.indexer.owns_k
         ):
@@ -1578,6 +1578,11 @@ class LowRatioCompressAscendBackendMixin:
         mode = forward_batch.forward_mode
         return is_npu_arch35() and (mode.is_decode() or mode.is_target_verify())
 
+    def _uses_mqa_indexer(self, forward_batch: ForwardBatch) -> bool:
+        return self._uses_paged_indexer(forward_batch) or (
+            getattr(self.forward_metadata, "dsv41_prefill_mqa", None) is not None
+        )
+
     def _low_ratio_index_topk(
         self,
         layer,
@@ -1605,16 +1610,10 @@ class LowRatioCompressAscendBackendMixin:
         # pre-RoPE latent -> index K store ahead of this wait.
         if q_lora_ready is not None:
             torch.npu.current_stream().wait_event(q_lora_ready)
-        if self._uses_paged_indexer(forward_batch):
-            from sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa import (
-                paged_index_topk,
-            )
-
+        if self._uses_mqa_indexer(forward_batch):
             pool = self.token_to_kv_pool
-            q, scales, weights = self._dsv41_index_q(layer, x, q_lora, pos, paged=True)
-            topk = paged_index_topk(
-                fm,
-                layer,
+            q, scales, weights = self._dsv41_index_q(layer, x, q_lora, pos, mqa=True)
+            inputs = (
                 q,
                 scales,
                 weights,
@@ -1622,6 +1621,15 @@ class LowRatioCompressAscendBackendMixin:
                 pool.get_index_k_page_size(ratio),
                 self._dsv4_index_topk,
             )
+            prefill = getattr(fm, "dsv41_prefill_mqa", None)
+            if prefill is not None:
+                topk = prefill.topk(fm, layer, pos, *inputs)
+            else:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa import (
+                    paged_index_topk,
+                )
+
+                topk = paged_index_topk(fm, layer, *inputs)
         elif indexer.is_candidate_source:
             # Level one: the plain top-k this layer attends with, plus the
             # block candidates later indexer layers rescore inside.
@@ -1711,17 +1719,17 @@ class LowRatioCompressAscendBackendMixin:
             combined_block_size=pool.get_index_k_page_size(layer.compress_ratio),
         )
 
-    def _dsv41_index_q(self, layer, x, q_lora, pos, *, paged: bool = False):
-        """Paged MQA consumes BF16 head weights, while QLI and QSLI need FP32."""
+    def _dsv41_index_q(self, layer, x, q_lora, pos, *, mqa: bool = False):
+        """DeepGEMM consumes BF16 head weights, while QLI and QSLI need FP32."""
         indexer = layer.indexer
         t = int(q_lora.shape[0])
         q, _ = indexer.wq_b(q_lora)
         q = q.view(t, indexer.n_heads, indexer.index_head_dim)
         table = Dsv4NpuRoPE.for_freqs(layer.freqs_cis, layer.rotary_emb)
         cos, sin = table.get_cos_sin(
-            pos, torch.bfloat16, view_4d=not paged, allow_build=False
+            pos, torch.bfloat16, view_4d=not mqa, allow_build=False
         )
-        if paged:
+        if mqa:
             return npu_indexer_ops.fused_index_qw(
                 q,
                 cos,
@@ -1972,9 +1980,8 @@ class LowRatioCompressAscendBackendMixin:
         lengths so it does not depend on the compress-metadata pass running
         first.
         """
-        if not is_npu_arch35() or self._uses_paged_indexer(forward_batch):
-            # A3 has no dispatch tensor. A5 decode creates its MQA schedules
-            # in the forward, once physical page rows and candidates exist.
+        if not is_npu_arch35() or self._uses_mqa_indexer(forward_batch):
+            # MQA builds its schedules once page rows and candidates exist.
             return {}
         fm = self.forward_metadata
         cu_seqlens_q = fm.actual_seq_lengths_q_pa
@@ -3823,8 +3830,15 @@ class DeepseekV4AscendAttnBackend(
             # Padding must never dereference an unallocated request page. Page
             # zero is reserved; the resulting query output is masked to zero.
             fm.swa_page_table = torch.where(live[:, None], fm.swa_page_table, 0)
+            prefill = getattr(fm, "dsv41_prefill_mqa", None)
+            suffixes = ("page_table", "index_page_table")
+            if prefill is not None:
+                # Gather once per request from the full table, even for
+                # nonconsecutive local query positions.
+                prefill.cp_owners = local_batch_ids
+                suffixes = ("page_table",)
             for ratio in self._dsv41_low_ratios():
-                for suffix in ("page_table", "index_page_table"):
+                for suffix in suffixes:
                     field = f"c{ratio}_{suffix}"
                     table = _select_rows(full_fields[field])
                     setattr(fm, field, torch.where(live[:, None], table, 0))
@@ -5404,6 +5418,24 @@ class DeepseekV4AscendAttnBackend(
                 else fm.block_tables
             )
         self._init_dspark_sparse_metadata(forward_batch)
+        if (
+            self._dsv4_has_low_ratio
+            and is_npu_arch35()
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and not self.low_ratio_prefill_graph
+            and not self.enable_decoder_swa_bounded_replay
+            and not self.enable_encoder_swa_bounded_replay
+        ):
+            # Eager MQA sizes its gather from the scheduler's host lengths.
+            # Graph buckets and SWA replay use fixed or remapped query rows.
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_prefill_mqa import (
+                PrefillMQA,
+            )
+
+            fm.dsv41_prefill_mqa = PrefillMQA(
+                self._extend_prefix_lens_cpu(forward_batch),
+                fm.actual_seq_lengths_q_pa_cpu.tolist(),
+            )
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
 
         if self._dsv4_compress_ratios:
