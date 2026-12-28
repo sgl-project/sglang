@@ -538,9 +538,9 @@ def test_ragged_cutoff_preserves_distribution(block):
 @pytest.mark.skipif(
     DEVICE != "cuda" or torch.version.hip is not None, reason="CUDA only"
 )
-@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("filtered,max_top_k", [(False, None), (True, None), (True, 4)])
 @pytest.mark.parametrize("greedy_draft", [False, True])
-def test_dspark_seeded_verification(filtered, greedy_draft):
+def test_dspark_seeded_verification(filtered, max_top_k, greedy_draft):
     """Draft randomness must not change a seeded target prefix or bonus."""
     from sglang.srt.layers.sampler import multinomial_with_seed
 
@@ -588,6 +588,7 @@ def test_dspark_seeded_verification(filtered, greedy_draft):
             any_greedy=filtered,
             need_top_k=filtered,
             need_top_p=filtered,
+            max_top_k=max_top_k,
         ),
         sampling_seeds=seeds,
         temperatures=temperatures,
