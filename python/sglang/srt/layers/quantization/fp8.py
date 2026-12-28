@@ -361,7 +361,10 @@ class Fp8Config(QuantizationConfig):
                 base = entry[: lm.end()].rstrip(".")
                 prefixes.update((f"{base}.mlp", f"{base}.block_sparse_moe"))
         prefixes.update(
-            (f"model.layers.{max_id + 1}.mlp", f"model.layers.{max_id + 1}.block_sparse_moe")
+            (
+                f"model.layers.{max_id + 1}.mlp",
+                f"model.layers.{max_id + 1}.block_sparse_moe",
+            )
         )
         for prefix in prefixes:
             routed = is_layer_skipped(
