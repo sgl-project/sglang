@@ -11,7 +11,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import (
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import resolve_cfg_gate_step
 from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
-from sglang.multimodal_gen.configs.sample.wan import Wan2_2_TI2V_5B_SamplingParam
+from sglang.multimodal_gen.configs.sample.wan import (
+    TI2V_TEACACHE_ONLINE,
+    Wan2_2_TI2V_5B_SamplingParam,
+)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
@@ -68,8 +71,8 @@ def resolve_wan_ti2v_teacache(
         and not server_args.enable_torch_compile
         and batch.condition_image is None
     ):
-        from sglang.multimodal_gen.runtime.layers.quantization.mxfp4_npu import (
-            NPUMXFP4Config,
+        from sglang.multimodal_gen.runtime.layers.quantization import (
+            get_quantization_config,
         )
         from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
 
@@ -77,10 +80,13 @@ def resolve_wan_ti2v_teacache(
         quant = projection.quant_config
         if quant is None:
             result = params.resolve_teacache("bf16")
-        elif isinstance(quant, NPUMXFP4Config) or (
-            isinstance(quant, MXFP8Config) and not quant.is_checkpoint_fp8_serialized
+        elif not (
+            isinstance(quant, MXFP8Config) and quant.is_checkpoint_fp8_serialized
         ):
-            result = params.resolve_teacache(quant.get_name())
+            for name in TI2V_TEACACHE_ONLINE:
+                if type(quant) is get_quantization_config(name):
+                    result = params.resolve_teacache(name)
+                    break
     if result is None and not batch.is_warmup:
         logger.warning(
             "Disabling TeaCache for request %s: no matching Wan2.2 TI2V-5B "

@@ -238,8 +238,9 @@ class Wan2_2_Base_SamplingParams(SamplingParams):
     )
 
 
-# Fit on six BF16 text prompts on Ascend 950DT. The online MXFP paths
-# produced identical skip decisions with this fit on the same schedule.
+TI2V_TEACACHE_ONLINE = ("mxfp8", "mxfp4_npu")
+
+# BF16 fit from six text prompts on Ascend 950DT.
 _TI2V_BF16_COEFFICIENTS = (
     -3145.2635002706647,
     1525.0403395050703,
@@ -279,7 +280,7 @@ class Wan2_2_TI2V_5B_SamplingParam(Wan2_2_Base_SamplingParams):
             or self.guidance_scale != 5.0
             or self.flow_shift not in (None, 5.0)
             or self.step_precision is not None
-            or precision not in ("bf16", "mxfp8", "mxfp4_npu")
+            or precision not in ("bf16", *TI2V_TEACACHE_ONLINE)
         ):
             return None
         return TeaCacheParams(
