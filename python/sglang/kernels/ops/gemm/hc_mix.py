@@ -321,7 +321,14 @@ def fused_hc_mix(
         device = hyper_input_normed.device
         owner = _sm90_eager_owner.get(device)
         if owner is None:
+            from sglang.srt.model_executor.runner_utils.pool import (
+                get_or_create_global_graph_capture_stream,
+            )
+
             stream = torch.cuda.current_stream(device)
+            # Graph warmup runs eagerly. Leave ownership for the serving stream.
+            if stream == get_or_create_global_graph_capture_stream():
+                return _sm90_mix_other_stream(hyper_input_normed, w_down, w_up)[0]
             # Keep a private counter buffer on a single stream for the lifetime
             # of the specialization, even if two host threads initialize it.
             owner = _sm90_eager_owner.setdefault(

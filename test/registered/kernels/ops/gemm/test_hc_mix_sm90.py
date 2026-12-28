@@ -9,6 +9,9 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm import hc_mix
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+from sglang.srt.model_executor.runner_utils.pool import (
+    get_or_create_global_graph_capture_stream,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -81,6 +84,32 @@ def test_qwen4_hc_mix_eager_rebind(inputs):
     b = _mix(layer, x[8:16].clone())
     assert torch.equal(a, ref[:8])
     assert torch.equal(b, ref[8:16])
+
+
+def test_qwen4_hc_mix_capture_warmup_before_serving(inputs, monkeypatch):
+    x, layer = inputs
+    owners = {}
+    monkeypatch.setattr(hc_mix, "_sm90_eager_owner", owners)
+    serving = torch.cuda.current_stream()
+    capture = get_or_create_global_graph_capture_stream()
+    capture.wait_stream(serving)
+    with torch.cuda.stream(capture):
+        # The graph runner warms up eagerly before it starts recording.
+        warmup = _mix(layer, x[:8])
+    serving.wait_stream(capture)
+    assert not owners
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture):
+        captured = _mix(layer, x[:8])
+    graph.replay()
+    assert not owners
+
+    # With prefill graphs disabled, the serving stream should own the fast path.
+    prefill = _mix(layer, x[:24])
+    assert owners[x.device][0] == serving
+    assert torch.equal(warmup, prefill[:8])
+    assert torch.equal(captured, prefill[:8])
 
 
 @pytest.mark.parametrize("rows, num_streams", [(8, 2), (24, 4)])
