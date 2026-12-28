@@ -1,5 +1,9 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
+import json
+import os
+import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -13,6 +17,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 import numpy as np
 import torch
 
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.pd_disaggregation_hook import (
     _validate_deferred_decode_allocation,
 )
@@ -2132,6 +2137,47 @@ class TestAllocationIntegration(CustomTestCase):
             _validate_deferred_decode_allocation(
                 ServerArgs(**{**base, "enable_hierarchical_cache": True})
             )
+
+    def test_just_in_time_checks_the_resolved_attention_tp_size(self):
+        """Through the whole argument pipeline: DWDP sets attn_dp_size to tp_size
+        only after the PD hook, and such a prefill has attention TP 1."""
+        # Resolution writes environment variables.
+        enter_scope(self, patch.dict(os.environ))
+        model = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, model, ignore_errors=True)
+        with open(os.path.join(model, "config.json"), "w") as f:
+            json.dump(
+                {
+                    "architectures": ["LlamaForCausalLM"],
+                    "model_type": "llama",
+                    "hidden_size": 16,
+                    "intermediate_size": 32,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "num_hidden_layers": 2,
+                    "vocab_size": 128,
+                    "max_position_embeddings": 2048,
+                },
+                f,
+            )
+
+        def resolve(policy, **widths):
+            args = ServerArgs(
+                model_path=model,
+                device="cuda",
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="mooncake",
+                disaggregation_decode_allocation_policy=policy,
+                **widths,
+            )
+            args.resolve_once()
+            return resolution_result(args, "attn_dp_size")
+
+        self.assertEqual(resolve("just_in_time", tp_size=2, dwdp_size=2), 2)
+        self.assertEqual(resolve("just_in_time", tp_size=2, attn_dp_size=2), 2)
+        self.assertEqual(resolve("prefill_complete", tp_size=2), 1)
+        with self.assertRaisesRegex(ValueError, "attention TP size of one"):
+            resolve("just_in_time", tp_size=2)
 
 
 PACED_CHUNK = 100
