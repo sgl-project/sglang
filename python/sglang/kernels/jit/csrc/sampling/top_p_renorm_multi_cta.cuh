@@ -162,10 +162,12 @@ __global__ void __launch_bounds__(kApplyThreads) apply_write_kernel(
   }
 }
 
-// AirTopPRenormProb's workspace, followed by the apply step's [rows, 1024] partial sums.
+// AirTopPRenormProb's workspace. The apply step's [rows, 1024] partial sums reuse the
+// histograms, which nothing reads after the radix passes, so the scratch is no larger.
 template <bool kDeterministic>
 struct Workspace {
   using HisT = air::HisT<kDeterministic, float>;
+  static_assert(sizeof(float) * kApplyThreads <= sizeof(HisT) * air::NUM_BUCKETS);
 
   air::Counter<float>* counters;
   HisT* histograms;
@@ -178,16 +180,15 @@ struct Workspace {
     return (bytes + 255) / 256 * 256;
   }
 
-  // The byte offsets of AirTopPRenormProb, then the partials; the last entry is the total.
-  static auto offsets(uint32_t rows, uint32_t d) -> std::array<size_t, 7> {
+  // The byte offsets of AirTopPRenormProb; the last entry is the total.
+  static auto offsets(uint32_t rows, uint32_t d) -> std::array<size_t, 6> {
     const size_t buf_len = air::calcBufLen<float>(static_cast<air::IdxT>(d));
-    std::array<size_t, 7> at{};
+    std::array<size_t, 6> at{};
     at[1] = at[0] + align256(sizeof(air::Counter<float>) * rows);
     at[2] = at[1] + align256(sizeof(HisT) * air::NUM_BUCKETS * rows);
     at[3] = at[2] + align256(sizeof(air::IdxT) * air::NUM_BUCKETS * rows);
     at[4] = at[3] + align256(sizeof(float) * buf_len * rows);
     at[5] = at[4] + align256(sizeof(float) * buf_len * rows);
-    at[6] = at[5] + sizeof(float) * kApplyThreads * rows;
     return at;
   }
 
@@ -200,7 +201,7 @@ struct Workspace {
         reinterpret_cast<air::IdxT*>(bytes + at[2]),
         reinterpret_cast<float*>(bytes + at[3]),
         reinterpret_cast<float*>(bytes + at[4]),
-        reinterpret_cast<float*>(bytes + at[5]),
+        reinterpret_cast<float*>(bytes + at[1]),
     };
   }
 };
