@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::config::Config;
+use crate::config::{Config, DiscoveryBackend};
 use crate::discovery::{DiscoveryEvent, ModelId, WorkerId, WorkerMode, WorkerSpec};
 use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::state::kv_events::KvEventIndex;
@@ -901,6 +901,18 @@ async fn register_one(
             spec.bootstrap_port = new_port;
         }
     }
+    // Static discovery uses the URL as the worker ID and only seeds Plain as
+    // a default. Keep unresolved entries outside model pools so reconciliation
+    // can retry them without rejecting a correctly identified PD peer.
+    let awaiting_static_role = info.role_unresolved
+        && spec.id.0 == worker_url
+        && cfg
+            .as_ref()
+            .is_some_and(|c| matches!(&c.discovery, DiscoveryBackend::StaticUrls(_)));
+    if awaiting_static_role {
+        spec.model_ids.clear();
+    }
+
     // `--decode-dispatch-limit` sends a request to decode only once earlier
     // KV has arrived, and a default prefill engine computes only once decode
     // has bootstrapped, so the two would wait on each other: at most N
@@ -966,6 +978,9 @@ async fn register_one(
             "worker manager: refused to register worker due to mixed PD/plain configuration",
         );
         return Err(e.into());
+    }
+    if awaiting_static_role {
+        return Ok(());
     }
     // After the insert, so the log describes a worker that is actually taking
     // traffic — a spec refused above never reaches the wire at all.
