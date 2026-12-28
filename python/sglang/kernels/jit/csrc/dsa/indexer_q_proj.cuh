@@ -37,16 +37,16 @@ constexpr int ROW = K * 2 + 16;  // 3088 B padded smem row (ldmatrix rows on dis
 constexpr int RPC = 32;          // query rows per CTA
 
 struct Lay {
-  static constexpr int SM_W = 0;                          // [32][ROW]
-  static constexpr int SM_Q = SM_W + RPC * ROW;           // [MAXM][ROW] q_lora rows
-  static constexpr int SM_ZERO = SM_Q + MAXM * ROW;       // 128 B zeros
-  static constexpr int SM_WG = SM_ZERO + 128;             // [1024] fp32 head-gate weight slice
-  static constexpr int SM_RED = SM_WG + 1024 * 4;         // [8 warps][16 x 16] fp32
-  static constexpr int SM_HEAD = SM_RED + 8 * 256 * 4;    // leader: [MAXM][128] fp32 (bf16-rounded query)
-  static constexpr int SM_GP = SM_HEAD + MAXM * D * 4;    // leader: [4][MAXM] fp32 gate partials
-  static constexpr int SM_GR = SM_GP + 4 * MAXM * 4;      // [8 warps][MAXM] fp32 block-reduce scratch
-  static constexpr int SM_GQ = SM_GR + 8 * MAXM * 4;      // [MAXM][256] fp32 per-thread head-gate partials
-  static constexpr int SM_BAR = SM_GQ + MAXM * 256 * 4;   // mbarrier (weights), +8: leader's gather mbarrier
+  static constexpr int SM_W = 0;                         // [32][ROW]
+  static constexpr int SM_Q = SM_W + RPC * ROW;          // [MAXM][ROW] q_lora rows
+  static constexpr int SM_ZERO = SM_Q + MAXM * ROW;      // 128 B zeros
+  static constexpr int SM_WG = SM_ZERO + 128;            // [1024] fp32 head-gate weight slice
+  static constexpr int SM_RED = SM_WG + 1024 * 4;        // [8 warps][16 x 16] fp32
+  static constexpr int SM_HEAD = SM_RED + 8 * 256 * 4;   // leader: [MAXM][128] fp32 (bf16-rounded query)
+  static constexpr int SM_GP = SM_HEAD + MAXM * D * 4;   // leader: [4][MAXM] fp32 gate partials
+  static constexpr int SM_GR = SM_GP + 4 * MAXM * 4;     // [8 warps][MAXM] fp32 block-reduce scratch
+  static constexpr int SM_GQ = SM_GR + 8 * MAXM * 4;     // [MAXM][256] fp32 per-thread head-gate partials
+  static constexpr int SM_BAR = SM_GQ + MAXM * 256 * 4;  // mbarrier (weights), +8: leader's gather mbarrier
   static constexpr int SMEM = SM_BAR + 64;
 };
 
@@ -54,11 +54,11 @@ struct Params {
   const __nv_bfloat16* q;
   int ldq;  // [M, ldq] q_lora (normed, or raw when qn_w is set)
   const __nv_bfloat16* x;
-  int ldx;                          // [M, ldx] indexer input (hidden)
-  const __nv_bfloat16* wqb;         // [4096, 1536]
-  const float* wg;                  // [32, 4096]
-  const __nv_bfloat16* ext_query;   // optional [M, 4096]: run the q path on this query instead
-  __nv_bfloat16* query_out;         // optional [M, 4096]: the bf16 query
+  int ldx;                         // [M, ldx] indexer input (hidden)
+  const __nv_bfloat16* wqb;        // [4096, 1536]
+  const float* wg;                 // [32, 4096]
+  const __nv_bfloat16* ext_query;  // optional [M, 4096]: run the q path on this query instead
+  __nv_bfloat16* query_out;        // optional [M, 4096]: the bf16 query
   uint8_t* qfp8;
   float* wout;
   int M;
@@ -68,43 +68,80 @@ struct Params {
   float qn_eps;
 };
 
-__device__ __forceinline__ uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
-__device__ __forceinline__ void mbar_init(uint32_t bar, int cnt) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(cnt)); }
+__device__ __forceinline__ uint32_t smem_u32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void mbar_init(uint32_t bar, int cnt) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(cnt));
+}
 __device__ __forceinline__ void mbar_expect_tx(uint32_t bar, uint32_t bytes) {
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
-  asm volatile("{\n.reg .pred p;\nW%=:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n@!p bra W%=;\n}\n" ::"r"(bar), "r"(parity) : "memory");
+  asm volatile(
+      "{\n.reg .pred p;\nW%=:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n@!p bra W%=;\n}\n" ::"r"(bar),
+      "r"(parity)
+      : "memory");
 }
 __device__ __forceinline__ void bulk_g2s(uint32_t dst, const void* src, uint32_t bytes, uint32_t bar) {
-  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(dst), "l"(src), "r"(bytes), "r"(bar) : "memory");
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(dst),
+               "l"(src),
+               "r"(bytes),
+               "r"(bar)
+               : "memory");
 }
 __device__ __forceinline__ void ldsm_x4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(addr));
 }
-__device__ __forceinline__ void mma16816(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+__device__ __forceinline__ void
+mma16816(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ uint32_t cluster_rank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
-__device__ __forceinline__ uint32_t mapa(uint32_t a, uint32_t rank) { uint32_t r; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank)); return r; }
-__device__ __forceinline__ void st_cluster_f32(uint32_t a, float v) { asm volatile("st.shared::cluster.f32 [%0], %1;" ::"r"(a), "f"(v) : "memory"); }
+__device__ __forceinline__ uint32_t cluster_rank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+__device__ __forceinline__ uint32_t mapa(uint32_t a, uint32_t rank) {
+  uint32_t r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank));
+  return r;
+}
+__device__ __forceinline__ void st_cluster_f32(uint32_t a, float v) {
+  asm volatile("st.shared::cluster.f32 [%0], %1;" ::"r"(a), "f"(v) : "memory");
+}
 __device__ __forceinline__ void st_async_f32(uint32_t a, float v, uint32_t rbar) {
-  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [%0], %1, [%2];" ::"r"(a), "f"(v), "r"(rbar) : "memory");
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [%0], %1, [%2];" ::"r"(a), "f"(v), "r"(rbar)
+               : "memory");
 }
 __device__ __forceinline__ void cluster_sync() {
   asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
-__device__ __forceinline__ float ex2_approx(float x) { float y; asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
-__device__ __forceinline__ float div_full(float a, float b) { float y; asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
+__device__ __forceinline__ float ex2_approx(float x) {
+  float y;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ float div_full(float a, float b) {
+  float y;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+  return y;
+}
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-  for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  for (int o = 16; o; o >>= 1)
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
   return v;
 }
 
 template <bool kUsePDL>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_proj_kernel(const __grid_constant__ Params p) {
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1)
+    indexer_q_proj_kernel(const __grid_constant__ Params p) {
   constexpr int SM_W = Lay::SM_W, SM_Q = Lay::SM_Q, SM_ZERO = Lay::SM_ZERO, SM_WG = Lay::SM_WG;
   constexpr int SM_RED = Lay::SM_RED, SM_HEAD = Lay::SM_HEAD, SM_GP = Lay::SM_GP, SM_GQ = Lay::SM_GQ;
   constexpr int SM_BAR = Lay::SM_BAR;
@@ -122,7 +159,8 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_pr
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     mbar_expect_tx(bar, RPC * K * 2 + 1024 * 4);
     const __nv_bfloat16* wrow = p.wqb + (size_t)(h * D + c * RPC) * K;
-    for (int r = 0; r < RPC; ++r) bulk_g2s(smem_u32(smem + SM_W + r * ROW), wrow + (size_t)r * K, K * 2, bar);
+    for (int r = 0; r < RPC; ++r)
+      bulk_g2s(smem_u32(smem + SM_W + r * ROW), wrow + (size_t)r * K, K * 2, bar);
     bulk_g2s(smem_u32(smem + SM_WG), p.wg + (size_t)h * KG + c * 1024, 1024 * 4, bar);
     if (c == 0) mbar_expect_tx(bar2, 3u * (uint32_t)(RPC * M * 4 + M * 4));
   }
@@ -132,7 +170,8 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_pr
   uint4 qw[6];
   if (p.qn_w) {
 #pragma unroll
-    for (int j = 0; j < 6; ++j) qw[j] = __ldg(reinterpret_cast<const uint4*>(p.qn_w) + lane + 32 * j);
+    for (int j = 0; j < 6; ++j)
+      qw[j] = __ldg(reinterpret_cast<const uint4*>(p.qn_w) + lane + 32 * j);
   }
   if constexpr (kUsePDL) asm volatile("griddepcontrol.wait;" ::: "memory");
   if constexpr (kUsePDL) asm volatile("griddepcontrol.launch_dependents;");
@@ -159,10 +198,14 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_pr
         v[j] = *reinterpret_cast<const uint4*>(smem + SM_Q + m * ROW + (lane + 32 * j) * 16);
         const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&v[j]);
 #pragma unroll
-        for (int u = 0; u < 8; ++u) { const float f = __bfloat162float(e[u]); ss = fmaf(f, f, ss); }
+        for (int u = 0; u < 8; ++u) {
+          const float f = __bfloat162float(e[u]);
+          ss = fmaf(f, f, ss);
+        }
       }
 #pragma unroll
-      for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+      for (int o = 16; o; o >>= 1)
+        ss += __shfl_xor_sync(0xffffffffu, ss, o);
       float rstd;
       asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(rstd) : "f"(ss / (float)K + p.qn_eps));
 #pragma unroll
@@ -170,7 +213,8 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_pr
         __nv_bfloat16* e = reinterpret_cast<__nv_bfloat16*>(&v[j]);
         const __nv_bfloat16* w = reinterpret_cast<const __nv_bfloat16*>(&qw[j]);
 #pragma unroll
-        for (int u = 0; u < 8; ++u) e[u] = __float2bfloat16((__bfloat162float(e[u]) * rstd) * __bfloat162float(w[u]));
+        for (int u = 0; u < 8; ++u)
+          e[u] = __float2bfloat16((__bfloat162float(e[u]) * rstd) * __bfloat162float(w[u]));
         *reinterpret_cast<uint4*>(smem + SM_Q + m * ROW + (lane + 32 * j) * 16) = v[j];
       }
     }
@@ -198,7 +242,8 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_pr
     const int tile = warp & 1, part = warp >> 1;
     constexpr int NKS = (K / 16) / 4;  // 24 k-steps per warp
     const int ks0 = part * NKS;
-    const uint32_t sA = smem_u32(smem + SM_W + tile * 16 * ROW), sB = smem_u32(smem + SM_Q), zero = smem_u32(smem + SM_ZERO);
+    const uint32_t sA = smem_u32(smem + SM_W + tile * 16 * ROW), sB = smem_u32(smem + SM_Q),
+                   zero = smem_u32(smem + SM_ZERO);
     const int r8 = lane & 7, sel = lane >> 3;
     const uint32_t aBase = sA + (r8 + (sel & 1) * 8) * ROW + (sel >> 1) * 16;
     const int tok = r8 + (sel >> 1) * 8;
@@ -208,7 +253,8 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_pr
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
-      for (int j = 0; j < 8; ++j) ac[i][j] = 0.f;
+      for (int j = 0; j < 8; ++j)
+        ac[i][j] = 0.f;
     const bool two = M > 8;
 #pragma unroll
     for (int s0 = 0; s0 < NKS; s0 += 4) {
@@ -251,24 +297,31 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_pr
       const int tl = rr >> 4, f = rr & 15;
       float v = 0.f;
 #pragma unroll
-      for (int pp = 0; pp < 4; ++pp) v += red[(pp * 2 + tl) * 256 + f * 16 + tk];
+      for (int pp = 0; pp < 4; ++pp)
+        v += red[(pp * 2 + tl) * 256 + f * 16 + tk];
       const float vb = __bfloat162float(__float2bfloat16(v));
       if (p.query_out) p.query_out[(size_t)tk * (H * D) + h * D + c * RPC + rr] = __float2bfloat16(v);
       const uint32_t off = (uint32_t)((tk * D + c * RPC + rr) * 4);
-      if (c == 0) reinterpret_cast<float*>(smem + SM_HEAD)[tk * D + rr] = vb;
-      else st_async_f32(headR + off, vb, barR);
+      if (c == 0)
+        reinterpret_cast<float*>(smem + SM_HEAD)[tk * D + rr] = vb;
+      else
+        st_async_f32(headR + off, vb, barR);
     }
     // head-gate partial of this CTA's K slice: warp per token, fixed order (8 sequential, then butterfly)
     const float* gq = reinterpret_cast<const float*>(smem + SM_GQ);
     for (int m = warp; m < M; m += 8) {
       float sg = 0.f;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) sg += gq[m * 256 + lane * 8 + j];
+      for (int j = 0; j < 8; ++j)
+        sg += gq[m * 256 + lane * 8 + j];
 #pragma unroll
-      for (int o = 16; o; o >>= 1) sg += __shfl_xor_sync(0xffffffffu, sg, o);
+      for (int o = 16; o; o >>= 1)
+        sg += __shfl_xor_sync(0xffffffffu, sg, o);
       if (lane == 0) {
-        if (c == 0) reinterpret_cast<float*>(smem + SM_GP)[m] = sg;
-        else st_async_f32(gpR + (uint32_t)((c * MAXM + m) * 4), sg, barR);
+        if (c == 0)
+          reinterpret_cast<float*>(smem + SM_GP)[m] = sg;
+        else
+          st_async_f32(gpR + (uint32_t)((c * MAXM + m) * 4), sg, barR);
       }
     }
   }
@@ -283,16 +336,34 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) indexer_q_pr
     if (p.ext_query) {
       const uint2 raw = __ldcg(reinterpret_cast<const uint2*>(p.ext_query + (size_t)r * (H * D) + h * D + 4 * lane));
       const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&raw);
-      x0 = __bfloat162float(e[0]); x1 = __bfloat162float(e[1]); x2 = __bfloat162float(e[2]); x3 = __bfloat162float(e[3]);
+      x0 = __bfloat162float(e[0]);
+      x1 = __bfloat162float(e[1]);
+      x2 = __bfloat162float(e[2]);
+      x3 = __bfloat162float(e[3]);
     } else {
       const float4 v = reinterpret_cast<const float4*>(head + r * D)[lane];
-      x0 = v.x; x1 = v.y; x2 = v.z; x3 = v.w;
+      x0 = v.x;
+      x1 = v.y;
+      x2 = v.z;
+      x3 = v.w;
     }
     float a, b;
-    a = x0 + x1; b = x0 - x1; x0 = a; x1 = b;
-    a = x2 + x3; b = x2 - x3; x2 = a; x3 = b;
-    a = x0 + x2; b = x0 - x2; x0 = a; x2 = b;
-    a = x1 + x3; b = x1 - x3; x1 = a; x3 = b;
+    a = x0 + x1;
+    b = x0 - x1;
+    x0 = a;
+    x1 = b;
+    a = x2 + x3;
+    b = x2 - x3;
+    x2 = a;
+    x3 = b;
+    a = x0 + x2;
+    b = x0 - x2;
+    x0 = a;
+    x2 = b;
+    a = x1 + x3;
+    b = x1 - x3;
+    x1 = a;
+    x3 = b;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
       const bool hi = lane & o;
@@ -389,7 +460,8 @@ struct IndexerQProj {
     CHECK_HOST(m >= 1 && m <= MAXM) << "num_tokens " << m << " not in [1, " << MAXM << "]";
     CHECK_HOST(LDQ.unwrap() % 8 == 0 && LDX.unwrap() % 4 == 0)
         << "q / x row strides " << LDQ.unwrap() << " / " << LDX.unwrap();
-    CHECK_HOST(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 8 == 0)
+    CHECK_HOST(
+        reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 8 == 0)
         << "q / x alignment";
     Params p{};
     p.q = static_cast<const __nv_bfloat16*>(q.data_ptr());
