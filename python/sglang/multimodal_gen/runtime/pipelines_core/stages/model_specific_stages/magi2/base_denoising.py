@@ -507,9 +507,27 @@ class Magi2BaseDenoisingStage(DenoisingStage):
     def _resolve_magi2_16step_preset(
         self, primary_num_steps: int
     ) -> tuple[str, str, list[int]] | None:
+        overrides = self._cache_dit_request_overrides
+        raw_preset = overrides.get(
+            "scm_preset", os.environ.get("SGLANG_CACHE_DIT_SCM_PRESET")
+        )
+        preset_entry = (
+            _MAGI2_BASE_16STEP_PRESETS.get(str(raw_preset).strip().lower())
+            if raw_preset is not None
+            else None
+        )
+        # A MAGI-2 schedule is a 16-entry mask; at another step count it must
+        # not fall through to cache-dit's generic policy resolver.
+        if preset_entry is not None and primary_num_steps != len(
+            _MAGI2_BASE_DEFAULT_16STEP_SCM_MASK
+        ):
+            raise ValueError(
+                f"cache_dit_params.scm_preset {raw_preset!r} applies to a 16-step "
+                f"request, got {primary_num_steps} steps. Use 16 steps, omit the "
+                "preset, or pass scm_compute_bins and scm_cache_bins."
+            )
         if primary_num_steps != len(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK):
             return None
-        overrides = self._cache_dit_request_overrides
         has_custom_bins = (
             overrides.get("scm_compute_bins") is not None
             or overrides.get("scm_cache_bins") is not None
@@ -524,12 +542,6 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 "static",
                 list(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK),
             )
-        raw_preset = overrides.get(
-            "scm_preset", os.environ.get("SGLANG_CACHE_DIT_SCM_PRESET")
-        )
-        if raw_preset is None:
-            return None
-        preset_entry = _MAGI2_BASE_16STEP_PRESETS.get(str(raw_preset).strip().lower())
         if preset_entry is None:
             return None
         canonical_name, mask = preset_entry
