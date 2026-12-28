@@ -199,7 +199,6 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
     def _check_shard_q_replay(self, impl):
         backend = _make_backend()
         dsa = DSAMetadataManagementMixin()
-        dsa.dsa_shards_index_k = False
         dsa._prims_ts_prefill_shard_q = impl == "prims_ts"
         dsa._trtllm_prefill_shard_q = impl == "trtllm"
         dsa._is_in_breakable_cuda_graph = is_in_breakable_cuda_graph
@@ -225,7 +224,7 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
                     "topk_indices": torch.zeros(key.size, 2, dtype=torch.int32),
                 }
             )
-            if dsa.pp_topk_is_rank_local(ForwardMode.EXTEND):
+            if dsa.pp_topk_is_rank_local(ForwardMode.EXTEND, key.size):
                 proxy.mark_no_all_gather("topk_indices")
             return proxy
 

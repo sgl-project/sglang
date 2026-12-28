@@ -10,11 +10,7 @@ from typing import TYPE_CHECKING, Collection, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed
 
-from sglang.srt.configs.model_config import (
-    dsa_draft_shards_under_dcp,
-    dsa_kv_source_layers,
-    is_deepseek_dsa,
-)
+from sglang.srt.configs.model_config import dsa_kv_source_layers, is_deepseek_dsa
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
@@ -38,7 +34,6 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
@@ -1690,19 +1685,6 @@ class SchedulerPPMixin:
             tensor_dict[PP_ROUTED_EXPERTS_KEY] = result.routed_experts_output.topk
         return tensor_dict
 
-    def _pp_output_no_all_gather_keys(
-        self: Scheduler, tensor_dict: Dict[str, torch.Tensor]
-    ) -> Optional[set[str]]:
-        # A sharded draft seed addresses KV slots owned by this DCP rank.
-        if "draft_dsa_topk_indices" in tensor_dict and (
-            dsa_shards_index_k()
-            or dsa_draft_shards_under_dcp(
-                self.model_config.hf_text_config, get_parallel().attn_dcp_size
-            )
-        ):
-            return {"draft_dsa_topk_indices"}
-        return None
-
     def _pp_send_dict_to_next_stage(
         self: Scheduler,
         tensor_dict: Dict[str, torch.Tensor],
@@ -1711,10 +1693,6 @@ class SchedulerPPMixin:
         ready_event: Optional[torch.Event] = None,
         no_all_gather_keys: Optional[Collection[str]] = None,
     ):
-        if msg_type == "output":
-            output_keys = self._pp_output_no_all_gather_keys(tensor_dict)
-            if output_keys:
-                no_all_gather_keys = output_keys.union(no_all_gather_keys or ())
         # Warn once if using default untyped messages
         if msg_type == "default":
             logger.warning_once(
@@ -2588,7 +2566,6 @@ class SchedulerPPMixin:
                     recv_all_gather_group=(
                         None if self.pp_group.is_first_rank else all_gather_group
                     ),
-                    no_all_gather_keys=self._pp_output_no_all_gather_keys(send_dict),
                 )
             _handle_recv_dict(recv_dict)
         elif send_dict is not None:

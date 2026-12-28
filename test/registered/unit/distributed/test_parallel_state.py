@@ -655,31 +655,30 @@ def _run_pp_tensor_dict_gloo(rank, init_method):
         pp = make_group([[0, 2], [1, 3]])
         tp = make_group([[0, 1], [2, 3]])
         tp_rank = tp.rank_in_group
-        local_keys = {"topk_indices", "dcp_topk_length", "empty"}
+        local_keys = {"topk_indices", "empty"}
 
         def message(stage, rank_local):
             offset = 100 * stage + (10 * tp_rank if rank_local else 0)
+            topk = torch.arange(8, dtype=torch.int32).view(4, 2) + offset
             return {
                 "hidden_states": torch.arange(8).view(2, 4) + stage,
-                "topk_indices": torch.arange(8, dtype=torch.int32).view(2, 4) + offset,
-                "dcp_topk_length": torch.arange(2, dtype=torch.int32) + offset,
+                "stage": stage,
                 "empty": torch.empty((0, 4), dtype=torch.int32),
+                "topk_indices": topk.T,
                 "odd": torch.arange(3) + stage,
             }
 
         def check_message(received, stage, rank_local, gathered):
             expected = message(stage, rank_local)
             assert received.keys() == expected.keys()
-            for key, tensor in expected.items():
-                torch.testing.assert_close(received[key], tensor, rtol=0, atol=0)
+            for key, value in expected.items():
+                torch.testing.assert_close(received[key], value, rtol=0, atol=0)
 
             # Check the actual input to the TP collective: hidden_states still
             # travels as one slice, and only replicated divisible tensors gather.
-            keys = (
-                ["hidden_states"]
-                if rank_local
-                else ["hidden_states", "topk_indices", "dcp_topk_length"]
-            )
+            keys = ["hidden_states"]
+            if not rank_local:
+                keys.append("topk_indices")
             assert len(gathered.call_args_list) == len(keys)
             for key, call in zip(keys, gathered.call_args_list):
                 torch.testing.assert_close(
@@ -732,7 +731,7 @@ def _run_pp_tensor_dict_gloo(rank, init_method):
 
 class TestPPTensorDict(CustomTestCase):
     def test_rank_local_tensors_do_not_mix_tp_slots(self):
-        """Mixing two DCP ranks' physical slot IDs corrupts the PP payload."""
+        """Rank-local indices must cross PP intact while replicated states gather."""
         with TemporaryDirectory() as temp_dir:
             fork_ranks(
                 _run_pp_tensor_dict_gloo,

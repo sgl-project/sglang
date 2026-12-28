@@ -76,6 +76,9 @@ from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
+    DSAMetadataManagementMixin,
+)
 from sglang.srt.layers.attention.dsa.dsa_token_shard import dsa_token_shard_enabled
 from sglang.srt.layers.attention.dsa.utils import (
     maybe_prefetch_next_full_attention_kv,
@@ -3725,10 +3728,6 @@ class DeepseekV2Model(nn.Module):
                         f"PP stage starting at layer {self.start_layer} requires DSA "
                         "topk_indices from the previous stage."
                     )
-                lengths = pp_proxy_tensors.tensors.get("dcp_topk_length")
-                copy_lengths = getattr(dsa_backend, "copy_pp_dcp_topk_length", None)
-                if copy_lengths is not None and lengths is not None:
-                    copy_lengths(forward_batch.forward_mode, lengths)
         index_topk_share = IndexTopKShareState(forward_batch, initial_topk_indices)
         device = positions.device
         zero_allocator = BumpAllocator(
@@ -3834,22 +3833,12 @@ class DeepseekV2Model(nn.Module):
                         (0, get_dsa_index_topk(self.config)), dtype=torch.int32
                     )
                 proxy_tensors["topk_indices"] = topk_indices
-                mode = forward_batch.forward_mode
-                is_rank_local = getattr(dsa_backend, "pp_topk_is_rank_local", None)
-                if is_rank_local is not None and is_rank_local(mode):
+                if isinstance(dsa_backend, DSAMetadataManagementMixin) and (
+                    dsa_backend.pp_topk_is_rank_local(
+                        forward_batch.forward_mode, positions.shape[0]
+                    )
+                ):
                     proxy_tensors.mark_no_all_gather("topk_indices")
-                get_lengths = getattr(dsa_backend, "get_pp_dcp_topk_length", None)
-                lengths = get_lengths(mode) if get_lengths is not None else None
-                if lengths is not None:
-                    # Match top-k rows, including padding without metadata rows.
-                    rows = topk_indices.shape[0]
-                    lengths = lengths[:rows]
-                    if lengths.shape[0] < rows:
-                        lengths = torch.nn.functional.pad(
-                            lengths, (0, rows - lengths.shape[0])
-                        )
-                    proxy_tensors["dcp_topk_length"] = lengths
-                    proxy_tensors.mark_no_all_gather("dcp_topk_length")
             return proxy_tensors
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)

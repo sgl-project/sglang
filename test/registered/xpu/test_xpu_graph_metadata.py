@@ -1706,7 +1706,7 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertEqual(buf.shape, (16, 8))
             live_out = torch.full((10, 8), 3.0, dtype=torch.float32)
             bcg_backend._copy_output_to_buffer(live_out, buf, 10)
-            sliced = bcg_backend._slice_output(buf, 10)
+            sliced = bcg_backend._slice_output(buf, live_out, 10)
             self.assertEqual(sliced.shape, (10, 8))
             self.assertTrue(torch.all(sliced == 3.0).item())
 

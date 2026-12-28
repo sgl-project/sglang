@@ -100,6 +100,8 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
+    PRIMS_TS_SHARD_Q_MIN_ROWS,
+    TRTLLM_SHARD_Q_MIN_ROWS,
     DSAMetadataManagementMixin,
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
@@ -584,12 +586,6 @@ def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
     # The raw FP8 MLA cache layout: 576 B/token, no fp8_ds_mla tile scales.
     return backend in ("trtllm", "prims_ts")
 
-
-# A full-KV prims_ts prefill below this many rows keeps every row on every rank:
-# the q / output all-to-alls cost more than the replicated top-k reads.
-# Measured break-even on SM107 DCP8, 12 heads per rank, top-k 2048.
-_PRIMS_TS_SHARD_Q_MIN_ROWS = 2048
-_TRTLLM_SHARD_Q_MIN_ROWS = 512
 
 # Largest head count the kernel has been measured at. Above it BLOCK_H=64/128
 # makes the [BLOCK_H, 512] fp32 accumulator spill or miss SM120's smem budget.
@@ -1738,6 +1734,17 @@ class DeepseekSparseAttnBackend(
             object.__setattr__(metadata, "paged_mqa_schedule_metadata", new_schedule)
         else:
             metadata.paged_mqa_schedule_metadata.copy_(new_schedule)
+
+    def _dcp_topk_length_buffer(
+        self, forward_mode: ForwardMode, seqlens_expanded: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        # the sharded indexer writes each query row's local top-k count here
+        if not (
+            self.dsa_shards_index_k
+            and (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
+        ):
+            return None
+        return seqlens_expanded.new_empty(seqlens_expanded.shape[0])
 
     def _build_topk_v2_plan(
         self, seqlens_expanded: torch.Tensor
@@ -5408,7 +5415,7 @@ class DeepseekSparseAttnBackend(
                 else min(metadata.dsa_seqlens_expanded.shape[0], batch_size)
             )
             if (
-                live >= _TRTLLM_SHARD_Q_MIN_ROWS
+                live >= TRTLLM_SHARD_Q_MIN_ROWS
                 and get_shard_q_exchange(self._shard_q_group()[0]) is not None
             ):
                 shard_out = self._forward_trtllm_shard_q(
@@ -5566,7 +5573,7 @@ class DeepseekSparseAttnBackend(
                 else min(metadata.dsa_seqlens_expanded.shape[0], rows)
             )
         if (
-            live >= _PRIMS_TS_SHARD_Q_MIN_ROWS
+            live >= PRIMS_TS_SHARD_Q_MIN_ROWS
             # Without DCP only the peer-push exchange pays; over NCCL all-to-all
             # the row split is slower than the replicated prefill.
             and (
@@ -5614,9 +5621,9 @@ class DeepseekSparseAttnBackend(
         the indexer scores locally, so its top-k is never gathered. Small and
         image prefills also skip the per-layer TRT-LLM split checks."""
         shard_q_min_rows = (
-            _TRTLLM_SHARD_Q_MIN_ROWS
+            TRTLLM_SHARD_Q_MIN_ROWS
             if self._trtllm_prefill_shard_q
-            else _PRIMS_TS_SHARD_Q_MIN_ROWS
+            else PRIMS_TS_SHARD_Q_MIN_ROWS
         )
         if (
             not (self._prims_ts_prefill_shard_q or self._trtllm_prefill_shard_q)
