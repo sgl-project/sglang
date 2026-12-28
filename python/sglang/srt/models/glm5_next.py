@@ -87,10 +87,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
     cutlass_fp8_supported,
     use_triton_w8a8_fp8_kernel,
 )
-from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.quantization.unquant import (
     precompile_sm103_glm_tp4_splitk_tactics,
 )
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.quantization.vision import (
     VISION_ATTN_QKV_MAPPER,
     resolve_vision_quant_config,
