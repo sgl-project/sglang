@@ -97,25 +97,28 @@ def _resolve_local_ref(ref: Any, root_schema: Optional[dict]) -> Any:
     return target
 
 
-def _parameter_properties(
-    schema: Optional[dict],
-) -> dict[str, Any]:
-    """Read declared parameters through the root's chain of local references."""
-    properties = dict(get_schema_properties(schema))
+def _declared_parameters(schema: Optional[dict]) -> tuple[dict[str, Any], Any]:
+    """The properties a function's schema declares and its ``additionalProperties``,
+    read through the root's chain of local references. The outermost
+    ``additionalProperties`` wins; None when no schema of the chain sets it."""
+    properties: dict[str, Any] = {}
+    additional = None
     root = schema
     seen = set()
     while isinstance(schema, dict):
-        ref = schema.get("$ref")
-        if not isinstance(ref, str) or ref in seen:
-            break
-        seen.add(ref)
-        schema = _resolve_local_ref(ref, root)
         for name, value in get_schema_properties(schema).items():
             if name in properties:
                 properties[name] = {"allOf": [properties[name], value]}
             else:
                 properties[name] = value
-    return properties
+        if additional is None:
+            additional = schema.get("additionalProperties")
+        ref = schema.get("$ref")
+        if not isinstance(ref, str) or ref in seen:
+            break
+        seen.add(ref)
+        schema = _resolve_local_ref(ref, root)
+    return properties, additional
 
 
 def _named_types(declared: Union[str, list]) -> Optional[frozenset[str]]:
@@ -426,8 +429,7 @@ def _read_arguments(
     """
     if not body or body.isspace():
         return {}, False
-    properties = _parameter_properties(root_schema)
-    additional = (root_schema or {}).get("additionalProperties")
+    properties, additional = _declared_parameters(root_schema)
 
     def read(declared: Collection[str], **mode: bool) -> tuple[dict, _Parameters]:
         parameters = _parse_parameters(body, declared, **mode)
@@ -792,8 +794,7 @@ def _parameters_format(parameters: Any, strict: bool) -> Optional[Format]:
     """
     if not strict or not isinstance(parameters, dict):
         return StarFormat(content=_additional_parameter_format(set(), AnyTextFormat()))
-    properties = _parameter_properties(parameters)
-    additional = parameters.get("additionalProperties")
+    properties, additional = _declared_parameters(parameters)
     additional_allowed = additional not in (None, False)
     required_keys = _required_keys(parameters, parameters)
     for key in required_keys - set(properties):
