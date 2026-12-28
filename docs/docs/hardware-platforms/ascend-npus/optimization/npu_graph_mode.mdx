@@ -29,16 +29,6 @@ On Ascend:
 
 Treat “graph update stream exhaustion” / ACL Fill errors as a **capacity** problem from capturing too many graphs, not as a normal online recapture path. See [Troubleshooting](#troubleshooting-quick-reference).
 
-```mermaid
-flowchart LR
-  A[Server start / warmup] --> B[Capture configured decode bs / prefill buckets]
-  B --> C{Live batch}
-  C -->|bs in capture list after upward pad| D[Graph replay]
-  C -->|bs greater than max captured| E[Eager fallback]
-  E --> F[Restart with updated capture list if needed]
-  D --> G[Steady serving]
-```
-
 ## Enable and Configure
 
 ### Default behavior
@@ -61,8 +51,7 @@ sglang serve \
 | Flag | Default on NPU | Purpose |
 | --- | --- | --- |
 | `--cuda-graph-backend-decode` | `full` (decode graph on) | Set to `disabled` for eager decode. |
-| `--cuda-graph-backend-prefill` | `disabled` | Prefill graph off by default; set `breakable` to opt in. |
-| `--cuda-graph-backend-prefill=breakable` | opt-in | Breakable prefill graphs (token-bucket capture). On NPU, `breakable` is the only supported prefill graph backend value. |
+| `--cuda-graph-backend-prefill` | `disabled` | Prefill graph off by default. Set to `breakable` to opt in (token-bucket capture). On NPU, `breakable` is the only supported prefill graph backend value. |
 | `--cuda-graph-bs-decode` | auto / image defaults | Explicit list of decode batch sizes to capture, e.g. `1 4 8 16`. |
 | `--cuda-graph-bs-prefill` | unset until breakable | Explicit list of **aggregate token buckets** for breakable prefill capture (not request-count batch sizes). |
 | `--cuda-graph-max-bs-decode` | platform default | Upper bound on captured decode batch sizes when auto-selecting sizes. |
@@ -206,16 +195,19 @@ Traces are written under `SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/` (sam
 
 ## Model-Specific Starting Points
 
-Each model tutorial / Best Practices page documents recommended graph settings for a validated image. Prefer those lists over inventing a dense capture range:
+Start from the Ascend NPU [Deployment Best Practices Knowledge Base](/docs/hardware-platforms/ascend-npus/model-deployment/knowledge_base) for the model catalog and deployment decision flow. Each model tutorial / Best Practices page linked from that index documents recommended graph settings for a validated image. Prefer those lists over inventing a dense capture range.
+
+Examples:
 
 - [Qwen3-8B Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8b)
 - [Qwen3-235B-A22B Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b)
 - [DeepSeek-V3.2 Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2)
 
-For benchmark-backed launch commands, see the model-deployment [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b) pages and [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning).
+For benchmark-backed launch commands, see the linked Best Practices pages and [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning).
 
 ## See Also
 
+- [Deployment Best Practices Knowledge Base](/docs/hardware-platforms/ascend-npus/model-deployment/knowledge_base)
 - [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning)
 - [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling)
 - [Troubleshooting and FAQ](/docs/hardware-platforms/ascend-npus/faq)
