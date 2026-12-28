@@ -795,9 +795,10 @@ class FlashInferAttnBackend(AttentionBackend):
         )
 
     def _get_flashinfer_kv_buffer(self, layer_id: int):
-        k, v = self.kv_layers.read(layer_id).kv()
+        kv = self.kv_layers.read(layer_id).kv()
         if self.kv_page_size == 1:
-            return k, v
+            return kv
+        k, v = kv
         return self._as_kv_pages(k), self._as_kv_pages(v)
 
     def _as_kv_pages(self, buf: torch.Tensor) -> torch.Tensor:
