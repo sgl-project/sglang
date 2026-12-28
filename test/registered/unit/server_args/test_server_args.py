@@ -1080,6 +1080,22 @@ class TestPrepareServerArgs(CustomTestCase):
                 ["--model-path", "dummy", "--sampling-mask-max-tokens", "0"]
             ).resolve_once()
 
+    def test_triton_attention_num_kv_splits(self):
+        """--triton-attention-num-kv-splits must reject non-positive values."""
+        ServerArgs(model_path="dummy", triton_attention_num_kv_splits=1).resolve_once()
+        for invalid in ("0", "-1"):
+            with self.assertRaisesRegex(
+                ValueError, "--triton-attention-num-kv-splits must be positive"
+            ):
+                prepare_server_args(
+                    [
+                        "--model-path",
+                        "dummy",
+                        "--triton-attention-num-kv-splits",
+                        invalid,
+                    ]
+                ).resolve_once()
+
     def test_removed_options_name_their_replacement(self):
         """An environment variable that no longer works stops startup with a
         message naming what to use instead; so does a legacy `SGL_` prefix of a
