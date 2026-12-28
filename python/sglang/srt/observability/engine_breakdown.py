@@ -65,10 +65,14 @@ class EngineBreakdownClock:
             self._change(category, at_ns)
 
     def set_idle(self, is_idle: bool, at_ns: int) -> None:
-        """Follow the engine's idle latch from ``at_ns``."""
+        """Follow the engine's idle latch from ``at_ns``, which can precede later marks."""
         if is_idle == self._idle:
             return
         self._idle = is_idle
+        if is_idle:
+            # Idle takes the unsettled host time from at_ns on.
+            while len(self._segments) > 1 and self._segments[-1][0] >= at_ns:
+                self._segments.pop()
         self._change(BREAKDOWN_IDLE if is_idle else self._host_category, at_ns)
 
     def _change(self, category: str, at_ns: int) -> None:

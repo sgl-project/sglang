@@ -1556,12 +1556,16 @@ class SchedulerDisaggregationPrefillMixin:
             # bootstrap, transfer and cache workers reacquire the GIL.
             time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
 
+    def _engine_forward_in_flight(self: Scheduler) -> bool:
+        """Whether a launched forward's result is not processed yet."""
+        return bool(self.inflight_steps)
+
     def _mark_engine_breakdown(self: Scheduler, at_ns: Optional[int] = None) -> None:
         """Mark the engine breakdown category of the scheduler's state: a forward in flight, then prefill work waiting, else wrapup."""
         clock = self.engine_breakdown
         if clock is None:
             return
-        if self.inflight_steps:
+        if self._engine_forward_in_flight():
             category = BREAKDOWN_OTHER
         else:
             bootstrap_queue = self.disagg_prefill_bootstrap_queue

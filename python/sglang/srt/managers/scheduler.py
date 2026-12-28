@@ -7798,11 +7798,16 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
     def reports_engine_breakdown(self) -> bool:
-        """Whether this scheduler's loop drives the engine breakdown: a PD prefill loop that launches every forward through run_batch and keeps its role."""
+        """Whether this scheduler's loop drives the engine breakdown: a PD prefill loop that launches every forward through run_batch, keeps its role and runs on its engine's reporting stage."""
         return (
             self.disaggregation_mode == DisaggregationMode.PREFILL
             and not get_disagg().enable_pd_role_switch
+            and self.reports_engine_breakdown_from_stage()
         )
+
+    def reports_engine_breakdown_from_stage(self) -> bool:
+        """Whether this pipeline stage reports for its engine: only a loop without PP."""
+        return get_parallel().pp_size == 1
 
     def _pending_results(self, ignore_idle_batches: bool) -> int:
         """Results still to process, optionally excluding request-free batches."""
