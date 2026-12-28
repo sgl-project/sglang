@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     _get_varlen_absorbed_workspace_buffer,
     configured_varlen_absorbed_mla_supported,
     varlen_absorbed_extend_may_run,
+    varlen_absorbed_launch_fits,
     varlen_absorbed_mla_supported,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -53,7 +54,7 @@ class TestVarlenAbsorbedMLAGate(CustomTestCase):
 
 
 class TestVarlenAbsorbedCapabilityContract(CustomTestCase):
-    """ServerArgs and forward_extend must read the same capability predicate."""
+    """Which architectures and KV dtypes admit the varlen absorbed extend."""
 
     _BACKEND = "sglang.srt.layers.attention.trtllm_mla_backend"
 
@@ -142,6 +143,7 @@ class TestVarlenAbsorbedMLARouting(CustomTestCase):
         backend.disable_chunked_prefix_cache = False
         backend._varlen_absorbed_workspace_buffer = None
         backend._kv_shard_pool = None
+        backend.mla_runs_as_prefill_graph_break = False
 
         forward_batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
@@ -210,6 +212,54 @@ class TestVarlenAbsorbedMLARouting(CustomTestCase):
         self.assertFalse(metadata.fallback_to_flashinfer_impl)
         self.assertIs(metadata.block_kv_indices, block_table)
         self.assertEqual(metadata.max_seq_len_k, 3)
+
+    def test_oversized_cute_dsl_launch_keeps_the_paged_fallback(self):
+        # 96 heads x 1024 query rows = 768 query tiles per request; 86 requests
+        # give grid.y = 66048 > 65535, which FlashInfer's CuTeDSL MLA rejects.
+        self.assertTrue(varlen_absorbed_launch_fits(85, 1024, 96))
+        self.assertFalse(varlen_absorbed_launch_fits(86, 1024, 96))
+
+        backend = object.__new__(TRTLLMMLABackend)
+        backend.disable_chunked_prefix_cache = False
+        backend._varlen_absorbed_workspace_buffer = sentinel.workspace
+        backend._kv_shard_pool = None
+        backend.mla_runs_as_prefill_graph_break = False
+        backend.max_kv_len = 4096
+        backend.num_q_heads = 96
+        backend.backend = "cute-dsl"
+
+        # Everything the varlen branch reads is present, so a routing regression
+        # fails the assertions below rather than on a missing attribute.
+        extend_lens = [1024] + [1] * 85
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=len(extend_lens),
+            extend_prefix_lens_cpu=[0] * len(extend_lens),
+            extend_prefix_lens=torch.zeros(len(extend_lens), dtype=torch.int32),
+            extend_seq_lens_cpu=extend_lens,
+            seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
+            seq_lens_cpu=torch.tensor(extend_lens, dtype=torch.int32),
+            req_pool_indices=torch.arange(len(extend_lens), dtype=torch.int64),
+            spec_info=None,
+            iteration_ids=sentinel.iteration_ids,
+        )
+
+        with (
+            patch(f"{self._BACKEND}.is_in_breakable_cuda_graph", return_value=True),
+            patch.object(TRTLLMMLABackend, "_calc_padded_blocks", return_value=32),
+            patch.object(
+                TRTLLMMLABackend, "_create_block_kv_indices", autospec=True
+            ) as create_table,
+            patch.object(
+                FlashInferMLAAttnBackend, "init_forward_metadata"
+            ) as paged_fallback,
+        ):
+            backend.init_forward_metadata(forward_batch)
+
+        create_table.assert_not_called()
+        paged_fallback.assert_called_once_with(forward_batch)
+        self.assertTrue(backend.forward_prefill_metadata.fallback_to_flashinfer_impl)
+        self.assertIsNone(backend.forward_prefill_metadata.block_kv_indices)
 
 
 class TestVarlenAbsorbedMLADispatchContract(CustomTestCase):

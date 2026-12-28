@@ -12,7 +12,7 @@ from test_unified_stage_capacity import (
 
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
     build_unified_bundle,
@@ -54,8 +54,7 @@ def _limits_worker(rank, path):
 
     from sglang.srt.managers.req_types import FINISH_ABORT
     from sglang.srt.managers.tp_worker import TpModelWorker
-    from sglang.srt.mem_cache import kv_cache_builder
-    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.mem_cache import tree_cache_builder
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
@@ -71,10 +70,7 @@ def _limits_worker(rank, path):
     allocator = build_unified_bundle(
         _FULL_WINDOW_STAGES[rank]
     ).token_to_kv_pool_allocator
-    configurator = KVCacheConfigurator.__new__(KVCacheConfigurator)
-    configurator.is_hybrid_swa = True
     runner = ModelRunner.__new__(ModelRunner)
-    runner.kv_cache_configurator = configurator
     runner.is_hybrid_swa = True
     runner.max_total_num_tokens = runner.full_max_total_num_tokens = 64
     runner.swa_max_total_num_tokens = 64
@@ -88,7 +84,9 @@ def _limits_worker(rank, path):
     runner.forward_stream = None
     worker = NS(
         model_runner=runner,
-        model_config=NS(context_len=1 << 14),
+        model_config=NS(
+            context_len=1 << 14, hf_config=NS(architectures=["LlamaForCausalLM"])
+        ),
         random_seed=0,
         device="cpu",
         dllm_algorithm=None,
@@ -108,7 +106,7 @@ def _limits_worker(rank, path):
             get_memory().override(enable_unified_memory=True),
         ):
             # The scheduler's startup order: the final pool, then its limits.
-            kv_cache_builder.agree_on_stage_request_capacity(tp_worker=worker)
+            tree_cache_builder.agree_on_stage_request_capacity(tp_worker=worker)
             info = TpModelWorker.get_worker_info(worker)
             max_req_len, max_req_input_len = info[4], info[5]
             outcomes = []
@@ -142,10 +140,8 @@ class TestStageRequestLimits(CustomTestCase):
         reject, or auto-truncate, a prompt between their own limits alike."""
         import tempfile
 
-        import torch.multiprocessing as mp
-
         with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(_limits_worker, args=(tmp + "/rendezvous",), nprocs=2, join=True)
+            fork_ranks(_limits_worker, args=(tmp + "/rendezvous",), nprocs=2)
 
 
 # A FULL-only stage, as an uneven layer split can leave beside a FULL + window one.
@@ -187,7 +183,7 @@ def _stage_shares_worker(rank, path, geometries, unlike):
 
     import torch.distributed as dist
 
-    from sglang.srt.mem_cache import kv_cache_builder
+    from sglang.srt.mem_cache import tree_cache_builder
     from sglang.srt.runtime_context import get_memory, get_parallel
 
     setup_allocator_context()
@@ -209,7 +205,7 @@ def _stage_shares_worker(rank, path, geometries, unlike):
         ):
             before = None if unlike else _ratio_host_sizes(allocator)
             try:
-                kv_cache_builder.agree_on_stage_request_capacity(tp_worker=worker)
+                tree_cache_builder.agree_on_stage_request_capacity(tp_worker=worker)
             except ValueError as error:
                 record = str(error)
             else:
@@ -235,14 +231,11 @@ class TestStageShares(CustomTestCase):
     def _spawn(self, geometries, unlike):
         import tempfile
 
-        import torch.multiprocessing as mp
-
         with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(
+            fork_ranks(
                 _stage_shares_worker,
                 args=(tmp + "/rendezvous", geometries, unlike),
                 nprocs=2,
-                join=True,
             )
 
     def test_stages_with_unlike_sub_pools_fail_alike_at_startup(self):
@@ -297,8 +290,10 @@ def _loop_worker(rank, path, level, drift_round):
         def __init__(self):
             self.token_to_kv_pool_allocator = allocator
             self.tree_cache = None
+            self.enable_unified_cache_external_linker = False
             self.recv_skipper = None
             self.uocr_runtime = None
+            self.mm_feature_receive_budget = None
             self.device = "cpu"
             self.spec_algorithm = NS(is_none=lambda: True)
             self.pp_group = NS(
@@ -312,8 +307,14 @@ def _loop_worker(rank, path, level, drift_round):
                 take_inputs=lambda reqs, stop_at_pause: list(reqs),
                 may_launch=lambda: True,
             )
-            self.request_receiver = NS(recv_requests=self._recv_requests)
+            self.request_receiver = NS(
+                recv_requests=self._recv_requests,
+                send_pp_reqs=lambda reqs: self._pp_send_pyobj_to_next_stage(
+                    reqs, async_send=True
+                ),
+            )
             self.flush_wrapper = NS(prepare_pp_probe=lambda vote: False)
+            self.checkpoint_manager = NS(pp_step=lambda all_ranks: None)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)
             self.invariant_checker = NS(run=lambda *args: None)
             self.new_token_ratio_tracker = NS(current=0.5)
@@ -428,15 +429,12 @@ class TestStageCapacityInThePipelineLoop(CustomTestCase):
         requests; with invariant checks on, their decision digests match."""
         import tempfile
 
-        import torch.multiprocessing as mp
-
         for level in (0, 2):
             with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
-                mp.spawn(
+                fork_ranks(
                     _loop_worker,
                     args=(tmp + "/rendezvous", level, None),
                     nprocs=3,
-                    join=True,
                 )
 
     def test_a_stage_that_drifts_fails_its_digest_check(self):
@@ -445,12 +443,10 @@ class TestStageCapacityInThePipelineLoop(CustomTestCase):
         import os
         import tempfile
 
-        import torch.multiprocessing as mp
-
         with tempfile.TemporaryDirectory() as tmp:
             path = tmp + "/rendezvous"
             with self.assertRaises(Exception):
-                mp.spawn(_loop_worker, args=(path, 2, 5), nprocs=3, join=True)
+                fork_ranks(_loop_worker, args=(path, 2, 5), nprocs=3)
             self.assertTrue(os.path.exists(path + ".failed1"), os.listdir(tmp))
             with open(path + ".failed1") as f:
                 self.assertIn("stage_capacity_agreement", f.read())

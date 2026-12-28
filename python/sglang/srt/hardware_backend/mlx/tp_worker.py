@@ -29,7 +29,8 @@ from sglang.srt.hardware_backend.mlx.sampling import (
     MlxStepLogprobs,
     lazy_logprob_arrays,
 )
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -120,6 +121,10 @@ class MlxTpModelWorker(TpModelWorker):
         # rid -> req.retraction_count when its MLX state was created.
         self._req_retraction_count: dict[str, int] = {}
         self._mlx_pool_initialized = False
+
+    def alloc_memory_pool(self, *args, **kwargs):
+        """MLX pre-allocates its stub pools during __init__; only assert capacity."""
+        self.assert_memory_pool_capacity()
 
     def get_pad_input_ids_func(self):
         """Override since the stub ModelRunner has no real model."""

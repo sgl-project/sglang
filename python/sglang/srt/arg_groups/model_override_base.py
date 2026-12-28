@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 MODEL_OVERRIDES: Dict[str, Dict[str, Any]] = {
     # These models require bfloat16 regardless of the requested dtype.
     "MistralLarge3ForCausalLM": {"dtype": "bfloat16"},
+    "MistralLarge4ForCausalLM": {"dtype": "bfloat16"},
     "PixtralForConditionalGeneration": {"dtype": "bfloat16"},
 }
 
@@ -274,6 +275,21 @@ def startup_weight_load_overlap_of(cfg: Any) -> bool:
     return cfg.startup_weight_load_mode == "overlap"
 
 
+def launches_before_result_of(cfg: Any) -> bool:
+    """`launches_before_result`: the overlap loop only (the scheduler picks the
+    PP loop first). MLX's overlap loop also launches before the result, but no
+    reader handles it, so the fact stays False there."""
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+
+    return cfg.pp_size == 1 and not cfg.disable_overlap_schedule and not use_mlx()
+
+
+def runs_ahead_of_forwards_of(cfg: Any) -> bool:
+    """`runs_ahead_of_forwards`: the torch overlap and PP loops. MLX's overlap
+    loop is not covered, as for `launches_before_result`."""
+    return cfg.pp_size > 1 or launches_before_result_of(cfg)
+
+
 def decode_state_free_radix_of(cfg: Any) -> bool:
     """Whether a PD decode radix tree keeps FULL KV only; hybrid-SSM models only."""
     from sglang.srt.environ import envs
@@ -296,6 +312,19 @@ def mamba_extra_buffer_of(cfg: Any) -> bool:
     return cfg.disable_radix_cache is False and cfg.mamba_radix_cache_strategy in (
         "extra_buffer",
         "extra_buffer_lazy",
+    )
+
+
+def mamba_decode_tracking_of(cfg: Any) -> bool:
+    if cfg.disable_mamba_decode_tracking:
+        if cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "Disabling Mamba decode tracking does not support speculative decoding"
+            )
+        return False
+    return mamba_extra_buffer_of(cfg) and not (
+        cfg.hybrid_cache_checkpoints_level == 2
+        and cfg.hybrid_cache_checkpoint_policy == "prefill"
     )
 
 
@@ -467,18 +496,6 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
             return "triton"
 
 
-def _dspark_verify_on_decode_backend(backend: Optional[str], q_len: int) -> bool:
-    """Whether the MLA decode backend can serve a q_len-wide target verify."""
-    if backend == "trtllm_mla":
-        return True
-    if backend == "cutedsl_mla":
-        # cute-dsl monolithic MLA decode folds the verify tokens into the head
-        # dim (fold_sq), so it serves any DSPARK verify width. Needs flashinfer
-        # >= 0.6.15 (older builds reject q_len >= 5).
-        return True
-    return False
-
-
 def _is_mxfp4_pack_quantized(hf_config: Any) -> bool:
     qc = getattr(
         getattr(hf_config, "text_config", hf_config), "quantization_config", None
@@ -502,3 +519,20 @@ def is_no_spec_infer_or_topk_one(cfg):
         cfg.speculative_eagle_topk == 1
         and (cfg.page_size == 1 or cfg.page_size is None)
     )
+
+
+def require_static_dspark_ragged_verify(cfg: Any, context: str) -> None:
+    if (cfg.speculative_algorithm or "").upper() != "DSPARK":
+        return
+    # lazy: ragged_verify imports torch at top level.
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    ragged_mode = read_ragged_verify_mode()
+    if ragged_mode is not RaggedVerifyMode.STATIC:
+        raise ValueError(
+            f"{context} requires SGLANG_RAGGED_VERIFY_MODE=static: "
+            f"verify assumes a uniform window per request (got {ragged_mode.value!r})."
+        )

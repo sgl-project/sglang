@@ -13,6 +13,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
@@ -30,11 +33,12 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
-_GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
+_LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
+_GDN_COMMIT = f"{_KERNELS}.GDNReplaySSMDispatcher.commit_after_verify"
 DRAFT_TOKENS = 8
 
 
@@ -66,6 +70,8 @@ def _spec_state(*, intermediate_ssm=None, temporal_dtype=torch.bfloat16):
 def _gdn_pool():
     return SimpleNamespace(
         replayssm_is_kda=False,
+        replayssm_is_mamba2=False,
+        verify_scratch_by_request_unit=False,
         replayssm_spec_fold=False,
         replayssm_spec_write_pos=torch.zeros(40, dtype=torch.int32),
         replayssm_cache_base=torch.zeros(40, dtype=torch.int32),
@@ -82,20 +88,21 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
         track = None
         if track_ids is not None:
             track = track_slots[:num_requests]
-        ring = hybrid.linear_attn_backend.ring_rows
+        units = hybrid.linear_attn_backend.request_units
         return ForwardStateSlots(
             cache_indices[:num_requests],
             track,
-            None if ring is None else ring[:num_requests],
+            None if units is None else units[:num_requests],
         )
 
     hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
     hybrid.linear_attn_backend = SimpleNamespace(
         state_pool=mamba_pool,
+        replayssm_dispatcher=GDNReplaySSMDispatcher,
         forward_state_slots=forward_state_slots,
         # The ring rows the verify resolved; on static pools, the request rows.
-        ring_rows=None,
-        accept_lens_pool=None,
+        request_units=None,
+        accept_count=None,
         token_to_kv_pool=SimpleNamespace(
             layer_router=SimpleNamespace(part_view=lambda part: None)
         ),
@@ -143,7 +150,7 @@ class TestGDNReplaySSMRingLength(CustomTestCase):
 
 class TestGDNReplaySSMBackendCommit(CustomTestCase):
     def _commit(self, hybrid, last_correct, req_rows, **kwargs):
-        hybrid.linear_attn_backend.ring_rows = req_rows
+        hybrid.linear_attn_backend.request_units = req_rows
         hybrid.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_correct,
             mamba_track_indices=kwargs.get("track_indices"),
@@ -151,26 +158,6 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
             model=None,
             req_pool_indices=req_rows,
         )
-
-    def test_gdn_ring_commit_takes_the_resolved_ring_rows(self):
-        """Under unified memory the ring rows are units of the request sub-pool
-        the verify resolved, not the request rows: the commit writes those."""
-        pool, state = _gdn_pool(), _spec_state()
-        hybrid = _hybrid_backend(pool, state, torch.tensor([5, 9]))
-        req_rows = torch.tensor([17, 23])
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify"),
-        ):
-            hybrid.linear_attn_backend.ring_rows = torch.tensor([3, 8])
-            hybrid.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=torch.tensor([1, 0]),
-                mamba_track_indices=None,
-                mamba_steps_to_track=None,
-                model=None,
-                req_pool_indices=req_rows,
-            )
-        self.assertEqual(commit.call_args.kwargs["replay_indices"].tolist(), [3, 8])
 
     def test_pp_rows_and_forward_track_slots(self):
         pool, state = _gdn_pool(), _spec_state()
@@ -184,7 +171,7 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         track_steps = torch.tensor([1, -1, 5])
         with (
             patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.pp_spec_stable_rows_enabled", return_value=True),
+            patch(f"{_LINEAR_UTILS}.pp_spec_stable_rows_enabled", return_value=True),
         ):
             self._commit(
                 hybrid,

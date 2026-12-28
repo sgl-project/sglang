@@ -22,16 +22,14 @@ start of the next draft.
 from __future__ import annotations
 
 import logging
-import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
-from sglang.srt.layers.moe.utils import (
-    draft_model_build_scope,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
+from sglang.srt.configs.model_execution import (
+    draft_model_scope,
+    in_draft_model_scope,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -39,7 +37,7 @@ from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disable
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.runtime_context import (
     attention_backends,
     get_device,
@@ -47,7 +45,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
@@ -65,7 +63,6 @@ from sglang.srt.speculative.frozen_kv_mtp_utils import (
     position_for_batch,
     select_last_extend_hidden,
     set_frozen_kv_positions,
-    target_kv_pool_view,
 )
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -76,7 +73,6 @@ from sglang.srt.speculative.spec_utils import (
     select_top_k_tokens,
     spec_stage_span,
 )
-from sglang.srt.utils import get_available_gpu_memory
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -86,14 +82,20 @@ from sglang.srt.utils.common import fast_topk
 
 logger = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.runner import BaseRunner
 
-class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
+
+class FrozenKVMTPDraftWorker(TpModelWorker):
     """Frozen-KV MTP draft worker.
 
     The assistant reads target KV only. It reuses EAGLE's verify input/output
     contract, but owns the seed and recurrent draft loop because there is no
     assistant-side KV extension.
     """
+
+    cuda_graph_runner: Optional[BaseRunner] = None
+    cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
 
     def __init__(
         self,
@@ -102,8 +104,6 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         nccl_port: int,
         target_worker: TpModelWorker,
     ):
-        EagleDraftWorkerBase.__init__(self)
-
         self.server_args = server_args
         self.topk = get_spec().speculative_eagle_topk
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -125,7 +125,6 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         # the worker can be built before the target pool exists (see #29021).
         self.req_to_token_pool = None
         self.token_to_kv_pool_allocator = None
-        self.draft_pool_config: Optional[MemoryPoolConfig] = None
 
         self.hot_token_id = None
 
@@ -137,14 +136,9 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
-            draft_model_build_scope(),
+            draft_model_scope(),
         ):
-            # Both base classes own initialization, so initialize TpModelWorker
-            # explicitly after EagleDraftWorkerBase above.
-            TpModelWorker.__init__(
-                self,
+            super().__init__(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
@@ -189,19 +183,12 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
 
-        self.draft_pool_config = MemoryPoolConfig(
-            max_total_num_tokens=64,  # Dummy value
-            max_running_requests=memory_pool_config.max_running_requests,
-        )
-
-        # NOTE: call TpModelWorker explicitly -- EagleDraftWorkerBase precedes it in
-        # the MRO and its alloc_memory_pool is a no-op stub.
-        TpModelWorker.alloc_memory_pool(
-            self,
-            memory_pool_config=self.draft_pool_config,
+        super().alloc_memory_pool(
+            memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
+            token_to_kv_pool=self.target_worker.model_runner.token_to_kv_pool,
         )
 
         if hasattr(self.draft_model_runner.model, "bind_frozen_kv_context"):
@@ -211,22 +198,27 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
         ):
-            TpModelWorker.init_attention_backends(self)
+            super().init_attention_backends()
             self.draft_attn_backend = self._init_draft_attn_backend()
             self.draft_model_runner.draft_attn_backend = self.draft_attn_backend
 
-    def init_cuda_graphs(self):
+    def init_cuda_graphs(self) -> None:
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
         ):
-            TpModelWorker.init_cuda_graphs(self, capture_decode_cuda_graph=False)
+            super().init_cuda_graphs(capture_decode_cuda_graph=False)
             self._capture_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        return [
+            *super().cuda_graph_runners(),
+            self.cuda_graph_runner,
+            self.cuda_graph_runner_for_draft_extend,
+        ]
 
     @property
     def draft_model_runner(self):
@@ -287,6 +279,7 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
 
         return TRTLLMHAAttnBackend(self.draft_model_runner, skip_prefill=True)
 
+    @in_draft_model_scope
     def _bind_kv_context(self) -> None:
         draft_model = self.draft_model_runner.model
         if not hasattr(draft_model, "build_frozen_kv_mtp_context") or not hasattr(
@@ -308,11 +301,6 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
 
     def _frozen_kv_target_view(self, forward_batch: ForwardBatch):
         return frozen_kv_target_view(
-            forward_batch, self.kv_context, self.draft_attn_backend
-        )
-
-    def _target_kv_pool_view(self, forward_batch: ForwardBatch):
-        return target_kv_pool_view(
             forward_batch, self.kv_context, self.draft_attn_backend
         )
 
@@ -374,10 +362,10 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
             iteration_cols=forward_batch.iteration_cols,
             spec_info=None,
         )
-        with self._frozen_kv_target_view(forward_batch):
-            self.draft_attn_backend.init_forward_metadata_out_graph(fb_view)
+        self.draft_attn_backend.init_forward_metadata_out_graph(fb_view)
 
     def _capture_cuda_graphs(self) -> None:
+        self.cuda_graph_runner = None
         # Even a one-step frozen draft runs the assistant seed forward.
         if cuda_graph_fully_disabled() or self.speculative_num_steps <= 0:
             return
@@ -394,20 +382,9 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         )
 
         logger.info("Capture Frozen-KV MTP draft cuda graph begin.")
-        tic = time.perf_counter()
-        before_mem = get_available_gpu_memory(self.device, self.gpu_id)
-        self.cuda_graph_runner = FrozenKVMTPCudaGraphRunner(self)
-        after_mem = get_available_gpu_memory(self.device, self.gpu_id)
-        self._specialized_graph_memory_usage["draft_decode"] = (
-            self._specialized_graph_memory_usage.get("draft_decode", 0.0)
-            + before_mem
-            - after_mem
-        )
-        self._specialized_graph_time_usage["draft_decode"] = (
-            self._specialized_graph_time_usage.get("draft_decode", 0.0)
-            + time.perf_counter()
-            - tic
-        )
+        with measure_graph_capture("draft_decode", self.device, self.gpu_id) as capture:
+            self.cuda_graph_runner = FrozenKVMTPCudaGraphRunner(self)
+        self.cuda_graph_runner.capture_usage = capture.usage
         logger.info("Capture Frozen-KV MTP draft cuda graph end.")
 
     def _select_last_extend_hidden(
@@ -541,6 +518,15 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         )
 
     def draft_forward(self, forward_batch: ForwardBatch):
+        if self.kv_context is None:
+            raise RuntimeError(
+                "Frozen-KV MTP draft forward called before the model was bound; "
+                "bind the frozen KV context first."
+            )
+        assert (
+            self.draft_attn_backend.token_to_kv_pool
+            is self.kv_context.target_token_to_kv_pool
+        ), "Frozen-KV MTP draft attention backend must borrow the target KV pool."
         spec_info = forward_batch.spec_info
         assert isinstance(spec_info, FrozenKVMTPDraftInput)
 
@@ -569,12 +555,9 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         forward_batch.spec_info.hidden_states = seed_prev_hidden
         self._set_positions(forward_batch)
 
-        with (
-            self._target_kv_pool_view(forward_batch),
-            forward_context(
-                ForwardContext(attn_backend=self.draft_attn_backend),
-                forward_batch=forward_batch,
-            ),
+        with forward_context(
+            ForwardContext(attn_backend=self.draft_attn_backend),
+            forward_batch=forward_batch,
         ):
             seed_output = self.draft_model_runner.forward(forward_batch).logits_output
 
@@ -615,12 +598,9 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
             forward_batch.spec_info.hidden_states = hidden_states
             self._set_positions(forward_batch)
 
-            with (
-                self._target_kv_pool_view(forward_batch),
-                forward_context(
-                    ForwardContext(attn_backend=self.draft_attn_backend),
-                    forward_batch=forward_batch,
-                ),
+            with forward_context(
+                ForwardContext(attn_backend=self.draft_attn_backend),
+                forward_batch=forward_batch,
             ):
                 logits_output = self.draft_model_runner.forward(
                     forward_batch
@@ -645,11 +625,6 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         return organize_draft_results(
             score_list, token_list, parents_list, self.speculative_num_draft_tokens
         )
-
-    def draft_extend(self):
-        # EagleDraftWorkerBase contract. Frozen has no draft-KV extend forward; the
-        # orchestrator calls `_draft_extend_for_{prefill,decode}` directly.
-        pass
 
     def _draft_extend_for_prefill(
         self,
@@ -745,6 +720,9 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
+    def refresh_weight_copies(self) -> None:
+        return
+
     @property
     def spec_v2_attn_backends(self) -> tuple:
         # Frozen draft touches no draft-extend backend; only target + draft.
@@ -753,9 +731,7 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
             self._draft_worker.draft_attn_backend,
         )
 
-    def forward_batch_generation(
-        self, batch: ScheduleBatch, on_publish=None, grammar_barrier=None
-    ):
+    def forward_batch_generation(self, batch: ScheduleBatch, on_publish=None):
         # Mirrors EAGLEWorkerV2.forward_batch_generation; the only frozen-specific
         # change is the idle draft-input (FrozenKVMTPDraftInput + recurrent hidden
         # size). The draft / seed-based draft-extend hooks are FrozenKVMTPDraftWorker's.
@@ -774,8 +750,7 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
             # Draft prefill seed (no forward).
             with (
                 draft_tp_context(self.draft_worker.parallel_layout),
-                speculative_moe_backend_context(),
-                speculative_moe_a2a_backend_context(),
+                draft_model_scope(),
                 spec_stage_span("draft_extend"),
             ):
                 batch_output.next_draft_input = (
@@ -794,21 +769,19 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
                 batch.spec_info = self.draft_worker._idle_seed()
             with (
                 draft_tp_context(self.draft_worker.parallel_layout),
-                speculative_moe_backend_context(),
-                speculative_moe_a2a_backend_context(),
+                draft_model_scope(),
                 spec_stage_span("draft"),
             ):
                 verify_input = self.draft_worker.draft(batch)
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
-            batch_output = self.verify(batch, grammar_barrier=grammar_barrier)
+            batch_output = self.verify(batch)
             # Publish before draft-extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             with (
                 draft_tp_context(self.draft_worker.parallel_layout),
-                speculative_moe_backend_context(),
-                speculative_moe_a2a_backend_context(),
+                draft_model_scope(),
                 spec_stage_span("draft_extend"),
             ):
                 self.draft_worker._draft_extend_for_decode(batch, batch_output)

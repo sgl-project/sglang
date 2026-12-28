@@ -2,6 +2,7 @@
 """Weightless Nomas tests: DiT segment session, pipeline stages and request contracts."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.nomas import (
     NomasPipelineConfig,
     nomas_postprocess_text,
 )
+from sglang.multimodal_gen.runtime.layers import nomas_ops
 from sglang.multimodal_gen.runtime.layers.kvcache.nomas_segment_cache import (
     NomasAttentionPlan,
 )
@@ -31,11 +33,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
     _quantize_block_fp8_activation,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
-    TransformerLoader,
-)
-from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import VAELoader
-from sglang.multimodal_gen.runtime.loader.nomas_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
     FP8_CHECKPOINT_FORMAT,
     Fp8Linear,
     NomasInt8Config,
@@ -44,6 +42,10 @@ from sglang.multimodal_gen.runtime.loader.nomas_weights import (
     inspect_nomas_fp8_checkpoint,
     inspect_nomas_int8_checkpoint,
 )
+from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
+    TransformerLoader,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import VAELoader
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
@@ -324,6 +326,61 @@ def test_offline_graph_replays_with_current_action_mask(with_camera):
     assert not runner.entries and model.offline_graph(warmup=False) is None
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA",
+)
+@torch.inference_mode()
+def test_offline_graph_uses_current_per_layer_history():
+    from functools import partial
+
+    from msgspec.structs import replace
+
+    model = tiny_model("cuda", "flex").bfloat16()
+    runner = model.offline_graph(warmup=True)
+    shape = (2, 2, 2)
+    second = replace(
+        condition("cuda", torch.bfloat16, True),
+        camera_embedding=None,
+        camera_has_mask=None,
+    )
+    finals = []
+    for i, padded in enumerate((True, False, True)):
+        first = replace(
+            condition("cuda", torch.bfloat16, padded),
+            camera_embedding=None,
+            camera_has_mask=None,
+        )
+
+        def generate(predict):
+            session = NomasLatentSession(model, cache_capacity=16, seed=17, steps=2)
+            if predict is not None:
+                predict = partial(predict, cache=session.cache)
+            first_latent = session.generate_segment(
+                shape, first, cache_segment=True, graph_predict=predict
+            )
+            assert session.cache.valid_length == 16
+            history = [
+                {k: t.clone() for k, t in v.items()} for v in session.cache.layers
+            ]
+            second_latent = session.generate_segment(
+                shape, second, cache_segment=False, graph_predict=predict
+            )
+            return first_latent, history, second_latent
+
+        ref, reference_cache, last = generate(None)
+        out, cache, actual = generate(partial(runner.predict, warmup=i == 0))
+        assert torch.equal(ref, out) and torch.equal(last, actual)
+        assert len(runner.entries) == 1
+        for ref_layer, layer in zip(reference_cache, cache, strict=True):
+            for name in ("k", "v"):
+                assert torch.equal(ref_layer[name], layer[name])
+        finals.append(actual)
+    assert torch.equal(finals[0], finals[2]) and not torch.equal(finals[0], finals[1])
+    model.release_cuda_graphs()
+    assert not runner.entries and model.offline_graph(warmup=False) is None
+
+
 def tiny_decoder():
     torch.manual_seed(5)
     arch = NomasVAEArchConfig(
@@ -335,6 +392,44 @@ def tiny_decoder():
         head_dim=32,
     )
     return NomasPixelUMMDecoder(NomasVAEConfig(arch_config=arch)).eval()
+
+
+@pytest.mark.parametrize("offload", [False, True])
+def test_pixelumm_decode_under_offload_execution_context(offload):
+    from sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor import (
+        PipelineExecutor,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.stages import (
+        NomasDecodingStage,
+    )
+    from sglang.multimodal_gen.runtime.server_args import set_global_server_args
+
+    args = SimpleNamespace(
+        pipeline_config=NomasPipelineConfig(vae_precision="fp32"),
+        component_precisions={},
+        disable_autocast=True,
+        enable_torch_compile=False,
+        use_fsdp_inference=False,
+        should_cpu_offload_component=lambda name: offload and name == "vae",
+    )
+    set_global_server_args(args)
+    decoder = tiny_decoder()
+    stage = NomasDecodingStage(decoder)
+    latent = torch.randn(1, 32, 2, 2, 2)
+    raw = decoder.decode(latent).sample
+    assert raw.is_inference()
+    expected = (raw / 2 + 0.5).clamp(0, 1)
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.decoding.get_local_torch_device",
+            return_value=torch.device("cpu"),
+        ),
+        torch.inference_mode(),
+        PipelineExecutor._stage_execution_context(stage, args),
+    ):
+        assert torch.is_inference_mode_enabled() is not offload
+        pixels = stage.decode(latent, args, vae_dtype=torch.float32)
+    torch.testing.assert_close(pixels, expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA fusion")
@@ -408,7 +503,7 @@ def test_mean_square_fusion_preserves_compiled_rope_and_camera_fallback():
         angles = torch.randn(2000, dim, device="cuda")
         freqs = (angles.cos(), angles.sin())
         cos, sin = layers._rope_tables(x, freqs)
-        expected = layers._compiled_norm_rotate()(
+        expected = nomas_ops.compiled_exact(layers._norm_rotate)(
             x,
             x.float().square().mean(-1, keepdim=True),
             norm.eps,
@@ -443,7 +538,9 @@ def test_pixelumm_fused_norm_and_swiglu_are_bitwise_exact():
         torch.randn(1, 3000, 1024, device="cuda", dtype=torch.bfloat16) * 4
         for _ in range(2)
     )
-    assert torch.equal(vae._compiled_silu_mul()(gate, up), F.silu(gate) * up)
+    assert torch.equal(
+        nomas_ops.compiled_exact(vae._silu_mul)(gate, up), F.silu(gate) * up
+    )
 
 
 def test_segment_mask_against_independent_dense_oracle():
@@ -724,6 +821,37 @@ def test_action_head_only_without_intra_segment_windows():
     assert session.cache.history_mask(False)[0, 10:14].all()
 
 
+@torch.inference_mode()
+def test_stale_segment_context_rejected_before_prediction():
+    from msgspec.structs import replace
+
+    device = "cuda" if is_nvidia_cuda else "cpu"
+    model = tiny_model(device)
+    cond = condition(device)
+    cache = model.allocate_cache(0)
+    latent = torch.zeros(1, 32, 2, 2, 2, device=device)
+    timestep = torch.ones(1, device=device)
+    context = model.prepare_segment_context(latent, cond.text_mask, cache)
+    for stale in (
+        replace(context, shape=(2, 2, 3)),
+        replace(context, history_length=1),
+        replace(context, frame_offset=1),
+    ):
+        with pytest.raises(ValueError, match="stale Nomas segment context"):
+            model.predict(
+                latent,
+                timestep,
+                cond.text_states,
+                cond.text_mask,
+                cache=cache,
+                _context=stale,
+            )
+        if is_nvidia_cuda:
+            runner = model.offline_graph(warmup=True)
+            with pytest.raises(ValueError, match="stale Nomas segment context"):
+                runner.predict(latent, timestep, cond, stale, warmup=False, cache=cache)
+
+
 @pytest.mark.parametrize("evict", [False, True])
 @torch.inference_mode()
 def test_segment_context_reuse_matches_rebuilding_every_prediction(monkeypatch, evict):
@@ -961,7 +1089,7 @@ def test_pixelumm_mrope_fusion_matches_compiled_reference_and_fallback(monkeypat
         cos, sin = nomas.mrope_tables(attention.arch, (10, 44, 80), "cuda")
         cos, sin = cos[:, :tokens], sin[:, :tokens]
         half = dim // 2
-        expected = nomas._compiled_qk_norm_mrope()(
+        expected = nomas_ops.compiled_exact(nomas._qk_norm_mrope)(
             x,
             nomas._mean_square(x[..., :half]),
             nomas._mean_square(x[..., half:]),
@@ -1392,13 +1520,21 @@ def test_fp8_transfer_preserves_bytes_and_blocking_semantics(non_blocking):
     layer.weight_scale_inv.data = torch.full((2, 2), 0.01003).pin_memory()
     expected = {name: value.clone() for name, value in model.named_parameters()}
     stream = torch.cuda.Stream()
-    ready = torch.cuda.Event()
-    with torch.cuda.stream(stream):
-        # A blocking copy would also wait for this preceding stream work.
-        torch.cuda._sleep(100_000_000)
-        ready.record()
-        model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
-    assert ready.query() is (not non_blocking)
+    previous_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error" if non_blocking else "warn")
+        # observe the copy's synchronization directly, independent of runner speed
+        expected_sync = (
+            nullcontext()
+            if non_blocking
+            else pytest.warns(
+                UserWarning, match="called a synchronizing CUDA operation"
+            )
+        )
+        with torch.cuda.stream(stream), expected_sync:
+            model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_mode)
     stream.synchronize()
     for name, value in model.named_parameters():
         assert value.is_cuda
@@ -1480,7 +1616,7 @@ def checkpoint(tmp_path):
             patch.object(loader, "target_device", return_value=torch.device("cpu")),
             # These tests materialize on CPU while emulating the execution GPU.
             patch(
-                "sglang.multimodal_gen.runtime.loader.nomas_weights.get_local_torch_device",
+                "sglang.multimodal_gen.runtime.loader.checkpoints.nomas.get_local_torch_device",
                 return_value=torch.device(runtime_device),
             ),
             patch("torch.cuda.is_available", return_value=True),

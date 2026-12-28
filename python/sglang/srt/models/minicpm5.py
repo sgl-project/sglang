@@ -45,7 +45,6 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
@@ -66,12 +65,13 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeMLP
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_stream
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
-_use_aiter = _is_hip and get_bool_env_var("SGLANG_USE_AITER")
+_use_aiter = use_aiter()
 
 if _is_npu:
     from sglang.srt.hardware_backend.npu.utils import (
@@ -315,8 +315,6 @@ class MiniCPM5Moe(nn.Module):
             with torch.cuda.stream(self.alt_stream):
                 routed_output = self._forward_routed(hidden_states)
             current_stream.wait_stream(self.alt_stream)
-            if isinstance(self.experts.quant_method, KTEPWrapperMethod):
-                routed_output.mul_(self.routed_scaling_factor)
         elif (
             _is_npu
             and self._enable_a2a_moe
@@ -340,7 +338,11 @@ class MiniCPM5Moe(nn.Module):
         if self._enable_a2a_moe:
             if not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config):
                 scale = self.routed_scaling_factor
-        elif not _is_cuda and not _use_aiter:
+        elif (
+            not _is_cuda
+            and not _use_aiter
+            and not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
+        ):
             routed_output.mul_(self.routed_scaling_factor)
 
         if shared_output is None:

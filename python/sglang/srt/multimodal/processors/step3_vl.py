@@ -15,6 +15,7 @@ from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.step3_vl import Step3VLForConditionalGeneration
 from sglang.srt.models.step3_vl_10b import StepVLForConditionalGeneration
 from sglang.srt.models.step3p7 import Step3p7ForConditionalGeneration
+from sglang.srt.models.step5 import Step5ForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -489,6 +490,7 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         Step3VLForConditionalGeneration,
         StepVLForConditionalGeneration,
         Step3p7ForConditionalGeneration,
+        Step5ForConditionalGeneration,
     ]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

@@ -13,7 +13,7 @@ import importlib.util
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.test.ci.ci_register import register_mlx_ci
