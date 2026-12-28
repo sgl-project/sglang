@@ -122,10 +122,10 @@ fn v41_mismatched_router_tokenizer_keeps_processor_encodes() {
 }
 
 /// The checkpoint template's thinking aliases switch thinking as the engine
-/// folds them: `thinking_mode` outranks `thinking`, which outranks what the
-/// effort implies, which outranks `enable_thinking`. Each alias request must
-/// forward the ids of the request that spells `thinking` out, on the
-/// processor's encode and on the router tokenizer's.
+/// folds them: effort `"none"` outranks `thinking_mode`, which outranks
+/// `thinking`, which outranks what the effort implies, which outranks
+/// `enable_thinking`. Each alias request must forward the ids of the request that
+/// spells `thinking` out, on the processor's encode and on the router tokenizer's.
 #[test]
 fn v41_thinking_aliases_encode_like_thinking() {
     let (tok, _) = tokenizer(&format!("{MINI_V41}/tokenizer.json"), TokenizerBackend::Hf);
@@ -163,6 +163,12 @@ fn v41_thinking_aliases_encode_like_thinking() {
         ),
         (json!({"enable_thinking": false}), Some("high"), true),
         (json!({"thinking_mode": "chat"}), Some("high"), false),
+        (json!({"thinking_mode": "thinking"}), Some("none"), false),
+        (
+            json!({"thinking": true, "reasoning_effort": "none"}),
+            Some("high"),
+            false,
+        ),
     ];
     for formatter in [&processor, &routed] {
         let on = formatter

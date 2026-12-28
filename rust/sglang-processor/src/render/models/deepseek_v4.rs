@@ -345,40 +345,46 @@ fn convert(body: Map<String, Value>) -> Result<ConversationRequest, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `serving_chat.py`: kwargs `thinking_mode` (`"thinking"` / `"chat"`) wins,
-/// then kwargs `thinking`, then what `reasoning` and the effort imply, then
-/// kwargs `enable_thinking`, then the server's default kwargs and
-/// `SGLANG_DEFAULT_THINKING`. The two aliases are the checkpoint template's;
-/// the engine folds them into `thinking` after `normalize_reasoning_inputs`
-/// (`serving_deepseek_recipe.thinking_kwargs_as_thinking`) and before the
-/// server's defaults, so a null kwargs `thinking` blocks the defaults.
+/// `serving_chat.py` order: effort `"none"`, kwargs `thinking_mode`, `thinking`, what the
+/// request implies, `enable_thinking`, then the defaults, which a null `thinking` skips.
 pub(crate) fn thinking(request: &Value, defaults: &HashMap<String, Value>) -> bool {
     let kwargs = &request["chat_template_kwargs"];
+    let effort = match &kwargs["reasoning_effort"] {
+        Value::Null => normalized_request_effort(request).ok().flatten(),
+        effort => Some(effort.clone()),
+    };
+    if effort.is_some_and(|effort| effort == "none") {
+        return false;
+    }
     match kwargs["thinking_mode"].as_str() {
         Some("thinking") => return true,
         Some("chat") => return false,
         _ => {}
     }
-    let is_true = |v: &Value| minijinja::Value::from_serialize(v).is_true();
-    let explicit = kwargs.get("thinking");
-    if let Some(thinking) = explicit.filter(|v| !v.is_null()) {
-        return is_true(thinking);
+    let is_true = |value: &Value| minijinja::Value::from_serialize(value).is_true();
+    let implied = requested_thinking(request).map(Value::Bool);
+    let toggle = |name| kwargs.get(name).or(implied.as_ref());
+    let requested = [toggle("thinking"), toggle("enable_thinking")];
+    if let Some(value) = requested.into_iter().flatten().find(|v| !v.is_null()) {
+        return is_true(value);
     }
-    let implied = requested_thinking(request);
-    if let Some(thinking) = implied.filter(|_| explicit.is_none()) {
-        return thinking;
+    if requested[0].is_some() {
+        return false;
     }
-    if let Some(enable) = kwargs.get("enable_thinking").filter(|v| !v.is_null()) {
-        return is_true(enable);
-    }
-    if explicit.is_some() {
-        return implied.unwrap_or(false);
-    }
-    if let Some(thinking) = defaults.get("thinking") {
-        return is_true(thinking);
+    if let Some(value) = defaults.get("thinking") {
+        return is_true(value);
     }
     std::env::var("SGLANG_DEFAULT_THINKING")
         .is_ok_and(|v| ["true", "1", "yes", "y"].contains(&v.to_lowercase().as_str()))
+}
+
+/// `_get_reasoning_from_request`: a task that replaces the think header leaves
+/// answer-only output.
+#[cfg(feature = "openai")]
+pub(crate) fn opens_thinking(request: &Value, defaults: &HashMap<String, Value>) -> bool {
+    let replaces_header = task(request)
+        .is_ok_and(|task| task.is_some_and(|task| !TASKS_AFTER_HEADER.contains(&task)));
+    !replaces_header && thinking(request, defaults)
 }
 
 /// The named effort recipe renders, or V4.1's integer budget. Kwargs effort

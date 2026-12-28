@@ -24,7 +24,7 @@ use super::wire::{
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
-use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
+use crate::think::{ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
 mod tools;
@@ -60,6 +60,10 @@ mod deepseek {
     }
 
     impl DeepSeekParsing {
+        pub(super) fn require_reasoning(&self) -> bool {
+            match *self {}
+        }
+
         pub(super) fn unary(&self, _: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
             match *self {}
         }
@@ -226,15 +230,7 @@ impl ChatModel {
         reasoning_parser: Option<&str>,
         kwargs: &Map<String, Value>,
     ) -> Option<bool> {
-        let name = reasoning_parser?;
-        let default = match think_config(name) {
-            Some(config) => config.reasoning_default(),
-            // `DeepSeekV4Detector.reasoning_default`, which Python reads when recipe parses.
-            None if self.recipe_parses_output(Some(name), None) == Ok(true) => {
-                ReasoningDefault::off_unless("thinking")
-            }
-            None => return None,
-        };
+        let default = think_config(reasoning_parser?)?.reasoning_default();
         Some(match &self.reasoning_toggle {
             Some(toggle) => toggle.enabled(kwargs),
             // Without a detected template config, the parser's own default.
@@ -251,6 +247,10 @@ impl ChatModel {
         body: &Value,
         defaults: &HashMap<String, Value>,
     ) -> Option<bool> {
+        // DeepSeek's flag follows the prompt recipe renders.
+        if self.recipe_parses_output(reasoning_parser, None) == Ok(true) {
+            return Some(crate::render::deepseek_v4_opens_thinking(body, defaults));
+        }
         let kwargs = template_kwargs(
             body["chat_template_kwargs"]
                 .as_object()
@@ -532,7 +532,10 @@ pub fn lower_chat_value(
         thinking_kwarg,
         settings.default_chat_template_kwargs.iter().flatten(),
     );
-    let thinking = model.thinking(reasoning_parser, &kwargs).unwrap_or(false);
+    let thinking = match &deepseek {
+        Some(parsing) => parsing.require_reasoning(),
+        None => model.thinking(reasoning_parser, &kwargs).unwrap_or(false),
+    };
     if model.keeps_special_tokens(reasoning_parser) {
         request.skip_special_tokens = false;
     }
@@ -1549,7 +1552,38 @@ mod tests {
             chat_encoding_spec: Some("dsv4".into()),
             ..ChatModel::default()
         };
-        assert_eq!(dsv4.thinking(Some("deepseek-v4"), &Map::new()), Some(false));
+        #[cfg(feature = "render")]
+        for (body, defaults, expected) in [
+            (json!({}), json!({}), false),
+            (json!({}), json!({"thinking": true}), true),
+            (
+                json!({"chat_template_kwargs": {"thinking": null}}),
+                json!({"thinking": true}),
+                false,
+            ),
+            (
+                json!({"chat_template_kwargs": {"enable_thinking": true}}),
+                json!({}),
+                true,
+            ),
+            (
+                json!({"reasoning_effort": "high", "task": "title"}),
+                json!({}),
+                false,
+            ),
+            (
+                json!({"reasoning_effort": "high", "task": "action"}),
+                json!({}),
+                true,
+            ),
+        ] {
+            let defaults = serde_json::from_value(defaults).unwrap();
+            assert_eq!(
+                dsv4.request_thinking(Some("deepseek-v4"), &body, &defaults),
+                Some(expected),
+                "{body} {defaults:?}"
+            );
+        }
     }
 
     /// The reason `messages` is not lowered, with a renderer that accepts anything.

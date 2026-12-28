@@ -182,14 +182,6 @@ impl ReasoningDefault {
     }
 
     #[cfg(feature = "openai")]
-    pub(crate) const fn off_unless(kwarg: &'static str) -> Self {
-        Self {
-            kwarg: Some(kwarg),
-            on: false,
-        }
-    }
-
-    #[cfg(feature = "openai")]
     pub(crate) const fn always() -> Self {
         Self {
             kwarg: None,

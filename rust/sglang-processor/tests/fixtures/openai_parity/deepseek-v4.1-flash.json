@@ -4921,6 +4921,74 @@
           }
         }
       }
+    },
+    {
+      "name": "chat_enable_thinking",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "chat_template_kwargs": {"enable_thinking": true}
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270,
+          4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 128803, 23166, 128804, 128821
+        ],
+        "sampling_params": {},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      }
+    },
+    {
+      "name": "chat_thinking_mode_chat",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "chat_template_kwargs": {"thinking_mode": "chat", "thinking": true}
+      },
+      "generate": {
+        "input_ids": [0, 128803, 23166, 128804, 128822],
+        "sampling_params": {},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      }
+    },
+    {
+      "name": "chat_task_effort_high",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "reasoning_effort": "high",
+        "task": "title"
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270,
+          4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 128803, 23166, 128836
+        ],
+        "sampling_params": {},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      }
     }
   ],
   "chat_model": {"context_length": 1048576, "generation_config": {}, "chat_encoding_spec": "dsv41"},

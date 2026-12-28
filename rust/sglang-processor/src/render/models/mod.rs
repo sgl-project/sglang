@@ -18,7 +18,8 @@ pub(super) use self::deepseek_v4::render as render_deepseek_v4;
 pub(crate) use self::deepseek_v4::thinking as deepseek_v4_thinking;
 #[cfg(feature = "openai")]
 pub(crate) use self::deepseek_v4::{
-    continued_message as deepseek_v4_continued_message, parse_start as deepseek_v4_parse_start,
+    continued_message as deepseek_v4_continued_message,
+    opens_thinking as deepseek_v4_opens_thinking, parse_start as deepseek_v4_parse_start,
     special_tokens as deepseek_v4_special_tokens, task as deepseek_v4_task,
 };
 pub(super) use self::glm53::{is_glm53, normalize_tool_content, render as render_glm53};
