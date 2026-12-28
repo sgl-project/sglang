@@ -55,6 +55,8 @@ def install_canary(
     config = CanaryConfig.from_env()
     if config.mode is CanaryMode.NONE:
         return None
+    if not model_runner.owns_kv_pool:
+        return None
 
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
         "kv-canary: piecewise cuda graph is not supported by the current "

@@ -44,7 +44,7 @@ class ForwardMetadata(msgspec.Struct):
     # Total KV tokens in the prefill requests, including cached prefixes.
     num_prefill_kv_tokens: int = 0
 
-    # Whether the prefill requests can read the current K/V directly.
+    # Whether all prefill requests have zero prefix length.
     is_uncached_prefill: bool = False
 
     # Whether KV metadata is expanded to one row per query token.
@@ -52,6 +52,48 @@ class ForwardMetadata(msgspec.Struct):
 
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
+
+    # Query slices and per-group metadata when prefill KV exceeds the workspace.
+    prefill_groups: list[tuple[slice, "ForwardMetadata"]] | None = None
+
+    @property
+    def prefill_block_tables(self) -> torch.Tensor:
+        return self.block_tables[: self.cu_seqlens_q.numel() - 1]
+
+    def _prepare_prefill_groups(
+        self, query_lens: list[int], kv_lens: list[int], workspace_size: int
+    ) -> None:
+        """Pack whole requests into groups that fit the dequantization workspace."""
+        if self.num_prefill_kv_tokens <= workspace_size:
+            return
+        self.prefill_groups = []
+        req_start = q_start = kv_start = 0
+        while req_start < len(kv_lens):
+            req_end = req_start + 1
+            num_kv_tokens = kv_lens[req_start]
+            while (
+                req_end < len(kv_lens)
+                and num_kv_tokens + kv_lens[req_end] <= workspace_size
+            ):
+                num_kv_tokens += kv_lens[req_end]
+                req_end += 1
+            req_slice = slice(req_start, req_end)
+            cu_slice = slice(req_start, req_end + 1)
+            q_end = q_start + sum(query_lens[req_slice])
+            group = type(self)(
+                block_tables=self.block_tables[req_slice],
+                seq_lens=self.seq_lens[req_slice],
+                cu_seqlens_q=self.cu_seqlens_q[cu_slice] - q_start,
+                cu_seqlens_kv=self.cu_seqlens_kv[cu_slice] - kv_start,
+                max_seq_len_q=max(query_lens[req_slice]),
+                max_seq_len_kv=max(kv_lens[req_slice]),
+                num_prefill_kv_tokens=num_kv_tokens,
+                is_uncached_prefill=num_kv_tokens == q_end - q_start,
+            )
+            self.prefill_groups.append((slice(q_start, q_end), group))
+            req_start = req_end
+            q_start = q_end
+            kv_start += num_kv_tokens
 
 
 def get_graph_page_table_builder(
@@ -85,6 +127,7 @@ def build_forward_metadata(
     page_size: int,
     *,
     grouped_verify: bool = False,
+    dequant_workspace_size: int | None = None,
 ) -> ForwardMetadata: ...
 
 
@@ -96,6 +139,7 @@ def build_forward_metadata(
     *,
     metadata_cls: type[_MetadataT],
     grouped_verify: bool = False,
+    dequant_workspace_size: int | None = None,
 ) -> _MetadataT: ...
 
 
@@ -106,6 +150,7 @@ def build_forward_metadata(
     *,
     metadata_cls: type[ForwardMetadata] = ForwardMetadata,
     grouped_verify: bool = False,
+    dequant_workspace_size: int | None = None,
 ) -> ForwardMetadata:
     """Build shared metadata for a non-idle MLU attention batch."""
     forward_mode = forward_batch.forward_mode
@@ -131,7 +176,11 @@ def build_forward_metadata(
         )
     if forward_mode.is_extend_or_draft_extend_or_mixed():
         return _build_prefill_metadata(
-            forward_batch, block_tables, seq_lens, metadata_cls=metadata_cls
+            forward_batch,
+            block_tables,
+            seq_lens,
+            metadata_cls=metadata_cls,
+            dequant_workspace_size=dequant_workspace_size,
         )
     raise NotImplementedError(f"Unsupported MLU attention forward mode: {forward_mode}")
 
@@ -177,6 +226,7 @@ def _build_prefill_metadata(
     seq_lens: torch.Tensor,
     *,
     metadata_cls: type[_MetadataT],
+    dequant_workspace_size: int | None,
 ) -> _MetadataT:
     is_mixed = forward_batch.forward_mode.is_mixed()
     num_prefill_reqs = forward_batch.batch_size
@@ -218,6 +268,10 @@ def _build_prefill_metadata(
         ),
         is_uncached_prefill=not any(prefix_lens_cpu),
     )
+    if dequant_workspace_size is not None:
+        metadata._prepare_prefill_groups(
+            query_lens_cpu, kv_lens_cpu, dequant_workspace_size
+        )
     if is_mixed:
         metadata.mixed_prefill_reqs = num_prefill_reqs
         metadata.mixed_prefill_tokens = sum(query_lens_cpu)
