@@ -34,6 +34,7 @@ if is_npu():
     from sgl_kernel_npu.operators.attention.gdn import (
         fused_gdn_decode as fused_sigmoid_gating_delta_rule_update,
     )
+
     from sglang.srt.hardware_backend.npu.attention import gdn_kernel_bridge
 
     chunk_gated_delta_rule = chunk_gated_delta_rule_npu
