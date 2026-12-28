@@ -291,7 +291,8 @@ class ModelBatchArgs(BatchRunArgs):
             "--log-decode-step",
             type=int,
             default=cls.log_decode_step,
-            help="Log decode latency by step, default is set to zero to disable.",
+            help="Log the first five decode steps, then steps whose zero-based "
+            "index is a multiple of this interval. Zero disables additional logs.",
         )
         parser.add_argument("--profile", action="store_true", help="Enable profiling.")
         parser.add_argument(
@@ -319,14 +320,16 @@ class ModelBatchArgs(BatchRunArgs):
             dest="profile_prefix",
             type=str,
             default=cls.profile_prefix,
-            help="Prefix of the profiling file names. The full profiling result file(s) be "
-            '"[profile_prefix]_batch[batch_size]_input[input_len]_output[output_len].trace.json.gz"',
+            help="Torch trace filename prefix. Files are named "
+            '"[prefix]_batch[B]_input[I]_output[O]_[stage].trace.json.gz", '
+            "where stage is prefill or decode.",
         )
         parser.add_argument(
             "--profile-start-step",
             type=int,
             default=None,
-            help="Decode step at which to start profiling (0-indexed). If not specified, defaults to output_len // 2.",
+            help="First decode step to profile (0-indexed). Defaults to output_len "
+            "// 2, capped at the last decode step. One output token has no decode step.",
         )
         parser.add_argument(
             "--profile-steps",
@@ -869,7 +872,7 @@ def latency_test_run_once(
     profile_start = (
         bench_args.profile_start_step
         if bench_args.profile_start_step is not None
-        else (output_len // 2)
+        else min(output_len // 2, max(0, output_len - 2))
     )
     profile_end = profile_start + (
         bench_args.profile_steps if bench_args.profile_steps is not None else 1
