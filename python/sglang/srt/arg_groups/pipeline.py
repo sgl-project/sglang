@@ -156,13 +156,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_missing_default_values, server_args)
 
-    # expert_pack may replace a raw GGUF input with its generated local
-    # model metadata before any model-specific handler calls model_config_of.
-    # It also establishes eager-only invariants before CUDA graph parsing.
-    from sglang.srt.arg_groups.expert_pack_hook import handle_expert_pack
-
-    run_hook(handle_expert_pack, server_args)
-
     # Validate PD disaggregation flags before CUDA graph config.
     from sglang.srt.arg_groups.pd_disaggregation_hook import (
         handle_encoder_disaggregation,

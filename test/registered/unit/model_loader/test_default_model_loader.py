@@ -15,7 +15,6 @@ from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
-    LayeredModelLoader,
     PreshardedModelLoader,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -884,13 +883,10 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             presharded_cfg = load_model_utils.build_model_selection_load_config(
                 "presharded"
             )
-            layered_cfg = load_model_utils.build_model_selection_load_config("layered")
 
         expected = {"max_inflight_bytes": 1024, "num_threads": 2}
         self.assertEqual(presharded_cfg.model_loader_extra_config, expected)
-        self.assertEqual(layered_cfg.model_loader_extra_config, expected)
         PreshardedModelLoader(presharded_cfg)
-        LayeredModelLoader(layered_cfg)
 
     def test_unknown_keys_still_rejected_on_draft_and_target(self):
         from sglang.srt.model_executor.model_runner_components import (

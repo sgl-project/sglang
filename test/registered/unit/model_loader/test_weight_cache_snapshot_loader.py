@@ -1972,12 +1972,6 @@ class TestSnapshotLoader(CustomTestCase):
             pass
 
         for loader, model_cfg in (
-            (
-                loader_mod.DefaultModelLoader(
-                    LoadConfig(load_format=LoadFormat.NPCACHE)
-                ),
-                _model_config(),
-            ),
             (Subclass(LoadConfig()), _model_config()),
             (
                 loader_mod.DefaultModelLoader(LoadConfig()),

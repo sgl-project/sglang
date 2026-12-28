@@ -240,7 +240,6 @@ class TestQuantConfigProbeKeepsTheLoadConfig(CustomTestCase):
             _is_already_quantized=lambda: False,
         )
         for load_format, extra, loader_cls in (
-            (LoadFormat.LAYERED, {}, loader.LayeredModelLoader),
             (
                 LoadFormat.PRESHARDED,
                 {"presharded_path": "/presharded/target"},

@@ -130,7 +130,6 @@ from sglang.srt.model_loader.weight_utils import (
     instanttensor_weights_iterator,
     maybe_add_mtp_safetensors,
     multi_thread_pt_weights_iterator,
-    np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_weights_iterator,
     set_runai_streamer_env,
@@ -712,8 +711,6 @@ class DefaultModelLoader(BaseModelLoader):
                 index_file = "consolidated.safetensors.index.json"
         elif load_format == LoadFormat.PT:
             allow_patterns = ["*.pt"]
-        elif load_format == LoadFormat.NPCACHE:
-            allow_patterns = ["*.bin"]
         elif load_format == LoadFormat.DUMMY:
             raise ValueError(
                 f"DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
@@ -870,16 +867,7 @@ class DefaultModelLoader(BaseModelLoader):
             else False
         )
 
-        if self.load_config.load_format == LoadFormat.NPCACHE:
-            # Currently np_cache only support *.bin checkpoints
-            assert use_safetensors is False
-            weights_iterator = np_cache_weights_iterator(
-                source.model_or_path,
-                self.load_config.download_dir,
-                hf_folder,
-                hf_weights_files,
-            )
-        elif self.load_config.load_format == LoadFormat.INSTANTTENSOR:
+        if self.load_config.load_format == LoadFormat.INSTANTTENSOR:
             weights_iterator = instanttensor_weights_iterator(
                 hf_weights_files,
                 extra_config=extra_config,
@@ -1319,68 +1307,6 @@ class DefaultModelLoader(BaseModelLoader):
             if isinstance(quant_method, QuantizeMethodBase):
                 with device_loading_context(module, target_device):
                     quant_method.restore_weights_before_loading(module)
-
-
-class LayeredModelLoader(DefaultModelLoader):
-    """Model loader that loads weights layer by layer so that one can quantize a
-    layer before loading another to make the peak memory envelope smaller."""
-
-    def __init__(self, load_config: LoadConfig):
-        # Back to the default load format
-        load_config.load_format = LoadFormat.AUTO
-        super().__init__(load_config)
-
-    def load_model(
-        self,
-        *,
-        model_config: ModelConfig,
-        device_config: DeviceConfig,
-    ) -> nn.Module:
-        target_device = torch.device(device_config.device)
-        quant_config = self.model_quant_config(model_config)
-
-        with set_default_torch_dtype(model_config.dtype):
-            # Create model on meta device
-            with torch.device("meta"):
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
-
-            # Check model's layered load support
-            if not hasattr(model, "load_weights_to_module"):
-                raise ValueError(
-                    "LayeredModelLoader requires the model to have a "
-                    "`load_weights_to_module` method. "
-                    f"{model_config.model_path} does not support it."
-                )
-
-            # Get all weights from disk
-            weights = self._get_all_weights(model_config, model)
-
-            # Helper function to recursively fill the weights of a module
-            def fill_module(module, fqn: List[str], weights):
-                """
-                fqn: list of strings representing the fully qualified name of `module`.
-                """
-                # Layer by layer
-                for name, submod in module.named_children():
-                    fill_module(submod, fqn + [name], weights)
-
-                # First materialize on target device
-                module.to_empty(device=target_device, recurse=False)
-                fqn_path = ".".join(fqn)
-                # Fill weights
-                model.load_weights_to_module(
-                    fqn_path,
-                    weights,
-                )
-
-            # Start calling on root module
-            fill_module(model, [], weights)
-
-        return model.eval()
 
 
 class QuantizedRLModelLoader(DefaultModelLoader):
@@ -4288,13 +4214,15 @@ def get_model_loader(
     if load_config.load_format == LoadFormat.GGUF:
         return GGUFModelLoader(load_config)
 
-    if load_config.load_format == LoadFormat.EXPERT_PACK:
-        from sglang.srt.model_loader.expert_pack_loader import ExpertPackModelLoader
-
-        return ExpertPackModelLoader(load_config)
-
-    if load_config.load_format == LoadFormat.LAYERED:
-        return LayeredModelLoader(load_config)
+    if load_config.load_format in (
+        LoadFormat.EXPERT_PACK,
+        LoadFormat.LAYERED,
+        LoadFormat.NPCACHE,
+    ):
+        raise ValueError(
+            f"load_format={load_config.load_format.value!r} has been removed. "
+            "Use a raw checkpoint format (auto/safetensors) or snapshot loading."
+        )
 
     # Check for FLASH_RL format early
     # FP8 approach: BF16/FP16 model with native FP8 quantization
