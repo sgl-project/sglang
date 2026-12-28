@@ -1113,7 +1113,7 @@ def _copy_tensor_allowing_storage_alias(
     dst[: src.shape[0]].copy_(src)
 
 
-_QPadPool = Dict[Tuple[int, int, torch.dtype, torch.device], List[torch.Tensor]]
+_QPadPool = dict[tuple[int, int, torch.dtype, torch.device], list[torch.Tensor]]
 
 
 @dataclass
@@ -1146,7 +1146,7 @@ class DSV4Metadata:
     q_pad_buffer: Optional[torch.Tensor] = None
     # Set once a CUDA graph captures q_pad_buffer; it may not grow after that.
     q_pad_captured: bool = False
-    q_pad_pool: Optional[_QPadPool] = None
+    q_pad_pool: _QPadPool | None = None
 
     # What the candidate-source layer published for the index-source layers after
     # it, in the implementation's own type; never copied from the host.
