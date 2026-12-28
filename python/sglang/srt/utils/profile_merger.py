@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 logger = logging.getLogger(__name__)
@@ -51,34 +52,41 @@ class ProfileMerger:
 
         logger.info(f"Found {len(trace_files)} trace files to merge")
 
-        metadata = {}
-        all_device_properties = []
-        total_events = 0
-        with gzip.open(self.merged_trace_path, "wt", encoding="utf-8") as f:
-            f.write('{"traceEvents": [')
-            for trace_file in sorted(trace_files, key=self._get_rank_sort_key):
-                rank_info = self._extract_rank_info(trace_file)
-                logger.info(f"Processing {trace_file} with rank info: {rank_info}")
-                output = self._handle_file(trace_file, rank_info)
-                total_events += self._write_events(
-                    f, output.pop("traceEvents"), has_previous=total_events > 0
-                )
-
-                all_device_properties.extend(output.pop("deviceProperties", []))
-                for key, value in output.items():
-                    metadata.setdefault(key, value)
-
-            f.write("]")
-            if all_device_properties:
-                metadata["deviceProperties"] = all_device_properties
-            for key, value in metadata.items():
-                f.write(f", {json.dumps(key)}: {json.dumps(value)}")
-            f.write("}")
+        with tempfile.TemporaryDirectory(dir=self.output_dir) as tmp_dir:
+            tmp_path = os.path.join(tmp_dir, os.path.basename(self.merged_trace_path))
+            with gzip.open(tmp_path, "wt", encoding="utf-8") as f:
+                total_events = self._merge_into(f, trace_files)
+            os.replace(tmp_path, self.merged_trace_path)
 
         logger.info(f"Merged trace saved to: {self.merged_trace_path}")
         logger.info(f"Total events merged: {total_events}")
 
         return self.merged_trace_path
+
+    def _merge_into(self, f: TextIO, trace_files: List[str]) -> int:
+        metadata = {}
+        all_device_properties = []
+        total_events = 0
+        f.write('{"traceEvents": [')
+        for trace_file in sorted(trace_files, key=self._get_rank_sort_key):
+            rank_info = self._extract_rank_info(trace_file)
+            logger.info(f"Processing {trace_file} with rank info: {rank_info}")
+            output = self._handle_file(trace_file, rank_info)
+            total_events += self._write_events(
+                f, output.pop("traceEvents"), has_previous=total_events > 0
+            )
+
+            all_device_properties.extend(output.pop("deviceProperties", []))
+            for key, value in output.items():
+                metadata.setdefault(key, value)
+
+        f.write("]")
+        if all_device_properties:
+            metadata["deviceProperties"] = all_device_properties
+        for key, value in metadata.items():
+            f.write(f", {json.dumps(key)}: {json.dumps(value)}")
+        f.write("}")
+        return total_events
 
     @staticmethod
     def _write_events(f: TextIO, events: List[Dict], *, has_previous: bool) -> int:
@@ -146,6 +154,9 @@ class ProfileMerger:
             return output
 
         except Exception as e:
+            # Skip malformed traces as before, but abort on filesystem errors.
+            if isinstance(e, OSError) and not isinstance(e, gzip.BadGzipFile):
+                raise
             logger.error(f"Failed to process trace file {path}: {e}")
             return {"traceEvents": []}
 
