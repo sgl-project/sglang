@@ -1287,6 +1287,35 @@ class _StageArgsTestCase(unittest.TestCase):
         set_global_server_args(self._prev_args)
 
 
+class TestMagi2PreviewSize(_StageArgsTestCase):
+    def test_preview_grid_tracks_output_size(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.preparation import (
+            Magi2InputStage,
+        )
+
+        for width, height in ((448, 256), (896, 512)):
+            for enabled in (False, True):
+                with self.subTest(width=width, enable_refiner=enabled):
+                    self.config.enable_refiner = enabled
+                    params = Magi2SamplingParams(prompt="x", width=width, height=height)
+                    params._validate_with_pipeline_config(self.config)
+                    batch = Req(sampling_params=params)
+                    Magi2InputStage().forward(batch, self.server_args)
+                    self.assertFalse(batch.extra["magi2_enable_refiner"])
+                    self.assertEqual(
+                        batch.extra["magi2_preview_grid"],
+                        (32, height // 16, width // 16),
+                    )
+
+    def test_small_warmup_uses_small_preview(self):
+        params = Magi2SamplingParams(prompt="x")
+        params.prepare_synthetic_warmup_request_for_queue(
+            SimpleNamespace(width=448, height=256),
+            SimpleNamespace(warmup_resolutions=["448x256"]),
+        )
+        self.assertEqual((params.preview_width, params.preview_height), (448, 256))
+
+
 class TestPipelineComponentDeclarations(_StageArgsTestCase):
     def _stages(self):
         pipeline = object.__new__(Magi2Pipeline)
@@ -1364,6 +1393,94 @@ class TestDecodedFps(_StageArgsTestCase):
 
 
 class TestDenoisingStageContract(_StageArgsTestCase):
+    def test_preview_cache_skips_blocks_with_different_cfg_lengths(self):
+        from sglang.multimodal_gen.runtime.cache import cache_dit_integration as cdi
+        from sglang.multimodal_gen.runtime.distributed import sp_shard_utils
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attention = nn.Module()
+                self.attention.linear_qkv = nn.Linear(8, 8)
+                self.calls = 0
+
+            def forward(self, hidden_states, **kwargs):
+                self.calls += 1
+                # A different constant residual per branch makes reuse exact
+                # and a mix-up between the two branches observable.
+                return hidden_states + hidden_states.shape[0]
+
+        class Preview(Magi2PreviewDiT):
+            def __init__(self):
+                nn.Module.__init__(self)
+                self.blocks = nn.ModuleList(Block() for _ in range(5))
+                self.num_stream = 4
+                self.hidden_size = 8
+                self.pre_adapter = lambda video, **kwargs: (video, video)
+                self.post_adapter = mock.Mock(side_effect=lambda x, layout: (x, None))
+                self.post_adapter.project = lambda x: x
+
+        model = Preview()
+        cdi.enable_cache_on_transformer(
+            model,
+            cdi.CacheDitConfig(enabled=True, num_inference_steps=12),
+            has_separate_cfg=True,
+        )
+        self.addCleanup(cdi.disable_cache_on_transformer, model)
+        with mock.patch.object(sp_shard_utils, "get_sp_world_size", return_value=1):
+            for step in range(12):
+                for n in (8, 5):
+                    rows = torch.full((n, 32), float(step))
+                    result, _ = model(
+                        video_latents=rows,
+                        audio_latents=None,
+                        text_embeds=None,
+                        coords=None,
+                        timestep=None,
+                        layout=SimpleNamespace(
+                            total_tokens=n, modality_ids=torch.zeros(n)
+                        ),
+                    )
+                    torch.testing.assert_close(result, rows + 5 * n)
+        self.assertEqual(model.blocks[0].calls, 24)
+        self.assertLess(model.blocks[-1].calls, 24)
+        self.assertEqual(
+            len(model._cached_steps) + len(model._cfg_cached_steps),
+            24 - model.blocks[-1].calls,
+        )
+
+    def test_cache_dit_uses_actual_cfg_pair(self):
+        stage = Magi2DenoisingStage(transformer=_M())
+        batch = Req(sampling_params=Magi2SamplingParams(prompt="x"))
+        batch.negative_prompt_embeds = []
+        self.assertFalse(stage._cache_dit_has_separate_cfg(batch))
+        batch.negative_prompt_embeds = [torch.ones(3, 8)]
+        self.assertTrue(stage._cache_dit_has_separate_cfg(batch))
+        self.config.should_use_guidance = False
+        self.assertFalse(stage._cache_dit_has_separate_cfg(batch))
+
+    def test_cache_dit_preview_refresh_and_opt_out(self):
+        for refiner, enabled, mounted, expected in (
+            (False, True, False, True),
+            (False, True, True, True),
+            (False, False, True, True),
+            (False, False, False, False),
+            (True, True, False, False),
+        ):
+            stage = Magi2DenoisingStage(transformer=_M(), refiner_only=refiner)
+            stage._cache_dit_enabled = mounted
+            batch = Req(sampling_params=Magi2SamplingParams(prompt="x"))
+            batch.sampling_params.enable_cache_dit = enabled
+            batch.timesteps = torch.arange(8)
+            batch.extra["magi2_enable_refiner"] = refiner
+            with mock.patch.object(stage, "_maybe_enable_cache_dit") as mount:
+                with self.assertRaisesRegex(KeyError, "magi2_layout"):
+                    stage.forward(batch, self.server_args)
+                if expected:
+                    mount.assert_called_once_with(8, batch)
+                else:
+                    mount.assert_not_called()
+
     def test_real_request_restores_dits_offloaded_for_compile(self):
         """A compile-only layerwise offload must not outlive the warmup."""
         stage = Magi2DenoisingStage(transformer=_M())

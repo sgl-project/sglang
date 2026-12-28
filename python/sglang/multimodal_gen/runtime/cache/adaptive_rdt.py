@@ -8,25 +8,14 @@ import torch.distributed as dist
 class AdaptiveRDT:
     def __init__(self, initial_rdt: float):
         self.initial_rdt = initial_rdt
-        self.rdt = initial_rdt
-        self.prev_x = None
-        self.current_x = None
-        self.delta_x = None
-        self.current_y = None
-        self.anchor_x = None
-        self.anchor_y = None
-        self.current_g = None
         self.eps = 1e-9
-        self.current_scale = None
-        self.B = 0
-        self.last_B = None
-        self.current_error = None
-        self.ratio = None
         self.ema_lambda = 0.9
-        self.ema_ratio = None
         self.tp_sp_group = None
+        self.reset()
 
     def capture_input(self, module, args, output):
+        if self.prev_x is not None and self.prev_x.shape != output.shape:
+            self.reset()
         self.current_x = output.detach().clone()
         if self.prev_x is not None:
             self.delta_x = self.global_mean_abs(
@@ -37,7 +26,7 @@ class AdaptiveRDT:
                 self.B += (self.current_g * self.delta_x) / (
                     self.current_scale + self.eps
                 )
-        self.prev_x = self.current_x.clone()
+        self.prev_x = self.current_x
 
     def capture_output(self, module, args, output):
         self.current_y = output.detach().clone()
@@ -69,7 +58,12 @@ class AdaptiveRDT:
     def observe_prediction(self, r_hat, buffer):
         if r_hat is None or not torch.is_tensor(self.last_B):
             return
-        assert r_hat.shape == buffer.shape == self.current_y.shape
+        if (
+            self.current_y is None
+            or r_hat.shape != buffer.shape
+            or buffer.shape != self.current_y.shape
+        ):
+            return
 
         error = self.global_sum((r_hat.float() - buffer.float()).pow(2).sum())
         norm_y = self.global_sum(self.current_y.float().pow(2).sum())
@@ -97,11 +91,12 @@ class AdaptiveRDT:
         desired_rdt = (self.initial_rdt / (self.ema_ratio + self.eps)).clamp(
             min=0.01, max=1.0
         )
+        # Transfer once per recalibration, outside the per-hit decision path.
         self.rdt = torch.where(
             torch.isfinite(self.ema_ratio),
             desired_rdt,
             torch.full_like(self.ema_ratio, self.initial_rdt),
-        )
+        ).item()
 
     def reset(self):
         self.prev_x = None

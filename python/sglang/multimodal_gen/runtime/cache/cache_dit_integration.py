@@ -97,7 +97,8 @@ def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Modul
     if hasattr(transformer, "_adaptive_rdt_hooks"):
         del transformer._adaptive_rdt_hooks
     if hasattr(transformer, "_adaptive_rdt"):
-        transformer._adaptive_rdt.reset()
+        for controller in transformer._adaptive_rdt:
+            controller.reset()
         del transformer._adaptive_rdt
     # Only the primary records a dual mount; its adapter releases both transformers
     target = getattr(transformer, "_sglang_cache_dit_adapter", transformer)
@@ -132,14 +133,16 @@ def _patch_cache_dit_similarity():
         parallelized: bool = False,
         prefix: str = "Fn",
     ) -> bool:
-        controller = getattr(self, "_adaptive_rdt", None)
-        if (
-            controller is not None
-            and controller.current_g is not None
-            and controller.current_scale is not None
-            and torch.is_tensor(controller.B)
-        ):
-            return (controller.B < controller.rdt).item()
+        controllers = getattr(self, "_adaptive_rdt", None)
+        if controllers is not None and 0 < threshold < 1 and t1.shape == t2.shape:
+            controller = controllers[int(self.is_separate_cfg_step())]
+            if torch.is_tensor(controller.B) and (
+                not self.is_separate_cfg_step() or self.cfg_diff_compute_separate()
+            ):
+                # Keep the plain scalar expected by cache-dit's summary API.
+                risk = controller.B.item()
+                self.add_residual_diff(risk)
+                return risk < controller.rdt
 
         if not parallelized:
             return _original_similarity(
@@ -167,6 +170,28 @@ def _patch_cache_dit_similarity():
                 prefix=prefix,
             )
 
+        # Mirror upstream CachedContextManager.similarity early guards so
+        # threshold<=0 (neutrality runs), threshold>=1, shape mismatches, and
+        # reused non-CFG decisions behave identically under SP/TP reduction.
+        if threshold <= 0.0:
+            self.add_residual_diff(-0.0)
+            return False
+        if threshold >= 1.0:
+            self.add_residual_diff(-1.0)
+            return True
+        if t1.shape != t2.shape:
+            self.add_residual_diff(-2.0)
+            return False
+        if (
+            self.enable_separate_cfg()
+            and self.is_separate_cfg_step()
+            and not self.cfg_diff_compute_separate()
+            and self.get_current_step_residual_diff() is not None
+        ):
+            diff = self.get_current_step_residual_diff()
+            self.add_residual_diff(diff)
+            return diff < threshold
+
         # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L495-L523
         condition_thresh = self.get_important_condition_threshold()
         if condition_thresh > 0.0:
@@ -186,10 +211,10 @@ def _patch_cache_dit_similarity():
             mean_diff = (t1 - t2).abs().mean()
             mean_t1 = t1.abs().mean()
 
-        dist.all_reduce(mean_diff, op=dist.ReduceOp.AVG, group=target_group)
-        dist.all_reduce(mean_t1, op=dist.ReduceOp.AVG, group=target_group)
-
-        diff = (mean_diff / mean_t1).item()
+        # The world-size factors cancel in the ratio. SUM also works on HCCL.
+        stats = torch.stack((mean_diff, mean_t1)).float()
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=target_group)
+        diff = (stats[0] / stats[1]).item()
         self.add_residual_diff(diff)
         return diff < threshold
 
@@ -453,6 +478,11 @@ class CustomBlockAdapterSpec:
 
 # Custom BlockAdapter metadata for models absent from cache-dit's registry.
 _CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
+    # All four mHC streams travel together in a single [tokens, streams, hidden] tensor.
+    "Magi2PreviewDiT": CustomBlockAdapterSpec(
+        blocks_attr="blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
     "AnimaTransformer3DModel": CustomBlockAdapterSpec(
         blocks_attr="transformer_blocks",
         forward_pattern=ForwardPattern.Pattern_3,
@@ -634,11 +664,17 @@ def enable_cache_on_transformer(
             or custom_adapter.forward_pattern != ForwardPattern.Pattern_3
             or custom_adapter.blocks is not blocks
             or blocks is None
-            or has_separate_cfg
+            or (
+                has_separate_cfg
+                and not any(
+                    cls.__name__ == "Magi2PreviewDiT"
+                    for cls in type(transformer).__mro__
+                )
+            )
         ):
             raise ValueError(
-                "Adaptive RDT requires a single-stream Pattern_3 adapter using "
-                "transformer.blocks without separate CFG passes. "
+                "Adaptive RDT requires a Pattern_3 adapter using "
+                "transformer.blocks. Separate CFG is supported for MAGI-2 Preview only. "
                 "Disable SGLANG_CACHE_DIT_ADAPTIVE_RDT for this adapter."
             )
         if not (
@@ -650,11 +686,6 @@ def enable_cache_on_transformer(
                 "Adaptive RDT requires Fn > 0, Bn >= 0, and a nonempty middle group."
             )
 
-    if hasattr(transformer, "_adaptive_rdt"):
-        disable_cache_on_transformer(transformer)
-        custom_adapter = _build_custom_block_adapter(
-            transformer, has_separate_cfg=has_separate_cfg
-        )
     if custom_adapter is None and not BlockAdapterRegister.is_supported(transformer):
         transformer_cls_name = transformer.__class__.__name__
         raise ValueError(
@@ -756,18 +787,28 @@ def enable_cache_on_transformer(
         bn = config.Bn_compute_blocks
 
         manager = transformer._context_manager
-        controller = AdaptiveRDT(initial_rdt=config.residual_diff_threshold)
-        transformer._adaptive_rdt = controller
-        manager._adaptive_rdt = controller
-        transformer._adaptive_rdt_hooks = []
-        transformer._adaptive_rdt_hooks.append(
-            blocks[fn - 1].register_forward_hook(controller.capture_input)
+        # Conditional and negative prompts can have different packed lengths.
+        # Use cache-dit's branch index for hooks, similarity and TaylorSeer alike.
+        controllers = tuple(
+            AdaptiveRDT(initial_rdt=config.residual_diff_threshold)
+            for _ in range(2 if has_separate_cfg else 1)
         )
-        transformer._adaptive_rdt_hooks.append(
-            blocks[len(blocks) - bn - 1].register_forward_hook(
-                controller.capture_output
+        transformer._adaptive_rdt = manager._adaptive_rdt = controllers
+
+        def capture_input(module, args, output):
+            controllers[int(manager.is_separate_cfg_step())].capture_input(
+                module, args, output
             )
-        )
+
+        def capture_output(module, args, output):
+            controllers[int(manager.is_separate_cfg_step())].capture_output(
+                module, args, output
+            )
+
+        transformer._adaptive_rdt_hooks = [
+            blocks[fn - 1].register_forward_hook(capture_input),
+            blocks[len(blocks) - bn - 1].register_forward_hook(capture_output),
+        ]
         original_set_buffer = manager.set_Bn_buffer
         transformer._adaptive_rdt_original_set_Bn_buffer = (
             manager,
@@ -775,7 +816,11 @@ def enable_cache_on_transformer(
         )
 
         def patched_set_Bn_buffer(buffer, prefix="Bn"):
-            calibrator, _ = manager.get_calibrator()
+            cfg = manager.is_separate_cfg_step()
+            controller = controllers[int(cfg)]
+            calibrator, _ = (
+                manager.get_cfg_calibrator() if cfg else manager.get_calibrator()
+            )
             state = calibrator.states.get(prefix) if calibrator is not None else None
             derivatives = state.state.get("dY_current", ()) if state is not None else ()
             r_hat = (
@@ -805,7 +850,7 @@ def enable_cache_on_transformer(
                 tp_sp_group = get_dit_group()
 
             context_manager._sglang_tp_sp_group = tp_sp_group
-            if hasattr(transformer, "_adaptive_rdt"):
+            for controller in getattr(transformer, "_adaptive_rdt", ()):
                 controller.tp_sp_group = tp_sp_group or sp_group or tp_group
 
     if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
@@ -813,7 +858,7 @@ def enable_cache_on_transformer(
         if context_manager is not None:
             # The DiT group spans the CFG ranks (and any TP ranks within them).
             context_manager._sglang_tp_sp_group = get_dit_group()
-            if hasattr(transformer, "_adaptive_rdt"):
+            for controller in getattr(transformer, "_adaptive_rdt", ()):
                 controller.tp_sp_group = context_manager._sglang_tp_sp_group
 
     return transformer
@@ -1054,8 +1099,7 @@ def refresh_context_on_transformer(
         ),
         verbose=verbose,
     )
-    controller = getattr(transformer, "_adaptive_rdt", None)
-    if controller is not None:
+    for controller in getattr(transformer, "_adaptive_rdt", ()):
         controller.reset()
     logger.debug(f"cache-dit refreshed on transformer (steps={num_inference_steps})")
 

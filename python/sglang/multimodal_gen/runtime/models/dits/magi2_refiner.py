@@ -346,8 +346,12 @@ class Magi2RefinerBlock(nn.Module):
 
 _TILE = 128
 
+
 # Each distinct sequence length compiles its own graph, hence SEQ_BUCKET.
-_flex_attention = torch.compile(flex_attention, dynamic=False)
+@functools.lru_cache(maxsize=1)
+def _compiled_flex_attention():
+    return torch.compile(flex_attention, dynamic=False)
+
 
 try:
     from magi_attention.api import flex_flash_attn_func
@@ -695,7 +699,15 @@ class Magi2BlockGridAttention(nn.Module):
             # Per-tensor: the packed helper asserts q/k/v share a shape, and this is GQA.
             q, k, v = (_usp_input_all_to_all(t[None], head_dim=2)[0] for t in (q, k, v))
 
-        if _HAS_FFA and not self.dense_fallback:
+        if q.device.type == "npu":
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+                refiner_attention,
+            )
+
+            out = refiner_attention(
+                q, k, v, grid, self.softmax_scale, self._attend_flex
+            )
+        elif _HAS_FFA and not self.dense_fallback:
             # FFA takes the packed [S, H, D] layout directly, with no transpose.
             out = self._attend_ffa(q=q, k=k, v=v, grid=grid)
         else:
@@ -758,7 +770,10 @@ class Magi2BlockGridAttention(nn.Module):
                 scale=self.softmax_scale,
                 enable_gqa=self.enable_gqa,
             )
-        return _flex_attention(
+        return self._attend_flex(q=q, k=k, v=v, grid=grid)
+
+    def _attend_flex(self, *, q, k, v, grid):
+        return _compiled_flex_attention()(
             q,
             k,
             v,

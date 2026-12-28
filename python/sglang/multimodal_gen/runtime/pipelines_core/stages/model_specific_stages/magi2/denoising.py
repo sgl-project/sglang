@@ -219,10 +219,16 @@ class Magi2DenoisingStage(DenoisingStage):
         guidance_key: str = "",
         refiner_only: bool = False,
     ) -> None:
-        # scheduler=None: the schedule is per-modality, built in the preparation stage.
-        super().__init__(transformer=transformer, scheduler=None, pipeline=pipeline)
+        # The base constructor checks cache eligibility before deferring compile.
         self.guidance_key = guidance_key
         self.refiner_only = refiner_only
+        super().__init__(transformer=transformer, scheduler=None, pipeline=pipeline)
+
+    def _cache_dit_requested(self) -> bool:
+        return not self.refiner_only and super()._cache_dit_requested()
+
+    def _cache_dit_requested_for_batch(self, batch: Req) -> bool:
+        return not self.refiner_only and super()._cache_dit_requested_for_batch(batch)
 
     def _owns_compile_warmup_lifecycle(self) -> bool:
         # The base tests whether forward is inherited, so not overriding this would
@@ -232,6 +238,16 @@ class Magi2DenoisingStage(DenoisingStage):
     @property
     def role_affinity(self) -> RoleType:
         return RoleType.DENOISER
+
+    def _cache_dit_has_separate_cfg(self, batch: Req) -> bool:
+        # MAGI runs two forwards with potentially different packed lengths.
+        # Its video/audio guidance does not use batch.do_classifier_free_guidance.
+        return (
+            self.server_args.pipeline_config.should_use_guidance
+            and not self.server_args.enable_cfg_parallel
+            and bool(batch.negative_prompt_embeds)
+            and batch.negative_prompt_embeds[0] is not None
+        )
 
     def _scales(self, batch: Req) -> tuple[float, float, float | None]:
         params = batch.sampling_params
@@ -284,19 +300,18 @@ class Magi2DenoisingStage(DenoisingStage):
                 current_timestep=0, attn_metadata=None, forward_batch=batch
             ),
         ):
+            self._maybe_enable_cache_dit_and_torch_compile(len(batch.timesteps), batch)
             return self._denoise(batch, server_args)
 
     def _denoise(self, batch: Req, server_args: ServerArgs) -> Req:
         device = get_local_torch_device()
         video_scale, audio_scale, skimmed_scale = self._scales(batch)
-        use_guidance = server_args.pipeline_config.should_use_guidance
-
         layout = batch.extra["magi2_layout"]
         coords = batch.extra["magi2_coords"]
         prompt = batch.prompt_embeds[0]
         negative = (
             batch.negative_prompt_embeds[0]
-            if use_guidance and batch.negative_prompt_embeds
+            if self._cache_dit_has_separate_cfg(batch)
             else None
         )
         uncond_layout = batch.extra.get("magi2_layout_uncond", layout)
@@ -313,7 +328,12 @@ class Magi2DenoisingStage(DenoisingStage):
             batch.extra["magi2_ref_special"] if ref_patches is not None else None
         )
 
-        for step, timestep in enumerate(batch.timesteps):
+        for timestep in self.progress_bar(
+            batch.timesteps,
+            total=len(batch.timesteps),
+            batch=batch,
+            desc="MAGI-2 refiner" if self.refiner_only else "MAGI-2 preview",
+        ):
             # Per token, not a scalar: text and ref-image rows must read zero.
             step_t = timestep.to(device)
             t = packed_sequence.build_timesteps(
@@ -365,6 +385,19 @@ class Magi2DenoisingStage(DenoisingStage):
                 audio = batch.extra["magi2_audio_scheduler"].step(
                     cond_audio, timestep, audio, return_dict=False
                 )[0]
+
+        if self._cache_dit_enabled:
+            # Cache-DiT publishes per-branch stats after the final forward.
+            hits = getattr(self.transformer, "_cached_steps", None)
+            cfg_hits = getattr(self.transformer, "_cfg_cached_steps", None)
+            if hits is not None and (negative is None or cfg_hits is not None):
+                self.log_info(
+                    "MAGI-2 preview Cache-DiT hits: %d/%d conditional, %d/%d negative",
+                    len(hits),
+                    len(batch.timesteps),
+                    len(cfg_hits) if negative is not None else 0,
+                    len(batch.timesteps) if negative is not None else 0,
+                )
 
         batch.latents = video
         batch.audio_latents = audio

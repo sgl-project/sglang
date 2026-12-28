@@ -79,8 +79,7 @@ class Magi2PipelineConfig(PipelineConfig):
     output_audio_sample_rate: int | None = 44100
     output_audio_channels: int | None = 2
 
-    # Defaults to world size and must divide moe_num_heads (12), so 8 ranks need an
-    # explicit ep_size of 4: two expert-parallel groups, each holding all 12 heads.
+    # EP8 assigns two whole heads to ranks 0-3 and one to ranks 4-7.
     ep_size: int | None = None
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
@@ -222,17 +221,17 @@ class Magi2PipelineConfig(PipelineConfig):
             )
 
         num_gpus = server_args.num_gpus
-        ep_size = self.ep_size or num_gpus
-        if num_gpus % ep_size:
+        ep_size = num_gpus if self.ep_size is None else self.ep_size
+        if ep_size < 1 or num_gpus % ep_size:
             raise ValueError(
                 f"num_gpus ({num_gpus}) must be divisible by ep_size ({ep_size})"
             )
 
         moe_heads = self.dit_config.arch_config.moe_num_heads
-        if moe_heads % ep_size:
+        if ep_size > moe_heads:
             raise ValueError(
                 f"MAGI-2 splits {moe_heads} MoE heads across expert-parallel "
-                f"ranks; ep_size ({ep_size}) must divide {moe_heads}"
+                f"ranks; ep_size ({ep_size}) cannot exceed {moe_heads}"
             )
 
         # Ulysses axes only. The MoE head axis is checked against ep_size above,

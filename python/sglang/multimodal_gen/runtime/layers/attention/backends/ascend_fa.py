@@ -357,8 +357,18 @@ class AscendFAImpl(AttentionImpl):
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
         attn_metadata: AscendFAMetadata | None = None,
-    ) -> torch.Tensor:
+        return_softmax_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Packed TND attention, optionally returning FP32 LSE in [heads, tokens]."""
         metadata = self._resolve_metadata(attn_metadata)
+        if return_softmax_lse and (
+            self.causal
+            or self._quant_scheme is not None
+            or (metadata is not None and metadata.precision not in (None, "bf16"))
+        ):
+            raise NotImplementedError(
+                "Packed Ascend FA LSE requires non-causal, unquantized attention"
+            )
         executor = self._get_sd_executor(metadata)
         if executor is not None:
             return executor.forward_varlen(
@@ -399,6 +409,7 @@ class AscendFAImpl(AttentionImpl):
             cu_seqlens_q_host=cu_seqlens_host,
             cu_seqlens_k_host=cu_seqlens_host,
             softmax_scale=self.softmax_scale,
+            return_softmax_lse=return_softmax_lse,
         )
 
     def forward_ring_kv_chunk(
