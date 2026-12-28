@@ -79,6 +79,11 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
             gpu_id=0,
             draft_attn_backend=object(),
             draft_extend_attn_backend=object(),
+            hot_token_id=None,
+            draft_runtime=None,
+            seed_dsa_topk_from_draft_extend=False,
+            dsa_seed_topk_width=None,
+            vocab_shard_draft=False,
         )
         decode_cfg = SimpleNamespace(backend="custom")
         exec_cfg = SimpleNamespace(
@@ -106,8 +111,19 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
                 )
             )
             eagle_worker_v2.EAGLEWorkerV2._capture_cuda_graphs(worker)
-        for phase, runner in runners.items():
-            runner.assert_called_once_with(worker)
+        runners["draft_decode"].assert_called_once_with(worker)
+        runners["draft_extend"].assert_called_once_with(
+            eagle_draft_extend.DraftExtendHost(
+                draft_runner=worker.draft_runner,
+                draft_extend_attn_backend=worker.draft_extend_attn_backend,
+                speculative_algorithm=worker.speculative_algorithm,
+                topk=worker.topk,
+                hot_token_id=worker.hot_token_id,
+                draft_runtime=worker.draft_runtime,
+                seed_dsa_topk_from_draft_extend=worker.seed_dsa_topk_from_draft_extend,
+                dsa_seed_topk_width=worker.dsa_seed_topk_width,
+            )
+        )
         self.assertIs(worker.cuda_graph_runner, runners["draft_decode"].return_value)
         self.assertIs(
             worker.cuda_graph_runner_for_draft_extend,

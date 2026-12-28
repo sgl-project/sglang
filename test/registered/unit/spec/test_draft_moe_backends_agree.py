@@ -26,6 +26,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative import draft_worker_common
 from sglang.srt.speculative import eagle_worker_v2 as eagle
 from sglang.srt.speculative import multi_layer_eagle_worker_v2 as multi_layer
+from sglang.srt.speculative import spec_utils
 from sglang.srt.speculative import standalone_worker_v2 as standalone
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -95,15 +96,9 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
                 module, "resolve_draft_parallel_layout", return_value=None
             ),
             mock.patch.object(
-                eagle, "draft_tp_context", lambda layout: contextlib.nullcontext()
+                spec_utils, "draft_tp_context", lambda layout: contextlib.nullcontext()
             ),
-            mock.patch.object(eagle, "draft_pp_context", contextlib.nullcontext),
-            mock.patch.object(
-                multi_layer,
-                "draft_tp_context",
-                lambda layout: contextlib.nullcontext(),
-            ),
-            mock.patch.object(multi_layer, "draft_pp_context", contextlib.nullcontext),
+            mock.patch.object(spec_utils, "draft_pp_context", contextlib.nullcontext),
             mock.patch.object(
                 eagle, "build_topk1_chain_buffers", return_value=(None, None)
             ),
@@ -154,6 +149,7 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
             new_seq_lens=None,
         )
         worker = SimpleNamespace(
+            _wait_for_fused_hicache_load=lambda batch: None,
             last_draft_extend_staged=False,
             _draft_extend_for_prefill=record("draft_extend_for_prefill"),
             draft=record("draft", verify_input),

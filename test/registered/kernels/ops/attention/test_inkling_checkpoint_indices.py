@@ -732,7 +732,10 @@ class TestInklingCheckpointIndices(CustomTestCase):
         worker = SimpleNamespace(
             draft_runner=model_runner,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
+            topk=1,
+            hot_token_id=None,
             seed_dsa_topk_from_draft_extend=False,
+            dsa_seed_topk_width=None,
             mtp_model_runner=lambda step: model_runner,
             draft_runtime=STOCK_EAGLE_DRAFT_RUNTIME,
             use_rejection_sampling=False,

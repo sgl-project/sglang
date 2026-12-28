@@ -723,9 +723,11 @@ class TestEagleEntries(CustomTestCase):
         # CPU test lacks.
         with (
             envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.override(False),
-            patch.object(eagle_worker_v2, "draft_tp_context", contextlib.nullcontext),
-            patch.object(eagle_worker_v2, "draft_pp_context", contextlib.nullcontext),
-            patch.object(eagle_worker_v2, "draft_model_scope", contextlib.nullcontext),
+            patch.object(
+                eagle_worker_v2,
+                "draft_scope",
+                lambda *_args, **_kwargs: contextlib.nullcontext(),
+            ),
             patch.object(
                 eagle_megakernel, "init_eagle_megakernel", order.init_eagle_megakernel
             ),

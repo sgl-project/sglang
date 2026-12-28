@@ -92,7 +92,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 GenerationBatchResult(logits_output=Mock())
             )
             w._draft_extend_for_prefill.return_value = d
-            with patch(f"{ew}.draft_tp_context"), patch(f"{ew}.spec_stage_span"):
+            with patch(f"{ew}.draft_scope"), patch(f"{ew}.spec_stage_span"):
                 out = EAGLEWorkerV2._forward_prefill_batch(
                     w, NS(seq_lens=None, reqs=reqs, chunked_req=ch)
                 )

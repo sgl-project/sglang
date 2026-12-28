@@ -94,11 +94,9 @@ def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
         envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.override(switch),
         patch.object(eagle_worker_common, "_is_cuda", cuda),
         patch.object(eagle_worker_common, "get_parallel", return_value=parallel),
-        patch.object(eagle_worker_v2, "draft_pp_context", nullcontext),
         patch.object(
-            eagle_worker_v2, "draft_tp_context", lambda _layout: nullcontext()
+            eagle_worker_v2, "draft_scope", lambda *_args, **_kwargs: nullcontext()
         ),
-        patch.object(eagle_worker_v2, "draft_model_scope", nullcontext),
     ):
         worker.init_attention_backends()
     return worker
@@ -106,7 +104,7 @@ def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
 
 def _verify_kwargs(worker):
     """What the worker's verify hands run_eagle_verify."""
-    with patch.object(eagle_worker_v2, "run_eagle_verify") as run_eagle_verify:
+    with patch.object(eagle_worker_common, "run_eagle_verify") as run_eagle_verify:
         worker.verify(batch=None)
     return run_eagle_verify.call_args.kwargs
 

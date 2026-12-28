@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 
@@ -37,6 +38,15 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
 
     def _maybe_share_embed_before_pool_sizing(self) -> None:
         pass
+
+    def _share_target_embed_and_head(self) -> None:
+        if get_spec().speculative_token_map is not None:
+            raise ValueError(
+                "--speculative-token-map is not supported for STANDALONE "
+                "speculative decoding because the draft model uses its own "
+                "full-vocabulary embedding and lm_head."
+            )
+        self.target_embed_and_head_shared = True
 
     def init_lm_head(self) -> None:
         # Standalone drafts use their own embeddings and lm_head.

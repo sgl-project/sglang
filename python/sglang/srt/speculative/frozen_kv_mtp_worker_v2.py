@@ -27,11 +27,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
-from sglang.srt.configs.model_execution import (
-    draft_model_scope,
-    in_draft_model_scope,
-)
-from sglang.srt.environ import envs
+from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
@@ -45,7 +41,6 @@ from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.runtime_context import (
     attention_backends,
     get_device,
-    get_schedule,
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
@@ -59,13 +54,11 @@ from sglang.srt.speculative.draft_worker_common import (
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
-    compact_verify_max_top_k,
     organize_draft_results,
 )
 from sglang.srt.speculative.eagle_worker_common import (
-    bind_eagle_runtime_hooks,
-    init_eagle_post_verify_graphs,
-    run_eagle_verify,
+    init_eagle_verify_runtime,
+    run_eagle_worker_verify,
 )
 from sglang.srt.speculative.frozen_kv_mtp_info import (
     FrozenKVMTPContext,
@@ -79,11 +72,12 @@ from sglang.srt.speculative.frozen_kv_mtp_utils import (
     select_last_extend_hidden,
     set_frozen_kv_positions,
 )
-from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
+from sglang.srt.speculative.pp_draft_embedding import (
+    resolve_draft_embed_and_head_for_runners,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
-    draft_pp_context,
-    draft_tp_context,
+    draft_scope,
     get_plan_stream,
     select_top_k_tokens,
     spec_stage_span,
@@ -124,14 +118,12 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
     ):
         super().__init__()
 
-        self.server_args = server_args
         self.topk = get_spec().speculative_eagle_topk
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.gpu_id = gpu_id
         self.device = get_device().device
         self._target_worker = target_worker
-        self.page_size = get_schedule().page_size
         self.speculative_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
@@ -144,16 +136,15 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             "Frozen-KV MTP does not support adaptive speculative decoding yet."
         )
 
-        self.req_to_token_pool, self.token_to_kv_pool_allocator, _ = (
-            target_worker.get_memory_pool()
-        )
+        self.req_to_token_pool = None
+        self.token_to_kv_pool_allocator = None
 
         # Retain the target's attention topology when swapping TP groups.
         self.draft_parallel_layout = resolve_draft_parallel_layout(
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        with draft_tp_context(self.draft_parallel_layout), draft_pp_context():
+        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
             self.draft_runner: ModelRunner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
@@ -162,13 +153,8 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             )
 
         if hasattr(self.draft_runner.model, "set_embed_and_head"):
-            target_runner = self.target_worker.model_runner
-            embed, head = resolve_draft_embed_and_head(
-                target_model=target_runner.model,
-                draft_model=self.draft_runner.model,
-                model_path=target_runner.model_config.model_path,
-                revision=target_runner.model_config.revision,
-                load_config=target_runner.load_config,
+            embed, head = resolve_draft_embed_and_head_for_runners(
+                self.target_worker.model_runner, self.draft_runner
             )
             self.draft_runner.model.set_embed_and_head(embed, head)
         else:
@@ -217,32 +203,22 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             self._bind_kv_context()
 
     def init_attention_backends(self):
-        with (
-            draft_pp_context(),
-            draft_tp_context(self.draft_parallel_layout),
-            draft_model_scope(),
-        ):
+        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
             self.draft_runner.init_attention_backends()
             self.draft_attn_backend = self._init_draft_attn_backend()
             self.draft_runner.draft_attn_backend = self.draft_attn_backend
-        self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
-            self.target_worker, supports_sharded_verify=self.topk == 1
+        (
+            self._speculative_runtime_hooks,
+            self._post_verify_graphs,
+            self._simulated_acc_len_rng,
+        ) = init_eagle_verify_runtime(
+            self.target_worker,
+            topk=self.topk,
+            enable_post_verify_graphs=True,
         )
-        if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get():
-            self._post_verify_graphs, self._simulated_acc_len_rng = (
-                init_eagle_post_verify_graphs(
-                    self.target_worker,
-                    topk=self.topk,
-                    speculative_runtime_hooks=self._speculative_runtime_hooks,
-                )
-            )
 
     def init_cuda_graphs(self) -> None:
-        with (
-            draft_pp_context(),
-            draft_tp_context(self.draft_parallel_layout),
-            draft_model_scope(),
-        ):
+        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
             self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             self._capture_cuda_graphs()
 
@@ -679,8 +655,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
                 on_publish(batch_output.new_seq_lens)
 
             with (
-                draft_tp_context(self.draft_parallel_layout),
-                draft_model_scope(),
+                draft_scope(self.draft_parallel_layout),
                 spec_stage_span("draft_extend"),
             ):
                 batch_output.next_draft_input = self._draft_extend_for_prefill(
@@ -691,13 +666,10 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
                 )
                 return batch_output
         else:
-            self.activate_step_by_batch(batch.seq_lens.shape[0])
-
             if batch.spec_info is None:
                 batch.spec_info = self._idle_seed()
             with (
-                draft_tp_context(self.draft_parallel_layout),
-                draft_model_scope(),
+                draft_scope(self.draft_parallel_layout),
                 spec_stage_span("draft"),
             ):
                 verify_input = self.draft(batch)
@@ -708,8 +680,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             with (
-                draft_tp_context(self.draft_parallel_layout),
-                draft_model_scope(),
+                draft_scope(self.draft_parallel_layout),
                 spec_stage_span("draft_extend"),
             ):
                 self._draft_extend_for_decode(batch, batch_output)
@@ -720,23 +691,10 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             return batch_output
 
     def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None):
-        max_top_k = compact_verify_max_top_k(batch)
-        return run_eagle_verify(
+        return run_eagle_worker_verify(
+            self,
             batch,
-            speculative_runtime_hooks=self._speculative_runtime_hooks,
             pp_proxy_tensors=pp_proxy_tensors,
-            target_worker=self.target_worker,
-            req_to_token_pool=self.req_to_token_pool,
-            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            plan_stream=self.plan_stream,
-            plan_stream_ctx=self.plan_stream_ctx,
-            topk=self.topk,
-            num_draft_tokens=self.speculative_num_draft_tokens,
-            device=self.device,
-            finalize_tree_path=True,
-            sampling_barrier=self.target_worker.sampling_barrier,
-            uno_target_max_top_k=max_top_k,
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,
-            sparse_bonus_argmax=max_top_k is not None,
         )

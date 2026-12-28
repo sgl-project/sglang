@@ -31,9 +31,6 @@ from sglang.srt.model_executor.runner import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
-from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
-    EAGLEDraftCudaGraphRunner,
-)
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
     DraftExtendLogitsOutput,
     EAGLEDraftExtendCudaGraphRunner,
@@ -45,7 +42,9 @@ from sglang.srt.speculative.eagle_utils import (
     split_prefill_draft_extend,
 )
 from sglang.srt.speculative.eagle_worker_common import prepare_for_draft_extend
-from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
+from sglang.srt.speculative.pp_draft_embedding import (
+    resolve_draft_embed_and_head_for_runners,
+)
 from sglang.srt.speculative.spec_utils import (
     draft_top1_proposal,
     load_token_map,
@@ -158,7 +157,7 @@ def _select_draft_extend_graph_runner_cls(
         "xpu": EAGLEDraftExtendCudaGraphRunner,
         "npu": EAGLEDraftExtendCudaGraphRunner,
         "cuda": EAGLEDraftExtendCudaGraphRunner,
-        "musa": EAGLEDraftCudaGraphRunner,
+        "musa": EAGLEDraftExtendCudaGraphRunner,
         "mlu": EAGLEDraftExtendCudaGraphRunner,
     }
     supports_hip_draft_extend_graph = False
@@ -267,7 +266,7 @@ def _select_draft_extend_graph_runner_cls(
 
 
 def capture_draft_extend_cuda_graph(
-    graph_host: Any,
+    graph_host: DraftExtendHost,
     *,
     target_device: str,
     device: str,
@@ -366,13 +365,7 @@ def bind_shared_draft_embed_and_head(
     from sglang.srt.lora.layers import unwrap_lora_layer
 
     target_runner = target_worker.model_runner
-    embed, head = resolve_draft_embed_and_head(
-        target_model=target_runner.model,
-        draft_model=draft_runner.model,
-        model_path=target_runner.model_config.model_path,
-        revision=target_runner.model_config.revision,
-        load_config=target_runner.load_config,
-    )
+    embed, head = resolve_draft_embed_and_head_for_runners(target_runner, draft_runner)
     target_lm_head = unwrap_lora_layer(getattr(target_runner.model, "lm_head", None))
 
     def maybe_share_target_lm_head():
