@@ -1842,10 +1842,14 @@ def _is_placeholder_crop(item) -> bool:
     the payload is never read.
     """
     crops = item.model_specific_data.get("has_local_crops")
-    if not crops:
+    if crops is None:
         return False
     if isinstance(crops, torch.Tensor):
         crops = crops.tolist()
+    if not isinstance(crops, (list, tuple)):
+        crops = [crops]
+    if not crops:
+        return False
     return not any(bool(c) for c in crops)
 
 

@@ -128,6 +128,7 @@ def _decode_allow_kernel(
     max_block,
     BS: tl.constexpr,
     CHUNK: tl.constexpr,
+    TAIL: tl.constexpr = 1024,
 ):
     """Build ``allow = same_page | open_row``; needs a full-row reduction, so two scans.
 
@@ -141,8 +142,11 @@ def _decode_allow_kernel(
     off_b = tl.arange(0, BS)
 
     # Count matches explicitly; Python ``not`` does not negate a Triton scalar.
+    # Both scans stop at the live block count: every later column has
+    # ``in_w == False``, so it adds no match and its output is ``open_row``.
+    n_live = tl.minimum(W, (seq + BS - 1) // BS)
     n_same = tl.zeros((), dtype=tl.int32)
-    for c0 in tl.range(0, W, CHUNK):
+    for c0 in tl.range(0, n_live, CHUNK):
         w = c0 + off_c
         in_w = (w < W) & (w * BS < seq)
         pages = tl.load(bt_ptr + r * stride_bt_r + w, mask=in_w, other=0).to(tl.int64)
@@ -156,7 +160,7 @@ def _decode_allow_kernel(
         n_same += tl.sum(same.to(tl.int32), axis=0)
 
     open_row = (qp < 0) | (n_same == 0)
-    for c0 in tl.range(0, max_block, CHUNK):
+    for c0 in tl.range(0, n_live, CHUNK):
         w = c0 + off_c
         in_out = w < max_block
         in_w = (w < W) & (w * BS < seq)
@@ -175,6 +179,13 @@ def _decode_allow_kernel(
             (same | open_row).to(tl.int8),
             mask=in_out,
         )
+    # Past the live chunks every column is open_row.
+    tail0 = ((n_live + CHUNK - 1) // CHUNK) * CHUNK
+    off_t = tl.arange(0, TAIL)
+    fill = tl.full((TAIL,), 0, tl.int8) + open_row.to(tl.int8)
+    for c0 in tl.range(tail0, max_block, TAIL):
+        w = c0 + off_t
+        tl.store(out_ptr + r * stride_out_r + w, fill, mask=w < max_block)
 
 
 @triton.jit
