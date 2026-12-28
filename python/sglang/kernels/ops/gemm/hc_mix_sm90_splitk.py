@@ -19,7 +19,6 @@ from typing import NamedTuple
 import torch
 import triton
 import triton.language as tl
-from triton.tools.tensor_descriptor import TensorDescriptor
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
@@ -171,15 +170,22 @@ def _tiles(rows: int) -> tuple[_Down, _Up]:
     return next((down, up) for most, down, up in _TILES if rows <= most)
 
 
+def _descriptor(t: torch.Tensor, block: list[int]):
+    # Imported here because the Triton 3.2 that MUSA pins has no such module.
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    return TensorDescriptor.from_tensor(t, block)
+
+
 def _launch_down(x: torch.Tensor, down: torch.Tensor, c: _Down) -> torch.Tensor:
     """FP32 partials [slices, rows, 256]."""
     rows = x.shape[0]
     parts = x.new_empty((c.slices, rows, _RANK), dtype=torch.float32)
     _mix_down[(triton.cdiv(rows, c.bm), _RANK // c.bn, c.slices)](
         None if c.tma else x,
-        TensorDescriptor.from_tensor(x, [c.bm, _CHUNK]) if c.tma else None,
+        _descriptor(x, [c.bm, _CHUNK]) if c.tma else None,
         None if c.tma else down,
-        TensorDescriptor.from_tensor(down, [c.bn, _CHUNK]) if c.tma else None,
+        _descriptor(down, [c.bn, _CHUNK]) if c.tma else None,
         parts,
         rows,
         SLICES=c.slices,
@@ -217,7 +223,7 @@ def _launch_up(
     _mix_up[(triton.cdiv(rows, c.bm), _HIDDEN // c.bj)](
         hidden,
         None if c.tma else up,
-        TensorDescriptor.from_tensor(up, [c.bj, _RANK]) if c.tma else None,
+        _descriptor(up, [c.bj, _RANK]) if c.tma else None,
         x,
         out,
         rows,
@@ -254,10 +260,10 @@ def _mix_eager(
 def can_use_hc_mix_sm90_splitk(
     x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
 ) -> bool:
-    """Whether the operands of a four-branch mix fit this kernel."""
+    """Whether the operands of a four-branch mix fit this kernel; the caller matches their dtypes."""
     return (
-        x.dtype == down.dtype == up.dtype == torch.bfloat16
-        and _MIN_ROWS <= x.shape[0] <= _MAX_ROWS
+        _MIN_ROWS <= x.shape[0] <= _MAX_ROWS
+        and x.dtype == torch.bfloat16
         and x.shape[1] == _WIDTH
         and down.shape == (_RANK, _WIDTH)
         and up.shape == (_WIDTH, _RANK)

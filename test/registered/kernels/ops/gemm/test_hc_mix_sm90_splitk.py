@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.gemm import hc_mix
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -71,6 +72,19 @@ def test_replays_read_the_current_rows(operands, rows):
         graph.replay()
         assert torch.equal(out, full[rows_at])
         assert torch.equal(_mix(x[rows_at].clone(), down, up), full[rows_at])
+
+
+def test_deterministic_inference_never_takes_this_kernel(operands, monkeypatch):
+    """Rows outside 33 to 256 use another kernel, so taking this one would tie bits to the batch size."""
+    x, down, up = operands
+    monkeypatch.setattr(hc_mix, "_deterministic_inference", lambda: True)
+    monkeypatch.setattr(
+        hc_mix,
+        "hc_mix_sm90_splitk",
+        lambda *_: pytest.fail("deterministic inference took hc_mix_sm90_splitk"),
+    )
+    if fused_hc_mix_supported(x, down, up, hc=HC, hs=HS):
+        fused_hc_mix(x, down, up, HC, HS)
 
 
 if __name__ == "__main__":
