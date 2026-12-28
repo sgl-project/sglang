@@ -58,13 +58,12 @@ class EPLBManager:
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
 
-        # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
-        assert (
-            get_exec().moe.eplb_rebalance_num_iterations
-            >= get_exec().moe.expert_distribution_recorder_buffer_size
-        ), (
-            "eplb_rebalance_num_iterations must be greater than expert_distribution_recorder_buffer_size"
-        )
+        self._covariance = get_exec().moe.eplb_algorithm == "covariance"
+        if not self._covariance:
+            assert (
+                self._rebalance_num_iterations
+                >= get_exec().moe.expert_distribution_recorder_buffer_size
+            ), "Only covariance EPLB supports overlapping recorder windows"
 
         if not get_global_expert_distribution_recorder().recording:
             get_global_expert_distribution_recorder().start_record()
@@ -73,13 +72,16 @@ class EPLBManager:
             f"[EPLBManager] system started, will rebalance per {self._rebalance_num_iterations} iterations."
         )
 
-        self._main_generator = self._entrypoint()
+        self.reset_generator()
 
     def on_forward_pass_end(self):
         next(self._main_generator)
 
     def reset_generator(self):
         self._main_generator = self._entrypoint()
+        if self._covariance:
+            # on_forward_pass_end first runs after step one.
+            next(self._main_generator)
 
     def disable_rebalance(self, reason: str):
         self._rebalance_disabled_reason = reason
@@ -122,30 +124,30 @@ class EPLBManager:
         ):
             return
 
-        logger.info("[EPLBManager] rebalance start")
-
+        recorder = get_global_expert_distribution_recorder()
         enable_timing = self._rebalance_layers_per_chunk is None
+        if self._covariance:
+            logical_count = recorder.snapshot_logical_count()
+        else:
+            logger.info("[EPLBManager] rebalance start")
+            if enable_timing:
+                torch.get_device_module().synchronize()
+                time_start = time.time()
 
-        if enable_timing:
-            torch.get_device_module().synchronize()
-            time_start = time.time()
-
-        dump_record_output = get_global_expert_distribution_recorder().dump_record(
-            output_mode="object"
-        )
-        logical_count = dump_record_output["logical_count"]
-        average_utilization_rate_over_window = dump_record_output[
-            "average_utilization_rate_over_window"
-        ]
-
-        # Check whether rebalancing is needed
-        if not self._check_rebalance_needed(average_utilization_rate_over_window):
-            return
+            output = recorder.dump_record(output_mode="object")
+            if not self._check_rebalance_needed(
+                output["average_utilization_rate_over_window"]
+            ):
+                return
+            logical_count = output["logical_count"]
 
         expert_location_metadata = self._compute_expert_location_metadata(
             logical_count,
             broadcast_over_world=is_post_scale_rebalance,
         )
+
+        if expert_location_metadata is None:
+            return
 
         from sglang.srt.elastic_ep.elastic_ep import (
             cohort_vote_via_store,
@@ -156,6 +158,14 @@ class EPLBManager:
         )
 
         update_layer_ids_chunks = self._compute_update_layer_ids_chunks()
+        if self._covariance:
+            old = get_global_expert_location_metadata().physical_to_logical_map_cpu
+            moved = (expert_location_metadata.physical_to_logical_map_cpu != old).sum(1)
+            update_layer_ids_chunks = [
+                changed
+                for chunk in update_layer_ids_chunks
+                if (changed := [i for i in chunk if moved[i]])
+            ]
         all_update_layer_ids = [
             layer_id for chunk in update_layer_ids_chunks for layer_id in chunk
         ]
@@ -193,6 +203,15 @@ class EPLBManager:
             raise failure
 
         self._log_rebalance_layout_after_update(update_layer_ids=all_update_layer_ids)
+
+        if self._covariance:
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "[EPLBManager] covariance moved=%d changed=%d",
+                    moved[all_update_layer_ids].sum().item(),
+                    len(all_update_layer_ids),
+                )
+            return
 
         msg = f"[EPLBManager] rebalance end"
         if enable_timing:
@@ -370,11 +389,16 @@ class EPLBManager:
 
     def _compute_expert_location_metadata(
         self, logical_count, *, broadcast_over_world: bool
-    ) -> ExpertLocationMetadata:
+    ) -> ExpertLocationMetadata | None:
         if not broadcast_over_world:
             return ExpertLocationMetadata.init_by_eplb(
                 self._model_config,
                 logical_count,
+                prev_physical_to_logical_map=(
+                    get_global_expert_location_metadata().physical_to_logical_map_cpu
+                    if self._covariance
+                    else None
+                ),
             )
 
         current_metadata = get_global_expert_location_metadata()

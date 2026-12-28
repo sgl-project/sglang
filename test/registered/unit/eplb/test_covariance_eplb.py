@@ -1,0 +1,233 @@
+"""Covariance placements preserve slot identity and logical history across EP ranks."""
+
+import math
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import FunctionType, SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from sglang.srt.eplb import eplb_algorithms
+from sglang.srt.eplb.eplb_algorithms.covariance import _load_gram
+from sglang.srt.eplb.eplb_algorithms.covariance_swap import swap_experts
+from sglang.srt.eplb.eplb_manager import EPLBManager
+from sglang.srt.eplb.expert_distribution import (
+    ExpertDistributionRecorder,
+    _CircularBuffer,
+)
+from sglang.srt.eplb.expert_location import (
+    ExpertLocationMetadata,
+    ModelConfigForExpertLocation,
+)
+from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.layers.moe import MoeA2ABackend
+from sglang.srt.runtime_context import (
+    get_context,
+    get_flags,
+    get_parallel,
+    get_resources,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, fork_ranks
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+def _solve(window, old):
+    experts = window.shape[-1]
+    return eplb_algorithms.rebalance_experts(
+        tokens_per_expert=window,
+        num_physical_experts=experts,
+        num_local_physical_experts=experts // 2,
+        num_groups=None,
+        num_nodes=1,
+        algorithm=eplb_algorithms.EplbAlgorithm.covariance,
+        prev_physical_to_logical_map=old,
+    )[0]
+
+
+def _config(**overrides):
+    fields = dict(
+        device="cpu",
+        tp_size=2,
+        ep_size=2,
+        enable_eplb=True,
+        eplb_algorithm="covariance",
+        ep_dispatch_algorithm="static",
+        expert_distribution_recorder_mode="stat",
+        expert_distribution_recorder_buffer_size=8,
+        eplb_rebalance_num_iterations=2,
+        eplb_rebalance_layers_per_chunk=1,
+        expert_balancedness_report_mode="server_log",
+        eplb_min_rebalancing_utilization_threshold=0.0,
+    )
+    return get_context().override_server_args(**(fields | overrides))
+
+
+def _run_rank(rank, url, window, old, expected):
+    dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2)
+    try:
+        with _config(), get_parallel().override(tp_rank=rank):
+            for layers in (len(old), 1, 0):
+                actual = _solve(window[:, :layers], old[:layers])
+                assert torch.equal(actual, expected[:layers])
+            _run_manager(rank)
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_manager(rank):
+    config = ModelConfigForExpertLocation(3, 4)
+    with (
+        patch.object(
+            ModelConfigForExpertLocation, "from_model_config", return_value=config
+        ),
+        patch("sglang.srt.eplb.expert_distribution.get_device", return_value="cpu"),
+        patch.object(
+            torch,
+            "get_device_module",
+            return_value=SimpleNamespace(empty_cache=lambda: None),
+        ),
+    ):
+        meta = ExpertLocationMetadata.init_trivial(config, rank)
+        recorder = ExpertDistributionRecorder.init_new(meta, rank)
+        with get_resources().override(
+            expert_location_metadata=meta, expert_distribution_recorder=recorder
+        ):
+            _run_cutovers(rank, config, meta, recorder)
+
+
+def _run_cutovers(rank, config, meta, recorder):
+    slots = slice(rank * 2, rank * 2 + 2)
+    weights = {i: [torch.arange(4)[slots].clone()] for i in range(3)}
+    model = SimpleNamespace(routed_experts_weights_of_layer=weights)
+    updater = ExpertLocationUpdater()
+    manager = EPLBManager(
+        model_config=config,
+        get_model=lambda: model,
+        get_expert_location_updater=lambda: updater,
+        get_expert_backup_client=lambda: None,
+        get_weight_updater=lambda: SimpleNamespace(update_weights_from_disk=None),
+    )
+    cached, _ = meta.mega_gate_maps("static")
+    history = torch.zeros(8, 3, 4, dtype=torch.int32)
+    for step in range(6):
+        history[step, [0, 2], 2 * (step % 2) : 2 * (step % 2) + 2] = step + 1
+        physical = history[step].gather(1, meta.physical_to_logical_map)
+        with recorder.with_forward_pass(step, None):
+            for layer in range(3):
+                with recorder.with_current_layer(layer):
+                    row = recorder.get_current_pass_local_count_buffer(
+                        num_experts=4, ep_rank=rank, ep_size=2
+                    )
+                    row.copy_(physical[layer, slots])
+        manager.on_forward_pass_end()
+        assert torch.equal(recorder.snapshot_logical_count(), history)
+        if step == 2:
+            assert meta.physical_to_logical_map.tolist() == [
+                [2, 1, 0, 3],
+                [0, 1, 2, 3],
+                [0, 1, 2, 3],
+            ]
+        if step == 3:
+            installed = meta.physical_to_logical_map._version
+
+    target = torch.tensor([[2, 1, 0, 3], [0, 1, 2, 3], [2, 1, 0, 3]])
+    assert torch.equal(meta.physical_to_logical_map, target)
+    assert torch.equal(cached[..., 0], target.argsort(1))
+    assert meta.physical_to_logical_map._version == installed
+    for layer in weights:
+        assert torch.equal(weights[layer][0], target[layer, slots])
+    output = recorder.dump_record("object")
+    assert output["average_utilization_rate_over_window"] > 0
+    assert torch.equal(output["logical_count"], history)
+    assert not recorder.snapshot_logical_count().any()
+
+
+class TestCovarianceEPLB(CustomTestCase):
+    def test_tile_cost_and_partial_window(self):
+        ring = _CircularBuffer((2, 3), 256, torch.int32, "cpu")
+        for _ in range(32):
+            ring.append(torch.tensor([[16, 17, 0], [0, 0, 0]]))
+            ring.append(torch.tensor([[0, 0, 1], [0, 0, 0]]))
+        self.assertFalse(ring.get_all()[64:].any())
+        for backend, cost in (
+            (MoeA2ABackend.MEGAMOE, [2, 3, 0]),
+            (MoeA2ABackend.NONE, [2, 2, 0]),
+        ):
+            with get_flags().moe.override(a2a_backend=backend):
+                gram, threshold = _load_gram(ring.get_all(), 2, 2, slice(None))
+            p = torch.tensor(cost)
+            expected = torch.outer(p, p) / sum(cost)
+            expected[2, 2] = 2
+            torch.testing.assert_close(gram[0], expected * (4 / (sum(cost) + 2)))
+            self.assertFalse(gram[1].any())
+            self.assertEqual(threshold.tolist(), [-2 / (3 * math.sqrt(64)), -2 / 3])
+
+    def test_tied_swaps_and_strict_cutoff(self):
+        gram = np.zeros((4, 4), dtype=np.float32)
+        gram[0, 1] = gram[1, 0] = gram[2, 3] = gram[3, 2] = 1
+        cost = gram.reshape(4, 2, 2).sum(2)
+        ranks = np.array([0, 0, 1, 1])
+        solvers = [swap_experts]
+        if not isinstance(swap_experts, FunctionType):
+            solvers.append(swap_experts.py_func)
+        for solve in solvers:
+            for cutoff, expected in ((-2.0, ranks), (-1.9, [1, 0, 0, 1])):
+                result = solve(gram, cost.copy(), ranks.copy(), cutoff)
+                np.testing.assert_array_equal(result, expected)
+            # The float32 delta is strictly below the float64 cutoff.
+            result = solve(gram * 0.05, cost * 0.05, ranks.copy(), -0.1)
+            np.testing.assert_array_equal(result, [1, 0, 0, 1])
+
+    def test_coactivation_and_stationary_slots(self):
+        old = torch.tensor([[1, 0, 3, 2]])
+        window = torch.tensor([[[32, 32, 0, 0]], [[0, 0, 32, 32]]])
+        target = _solve(window, old)
+        self.assertEqual(target.tolist(), [[1, 2, 3, 0]])
+        self.assertTrue(torch.equal(_solve(window, target), target))
+        noisy = torch.full((64, 1, 4), 32)
+        noisy[0, 0, :2] += 1
+        self.assertTrue(torch.equal(_solve(noisy, old), old))
+
+    def test_unsupported_config(self):
+        for fields, message in (
+            ({"ep_num_redundant_experts": 2}, "redundant"),
+            ({"expert_distribution_recorder_mode": "stat_approx"}, "stat"),
+            ({"expert_distribution_recorder_buffer_size": -1}, "positive"),
+            ({"nnodes": 2}, "group"),
+            ({"ep_size": 3}, "divisible"),
+        ):
+            with (
+                self.subTest(fields=fields),
+                _config(**fields),
+                patch.object(
+                    ModelConfigForExpertLocation,
+                    "from_model_config",
+                    return_value=ModelConfigForExpertLocation(1, 4),
+                ),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                ExpertLocationMetadata.init_trivial(None, 0)
+
+    def test_sharded_solve_and_chunked_cutovers(self):
+        gen = torch.Generator().manual_seed(7)
+        old = torch.stack([torch.randperm(8, generator=gen) for _ in range(5)])
+        window = torch.randint(0, 2, (32, 5, 8), generator=gen) * 10000003
+        expected = _solve(window, old)
+        self.assertTrue((expected != old).any())
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, GLOO_SOCKET_IFNAME="lo"),
+        ):
+            url = Path(directory, "rendezvous").as_uri()
+            fork_ranks(_run_rank, args=(url, window, old, expected), nprocs=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

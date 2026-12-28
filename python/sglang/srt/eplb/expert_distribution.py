@@ -394,6 +394,12 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             )
         self._recording = False
 
+    def snapshot_logical_count(self) -> torch.Tensor:
+        return self._accumulator.logical_count()
+
+    def permute_physical_counts(self, layer_ids, old_p2l, new_p2l):
+        self._accumulator.permute_physical_counts(layer_ids, old_p2l, new_p2l)
+
     def dump_record(self, output_mode: _OutputMode = "file"):
         """Dump the expert distribution record and reset the recorder after dumping."""
         output = self._accumulator.dump(output_mode=output_mode)
@@ -1020,7 +1026,15 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         super().reset()
         self._global_physical_count_of_buffered_step.reset()
 
-    def dump(self, output_mode: _OutputMode):
+    def permute_physical_counts(self, layer_ids, old_p2l, new_p2l):
+        counts = self._global_physical_count_of_buffered_step.get_all()
+        ids = torch.as_tensor(layer_ids, dtype=torch.long, device=counts.device)
+        # Indexing snapshots the rows before the live map changes in place.
+        old_slots = old_p2l[ids].argsort(-1).gather(1, new_p2l[ids].long())
+        rows = counts[:, ids]
+        counts[:, ids] = rows.gather(2, old_slots.expand_as(rows))
+
+    def logical_count(self) -> torch.Tensor:
         logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
             self._global_physical_count_of_buffered_step.get_all(),
             num_layers=self._expert_location_metadata.num_layers,
@@ -1038,9 +1052,12 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             group=self._communication_group,
         )
 
+        return logical_count_of_buffered_step
+
+    def dump(self, output_mode: _OutputMode):
         output = dict(
             rank=self._rank,
-            logical_count=logical_count_of_buffered_step,
+            logical_count=self.logical_count(),
             average_utilization_rate_over_window=self._get_global_average_utilization_rate(),
         )
 
