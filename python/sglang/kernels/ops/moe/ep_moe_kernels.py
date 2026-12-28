@@ -8,6 +8,7 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import ceil_div, get_device_sm, is_cuda, is_musa, is_sail
 
 _is_cuda = is_cuda()
+_is_sm90 = _is_cuda and get_device_sm() == 90
 _is_musa = is_musa()
 _is_sail = is_sail()
 
@@ -1695,7 +1696,7 @@ def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
         return out
     bh = triton.next_power_of_2(h)
     nw, ids, sc = 16 if bh >= 4096 else 8, ids.contiguous(), sc.contiguous()
-    if _is_cuda and torch.cuda.get_device_capability(eo.device) == (9, 0):
+    if _is_sm90:
         _fused_masked_expert_rmsnorm_weighted_sum_kernel[(nt,)](
             eo,
             ids,

@@ -56,8 +56,7 @@ def _make_humming_test_pair(
     h_layer.w2_weight = torch.nn.Parameter(w2_q.clone(), requires_grad=False)
     h_layer.w2_weight_scale = torch.nn.Parameter(w2_s.clone(), requires_grad=False)
 
-    method = object.__new__(Mxfp4MoEMethod)
-    method.prefix = "test_humming"
+    method = Mxfp4MoEMethod(prefix="test_humming")
     method.with_bias = False
     method.use_hpc_ops = False
     method.use_deepgemm_mxfp4_w4a16_mma = False
@@ -166,7 +165,9 @@ def test_humming_mxfp4_sm90_parity():
         assert h_layer._humming_mxfp4_cfg["tuned_ergo_h200"] == expect_tuned
 
         for M in m_list:
-            x = (torch.randn(M, K, dtype=torch.bfloat16, device="cuda") * 0.5).contiguous()
+            x = (
+                torch.randn(M, K, dtype=torch.bfloat16, device="cuda") * 0.5
+            ).contiguous()
             local_ids, weights = _sample_routes(M, E_global, topk, expert_map)
             disp_out = SimpleNamespace(
                 hidden_states=x,
@@ -179,7 +180,9 @@ def test_humming_mxfp4_sm90_parity():
                 w2=m_layer.w2_weight,
                 w1_scale=m_layer.w13_weight_scale,
                 w2_scale=m_layer.w2_weight_scale,
-                gating_output=torch.zeros(M, E_global, dtype=torch.float32, device="cuda"),
+                gating_output=torch.zeros(
+                    M, E_global, dtype=torch.float32, device="cuda"
+                ),
                 topk_weights=weights,
                 topk_ids=local_ids,
                 global_num_experts=E_global,
@@ -208,7 +211,11 @@ def test_humming_mxfp4_sm90_parity():
                 topk_weights=torch.empty((0, topk), dtype=torch.float32, device="cuda"),
             ),
         )
-        assert method._apply_marlin(h_layer, disp_empty).hidden_states.shape == (0, topk, K)
+        assert method._apply_marlin(h_layer, disp_empty).hidden_states.shape == (
+            0,
+            topk,
+            K,
+        )
 
 
 def test_humming_mxfp4_sm90_cuda_graph():

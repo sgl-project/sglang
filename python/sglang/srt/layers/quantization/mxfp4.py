@@ -925,7 +925,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 # Drop bias placeholders when unrequested or all zero so Marlin/Humming skip bias ops.
                 for bias_name in ("w13_weight_bias", "w2_weight_bias"):
                     bias = getattr(layer, bias_name, None)
-                    if bias is not None and (not self.with_bias or not bias.any().item()):
+                    if bias is not None and (
+                        not self.with_bias or not bias.any().item()
+                    ):
                         delattr(layer, bias_name)
 
                 if get_platform().is_sm90:
@@ -936,7 +938,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
                     if is_humming_mxfp4_sm90_supported(layer, self):
                         prepare_mxfp4_layer_for_humming(
-                            layer, self.hidden_size, self.intermediate_size_per_partition
+                            layer,
+                            self.hidden_size,
+                            self.intermediate_size_per_partition,
                         )
                         return
             if not check_moe_marlin_supports_layer(
