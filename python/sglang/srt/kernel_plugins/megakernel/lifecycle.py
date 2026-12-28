@@ -27,6 +27,12 @@ from sglang.srt.kernel_plugins.megakernel.validation import (
     megakernel_config_disable_reasons,
     requirement_reasons,
 )
+from sglang.srt.kernel_plugins.model_forward import (
+    ForwardBuild,
+    ForwardSelection,
+    installed_forward,
+)
+from sglang.srt.plugins import model_forward
 from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
 from sglang.srt.runtime_context import get_device, get_exec, get_parallel
 
@@ -58,7 +64,9 @@ class MegakernelSelection(msgspec.Struct, frozen=True):
         return self.path, self.name, self.api_version
 
 
-def get_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection | None:
+def get_megakernel_selection(
+    server_args: ServerArgs,
+) -> MegakernelSelection | ForwardSelection | None:
     return getattr(server_args, "_megakernel_selection", None)
 
 
@@ -79,19 +87,24 @@ class ProviderBinding(ABC):
         """Apply provider hooks before worker construction."""
 
     @abstractmethod
-    def plan(self, model_runner: ModelRunner) -> MegakernelBuild | None:
+    def plan(self, model_runner: ModelRunner) -> MegakernelBuild | ForwardBuild | None:
         """Validate this worker and describe how to build and stage dispatch."""
 
 
 def _provider_binding(server_args: ServerArgs) -> ProviderBinding | None:
     from sglang.srt.platforms import current_platform
 
+    if isinstance(get_megakernel_selection(server_args), ForwardSelection):
+        return ModelForwardBinding()
     if not getattr(resolving_view(server_args), "enable_megakernel", False):
         return None
     return current_platform.get_megakernel_binding(server_args)
 
 
 def select_megakernel(server_args: ServerArgs) -> None:
+    if resolving_view(server_args).model_forward_provider is not None:
+        ModelForwardBinding().select(server_args)
+        return
     binding = _provider_binding(server_args)
     if binding is not None:
         binding.select(server_args)
@@ -192,13 +205,49 @@ class PlatformBinding(ProviderBinding):
         return _platform_build(model_runner, selection)
 
 
+class ModelForwardBinding(PlatformBinding):
+    """Use the platform's target without requiring its megakernel binding."""
+
+    def select(self, server_args: ServerArgs) -> None:
+        from sglang.srt.platforms import current_platform
+
+        cfg = resolving_view(server_args)
+        if (
+            cfg.enable_megakernel
+            or cfg.enable_amd_monokernel
+            or cfg.enable_xpu_monokernel
+        ):
+            raise ValueError(
+                "--model-forward-provider cannot be combined with a megakernel or monokernel"
+            )
+        target = current_platform.get_model_forward_target(cfg.base_gpu_id)
+        name = cfg.model_forward_provider
+        hf_config = model_config_of(server_args).hf_config
+        architecture, path = model_forward.resolve_registration(
+            name=name, architectures=hf_config.architectures, target=target
+        )
+        server_args._megakernel_selection = ForwardSelection(
+            name, architecture, target, path, model_forward.MODEL_FORWARD_API_VERSION
+        )
+
+
 def load_selected_megakernel(
     server_args: ServerArgs,
-) -> MegakernelSpec | None:
+) -> MegakernelSpec | model_forward.ModelForwardSpec | None:
     """Resolve the selected provider against this process's existing registry."""
     selection = get_megakernel_selection(server_args)
     if selection is None:
         return None
+
+    if isinstance(selection, ForwardSelection):
+        if selection.api_version != model_forward.MODEL_FORWARD_API_VERSION:
+            raise ValueError("Forward provider API differs from the launcher's version")
+        return model_forward.load_spec(
+            name=selection.name,
+            architecture=selection.architecture,
+            target=selection.target,
+            path=selection.path,
+        )
 
     if not selection.allow_default:
         # Check an exact platform registration before importing its module.
@@ -266,7 +315,9 @@ def make_megakernel_request_validator(
     return validate
 
 
-def apply_provider_hooks(spec: MegakernelSpec, source: HookSource) -> None:
+def apply_provider_hooks(
+    spec: MegakernelSpec | model_forward.ModelForwardSpec, source: HookSource
+) -> None:
     """Refuse a target that was already patched or that could not be patched."""
 
     def refuse(reasons: list[str]) -> None:
@@ -390,13 +441,22 @@ def megakernel_dispatch(model) -> Callable | None:
     return None if installed is None else installed.dispatch
 
 
+def prepare_forward_provider(model_runner: ModelRunner) -> None:
+    """Platform runners can start capturing without running CUDA warmup."""
+    installed = installed_forward(model_runner.model)
+    if installed is not None:
+        _local_phase("forward preparation", lambda: installed.prepare(model_runner))
+    elif megakernel_dispatch(model_runner.model) is not None:
+        prepare_megakernel(model_runner)
+
+
 def megakernel_pool_layout(model) -> Any:
-    installed = installed_megakernel(model)
+    installed = installed_forward(model) or installed_megakernel(model)
     return None if installed is None else installed.pool_layout
 
 
 def megakernel_needs_mlp_sync_cohort(model) -> bool:
-    installed = installed_megakernel(model)
+    installed = installed_forward(model) or installed_megakernel(model)
     return installed is not None and installed.mlp_sync_cohort_metadata
 
 
@@ -459,6 +519,8 @@ def install_megakernel(model_runner: ModelRunner) -> None:
     spec, context = plan.spec, plan.context
 
     def build():
+        if isinstance(plan, ForwardBuild):
+            return plan.build(model_runner)
         built = (
             spec.build(model, hf_config, context)
             if plan.build_override is None
@@ -484,6 +546,13 @@ def install_megakernel(model_runner: ModelRunner) -> None:
         raise ValueError(
             f"ranks disagree on megakernel build for {spec.name}: {reports}"
         )
+    if isinstance(plan, ForwardBuild):
+        publish = _local_phase(
+            "forward installation", lambda: plan.stage_dispatch(model, installed)
+        )
+        publish()
+        model._derived_weight_cache_error = f"Online weight updates are not supported with --model-forward-provider {spec.name}"
+        return
     publish = _local_phase(
         "dispatch installation", lambda: plan.stage_dispatch(installed)
     )
@@ -495,8 +564,8 @@ def install_megakernel(model_runner: ModelRunner) -> None:
 
 
 def _platform_build(
-    model_runner: ModelRunner, selection: MegakernelSelection
-) -> MegakernelBuild[_PlatformMegakernel]:
+    model_runner: ModelRunner, selection: MegakernelSelection | ForwardSelection
+) -> MegakernelBuild[_PlatformMegakernel] | ForwardBuild:
     from sglang.srt.platforms import current_platform
 
     model = model_runner.model
@@ -518,6 +587,18 @@ def _platform_build(
         if reasons:
             raise ValueError("; ".join(reasons))
         tokens = model_runner.decode_num_tokens_per_req()
+        if isinstance(selection, ForwardSelection):
+            actual = current_platform.get_model_forward_target(model_runner.gpu_id)
+            if actual != selection.target:
+                raise ValueError(
+                    f"worker target {actual} differs from selected {selection.target}"
+                )
+            return spec, model_forward.ForwardBuildContext(
+                target=actual,
+                tp_group=get_parallel().tp_group,
+                tokens_per_request=tokens,
+                deadline_s=deadline_s(get_device().watchdog_timeout),
+            )
         return spec, BuildContext(
             widths=tuple(range(tokens, spec.max_rows + 1, tokens)),
             tokens_per_request=tokens,
@@ -525,6 +606,9 @@ def _platform_build(
         )
 
     spec, context = _local_phase("model validation", preflight)
+
+    if isinstance(selection, ForwardSelection):
+        return ForwardBuild(spec, context, selection)
 
     def bind(built):
         layout = getattr(built, "pool_layout", None)

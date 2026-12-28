@@ -974,6 +974,90 @@ sglang serve --model-path <model> [options]
 # Look for "Scheduler initialized!" in logs
 ```
 
+### Model forward providers
+
+Use a general plugin to replace a loaded model's `forward` on one device target.
+SGLang still constructs the model, loads weights, schedules batches, owns the
+runner and consumes the model output. A provider can run Python, multiple
+kernels or a compiled program. To replace the model class itself, use
+`ModelRegistry.register_class` instead.
+
+Register a lazy spec from your `sglang.srt.plugins` entry point. This example
+uses a pass-through implementation so you can check installation before
+replacing the forward computation.
+
+```toml
+[project.entry-points."sglang.srt.plugins"]
+my_forward = "my_forward:register"
+```
+
+```python
+# my_forward/__init__.py
+from sglang.srt.plugins.model_forward import register_model_forward
+
+
+def register():
+    register_model_forward(
+        name="example",
+        architecture="Qwen3_5MoeForConditionalGeneration",
+        target="sm_100",
+        path="my_forward.provider:SPEC",
+    )
+```
+
+```python
+# my_forward/provider.py
+from sglang.kernels.plugin_kernels.megakernel.spec import Requirements
+from sglang.srt.plugins.model_forward import (
+    MODEL_FORWARD_API_VERSION,
+    ModelForwardSpec,
+)
+
+
+class Forward:
+    def __init__(self, model, hf_config, context):
+        # Save the bound method before SRT installs the provider.
+        self.original = model.forward
+
+    def prepare(self, view):
+        self.pool = view.token_to_kv_pool
+
+    def forward(self, input_ids, positions, forward_batch, *args, **kwargs):
+        return self.original(input_ids, positions, forward_batch, *args, **kwargs)
+
+
+SPEC = ModelForwardSpec(
+    name="example",
+    api_version=MODEL_FORWARD_API_VERSION,
+    requires=Requirements(device_targets=frozenset({"sm_100"}), tp_sizes=frozenset({1})),
+    build=Forward,
+)
+```
+
+Install the package on every worker and add `--model-forward-provider example`
+to a compatible launch. Registration alone leaves normal execution unchanged.
+The name, Hugging Face architecture and platform target must match. CUDA uses
+the SM target, such as `sm_100`. Other platforms can override
+`get_model_forward_target(device_id)`. Do not combine this flag with
+`--enable-megakernel`, `--enable-amd-monokernel` or `--enable-xpu-monokernel`.
+
+- **Build and prepare.** Build runs once per target model and tensor-parallel
+  rank after weight loading and before KV sizing. Allocate persistent buffers
+  here. Ranks must agree before installation. The optional `prepare(view)`
+  receives live KV and request pools and the attention backend before graph
+  setup. It must tolerate repeated preparation. Use `pool_layout` only with
+  platform support and without fallback or speculative draft sharing.
+- **Complete forward.** Serve every admitted target batch. Preserve the model
+  signature, embedding overrides, pipeline inputs, cache writes and output
+  conventions. Reject unsupported launches through `requires` or
+  `config_disable_reasons`, loaded models through `model_disable_reasons` and
+  requests through `request_disable_reasons`. Draft workers keep their own forward.
+- **Selective forward.** Set `selective=True` and implement `plan(batch)`.
+  Return a callable with the model's forward signature or `None` to use the
+  original path. Keep weights and cache formats compatible with both paths.
+  Plan from host metadata that agrees across ranks. Graph replay uses the
+  choice made during capture. SRT never retries a failed call on the other path.
+
 ### Weight placement providers
 
 An SRT general plugin can register a weight offloader without replacing private

@@ -1,5 +1,6 @@
 """CPU tests for selecting a megakernel without a vendor SDK."""
 
+import inspect
 import pickle
 import sys
 import unittest
@@ -25,6 +26,7 @@ from sglang.srt.platforms.interface import (
     PlatformEnum,
     SRTPlatform,
 )
+from sglang.srt.plugins import model_forward
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -35,6 +37,41 @@ ARCH = "FakeMegaForCausalLM"
 REPLICATION = "SGLANG_ENABLE_EMBED_REPLICATION"
 TARGET = "fake_accelerator"
 PATH = "fake_megakernel:SPEC"
+
+
+class _TestModel(torch.nn.Module):
+    def forward(
+        self, input_ids, positions, forward_batch, *, input_embeds=None, fail=False
+    ):
+        x = input_ids if input_embeds is None else input_embeds
+        return x + positions
+
+
+class _TestForward:
+    def prepare(self, view):
+        self.bias = view.token_to_kv_pool
+
+    def plan(self, batch):
+        return self.forward if batch == ForwardMode.DECODE else None
+
+    def forward(
+        self, input_ids, positions, forward_batch, *, input_embeds=None, fail=False
+    ):
+        if fail:
+            raise RuntimeError("provider failure")
+        x = input_ids if input_embeds is None else input_embeds
+        return x * positions + self.bias
+
+
+FORWARD_SPEC = model_forward.ModelForwardSpec(
+    name="test-forward",
+    api_version=model_forward.MODEL_FORWARD_API_VERSION,
+    requires=registry.Requirements(
+        device_targets=frozenset({TARGET}), tp_sizes=frozenset({4})
+    ),
+    build=lambda model, config, ctx: _TestForward(),
+)
+SELECTIVE_SPEC = replace(FORWARD_SPEC, selective=True)
 
 
 class FakePlatform(SRTPlatform):
@@ -312,6 +349,83 @@ class TestMegakernelSelection(unittest.TestCase):
             req_to_token_pool=object(),
             token_to_kv_pool=object(),
             attn_backend=object(),
+        )
+
+    def _forward_runner(self, *, selective):
+        runner = self.runner()
+        runner.model = _TestModel()
+        runner.gpu_id = 0
+        self.enterContext(patch.dict(model_forward._REGISTRY, clear=True))
+        attr = "SELECTIVE_SPEC" if selective else "FORWARD_SPEC"
+        model_forward.register_model_forward(
+            name=FORWARD_SPEC.name,
+            architecture=ARCH,
+            target=TARGET,
+            path=f"{__name__}:{attr}",
+        )
+        # The existing megakernel registration for the same target must not win.
+        args = self.select(enabled=False, model_forward_provider=FORWARD_SPEC.name)
+        lifecycle.validate_megakernel(args)
+        runner.server_args = pickle.loads(pickle.dumps(args))
+        return runner
+
+    def test_forward_selection_rejects_two_owners(self):
+        """Plugin load order must never decide which provider owns the model."""
+        self._forward_runner(selective=False)
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            self.select(enabled=True, model_forward_provider=FORWARD_SPEC.name)
+        model_forward.register_model_forward(
+            name=FORWARD_SPEC.name,
+            architecture=ARCH,
+            target=TARGET,
+            path=f"{__name__}:SELECTIVE_SPEC",
+        )
+        with self.assertRaisesRegex(ValueError, "Ambiguous forward provider"):
+            self.select(enabled=False, model_forward_provider=FORWARD_SPEC.name)
+
+    def test_complete_forward_preserves_kwargs_and_never_falls_back(self):
+        """A complete provider owns even batches its optional planner would decline."""
+        runner = self._forward_runner(selective=False)
+        original = inspect.signature(runner.model.forward)
+        lifecycle.install_megakernel(runner)
+        self.assertEqual(inspect.signature(runner.model.forward), original)
+        self.assertIsNone(lifecycle.built_megakernel(runner.model))
+        for bias in (4, 9):
+            runner.token_to_kv_pool = torch.tensor(bias)
+            lifecycle.prepare_forward_provider(runner)
+            output = runner.model(
+                torch.tensor(1),
+                torch.tensor(2),
+                ForwardMode.EXTEND,
+                input_embeds=torch.tensor(7),
+            )
+            self.assertEqual(output.item(), 7 * 2 + bias)
+
+    def test_selective_forward_can_decline_but_never_retry_an_error(self):
+        """Only a declined batch may use the original forward with its inputs."""
+        runner = self._forward_runner(selective=True)
+        lifecycle.install_megakernel(runner)
+        runner.token_to_kv_pool = torch.tensor(5)
+        lifecycle.prepare_forward_provider(runner)
+        args = (torch.tensor(3), torch.tensor(4))
+        self.assertEqual(runner.model(*args, ForwardMode.DECODE).item(), 17)
+        self.assertEqual(
+            runner.model(
+                *args, forward_batch=ForwardMode.EXTEND, input_embeds=torch.tensor(6)
+            ).item(),
+            10,
+        )
+        with self.assertRaisesRegex(RuntimeError, "provider failure"):
+            runner.model(*args, ForwardMode.DECODE, fail=True)
+
+    def test_forward_target_mismatch_leaves_the_original_model_intact(self):
+        """A worker cannot dispatch a provider selected for a different device."""
+        runner = self._forward_runner(selective=False)
+        self.platform.target = "other"
+        with self.assertRaisesRegex(ValueError, "worker target"):
+            lifecycle.install_megakernel(runner)
+        self.assertEqual(
+            runner.model(torch.tensor(3), torch.tensor(4), ForwardMode.DECODE).item(), 7
         )
 
     def test_shared_spec_has_no_nvidia_binding_entries(self):

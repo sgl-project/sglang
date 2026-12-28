@@ -115,8 +115,7 @@ from sglang.srt.kernel_plugins.amd.binding import (
 )
 from sglang.srt.kernel_plugins.megakernel.lifecycle import (
     install_megakernel,
-    megakernel_dispatch,
-    prepare_megakernel,
+    prepare_forward_provider,
 )
 from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager, context_tuple
@@ -1509,10 +1508,7 @@ class ModelRunner:
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
-        # Whole-step delegates also serve platform graphs. Forward wrappers
-        # prepare later in BaseRunner, after CUDA warmup resources exist.
-        if megakernel_dispatch(self.model) is not None:
-            prepare_megakernel(self)
+        prepare_forward_provider(self)
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
         # if get_moe_runner_backend().is_flashinfer_megamoe():

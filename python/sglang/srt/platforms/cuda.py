@@ -128,6 +128,19 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         ),
     )
 
+    def get_model_forward_target(self, device_id: int) -> str:
+        from sglang.srt.utils.device import _get_device_sm_via_nvml
+
+        if torch.cuda.is_initialized():
+            major, minor = torch.cuda.get_device_capability(device_id)
+            return f"sm_{major}{minor}"
+        sm = _get_device_sm_via_nvml(device_id)
+        if sm is None:
+            raise ValueError(
+                f"Cannot resolve CUDA target for device {device_id} via NVML"
+            )
+        return f"sm_{sm}"
+
     def get_megakernel_binding(self, server_args):
         from sglang.srt.arg_groups.model_override_base import (
             model_config_of,

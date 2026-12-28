@@ -122,6 +122,10 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
+    def get_model_forward_target(self, device_id: int) -> str:
+        """Return a stable target for forward plugins without initializing a device."""
+        return self.get_megakernel_target() or self.device_name
+
     def get_megakernel_binding(self, server_args):
         """Return the integration used at launch and on each model worker."""
         from sglang.srt.kernel_plugins.megakernel.lifecycle import PlatformBinding
