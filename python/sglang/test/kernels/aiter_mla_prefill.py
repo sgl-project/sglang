@@ -31,7 +31,9 @@ def init_mla_prefill_backend(*, device="cpu", num_heads=16, extended=True):
         get_num_kv_heads=lambda _tp_size: num_heads,
         attention_arch=AttentionArch.MLA,
         context_len=4096,
-        hf_config=SimpleNamespace(architectures=[architecture]),
+        hf_config=SimpleNamespace(
+            architectures=[architecture], model_type="deepseek_v3"
+        ),
     )
     model_runner = SimpleNamespace(
         model_config=model_config,

@@ -55,8 +55,7 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
         return mlp
 
     def test_mlp_parity_and_graph_replay(self):
-        """Cold first-decode dispatch and graph replay must match the unfused MLP."""
-        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        """Cold decode/extend dispatch and graph replay must match the unfused MLP."""
         torch.manual_seed(123)
         with torch.inference_mode():
             for model in ("llama", "qwen"):
@@ -64,39 +63,57 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
                 self.assertTrue(mlp.activation_quant.enabled)
                 self.assertIsNone(mlp.dual_gemm.mode)
                 self.assertIsNone(mlp.act_fn._forward_method)
-                for m in (1, 3, 32, 128):
-                    with self.subTest(model=model, m=m):
-                        x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
-                        gate_up, _ = mlp.gate_up_proj(x)
-                        quantized = mlp.activation_quant.forward_decode(
-                            gate_up, mlp.act_fn, mlp.down_proj
-                        )
-                        self.assertIsInstance(quantized, tuple)
-                        expected = mlp(x)
-                        actual = mlp(x, batch)
-                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-                        graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph):
+                for mode in (
+                    ForwardMode.DECODE,
+                    ForwardMode.EXTEND,
+                    ForwardMode.MIXED,
+                    ForwardMode.TARGET_VERIFY,
+                    ForwardMode.DLLM_EXTEND,
+                ):
+                    batch = SimpleNamespace(forward_mode=mode)
+                    ms = (
+                        (1, 3, 32, 128)
+                        if mode in (ForwardMode.DECODE, ForwardMode.EXTEND)
+                        else (4, 32)
+                    )
+                    for m in ms:
+                        with self.subTest(model=model, mode=mode, m=m):
+                            x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
+                            gate_up, _ = mlp.gate_up_proj(x)
+                            quantized = mlp.activation_quant.forward(
+                                gate_up,
+                                mlp.act_fn,
+                                mlp.down_proj,
+                                is_decode=mode.is_decode(),
+                            )
+                            self.assertIsInstance(quantized, tuple)
+                            expected = mlp(x)
                             actual = mlp(x, batch)
-                        for amplitude in (0, 0.1, 3):
-                            x.normal_().mul_(amplitude)
-                            graph.replay()
-                            torch.testing.assert_close(actual, mlp(x), rtol=0, atol=0)
+                            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                            graph = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(graph):
+                                actual = mlp(x, batch)
+                            for amplitude in (0, 0.1, 3):
+                                x.normal_().mul_(amplitude)
+                                graph.replay()
+                                torch.testing.assert_close(
+                                    actual, mlp(x), rtol=0, atol=0
+                                )
 
     @torch.inference_mode()
-    def test_non_decode_bypass(self):
-        """Every non-decode mode must avoid the helper and preserve MLP output."""
+    def test_non_decode_extend_bypass(self):
+        """Unsupported forward modes must avoid the helper and preserve MLP output."""
         for model in ("llama", "qwen"):
             mlp = self._make_mlp(model)
             x = torch.randn(1, 512, device="cuda", dtype=torch.bfloat16)
             expected = mlp(x)
             with mock.patch.object(
                 type(mlp.activation_quant),
-                "forward_decode",
-                side_effect=AssertionError("non-decode entered fusion dispatch"),
+                "forward",
+                side_effect=AssertionError("unsupported mode entered fusion dispatch"),
             ):
                 for mode in (None, *ForwardMode):
-                    if mode == ForwardMode.DECODE:
+                    if mode is not None and (mode.is_decode() or mode.is_extend()):
                         continue
                     with self.subTest(model=model, mode=mode):
                         batch = (
@@ -246,15 +263,188 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
                     helper.forward_decode(x, act, layer), expected, rtol=0, atol=0
                 )
         mlp = self._make_mlp("llama")
-        for scope in (
-            parallel_scope(tp_size=2, attn_tp_size=2, moe_tp_size=2),
-            override_platform(is_sm100=False),
-        ):
-            with scope:
-                helper = DenseSiluAndMulQuant(mlp.down_proj)
-            torch.testing.assert_close(
-                helper.forward_decode(x, act, mlp.down_proj), expected, rtol=0, atol=0
+        with parallel_scope(tp_size=2, attn_tp_size=2, moe_tp_size=2):
+            tp2_helper = DenseSiluAndMulQuant(mlp.down_proj)
+        self.assertTrue(tp2_helper.enabled)
+        self.assertIsInstance(tp2_helper.forward(x, act, mlp.down_proj), tuple)
+        with override_platform(is_sm100=False):
+            non_sm100_helper = DenseSiluAndMulQuant(mlp.down_proj)
+        self.assertFalse(non_sm100_helper.enabled)
+        torch.testing.assert_close(
+            non_sm100_helper.forward_decode(x, act, mlp.down_proj),
+            expected,
+            rtol=0,
+            atol=0,
+        )
+
+    @torch.inference_mode()
+    def test_small_m_w8a16_bypass(self):
+        """small_m_w8a16 layers must keep BF16 for M <= 16 and fuse for M > 16."""
+        from sglang.srt.layers.quantization.fp8_activation import (
+            deepgemm_prefers_bf16_input,
+        )
+
+        mlp = self._make_mlp("qwen")
+        x_small = torch.randn(16, 1536, device="cuda", dtype=torch.bfloat16)
+        x_large = torch.randn(17, 1536, device="cuda", dtype=torch.bfloat16)
+        with mock.patch.object(mlp.down_proj, "small_m_w8a16", True):
+            self.assertTrue(deepgemm_prefers_bf16_input(mlp.down_proj, 16))
+            self.assertFalse(deepgemm_prefers_bf16_input(mlp.down_proj, 17))
+            out_small = mlp.activation_quant.forward(
+                x_small, mlp.act_fn, mlp.down_proj, is_decode=True
             )
+            out_large = mlp.activation_quant.forward(
+                x_large, mlp.act_fn, mlp.down_proj, is_decode=True
+            )
+            self.assertIsInstance(out_small, torch.Tensor)
+            self.assertIsInstance(out_large, tuple)
+            torch.testing.assert_close(out_small, mlp.act_fn(x_small), rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_tri_fusion_decoder_layer_parity(self):
+        """Real Qwen3/Qwen2/Llama decoder layers must fuse both norms and SwiGLU bit-for-bit."""
+        from types import SimpleNamespace as NS
+
+        from sglang.srt.layers.layer_boundary import layer_stack
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+        from sglang.srt.models.llama import LlamaDecoderLayer
+        from sglang.srt.models.qwen2 import Qwen2DecoderLayer
+        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
+
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+        model_cfg = NS(
+            hidden_size=512,
+            intermediate_size=768,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+            head_dim=64,
+            hidden_act="silu",
+            rms_norm_eps=1e-6,
+            max_position_embeddings=2048,
+            rope_theta=10000.0,
+            rope_scaling=None,
+            attention_bias=False,
+            bias=False,
+            model_type="qwen3",
+        )
+        torch.manual_seed(321)
+        for name, layer_cls in (
+            ("qwen3", Qwen3DecoderLayer),
+            ("qwen2", Qwen2DecoderLayer),
+            ("llama", LlamaDecoderLayer),
+        ):
+            # Two-layer stack exercises both layer-0 (no prior residual) and layer-1 (fused residual add).
+            with set_default_torch_dtype(torch.bfloat16), layer_stack():
+                layers = [
+                    layer_cls(model_cfg, layer_id=i, quant_config=config).cuda()
+                    for i in range(2)
+                ]
+            seen_types = {}
+
+            def _wrap_linear(tag, mod):
+                orig = mod.forward
+
+                def wrapped(inp, *args, **kwargs):
+                    seen_types[tag] = type(inp)
+                    return orig(inp, *args, **kwargs)
+
+                mod.forward = wrapped
+
+            for i, layer in enumerate(layers):
+                with torch.no_grad():
+                    for lin in (
+                        layer.self_attn.qkv_proj,
+                        layer.self_attn.o_proj,
+                        layer.mlp.gate_up_proj,
+                        layer.mlp.down_proj,
+                    ):
+                        w = (
+                            torch.randn(
+                                lin.weight.shape, device="cuda", dtype=torch.bfloat16
+                            )
+                            * 0.02
+                        )
+                        lin.weight.copy_(w.to(torch.float8_e4m3fn))
+                        lin.weight_scale_inv.fill_(1.0)
+                        lin.quant_method.process_weights_after_loading(lin)
+                # Stub only RadixAttention forward so real qkv_proj, o_proj, norms, and MLP run.
+                layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
+                _wrap_linear(f"l{i}_qkv", layer.self_attn.qkv_proj)
+                _wrap_linear(f"l{i}_gate_up", layer.mlp.gate_up_proj)
+                _wrap_linear(f"l{i}_down", layer.mlp.down_proj)
+
+            for mode in (ForwardMode.DECODE, ForwardMode.EXTEND):
+                for m in (4, 32):
+                    with self.subTest(model=name, mode=mode, m=m):
+                        x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
+                        pos = torch.arange(m, device="cuda", dtype=torch.long)
+
+                        # Unfused reference (disable fusion via deterministic flag).
+                        from sglang.srt.runtime_context import get_exec
+
+                        cg_cfg = NS(prefill=NS(tc_compiler="none"))
+                        fb_ref = NS(
+                            forward_mode=mode,
+                            attn_cp_metadata=None,
+                            residual_stream=ResidualStream(),
+                        )
+                        with (
+                            get_exec().graph.override(cuda_graph_config=cg_cfg),
+                            get_exec().deterministic.override(
+                                enable_deterministic_inference=True
+                            ),
+                        ):
+                            seen_types.clear()
+                            h_ref = x.clone()
+                            for layer in layers:
+                                h_ref = layer(pos, h_ref, fb_ref)
+                            r_ref = fb_ref.residual_stream.residual
+                        for tag in (
+                            "l0_qkv",
+                            "l0_gate_up",
+                            "l0_down",
+                            "l1_qkv",
+                            "l1_gate_up",
+                            "l1_down",
+                        ):
+                            self.assertEqual(seen_types[tag], torch.Tensor, tag)
+
+                        # Fused Blackwell tri-fusion path (SP off must never call runs_sp).
+                        from sglang.srt.layers import layernorm_sp
+
+                        fb_fused = NS(
+                            forward_mode=mode,
+                            attn_cp_metadata=None,
+                            residual_stream=ResidualStream(),
+                        )
+                        seen_types.clear()
+                        with (
+                            get_exec().graph.override(cuda_graph_config=cg_cfg),
+                            mock.patch.object(
+                                layernorm_sp,
+                                "runs_sp",
+                                side_effect=AssertionError("unexpected runs_sp"),
+                            ),
+                        ):
+                            h_fused = x.clone()
+                            for layer in layers:
+                                h_fused = layer(pos, h_fused, fb_fused)
+                        r_fused = fb_fused.residual_stream.residual
+                        for tag in (
+                            "l0_qkv",
+                            "l0_gate_up",
+                            "l0_down",
+                            "l1_qkv",
+                            "l1_gate_up",
+                            "l1_down",
+                        ):
+                            self.assertEqual(seen_types[tag], tuple, tag)
+                        torch.testing.assert_close(h_fused, h_ref, rtol=0, atol=0)
+                        torch.testing.assert_close(r_fused, r_ref, rtol=0, atol=0)
 
     @torch.inference_mode()
     def test_fixed_geometry_and_live_projection_guards(self):
@@ -306,6 +496,464 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
                     rtol=0,
                     atol=0,
                 )
+
+    @torch.inference_mode()
+    def test_qwen3_tp2_layernorm_sp_first_prefill(self):
+        """TP2 Qwen3 with --enable-layernorm-sp must keep both norm reads in BF16 on the first EXTEND."""
+        from types import SimpleNamespace as NS
+
+        from sglang.srt.layers.layer_boundary import layer_stack
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
+        from sglang.srt.runtime_context import get_exec, get_flags, get_forward
+        from sglang.test.parallel_groups import parallel_scope
+
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+        model_cfg = NS(
+            hidden_size=512,
+            intermediate_size=768,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+            head_dim=64,
+            hidden_act="silu",
+            rms_norm_eps=1e-6,
+            max_position_embeddings=2048,
+            rope_theta=10000.0,
+            rope_scaling=None,
+            attention_bias=False,
+            bias=False,
+            model_type="qwen3",
+        )
+
+        def _all_gather_into_tensor(output, local):
+            output.copy_(torch.cat([local, local], dim=0))
+
+        def _reduce_scatter_tensor(output, full):
+            output.copy_(full.tensor_split(2, dim=0)[0])
+
+        tp_group = NS(
+            world_size=2,
+            rank_in_group=0,
+            rank=0,
+            all_gather_into_tensor=_all_gather_into_tensor,
+            reduce_scatter_tensor=_reduce_scatter_tensor,
+            all_reduce=lambda tensor: tensor,
+            device_group=None,
+        )
+        cg_cfg = NS(prefill=NS(tc_compiler="none"))
+        torch.manual_seed(456)
+
+        with (
+            parallel_scope(
+                tp_size=2,
+                tp_rank=0,
+                tp_group=tp_group,
+                attn_tp_size=2,
+                attn_tp_rank=0,
+                attn_tp_group=tp_group,
+                moe_tp_size=2,
+                moe_tp_rank=0,
+                enable_layernorm_sp=True,
+                layernorm_sp_min_tokens=0,
+            ),
+            get_flags().sp.override(enabled=True),
+            get_exec().graph.override(cuda_graph_config=cg_cfg),
+        ):
+            with set_default_torch_dtype(torch.bfloat16), layer_stack():
+                layers = [
+                    Qwen3DecoderLayer(model_cfg, layer_id=i, quant_config=config).cuda()
+                    for i in range(2)
+                ]
+            seen_types = {}
+
+            def _wrap_linear(tag, mod):
+                orig = mod.forward
+
+                def wrapped(inp, *args, **kwargs):
+                    seen_types[tag] = type(inp)
+                    return orig(inp, *args, **kwargs)
+
+                mod.forward = wrapped
+
+            for i, layer in enumerate(layers):
+                with torch.no_grad():
+                    for lin in (
+                        layer.self_attn.qkv_proj,
+                        layer.self_attn.o_proj,
+                        layer.mlp.gate_up_proj,
+                        layer.mlp.down_proj,
+                    ):
+                        w = (
+                            torch.randn(
+                                lin.weight.shape, device="cuda", dtype=torch.bfloat16
+                            )
+                            * 0.02
+                        )
+                        lin.weight.copy_(w.to(torch.float8_e4m3fn))
+                        lin.weight_scale_inv.fill_(1.0)
+                        lin.quant_method.process_weights_after_loading(lin)
+                layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
+                _wrap_linear(f"l{i}_qkv", layer.self_attn.qkv_proj)
+                _wrap_linear(f"l{i}_gate_up", layer.mlp.gate_up_proj)
+                _wrap_linear(f"l{i}_down", layer.mlp.down_proj)
+
+            m = 32
+            x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
+            pos = torch.arange(m, device="cuda", dtype=torch.long)
+
+            # First EXTEND enters layer 0 with sp_active=False before StageBoundary._select sets it.
+            fb_ref = NS(
+                forward_mode=ForwardMode.EXTEND,
+                attn_cp_metadata=None,
+                residual_stream=ResidualStream(),
+            )
+            with (
+                get_forward().scoped(sp_active=False),
+                get_exec().deterministic.override(enable_deterministic_inference=True),
+            ):
+                h_ref = x.clone()
+                for layer in layers:
+                    h_ref = layer(pos, h_ref, fb_ref)
+                r_ref = fb_ref.residual_stream.residual
+
+            from sglang.srt.layers import layernorm_sp
+
+            fb_sp = NS(
+                forward_mode=ForwardMode.EXTEND,
+                attn_cp_metadata=None,
+                residual_stream=ResidualStream(),
+            )
+            seen_types.clear()
+            with (
+                get_forward().scoped(sp_active=False),
+                mock.patch.object(
+                    layernorm_sp, "runs_sp", wraps=layernorm_sp.runs_sp
+                ) as runs_sp_spy,
+            ):
+                h_sp = x.clone()
+                for layer in layers:
+                    h_sp = layer(pos, h_sp, fb_sp)
+                sp_after_extend = get_forward().sp_active
+            r_sp = fb_sp.residual_stream.residual
+
+            # Layer 0 checks runs_sp once in _quant_formats and once in StageBoundary._select;
+            # layer 1 reuses sp_active without calling runs_sp again.
+            self.assertEqual(runs_sp_spy.call_count, 2)
+            self.assertTrue(sp_after_extend)
+            for tag in (
+                "l0_qkv",
+                "l0_gate_up",
+                "l0_down",
+                "l1_qkv",
+                "l1_gate_up",
+                "l1_down",
+            ):
+                self.assertEqual(seen_types[tag], torch.Tensor, tag)
+            torch.testing.assert_close(h_sp, h_ref, rtol=0, atol=0)
+            torch.testing.assert_close(r_sp, r_ref, rtol=0, atol=0)
+
+            # Subsequent DECODE (after exit gather resets sp_active=False) still fuses all three sites
+            # without calling runs_sp from _quant_formats (only StageBoundary._select checks layer 0).
+            fb_dec = NS(
+                forward_mode=ForwardMode.DECODE,
+                attn_cp_metadata=None,
+                residual_stream=ResidualStream(),
+            )
+            seen_types.clear()
+            with (
+                get_forward().scoped(sp_active=False),
+                mock.patch.object(
+                    layernorm_sp, "runs_sp", wraps=layernorm_sp.runs_sp
+                ) as runs_sp_dec_spy,
+            ):
+                h_dec = x[:4].clone()
+                for layer in layers:
+                    h_dec = layer(pos[:4], h_dec, fb_dec)
+            self.assertEqual(runs_sp_dec_spy.call_count, 1)
+            for tag in (
+                "l0_qkv",
+                "l0_gate_up",
+                "l0_down",
+                "l1_qkv",
+                "l1_gate_up",
+                "l1_down",
+            ):
+                self.assertEqual(seen_types[tag], tuple, tag)
+
+            # EXTEND at or below --layernorm-sp-min-tokens does not engage SP and still fuses.
+            fb_short = NS(
+                forward_mode=ForwardMode.EXTEND,
+                attn_cp_metadata=None,
+                residual_stream=ResidualStream(),
+            )
+            seen_types.clear()
+            with (
+                parallel_scope(layernorm_sp_min_tokens=m),
+                get_forward().scoped(sp_active=False),
+            ):
+                h_short = x.clone()
+                for layer in layers:
+                    h_short = layer(pos, h_short, fb_short)
+            for tag in (
+                "l0_qkv",
+                "l0_gate_up",
+                "l0_down",
+                "l1_qkv",
+                "l1_gate_up",
+                "l1_down",
+            ):
+                self.assertEqual(seen_types[tag], tuple, tag)
+
+    @torch.inference_mode()
+    def test_unfused_norm_read_skips_platform_lookup(self):
+        """Empty quant_format norm reads and cached BF16 Qwen3 layers must skip get_platform()."""
+        from types import SimpleNamespace as NS
+
+        from sglang.srt.layers.layer_boundary import layer_stack
+        from sglang.srt.layers.layer_boundary.residual import add_norm
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+        from sglang.srt.models import qwen3
+        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
+        from sglang.srt.runtime_context import get_exec
+
+        with mock.patch.object(
+            add_norm, "get_platform", side_effect=AssertionError("unexpected lookup")
+        ):
+            self.assertIs(
+                add_norm._norm_quant_kernel(""),
+                add_norm._update_and_read_residual_plain,
+            )
+            self.assertIs(
+                add_norm._norm_quant_kernel("fp8_ue8m0"),
+                add_norm._update_and_read_residual_cuda_fp8_group,
+            )
+
+        model_cfg = NS(
+            hidden_size=512,
+            intermediate_size=768,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+            head_dim=64,
+            hidden_act="silu",
+            rms_norm_eps=1e-6,
+            max_position_embeddings=2048,
+            rope_theta=10000.0,
+            rope_scaling=None,
+            attention_bias=False,
+            bias=False,
+            model_type="qwen3",
+        )
+        cg_cfg = NS(prefill=NS(tc_compiler="none"))
+        with set_default_torch_dtype(torch.bfloat16), layer_stack():
+            layer = Qwen3DecoderLayer(model_cfg, layer_id=0, quant_config=None).cuda()
+        layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
+        x = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16)
+        pos = torch.arange(4, device="cuda", dtype=torch.long)
+
+        # Warm first call populates _decode_quant_formats = ("", "").
+        with get_exec().graph.override(cuda_graph_config=cg_cfg):
+            layer(
+                pos,
+                x.clone(),
+                NS(
+                    forward_mode=ForwardMode.EXTEND,
+                    attn_cp_metadata=None,
+                    residual_stream=ResidualStream(),
+                ),
+            )
+            self.assertEqual(layer._decode_quant_formats, ("", ""))
+            with (
+                mock.patch.object(
+                    qwen3,
+                    "get_platform",
+                    side_effect=AssertionError("unexpected lookup"),
+                ),
+                mock.patch.object(
+                    add_norm,
+                    "get_platform",
+                    side_effect=AssertionError("unexpected lookup"),
+                ),
+            ):
+                layer(
+                    pos,
+                    x.clone(),
+                    NS(
+                        forward_mode=ForwardMode.EXTEND,
+                        attn_cp_metadata=None,
+                        residual_stream=ResidualStream(),
+                    ),
+                )
+
+    @torch.inference_mode()
+    def test_forward_hooks_bypass_fusion_in_eager_extend(self):
+        """Post-warmup PyTorch forward hooks on RMSNorm and SiluAndMul must run
+        and preserve hook output modifications instead of being bypassed by fusion."""
+        from types import SimpleNamespace as NS
+
+        from sglang.srt.layers.layer_boundary import layer_stack
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
+        from sglang.srt.runtime_context import get_exec
+
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+        model_cfg = NS(
+            hidden_size=512,
+            intermediate_size=768,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+            head_dim=64,
+            hidden_act="silu",
+            rms_norm_eps=1e-6,
+            max_position_embeddings=2048,
+            rope_theta=10000.0,
+            rope_scaling=None,
+            attention_bias=False,
+            bias=False,
+            model_type="qwen3",
+        )
+        cg_cfg = NS(prefill=NS(tc_compiler="none"))
+        torch.manual_seed(77)
+        with set_default_torch_dtype(torch.bfloat16), layer_stack():
+            layer = Qwen3DecoderLayer(model_cfg, layer_id=0, quant_config=config).cuda()
+        with torch.no_grad():
+            for lin in (
+                layer.self_attn.qkv_proj,
+                layer.self_attn.o_proj,
+                layer.mlp.gate_up_proj,
+                layer.mlp.down_proj,
+            ):
+                w = (
+                    torch.randn(lin.weight.shape, device="cuda", dtype=torch.bfloat16)
+                    * 0.02
+                )
+                lin.weight.copy_(w.to(torch.float8_e4m3fn))
+                lin.weight_scale_inv.fill_(1.0)
+                lin.quant_method.process_weights_after_loading(lin)
+        layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
+
+        seen_types = {}
+        for tag, mod in (
+            ("qkv", layer.self_attn.qkv_proj),
+            ("gate_up", layer.mlp.gate_up_proj),
+            ("down", layer.mlp.down_proj),
+        ):
+            orig = mod.forward
+
+            def _make_wrap(name, fn):
+                def _wrapped(inp, *args, **kwargs):
+                    seen_types[name] = type(inp)
+                    return fn(inp, *args, **kwargs)
+
+                return _wrapped
+
+            mod.forward = _make_wrap(tag, orig)
+
+        x = torch.randn(32, 512, device="cuda", dtype=torch.bfloat16)
+        pos = torch.arange(32, device="cuda", dtype=torch.long)
+
+        def _run(det: bool = False):
+            fb = NS(
+                forward_mode=ForwardMode.EXTEND,
+                attn_cp_metadata=None,
+                residual_stream=ResidualStream(),
+            )
+            with (
+                get_exec().graph.override(cuda_graph_config=cg_cfg),
+                get_exec().deterministic.override(enable_deterministic_inference=det),
+            ):
+                out = layer(pos, x.clone(), fb)
+            return out, fb.residual_stream.residual
+
+        # 1. Warm pass confirms all 3 sites fuse when no hooks are attached.
+        seen_types.clear()
+        _run(det=False)
+        for tag in ("qkv", "gate_up", "down"):
+            self.assertEqual(seen_types[tag], tuple, tag)
+
+        # 2. Register forward hooks after warmup (matching --forward-hooks lifecycle).
+        hook_calls = {"in_norm": 0, "post_norm": 0, "act": 0}
+
+        def _scale_hook(name, factor):
+            def _hook(_mod, _inp, out):
+                hook_calls[name] += 1
+                if isinstance(out, tuple):
+                    return (out[0] * factor, *out[1:])
+                return out * factor
+
+            return _hook
+
+        handles = [
+            layer.input_layernorm.register_forward_hook(_scale_hook("in_norm", 0.5)),
+            layer.post_attention_layernorm.register_forward_hook(
+                _scale_hook("post_norm", 0.5)
+            ),
+            layer.mlp.act_fn.register_forward_hook(_scale_hook("act", 0.5)),
+        ]
+        try:
+            out_ref, res_ref = _run(det=True)
+            hook_calls = {k: 0 for k in hook_calls}
+            seen_types.clear()
+            out_hooked, res_hooked = _run(det=False)
+            self.assertEqual(hook_calls, {"in_norm": 1, "post_norm": 1, "act": 1})
+            for tag in ("qkv", "gate_up", "down"):
+                self.assertEqual(seen_types[tag], torch.Tensor, tag)
+            torch.testing.assert_close(out_hooked, out_ref, rtol=0, atol=0)
+            torch.testing.assert_close(res_hooked, res_ref, rtol=0, atol=0)
+        finally:
+            for h in handles:
+                h.remove()
+
+        # 3. Removing hooks resumes fusion cleanly.
+        seen_types.clear()
+        _run(det=False)
+        for tag in ("qkv", "gate_up", "down"):
+            self.assertEqual(seen_types[tag], tuple, tag)
+
+        # 4. Global PyTorch forward hooks must also bypass fusion and fire on all 3 modules.
+        target_mods = {
+            layer.input_layernorm: "in_norm",
+            layer.post_attention_layernorm: "post_norm",
+            layer.mlp.act_fn: "act",
+        }
+        global_calls = {"in_norm": 0, "post_norm": 0, "act": 0}
+
+        def _global_hook(mod, _inp, out):
+            tag = target_mods.get(mod)
+            if tag is None:
+                return out
+            global_calls[tag] += 1
+            if isinstance(out, tuple):
+                return (out[0] * 0.5, *out[1:])
+            return out * 0.5
+
+        global_handle = torch.nn.modules.module.register_module_forward_hook(
+            _global_hook
+        )
+        try:
+            out_gref, res_gref = _run(det=True)
+            global_calls = {k: 0 for k in global_calls}
+            seen_types.clear()
+            out_ghooked, res_ghooked = _run(det=False)
+            self.assertEqual(global_calls, {"in_norm": 1, "post_norm": 1, "act": 1})
+            for tag in ("qkv", "gate_up", "down"):
+                self.assertEqual(seen_types[tag], torch.Tensor, tag)
+            torch.testing.assert_close(out_ghooked, out_gref, rtol=0, atol=0)
+            torch.testing.assert_close(res_ghooked, res_gref, rtol=0, atol=0)
+        finally:
+            global_handle.remove()
+
+        seen_types.clear()
+        _run(det=False)
+        for tag in ("qkv", "gate_up", "down"):
+            self.assertEqual(seen_types[tag], tuple, tag)
 
 
 if __name__ == "__main__":

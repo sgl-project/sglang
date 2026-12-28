@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::message::config::DisaggregationMode;
 use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, MmData, RenderedChat};
@@ -77,6 +78,10 @@ impl CoreHandle {
     async fn run_health_probe(&self, timeout: Duration) -> Result<HealthStatus, CoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let baseline = self.response_activity();
+        let is_disaggregation = match tokio::time::timeout_at(deadline, self.model_facts()).await {
+            Ok(facts) => facts.disaggregation_mode != DisaggregationMode::Null,
+            Err(_) => self.inner.frontend.cached().disaggregation_mode != DisaggregationMode::Null,
+        };
         let rid = Rid::new_health_check();
         // Python's probe (`health_generate`), as its request log shows it.
         let mut body = serde_json::json!({
@@ -85,7 +90,7 @@ impl CoreHandle {
             "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
             "log_metrics": false,
         });
-        if self.inner.is_disaggregation {
+        if is_disaggregation {
             body["bootstrap_host"] = FAKE_BOOTSTRAP_HOST.into();
             body["bootstrap_room"] = 0.into();
         }
@@ -93,7 +98,7 @@ impl CoreHandle {
             snapshot: self.snapshot_body(&body, None, &http::HeaderMap::new()),
             started_at: None,
         };
-        let probe = health_probe_request(rid, self.inner.is_disaggregation);
+        let probe = health_probe_request(rid, is_disaggregation);
         // The probe's own result is not awaited. Its call stays alive while
         // the heartbeat is observed, then aborts on drop to clean up a probe
         // that a busy scheduler skipped without producing a terminal frame.

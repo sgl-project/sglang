@@ -78,6 +78,10 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     Mxfp4FlashinferTrtllmMoEMethod,
 )
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
@@ -523,9 +527,7 @@ class MiMoV2MoE(nn.Module):
                 if use_bypassed_topk
                 else TopKOutputFormat.STANDARD
             )
-        self.supports_deferred_finalize = (
-            use_bypassed_topk and envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-        )
+        self.supports_deferred_finalize = use_bypassed_topk
 
         # todo : implement tbo forward needed
         self._enable_a2a_moe = (
@@ -1333,7 +1335,10 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
             self.visual = MiMoVisionTransformer(
                 MiMoVLVisionConfig.from_dict(vision_config),
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-                quant_config=None,
+                quant_config=resolve_vision_quant_config(
+                    quant_config,
+                    vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+                ),
                 prefix=add_prefix("visual", prefix),
             )
             self.build_audio_encoder(MiMoAudioEncoderConfig(**audio_config))
