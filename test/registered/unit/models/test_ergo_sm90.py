@@ -11,6 +11,14 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
+@pytest.fixture(autouse=True)
+def _runtime_context():
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(model_path="dummy"):
+        yield
+
+
 def _skip_unless_sm90():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90 CUDA")
