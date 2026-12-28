@@ -28,13 +28,14 @@ Use native subagents. PM chooses context inheritance per assignment. If delegati
 - **Access.** Use the approved SSH route, strict host verification and native Docker by ID, including during recovery. No direct fallback, secrets, environment dumps or unapproved checkpoint code. After installation and doctor, MindIE-Agent is for KB access only. Require [KB evidence](references/model-contract.md#knowledge-lookup) in S1, on failures and before tuning changes. Reuse matching findings. Report MindIE failures and missing knowledge separately.
 - **Gates.** PM verifies G1, G3 and G4 on the control before S3.5–S5, including on resume. Keep `G2=pending` until S6 without a waiver. Never mark a known failure or hang as pending.
 - **Profiling.** Include the [native profiling procedure](references/performance-tuning.md#native-profiling) in each profiling brief. Use `exec python3 -m sglang.profiler` for a fixed number of forward steps or call `/start_profile` directly to coordinate with traffic. Use `/stop_profile` only for manual capture. Analyze with official Ascend tools first. Do not substitute custom collectors or analyzers.
+- **Tuning (S3.5–S5).** Give each owner the verified control and the [expected gain and repair procedure](references/performance-tuning.md#expected-gain-and-repair). Record a measurable prediction before the change. If results fall short, even with a small gain, require diagnosis, a code or launch-script fix where possible, and retesting. [Verify the outcome](references/gates.md#feature-outcomes) before advancing. A trace or a follow-up note is not a completed assignment.
 - **State.** PM owns decisions and shared files in `$RUN`. E0 seeds `CONTEXT.md`. Workers write separate trials with [trial metadata](references/state-templates.md#trial-metajson) or assigned patches. Before waiting, update `STATE.md` with current trial, owners, in-flight jobs and next action. Accept the next available handoff after checking worker ID, hashes, exit status and a decisive result. Reconcile live jobs before clearing them or closing a worker. Send compatible tests to the current service owner.
 
 ### Progress and recovery
 
 Before E0 handoff use the coordinator binding and [E0 recovery](references/environment.md#recovery). Afterwards start with the verified target's `STATE.md` and linked evidence. Recheck E0 without `--apply` only on environment drift. Preserve the original full receipt and digest before any command that rewrites its path.
 
-- Reconcile owner, trial, process group, locks, device occupancy, port and receipts before retrying. Wait for confirmed work, including compilation, loading, measurement and external device contention. Investigate unknown status without resubmitting.
+- Reconcile owner, trial, process group, locks, device occupancy, port and receipts before retrying. Wait for confirmed work, including compilation, loading, measurement and external device contention. Investigate unknown status without resubmitting. On tuning resume, reconcile `open_diagnoses` with `BOTTLENECKS.md` and run the next outstanding test before starting a new direction.
 - On failure, preserve the attempt and send the smallest reproducer to its owner for [triage and retest](references/adaptation.md#failure-triage). Resume at the earliest affected step. Continue independent work unless scope, a user decision or a real external blocker prevents it.
 - If repeated investigation produces no new test, patch or evidence, assign a discriminating probe. If it stalls again, verify no live job remains before replacing the worker with the checkpoint and failed probe. Keep unresolved items and next tests visible. Never lower precision, workload or gates on your own.
 
@@ -80,7 +81,7 @@ Have the owner [profile P and D separately](references/performance-tuning.md#s35
 
 ### S4 FEATURES (fixed order)
 
-Assign one worker per applicable direction in the [ordered S4 table](references/performance-tuning.md#s4-choose-the-execution-path). Provide the last verified control and [diagnosis rule](references/performance-tuning.md#diagnose-a-tie-or-regression) with each tuning brief. Adapt missing code. Check applicability, active dispatch, quality, matched results and rollback before stacking. For flat or worse results require paired profiling. Keeping the control does not settle why a feature failed to improve performance.
+Assign one worker per applicable direction in the [ordered S4 table](references/performance-tuning.md#s4-choose-the-execution-path). Adapt missing code. Keep actionable shortfalls with their owners, not on a backlog for S5. Independent preparation may run in parallel.
 
 ### S5 FUSION & PROFILE (fixed order)
 

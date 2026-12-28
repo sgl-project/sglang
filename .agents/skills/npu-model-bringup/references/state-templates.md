@@ -24,7 +24,7 @@ Allowed stages are `E0|S1|S2|S3|S3.5|S4|S5|S6|blocked`. Status is `in_progress`,
 - in_flight: unsubmitted
 - last_evidence: <confirmed or falsified fact, path:line or hash>
 - phase_pairs: P=<baseline, candidate>; D=<baseline, candidate>; <deferred dependency + next probe>
-- open_diagnoses: <feature, phase, BOTTLENECKS.md entry, owner and next check, or none>
+- open_diagnoses: <feature, phase, BOTTLENECKS.md entry, owner, next test and any external prerequisite, or none>
 - next_action: <one concrete next step>
 - blockers: <list with evidence paths>
 - waivers: <none | user-confirmed scope changes>
@@ -81,12 +81,14 @@ PM starts this at [S3.5](performance-tuning.md#s35-baseline-diagnosis). Keep P a
 
 ```markdown
 # Profiling evidence for <baseline or feature> in <P or D>
-- Comparison: <S3 reference or control, candidate if tested, unprofiled results, workload, actual shapes and coupled changes>
+- Prediction before change: <control cost and source, expected trace change, phase metric and expected gain or testable direction, guardrails>
+- Candidate ranking: <priority by exposed cost, risk and implementation effort>
+- Comparison: <control and candidate revisions, coupled changes, workload, actual shapes, unprofiled results and gap to prediction>
 - Traces: <SGLang capture command, Ascend analysis tool and report paths, rank, stream, time range, active calls and fallback counts; evidence for any tooling exception>
-- Critical path: <kernels, callers, dtypes, exposed time per unit of work, overlap, unexplained gaps and any measured change>
-- Diagnosis: <cause and test, or evidence gap, owner and next check>
-- Decision: <scope of finding, configuration retained, rollback and retest evidence>
-- Candidate ranking: <expected gain, risk, cost>
+- Critical path: <caller and dependency, time saved and added per unit of work excluding overlap>
+- Diagnosis: <hypothesis, single change, predicted vs observed effect, confirmed cause or falsified explanation>
+- Repair: <code or launch-script diff and digest, affected gates, repeat trace and unprofiled results, or evidence of a workload limit>
+- Decision: <met, limited, open or blocked; measured gain, retained config and rollback; owner and next experiment if unfinished>
 ```
 
 ## trial `meta.json`
