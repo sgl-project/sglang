@@ -854,7 +854,6 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
                     model_context=contextlib.nullcontext,
                     attn_backend=None,
                     hisparse_coordinator=None,
-                    uocr_greedy_graph=None,
                     lora_manager=None,
                     prefill_cuda_graph_runner=None,
                     pp_group=SimpleNamespace(is_last_rank=False),

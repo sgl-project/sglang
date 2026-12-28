@@ -233,9 +233,7 @@ def _worker(rank, world, rendezvous):
                         cached,
                         next_token_logits_shard=cached.next_token_logits_shard[:4],
                     )
-                    ids = pipeline.sample(
-                        output, batch, observer=None, graph_token_ids=None
-                    )
+                    ids = pipeline.sample(output, batch, observer=None)
                     assert output.next_token_logits_shard is None
                     assert output.next_token_logits_deferred_processor is None
                     return ids
@@ -287,9 +285,7 @@ def _worker(rank, world, rendezvous):
                 with patch.object(
                     dist, "all_reduce", side_effect=AssertionError("per-step agreement")
                 ):
-                    ids = pipeline.sample(
-                        biased, biased_batch, observer=None, graph_token_ids=None
-                    )
+                    ids = pipeline.sample(biased, biased_batch, observer=None)
                 assert ids.tolist() == [width + 1]
                 assert cached.next_token_logits_shard.data_ptr() == local.data_ptr()
                 assert cached.next_token_logits_deferred_processor is processor

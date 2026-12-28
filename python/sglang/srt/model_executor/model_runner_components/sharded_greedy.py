@@ -34,7 +34,6 @@ class ShardedGreedyConfiguration:
         sampling_observer,
         forward_observer,
         forward_hooks,
-        uocr_greedy_graph,
         hf_config,
     ) -> Optional[SamplingPipeline]:
         if self._initialized:
@@ -52,7 +51,6 @@ class ShardedGreedyConfiguration:
             and forward_observer is None
             # --forward-hooks may read a processor's logits after capture.
             and not forward_hooks
-            and uocr_greedy_graph is None
             and not is_unlimited_ocr_v2(hf_config)
             and not any(
                 flag.get()

@@ -142,7 +142,6 @@ def _startup_worker(rank, world, rendezvous):
                         sampling_observer=None,
                         forward_observer=None,
                         forward_hooks=None,
-                        uocr_greedy_graph=None,
                         hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"]),
                     )
                 metadata = SimpleNamespace(
@@ -219,7 +218,6 @@ class TestStartupVeto(CustomTestCase):
                             sampling_observer=None,
                             forward_observer=None,
                             forward_hooks=None,
-                            uocr_greedy_graph=None,
                             hf_config=SimpleNamespace(
                                 architectures=["GptOssForCausalLM"]
                             ),
