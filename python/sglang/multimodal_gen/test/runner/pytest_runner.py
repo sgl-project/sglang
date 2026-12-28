@@ -328,6 +328,7 @@ def run_pytest(
     exitfirst: bool = False,
     failure_summary: list[str] | None = None,
     env: dict[str, str] | None = None,
+    faulthandler_timeout: int | None = None,
 ) -> tuple[int, list[str], dict[str, str]]:
     if not files:
         print("No files to run.")
@@ -347,6 +348,9 @@ def run_pytest(
     ]
     if exitfirst:
         base_cmd.append("-x")
+    if faulthandler_timeout:
+        # print every thread's stack if one test runs longer; the test keeps running
+        base_cmd.extend(["-o", f"faulthandler_timeout={faulthandler_timeout}"])
     if junit_xml_path:
         base_cmd.extend(["--junit-xml", junit_xml_path])
     if filter_expr:

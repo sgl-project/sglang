@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import bisect
-from typing import Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
@@ -9,6 +9,9 @@ from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.graph_memory_usage import GraphCaptureUsage
 
 # append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs)
 AuxAppendFn = Callable[
@@ -26,6 +29,8 @@ AuxAppendFn = Callable[
 
 class DFlashAuxGraphRunner:
     """CUDA graphs of the DFLASH decode draft-KV append, one per decode batch bucket."""
+
+    capture_usage: Optional[GraphCaptureUsage] = None
 
     def __init__(
         self,
