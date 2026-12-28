@@ -1874,6 +1874,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
+        shared_event = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1899,6 +1900,7 @@ class DeepseekV2MoE(nn.Module):
                         # is kept for record_stream: without that marking the
                         # allocator recycles shared_output across the break.
                         torch.cuda.current_stream().wait_event(shared_event)
+                        shared_event = None
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
             topk_kwargs = (
@@ -2072,13 +2074,11 @@ class DeepseekV2MoE(nn.Module):
             topk_output=topk_output,
         )
 
-        if (
-            hidden_states.shape[0] > 0
-            and not sbo_enabled_flag
-            and self.num_fused_shared_experts == 0
-            and self.alt_stream is not None
-            and not is_in_breakable_cuda_graph()
-        ):
+        # Idle ranks must still participate in the expert collective above.
+        if hidden_states.shape[0] == 0:
+            return final_hidden_states
+
+        if shared_event is not None:
             torch.cuda.current_stream().wait_event(shared_event)
 
         return _scale_routed_and_add_shared(
