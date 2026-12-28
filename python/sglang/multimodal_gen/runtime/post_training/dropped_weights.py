@@ -11,7 +11,7 @@ Buffers are not parameters of an update, so they stay with the module.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
@@ -24,6 +24,8 @@ class _Dropped:
     # name -> (size, stride, dtype, device) of the storage to allocate at resume
     layouts: dict[str, tuple] = field(default_factory=dict)
     unwritten: set[str] = field(default_factory=set)
+    # fused parameter (to_qkv) -> its parts (q, k, v) written so far
+    written_parts: dict[str, set[int]] = field(default_factory=dict)
 
 
 _DROPPED: WeakKeyDictionary[torch.nn.Module, _Dropped] = WeakKeyDictionary()
@@ -43,6 +45,7 @@ def drop_parameters(module: torch.nn.Module) -> None:
         data = param.data
         dropped.layouts[name] = (data.size(), data.stride(), data.dtype, data.device)
         dropped.unwritten.add(name)
+        dropped.written_parts.pop(name, None)
         param.data = torch.empty(0, dtype=data.dtype, device=data.device)
 
 
@@ -60,19 +63,25 @@ def allocate_dropped(module: torch.nn.Module) -> None:
 
 @contextmanager
 def strike_off_written(module: torch.nn.Module) -> Iterator[Callable]:
-    """Yields a pass-through for an update's ``(parameter name, ...)`` entries. A failed
-    update may have left any of them unwritten, so it strikes none off."""
-    written: set[str] = set()
+    """Yields ``note(name, part, num_parts)`` for what an update writes; ``part`` is None for
+    a whole parameter. A fused one is struck off once updates have written all its parts. A
+    failed update may have left any of them unwritten, so it strikes none off."""
+    written: list[tuple[str, int | None, int | None]] = []
 
-    def note(entries: Iterable) -> Iterator:
-        for entry in entries:
-            written.add(entry[0])
-            yield entry
+    def note(name: str, part: int | None = None, num_parts: int | None = None) -> None:
+        written.append((name, part, num_parts))
 
     yield note
     dropped = _DROPPED.get(module)
-    if dropped is not None:
-        dropped.unwritten -= written
+    if dropped is None:
+        return
+    for name, part, num_parts in written:
+        if part is not None:
+            parts = dropped.written_parts.setdefault(name, set())
+            parts.add(part)
+            if len(parts) < num_parts:
+                continue
+        dropped.unwritten.discard(name)
 
 
 def unwritten_parameters(module: torch.nn.Module) -> set[str]:

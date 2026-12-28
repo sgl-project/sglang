@@ -40,6 +40,7 @@ Key design decisions:
 from __future__ import annotations
 
 import gc
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -202,8 +203,8 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
         leave_use_dtype(module)
         restore_weight_snapshot(module)
         model_params = dict(module.named_parameters())
-        weights_iter = note_written(
-            _iter_module_weight_updates(module, weights_iter, model_params)
+        weights_iter = _iter_module_weight_updates(
+            module, weights_iter, model_params, note_written
         )
 
         offload_managers: list = []
@@ -243,14 +244,14 @@ def _build_module_weight_name_mapper(module: torch.nn.Module):
     if not mapping_fns:
         return None
 
-    def map_name(name: str) -> tuple[str, Any]:
+    def map_name(name: str) -> tuple[str, Any, Any]:
         mapped_name = name
-        merge_index = None
+        merge_index = num_parts = None
         for mapping_fn in mapping_fns:
-            mapped_name, index, _ = mapping_fn(mapped_name)
+            mapped_name, index, total = mapping_fn(mapped_name)
             if index is not None:
-                merge_index = index
-        return mapped_name, merge_index
+                merge_index, num_parts = index, total
+        return mapped_name, merge_index, num_parts
 
     return map_name
 
@@ -279,7 +280,7 @@ def _resolve_lora_ipc_layer_dict_key(
 
     # miles-h3 disk mapping is LoRA-suffix-only; main also maps ".weight".
     for suffix in (".weight", ".lora_A"):
-        mapped_name, merge_index = map_name(f"{layer_prefix}{suffix}")
+        mapped_name, merge_index, _ = map_name(f"{layer_prefix}{suffix}")
         mapped = (
             mapped_name[: -len(suffix)]
             if mapped_name.endswith(suffix)
@@ -297,6 +298,7 @@ def _iter_module_weight_updates(
     module: torch.nn.Module,
     weights_iter,
     model_params: dict,
+    note_written: Callable,
 ):
     """Yield (mapped_name, weight, shard_id); shard_id is the merge index for
     weights that map into a fused parameter (e.g. q/k/v -> to_qkv), else None.
@@ -306,13 +308,15 @@ def _iter_module_weight_updates(
 
     for name, loaded_weight in weights_iter:
         if name in model_params:
+            note_written(name)
             yield name, loaded_weight, None
             continue
 
-        mapped_name, merge_index = (
-            map_name(name) if map_name is not None else (name, None)
+        mapped_name, merge_index, num_parts = (
+            map_name(name) if map_name is not None else (name, None, None)
         )
         if mapped_name in model_params:
+            note_written(mapped_name, merge_index, num_parts)
             yield mapped_name, loaded_weight, merge_index
             continue
 
