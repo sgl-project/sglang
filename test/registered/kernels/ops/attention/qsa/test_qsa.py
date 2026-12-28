@@ -2092,11 +2092,80 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
     )
 
 
+def _qsa_graph_buffers(*, rows, pages, ratio):
+    indexer = SimpleNamespace(
+        graph_compressed_lengths=torch.empty(rows, dtype=torch.int32, device="cuda"),
+        graph_write_locs=torch.empty(rows, dtype=torch.int32, device="cuda"),
+        graph_compressed_page_table=torch.empty(
+            (rows, pages), dtype=torch.int32, device="cuda"
+        ),
+        decode_logical_positions=torch.empty(rows, dtype=torch.int32, device="cuda"),
+        pending_ring_slots=torch.empty(rows, dtype=torch.int64, device="cuda"),
+        graph_ring_group_locs=torch.empty(
+            (rows, ratio), dtype=torch.int32, device="cuda"
+        ),
+        graph_prefix_lengths=torch.empty(rows, dtype=torch.int32, device="cuda"),
+        compress_ratio=ratio,
+    )
+    return SimpleNamespace(
+        sequence_lengths=torch.empty(rows, dtype=torch.int32, device="cuda"),
+        row_req_pool_indices=torch.empty(rows, dtype=torch.int32, device="cuda"),
+        indexer_metadata=indexer,
+    )
+
+
+def test_qsa_graph_verify_preserves_pending_group_across_wrap():
+    """Eight verify writes must leave the three pending keys of each request intact."""
+    from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
+    from sglang.srt.mem_cache.qsa_kv_pool import qsa_pending_ring_size
+
+    ratio, width, bs = 4, 8, 3
+    ring = qsa_pending_ring_size(ratio, width)
+    pool = SimpleNamespace(qsa_ring_size=ring, qsa_compressed_page_size=16)
+    metadata = _qsa_graph_buffers(rows=bs * width, pages=4, ratio=ratio)
+    table = torch.arange(6 * 256, dtype=torch.int32, device="cuda").view(6, 256)
+    seq = torch.tensor([63, 127, 0], dtype=torch.int32, device="cuda")
+    reqs = torch.tensor([1, 5, 0], dtype=torch.int32, device="cuda")
+
+    def launch():
+        launch_graph_metadata(
+            mode=1,
+            bs=bs,
+            num_rows=bs * width,
+            seq_lens=seq,
+            req_pool_indices=reqs,
+            extend_lens=None,
+            extend_len=width,
+            num_padding=1,
+            metadata=metadata,
+            req_to_token=table,
+            pool=pool,
+        )
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    reqs[:2].copy_(reqs[:2].flip(0))
+    graph.replay()
+
+    indexer = metadata.indexer_metadata
+    slots = indexer.pending_ring_slots.view(bs, width).tolist()
+    groups = indexer.graph_ring_group_locs.view(bs, width, ratio).tolist()
+    for i, req in enumerate((5, 1)):
+        base = req * ring
+        # Row 0 completes the pending group. Row 4 completes the first group after wrap.
+        assert set(slots[i]).isdisjoint(groups[i][0][:-1])
+        assert slots[i] == [base + j for j in (15, 0, 1, 2, 3, 4, 5, 6)]
+        assert groups[i][0] == [base + j for j in (12, 13, 14, 15)]
+        assert groups[i][4] == [base + j for j in (0, 1, 2, 3)]
+    assert slots[2] == [0] * width
+    assert groups[2] == [[0] * ratio] * width
+
+
 @pytest.mark.parametrize("bs", [1, 3, 128])
 @pytest.mark.parametrize("padding", [0, 1])
 def test_qsa_draft_metadata_multi_step_graph(bs, padding):
-    from types import SimpleNamespace
-
     from sglang.srt.layers.attention.qsa.graph_metadata import (
         launch_draft_graph_metadata,
         launch_graph_metadata,
@@ -2114,25 +2183,7 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
     reqs = torch.arange(1, bs + 1, dtype=torch.int32, device="cuda")
 
     def metadata():
-        indexer = SimpleNamespace(
-            graph_compressed_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
-            graph_write_locs=torch.empty(bs, dtype=torch.int32, device="cuda"),
-            graph_compressed_page_table=torch.empty(
-                (bs, pages), dtype=torch.int32, device="cuda"
-            ),
-            decode_logical_positions=torch.empty(bs, dtype=torch.int32, device="cuda"),
-            pending_ring_slots=torch.empty(bs, dtype=torch.int64, device="cuda"),
-            graph_ring_group_locs=torch.empty(
-                (bs, ratio), dtype=torch.int32, device="cuda"
-            ),
-            graph_prefix_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
-            compress_ratio=ratio,
-        )
-        return SimpleNamespace(
-            sequence_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
-            row_req_pool_indices=torch.empty(bs, dtype=torch.int32, device="cuda"),
-            indexer_metadata=indexer,
-        )
+        return _qsa_graph_buffers(rows=bs, pages=pages, ratio=ratio)
 
     outputs = [metadata() for _ in range(3)]
     references = [metadata() for _ in range(3)]
