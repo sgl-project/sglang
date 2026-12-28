@@ -134,7 +134,18 @@ Each TP group selects the layout at attach time after checking for matching
 keys and probing registered writes and reads. Prefill and decode offload
 derive the same keys from the checkpoint revision, resolved model settings
 (including RoPE), logical KV dtype and page format. Compatible Hub and local
-snapshot paths can share pages. Set `extra_backend_tag` to isolate tenants.
+snapshot paths can share pages.
+
+PiecePut keys use `sglang-piece-v1:<digest>:<page_hash>`. Setting
+`extra_backend_tag` to `team-a` adds a visible `team-a_` prefix for filtering
+keys on the Master. Use distinct tags to separate deployments. Changing
+`--served-model-name` alone does not separate PiecePut keys.
+
+PiecePut is automatic for compatible deployments. Native and PiecePut keys
+are separate, so switching formats causes cold misses. During a rolling
+upgrade, add `"enable_pieceput": false` to `--hicache-storage-backend-extra-config`
+on upgraded instances to keep using native keys. Remove the setting once
+all instances sharing the cache are ready, including prefill and decode.
 
 PiecePut requires 2–128 attention TP writers, a TCP or RDMA memory Store,
 default placement (`replica_num=1`, `dfs_replica_num=0`) and equal-width K/V

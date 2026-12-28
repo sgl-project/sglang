@@ -158,7 +158,6 @@ class PiecePutPages:
         layout = (
             _model_identity(),
             _recurrent_layout(backend.registered_pools),
-            (cfg.extra_config or {}).get("extra_backend_tag"),
             pool.storage_format_tag,
             str(cfg.kv_cache_dtype),
             cfg.tp_size,
@@ -173,7 +172,9 @@ class PiecePutPages:
             layout, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
         digest = hashlib.sha256(encoded.encode()).hexdigest()
-        self.prefix = f"sglang-piece-v2:{digest}:"
+        tag = (cfg.extra_config or {}).get("extra_backend_tag")
+        prefix = f"{tag}_" if tag is not None else ""
+        self.prefix = f"{prefix}sglang-piece-v1:{digest}:"
         self.epoch = uuid.uuid4().hex if cfg.tp_rank == 0 else None
         self._backups = itertools.count()
 
@@ -363,7 +364,8 @@ def select_tp_pages(backend, group):
     offer = None
     try:
         if (
-            cfg.pp_size == 1
+            (cfg.extra_config or {}).get("enable_pieceput", True) is True
+            and cfg.pp_size == 1
             and cfg.tp_size == size
             and cfg.tp_rank == dist.get_rank(group)
         ):

@@ -107,6 +107,9 @@ class TestPiecePut(CustomTestCase):
             return pieceput.PiecePutPages(self.backend).prefix
 
         original = prefix()
+        self.assertRegex(original, r"^sglang-piece-v1:[0-9a-f]{64}:$")
+        with patch.dict(self.cfg.extra_config, extra_backend_tag="team-a"):
+            self.assertEqual(prefix(), f"team-a_{original}")
         self.backend.config_prefix = "/another/worker"
         self.hf.context_len = 8192
         self.assertEqual(prefix(), original)
@@ -189,6 +192,14 @@ class TestPiecePut(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "setup"):
                 pieceput.attach(Mock(side_effect=RuntimeError("setup")), group, ())
             vote.assert_called_once_with(group, False)
+
+            native_keys = self.backend._tag_keys(["page"])
+            with patch.dict(self.cfg.extra_config, enable_pieceput=False):
+                pieceput.attach(initialize, group, ())
+                dist.all_gather_object.assert_called_once()
+                self.store.batch_piece_put.assert_not_called()
+                self.assertIsNone(self.backend.begin_shared_backup)
+                self.assertEqual(self.backend._tag_keys(["page"]), native_keys)
 
             pieceput.attach(initialize, group, ())
             self.assertIsNotNone(self.backend.begin_shared_backup)
