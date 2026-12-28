@@ -1,6 +1,7 @@
 """M3.1 media resize, per-request limits, and token expansion."""
 
 import asyncio
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -11,9 +12,11 @@ from PIL import Image
 from transformers import MiniMaxM3VLImageProcessor, ProcessorMixin
 
 from sglang.srt.models.minimax_vl_common import _stack_pixel_values
+from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.processors.minimax_m3_vl import (
     MiniMaxM3VLProcessor,
     _compute_sampled_frame_indices,
@@ -88,31 +91,49 @@ class _ProcessorCase(CustomTestCase):
         processor.video_fps = 1.0
         processor.video_frame_max_size = None
         processor.video_max_frames = None
+        processor._requests_in_flight = 0
         processor._processor = SimpleNamespace(
             image_processor=self.image_processor,
             video_processor=SimpleNamespace(
                 patch_size=14, merge_size=2, max_size=(672, 672)
             ),
         )
+
+        async def process_and_combine(*, base_output, **kwargs):
+            # the processor drops its decoded frames once this returns
+            self.processor_input = SimpleNamespace(
+                images=base_output.images, videos=base_output.videos
+            )
+            return [], [1, 2, 3], {}
+
         processor.process_and_combine_mm_data_async = AsyncMock(
-            return_value=([], [1, 2, 3], {})
+            side_effect=process_and_combine
         )
+        processor.io_executor = MediaThreadPool(max_workers=1)
+        self.addCleanup(processor.io_executor.shutdown)
+        processor.video_preprocess_executor = MediaThreadPool(
+            max_workers=1, thread_name_prefix="sglang-mm-video"
+        )
+        self.addCleanup(processor.video_preprocess_executor.shutdown)
+        # the auto count for MiniMax: one processor worker, HF on the CPU
+        processor.media_decode_slots = asyncio.Semaphore(1)
         self.processor = processor
 
-    def run_processor(self, images=(), image_data=None, videos=(), video_data=None):
+    def request(self, images=(), image_data=None, videos=(), video_data=None):
         self.processor.load_mm_data = AsyncMock(
             return_value=SimpleNamespace(images=list(images), videos=list(videos))
         )
-        asyncio.run(
-            self.processor.process_mm_data_async(
-                image_data=image_data,
-                audio_data=None,
-                input_text="prompt",
-                request_obj=SimpleNamespace(video_data=video_data),
-            )
+        return self.processor.process_mm_data_async(
+            image_data=image_data,
+            audio_data=None,
+            input_text="prompt",
+            request_obj=SimpleNamespace(video_data=video_data),
         )
+
+    def run_processor(self, images=(), image_data=None, videos=(), video_data=None):
+        asyncio.run(self.request(images, image_data, videos, video_data))
         call = self.processor.process_and_combine_mm_data_async.call_args
-        return call.kwargs["base_output"], call.kwargs
+        return self.processor_input, call.kwargs
 
 
 class TestImageLimits(_ProcessorCase):
@@ -209,6 +230,253 @@ class TestVideoLimits(_ProcessorCase):
                     )
                 ],
             )
+
+
+class TestMediaWorkOffTheEventLoop(_ProcessorCase):
+    def test_resize_and_frame_decode_leave_the_event_loop_free(self):
+        """With another request in flight, resizing images and decoding video
+        frames must not hold the tokenizer's event loop."""
+        self.processor._requests_in_flight = 1
+        resize = self.processor._resize_images_for_request
+        decoder = FakeDecoder(30, 10.0, 56, 56)
+        decode = decoder.get_frames_as_tensor.side_effect
+
+        def image_request(blocking):
+            self.processor._resize_images_for_request = blocking
+            return self.request([_image(64, 48)], [ImageData(url="a")])
+
+        def video_request(blocking):
+            decoder.get_frames_as_tensor.side_effect = blocking
+            return self.request(videos=[decoder], video_data=["v"])
+
+        for name, media_work, request in (
+            ("image", resize, image_request),
+            ("video", decode, video_request),
+        ):
+            with self.subTest(name):
+                loop_ran = threading.Event()
+
+                async def main():
+                    loop = asyncio.get_running_loop()
+                    started = asyncio.Event()
+
+                    def blocking(*args):
+                        loop.call_soon_threadsafe(started.set)
+                        if not loop_ran.wait(timeout=10):
+                            raise AssertionError("media work blocked the event loop")
+                        return media_work(*args)
+
+                    async def other_request():
+                        await started.wait()
+                        loop_ran.set()
+
+                    await asyncio.gather(request(blocking), other_request())
+
+                asyncio.run(main())
+
+    def test_lone_request_does_its_media_work_on_the_loop(self):
+        """Alone, a request keeps the media work on the loop thread: a worker round
+        trip only adds to its latency."""
+        loop_thread = threading.get_ident()
+        threads = []
+        resize = self.processor._resize_images_for_request
+        decoder = FakeDecoder(30, 10.0, 56, 56)
+        decode = decoder.get_frames_as_tensor.side_effect
+
+        def record_resize(*args):
+            threads.append(threading.get_ident())
+            return resize(*args)
+
+        def record_decode(*args):
+            threads.append(threading.get_ident())
+            return decode(*args)
+
+        self.processor._resize_images_for_request = record_resize
+        decoder.get_frames_as_tensor.side_effect = record_decode
+        self.run_processor([_image(64, 48)], [ImageData(url="a")])
+        self.run_processor(videos=[decoder], video_data=["v"])
+        self.assertTrue(threads)
+        self.assertEqual(set(threads), {loop_thread})
+        self.assertEqual(self.processor._requests_in_flight, 0)
+
+    def test_video_requests_take_turns_on_the_video_thread(self):
+        """A video request holds the decode slot from its decode until its processor
+        call returns and drops its frames, so with one slot the next video waits for
+        it; image-only requests stay on the I/O pool."""
+        self.processor._requests_in_flight = 1
+        events, threads, outputs = [], {}, {}
+        decoders = {name: FakeDecoder(30, 10.0, 56, 56) for name in ("a", "b")}
+        for name, decoder in decoders.items():
+            decode = decoder.get_frames_as_tensor.side_effect
+
+            def record_decode(indices, name=name, decode=decode):
+                events.append(("decode", name))
+                threads[name] = threading.current_thread().name
+                return decode(indices)
+
+            decoder.get_frames_as_tensor.side_effect = record_decode
+        resize = self.processor._resize_images_for_request
+
+        def record_resize(*args):
+            threads["image"] = threading.current_thread().name
+            return resize(*args)
+
+        self.processor._resize_images_for_request = record_resize
+
+        async def load_mm_data(*, video_data, **kwargs):
+            name = video_data[0] if video_data else "image"
+            outputs[name] = SimpleNamespace(
+                images=[] if video_data else [_image(64, 48)],
+                videos=[decoders[name]] if video_data else [],
+            )
+            return outputs[name]
+
+        async def process_and_combine(*, base_output, **kwargs):
+            name = next(n for n, o in outputs.items() if o is base_output)
+            await asyncio.sleep(0.1)
+            events.append(("processed", name))
+            return [], [1, 2, 3], {}
+
+        self.processor.load_mm_data = load_mm_data
+        self.processor.process_and_combine_mm_data_async = process_and_combine
+
+        def request(image_data, video_data):
+            return self.processor.process_mm_data_async(
+                image_data=image_data,
+                audio_data=None,
+                input_text="prompt",
+                request_obj=SimpleNamespace(video_data=video_data),
+            )
+
+        async def main():
+            await asyncio.gather(
+                request(None, ["a"]),
+                request(None, ["b"]),
+                request([ImageData(url="i")], None),
+            )
+
+        asyncio.run(main())
+        self.assertGreater(
+            events.index(("decode", "b")), events.index(("processed", "a"))
+        )
+        self.assertTrue(threads["a"].startswith("sglang-mm-video"))
+        self.assertTrue(threads["b"].startswith("sglang-mm-video"))
+        self.assertFalse(threads["image"].startswith("sglang-mm-video"))
+        self.assertNotEqual(threads["image"], threading.main_thread().name)
+        self.assertIsNone(outputs["a"].videos)
+        self.assertIsNone(outputs["b"].videos)
+
+    def test_a_video_request_that_waited_for_the_slot_decodes_off_the_loop(self):
+        """Two video requests in flight with one slot: the second waits for the first
+        and still decodes on the video thread, though it is alone once it runs."""
+        threads, outputs = {}, {}
+        decoders = {name: FakeDecoder(30, 10.0, 56, 56) for name in ("a", "b")}
+        for name, decoder in decoders.items():
+            decode = decoder.get_frames_as_tensor.side_effect
+
+            def record_decode(indices, name=name, decode=decode):
+                threads[name] = threading.current_thread().name
+                return decode(indices)
+
+            decoder.get_frames_as_tensor.side_effect = record_decode
+
+        async def load_mm_data(*, video_data, **kwargs):
+            # both requests are in flight once they have loaded
+            await asyncio.sleep(0)
+            name = video_data[0]
+            outputs[name] = SimpleNamespace(images=[], videos=[decoders[name]])
+            return outputs[name]
+
+        async def process_and_combine(*, base_output, **kwargs):
+            await asyncio.sleep(0.05)
+            return [], [1, 2, 3], {}
+
+        self.processor.load_mm_data = load_mm_data
+        self.processor.process_and_combine_mm_data_async = process_and_combine
+
+        def request(name):
+            return self.processor.process_mm_data_async(
+                image_data=None,
+                audio_data=None,
+                input_text="prompt",
+                request_obj=SimpleNamespace(video_data=[name]),
+            )
+
+        async def main():
+            await asyncio.gather(request("a"), request("b"))
+
+        asyncio.run(main())
+        self.assertTrue(threads["a"].startswith("sglang-mm-video"), threads)
+        self.assertTrue(threads["b"].startswith("sglang-mm-video"), threads)
+        self.assertEqual(self.processor._requests_in_flight, 0)
+
+    def test_a_cancelled_video_request_keeps_its_slot_until_its_processor_call_returns(
+        self,
+    ):
+        """A video request cancelled during its processor call keeps the decode slot
+        until that call returns, so the next video does not decode beside its frames."""
+        self.processor._requests_in_flight = 2
+        workers = MultimodalProcessorExecutor(lambda: None, max_workers=2)
+        self.addCleanup(workers.shutdown)
+        events, outputs = [], {}
+        started, release = threading.Event(), threading.Event()
+        decoders = {name: FakeDecoder(30, 10.0, 56, 56) for name in ("a", "b")}
+        for name, decoder in decoders.items():
+            decode = decoder.get_frames_as_tensor.side_effect
+
+            def record_decode(indices, name=name, decode=decode):
+                events.append(("decode", name))
+                return decode(indices)
+
+            decoder.get_frames_as_tensor.side_effect = record_decode
+
+        async def load_mm_data(*, video_data, **kwargs):
+            name = video_data[0]
+            outputs[name] = SimpleNamespace(images=[], videos=[decoders[name]])
+            return outputs[name]
+
+        def processor_call(name, processor):
+            if name == "a":
+                started.set()
+                release.wait(5)
+            events.append(("processed", name))
+            return [], [1, 2, 3], {}
+
+        async def process_and_combine(*, base_output, **kwargs):
+            name = next(n for n, o in outputs.items() if o is base_output)
+            # through the processor workers, as with --mm-processor-worker-num
+            return await workers.run(processor_call, name)
+
+        self.processor.load_mm_data = load_mm_data
+        self.processor.process_and_combine_mm_data_async = process_and_combine
+
+        def request(name):
+            return self.processor.process_mm_data_async(
+                image_data=None,
+                audio_data=None,
+                input_text="prompt",
+                request_obj=SimpleNamespace(video_data=[name]),
+            )
+
+        async def cancel_a_during_its_processor_call():
+            a = asyncio.create_task(request("a"))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            b = asyncio.create_task(request("b"))
+            await asyncio.sleep(0.05)
+            a.cancel()
+            await asyncio.sleep(0.1)
+            events.append(("release", "a"))
+            release.set()
+            return await asyncio.gather(a, b, return_exceptions=True)
+
+        results = asyncio.run(cancel_a_during_its_processor_call())
+        self.assertIsInstance(results[0], asyncio.CancelledError)
+        self.assertNotIsInstance(results[1], BaseException)
+        # b decodes once a's processor call returns, not once a is cancelled
+        self.assertLess(events.index(("release", "a")), events.index(("decode", "b")))
+        self.assertLess(events.index(("processed", "a")), events.index(("decode", "b")))
+        self.assertIsNone(outputs["a"].videos)
 
 
 class TestMiniMaxM31Processor(CustomTestCase):
@@ -344,6 +612,7 @@ class TestMiniMaxM31Placeholders(CustomTestCase):
 
         def fake_base_init(self, *args, **kwargs):
             self.video_config = {}
+            self.requested_mm_decode_slots = 1
 
         tokenizer = Mock(convert_tokens_to_ids=Mock(return_value=1))
         with patch.object(BaseMultimodalProcessor, "__init__", fake_base_init):

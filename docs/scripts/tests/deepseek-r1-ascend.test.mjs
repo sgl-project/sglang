@@ -29,7 +29,7 @@ test('switching hardware selects the supported quantization and restores a GPU r
 
 test('one complete A3 emits a TP16 ModelSlim service using the Cookbook entry and port', () => {
   const command = build();
-  for (const expected of ['python3 -m sglang.launch_server', '--enable-prefill-delayer',
+  for (const expected of ['sglang serve', '--enable-prefill-delayer',
     '--prefill-delayer-max-delay-passes 200', '--tp-size 16', '--attn-dp-size 16', '--device npu',
     '--quantization modelslim', '--attention-backend ascend', '--port 30000', '--max-total-tokens 100000']) {
     assert.ok(command.includes(expected), expected);
@@ -62,13 +62,13 @@ test('Router addresses both roles and uses a nonconflicting local port', () => {
   assert.match(command, /--no-tokenizer/);
   assert.match(command, /--worker-urls "http:\/\/<prefill-ip>:30000" "http:\/\/<decode-ip>:30000"/);
   assert.match(command, /--port 6688/);
-  assert.doesNotMatch(command, /launch_router|--model-path|sglang\.launch_server/);
+  assert.doesNotMatch(command, /launch_router|--model-path|sglang serve|sglang\.launch_server/);
 });
 
 test('unsupported selections do not emit a launch command', () => {
   for (const invalid of [{ quantization: 'fp8' }, { deployshape: 'unknown' },
     { deployshape: 'pd2node', ascendRole: 'unknown' }]) {
-    assert.doesNotMatch(build(invalid), /sglang\.launch_server|sgl-router/);
+    assert.doesNotMatch(build(invalid), /sglang serve|sglang\.launch_server|sgl-router/);
   }
 });
 
@@ -90,12 +90,11 @@ test('every generated role shows placeholders and is valid Bash once they are re
 
 test('the real generated shell passes a model path containing spaces', () => {
   const model = '/models/my models/DeepSeek R1';
-  const command = 'source() { :; }; python3() { printf "%s\\n" "$@"; };\n' + fill(build(), model);
+  const command = 'source() { :; }; sglang() { printf "%s\\n" "$@"; };\n' + fill(build(), model);
   const result = spawnSync('bash', ['-c', command], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   const argv = result.stdout.trim().split('\n');
-  assert.equal(argv[0], '-m');
-  assert.equal(argv[1], 'sglang.launch_server');
+  assert.equal(argv[0], 'serve');
   assert.equal(argv[argv.indexOf('--model-path') + 1], model);
   assert.equal(argv[argv.indexOf('--tp-size') + 1], '16');
 });

@@ -57,6 +57,34 @@ _STATE_TOLERANCES = {
 }
 
 
+def _random_qkv_gates(tokens, H, K, HV, V, *, varlen, dtype=torch.bfloat16):
+    lead = (1, tokens) if varlen else (tokens, 1)
+    gate_shape = (tokens, HV) if varlen else (tokens, 1, HV)
+    return (
+        torch.randn(*lead, H, K, dtype=dtype, device="cuda"),
+        torch.randn(*lead, H, K, dtype=dtype, device="cuda"),
+        torch.randn(*lead, HV, V, dtype=dtype, device="cuda"),
+        torch.randn(*gate_shape, dtype=dtype, device="cuda"),
+        torch.randn(*gate_shape, dtype=dtype, device="cuda"),
+    )
+
+
+def _assert_decode_close(out, ref, state, ref_state, state_dtype):
+    atol, rtol = _STATE_TOLERANCES[state_dtype]
+    torch.testing.assert_close(
+        out.float(), ref.float(), atol=max(1e-3, atol), rtol=max(1e-2, rtol)
+    )
+    torch.testing.assert_close(state, ref_state, atol=atol, rtol=rtol)
+
+
+def _run_decode_pair(inputs, pool, ref_pool, indices, cu_seqlens, scale):
+    out = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        *inputs, pool, indices, cu_seqlens, scale=scale
+    )
+    ref = run_triton_kernel(*inputs, ref_pool, indices, scale, cu_seqlens)
+    return out, ref
+
+
 def _check_decode_steps(
     B,
     V,
@@ -97,11 +125,13 @@ def _check_decode_steps(
         k = torch.randn(*lead, H, K, dtype=torch.bfloat16, device="cuda")
         v = torch.randn(*lead, HV, V, dtype=torch.bfloat16, device="cuda")
 
-        out_cutedsl = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
-            A_log, dt_bias, q, k, v, a, b, pool, indices, cu_seqlens, scale=scale
-        )
-        out_triton = run_triton_kernel(
-            A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale, cu_seqlens
+        out_cutedsl, out_triton = _run_decode_pair(
+            (A_log, dt_bias, q, k, v, a, b),
+            pool,
+            state_triton,
+            indices,
+            cu_seqlens,
+            scale,
         )
 
         if check_pool_integrity:
@@ -111,24 +141,13 @@ def _check_decode_steps(
             torch.testing.assert_close(
                 state_cutedsl[untouched_mask], untouched_ref, atol=0, rtol=0
             )
-        state_atol, state_rtol = _STATE_TOLERANCES[state_dtype]
-        torch.testing.assert_close(
-            out_cutedsl.reshape(B, HV, V)[valid].float(),
-            out_triton.reshape(B, HV, V)[valid].float(),
-            atol=max(1e-3, state_atol),
-            rtol=max(1e-2, state_rtol),
+        _assert_decode_close(
+            out_cutedsl.reshape(B, HV, V)[valid],
+            out_triton.reshape(B, HV, V)[valid],
+            state_cutedsl.float(),
+            state_triton.float(),
+            state_dtype,
         )
-        if state_dtype == torch.float32:
-            torch.testing.assert_close(
-                state_cutedsl, state_triton, atol=state_atol, rtol=state_rtol
-            )
-        else:
-            torch.testing.assert_close(
-                state_cutedsl.float(),
-                state_triton.float(),
-                atol=state_atol,
-                rtol=state_rtol,
-            )
 
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
@@ -210,24 +229,18 @@ def test_cutedsl_gdn_strided_pool_and_split_ab(B: int, state_dtype: torch.dtype)
     k = torch.randn(1, B, H, K, dtype=torch.bfloat16, device="cuda")
     v = torch.randn(1, B, HV, V, dtype=torch.bfloat16, device="cuda")
 
-    out_cutedsl = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
-        A_log, dt_bias, q, k, v, a, b, state_cutedsl, indices, cu_seqlens, scale=scale
-    )
-    out_triton = run_triton_kernel(
-        A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale, cu_seqlens
+    out_cutedsl, out_triton = _run_decode_pair(
+        (A_log, dt_bias, q, k, v, a, b),
+        state_cutedsl,
+        state_triton,
+        indices,
+        cu_seqlens,
+        scale,
     )
 
     torch.testing.assert_close(raw_backing[:, HV * V * K :], pad_ref, atol=0, rtol=0)
-    is_bf16 = state_dtype == torch.bfloat16
-    torch.testing.assert_close(
-        out_cutedsl.float(),
-        out_triton.float(),
-        atol=2e-2 if is_bf16 else 1e-3,
-        rtol=2e-2 if is_bf16 else 1e-2,
-    )
-    state_tol = 2e-2 if is_bf16 else 1e-4
-    torch.testing.assert_close(
-        state_cutedsl, state_triton, atol=state_tol, rtol=state_tol
+    _assert_decode_close(
+        out_cutedsl, out_triton, state_cutedsl, state_triton, state_dtype
     )
 
 
@@ -246,11 +259,11 @@ def test_cutedsl_gdn_fp16_inputs_and_cuda_graph(state_dtype: torch.dtype):
     indices = torch.randperm(pool_size, device="cuda")[:B].to(torch.int32)
     cu_seqlens = torch.arange(B + 1, dtype=torch.int32, device="cuda")
 
-    q = torch.randn(1, B, H, K, dtype=torch.float16, device="cuda")
-    k = torch.randn(1, B, H, K, dtype=torch.float16, device="cuda")
-    v = torch.randn(1, B, HV, V, dtype=torch.float16, device="cuda")
-    a = torch.randn(B, HV, dtype=torch.float16, device="cuda")
-    b = torch.randn(B, HV, dtype=torch.float16, device="cuda")
+    inputs = (
+        A_log,
+        dt_bias,
+        *_random_qkv_gates(B, H, K, HV, V, varlen=True, dtype=torch.float16),
+    )
 
     state_init = (
         torch.randn(pool_size, HV, V, K, dtype=state_dtype, device="cuda") * 0.2
@@ -260,7 +273,7 @@ def test_cutedsl_gdn_fp16_inputs_and_cuda_graph(state_dtype: torch.dtype):
 
     # Warmup compile before CUDA Graph capture.
     out_warmup = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
-        A_log, dt_bias, q, k, v, a, b, state_cutedsl, indices, cu_seqlens, scale=scale
+        *inputs, state_cutedsl, indices, cu_seqlens, scale=scale
     )
     assert out_warmup.dtype == torch.float16
     state_cutedsl.copy_(state_init)
@@ -268,33 +281,14 @@ def test_cutedsl_gdn_fp16_inputs_and_cuda_graph(state_dtype: torch.dtype):
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         out_graph = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
-            A_log,
-            dt_bias,
-            q,
-            k,
-            v,
-            a,
-            b,
-            state_cutedsl,
-            indices,
-            cu_seqlens,
-            scale=scale,
+            *inputs, state_cutedsl, indices, cu_seqlens, scale=scale
         )
     g.replay()
     torch.cuda.synchronize()
 
-    out_triton = run_triton_kernel(
-        A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale, cu_seqlens
-    )
-    state_atol, state_rtol = _STATE_TOLERANCES[state_dtype]
-    torch.testing.assert_close(
-        out_graph.float(),
-        out_triton.float(),
-        atol=max(1e-3, state_atol),
-        rtol=max(1e-2, state_rtol),
-    )
-    torch.testing.assert_close(
-        state_cutedsl, state_triton, atol=state_atol, rtol=state_rtol
+    out_triton = run_triton_kernel(*inputs, state_triton, indices, scale, cu_seqlens)
+    _assert_decode_close(
+        out_graph, out_triton, state_cutedsl, state_triton, state_dtype
     )
 
 
@@ -318,14 +312,7 @@ def test_cutedsl_gdn_indices_dtype(B: int, varlen: bool, indices_dtype: torch.dt
     cu_seqlens = (
         torch.arange(B + 1, dtype=torch.int32, device="cuda") if varlen else None
     )
-    lead = (1, B) if varlen else (B, 1)
-    gate_shape = (B, HV) if varlen else (B, 1, HV)
-
-    q = torch.randn(*lead, H, K, dtype=torch.bfloat16, device="cuda")
-    k = torch.randn(*lead, H, K, dtype=torch.bfloat16, device="cuda")
-    v = torch.randn(*lead, HV, V, dtype=torch.bfloat16, device="cuda")
-    a = torch.randn(*gate_shape, dtype=torch.bfloat16, device="cuda")
-    b = torch.randn(*gate_shape, dtype=torch.bfloat16, device="cuda")
+    inputs = (A_log, dt_bias, *_random_qkv_gates(B, H, K, HV, V, varlen=varlen))
 
     state_cutedsl = torch.randn(pool_size, HV, V, K, dtype=torch.float32, device="cuda")
     state_triton = state_cutedsl.clone()
@@ -333,21 +320,18 @@ def test_cutedsl_gdn_indices_dtype(B: int, varlen: bool, indices_dtype: torch.dt
     untouched[indices[valid].long()] = False
     untouched_ref = state_cutedsl[untouched].clone()
 
-    out_cutedsl = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
-        A_log, dt_bias, q, k, v, a, b, state_cutedsl, indices, cu_seqlens, scale=scale
-    )
-    out_triton = run_triton_kernel(
-        A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale, cu_seqlens
+    out_cutedsl, out_triton = _run_decode_pair(
+        inputs, state_cutedsl, state_triton, indices, cu_seqlens, scale
     )
 
     torch.testing.assert_close(state_cutedsl[untouched], untouched_ref, atol=0, rtol=0)
-    torch.testing.assert_close(
-        out_cutedsl.reshape(B, HV, V)[valid].float(),
-        out_triton.reshape(B, HV, V)[valid].float(),
-        atol=1e-3,
-        rtol=1e-2,
+    _assert_decode_close(
+        out_cutedsl.reshape(B, HV, V)[valid],
+        out_triton.reshape(B, HV, V)[valid],
+        state_cutedsl,
+        state_triton,
+        torch.float32,
     )
-    torch.testing.assert_close(state_cutedsl, state_triton, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
@@ -541,16 +525,12 @@ def test_cutedsl_gdn_select_tile_v(N, HV, V, is_16bit_state, sm_major, expected)
 def test_cutedsl_gdn_single_batch_parity(state_dtype: torch.dtype):
     """Exercise B=1, HV=32 decode tiles (tile_v=4 FP32, tile_v=8 16-bit) against Triton."""
     torch.manual_seed(2028)
-    B, T, H, HV, K, V = 1, 1, 16, 32, 128, 128
+    B, H, HV, K, V = 1, 16, 32, 128, 128
     scale = K**-0.5
 
     A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
     dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
-    q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device="cuda")
-    k = torch.randn(B, T, H, K, dtype=torch.bfloat16, device="cuda")
-    v = torch.randn(B, T, HV, V, dtype=torch.bfloat16, device="cuda")
-    a = torch.randn(B, T, HV, dtype=torch.bfloat16, device="cuda")
-    b = torch.randn(B, T, HV, dtype=torch.bfloat16, device="cuda")
+    inputs = (A_log, dt_bias, *_random_qkv_gates(B, H, K, HV, V, varlen=False))
 
     state_cutedsl = torch.randn(4, HV, V, K, dtype=state_dtype, device="cuda")
     state_triton = state_cutedsl.clone()
@@ -558,21 +538,12 @@ def test_cutedsl_gdn_single_batch_parity(state_dtype: torch.dtype):
     indices = torch.tensor([0], dtype=torch.int32, device="cuda")
 
     out_cutedsl = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
-        A_log, dt_bias, q, k, v, a, b, state_cutedsl, indices, scale=scale
+        *inputs, state_cutedsl, indices, scale=scale
     )
-    out_triton = run_triton_kernel(
-        A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale
-    )
+    out_triton = run_triton_kernel(*inputs, state_triton, indices, scale)
 
-    state_atol, state_rtol = _STATE_TOLERANCES[state_dtype]
-    torch.testing.assert_close(
-        out_cutedsl.float(),
-        out_triton.float(),
-        atol=max(1e-3, state_atol),
-        rtol=max(1e-2, state_rtol),
-    )
-    torch.testing.assert_close(
-        state_cutedsl[0], state_triton[0], atol=state_atol, rtol=state_rtol
+    _assert_decode_close(
+        out_cutedsl, out_triton, state_cutedsl[0], state_triton[0], state_dtype
     )
     torch.testing.assert_close(state_cutedsl[1:], untouched_ref, atol=0, rtol=0)
 
@@ -587,11 +558,7 @@ def test_cutedsl_gdn_two_step_decode_matches_triton_verify():
 
     A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
     dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
-    q = torch.randn(1, B * T, H, K, dtype=torch.bfloat16, device="cuda")
-    k = torch.randn(1, B * T, H, K, dtype=torch.bfloat16, device="cuda")
-    v = torch.randn(1, B * T, HV, V, dtype=torch.bfloat16, device="cuda")
-    a = torch.randn(B * T, HV, dtype=torch.bfloat16, device="cuda")
-    b = torch.randn(B * T, HV, dtype=torch.bfloat16, device="cuda")
+    q, k, v, a, b = _random_qkv_gates(B * T, H, K, HV, V, varlen=True)
 
     num_slots = B + 2
     init_state = torch.randn(num_slots, HV, V, K, dtype=torch.float32, device="cuda")
