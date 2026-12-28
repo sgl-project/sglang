@@ -131,9 +131,7 @@ RUN ${PIP_INSTALL} \
     evalscope \
     pytest \
     msgpack \
-    cannbot-dsl==0.8.5 \
-    apache-tvm-ffi==0.1.12 \
-    tilelang==0.1.15
+    cannbot-dsl==0.8.5
 
 ### Install PyTorch and PTA
 RUN set -eux; \
@@ -164,6 +162,11 @@ RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3
 RUN ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}"
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
+
+# Install after pinned PyTorch so tilelang reuses torch==${PYTORCH_VERSION}+cpu.
+RUN ${PIP_INSTALL} \
+    apache-tvm-ffi==0.1.12 \
+    tilelang==0.1.15
 
 RUN if [ "${TARGETARCH}" = "arm64" ]; then \
         ${PIP_INSTALL} \
