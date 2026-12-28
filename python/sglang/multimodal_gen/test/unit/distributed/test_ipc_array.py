@@ -103,7 +103,7 @@ def test_local_endpoint_detection():
 def test_reply_reaches_the_caller_as_a_tensor(scheduler_host, wire_type):
     from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
     from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-    from sglang.multimodal_gen.runtime.scheduler_client import (
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
         _materialize_local_cuda_refs,
         _materialize_output_batch_file_refs,
     )
