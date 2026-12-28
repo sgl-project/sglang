@@ -23,7 +23,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     TokenCustomizedInfo,
 )
-from sglang.srt.managers.io_struct import row_output_ids, unwrap_from_pickle
+from sglang.srt.managers.io_struct import decode_customized_info, row_output_ids
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.scheduler import Scheduler
@@ -125,8 +125,8 @@ def _make_processor() -> SchedulerBatchResultProcessor:
         metrics_reporter=SimpleNamespace(
             snapshot_spec_decode_metrics=lambda batch, result: None,
         ),
-        draft_worker=None,
-        model_worker=SimpleNamespace(on_verify_complete_cpu=lambda *a, **k: None),
+        tp_worker=SimpleNamespace(),
+        spec_worker=SimpleNamespace(on_verify_complete_cpu=lambda *a, **k: None),
         logprob_result_processor=None,
         output_streamer=SimpleNamespace(),
         beam_coordinator=SimpleNamespace(),
@@ -560,7 +560,7 @@ class TestVerifyProgress(CustomTestCase):
 class TestSpecOptOutOutput(CustomTestCase):
     def test_opt_out_eos_commits_one_token_and_does_not_train_adaptation(self):
         processor = _make_processor()
-        processor.model_worker.on_verify_complete_cpu = MagicMock()
+        processor.spec_worker.on_verify_complete_cpu = MagicMock()
         opted_out, enabled = _make_req(99), _make_req(99)
         opted_out.grammar = enabled.grammar = None
         opted_out.sampling_params.disable_speculative_decoding = True
@@ -572,7 +572,7 @@ class TestSpecOptOutOutput(CustomTestCase):
         self.assertEqual(result.num_correct_drafts_per_req_cpu, [0, 2])
         self.assertEqual(opted_out.kv.kv_committed_len, 1)
         self.assertEqual(enabled.kv.kv_committed_len, 3)
-        processor.model_worker.on_verify_complete_cpu.assert_called_once_with(
+        processor.spec_worker.on_verify_complete_cpu.assert_called_once_with(
             [2], batch_size=2
         )
         opted_out.output_ids.extend(emitted[0])
@@ -582,7 +582,7 @@ class TestSpecOptOutOutput(CustomTestCase):
 
     def test_all_opt_out_does_not_update_adaptation_or_commit_cancelled_request(self):
         processor = _make_processor()
-        processor.model_worker.on_verify_complete_cpu = MagicMock()
+        processor.spec_worker.on_verify_complete_cpu = MagicMock()
         req = _make_req(99)
         req.grammar = None
         req.sampling_params.disable_speculative_decoding = True
@@ -595,7 +595,7 @@ class TestSpecOptOutOutput(CustomTestCase):
             logits_output=None,
         )
         self.assertEqual(req.kv.kv_committed_len, 0)
-        processor.model_worker.on_verify_complete_cpu.assert_not_called()
+        processor.spec_worker.on_verify_complete_cpu.assert_not_called()
 
 
 class TestFinishedMambaSpecCheckpoint(CustomTestCase):
@@ -863,7 +863,7 @@ class TestEmitDecodeOutput(CustomTestCase):
 
         [output] = split.outputs
         self.assertEqual(
-            unwrap_from_pickle(output.customized_info), {"probe": [[0.25, 0.5]]}
+            decode_customized_info(output.customized_info), {"probe": [[0.25, 0.5]]}
         )
         whole_auxiliary, split_auxiliary = auxiliary_outputs
         self.assertEqual(len(split_auxiliary.consumed), 1)
