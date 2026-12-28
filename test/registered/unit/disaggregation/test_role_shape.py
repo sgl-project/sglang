@@ -1302,12 +1302,12 @@ class Entries(unittest.TestCase):
     def test_the_decode_room_asked_about_is_what_the_decode_queue_asks_of_its_smallest_request(
         self,
     ):
-        """_no_decode_room and DecodePreallocQueue must price the same request the same way, or a switch that
+        """_no_decode_room and DecodePreallocator must price the same request the same way, or a switch that
         passes here still leaves an engine that refuses every request (or one that would serve is refused)."""
         from array import array
 
-        from sglang.srt.disaggregation.decode import DecodePreallocQueue
         from sglang.srt.managers.req import Req as EngineReq
+        from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
         from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -1327,17 +1327,17 @@ class Entries(unittest.TestCase):
                 types.SimpleNamespace(token_to_kv_pool_allocator=alloc)
             )
         )
-        # the decode queue's own demand for a request of one token (reserved, for the ceiling), its window's tail one token
-        queue = types.SimpleNamespace(
-            token_to_kv_pool_allocator=alloc,
-            num_reserved_decode_tokens=rc_disagg().num_reserved_decode_tokens,
-            _uses_swa_tail_prealloc=lambda: True,
-            _window_tails=lambda seq_len: {"swa": seq_len},
+        # the decode side's own demand for a request of one token (reserved, for the ceiling), its window's tail one token
+        pricer = types.SimpleNamespace(
+            allocator=alloc,
+            reserve=rc_disagg().num_reserved_decode_tokens,
+            bind_window_tails=True,
+            window_tails=lambda seq_len: {"swa": seq_len},
         )
         req = EngineReq("r", "", array("q", [1]), SamplingParams())
-        full_required, windows = DecodePreallocQueue._prealloc_required(queue, req)
-        theirs = DecodePreallocQueue._prealloc_demand(
-            queue, req, full_required, reserved=True, state_slots=0
+        full_required, windows = DecodePreallocator.required(pricer, req)
+        theirs = DecodePreallocator.demand(
+            pricer, req, full_required, reserved=True, state_slots=0
         )
         self.assertIsInstance(asked[0], KVDemand)
         self.assertEqual(asked[0], theirs)

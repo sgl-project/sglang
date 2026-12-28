@@ -35,6 +35,7 @@ class KeptTree(unittest.TestCase):
             disaggregation_mode="decode",
             disaggregation_decode_host_receive_threshold=1.0,
             enable_pd_role_switch=True,
+            moe_a2a_backend="none",
         )
         sa = ServerArgs(model_path="dummy", **{**base, **more})
         handle_pd_disaggregation(sa)

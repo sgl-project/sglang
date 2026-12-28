@@ -992,7 +992,7 @@ def _no_decode_room(scheduler) -> Optional[str]:
         return None  # no sliding-window KV preallocated by its tail: the pool's tokens are the decode side's bound
     reserved = get_disagg().num_reserved_decode_tokens
     window = page + (0 if get_memory().disable_radix_cache else reserved)
-    # A request of one token as DecodePreallocQueue._prealloc_demand prices it: a page of the prompt and the
+    # A request of one token as DecodePreallocator.demand prices it: a page of the prompt and the
     # reservation, a page of every window and its reservation, a request row where the pool keeps those.
     # TODO: no state slots (DeepSeek V4 has none); add state.fresh_request_slots(...) when a model with
     # recurrent state changes role.
