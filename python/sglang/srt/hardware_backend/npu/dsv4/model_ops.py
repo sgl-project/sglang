@@ -147,9 +147,6 @@ def dspark_commit_kv(draft, main_hidden, swa_loc, positions, pool):
     ring = pool.swa_kv_pool
     if (
         pool.swa_req_ring_size is None
-        or pool.request_window is not None
-        or getattr(pool, "layer_shard_enabled", False)
-        or ring is None
         or ring.layout is not NPUDSV4KVLayout.V4_FP8
         or ring.kv_cache_total_dim != _DSPARK_ROW_BYTES
         or main_hidden.dtype != torch.bfloat16
