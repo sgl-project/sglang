@@ -123,11 +123,11 @@ The 1x, 2x, and 4x H200 base serving recipes were verified on 1x, 2x, and 4x NVI
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Parallelism and scheduler</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Requires <code>pp_size == 1</code> and <code>attn_dp_size == attn_cp_size == dcp_size == 1</code>. Disables overlap scheduling and mixed chunked prefill, resets unset <code>--max-running-requests</code> to <code>48</code>, and sets <code>mamba_radix_cache_strategy</code> automatically</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Requires <code>pp_size == 1</code> and <code>attn_dp_size == attn_cp_size == dcp_size == 1</code>. Disables overlap scheduling and mixed chunked prefill, resets unset <code>{"--max-running-requests"}</code> to <code>48</code>, and sets <code>mamba_radix_cache_strategy</code> automatically</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Unsupported server modes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization, LoRA, <code>torch.compile</code>, two-batch overlap, adaptive speculation, ReplaySSM, MIS, PD disaggregation, HiCache, watermarking, and <code>--dllm-algorithm</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization, LoRA, <code>torch.compile</code>, two-batch overlap, adaptive speculation, ReplaySSM, MIS, PD disaggregation, HiCache, watermarking, and <code>{"--dllm-algorithm"}</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Unsupported request options</td>

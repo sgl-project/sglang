@@ -102,7 +102,9 @@ def test_q8_raw_fp8_layout_and_validator_agree(rank, rope, decode, expected):
     "rank,rope,expected_dim", [(512, 0, 512), (512, 64, 656), (256, 0, 264)]
 )
 def test_q8_raw_fp8_pool_allocation_matches_layout_guard(rank, rope, expected_dim):
-    from sglang.srt.mem_cache import kv_cache_configurator as configurator
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        sizing_helpers as configurator,
+    )
 
     model = SimpleNamespace(
         hf_config=SimpleNamespace(), kv_lora_rank=rank, qk_rope_head_dim=rope
