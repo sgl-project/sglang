@@ -1,8 +1,9 @@
 # Key-model performance/accuracy data collection for NPU releases.
 #
 # Runs the curated release case: A5 (Ascend 950) single-machine 1P1D PD
-# disaggregation with Mooncake TENT/MemFabric transfer (Qwen3-32B, prefill TP2
-# on cards 0-1 + decode TP2 on cards 2-3), through the single-node template.
+# disaggregation with Mooncake TENT/MemFabric transfer (Qwen3.6-35B-A3B-FP8,
+# prefill TP2 on cards 0-1 + decode TP2 on cards 2-3), through the single-node
+# template.
 # A patched Mooncake MemFabric wheel is installed in the container before the
 # test runs. Metrics land in the versioned shared-disk layout
 # (/root/.cache/tests/output/...) consumed by the data dashboard, and are also

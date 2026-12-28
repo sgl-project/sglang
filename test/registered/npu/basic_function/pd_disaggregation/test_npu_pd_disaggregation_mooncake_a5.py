@@ -1,9 +1,11 @@
 """A5 (Atlas 350) single-node 1P1D PD disaggregation test using Mooncake.
 
 One 4-card A5 standard-card machine runs a 2-card prefill worker (cards 0-1)
-and a 2-card decode worker (cards 2-3). KV cache is handed off with the
-Mooncake backend over TENT + MemFabric (host RDMA path), and sgl-router fronts
-both workers so requests exercise the prefill -> decode transfer.
+and a 2-card decode worker (cards 2-3) with Qwen3.6-35B-A3B-FP8 (matching the
+A5 block-FP8 case's ``QWEN36_FP8_MODEL_PATH`` convention). KV cache is handed
+off with the Mooncake backend over TENT + MemFabric (host RDMA path), and
+sgl-router fronts both workers so requests exercise the prefill -> decode
+transfer.
 
 The Mooncake/TENT environment follows the A5 Atlas 350 sample script:
 ``MC_USE_TENT=1``, ``MF_PROTOCOL=host_rdma``, ``MF_HYBM_USE_VMM_SEGMENT=1``,
@@ -30,7 +32,6 @@ import requests
 from sglang.srt.utils.network import get_local_ip_auto
 from sglang.test.ascend.disaggregation_utils import TestDisaggregationBase
 from sglang.test.ascend.test_ascend_utils import (
-    QWEN3_32B_WEIGHTS_PATH,
     append_ld_library_path,
     resolve_local_ip,
     write_memfabric_tent_conf,
@@ -85,7 +86,7 @@ def _write_tent_conf(path: str, host_ip: str) -> str:
 class TestNpuPDDisaggregationMooncakeA5(TestDisaggregationBase):
     """A5 standard-card 1P1D (2P+2D) Mooncake PD transfer smoke test."""
 
-    model = QWEN3_32B_WEIGHTS_PATH
+    model = os.environ.get("QWEN36_FP8_MODEL_PATH", "Qwen/Qwen3.6-35B-A3B-FP8")
     prefill_tp_size = 2
     decode_tp_size = 2
     prefill_base_gpu_id = 0
@@ -118,6 +119,11 @@ class TestNpuPDDisaggregationMooncakeA5(TestDisaggregationBase):
             "STREAMS_PER_DEVICE": "32",
             "ACL_DEVICE_SYNC_TIMEOUT": "3000",
             "HCCL_CONNECT_TIMEOUT": "3000",
+            # Qwen3.6-35B-A3B on A5 (same envs as the A5 block-FP8 case).
+            "ASCEND_USE_FIA": "1",
+            "HCCL_OP_EXPANSION_MODE": "AIV",
+            "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
+            "SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM": "1",
             # Both workers run on one host, so their TP rendezvous uses loopback.
             "HCCL_SOCKET_IFNAME": "lo",
             "GLOO_SOCKET_IFNAME": "lo",
@@ -165,6 +171,13 @@ class TestNpuPDDisaggregationMooncakeA5(TestDisaggregationBase):
             "mooncake",
             "--tp-size",
             str(tp_size),
+            "--dtype",
+            "bfloat16",
+            "--mamba-ssm-dtype",
+            "bfloat16",
+            "--enable-multimodal",
+            "--mm-attention-backend",
+            "ascend_attn",
             "--mem-fraction-static",
             "0.8",
             "--disable-decode-cuda-graph",
