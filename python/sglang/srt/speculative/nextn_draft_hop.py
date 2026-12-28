@@ -28,6 +28,12 @@ ENABLED = envs.SGLANG_OPT_NEXTN_DRAFT_HOP.get()
 FRONT = ENABLED and envs.SGLANG_OPT_NEXTN_DRAFT_HOP_FRONT.get()
 # The draft extend's front-only hop (rows = draft tokens per request).
 EXTEND = FRONT and envs.SGLANG_OPT_NEXTN_DRAFT_HOP_EXTEND.get()
+# Release the next launch early in draft decode, so the NextN draft attention front stages its weights under the hop.
+EARLY_TRIGGER = (
+    ENABLED
+    and envs.SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT.get()
+    and envs.SGLANG_OPT_NEXTN_DRAFT_HOP_EARLY_TRIGGER.get()
+)
 MAX_ROWS = 12
 
 _STATE = {}
@@ -101,7 +107,11 @@ def state_for(model) -> Optional[object]:
             plane = _push_plane(group)
             if plane is not None:
                 st = _kernels().HopState(
-                    w.data, plane, group.rank_in_group, group.world_size
+                    w.data,
+                    plane,
+                    group.rank_in_group,
+                    group.world_size,
+                    early_trigger=EARLY_TRIGGER,
                 )
                 st.vocab = int(model.vocab_size)
                 _log_once(
@@ -263,6 +273,7 @@ def take(
             positions=sink.positions,
             draft_tokens=sink.draft_tokens,
             draft_token_column=sink.column,
+            early_trigger=EARLY_TRIGGER,
         )
         return out
     if not FRONT or not ok or not 0 < rows <= MAX_ROWS:
@@ -285,4 +296,5 @@ def take(
         hnorm_w=model.hnorm.weight,
         eps=model.enorm.variance_epsilon,
         ids=ids,
+        early_trigger=EARLY_TRIGGER and mode.is_decode(),
     )

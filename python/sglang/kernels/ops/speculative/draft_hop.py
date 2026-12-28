@@ -45,6 +45,9 @@ AR_OFF = 1 << 16
 
 SOURCE = r"""
 typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short u16;
+#ifndef EARLY_TRIGGER
+#define EARLY_TRIGGER 0
+#endif
 #define NT 256
 #define HID 4096
 #define RPC 32
@@ -202,6 +205,11 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
   // (its logits loads would queue behind its SM's prefetch)
   if (!reader && !producer) prefetch_rows(p, smem4, n0, tid);
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#if EARLY_TRIGGER
+  // Let the dependent launch now and preload its weights under the hop (it reads nothing before its own
+  // griddepcontrol.wait, which still waits for this grid).
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   const u32 ehi = ((volatile u32*)p.epoch)[1];
   const u64 ebase = (u64)(ehi & 1u) * W * p.slot_bytes;
   const u32 tag = ehi + 1u;
@@ -377,16 +385,21 @@ class _Params(ctypes.Structure):
 
 
 @functools.lru_cache(maxsize=None)
-def _kernel(world: int):
+def _kernel(world: int, early_trigger: int = 0):
     from sgl_nvidia_mega.common import jit
 
     ks = 2 * HID // world
     major, minor = torch.cuda.get_device_capability()
     cubin = jit.compile_source(
         SOURCE,
-        f"nextn_draft_hop_w{world}",
+        f"nextn_draft_hop_w{world}" + ("_et" if early_trigger else ""),
         f"sm_{major}{minor}a",
-        ("-std=c++17", f"-DKS={ks}", f"-DW={world}"),
+        (
+            "-std=c++17",
+            f"-DKS={ks}",
+            f"-DW={world}",
+            f"-DEARLY_TRIGGER={early_trigger}",
+        ),
     )
     smem = (RPC * ks + MAXR * ks) * 2
     return jit.load(cubin, "draft_hop", (NT, 1, 1), smem)
@@ -410,7 +423,14 @@ class PushPlane:
 class HopState:
     """Per draft model: this rank's eh_proj K slice, the counter word, the plane."""
 
-    def __init__(self, eh_weight: torch.Tensor, plane, rank: int, world: int):
+    def __init__(
+        self,
+        eh_weight: torch.Tensor,
+        plane,
+        rank: int,
+        world: int,
+        early_trigger: bool = False,
+    ):
         assert eh_weight.dtype == torch.bfloat16 and eh_weight.shape == (HID, 2 * HID)
         assert world in (2, 4, 8) and plane.world == world and plane.rank == rank
         ks = 2 * HID // world
@@ -420,6 +440,8 @@ class HopState:
         self.ctl = torch.zeros(64, dtype=torch.int32, device=eh_weight.device)
         assert AR_OFF + MAXR * HID * 4 <= plane.slot_bytes, plane.slot_bytes
         _kernel(world)
+        if early_trigger:
+            _kernel(world, 1)
 
 
 def draft_hop(
@@ -439,9 +461,12 @@ def draft_hop(
     positions: Optional[torch.Tensor] = None,
     draft_tokens: Optional[torch.Tensor] = None,
     draft_token_column: int = 0,
+    early_trigger: bool = False,
 ) -> torch.Tensor:
     """eh_proj(eh_norm(embed[token], prev_hidden)) for every row, the token from ``ids`` (front-only) or from the
-    LM-head shard ``logits`` through the top-1 exchange (full mode; also writes the sink)."""
+    LM-head shard ``logits`` through the top-1 exchange (full mode; also writes the sink).
+    ``early_trigger`` (single-row calls only): release the dependent launch right after the hop's own
+    griddepcontrol.wait, so a following PDL kernel can stage its weights under the hop."""
     from sgl_nvidia_mega.common import jit
 
     rows = prev_hidden.shape[0]
@@ -509,7 +534,7 @@ def draft_hop(
     )
     P.eps, P.slot_bytes = float(eps), state.plane.slot_bytes
     jit.launch(
-        _kernel(state.world),
+        _kernel(state.world, int(early_trigger and rows == 1)),
         (GRID + 1, 1, 1),
         [P],
         torch.cuda.current_stream().cuda_stream,

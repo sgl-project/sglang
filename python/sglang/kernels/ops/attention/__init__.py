@@ -658,3 +658,12 @@ register_op(
     spec.CUDA_SM9X_SM10X,
     module="clover_gdn_triton",
 )
+
+# MLA attention front of a NextN draft layer at M = 1 (two PDL kernels); built
+# with NVRTC through sgl-nvidia-mega's builder, checked on SM103.
+register_op(
+    "attention.mla_draft_front",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_TO_SM103,
+    target="sglang.kernels.ops.attention.mla_draft_front:MlaDraftFront",
+)

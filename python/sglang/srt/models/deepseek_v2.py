@@ -188,6 +188,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.models.deepseek_common import (
+    nextn_draft_attn_front as _nextn_draft_attn_front,
+)
 from sglang.srt.models.deepseek_common.attention_backend_handler import (
     AttentionBackendRegistry,
     resolve_rocm_forward_method,
@@ -3021,6 +3024,8 @@ class DeepseekV2AttentionMLA(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ):
         assert self.q_lora_rank is not None
+        if getattr(self, "_nextn_draft_front_on", False):
+            return _nextn_draft_attn_front.front_a(self, hidden_states)
         if hasattr(self, "q_a_proj"):
             return torch.cat(
                 (
@@ -3331,6 +3336,15 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
+        draft_front_on = (
+            _nextn_draft_attn_front.ENABLED
+            and self.is_nextn
+            and isinstance(hidden_states, torch.Tensor)
+            and captured_last_layer_outputs is None
+            and _nextn_draft_attn_front.decide(
+                self, hidden_states, forward_batch, prev_topk_indices
+            )
+        )
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
@@ -3353,6 +3367,8 @@ class DeepseekV2DecoderLayer(nn.Module):
                 input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
                 prev_topk_indices=prev_topk_indices,
             )
+        if draft_front_on:
+            self.self_attn._nextn_draft_front_on = False
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:
