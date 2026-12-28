@@ -25,7 +25,7 @@ class WorkflowTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def argv(self, script, *changes):
+    def argv(self, script, *changes, **extra_env):
         # Run a private copy with a fake Python entry point, not the actual server/client.
         fake = self.root / "python3"
         fake.write_text("#!/bin/bash\nprintf '%s\\0' \"$@\"\n")
@@ -40,7 +40,7 @@ class WorkflowTest(unittest.TestCase):
             source = source.replace(old, new)
         copy = self.root / script.name
         copy.write_text(source)
-        env = dict(PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root))
+        env = dict(PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root), **extra_env)
         cmd = subprocess.check_output(["bash", copy], env=env, cwd=self.root)
         return cmd.decode().removesuffix("\0").split("\0")
 
@@ -94,6 +94,30 @@ class WorkflowTest(unittest.TestCase):
         ranks = int(args[args.index("--attn-dp-size") + 1])
         self.assertEqual(int(args[args.index("--chunked-prefill-size") + 1]), 1920 * ranks)
         self.assertEqual(int(args[args.index("--max-running-requests") + 1]), 10 * ranks)
+
+    def test_native_profiler_uses_server_path_and_keeps_key_out_of_argv(self):
+        profile = ASSETS / "profile/profile.sh"
+        output = str(self.root / "trial P" / "profiles")
+        args = self.argv(
+            profile,
+            SGLANG_TORCH_PROFILER_DIR=output,
+            SGLANG_ADMIN_API_KEY="test-only",
+        )
+        self.assertEqual(
+            args,
+            [
+                "-m",
+                "sglang.profiler",
+                "--url",
+                "http://127.0.0.1:30000",
+                "--output-dir",
+                output,
+                "--num-steps",
+                "5",
+                "--cpu",
+                "--gpu",
+            ],
+        )
 
     def test_aisbench_example_keeps_phases_separate(self):
         p = self.argv(PREFILL)

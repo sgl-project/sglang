@@ -82,7 +82,7 @@ PM starts this at [S3.5](performance-tuning.md#s35-baseline-diagnosis). Keep P a
 ```markdown
 # Profiling evidence for <baseline or feature> in <P or D>
 - Comparison: <S3 reference or control, candidate if tested, unprofiled results, workload, actual shapes and coupled changes>
-- Traces: <paths for each measured arm, rank, stream, time range, active calls and fallback counts>
+- Traces: <SGLang capture command, Ascend analysis tool and report paths, rank, stream, time range, active calls and fallback counts; evidence for any tooling exception>
 - Critical path: <kernels, callers, dtypes, exposed time per unit of work, overlap, unexplained gaps and any measured change>
 - Diagnosis: <cause and test, or evidence gap, owner and next check>
 - Decision: <scope of finding, configuration retained, rollback and retest evidence>

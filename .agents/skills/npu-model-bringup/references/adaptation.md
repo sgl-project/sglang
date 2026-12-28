@@ -54,6 +54,8 @@ Use the [service example](../assets/README.md#service) as syntax. Verify the dep
 
 Resolve absolute paths before `cd`. Record PID, group, port, argv, startup log and real exit status. Stop polling when the process exits or a scheduler fails; inspect the first failing rank. Verify `/health`, `/server_info` and [one real answer](gates.md#one-real-answer-s2s3) reusable in S3. Report a live service to PM; retain it for S3 only within scope. At a stop boundary drain and verify cleanup unless the user requested a live handoff.
 
+When a later trial will use [native profiling](../assets/README.md#native-profiling), prepare authorized admin access before launch. Keep the profiler off during formal measurements.
+
 ## S3 acceptance and baseline
 
 Reuse an uninstrumented S2 service only when its owner, serving revision, patch, weights, topology and flags match. Recheck health and effective configuration. If restarting, drain only the owned service and follow [device ownership](#device-ownership). Reuse matching [G1](gates.md#g1-loader--config), [G3](gates.md#g3-state-graph-speculation) and [G4](gates.md#g4-serving-end-to-end) evidence. Fill missing checks before timing. Send failures to the owner for [triage](#failure-triage).

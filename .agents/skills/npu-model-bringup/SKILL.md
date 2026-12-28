@@ -10,6 +10,8 @@ disable-model-invocation: true
 
 ## Start here
 
+Start the agent at the **SGLang checkout root** on the coordinator, not in an empty directory with a standalone skill copy. Use the repository's `.agents/skills/npu-model-bringup/` as `$SKILL`. Keep PM and workers rooted there. Read applicable project instructions (`AGENTS.md` or `CLAUDE.md` when present), relevant `.claude/rules/`, sibling skills and cookbook pages by path if not auto-loaded. For an existing session outside the checkout, use the verified root explicitly and preserve the active run. Keep private run files outside the checkout.
+
 - **Assigned worker:** follow your brief and linked sections only. Stay within the assigned files, devices and stop point. Never delegate or advance the run.
 - **Resuming PM:** [reconcile the existing run](#progress-and-recovery) first. Do not repeat completed setup or resubmit work of unknown status.
 - **New PM:** confirm scope, then delegate [E0](#e0-environment) to one environment worker before any setup or probes. Leave installer inspection and recovery to that worker.
@@ -25,6 +27,7 @@ Use native subagents. PM chooses context inheritance per assignment. If delegati
 - **Authority.** `static-only` is the default. Allow authorized setup, static analysis and inspection. No model load, service, NPU compute, benchmark or profiling. With `direct`, workers [lock original logical device IDs](references/adaptation.md#device-ownership) themselves. Full loads, services and formal measurements default to all authorized IDs. Independent probes may use disjoint subsets. Serialize shared writers, caches, ports and AISBench tools. Never preempt, reset or modify the host.
 - **Access.** Use the approved SSH route, strict host verification and native Docker by ID, including during recovery. No direct fallback, secrets, environment dumps or unapproved checkpoint code. After installation and doctor, MindIE-Agent is for KB access only. Require [KB evidence](references/model-contract.md#knowledge-lookup) in S1, on failures and before tuning changes. Reuse matching findings. Report MindIE failures and missing knowledge separately.
 - **Gates.** PM verifies G1, G3 and G4 on the control before S3.5–S5, including on resume. Keep `G2=pending` until S6 without a waiver. Never mark a known failure or hang as pending.
+- **Profiling.** Include the [native profiling procedure](references/performance-tuning.md#native-profiling) in every capture and analysis brief. Use SGLang's built-in profiler and official Ascend analysis first. Do not replace them with custom collection or analysis scripts.
 - **State.** PM owns decisions and shared files in `$RUN`. E0 seeds `CONTEXT.md`. Workers write separate trials with [trial metadata](references/state-templates.md#trial-metajson) or assigned patches. Before waiting, update `STATE.md` with current trial, owners, in-flight jobs and next action. Accept the next available handoff after checking worker ID, hashes, exit status and a decisive result. Reconcile live jobs before clearing them or closing a worker. Send compatible tests to the current service owner.
 
 ### Progress and recovery

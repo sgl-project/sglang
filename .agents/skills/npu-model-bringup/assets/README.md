@@ -5,7 +5,7 @@
 | E0 | [e0.example.json](config/e0.example.json) → coordinator `e0.json` |
 | S2 | [serve.sh](serve/serve.sh) → `serve/mix/serve.sh` after adapting the tuning example for smoke |
 | S3 | [One real answer](../references/gates.md#one-real-answer-s2s3) and separate [P](bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh) and [D](bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh) scripts in `bench/` |
-| S3.5–S5 | [Profiling and retests](../references/performance-tuning.md), keeping the S3 originals |
+| S3.5–S5 | [Native SGLang capture](profile/profile.sh) → `profile/profile.sh` for [diagnostics only](#native-profiling) |
 | S6 | [eval_gpqa.sh](eval/eval_gpqa.sh) → `eval/eval_gpqa.sh` on the E0-selected client |
 
 ## Bootstrap
@@ -62,6 +62,21 @@ mkdir "$out/stable" && mkdir -p "$out/stable/$folder" &&
         --mode perf_viz --summarizer stable_stage --work-dir "$out" --reuse stable \
         2>&1 | tee "$out/stable/summary.log"
 ```
+
+### Native profiling
+
+Use `docs/docs/hardware-platforms/ascend-npus/optimization/profiling.mdx` in the deployed checkout and check `python3 -m sglang.profiler --help`. The [capture example](profile/profile.sh) is a client for an existing owned service, not a server launcher or benchmark.
+
+1. Before launching a service you will profile, configure its admin key through the protected environment. Provide the same `SGLANG_ADMIN_API_KEY` to the profiler client only, never in the command line, scripts, logs or chat. Use the verified loopback URL and the same Python and SGLang revision as the server.
+2. In one terminal, replay the matching [AISBench case](#aisbench) in a separate diagnostic trial. Once warmed prefill chunks or steady decode steps are running, use another terminal in the same serving container to run the following. Set `TRIAL` to the private absolute trial directory. Use `D` in place of `P` for a separate decode capture, after native prefix warmup.
+
+```bash
+export SGLANG_TORCH_PROFILER_DIR="${TRIAL:?}/profiles/P"
+bash profile/profile.sh
+```
+
+3. This calls `/start_profile` with CPU and device activities and requests five forward steps. Allow enough traffic to trigger auto-stop. Do not also send `/stop_profile` for an auto-stop request. Check version-specific stage filtering if needed. The CLI returning does not prove the trace is ready.
+4. Check server logs and the actual per-rank `*_ascend_pt/ASCEND_PROFILER_OUTPUT/` directories. Wait for any background parsing. Open `trace_view.json` in local MindStudio Insight and inspect available `kernel_details.csv`, `operator_details.csv` and `step_trace_time.csv`. Check the slow rank and its communication peers. Reparse incomplete exports on a copy only, using the matching Ascend tools. Follow the [fallback rules](../references/performance-tuning.md#native-profiling) for gaps. Never score this traffic as formal performance.
 
 ### S6 evaluation
 
