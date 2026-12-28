@@ -144,6 +144,34 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             # 128-token physical KV pages. Metadata inherits this value.
             self.page_size //= self.dsa_index_kpool
 
+        if self.use_hif8 and self.is_draft_worker:
+            self._hif8_draft_stream = torch.npu.Stream(device=self.device)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        super().init_forward_metadata_in_graph(forward_batch)
+        if not (self.use_hif8 and self.is_draft_worker):
+            return
+        if not forward_batch.forward_mode.is_decode():
+            return
+        seed = getattr(forward_batch.spec_info, "dsa_topk_indices", None)
+        metadata = self.forward_metadata
+        if (
+            seed is None
+            or metadata.hif8 is None
+            or seed.shape != (metadata.cache_lens_int32.numel(), 2051)
+            or seed.dtype != torch.int32
+            or not seed.is_contiguous()
+        ):
+            return
+        metadata.hif8.prepare_draft(
+            self._hif8_draft_stream,
+            seed,
+            metadata.pool_query_ends,
+            metadata.cache_lens_int32,
+            metadata.real_page_table.shape[1] * self.page_size,
+            self.kv_lora_rank,
+        )
+
     def _new_hif8_state(self, batch, heads, capacity):
         from sgl_kernel_npu.operators import attention
 
