@@ -20,11 +20,10 @@ import os
 import re
 import shutil
 import socket
-import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,40 +42,12 @@ from typing import (
 import huggingface_hub
 import numpy as np
 import torch
-
-from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
-from sglang.srt.constants import GIB_BYTES
-from sglang.srt.kernel_plugins.amd.binding import (
-    monokernel_weights_iterator,
-)
-from sglang.srt.model_loader.post_load import stage_module_for_post_load
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    RemoteInstanceWeightLoaderBackend,
-    compute_nccl_param_names_digest,
-    get_remote_instance_nccl_param_names_digest,
-    get_remote_instance_transfer_engine_info_per_rank,
-    register_memory_region,
-    trigger_init_weights_send_group_for_remote_instance_request,
-    trigger_transferring_weights_request,
-    verify_nccl_param_names_digest,
-)
-from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
-from sglang.srt.runtime_context import (
-    get_exec,
-    get_model,
-    get_parallel,
-    get_server_args,
-    get_spec,
-    is_pure_pd_decode,
-)
-from sglang.srt.utils import get_available_gpu_memory
-from sglang.srt.utils.network import NetworkAddress
-
 from huggingface_hub import HfApi, hf_hub_download
 from torch import nn
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.connector import (
@@ -85,8 +56,14 @@ from sglang.srt.connector import (
     get_connector_type,
 )
 from sglang.srt.connector.utils import parse_model_name
+from sglang.srt.constants import GIB_BYTES
 from sglang.srt.distributed import (
     model_parallel_is_initialized,
+)
+from sglang.srt.environ import envs
+from sglang.srt.hf_transformers.common import check_gguf_file
+from sglang.srt.kernel_plugins.amd.binding import (
+    monokernel_weights_iterator,
 )
 from sglang.srt.layers.layer_boundary.stage import check_stage_producers
 from sglang.srt.layers.layernorm import GemmaRMSNorm
@@ -107,15 +84,22 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
 )
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.model_loader.post_load import stage_module_for_post_load
+from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    RemoteInstanceWeightLoaderBackend,
+    compute_nccl_param_names_digest,
+    get_remote_instance_nccl_param_names_digest,
+    get_remote_instance_transfer_engine_info_per_rank,
+    register_memory_region,
+    trigger_init_weights_send_group_for_remote_instance_request,
+    trigger_transferring_weights_request,
+    verify_nccl_param_names_digest,
+)
 from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
 )
-from sglang.srt.utils.device import is_cuda_alike
-
-from sglang.srt.environ import envs
-from sglang.srt.hf_transformers.common import check_gguf_file
-from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _drop_file_cache_after_load,
@@ -140,14 +124,25 @@ from sglang.srt.model_loader.weight_utils import (
     set_runai_streamer_env,
     should_auto_prefetch_checkpoints,
 )
+from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_model,
+    get_parallel,
+    get_server_args,
+    get_spec,
+    is_pure_pd_decode,
+)
 from sglang.srt.utils import (
+    get_available_gpu_memory,
     get_bool_env_var,
     get_device_capability,
     is_npu,
     is_pin_memory_available,
-    rank0_log,
 )
+from sglang.srt.utils.device import is_cuda_alike
+from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -4236,10 +4231,7 @@ def get_model_loader(
         if (
             legacy_modelopt_quant
             or modelopt_workflow_requested
-            or (
-                not modelopt_fp4_online
-                and not model_config._is_already_quantized()
-            )
+            or (not modelopt_fp4_online and not model_config._is_already_quantized())
         ):
             raise ValueError(
                 "In-loader ModelOpt calibration, checkpoint restore/save, and export "

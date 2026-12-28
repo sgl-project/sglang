@@ -34,7 +34,6 @@ from typing import (
 
 import filelock
 import huggingface_hub.constants
-import numpy as np
 import safetensors.torch
 import torch
 from huggingface_hub import (

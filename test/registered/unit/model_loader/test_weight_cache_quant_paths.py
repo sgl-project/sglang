@@ -25,7 +25,6 @@ from unittest import mock
 import torch
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.quantization import QUANTIZATION_METHODS
