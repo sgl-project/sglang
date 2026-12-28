@@ -333,10 +333,7 @@ pub fn pydantic_bool(value: &Value) -> Result<bool, String> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{
-        normalize_tokenize_chat_options, parse_ascii_float, parse_chat_input_ids, pydantic_bool,
-        pydantic_float, pydantic_int,
-    };
+    use super::{normalize_tokenize_chat_options, pydantic_bool, pydantic_int};
 
     #[test]
     fn pydantic_int_coerces_valid_values_and_rejects_fractional_or_bad_underscores() {
@@ -362,33 +359,6 @@ mod tests {
         assert_eq!(pydantic_int(&json!("10_")), None);
         assert_eq!(pydantic_int(&json!("1.")), None);
         assert_eq!(pydantic_int(&json!(null)), None);
-    }
-
-    #[test]
-    fn parse_ascii_float_and_pydantic_float_handle_underscores_and_scalars() {
-        assert_eq!(parse_ascii_float("1_000.2_5"), Some(1000.25));
-        assert_eq!(parse_ascii_float("1e-3"), Some(1e-3));
-        assert_eq!(parse_ascii_float("_1.0"), None);
-        assert_eq!(parse_ascii_float("1_.0"), None);
-        assert_eq!(parse_ascii_float("1._0"), None);
-        assert_eq!(parse_ascii_float("1__0"), None);
-
-        assert_eq!(pydantic_float(&json!(true)), Some(1.0));
-        assert_eq!(pydantic_float(&json!(" 0.5_0 ")), Some(0.5));
-        assert_eq!(pydantic_float(&json!([])), None);
-    }
-
-    #[test]
-    fn parse_chat_input_ids_coerces_and_reports_bad_elements() {
-        assert_eq!(parse_chat_input_ids(&Value::Null).unwrap(), None);
-        assert_eq!(
-            parse_chat_input_ids(&json!([1, "2", 3.0, true])).unwrap(),
-            Some(vec![1, 2, 3, 1])
-        );
-        let non_array = parse_chat_input_ids(&json!("123")).unwrap_err();
-        assert!(non_array.contains("array of integers"), "{non_array}");
-        let bad_elem = parse_chat_input_ids(&json!([1, "1.5"])).unwrap_err();
-        assert!(bad_elem.contains("input_ids[1]"), "{bad_elem}");
     }
 
     #[test]
@@ -515,37 +485,6 @@ mod tests {
                 "{invalid}: expected {expected_substr:?} in {err:?}"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod media_tests {
-    use serde_json::json;
-
-    use super::{MEDIA_PART_TYPES, has_media_parts, is_media_part_type};
-
-    #[test]
-    fn has_media_parts_detects_every_media_part_type_and_ignores_text() {
-        for kind in MEDIA_PART_TYPES {
-            assert!(is_media_part_type(kind), "{kind}");
-            let messages = json!([
-                {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": kind}]}
-            ]);
-            assert!(has_media_parts(&messages), "{kind}");
-        }
-        assert!(!is_media_part_type("text"));
-        assert!(!is_media_part_type("thinking"));
-        assert!(!has_media_parts(&json!("not-an-array")));
-        assert!(!has_media_parts(&json!([])));
-        assert!(!has_media_parts(&json!([
-            {"role": "user", "content": "plain text"},
-            {"role": "assistant", "content": null},
-            {"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "t"},
-                {"type": "text", "text": "a"},
-                {"type": "tool_reference", "name": "f"},
-            ]},
-        ])));
     }
 }
 

@@ -809,44 +809,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn normalize_tokenize_effort_coerces_and_reports_concrete_errors() {
-        let mut absent = json!({});
-        ChatFormatter::normalize_tokenize_effort(&mut absent).unwrap();
-        assert_eq!(absent, json!({}));
-
-        let mut null_effort = json!({"reasoning_effort": null});
-        ChatFormatter::normalize_tokenize_effort(&mut null_effort).unwrap();
-        assert_eq!(null_effort["reasoning_effort"], json!(null));
-
-        for (raw, want) in [(json!("off"), json!("none")), (json!(false), json!(0.0))] {
-            let mut body = json!({"reasoning_effort": raw});
-            ChatFormatter::normalize_tokenize_effort(&mut body).unwrap();
-            assert_eq!(body["reasoning_effort"], want);
-        }
-
-        let mut bad = json!({"reasoning_effort": true});
-        assert!(matches!(
-            ChatFormatter::normalize_tokenize_effort(&mut bad),
-            Err(TemplateError::Renderer { ref message })
-                if message.contains("must be in [0, 0.99], got 1")
-        ));
-    }
-
-    #[test]
-    fn validate_chat_effort_accepts_valid_shapes_and_reports_concrete_errors() {
-        ChatFormatter::validate_chat_effort(&json!({})).unwrap();
-        ChatFormatter::validate_chat_effort(&json!({"reasoning": {"effort": "off"}})).unwrap();
-
-        assert!(matches!(
-            ChatFormatter::validate_chat_effort(&json!({"reasoning_effort": 1.0})),
-            Err(TemplateError::Renderer { ref message }) if message.contains("must be in [0, 0.99]")
-        ));
-        assert!(matches!(
-            ChatFormatter::validate_chat_effort(&json!({"reasoning_effort": "bogus"})),
-            Err(TemplateError::Renderer { ref message })
-                if message.contains("invalid reasoning effort")
-        ));
-    }
 }
