@@ -610,7 +610,7 @@ FROM scratch AS mega_source_1
 # at the commit in docker/mega-release-ref.txt. The release workflows' SGL_NVIDIA_MEGA_REF /
 # SGL_NVIDIA_MEGA_COMMIT (Mega main) are ignored.
 ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=d800ac92ac5b6357c2d614e35edc74fca13567ea
+ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=94b8c8a38d52d0d23da20002669054655a35f549
 ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${GLM53_FLASH_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
