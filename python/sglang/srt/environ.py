@@ -1592,6 +1592,10 @@ class Envs:
     SGLANG_FP8_IGNORED_LAYERS = EnvStr("")
     SGLANG_FP4_IGNORED_LAYERS = EnvStr("")
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
+    # W4A4 NVFP4 GEMMs on the FlashInfer cute-dsl backend with at most this many rows
+    # run its cutedsl_low_latency kernel (bitwise equal); 0 disables. 16 failed
+    # prefill CUDA-graph capture on FlashInfer 0.7.5, 8 is the measured setting.
+    SGLANG_OPT_NVFP4_CUTEDSL_LL_MAX_M = EnvInt(0)
 
     # ===================================================================
     # Humming quantization
