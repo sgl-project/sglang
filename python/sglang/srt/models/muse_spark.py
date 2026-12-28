@@ -52,7 +52,6 @@ from sglang.srt.configs.muse_spark import (
     should_skip_weight_loading,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
-from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
@@ -80,6 +79,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.muse_spark import muse_spark_sp_experts
 from sglang.srt.layers.muse_spark.fused import glue
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import (
@@ -682,6 +682,7 @@ class MuseSpark1xAttention(nn.Module):
         output = self.attend(q, k, v, forward_batch, kv_stored=kv_stored)
         if rows is not None:
             output, o_gate = output[rows], o_gate[rows]
+            return self.o_norm_gate(output, o_gate, gate_ready=False)
         return self.o_norm_gate(output, o_gate)
 
     def qk_norm_store(
@@ -706,10 +707,14 @@ class MuseSpark1xAttention(nn.Module):
         )
         if fuse_rope:
             q, k = self._fused_qk_norm(
-                qkv, positions, self.rotary_emb.cos_sin_cache, kv_store=kv_store
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                kv_store=kv_store,
+                indices_ready=True,
             )
         elif self._fused_qk_norm is not None:
-            q, k = self._fused_qk_norm(qkv, kv_store=kv_store)
+            q, k = self._fused_qk_norm(qkv, kv_store=kv_store, indices_ready=True)
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         return q, k, v, o_gate, kv_store is not None
@@ -727,10 +732,14 @@ class MuseSpark1xAttention(nn.Module):
         return self.attn(q, k, v, forward_batch, save_kv_cache=not kv_stored)
 
     def o_norm_gate(
-        self, output: torch.Tensor, o_gate: Optional[torch.Tensor]
+        self,
+        output: torch.Tensor,
+        o_gate: Optional[torch.Tensor],
+        *,
+        gate_ready: bool = True,
     ) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""
-        return self._fused_o_norm_gate(output, o_gate)
+        return self._fused_o_norm_gate(output, o_gate, gate_ready=gate_ready)
 
     def output_projection(self, attn_output: torch.Tensor) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""
@@ -794,11 +803,15 @@ class MuseSpark1xMoE(nn.Module):
                         "GPU; use EP equal to TP"
                     )
                 # TRT-LLM MoE kernels need a 128-aligned intermediate shard.
-                if config.moe_intermediate_size % (128 * parallel.moe_tp_size):
+                # NVFP4 Marlin weight prep pads the shard, which still has to
+                # split evenly into whole 16-value block-scale groups.
+                nvfp4_marlin = nvfp4_checkpoint and get_moe_runner_backend().is_marlin()
+                alignment = (16 if nvfp4_marlin else 128) * parallel.moe_tp_size
+                if config.moe_intermediate_size % alignment:
                     raise ValueError(
                         f"Muse expert TP{parallel.moe_tp_size} needs "
                         f"moe_intermediate_size ({config.moe_intermediate_size}) "
-                        f"divisible by {128 * parallel.moe_tp_size}"
+                        f"divisible by {alignment}"
                     )
         if config.num_local_experts % parallel.moe_ep_size:
             raise ValueError("num_experts must be divisible by expert parallel size")
@@ -952,7 +965,7 @@ class MuseSpark1xMoE(nn.Module):
             self.side_stream = torch.cuda.Stream()
         return self.side_stream
 
-    def _fuse_ag_norm_quant(self, hidden_states: torch.Tensor) -> bool:
+    def _fuse_ag_norm_quant(self) -> bool:
         """The gathered rows feed the static-scale NVFP4 experts through the pre-expert norm."""
         return (
             self.nvfp4_checkpoint
@@ -1164,7 +1177,7 @@ class MuseSpark1xMoE(nn.Module):
                 tp_size=self.tp_size,
                 sp_active=sp_active,
             )
-            and self._fuse_ag_norm_quant(hidden_states)
+            and self._fuse_ag_norm_quant()
         ):
             fp4, sf = gemm_ag_norm_fp4_quant(
                 muse_workspace(),
@@ -1517,11 +1530,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.post_feedforward_residual_gate,
             next_pre_attn_norm,
         )
-        if (
-            self.is_moe_layer
-            and self.operator_dtype == torch.bfloat16
-            and envs.SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION.get()
-        ):
+        if self.is_moe_layer and self.operator_dtype == torch.bfloat16:
             self.mlp.set_unpool_gather_boundary(self._fused_ffn_boundary)
 
     def forward(
@@ -1549,6 +1558,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             attn_output,
             branch_dtype=self.operator_dtype,
             router_dtype=router_dtype,
+            stream_ready=rows is None,
         )
         if self.is_moe_layer:
             ffn_output = self.mlp(ffn_input, router_input, forward_batch)
@@ -1580,10 +1590,11 @@ class MuseSpark1xDecoderLayer(nn.Module):
                     stream,
                     **self._fused_ffn_boundary.jit_kernel_kwargs(),
                     output=staged,
+                    stream_ready=True,
                 )
                 return stream, next_attn_input
         next_attn_input, stream, _ = self._fused_ffn_boundary(
-            stream, ffn_output, branch_dtype=self.operator_dtype
+            stream, ffn_output, branch_dtype=self.operator_dtype, stream_ready=True
         )
         return stream, next_attn_input
 

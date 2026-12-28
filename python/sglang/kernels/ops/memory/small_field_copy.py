@@ -143,7 +143,7 @@ class SmallFieldCopyPlan:
         if desc is None:
             self._sigs = None
             return False
-        self._desc = torch.tensor(desc, dtype=torch.int64)
+        self._desc = torch.tensor(desc, dtype=torch.int64, device="cpu")
         self._desc_view = self._desc.numpy()
         self._sigs = [(s.dtype, s.shape, s.stride(), s.get_device()) for s in srcs]
         return _run_host_desc(dsts[0], self._desc)
