@@ -42,9 +42,11 @@ def test_layernorm_strided_projection_slice(monkeypatch):
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @torch.inference_mode()
-def test_gemma_rmsnorm_plain_cuda_norm_parity(dtype):
+def test_gemma_rmsnorm_plain_cuda_norm_parity(dtype, monkeypatch):
     """GemmaRMSNorm cached CuTe-DSL dispatch and plain_cuda_norm must match sgl_kernel bit-for-bit."""
     from sgl_kernel import gemma_fused_add_rmsnorm, gemma_rmsnorm
+
+    import sglang.srt.layers.layernorm as ln_mod
 
     torch.manual_seed(0)
     norm = GemmaRMSNorm(128).to(device="cuda", dtype=dtype)
@@ -54,6 +56,35 @@ def test_gemma_rmsnorm_plain_cuda_norm_parity(dtype):
     assert fast is not None
 
     x = torch.randn(37, 128, device="cuda", dtype=dtype)
+
+    # Verify CuTe-DSL path is actually exercised when FlashInfer CuTe-DSL is active,
+    # and respects dynamic _USE_CUDA_NORM toggles without freezing on first call.
+    cute_hits = {"norm": 0, "fused": 0}
+    fi_norm = None
+    try:
+        import flashinfer.norm as fi_norm
+        import flashinfer.norm.kernels.fused_add_rmsnorm as fi_fused
+        import flashinfer.norm.kernels.rmsnorm as fi_rms
+
+        orig_rms = fi_rms.rmsnorm_cute
+        orig_fused = fi_fused.fused_add_rmsnorm_cute
+
+        def _counted_rms(*args, **kwargs):
+            cute_hits["norm"] += 1
+            return orig_rms(*args, **kwargs)
+
+        def _counted_fused(*args, **kwargs):
+            cute_hits["fused"] += 1
+            return orig_fused(*args, **kwargs)
+
+        monkeypatch.setattr(fi_rms, "rmsnorm_cute", _counted_rms)
+        monkeypatch.setattr(fi_fused, "fused_add_rmsnorm_cute", _counted_fused)
+        monkeypatch.setattr(fi_norm, "_USE_CUDA_NORM", False, raising=False)
+        ln_mod._fast_gemma_rmsnorm_by_device.clear()
+        ln_mod._fast_gemma_fused_add_rmsnorm_by_device.clear()
+    except (ImportError, AttributeError):
+        fi_norm = None
+
     ref_out = gemma_rmsnorm(x, norm.weight.data, norm.variance_epsilon)
     assert torch.equal(fast(x), ref_out)
     assert torch.equal(norm.forward_cuda(x), ref_out)
@@ -81,6 +112,32 @@ def test_gemma_rmsnorm_plain_cuda_norm_parity(dtype):
     assert torch.equal(res_cuda, r_ref)
     torch.testing.assert_close(out_fast, out_native, rtol=2**-7, atol=1e-2)
     torch.testing.assert_close(res_fast, res_native, rtol=0, atol=0)
+
+    if fi_norm is not None and not fi_norm._use_cuda_norm(x.device):
+        assert cute_hits["norm"] >= 2
+        assert cute_hits["fused"] >= 2
+        prev_norm_hits = cute_hits["norm"]
+        prev_fused_hits = cute_hits["fused"]
+        monkeypatch.setattr(fi_norm, "_USE_CUDA_NORM", True, raising=False)
+        assert torch.equal(fast(x), ref_out)
+        x_tog = x.clone()
+        r_tog = r_ref.clone()
+        fast(x_tog, r_tog)
+        assert cute_hits["norm"] == prev_norm_hits
+        assert cute_hits["fused"] == prev_fused_hits
+        monkeypatch.setattr(fi_norm, "_USE_CUDA_NORM", False, raising=False)
+
+    # Non-contiguous weight must bypass the cached CuTe-DSL launcher and delegate to sgl_kernel.
+    strided_w = torch.randn(256, device="cuda", dtype=dtype)[::2]
+    assert not strided_w.is_contiguous()
+    prev_hits = cute_hits["norm"]
+    try:
+        out_sw = ln_mod._gemma_rmsnorm(x, strided_w, norm.variance_epsilon)
+        assert torch.equal(out_sw, gemma_rmsnorm(x, strided_w, norm.variance_epsilon))
+    except Exception as exc:
+        with pytest.raises(type(exc)):
+            gemma_rmsnorm(x, strided_w, norm.variance_epsilon)
+    assert cute_hits["norm"] == prev_hits
 
     # Edge-case fallbacks: 3D, non-contiguous slice, and forward hooks.
     x3d = torch.randn(2, 5, 128, device="cuda", dtype=dtype)

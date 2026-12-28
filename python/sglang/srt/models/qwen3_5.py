@@ -2063,6 +2063,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     ) -> bool:
         if (
             forward_batch.forward_mode != ForwardMode.EXTEND
+            or envs.SGLANG_DISABLE_PLAIN_EAGER_LAYERS.get()
             or self.layers_to_capture
             or (
                 input_deepstack_embeds is not None
@@ -2081,7 +2082,6 @@ class Qwen3_5ForCausalLM(nn.Module):
             cached = (
                 _is_cuda
                 and type(self) is Qwen3_5ForCausalLM
-                and not envs.SGLANG_DISABLE_PLAIN_EAGER_LAYERS.get()
                 and not self._has_quant_config
                 and self.flashinfer_mnnvl_cutedsl_fusion is None
                 and _qwen3_5_is_dense(self.config)
@@ -2103,6 +2103,8 @@ class Qwen3_5ForCausalLM(nn.Module):
                     type(self.layers[i])
                     in (Qwen3_5LinearDecoderLayer, Qwen3_5AttentionDecoderLayer)
                     and type(self.layers[i].mlp) is Qwen2MoeMLP
+                    and type(self.layers[i].input_layernorm) is GemmaRMSNorm
+                    and type(self.layers[i].post_attention_layernorm) is GemmaRMSNorm
                     and "forward" not in self.layers[i].__dict__
                     for i in range(self.start_layer, self.end_layer)
                 )

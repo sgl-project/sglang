@@ -163,22 +163,21 @@ if _is_cuda:
         )
 
     _fast_gemma_fused_add_rmsnorm_by_device: dict[
-        Optional[int], Optional[Callable]
+        Optional[int], Optional[Tuple[Callable, Callable]]
     ] = {}
-    _fast_gemma_rmsnorm_by_device: dict[Optional[int], Optional[Callable]] = {}
+    _fast_gemma_rmsnorm_by_device: dict[
+        Optional[int], Optional[Tuple[Callable, Callable]]
+    ] = {}
 
     def _resolve_fast_gemma_fused_add_rmsnorm(
         device: torch.device,
-    ) -> Optional[Callable]:
+    ) -> Optional[Tuple[Callable, Callable]]:
         try:
             from flashinfer.norm import _use_cuda_norm
-            from flashinfer.utils import device_support_pdl
-
-            if _use_cuda_norm(device):
-                return None
             from flashinfer.norm.kernels.fused_add_rmsnorm import (
                 fused_add_rmsnorm_cute,
             )
+            from flashinfer.utils import device_support_pdl
         except (ImportError, AttributeError):
             return None
         enable_pdl = device_support_pdl(device)
@@ -188,16 +187,15 @@ if _is_cuda:
                 x, residual, weight, eps, weight_bias=1.0, enable_pdl=enable_pdl
             )
 
-        return launch
+        return _use_cuda_norm, launch
 
-    def _resolve_fast_gemma_rmsnorm(device: torch.device) -> Optional[Callable]:
+    def _resolve_fast_gemma_rmsnorm(
+        device: torch.device,
+    ) -> Optional[Tuple[Callable, Callable]]:
         try:
             from flashinfer.norm import _use_cuda_norm
-            from flashinfer.utils import device_support_pdl
-
-            if _use_cuda_norm(device):
-                return None
             from flashinfer.norm.kernels.rmsnorm import rmsnorm_cute
+            from flashinfer.utils import device_support_pdl
         except (ImportError, AttributeError):
             return None
         enable_pdl = device_support_pdl(device)
@@ -207,14 +205,14 @@ if _is_cuda:
             rmsnorm_cute(x, weight, out, eps, weight_bias=1.0, enable_pdl=enable_pdl)
             return out
 
-        return launch
+        return _use_cuda_norm, launch
 
     def _gemma_fused_add_rmsnorm(x, residual, weight, eps):
         if (
             x.dtype in _JIT_RMSNORM_DTYPES
             and x.is_cuda
-            and residual.is_cuda
-            and weight.is_cuda
+            and residual.device == x.device
+            and weight.device == x.device
             and x.dim() == 2
             and residual.dim() == 2
             and residual.dtype == x.dtype
@@ -222,6 +220,7 @@ if _is_cuda:
             and x.numel() > 0
             and x.is_contiguous()
             and residual.is_contiguous()
+            and weight.is_contiguous()
             and not torch.compiler.is_compiling()
         ):
             index = x.device.index
@@ -229,20 +228,23 @@ if _is_cuda:
                 _fast_gemma_fused_add_rmsnorm_by_device[index] = (
                     _resolve_fast_gemma_fused_add_rmsnorm(x.device)
                 )
-            launch = _fast_gemma_fused_add_rmsnorm_by_device[index]
-            if launch is not None:
-                return launch(x, residual, weight, eps)
+            resolved = _fast_gemma_fused_add_rmsnorm_by_device[index]
+            if resolved is not None:
+                use_cuda_norm_fn, launch = resolved
+                if not use_cuda_norm_fn(x.device):
+                    return launch(x, residual, weight, eps)
         return gemma_fused_add_rmsnorm(x, residual, weight, eps)
 
     def _gemma_rmsnorm(x, weight, eps):
         if (
             x.dtype in _JIT_RMSNORM_DTYPES
             and x.is_cuda
-            and weight.is_cuda
+            and weight.device == x.device
             and x.dim() == 2
             and weight.dtype == x.dtype
             and x.numel() > 0
             and x.is_contiguous()
+            and weight.is_contiguous()
             and not torch.compiler.is_compiling()
         ):
             index = x.device.index
@@ -250,9 +252,11 @@ if _is_cuda:
                 _fast_gemma_rmsnorm_by_device[index] = _resolve_fast_gemma_rmsnorm(
                     x.device
                 )
-            launch = _fast_gemma_rmsnorm_by_device[index]
-            if launch is not None:
-                return launch(x, weight, eps)
+            resolved = _fast_gemma_rmsnorm_by_device[index]
+            if resolved is not None:
+                use_cuda_norm_fn, launch = resolved
+                if not use_cuda_norm_fn(x.device):
+                    return launch(x, weight, eps)
         return gemma_rmsnorm(x, weight, eps)
 
 else:
