@@ -821,6 +821,9 @@ def get_mhc_pre_token_count_representatives(
     return tuple(sorted(reps.values()))
 
 
+_MHC_PRE_TILELANG_SPLITK_MAX_TOKENS = 2048
+
+
 def prewarm_mhc_pre(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -836,24 +839,20 @@ def prewarm_mhc_pre(
     norm_weight: torch.Tensor | None,
     norm_eps: float | None,
 ):
-    """Compile the prenorm kernel for every n_splits bucket by replaying the
-    prenorm with the call's real weights. The compiled kernels are written to
-    the TileLang/DeepGEMM on-disk JIT cache, so this cost is paid only on a cold
-    cache; later server runs hit the cache. Driven once per process from load_weights.
-    """
-    from sglang.srt.runtime_context import get_schedule
+    """Warm the prenorm kernels for the configured prefill token budget."""
+    from sglang.srt.runtime_context import get_schedule, max_prefill_buffer_tokens
 
     hc_mult, hidden_size = residual.shape[-2], residual.shape[-1]
-    schedule = get_schedule()
-    max_num_tokens = schedule.chunked_prefill_size
-    if max_num_tokens is None or max_num_tokens <= 0:
-        # Chunked prefill disabled: bound by the prefill token budget.
-        max_num_tokens = schedule.max_prefill_tokens
-    buckets = get_mhc_pre_token_count_representatives(
-        max_num_tokens, hc_mult * hidden_size
-    )
+    max_num_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+    if _use_deep_gemm_hc_prenorm():
+        buckets = get_mhc_pre_token_count_representatives(
+            max_num_tokens, hc_mult * hidden_size
+        )
+    else:
+        first_unsplit = _MHC_PRE_TILELANG_SPLITK_MAX_TOKENS + 1
+        buckets = (1, first_unsplit) if max_num_tokens >= first_unsplit else (1,)
 
-    logger.info("DeepSeek V4 MHC prenorm prewarm: %d n_splits buckets", len(buckets))
+    logger.info("MHC prenorm prewarm: %d token count buckets", len(buckets))
     with torch.inference_mode():
         for num_tokens in buckets:
             mhc_pre(
@@ -1146,7 +1145,7 @@ def mhc_pre(
         gemm_last_dim = hc_mult3
         big_fuse_n_splits = n_splits
     else:
-        if num_tokens <= 2048:
+        if num_tokens <= _MHC_PRE_TILELANG_SPLITK_MAX_TOKENS:
             assert n_splits == 1
             if hc_hidden_size == 16384:
                 hidden_block = 256
