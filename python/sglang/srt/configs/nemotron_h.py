@@ -23,6 +23,7 @@ from typing import Any
 from transformers.configuration_utils import PretrainedConfig
 from transformers.utils import logging
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateShape,
@@ -581,3 +582,7 @@ class NemotronHPuzzleConfig(NemotronHConfig):
         max_experts = max(block_n_routed_experts)
         assert max_experts > 0
         return max_experts
+
+
+for _arch in ("NemotronHForCausalLM", "NemotronHPuzzleForCausalLM"):
+    register_draft_model_arch(_arch, "NemotronHForCausalLMMTP", single_nextn_layer=True)

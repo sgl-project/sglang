@@ -154,6 +154,7 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigResult,
+    MemoryPoolConfig,
     hybrid_swa_token_capacity,
     logical_token_capacity,
 )
@@ -214,7 +215,6 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     maybe_enable_ipc_weight_cache,
     maybe_precompile_model_kernels_after_loading,
     maybe_register_debug_tensor_dump_hook,
-    maybe_trigger_remote_instance_nccl_send_group,
     report_online_quantization,
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
@@ -243,7 +243,6 @@ from sglang.srt.model_executor.model_runner_components.weight_exporter import (
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
     BaseRunner,
     DecodeCudaGraphRunner,
@@ -253,7 +252,6 @@ from sglang.srt.model_executor.runner import (
 )
 from sglang.srt.model_executor.runner_utils.pp_proxy import unpack_mm_input_embeds
 from sglang.srt.model_executor.weight_checker import WeightChecker
-from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -385,7 +383,7 @@ def resolve_draft_attention_backend(
 
     ``None`` for a target runner. For a draft: the backend the algorithm that
     built it resolved (the supported-backend fallback in
-    ``build_draft_tp_worker``), else ``--speculative-draft-attention-backend``.
+    ``build_draft_model_runner``), else ``--speculative-draft-attention-backend``.
     It belongs to the runner, not the process: target and draft coexist.
     """
     if not is_draft_worker:
@@ -410,8 +408,6 @@ class ModelRunner:
     watermark: Optional[WatermarkEngine] = None
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
-    # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
-    uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
@@ -1680,10 +1676,6 @@ class ModelRunner:
             )
 
         sync_before_load(model_config=self.model_config, load_config=self.load_config)
-        maybe_trigger_remote_instance_nccl_send_group(
-            tp_rank=get_parallel().tp_rank,
-            load_format=draft_load_format,
-        )
 
         if model_execution_config(self.model_role) is None:
             from sglang.srt.model_loader.loader import resolve_model_shared_experts
@@ -2035,19 +2027,6 @@ class ModelRunner:
     def get_cuda_graph_layers(self, layer_model) -> AttentionAndMoeLayers:
         """Return the model layers used by prefill CUDA graph execution."""
         return compute_attention_and_moe_layers(layer_model)
-
-    def maybe_init_uocr_greedy_graph(self) -> None:
-        """Record greedy argmax inside Unlimited-OCR v2 decode graph capture."""
-        # A recapture keeps the recorder and its one registered hook.
-        if self.uocr_greedy_graph is not None:
-            return
-        self.uocr_greedy_graph = UocrGreedyGraph.maybe_create(
-            model_config=self.model_config,
-            max_running_requests=get_schedule().max_running_requests,
-            device=self.device,
-        )
-        if self.uocr_greedy_graph is not None:
-            self.capture_tail_hooks.append(self.uocr_greedy_graph.capture_tail_hook)
 
     @_in_model_scope
     def init_decode_cuda_graph(self):
@@ -2450,13 +2429,6 @@ class ModelRunner:
                 self.hisparse_coordinator.wait_for_pending_backup()
                 self.hisparse_coordinator.num_real_reqs.fill_(forward_batch.batch_size)
 
-            if self.uocr_greedy_graph is not None:
-                self.uocr_greedy_graph.before_forward(
-                    forward_batch,
-                    replays_graph=can_run_graph,
-                    decode_graph_runner=self.decode_cuda_graph_runner,
-                )
-
             # Replay cuda graph if applicable
             if can_run_graph:
                 ret = self.decode_cuda_graph_runner.execute(
@@ -2548,11 +2520,6 @@ class ModelRunner:
             forward_batch,
             uncommitted_output_ids=uncommitted_output_ids,
             observer=self.sampling_observer,
-            graph_token_ids=(
-                self.uocr_greedy_graph.recorded_ids(logits_output, forward_batch)
-                if self.uocr_greedy_graph is not None
-                else None
-            ),
         )
         if (c := self.canary_manager) is not None:
             c.on_sampled(
