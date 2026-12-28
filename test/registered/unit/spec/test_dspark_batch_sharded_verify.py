@@ -2,7 +2,6 @@
 """Round-trip TP4 row ownership, including padding and empty ranks."""
 
 import unittest
-from unittest.mock import Mock
 
 import torch
 
@@ -17,7 +16,7 @@ from sglang.srt.speculative.dspark_components.batch_sharded_verify import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestDSparkBatchShardedVerify(CustomTestCase):
@@ -26,18 +25,18 @@ class TestDSparkBatchShardedVerify(CustomTestCase):
             draw_shared_uniform_samples,
         )
 
-        group = Mock()
+        # A single owner needs no process group, but must consume the
+        # same draws as the unsplit sampler so later turns stay in sync.
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(7)
-            draw_shared_uniform_samples(group, 1, GAMMA, torch.device("cpu"))
-            group.broadcast.assert_not_called()
-            state = torch.get_rng_state()
+            draft, bonus = draw_shared_uniform_samples(
+                None, 1, GAMMA, torch.device("cpu")
+            )
+            following = torch.rand(1)
             torch.random.default_generator.manual_seed(7)
-            torch.rand(1, GAMMA)
-            torch.rand(1)
-            self.assertTrue(torch.equal(state, torch.get_rng_state()))
-            draw_shared_uniform_samples(group, 2, GAMMA, torch.device("cpu"))
-            group.broadcast.assert_called_once()
+            self.assertTrue(torch.equal(draft, torch.rand(1, GAMMA)))
+            self.assertTrue(torch.equal(bonus, torch.rand(1)))
+            self.assertTrue(torch.equal(following, torch.rand(1)))
 
     def test_request_round_trip(self):
         for bs in range(1, MAX_BATCH + 1):

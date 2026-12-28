@@ -80,7 +80,6 @@ class LocalVerifyGraphs:
             candidates=self.ids[:n],
             target_probs=target_probs,
             draft_probs=draft_probs.view(n, GAMMA, VOCAB),
-            gamma=GAMMA,
             verify_num_draft_tokens=STRIDE,
             block_verification=True,
             uniform_samples=self.accept[:n],

@@ -19,6 +19,7 @@ from sglang.srt.configs.model_config import (
     uses_compressed_kv_attention,
 )
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backend
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -91,6 +92,7 @@ class AutoKVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
     enable_hisparse: bool
     enable_dsa_cache_layer_split: bool
     kv_cache_dtype: str
+    use_fabric_backend: bool
     mooncake_custom_mem_pool: bool
     disaggregation_transfer_backend: str
     mooncake_protocol: str
@@ -134,6 +136,7 @@ def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
         enable_hisparse=cfg.enable_hisparse,
         enable_dsa_cache_layer_split=cfg.enable_dsa_cache_layer_split,
         kv_cache_dtype=cfg.kv_cache_dtype,
+        use_fabric_backend=requires_fabric_backend(cfg),
         mooncake_custom_mem_pool=envs.SGLANG_CUSTOM_MEM_POOL.get() is not None,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         mooncake_protocol=envs.MOONCAKE_PROTOCOL.get().lower(),
@@ -182,6 +185,8 @@ def _allowlist_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
 def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
     if not inputs.is_cuda:
         return "post-capture sizing needs CUDA VMM"
+    if inputs.use_fabric_backend:
+        return "FABRIC-backed KV pools are sized at startup"
     if inputs.enable_kv_cache_sharding:
         return "KV cache sharding runs prefill eagerly"
     if inputs.enable_memory_saver:

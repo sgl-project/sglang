@@ -20,12 +20,14 @@ from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import ForwardMetadata
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.platforms.npu import NPUSRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.test.ascend.ngram_utils import make_ngram_backend
 
 
 class TestNpuNgramMetadata(unittest.TestCase):
+    @patch("sglang.srt.arg_groups.speculative_hook.current_platform", NPUSRTPlatform())
     def test_resolved_npu_configuration(self):
         model_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         mha_path = model_dir / "mha"
