@@ -749,16 +749,21 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             )
             del gateup_output
         else:
-            if (
+            half_n = N // 2
+            can_fuse_cuda = (
                 _is_cuda
                 and not _is_hip
                 and not _is_musa
                 and all_tokens > 0
+                and self.config.gemm1_alpha is None
                 and gateup_output.dtype in (torch.bfloat16, torch.float16)
+            )
+            if (
+                can_fuse_cuda
                 and self.swiglu_limit is None
                 and scale_block_size == 128
                 and (
-                    deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or N // 2 > scale_block_size
+                    deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or half_n > scale_block_size
                 )
             ):
                 down_input_fp8, down_input_scale = per_token_group_quant(
@@ -770,6 +775,54 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     silu_and_mul_mode="dense",
                 )
                 del gateup_output
+            elif (
+                can_fuse_cuda
+                and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and gateup_output.dtype == torch.bfloat16
+                and scale_block_size in (32, 128)
+                and half_n <= 8192
+                and half_n % 256 == 0
+                and (half_n // scale_block_size) % 4 == 0
+            ):
+                down_input_fp8 = torch.empty(
+                    (all_tokens, half_n),
+                    device=gateup_output.device,
+                    dtype=torch.float8_e4m3fn,
+                )
+                down_input_scale = create_per_token_group_quant_fp8_output_scale(
+                    x_shape=(all_tokens, half_n),
+                    device=gateup_output.device,
+                    group_size=scale_block_size,
+                    column_major_scales=True,
+                    scale_tma_aligned=True,
+                    scale_ue8m0=True,
+                )
+                silu_and_mul_contig_post_quant(
+                    input=gateup_output,
+                    output=down_input_fp8,
+                    output_scale=down_input_scale,
+                    quant_group_size=scale_block_size,
+                    scale_ue8m0=True,
+                    transposed=True,
+                    swiglu_limit=self.swiglu_limit,
+                    round_to_bf16=True,
+                )
+                del gateup_output
+            elif (
+                can_fuse_cuda
+                and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and self.swiglu_limit is None
+                and scale_block_size == 32
+                and half_n % scale_block_size == 0
+            ):
+                down_input_fp8, down_input_scale = per_token_group_quant(
+                    gateup_output.view(-1, N),
+                    group_size=scale_block_size,
+                    scale_ue8m0=True,
+                    fuse_silu_and_mul=True,
+                    column_major_scales=True,
+                )
+                del gateup_output
             else:
                 from sglang.kernels.ops.quantization.fp8_kernel import (
                     sglang_per_token_group_quant_fp8,
@@ -777,13 +830,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
 
                 if not _is_musa:
                     down_input = torch.empty(
-                        (all_tokens, N // 2),
+                        (all_tokens, half_n),
                         device=gateup_output.device,
                         dtype=torch.bfloat16,
                     )
                     if self.swiglu_limit is not None:
-                        # Fuse the SwiGLU limit with the activation. The quantizing
-                        # sibling only supports a group size of 128.
                         silu_and_mul_clamp(
                             gateup_output.view(-1, N), down_input, self.swiglu_limit
                         )
