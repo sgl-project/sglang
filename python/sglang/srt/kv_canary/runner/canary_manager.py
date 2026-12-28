@@ -27,6 +27,7 @@ from sglang.srt.kv_canary.endpoint import (
     CanaryEndpoint,
     build_endpoints_from_group,
 )
+from sglang.srt.kv_canary.gate import refuse_unsupported_at_serving
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.perturb.manager import PerturbManager
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import stage_history
@@ -87,11 +88,13 @@ class CanaryManager:
         self._outer_step_counter: int = 0
         self._candidate_width = 0
         self._failed: bool = False
+        self._init_finished: bool = False
         self._last_launch_read_shared_tables_after_forward: bool = False
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
 
         self._bands: tuple[CanaryBand, ...] = tuple(bands)
+        self._launch_capacities = launch_capacities
         # Sampling and the forward must use the same full band's physical rows.
         self._canary_info_band: int | None = None
         if config.enable_info and not is_eagle_draft_decode:
@@ -529,6 +532,52 @@ class CanaryManager:
             ),
         )
 
+    def decode_graph_capture_refusal(self, *, max_bs: int, width: int) -> Optional[str]:
+        """Check the largest aligned bucket against the installed workspace."""
+        req_cap = self._launch_capacities.per_forward_write_req_capacity
+        if max_bs > req_cap:
+            return (
+                f"kv-canary: decode CUDA graph batch size {max_bs} exceeds "
+                f"per-forward request capacity {req_cap}"
+            )
+        entry_cap = self._launch_capacities.per_forward_write_entry_capacity
+        if max_bs * width > entry_cap:
+            return (
+                f"kv-canary: decode CUDA graph needs {max_bs * width} tokens "
+                f"({max_bs} * {width}), exceeding per-forward entry capacity {entry_cap}"
+            )
+        return None
+
+    @contextlib.contextmanager
+    def suspend_checks_for_graph_capture(self) -> Iterator[None]:
+        """Suspend phase and chain-position asserts around late CUDA graph
+        capture after a weight reload.
+
+        Drains pending delayed status before teardown/capture, keeps assertion
+        ops and device-flag addresses stable inside the captured graph without
+        host readback, and restores both checks on exit only if startup
+        initialization had already completed.
+        """
+        was_init_finished = self._init_finished
+        if was_init_finished:
+            self.drain()
+        for single_forward_manager in self._single_forward_managers:
+            single_forward_manager.phase_checker.disable_assert()
+        self._device_state.enable_chain_position_assert.fill_(0)
+        try:
+            yield
+        finally:
+            for single_forward_manager in self._single_forward_managers:
+                single_forward_manager.abort_forward()
+                if was_init_finished:
+                    single_forward_manager.phase_checker.enable_assert()
+                else:
+                    single_forward_manager.phase_checker.reset_to_idle()
+            self._active_single_forward_manager_index = None
+            self._model_forward_bracket_depth = 0
+            if was_init_finished:
+                self._device_state.enable_chain_position_assert.fill_(1)
+
     @property
     def violation_log(self) -> ViolationLog:
         return self._device_state.violation_log
@@ -537,8 +586,12 @@ class CanaryManager:
         for single_forward_manager in self._single_forward_managers:
             single_forward_manager.phase_checker.enable_assert()
         self._device_state.enable_chain_position_assert.fill_(1)
+        self._init_finished = True
 
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
+        refuse_unsupported_at_serving(
+            tree_cache=radix_cache, sweep_interval=self.config.sweep_interval
+        )
         self._sweep_orchestrator.attach_radix_cache(radix_cache)
         self._perturb_manager.attach_radix_cache(radix_cache)
 

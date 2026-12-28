@@ -17,6 +17,13 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 
+HOST_POOL_INCOMPATIBILITY = (
+    "--disaggregation-decode-retraction-backup host_pool does not preserve KV canary labels. "
+    "Use --disaggregation-decode-retraction-backup cpu_tensor and disable "
+    "host receive (--disaggregation-decode-host-receive-threshold 1), "
+    "or disable --kv-canary."
+)
+
 
 class CanaryMode(str, Enum):
     NONE = "none"

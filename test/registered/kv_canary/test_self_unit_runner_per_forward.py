@@ -1037,6 +1037,142 @@ class TestNestedModelForwardBracketing(CustomTestCase):
         self.assertEqual(int(counters[CanaryLaunchTag.HEAD_FULL.value].item()), 4)
         self.assertEqual(int(counters[CanaryLaunchTag.TAIL_FULL.value].item()), 4)
 
+    def test_late_cuda_graph_recapture_after_init_finished_preserves_checks(self):
+        """After mark_init_finished(), suspend_checks_for_graph_capture()
+        must allow warmup + real CUDA graph capture entering from IDLE without
+        tripping SimplePhaseChecker or chain-position asserts, keep device flag
+        addresses stable inside the captured graph, and restore both checks for
+        subsequent replay."""
+        from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
+        from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+        from sglang.test.kv_canary.runner_test_base import make_perturb_config
+
+        device = torch.device("cuda")
+        band = make_band(device=device, num_slots=16)
+        pool = make_req_to_token_pool(device=device, max_reqs=4, max_seq_len=8)
+        pool.req_to_token[1, :4] = torch.tensor(
+            [2, 3, 4, 5], dtype=torch.int32, device=device
+        )
+
+        class _TableBackend:
+            def physical_rows(self, batch, *, sub_pool="full"):
+                ids = pool.req_to_token.index_select(0, batch.req_pool_indices.long())
+                return PhysicalRows.table(ids, 1)
+
+        manager = CanaryManager(
+            backend_provider=lambda: _TableBackend(),
+            config=make_config(mode=CanaryMode.LOG, enable_verify_token_assert=False),
+            perturb_config=make_perturb_config(),
+            bands=(band,),
+            device=device,
+            req_to_token_pool=pool,
+            launch_capacities=CanaryLaunchCapacities(
+                per_forward_verify_capacity=32,
+                per_forward_write_req_capacity=4,
+                per_forward_write_entry_capacity=16,
+            ),
+        )
+        manager.mark_init_finished()
+
+        sfm = manager._single_forward_managers[0]
+        phase_flag_ptr = sfm.phase_checker._enable_assert_device.data_ptr()
+        chain_flag_ptr = manager._device_state.enable_chain_position_assert.data_ptr()
+        self.assertEqual(int(sfm.phase_checker._enable_assert_device.item()), 1)
+        self.assertEqual(
+            int(manager._device_state.enable_chain_position_assert.item()), 1
+        )
+
+        # Seed a valid prefix (slots 2, 3, 4) before late decode capture.
+        fb_prefill = make_forward_batch(
+            device,
+            bs=1,
+            is_extend=True,
+            req_pool_indices=torch.tensor([1], dtype=torch.int64, device=device),
+            seq_lens_list=(3,),
+            extend_prefix_lens=torch.zeros(1, dtype=torch.int64, device=device),
+            extend_seq_lens=torch.tensor([3], dtype=torch.int64, device=device),
+            global_num_token_non_padded_cpu=3,
+            input_ids=torch.tensor([11, 22, 33], dtype=torch.int64, device=device),
+            positions=torch.tensor([0, 1, 2], dtype=torch.int64, device=device),
+            out_cache_loc=torch.tensor([2, 3, 4], dtype=torch.int64, device=device),
+        )
+        bind_iteration(fb_prefill, pool.req_to_token)
+        _drive_one_cycle(manager, fb_prefill)
+
+        # Warmup and capture enter directly from IDLE and append at slot 5.
+        fb_cap = make_forward_batch(
+            device,
+            bs=1,
+            is_extend=False,
+            req_pool_indices=torch.tensor([1], dtype=torch.int64, device=device),
+            seq_lens_list=(4,),
+            input_ids=torch.tensor([44], dtype=torch.int64, device=device),
+            positions=torch.tensor([3], dtype=torch.int64, device=device),
+            out_cache_loc=torch.tensor([5], dtype=torch.int64, device=device),
+        )
+        bind_iteration(fb_cap, pool.req_to_token)
+
+        graph = torch.cuda.CUDAGraph()
+        capture_stream = torch.cuda.Stream(device=device)
+        with manager.suspend_checks_for_graph_capture():
+            self.assertEqual(int(sfm.phase_checker._enable_assert_device.item()), 0)
+            self.assertEqual(
+                int(manager._device_state.enable_chain_position_assert.item()), 0
+            )
+            # Warmup directly from IDLE (no pre_ops_outside_graph).
+            with manager.with_active_single_forward_manager(0):
+                manager.snapshot(fb_cap)
+                pre = manager.pre_ops_maybe_inside_graph(fb_cap)
+                manager.post_ops_maybe_inside_graph(fb_cap, pre)
+            torch.cuda.synchronize(device)
+
+            # Capture real CUDA graph on a non-default stream.
+            capture_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(capture_stream):
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    with manager.with_active_single_forward_manager(0):
+                        manager.snapshot(fb_cap)
+                        pre = manager.pre_ops_maybe_inside_graph(fb_cap)
+                        manager.post_ops_maybe_inside_graph(fb_cap, pre)
+            torch.cuda.current_stream(device).wait_stream(capture_stream)
+            torch.cuda.synchronize(device)
+
+        # Both checks restored, stable device addresses, phase back at IDLE (0).
+        self.assertEqual(
+            sfm.phase_checker._enable_assert_device.data_ptr(), phase_flag_ptr
+        )
+        self.assertEqual(
+            manager._device_state.enable_chain_position_assert.data_ptr(),
+            chain_flag_ptr,
+        )
+        self.assertEqual(int(sfm.phase_checker._enable_assert_device.item()), 1)
+        self.assertEqual(
+            int(manager._device_state.enable_chain_position_assert.item()), 1
+        )
+        self.assertEqual(int(sfm.phase_checker._phase.item()), 0)
+
+        # Replay captured graph inside with_ops_outside_graph with BOTH checks active.
+        before_head = int(
+            manager._device_state.kernel_run_counters[
+                CanaryLaunchTag.HEAD_FULL.value
+            ].item()
+        )
+        with manager.with_ops_outside_graph(
+            single_forward_indices=[0], maybe_inaccurate_forward_batch=fb_cap
+        ):
+            graph.replay()
+        torch.cuda.synchronize(device)
+        after_head = int(
+            manager._device_state.kernel_run_counters[
+                CanaryLaunchTag.HEAD_FULL.value
+            ].item()
+        )
+        self.assertEqual(after_head, before_head + 2)
+        self.assertEqual(
+            int(manager._device_state.violation_log.violation_write_index.item()), 0
+        )
+        self.assertEqual(int(sfm.phase_checker._phase.item()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
