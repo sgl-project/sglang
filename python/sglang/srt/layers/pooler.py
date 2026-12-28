@@ -253,6 +253,16 @@ def _disable_normalize_embedding() -> bool:
     return get_model().disable_normalize_embedding
 
 
+def _normalize_embeddings(embeddings: torch.Tensor) -> torch.Tensor:
+    # Half-precision L2 reductions lose unit length, and fp16's default
+    # normalize eps (1e-12) underflows to zero. Accumulate in float32.
+    if embeddings.dtype in (torch.bfloat16, torch.float16):
+        return nn.functional.normalize(embeddings.float(), p=2, dim=-1).to(
+            embeddings.dtype
+        )
+    return nn.functional.normalize(embeddings, p=2, dim=-1)
+
+
 class Pooler(nn.Module):
     """A layer that pools specific information from hidden states.
     This layer does the following:
@@ -288,12 +298,9 @@ class Pooler(nn.Module):
 
         if self.normalize:
             if isinstance(pooled_data, list):
-                pooled_data = [
-                    nn.functional.normalize(tensor, p=2, dim=-1)
-                    for tensor in pooled_data
-                ]
+                pooled_data = [_normalize_embeddings(tensor) for tensor in pooled_data]
             else:
-                pooled_data = nn.functional.normalize(pooled_data, p=2, dim=-1)
+                pooled_data = _normalize_embeddings(pooled_data)
 
         return EmbeddingPoolerOutput(embeddings=pooled_data)
 
