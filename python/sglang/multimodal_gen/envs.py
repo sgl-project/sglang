@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DEBUG_COSMOS3_MULTIVIEW_SP_CHECK: bool
     SGLANG_DIFFUSION_COSMOS3_LIDAR_USE_NATTEN: bool
     SGLANG_DIFFUSION_WAN_ANIMATE_2_FP8_REFERENCE_KV: bool
+    SGLANG_DIFFUSION_LINGBOT_VLA_SM90_FAST_PATH: bool
     SGLANG_DIFFUSION_TORCH_PROFILER_DIR: str | None
     SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING: bool
     SGLANG_DIFFUSION_CACHE_ROOT: str
@@ -263,6 +264,7 @@ _register_bool("SGLANG_DIFFUSION_COSMOS3_LIDAR_USE_NATTEN")
 # Store the Wan-Animate-2 reference-video K/V cache in FP8 e4m3 with per-(token, head)
 # scales, dequantized one block at a time into the attention buffer.
 _register_bool("SGLANG_DIFFUSION_WAN_ANIMATE_2_FP8_REFERENCE_KV")
+_register_bool("SGLANG_DIFFUSION_LINGBOT_VLA_SM90_FAST_PATH")
 # Breakable CUDA graph limits per runner; 0 lifts the limit. Past the entry
 # limit the oldest captured graph is evicted.
 _register_number("SGLANG_DIFFUSION_BCG_MAX_ENTRIES", int, 32)
