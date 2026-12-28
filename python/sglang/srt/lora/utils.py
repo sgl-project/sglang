@@ -213,19 +213,39 @@ def get_default_hidden_dim(
     layer-dependent modules there, and delegate the rest back to this helper
     rather than re-deriving every branch.
     """
-    head_dim = getattr(
-        config, "head_dim", config.hidden_size // config.num_attention_heads
+    head_dim = getattr(config, "head_dim", None)
+    if head_dim is None:
+        head_dim = config.hidden_size // config.num_attention_heads
+    # Plain MHA configs (OPT) omit num_key_value_heads or set it to None.
+    num_kv_heads = (
+        getattr(config, "num_key_value_heads", None) or config.num_attention_heads
     )
     if module_name == "qkv_proj":
         return config.hidden_size, head_dim * (
-            config.num_attention_heads + config.num_key_value_heads * 2
+            config.num_attention_heads + num_kv_heads * 2
         )
+    elif module_name == "q_proj":
+        return config.hidden_size, head_dim * config.num_attention_heads
+    elif module_name in ("k_proj", "v_proj"):
+        return config.hidden_size, head_dim * num_kv_heads
+    elif module_name == "kv_proj":
+        return config.hidden_size, 2 * head_dim * num_kv_heads
     elif module_name == "o_proj":
         o_head_dim = getattr(config, "v_head_dim", None) or head_dim
         return (
             o_head_dim * config.num_attention_heads,
             config.hidden_size,
         )
+    elif module_name == "fc1":
+        intermediate_size = getattr(config, "intermediate_size", None) or getattr(
+            config, "ffn_dim", None
+        )
+        return config.hidden_size, intermediate_size
+    elif module_name == "fc2":
+        intermediate_size = getattr(config, "intermediate_size", None) or getattr(
+            config, "ffn_dim", None
+        )
+        return intermediate_size, config.hidden_size
     elif module_name == "self_attn.gate_proj":
         return config.hidden_size, config.num_attention_heads * head_dim
     elif module_name == "gate_up_proj":
