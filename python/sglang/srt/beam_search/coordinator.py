@@ -95,6 +95,7 @@ def _rows_topk_logprobs(
     num_candidates: int,
     *,
     use_row_logsumexp_kernel: bool = False,
+    use_gr_logsumexp: bool = False,
 ):
     """Rank GR candidates in FP32 with PyTorch's reduction order. The fast
     vocabulary path for ordinary beams selects in the original logits dtype."""
@@ -113,7 +114,12 @@ def _rows_topk_logprobs(
             x = piece.float()
             # lse instead of a full [rows, vocab] log_softmax; topk order on raw
             # logits is identical under the monotone shift.
-            lse = torch.logsumexp(x, dim=-1, keepdim=True)
+            if use_gr_logsumexp and x.is_cuda:
+                from sglang.kernels.ops.sampling.beam_selection import beam_logsumexp
+
+                lse = beam_logsumexp(x)
+            else:
+                lse = torch.logsumexp(x, dim=-1, keepdim=True)
             v, t = torch.topk(x, num_candidates, dim=-1)
             vals.append(v - lse)
         toks.append(t)
@@ -709,6 +715,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 group.num_candidates,
                 use_row_logsumexp_kernel=self._use_fast_vocab_selection
                 and not group.gr_enabled,
+                use_gr_logsumexp=group.gr_enabled,
             )
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.

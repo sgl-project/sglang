@@ -175,6 +175,36 @@ def _run_request_steps(coordinator, reqs, with_trie=True):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class TestBeamLaunchHalf(CustomTestCase):
+    def test_full_vocab_lse_preserves_scores_under_graph_replay(self):
+        from sglang.kernels.ops.sampling.beam_selection import beam_logsumexp
+
+        logits = torch.zeros((8, 151936 + 17), device="cuda")[:, :151936]
+        for _ in range(3):
+            beam_logsumexp(logits[:1])
+            beam_logsumexp(logits[1:])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            leader_lse = beam_logsumexp(logits[:1])
+            tail_lse = beam_logsumexp(logits[1:])
+        for seed in (42, 43, 44):
+            generator = torch.Generator(device="cuda").manual_seed(seed)
+            logits.zero_()
+            logits[:, :8] = (
+                torch.randn((8, 8), device="cuda", generator=generator) * 1e-6 + 1
+            )
+            graph.replay()
+            actual = torch.cat((leader_lse, tail_lse))
+            expected = torch.cat(
+                [
+                    torch.logsumexp(piece, -1, keepdim=True)
+                    for piece in (logits[:1], logits[1:])
+                ]
+            )
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            actual_order = (logits[:, :8] - actual).flatten().topk(8).indices
+            expected_order = (logits[:, :8] - expected).flatten().topk(8).indices
+            self.assertTrue(torch.equal(actual_order, expected_order))
+
     def test_beam_launch_half_never_syncs_the_host(self):
         """Capture, selection, spawn, KV remap and relay issue no host sync."""
         _run_request_steps(*_setup())

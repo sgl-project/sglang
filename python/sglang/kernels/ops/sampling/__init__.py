@@ -190,6 +190,12 @@ register_op(
     "sampling.radix_topk", KernelBackend.FLASHINFER, spec.CUDA_ONLY, module="topk"
 )
 register_op(
+    "sampling.beam_logsumexp",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="beam_selection",
+)
+register_op(
     "sampling.snapshot_selection",
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
