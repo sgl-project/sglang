@@ -206,6 +206,28 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         self.assertIsNone(req.disagg_send_prefetch)
         sender.drop_prefetched_send_indices.assert_called_once_with()
 
+        # A staged send in two segments: each takes its own pages of the one copy.
+        scheduler.enable_staging = True
+        req.start_send_idx = req.disagg_decode_prefix_len = 0
+        sender.send.reset_mock()
+        with (
+            patch(
+                "sglang.srt.disaggregation.prefill.get_memory",
+                return_value=SimpleNamespace(enable_unified_memory=False),
+            ),
+            patch(
+                "sglang.srt.disaggregation.prefill.get_schedule",
+                return_value=SimpleNamespace(chunked_prefill_size=2 * page_size),
+            ),
+        ):
+            _prefetch_last_send_indices(scheduler, [req], rows_final=True)
+            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        segments = sender.send.call_args_list
+        self.assertEqual([call.args[0].tolist() for call in segments], [[2, 3], [4]])
+        self.assertTrue(
+            all(call.kwargs["indices_event"] is events[-1] for call in segments)
+        )
+
 
 class TestTryDcpPack(CustomTestCase):
     def test_try_pack_uses_requested_region_and_dense_indices(self):
