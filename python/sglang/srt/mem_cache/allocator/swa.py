@@ -236,10 +236,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """Free room for a decode-node preallocation; None means it is ready.
 
         Returns a description of the shortfall when it cannot be met, for the
-        caller to attach to whichever request it was admitting. Separate
-        buffers make the sliding-window side the only one that needs
-        reclaiming here, since the full side is priced by the caller's budget
-        and state slots (in a pool of their own) by the caller's state check.
+        caller to attach to whichever request it was admitting. Reclaims the
+        sliding-window side, then the full side, whose evictable pages a decode
+        radix cache also credits to the caller's budget. State slots live in a
+        pool of their own, priced by the caller's state check.
         """
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
@@ -256,7 +256,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return (
                 f"SWA eviction insufficient: needed={swa_tokens}, available={available}"
             )
-        return None
+        return super().reclaim_for_prealloc(tree_cache, demand)
 
     def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
         return (
@@ -299,6 +299,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     @property
     def size_full(self):
         return self._size_full
+
+    @property
+    def sub_allocators(self) -> tuple:
+        return (self.full_attn_allocator, self.swa_attn_allocator)
 
     def debug_print(self) -> str:
         msg = ""
@@ -776,7 +780,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.swa_free_group = []
         self.swa_page_ids_group = []
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return self._kvcache.get_cpu_copy(
             indices,
             mamba_indices=mamba_indices,

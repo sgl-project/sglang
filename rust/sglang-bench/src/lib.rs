@@ -1,5 +1,5 @@
 //! The serving benchmark client, ported from
-//! `python/sglang/benchmark/serving.py`.
+//! `python/sglang/benchmark/server_traffic.py`.
 //!
 //! Why a port: the Python client drives every request and parses every
 //! response stream on one asyncio thread. Past a few thousand concurrent
