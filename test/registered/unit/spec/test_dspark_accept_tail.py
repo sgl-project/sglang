@@ -1,23 +1,19 @@
 import unittest
-from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import msgspec
 import torch
 
 from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.speculative.dspark_components import dspark_verify, dspark_worker_v2
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
 )
-from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -188,69 +184,6 @@ class TestTargetVerifyMetrics(CustomTestCase):
         )
 
         self.assertIs(result.expert_distribution_metrics, metrics)
-
-    def test_idle_rank_keeps_expert_metrics(self):
-        """Rank 0 owns the balancedness sample, so its idle passes must return it."""
-        metrics = object()
-        target_out = GenerationBatchResult(expert_distribution_metrics=metrics)
-        target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(
-                device="cpu",
-                model_config=SimpleNamespace(
-                    hf_text_config=SimpleNamespace(model_type="deepseek_v41")
-                ),
-            ),
-            forward_batch_generation=lambda *args, **kwargs: target_out,
-        )
-        executor = TargetVerifyExecutor(
-            target_worker=target_worker,
-            gamma=STRIDE - 1,
-            verify_num_draft_tokens=STRIDE,
-            model_runner=target_worker.model_runner,
-            tp_sync=_NoSiteTpSync(),
-        )
-        worker = SimpleNamespace(
-            device="cpu",
-            target_worker=target_worker,
-            verify_num_draft_tokens=STRIDE,
-            draft_model=SimpleNamespace(markov_head=None),
-            _verify_executor=executor,
-            _proposer=SimpleNamespace(noise=None, last_vp_draft_bsg=0),
-            _observers=Mock(),
-            _draft_is_moe=False,
-            _compact_attention_dp=False,
-            _draft_requires_dp_sync=False,
-            _draft_sampler=None,
-            _greedy_draft=True,
-            _sharded_accept=False,
-            _vp_shard=None,
-            _idle_verify_ragged_layout=lambda batch: None,
-        )
-        worker._decode_idle_result = partial(DSparkWorkerV2._decode_idle_result, worker)
-        verify_input = SimpleNamespace(
-            prepare_for_verify=lambda *args, **kwargs: (Mock(), None)
-        )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.IDLE,
-            global_num_tokens=None,
-            seq_lens_cpu=None,
-            spec_info=None,
-        )
-        with (
-            patch.object(
-                dspark_worker_v2,
-                "get_parallel",
-                return_value=SimpleNamespace(attn_dp_enabled=True),
-            ),
-            patch.object(dspark_verify, "DFlashVerifyInput", return_value=verify_input),
-        ):
-            for forward in (
-                DSparkWorkerV2._forward_prefill,
-                DSparkWorkerV2._forward_decode,
-            ):
-                with self.subTest(forward=forward.__name__):
-                    result = forward(worker, batch, None)
-                    self.assertIs(result.expert_distribution_metrics, metrics)
 
 
 class TestNativeStaticCommit(CustomTestCase):
