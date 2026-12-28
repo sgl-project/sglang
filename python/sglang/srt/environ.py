@@ -2669,6 +2669,19 @@ class Envs:
     # With it, a single request takes the B = 1 kernel: one CTA per SM, tiles
     # from a device counter (bit-identical).
     SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES = EnvBool(False)
+    # Under the indexer, the q chain does not wait for the alt-stream kv_a
+    # norm; the k_nope consumers wait for it (bit-exact).
+    SGLANG_OPT_DSA_DEFER_KV_NORM_JOIN = EnvBool(False)
+    # Captured k-pool verify (STREAM_SCHED), SM100 / SM103: wq_b, the head gate
+    # and the fused q path of the GLM-5 indexer in one launch (fp32 sums in a
+    # fixed order, the query within 1 bf16 ulp).
+    SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ = EnvBool(False)
+    # With it and PRELAUNCH, the launch takes the raw q_a and applies
+    # q_a_layernorm itself; the q norm for q_b moves to alt_stream.
+    SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_NORM = EnvBool(False)
+    # With PRELAUNCH, the indexer wk and the k-pool compress gate run as one
+    # GEMM on [wk; gate].
+    SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM = EnvBool(False)
 
     # ===================================================================
     # Muse Spark

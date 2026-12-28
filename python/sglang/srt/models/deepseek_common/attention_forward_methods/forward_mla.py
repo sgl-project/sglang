@@ -80,6 +80,7 @@ _DSA_INDEXER_PRELAUNCH = (
     envs.SGLANG_OPT_DSA_INDEXER_STREAM_SCHED.get()
     and envs.SGLANG_OPT_DSA_INDEXER_PRELAUNCH.get()
 )
+_DSA_DEFER_KV_NORM_JOIN = envs.SGLANG_OPT_DSA_DEFER_KV_NORM_JOIN.get()
 
 
 @functools.cache
@@ -482,13 +483,17 @@ class DeepseekMLAForwardMixin:
         k_nope: torch.Tensor,
         forward_batch: ForwardBatch,
         fork: torch.cuda.Event,
+        kv_norm_done: Optional[torch.cuda.Event] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """The no-RoPE absorb-under-indexer chain with the q chain and the KV
-        write on two streams forked at ``fork`` (the q / kv norms), joined into
-        the current stream. Same kernels and inputs as the alt_stream path."""
+        write on two streams forked at ``fork`` (the q / kv norms, or the q norm
+        and ``kv_norm_done``), joined into the current stream. Same kernels and
+        inputs as the alt_stream path."""
         absorb_stream, kv_stream = _decode_absorb_split_streams()
         absorb_stream.wait_event(fork)
         kv_stream.wait_event(fork)
+        if kv_norm_done is not None:
+            kv_stream.wait_event(kv_norm_done)
         with torch.cuda.stream(kv_stream):
             get_token_to_kv_pool().set_mla_kv_buffer(
                 self.attn_mqa,
@@ -775,6 +780,8 @@ class DeepseekMLAForwardMixin:
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
             # overlap qk norm
+            kv_norm_done = None
+            q_norm_done = None
             if _can_fuse_mla_qka_rmsnorm(self, q, k_nope):
                 from sglang.kernels.ops.attention.mla_fused_prep import (
                     fused_mla_qka_rmsnorm,
@@ -791,10 +798,34 @@ class DeepseekMLAForwardMixin:
             elif self.alt_stream is not None and get_is_capture_mode():
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
-                q = self.q_a_layernorm(q)
+                if (
+                    prelaunched_indexer is not None
+                    and prelaunched_indexer.fused_q_proj_takes_raw_q_a(hidden_states, q)
+                ):
+                    # The indexer norms the raw q_a in its fused q projection;
+                    # the q norm for q_b runs on alt_stream.
+                    q_a = q
+                    with torch.cuda.stream(self.alt_stream):
+                        q = self.q_a_layernorm(q_a)
+                        q_norm_done = torch.cuda.Event()
+                        q_norm_done.record(self.alt_stream)
+                    prelaunched_indexer.stash_raw_q_a(
+                        q_a,
+                        self.q_a_layernorm.weight,
+                        self.q_a_layernorm.variance_epsilon,
+                        q_norm_done,
+                    )
+                else:
+                    q = self.q_a_layernorm(q)
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = self.kv_a_layernorm(k_nope)
-                current_stream.wait_stream(self.alt_stream)
+                if _DSA_DEFER_KV_NORM_JOIN or q_norm_done is not None:
+                    # The q chain does not need k_nope: its consumers below run
+                    # on alt_stream (after the norm) or wait for kv_norm_done.
+                    kv_norm_done = torch.cuda.Event()
+                    kv_norm_done.record(self.alt_stream)
+                else:
+                    current_stream.wait_stream(self.alt_stream)
             else:
                 q = self.q_a_layernorm(q)
                 k_nope = self.kv_a_layernorm(k_nope)
@@ -851,7 +882,12 @@ class DeepseekMLAForwardMixin:
                     # the indexer's alt_stream work nor for each other.
                     k_nope = k_nope.unsqueeze(1)
                     q_nope, q_pe, k_pe, q_nope_out_alt = self._absorb_on_split_streams(
-                        q, latent_cache, k_nope, forward_batch, absorb_fork
+                        q,
+                        latent_cache,
+                        k_nope,
+                        forward_batch,
+                        absorb_fork,
+                        kv_norm_done,
                     )
                 elif self.dsa_decode_absorb_under_indexer:
                     # Captured after the indexer: replay follows the first-captured
@@ -881,6 +917,9 @@ class DeepseekMLAForwardMixin:
                         q = self.q_b_proj_forward(q)
                 current_stream.wait_stream(self.alt_stream)
             else:
+                for norm_done in (kv_norm_done, q_norm_done):
+                    if norm_done is not None:
+                        torch.cuda.current_stream().wait_event(norm_done)
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
                     # full-head Q from the gathered weight (skips Q all-gather)

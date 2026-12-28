@@ -40,6 +40,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
     is_npu,
+    is_sm100_supported,
 )
 
 if is_cuda():
@@ -85,10 +86,21 @@ class _PrelaunchedXProjections(NamedTuple):
     """The x-only indexer ops forked from the layer input before fused_a."""
 
     x: torch.Tensor
-    head_weights: torch.Tensor
-    head_gate_done: torch.cuda.Event
+    # None when the fused q projection computes the head gate itself.
+    head_weights: Optional[torch.Tensor]
+    head_gate_done: Optional[torch.cuda.Event]
     gate_score: torch.Tensor
     key: torch.Tensor
+
+
+class _RawQA(NamedTuple):
+    """The attention's q_a before q_a_layernorm, for the fused q projection, and
+    the event of the norm (run on alt_stream) that the other q_a readers wait on."""
+
+    q_a: torch.Tensor
+    norm_weight: torch.Tensor
+    norm_eps: float
+    normed: torch.cuda.Event
 
 
 class _VerifyRowsLogitsLayout(NamedTuple):
@@ -324,6 +336,30 @@ class IndexerKPool(MultiPlatformOp):
         )
         if self.verify_logits_one_pass:
             self._prepare_verify_logits_one_pass()
+        self.fused_q_proj = (
+            self.head_gate_stream is not None
+            and envs.SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ.get()
+            and is_sm100_supported()
+        )
+        self.fused_q_proj_norm = (
+            self.fused_q_proj
+            and self.key_stream is not None
+            and envs.SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_NORM.get()
+        )
+        if self.fused_q_proj:
+            from sglang.kernels.ops.attention.dsa.indexer_q_proj import (
+                prewarm_indexer_q_proj,
+            )
+
+            prewarm_indexer_q_proj()
+        self._raw_q_a: Optional[_RawQA] = None
+        # [wk; compress gate] for one GEMM on the prelaunched key stream, built
+        # by fuse_x_projections().
+        self.fused_k_gate_gemm = (
+            self.key_stream is not None
+            and envs.SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM.get()
+        )
+        self.key_gate_weight: Optional[torch.Tensor] = None
 
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
@@ -441,6 +477,7 @@ class IndexerKPool(MultiPlatformOp):
         refreshed in place: captured CUDA graphs keep reading its address, so they
         cannot fall back to the unfused path, and a reload that the bf16 stack cannot
         hold exactly is rejected."""
+        self._fuse_key_gate_projection()
         if not is_gfx95_supported():
             return
         wk = getattr(self.wk, "weight", None)
@@ -467,6 +504,93 @@ class IndexerKPool(MultiPlatformOp):
                 "bf16-representable weights_proj values."
             )
         torch.cat(parts, out=self.x_proj_weight)
+
+    def _fuse_key_gate_projection(self) -> None:
+        """Stack wk and the compress gate into key_gate_weight (refreshed in place
+        on reload, as x_proj_weight) for SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM."""
+        if not self.fused_k_gate_gemm:
+            return
+        wk = getattr(self.wk, "weight", None)
+        gate = self.index_kpool_compress_gate
+        if (
+            wk is None
+            or wk.dtype != torch.bfloat16
+            or gate.dtype != torch.bfloat16
+            or wk.shape != gate.shape
+        ):
+            return
+        if self.key_gate_weight is None:
+            self.key_gate_weight = torch.cat([wk.data, gate.data]).contiguous()
+        else:
+            torch.cat([wk.data, gate.data], out=self.key_gate_weight)
+
+    def _use_fused_k_gate_gemm(self, x: torch.Tensor) -> bool:
+        return (
+            self.key_gate_weight is not None
+            and not getattr(self.wk, "set_lora", False)
+            and x.dim() == 2
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+        )
+
+    def _project_key_and_gate(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """(k_norm(wk(x)), compress gate score) from one GEMM on [wk; gate]."""
+        from sglang.srt.layers.quantization.unquant import _bf16_low_m_autotune
+
+        y = _bf16_low_m_autotune(x, self.key_gate_weight, None)
+        if y is None:
+            y = F.linear(x, self.key_gate_weight)
+        return self.k_norm(y[:, : self.head_dim]), y[:, self.head_dim :]
+
+    def _fused_q_proj_usable(self, x: torch.Tensor, q_a: torch.Tensor) -> bool:
+        from sglang.kernels.ops.attention.dsa.indexer_q_proj import (
+            indexer_q_proj_supported,
+        )
+
+        return (
+            self.fused_q_proj
+            and not getattr(self.wq_b, "set_lora", False)
+            and not getattr(self.weights_proj, "set_lora", False)
+            and indexer_q_proj_supported(
+                q_a, x, self.wq_b.weight, self.weights_proj.weight
+            )
+        )
+
+    def fused_q_proj_takes_raw_q_a(self, x: torch.Tensor, q_a: torch.Tensor) -> bool:
+        """Whether the scheduled verify indexer can norm this raw q_a itself
+        (SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_NORM); then the caller norms q_a on
+        alt_stream and passes it with stash_raw_q_a()."""
+        return self.fused_q_proj_norm and self._fused_q_proj_usable(x, q_a)
+
+    def stash_raw_q_a(
+        self,
+        q_a: torch.Tensor,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        normed: torch.cuda.Event,
+    ) -> None:
+        """For the next indexer call: its q_lora is normed on alt_stream (``normed``)."""
+        self._raw_q_a = _RawQA(q_a, norm_weight, float(norm_eps), normed)
+
+    def _fused_q_proj(
+        self, x: torch.Tensor, q_a: torch.Tensor, raw: Optional[_RawQA] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """wq_b, the head gate and _fused_qpath in one launch; with ``raw``, from
+        the raw q_a and its q_a_layernorm."""
+        from sglang.kernels.ops.attention.dsa.indexer_q_proj import indexer_q_proj
+
+        return indexer_q_proj(
+            q_a,
+            x,
+            self.wq_b.weight,
+            self.weights_proj.weight,
+            self.softmax_scale,
+            self.scale_fmt,
+            q_norm_weight=raw.norm_weight if raw is not None else None,
+            q_norm_eps=raw.norm_eps if raw is not None else 1e-5,
+        )
 
     def _use_fused_x_proj(self) -> bool:
         """The stack holds base weights only, built before LoRA wraps any module: an
@@ -2163,6 +2287,7 @@ class IndexerKPool(MultiPlatformOp):
         metadata: BaseIndexerMetadata,
         enable_dual_stream: bool,
         return_indices: bool = True,
+        raw_q_a: Optional[_RawQA] = None,
     ) -> Optional[torch.Tensor]:
         assert is_cuda() or is_hip(), "DSA kpool target_verify needs CUDA or ROCm"
         plan = metadata.attn_metadata.kpool_write_plan
@@ -2185,7 +2310,10 @@ class IndexerKPool(MultiPlatformOp):
                 layer_id=layer_id,
                 metadata=metadata,
                 plan=plan,
+                raw_q_a=raw_q_a,
             )
+        if raw_q_a is not None:
+            torch.cuda.current_stream().wait_event(raw_q_a.normed)
         # On one stream, the k-pool write launch also applies the key LayerNorm and
         # rotates and quantizes the query.
         fuse_write_quant = (
@@ -2320,15 +2448,21 @@ class IndexerKPool(MultiPlatformOp):
         self.head_gate_stream.wait_stream(cur)
         self.compress_gate_stream.wait_stream(cur)
         self.key_stream.wait_stream(cur)
-        with torch.cuda.stream(self.head_gate_stream):
-            head_weights = self._project_and_scale_head_gates(x)
-            head_gate_done = torch.cuda.Event()
-            head_gate_done.record(self.head_gate_stream)
-        with torch.cuda.stream(self.compress_gate_stream):
-            gate_score = F.linear(x, self.index_kpool_compress_gate)
-        with torch.cuda.stream(self.key_stream):
-            key, _ = self.wk(x)
-            key = self.k_norm(key)
+        head_weights = head_gate_done = None
+        if not self.fused_q_proj:
+            with torch.cuda.stream(self.head_gate_stream):
+                head_weights = self._project_and_scale_head_gates(x)
+                head_gate_done = torch.cuda.Event()
+                head_gate_done.record(self.head_gate_stream)
+        if self._use_fused_k_gate_gemm(x):
+            with torch.cuda.stream(self.key_stream):
+                key, gate_score = self._project_key_and_gate(x)
+        else:
+            with torch.cuda.stream(self.compress_gate_stream):
+                gate_score = F.linear(x, self.index_kpool_compress_gate)
+            with torch.cuda.stream(self.key_stream):
+                key, _ = self.wk(x)
+                key = self.k_norm(key)
         self._prelaunched = _PrelaunchedXProjections(
             x=x,
             head_weights=head_weights,
@@ -2338,6 +2472,7 @@ class IndexerKPool(MultiPlatformOp):
         )
 
     def join_prelaunched_x_projections(self) -> None:
+        self._raw_q_a = None
         if self._prelaunched is None:
             return
         self._join_prelaunch_streams(torch.cuda.current_stream())
@@ -2357,6 +2492,7 @@ class IndexerKPool(MultiPlatformOp):
         layer_id: int,
         metadata: BaseIndexerMetadata,
         plan,
+        raw_q_a: Optional[_RawQA] = None,
     ) -> torch.Tensor:
         """The dual-stream, fused-q-path, no-RoPE verify / draft-extend indexer of
         _forward_cuda_target_verify with only its data edges:
@@ -2368,7 +2504,9 @@ class IndexerKPool(MultiPlatformOp):
           key:   wk -> k_norm -> [compress gate] -> k-pool tail write + compress
 
         The key chain runs on alt_stream, or on key_stream when prelaunched.
-        Same kernels on the same inputs as the default path: bit-exact."""
+        Same kernels on the same inputs as the default path: bit-exact. With
+        SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ, wq_b + head gate + fused q path are
+        one launch (from the raw q_a with ``raw_q_a``)."""
         from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
             kpool_write_tail_and_maybe_compress,
         )
@@ -2393,9 +2531,27 @@ class IndexerKPool(MultiPlatformOp):
         self.topk_meta_stream.wait_stream(cur)
 
         # wq_b heads the q chain: captured first, it keeps the main lane in the graph.
-        with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
-            query, _ = self.wq_b(q_lora)
-            query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+        fused_q_proj = (
+            prelaunched is None or prelaunched.head_weights is None
+        ) and self._fused_q_proj_usable(x, q_lora)
+        if (
+            fused_q_proj
+            and raw_q_a is not None
+            and self._fused_q_proj_usable(x, raw_q_a.q_a)
+        ):
+            # q_lora (normed on alt_stream) is not read.
+            q_fp8, weights = self._fused_q_proj(x, raw_q_a.q_a, raw_q_a)
+        else:
+            if raw_q_a is not None:
+                cur.wait_event(raw_q_a.normed)
+            if fused_q_proj:
+                q_fp8, weights = self._fused_q_proj(x, q_lora)
+            else:
+                with deep_gemm_wrapper.configure_deep_gemm_num_sms(
+                    self.half_device_sm_count
+                ):
+                    query, _ = self.wq_b(q_lora)
+                    query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
 
         if prelaunched is not None:
             # alt_stream, free of the key chain, carries the absorb chain the
@@ -2407,11 +2563,14 @@ class IndexerKPool(MultiPlatformOp):
             head_weights = prelaunched.head_weights
             head_gate_done = prelaunched.head_gate_done
             gate_score = prelaunched.gate_score
-        else:
+        if not fused_q_proj and (prelaunched is None or head_weights is None):
+            # Not prelaunched, or prelaunched for a fused q projection this q_lora
+            # cannot take (head_s is already forked after x).
             with torch.cuda.stream(head_s):
                 head_weights = self._project_and_scale_head_gates(x)
                 head_gate_done = torch.cuda.Event()
                 head_gate_done.record(head_s)
+        if prelaunched is None:
             with torch.cuda.stream(gate_s):
                 gate_score = F.linear(x, self.index_kpool_compress_gate)
 
@@ -2450,8 +2609,9 @@ class IndexerKPool(MultiPlatformOp):
         with torch.cuda.stream(self.topk_meta_stream):
             topk_meta = self._build_topk_paged_metadata(forward_batch, metadata)
 
-        cur.wait_event(head_gate_done)
-        q_fp8, weights = self._fused_qpath(query, head_weights)
+        if not fused_q_proj:
+            cur.wait_event(head_gate_done)
+            q_fp8, weights = self._fused_qpath(query, head_weights)
         cur.wait_stream(key_s)
         cur.wait_stream(head_s)
         cur.wait_stream(gate_s)
@@ -2577,6 +2737,14 @@ class IndexerKPool(MultiPlatformOp):
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
+        raw_q_a, self._raw_q_a = self._raw_q_a, None
+        if raw_q_a is not None and not (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            torch.cuda.current_stream().wait_event(raw_q_a.normed)
+            raw_q_a = None
+
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
 
         enable_dual_stream = (
@@ -2621,6 +2789,7 @@ class IndexerKPool(MultiPlatformOp):
                 metadata=metadata,
                 enable_dual_stream=enable_dual_stream,
                 return_indices=return_indices,
+                raw_q_a=raw_q_a,
             )
 
         skip_logits_computation = False
