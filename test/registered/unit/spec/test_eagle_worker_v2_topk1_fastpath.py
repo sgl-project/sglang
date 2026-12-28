@@ -57,6 +57,14 @@ def _make_chain_lists(num_steps: int, bs: int):
     return score_list, token_list, parents_list
 
 
+def _make_worker(num_steps: int, num_draft_tokens: int) -> EAGLEWorkerV2:
+    worker = object.__new__(EAGLEWorkerV2)
+    worker.topk = 1
+    worker.speculative_num_steps = num_steps
+    worker.speculative_num_draft_tokens = num_draft_tokens
+    return worker
+
+
 class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
     def setUp(self):
         # build_topk1_chain_buffers sizes its preallocation from the
@@ -194,7 +202,7 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             draft_attn_backend=object(),
             attn_backend=runner_attn_backend,
         )
-        worker = object.__new__(EAGLEWorkerV2)
+        worker = _make_worker(num_steps=2, num_draft_tokens=3)
         worker.draft_runner = draft_runner
         worker.draft_attn_backend = object()
         worker.draft_extend_attn_backend = object()
@@ -208,8 +216,6 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
                 attn_backend=object(), decode_cuda_graph_runner=object()
             )
         )
-        worker.speculative_num_steps = 2
-        worker.speculative_num_draft_tokens = 3
         return worker
 
     def test_override_worker_state_restores_runner_attn_backend(self):
