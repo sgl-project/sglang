@@ -54,7 +54,6 @@ class CloverWorker(BaseSpecWorker):
     def __init__(self, server_args, gpu_id, nccl_port, target_worker):
         super().__init__()
         self._target_worker = target_worker
-        self._draft_worker = None
         self.model_runner = target_worker.model_runner
         self.device = target_worker.device
         self.gpu_id = gpu_id

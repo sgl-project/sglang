@@ -15,7 +15,6 @@ mod legacy;
 mod loader;
 mod media;
 mod models;
-mod reasoning;
 mod selection;
 mod template;
 mod thinking;
@@ -25,6 +24,7 @@ use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
 pub use self::media::{
     MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, extract_videos,
+    has_image_parts,
 };
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
@@ -39,11 +39,11 @@ pub(crate) use self::models::{
     deepseek_v4_continued_message, deepseek_v4_parse_start, deepseek_v4_special_tokens,
     deepseek_v4_task,
 };
-pub use self::reasoning::{requested_effort, requested_thinking};
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
 pub use self::template::TemplateArgs;
 use self::thinking::ThinkingPolicy;
 pub use self::thinking::ThinkingTemplates;
+pub use crate::reasoning::{requested_effort, requested_thinking};
 
 /// A prompt encoded by its formatter, with the images its placeholders refer to.
 #[derive(Debug)]
@@ -522,6 +522,54 @@ impl ChatFormatter {
             ChatFormatter::MiniMaxM3 { .. } | ChatFormatter::Legacy(_) => None,
         }
     }
+
+    /// The tokenization endpoint's front-door coercion, before Chat validation.
+    pub fn normalize_tokenize_effort(request: &mut Value) -> Result<(), TemplateError> {
+        if let Some(effort) = request.get_mut("reasoning_effort").filter(|v| !v.is_null()) {
+            *effort = crate::reasoning::tokenize_effort(effort)
+                .map_err(|message| TemplateError::Renderer { message })?;
+        }
+        Ok(())
+    }
+
+    /// Validate the request's reasoning effort (`thinking.effort`,
+    /// `reasoning.effort` / `reasoning.reasoning_effort`, or `reasoning_effort`)
+    /// against `protocol.py`'s `ReasoningEffortType` tiers and `[0, 0.99]` range.
+    pub fn validate_chat_effort(request: &Value) -> Result<(), TemplateError> {
+        crate::reasoning::normalized_request_effort(request)
+            .map(|_| ())
+            .map_err(|message| TemplateError::Renderer { message })
+    }
+
+    /// `serving_chat.py::_validate_request`: metadata-only sampling outputs
+    /// require `return_meta_info=true`.
+    pub fn validate_metadata_flags(request: &Value) -> Result<(), TemplateError> {
+        let parse = |key: &str| {
+            request
+                .get(key)
+                .map_or(Ok(false), crate::pydantic_bool)
+                .map_err(|error| TemplateError::Renderer {
+                    message: format!("{key}: {error}"),
+                })
+        };
+        let meta = parse("return_meta_info")?;
+        let mut required_by = None;
+        for flag in [
+            "return_sampling_mask",
+            "return_flat_raw_output_top_logprobs",
+            "return_flat_raw_sampling_mask",
+        ] {
+            if parse(flag)? && !meta {
+                required_by.get_or_insert(flag);
+            }
+        }
+        if let Some(flag) = required_by {
+            return Err(TemplateError::Renderer {
+                message: format!("{flag} requires return_meta_info=true."),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn has_developer_turn(request: &dyn OAIChatLikeRequest) -> bool {
@@ -710,4 +758,55 @@ pub enum TemplateError {
 
     #[error("unsupported message role `{role}` in legacy chat template")]
     UnsupportedRole { role: &'static str },
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{ChatFormatter, TemplateError};
+
+    #[test]
+    fn validate_metadata_flags_checks_return_meta_info_unconditionally_and_requires_it_for_masks() {
+        for valid in [
+            json!({}),
+            json!({"return_meta_info": "yes", "return_sampling_mask": 1}),
+            json!({"return_meta_info": 0, "return_sampling_mask": "off", "return_flat_raw_output_top_logprobs": false}),
+        ] {
+            ChatFormatter::validate_metadata_flags(&valid)
+                .unwrap_or_else(|err| panic!("{valid}: unexpected error: {err}"));
+        }
+
+        // `return_meta_info` is validated even when no mask flag is enabled.
+        for bad in [
+            json!({"return_meta_info": "maybe"}),
+            json!({"return_meta_info": null}),
+            json!({"return_sampling_mask": "maybe"}),
+            json!({"return_sampling_mask": true, "return_flat_raw_sampling_mask": null}),
+        ] {
+            assert!(
+                matches!(
+                    ChatFormatter::validate_metadata_flags(&bad),
+                    Err(TemplateError::Renderer { ref message }) if message.contains("expected a boolean")
+                ),
+                "{bad}"
+            );
+        }
+
+        for flag in [
+            "return_sampling_mask",
+            "return_flat_raw_output_top_logprobs",
+            "return_flat_raw_sampling_mask",
+        ] {
+            let req = json!({flag: true, "return_meta_info": false});
+            assert!(
+                matches!(
+                    ChatFormatter::validate_metadata_flags(&req),
+                    Err(TemplateError::Renderer { ref message })
+                        if message == &format!("{flag} requires return_meta_info=true.")
+                ),
+                "{req}"
+            );
+        }
+    }
 }
