@@ -79,10 +79,6 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
     in-tree devices qualify by construction.
-    ``blocking_d2h_copy``: a device-to-host copy blocks the thread that issues
-    it, so the overlap scheduler issues result readback from a worker thread.
-    Read for out-of-tree platforms; in-tree devices decide from the hardware
-    mode (NVIDIA Confidential Computing).
     ``supported_speculative_algorithms``: canonical uppercase names of the
     built-in algorithms accepted by the default ``supports_speculative_algorithm`` hook.
     """
@@ -96,7 +92,6 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_flashinfer: bool = False
     supports_decode_context_parallel: bool = False
     prefill_only_noop_kv_pool: bool = False
-    blocking_d2h_copy: bool = False
     supported_speculative_algorithms: frozenset[str] = frozenset()
 
 
@@ -363,6 +358,15 @@ class SRTPlatform(DeviceMixin):
         ``--prefill-only-disable-kv-cache``. The platform must reject any pool
         kind it provides but cannot serve with the format, which core cannot
         detect, and any head size or feature it cannot serve.
+        """
+        return False
+
+    def needs_async_d2h_copy_worker(self) -> bool:
+        """Whether the overlap scheduler issues result readback from a worker thread.
+
+        Return True when a device-to-host copy blocks the thread that issues it
+        until the device work it depends on is done, which would serialize the
+        overlap pipeline. Called once at scheduler initialization.
         """
         return False
 

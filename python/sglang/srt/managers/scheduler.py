@@ -525,7 +525,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -2132,8 +2132,7 @@ class Scheduler(
             )
 
         # If enable async D2H copy when overlap is enabled
-        # Used by NVIDIA Confidential Computing (CC) and by out-of-tree
-        # platforms that declare blocking_d2h_copy
+        # Used when the platform asks for it, e.g. NVIDIA Confidential Computing (CC)
         self.enable_async_d2h_copy = False
         self.async_d2h_worker = None
 
@@ -2172,27 +2171,17 @@ class Scheduler(
         self._copy_done_idx = 0
         self._d2h_pinned_ring = PinnedSmallD2HRing()
 
-        # Under NVIDIA Confidential Computing (CC), and on out-of-tree platforms that
-        # declare blocking_d2h_copy, the per-step D2H result readback blocks the
-        # scheduler thread at issue, serializing the overlap pipeline. Offload it to a
-        # worker thread (AsyncD2HCopyWorker).
-        confidential_compute = is_confidential_compute()
-        platform_blocking_d2h = (
-            current_platform.is_out_of_tree()
-            and current_platform.capabilities.blocking_d2h_copy
-        )
-        self.enable_async_d2h_copy = confidential_compute or platform_blocking_d2h
+        # On some platforms (e.g. NVIDIA Confidential Computing) the per-step D2H
+        # result readback blocks the scheduler thread at issue, serializing the
+        # overlap pipeline. Offload it to a worker thread (AsyncD2HCopyWorker).
+        self.enable_async_d2h_copy = current_platform.needs_async_d2h_copy_worker()
         if self.enable_async_d2h_copy:
             from sglang.srt.managers.async_d2h_copy_worker import AsyncD2HCopyWorker
 
             self.async_d2h_worker = AsyncD2HCopyWorker(self.device_module)
-            reason = (
-                "NVIDIA Confidential Computing (CC) detected"
-                if confidential_compute
-                else "Platform declares blocking D2H copies"
-            )
             logger.info(
-                f"{reason}: using async D2H copy worker to preserve overlap scheduling."
+                f"{type(current_platform).__name__} needs async D2H copies: "
+                "using async D2H copy worker to preserve overlap scheduling."
             )
 
         self.batch_record_buf = [None] * 2
@@ -7309,9 +7298,9 @@ class Scheduler(
         """Issue the result readback on copy_stream so it overlaps the next forward.
 
         copy_stream is a leaf gated by copy_done that forward_stream never waits
-        for. Under Confidential Computing, or on a platform that declares
-        blocking_d2h_copy, the copy would block this thread until the forward is
-        done, so the worker issues it from its own thread instead.
+        for. When the platform needs the async D2H copy worker (e.g. under
+        Confidential Computing), the copy would block this thread until the forward
+        is done, so the worker issues it from its own thread instead.
         """
         if batch_result.dllm_output_ready is not None:
             self.copy_stream.wait_event(batch_result.dllm_output_ready)
