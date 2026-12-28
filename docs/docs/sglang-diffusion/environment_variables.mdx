@@ -58,8 +58,6 @@ description: "Configure SGLang diffusion behavior with environment variables."
 | --- | --- | --- |
 | `SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND` | not set | Optional FlashInfer FP4 GEMM backend override for diffusion NVFP4. When unset, SGLang uses `flashinfer_trtllm` (`auto` on SM120 GPUs). |
 | `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM` | false | Experimental opt-in for fused W8A8 FP8 GEMM in diffusion weight-only FP8 linears. When disabled, FP8 weights are dequantized to the compute dtype before matmul. Enabling this dynamically quantizes activations to FP8 and may change output quality. |
-| `SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION` | false | Enable Ascend MXFP8 FA for supported non-causal self-attention layers. Applies to online `MXFP8Config` and offline ModelSlim `W8A8_MXFP8` checkpoints. Unsupported calls continue to use the regular attention path. |
-| `SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE` | 4 | Maximum number of attention heads processed by each Ascend MXFP8 FA call. Smaller chunks may improve performance for large workloads but add kernel launches; the optimal value depends on the model and input shape. Set to 0 to disable head splitting. |
 
 ## Caching Acceleration
 

@@ -111,7 +111,7 @@ So if recent requests consistently accept more drafted tokens, the policy tends 
 `--speculative-adaptive-config` is optional, but the speculative setup still needs to be valid for adaptive mode.
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Llama-2-7b-chat-hf \
     --speculative-algorithm EAGLE \
     --speculative-draft-model-path lmsys/sglang-EAGLE-llama2-chat-7B \
