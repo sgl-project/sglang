@@ -821,6 +821,12 @@ def _draws(estimator, req_id="r"):
 def test_chunking_follows_serving_and_defaults_are_neutral():
     assert _options().enabled is True
     assert _options().bootstrap_alpha_s == 0.0
+    profile = {
+        "network": "test",
+        "network_profiles": {"test": {"bootstrap_alpha_s": 0.25}},
+    }
+    assert _options(**profile).bootstrap_alpha_s == 0.25
+    assert _options(**profile, bootstrap_alpha_s=0).bootstrap_alpha_s == 0
     assert _options(chunked_prefill=False).enabled is False
     serving_disabled = resolve_wave_options(
         {"chunked_prefill": True},

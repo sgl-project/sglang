@@ -43,6 +43,13 @@ def _resolve(config: dict) -> dict:
     return {**profiles[network], **config}
 
 
+def bootstrap_delay_s(config: dict) -> float:
+    delay = float(_resolve(config).get("bootstrap_alpha_s", 0.0))
+    if not math.isfinite(delay) or delay < 0:
+        raise ValueError("bootstrap_alpha_s must be finite and non-negative")
+    return delay
+
+
 def _cumulative(pmf: dict) -> list:
     """Turn {value: probability} into a sorted, normalised CDF."""
     items = sorted((float(value), float(prob)) for value, prob in pmf.items())

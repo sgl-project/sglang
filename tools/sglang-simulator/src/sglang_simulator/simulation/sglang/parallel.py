@@ -192,6 +192,8 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
         enable_kv_cache_sharding=False,
         enable_dsa_cache_layer_split=False,
     )
+    if override_kwargs["moe_dense_tp_size"] not in (None, 1, sim_tp_size):
+        override_kwargs["moe_dense_tp_size"] = None
     # These defaults depend on the deployment width and device memory.
     for field_name in (
         "mem_fraction_static",
@@ -272,6 +274,7 @@ def model_parallel_layout(server_args):
         attn_cp_rank=ranks["attn_cp_rank"],
         enable_cp_tp_group_sharing=topology.enable_cp_tp_group_sharing,
         moe_tp_size=tp // ep,
+        moe_dense_tp_size=topology.moe_dense_tp_size,
     )
     for name, width, rank, stride in (
         ("tp_group", tp, tp_rank, 1),

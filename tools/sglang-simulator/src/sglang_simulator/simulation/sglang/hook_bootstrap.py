@@ -1,6 +1,7 @@
 """Install SGLang Simulator hooks in the parent and spawned SGLang worker processes."""
 
 import os
+from unittest.mock import patch
 
 # Spawned interpreters inherit this marker before usercustomize runs.
 os.environ["SGLANG_SIMULATOR_BOOTSTRAP"] = "1"
@@ -135,8 +136,23 @@ def run_simulator_scheduler_process(*args, **kwargs):
     if is_cpu_engine_enabled():
         # Spawn can import GroupCoordinator while unpickling the worker target.
         from sglang.srt.distributed.parallel_state import GroupCoordinator
+        from sglang.srt.utils import numa_utils
 
         parallel.C_CPUGroupCoordinatorHook.hook(GroupCoordinator)
+        if "SGLANG_CPU_OMP_THREADS_BIND" not in os.environ:
+            bind = numa_utils.init_threads_binding
+
+            def bind_simulator_worker(*, numa_index, world_size):
+                # Folded workers can still outnumber the host's NUMA nodes.
+                nodes = numa_utils.get_cpu_ids_by_node()
+                if nodes and (world_size > len(nodes) or numa_index >= len(nodes)):
+                    return nodes[numa_index % len(nodes)]
+                return bind(numa_index=numa_index, world_size=world_size)
+
+            with patch.object(
+                numa_utils, "init_threads_binding", bind_simulator_worker
+            ):
+                return run_scheduler_process(*args, **kwargs)
     return run_scheduler_process(*args, **kwargs)
 
 

@@ -230,7 +230,8 @@ CPU simulation normally uses one scheduler per attention replica per PP stage
 in each DP instance. The simulator uses deployment ranks for model and KV
 sizing. If folded workers cannot be split evenly across hosts, the launcher
 keeps the original TP width. Gloo coordinates the
-workers. On hosts with fewer NUMA nodes than workers, set
+workers. When workers outnumber NUMA nodes, CPU simulator workers reuse
+nodes in round-robin order. To control placement explicitly, set
 `SGLANG_CPU_OMP_THREADS_BIND` to one CPU core range per worker, separated by
 `|`, and pass `--max-total-tokens`.
 
@@ -679,8 +680,11 @@ Requirements:
   initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
   GPU drivers.
 - In BLOCKING mode the attention TP leader on PP stage zero owns the room
-  handshake. When transfer timing is enabled, Prefill stages compare local
-  KV bytes per page once during manager initialization. The link model uses
+  handshake. Each other Prefill stage registers its arrival before the
+  bootstrap server acknowledges the room. The configured `bootstrap_alpha_s`
+  delay starts after the last required Prefill or Decode registration.
+  When transfer timing is enabled, Prefill stages compare local KV bytes
+  per page once during manager initialization. The link model uses
   the largest stage payload for each wave, assuming equal page counts,
   simultaneous readiness and independent links of equal bandwidth. Staggered
   release times and shared bandwidth across PP stages are outside this model.
@@ -702,6 +706,8 @@ configuration:
 ```
 
 A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
+The chunk and bootstrap timing below describes OFFLINE replay. BLOCKING
+uses the same bootstrap delay after all participants have registered.
 
 | Key | Meaning |
 |---|---|

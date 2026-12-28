@@ -7,11 +7,12 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 from sglang_simulator.simulation.manager import ConfigManager, StateManager
-from sglang_simulator.simulation.sglang import forward_timing
+from sglang_simulator.simulation.sglang import forward_timing, mem_pool_host
 from sglang_simulator.simulation.sglang.cache_controller import C_HiCacheController
 from sglang_simulator.simulation.sglang.forward_timing import (
     AttentionDPTimingCoordinator,
@@ -84,6 +85,7 @@ def _make_unified_pool_class():
     return _UnifiedPool
 
 
+@torch.inference_mode()
 def test_kernel_vs_direct_fragmented_load():
     class _Pool:
         layer_num = 28
@@ -92,6 +94,7 @@ def test_kernel_vs_direct_fragmented_load():
         def get_size_per_token(self) -> float:
             return 57344.0
 
+    _install_transport_methods(_Pool)
     pool = _Pool()
     idx = torch.arange(0, 400, 2, dtype=torch.int64)  # 200 non-contiguous segments
 
@@ -100,9 +103,23 @@ def test_kernel_vs_direct_fragmented_load():
     kernel_dur, kernel_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
     kernel_stats = StateManager.pop_hicache_l2_load_stats()
 
-    for layer_id in range(28):
-        _sim_load_to_device_per_layer(pool, None, idx, idx, layer_id, "direct")
-    direct_dur, direct_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
+    with patch.object(
+        mem_pool_host,
+        "compute_contiguous_index_lengths",
+        wraps=mem_pool_host.compute_contiguous_index_lengths,
+    ) as split:
+        load = pool.make_host_to_device_layer_loader()
+        for layer_id in range(28):
+            load(None, idx, idx, layer_id, "direct")
+        assert split.call_count == 1
+        direct_dur, direct_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
+        StateManager.pop_hicache_l2_load_stats()
+
+        # A new transfer may reuse the tensors with different contents.
+        idx.copy_(torch.arange(idx.numel()))
+        pool.make_host_to_device_layer_loader()(None, idx, idx, 0, "direct")
+        assert split.call_count == 2
+        assert StateManager.pop_hicache_l2_load_stats()["h2d_load_segment_count"] == 1
 
     assert kernel_layers == direct_layers == 28
     assert kernel_stats["h2d_load_call_count"] == 28

@@ -102,6 +102,15 @@ def apply_simulator_server_args(target) -> None:
         else getattr(target, "device", None)
     )
     if device == "cpu" or is_cpu_engine_enabled():
+        for name, default in (
+            ("bf16_gemm_backend", "auto"),
+            ("fp4_gemm_runner_backend", "auto"),
+            ("fp8_gemm_runner_backend", "auto"),
+            ("speculative_moe_a2a_backend", "none"),
+            ("speculative_moe_runner_backend", "auto"),
+        ):
+            if _server_option(target, name) is not None:
+                overrides[name] = default
         overrides.update(CPU_ATTENTION_OVERRIDES)
     if mode == "decode":
         overrides.update(SIMULATOR_DECODE_OVERRIDES)

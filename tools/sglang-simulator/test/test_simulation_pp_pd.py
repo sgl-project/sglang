@@ -1,6 +1,7 @@
 """Exercise the BLOCKING PP handoff with native endpoints and in-memory replies."""
 
 from collections import deque
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -27,6 +28,33 @@ def test_pp_transfer_wave(sizes, expected_ms):
     local = [sizes[0] * 10**6] if sizes[0] else []
     page_bytes = pd._pp_page_bytes(local, parallel)
     assert page_bytes / 1e9 == pytest.approx(expected_ms / 1000)
+
+
+def test_pp_bootstrap_waits_for_each_stage_and_cancels_pending_replies():
+    """Only distinct PP stages complete a room, and a discarded room cannot reply."""
+    replies = []
+    link = pd._PrefillLink(lambda *frames: replies.append(frames), 0.0)
+    arrive = partial(link.arrive, pp_size=3, delay=0.25)
+    for room in (b"live", b"cancel"):
+        arrive(room, b"P_stage", b"follower", stage=2)
+        arrive(room, b"D", b"decode")
+        arrive(room, b"P", b"prefill")
+        arrive(room, b"P_stage", b"follower", stage=2)
+    link.advance(1.0)
+    assert not replies
+
+    for room in (b"live", b"cancel"):
+        arrive(room, b"P_stage", b"middle", stage=1)
+    link.discard(b"cancel")
+    assert link.advance(1.125) == pytest.approx(0.125)
+    assert not replies
+    arrive(b"live", b"P_stage", b"middle", stage=1)
+    link.advance(1.25)
+    link.advance(2.0)
+    assert sorted(replies) == [
+        (b"decode", b"live", b"ok"),
+        (b"prefill", b"live", b"ok"),
+    ]
 
 
 def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
@@ -58,6 +86,12 @@ def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
     with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
         follower = sender(prefill, addr, 101)
         assert follower.connection is None
+        registration = next(iter(prefill.connections.values())).socket.send_multipart
+        assert registration.call_args.args[0] == [
+            b"P_stage",
+            b"101",
+            (1).to_bytes(4, "big"),
+        ]
         assert follower.poll() == KVPoll.WaitingForInput
         follower.send([0])
         assert follower.poll() == KVPoll.Success

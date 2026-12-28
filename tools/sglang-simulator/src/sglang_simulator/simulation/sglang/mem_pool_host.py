@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from enum import Enum
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import numpy as np
 import torch
@@ -258,6 +258,7 @@ def _sim_load_to_device_per_layer_impl(
     *,
     is_draft: bool = False,
     physical: bool = False,
+    get_segments=_transfer_segment_lengths,
 ) -> None:
     # UnifiedPageEnvelopeHostPool packs all layers into one page envelope and
     # transfers once when layer_id == 0.
@@ -268,7 +269,7 @@ def _sim_load_to_device_per_layer_impl(
             )
         if layer_id != 0:
             return
-    segment_lengths, page_indexed = _transfer_segment_lengths(
+    segment_lengths, page_indexed = get_segments(
         self,
         host_indices,
         device_indices,
@@ -319,6 +320,16 @@ def _sim_load_to_device_per_layer(
         io_backend,
         is_draft=is_draft,
         physical=False,
+    )
+
+
+def _sim_make_host_to_device_layer_loader(self):
+    # L2TransferEngine binds a fresh loader per transfer and shares its indices across layers.
+    return partial(
+        _sim_load_to_device_per_layer_impl,
+        self,
+        physical=True,
+        get_segments=lru_cache(maxsize=1)(_transfer_segment_lengths),
     )
 
 
@@ -422,8 +433,8 @@ def _install_transport_methods(target) -> None:
     target.__init__ = wrapped_init
     target.load_to_device_per_layer = _sim_load_to_device_per_layer
     target.backup_from_device_all_layer = _sim_backup_from_device_all_layer
-    # L2TransferEngine calls *_physical directly; hook subclasses that override
-    # them instead of inheriting HostKVCache's delegating wrappers.
+    target.make_host_to_device_layer_loader = _sim_make_host_to_device_layer_loader
+    # Some pools bypass HostKVCache's delegating wrappers.
     if "load_to_device_per_layer_physical" in target.__dict__:
         target.load_to_device_per_layer_physical = (
             _sim_load_to_device_per_layer_physical
