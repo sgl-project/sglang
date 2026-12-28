@@ -40,7 +40,6 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import unified_draft_pool
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
@@ -50,6 +49,7 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.decl import MHAGeometry, MLAGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.kv.requests import RequestTable
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
 )
@@ -78,7 +78,6 @@ register_cpu_ci(est_time=35, stage="weekly", runner_config="cpu")
 maybe_stub_sgl_kernel()
 
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-    MultiLayerEagleDraftWorker,
     MultiLayerEagleWorkerV2,
 )
 from sglang.test.tree_slots import tree_slots_of
@@ -118,12 +117,11 @@ def _multi_layer_worker(pools_and_windows, *, front):
         )
         for pool, window in pools_and_windows
     ]
-    draft = _bare(
-        MultiLayerEagleDraftWorker,
+    return _bare(
+        MultiLayerEagleWorkerV2,
         draft_runner_list=runners,
         draft_extend_num_front_tokens=front,
     )
-    return _bare(MultiLayerEagleWorkerV2, _draft_worker=draft)
 
 
 def _swa_cache_params(*, sliding_window_size, draft_swa_window):

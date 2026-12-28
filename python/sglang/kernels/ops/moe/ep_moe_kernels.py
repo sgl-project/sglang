@@ -8,6 +8,7 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import ceil_div, get_device_sm, is_cuda, is_musa, is_sail
 
 _is_cuda = is_cuda()
+_is_sm90 = _is_cuda and get_device_sm() == 90
 _is_musa = is_musa()
 _is_sail = is_sail()
 
@@ -1268,6 +1269,69 @@ def relu2_masked_fwd_(input: torch.Tensor, masked_m: torch.Tensor) -> torch.Tens
     return input
 
 
+@triton.jit
+def _relu2_row_masked_kernel(
+    inp_ptr,
+    out_ptr,
+    ids_ptr,
+    N: tl.constexpr,
+    stride_in_m,
+    stride_out_m,
+    HAS_MASK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if HAS_MASK:
+        if tl.load(ids_ptr + row) < 0:
+            return
+    in_base = inp_ptr + row * stride_in_m
+    out_base = out_ptr + row * stride_out_m
+    for start in tl.static_range(0, N, BLOCK_N):
+        cols = start + tl.arange(0, BLOCK_N)
+        mask = cols < N
+        v = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
+        v = tl.maximum(v, 0.0)
+        tl.store(out_base + cols, (v * v).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def relu2_row_masked(
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    row_ids: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Compute squared ReLU over 2-D ``[rows, N]`` routed activations with optional row masking.
+
+    Unlike :func:`relu2_masked_fwd_`, which operates in-place on 3-D
+    ``[num_experts, max_m, N]`` slabs bounded by ``masked_m``, this op targets
+    flat ``[M * topk, N]`` Humming GEMM1 outputs. When ``row_ids`` is given
+    (length ``rows``, e.g., flattened EP-local ``topk_ids``), rows with
+    ``row_ids[r] < 0`` (routes belonging to non-local experts) return early
+    without loading ``inp[r]`` or storing ``out[r]``.
+    """
+    assert inp.ndim == 2 and out.shape == inp.shape
+    rows, cols = out.shape
+    if rows == 0 or cols == 0:
+        return out
+    if row_ids is not None:
+        ids_flat = row_ids.contiguous().view(-1)
+        assert ids_flat.numel() == rows
+    else:
+        ids_flat = inp
+    block_n = 1024 if cols >= 1024 else triton.next_power_of_2(cols)
+    _relu2_row_masked_kernel[(rows,)](
+        inp,
+        out,
+        ids_flat,
+        N=cols,
+        stride_in_m=inp.stride(0),
+        stride_out_m=out.stride(0),
+        HAS_MASK=row_ids is not None,
+        BLOCK_N=block_n,
+        num_warps=8,
+    )
+    return out
+
+
 _FP8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 
 
@@ -1505,6 +1569,41 @@ def _weighted_route_sum_kernel(
 
 
 @triton.jit
+def _fused_masked_expert_rmsnorm_weighted_sum_kernel(
+    eo,
+    ids,
+    rw,
+    sc,
+    out,
+    stride_out_m,
+    eps,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    N_EXP: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    tok, cols = tl.program_id(0).to(tl.int64), tl.arange(0, BLOCK_H)
+    cmask, acc = cols < H, tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in tl.static_range(TOPK):
+        r = tok * TOPK + slot
+        exp = tl.load(ids + r)
+        if exp >= 0 and exp < N_EXP:
+            v = tl.load(eo + r * H + cols, mask=cmask, other=0.0).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(v * v, axis=0) / H + eps)
+            s = tl.load(sc + exp.to(tl.int64) * H + cols, mask=cmask, other=0.0).to(
+                tl.float32
+            )
+            # Match two-kernel rounding to eo.dtype before route weighting.
+            normed = (v * rstd * s).to(eo.dtype.element_ty).to(tl.float32)
+            acc += normed * tl.load(rw + r).to(tl.float32)
+    tl.store(
+        out + tok * stride_out_m + cols,
+        acc.to(out.dtype.element_ty),
+        mask=cmask,
+    )
+
+
+@triton.jit
 def _expert_rmsnorm_weighted_sum_indexed_kernel(
     rows_ptr,
     route_index_ptr,
@@ -1597,6 +1696,22 @@ def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
         return out
     bh = triton.next_power_of_2(h)
     nw, ids, sc = 16 if bh >= 4096 else 8, ids.contiguous(), sc.contiguous()
+    if _is_sm90:
+        _fused_masked_expert_rmsnorm_weighted_sum_kernel[(nt,)](
+            eo,
+            ids,
+            rw.contiguous(),
+            sc,
+            out,
+            out.stride(0),
+            eps,
+            h,
+            topk,
+            sc.shape[0],
+            bh,
+            num_warps=nw,
+        )
+        return out
     a1 = (eo, ids, sc, eps, h, sc.shape[0], bh)
     _expert_rms_norm_inplace_kernel[(nt * topk,)](*a1, num_warps=nw)
     _weighted_route_sum_kernel[(nt,)](
@@ -3065,70 +3180,80 @@ def compute_identity_kernel(
     top_k,
     hidden_states_ptr,
     expert_scales_ptr,
-    num_tokens,
     output_ptr,
-    hidden_dim,
+    blocks_per_token,
+    hidden_stride_token,
     scales_stride,
+    output_stride_token,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-
-    batch_id = pid // (hidden_dim // BLOCK_SIZE)
-    dim_offset = pid % (hidden_dim // BLOCK_SIZE) * BLOCK_SIZE
-
-    if batch_id >= num_tokens or dim_offset >= hidden_dim:
-        return
-
-    h = tl.load(
-        hidden_states_ptr
-        + batch_id * hidden_dim
-        + dim_offset
-        + tl.arange(0, BLOCK_SIZE),
-        mask=(dim_offset + tl.arange(0, BLOCK_SIZE)) < hidden_dim,
-    )
+    token = (pid // blocks_per_token).to(tl.int64)
+    block = (pid % blocks_per_token).to(tl.int64)
+    cols = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    h = tl.load(hidden_states_ptr + token * hidden_stride_token + cols)
 
     result = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for i in range(top_k):
-        scale = tl.load(expert_scales_ptr + batch_id * scales_stride + i)
+        scale = tl.load(expert_scales_ptr + token * scales_stride + i)
         result += h * scale
 
-    tl.store(
-        output_ptr + batch_id * hidden_dim + dim_offset + tl.arange(0, BLOCK_SIZE),
-        result,
-        mask=(dim_offset + tl.arange(0, BLOCK_SIZE)) < hidden_dim,
-    )
+    tl.store(output_ptr + token * output_stride_token + cols, result)
 
 
 def zero_experts_compute_triton(
     expert_indices, expert_scales, num_experts, zero_expert_type, hidden_states
 ):
-    top_k = expert_indices.size(-1)
+    if zero_expert_type != "identity":
+        raise ValueError(f"Unsupported zero_expert_type: {zero_expert_type!r}")
+    if hidden_states.ndim != 2 or expert_indices.ndim != 2 or expert_scales.ndim != 2:
+        raise ValueError("hidden_states, expert_indices and expert_scales must be 2D")
+    if not (hidden_states.device == expert_indices.device == expert_scales.device):
+        raise ValueError(
+            "hidden_states, expert_indices and expert_scales must be on the same device"
+        )
+    if expert_indices.shape != expert_scales.shape:
+        raise ValueError("expert_indices and expert_scales must have the same shape")
 
-    if zero_expert_type == "identity":
-        zero_expert_mask = expert_indices < num_experts
-        zero_expert_scales = expert_scales.clone()
-        zero_expert_scales[zero_expert_mask] = 0.0
+    num_tokens, hidden_dim = hidden_states.shape
+    if expert_indices.size(0) != num_tokens:
+        raise ValueError(
+            "hidden_states and routing inputs must have the same token count"
+        )
 
-    normal_expert_mask = expert_indices >= num_experts
+    block_size = 256
+    if hidden_dim % block_size != 0:
+        raise ValueError(
+            f"hidden_dim must be a multiple of {block_size}, got {hidden_dim}"
+        )
+    if hidden_states.stride(-1) != 1:
+        raise ValueError("hidden_states must have stride 1 in the last dimension")
+
+    zero_expert_mask = expert_indices >= num_experts
+    zero_expert_scales = expert_scales.clone(memory_format=torch.contiguous_format)
+    zero_expert_scales[~zero_expert_mask] = 0.0
+
     # Keep a valid routed-expert id for MoE kernels that do not accept negative
     # ids. The zero scale below still removes the routed-expert contribution.
-    expert_indices[normal_expert_mask] = 0
-    expert_scales[normal_expert_mask] = 0.0
+    expert_indices[zero_expert_mask] = 0
+    expert_scales[zero_expert_mask] = 0.0
 
-    output = torch.zeros_like(hidden_states).to(hidden_states.device)
-    hidden_dim = hidden_states.size(-1)
-    num_tokens = hidden_states.size(0)
+    output = torch.empty_like(hidden_states, memory_format=torch.contiguous_format)
+    if output.numel() == 0:
+        return output
 
-    grid = lambda meta: (num_tokens * (hidden_dim // meta["BLOCK_SIZE"]),)
+    blocks_per_token = hidden_dim // block_size
+    grid = (num_tokens * blocks_per_token,)
     compute_identity_kernel[grid](
-        top_k,
+        expert_indices.size(-1),
         hidden_states,
         zero_expert_scales,
-        num_tokens,
         output,
-        hidden_dim,
+        blocks_per_token,
+        hidden_states.stride(0),
         zero_expert_scales.stride(0),
-        BLOCK_SIZE=256,
+        output.stride(0),
+        BLOCK_SIZE=block_size,
     )
 
     return output

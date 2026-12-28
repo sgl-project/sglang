@@ -882,6 +882,12 @@ The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--pp-transport-backend`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How a pipeline stage sends its hidden states to the next. <code>auto</code> is currently <code>nccl</code>. <code>copy_engine</code> uses copy engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 when every pipeline rank reaches the others over NVLink, and NCCL otherwise. It takes a staging buffer the size of the largest prefill chunk's stage message on every rank, before the KV cache is sized, so the KV cache is slightly smaller. It can raise prefill throughput on long prompts and lower it on short ones, so measure it on your workload.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>nccl</code>, <code>copy_engine</code></td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--stream-interval`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The interval (or buffer size) for streaming in terms of the token length. A smaller value makes streaming smoother, while a larger value makes the throughput higher</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`1`</td>
@@ -1511,7 +1517,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--preferred-sampling-params`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>json-formatted sampling settings that will be returned in /get_model_info</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>json-formatted sampling settings that will be returned in /model_info</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
@@ -2505,7 +2511,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-storage-key-scheme`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How L3 storage object keys encode what an object holds. 'rank-suffix' (legacy): keys carry the writer's tp/pp/cp rank, so only a bit-identical topology can reuse the cache. 'unified': keys carry topology-free chunk coordinates. Implies `--hicache-mem-layout` page_unified and `--hicache-io-backend` kernel. For a single dense MHA/MLA pool, the file and mooncake backends store one object per chunk. A page is a cache hit when all its chunks are present. To share these chunks, set the same `--hicache-storage-head-partition` and `--hicache-storage-layer-partition` on all instances so each local shard tiles the shared chunk grid. Ordinary DSA KV + indexer pools (including GLM-5.2) and DeepSeek V4/V4.1 native pools require the file backend. They store complete pages per global owner/source layer and require both partitions to be unset or 1. Pool role, geometry, dtype and encoding define the namespace. DSA keeps its real MLA KV anchor; DeepSeek V4/V4.1 uses a zero-byte KV marker. Readers reassemble their own local layers, allowing cache data reuse across TP and PP splits supported by the model. DSA pooled or compressed index keys are unsupported. V4.1 model execution currently rejects PP&gt;1. Other composite caches, draft sidecars and DCP remain unsupported; DSA and DeepSeek native pools also require CP=1.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How L3 storage object keys encode what an object holds. 'rank-suffix' (legacy): keys carry the writer's tp/pp/cp rank, so only a bit-identical topology can reuse the cache. 'unified': keys carry topology-free chunk coordinates. With HiCache, this implies `--hicache-mem-layout` page_unified and `--hicache-io-backend` kernel. For a single dense MHA/MLA pool, the file and mooncake backends store one object per chunk. A page is a cache hit when all its chunks are present. To share these chunks, set the same `--hicache-storage-head-partition` and `--hicache-storage-layer-partition` on all instances so each local shard tiles the shared chunk grid. Ordinary DSA KV + indexer pools (including GLM-5.2) and DeepSeek V4/V4.1 native pools require the file backend. They store complete pages per global owner/source layer and require both partitions to be unset or 1. Pool role, geometry, dtype and encoding define the namespace. DSA keeps its real MLA KV anchor; DeepSeek V4/V4.1 uses a zero-byte KV marker. Readers reassemble their own local layers, allowing cache data reuse across TP and PP splits supported by the model. DSA pooled or compressed index keys are unsupported. V4.1 model execution currently rejects PP&gt;1. Other composite caches, draft sidecars and DCP remain unsupported; DSA and DeepSeek native pools also require CP=1. Direct Mooncake and Mori linkers support unified keys for dense MHA and MLA with PP, attention CP, and DCP sizes of 1 and the layer partition unset. Only Mooncake supports multiple MHA head groups per rank.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`rank-suffix`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>rank-suffix</code>, <code>unified</code></td>
     </tr>
@@ -3630,6 +3636,18 @@ This option does not disable required attention or MoE collectives, including ex
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The interval to poll requests in decode server. Can be set to &gt;1 to reduce the overhead of this.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`1`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disaggregation-decode-admission-cap`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On a PD decode server, keep transferred requests in the waiting queue while this many unfinished requests run; never admits past `--max-running-requests`. A smaller decode batch speeds up each decode step, at the cost of a longer TTFT for the held requests. Health checks at the head of the queue and requests resumed after a retraction are never held. <code>0</code> (default) admits as usual. Not supported with pipeline parallelism or with `--disaggregation-decode-host-receive-threshold` below 1.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disaggregation-decode-admission-max-wait-ms`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--disaggregation-decode-admission-cap`, admit the head of the waiting queue anyway once it has waited this many milliseconds. Default: <code>None</code>, a held request waits until the running batch is below the cap.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disaggregation-decode-enable-radix-cache`</td>
