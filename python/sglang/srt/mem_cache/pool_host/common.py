@@ -33,11 +33,21 @@ _CUDA_HOST_REGISTERED_RANGES_ATTR = "_sglang_cuda_host_registered_ranges"
 _HOST_LOCKED_RANGE_ATTR = "_sglang_host_locked_range"
 
 
+SHARED_ALLOCATOR_TYPE = "shared"
+
+
 class HostTensorAllocator:
+    # Whether the tensors are one buffer mapped by every rank of a group.
+    shared_across_ranks = False
+
     def __init__(self):
         """Initialize the HostTensorAllocator."""
         self.dtype = None
         self.dims = None
+
+    def rank_share_of(self, mapping_lengths: list[int]) -> list[int]:
+        """Bytes of each mapping this rank is booked for in the host-memory preflight."""
+        return mapping_lengths
 
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert device == "cpu", (
@@ -131,6 +141,10 @@ def _get_allocator_class_from_storage(
         return UMBPHostTensorAllocator
     if allocator_type == "shm":
         return ShmHostTensorAllocator
+    if allocator_type == SHARED_ALLOCATOR_TYPE:
+        from sglang.srt.mem_cache.pool_host.shared import SharedHostTensorAllocator
+
+        return SharedHostTensorAllocator
     if allocator_type == "tensorcast":
         from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
             tensorcast_host_allocator_class_from_runtime,

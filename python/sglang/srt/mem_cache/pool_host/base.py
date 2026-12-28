@@ -35,7 +35,7 @@ from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     hugepage_mode,
     hugepage_size_requested,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
 logger = logging.getLogger(__name__)
@@ -450,6 +450,9 @@ class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
     shared_allocation_domain = None
+    # True when the host buffer is one mapping shared by the ranks of a group
+    # (set from the allocator): device-to-host writes are then split by page owner.
+    shares_host_buffer = False
     stores_page_envelope = False
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
@@ -496,6 +499,7 @@ class HostKVCache(abc.ABC):
         self.pin_memory = pin_memory
         self.device = device
         self.allocator = get_allocator_from_storage(allocator_type)
+        self.shares_host_buffer = self.allocator.shared_across_ranks
         self.can_use_write_back_jit = False
 
         self.dtype = dtype
@@ -511,6 +515,10 @@ class HostKVCache(abc.ABC):
             self.page_num = self.size // self.page_size
         else:
             if host_size > 0:
+                if self.shares_host_buffer:
+                    # One copy serves every rank, so the same --hicache-size
+                    # buys a larger pool.
+                    host_size *= get_memory().hicache_share_host_pool_multiplier
                 self.size = sync_fixed_hicache_size(
                     fixed_host_token_capacity(host_size, self.size_per_token),
                     host_size,
@@ -541,7 +549,9 @@ class HostKVCache(abc.ABC):
         # Verify there is enough available host memory.
         budget_device = self._transfer_device
         allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(), self.allocator, budget_device
+            self.allocator.rank_share_of(self.get_mapping_lengths()),
+            self.allocator,
+            budget_device,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(
