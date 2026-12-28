@@ -218,13 +218,17 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
         self.assertEqual(out.shape, self.hidden_states.shape)
         self.assertTrue(torch.equal(out, torch.zeros_like(out)))
 
-    def test_clamped_swiglu_config_is_rejected(self):
-        # A clamp with no alpha is not the SwiGLU-OAI variant; it must raise
-        # rather than silently apply the (up + 1) OAI bias.
-        clamped = MoeRunnerConfig(activation="silu", gemm1_clamp_limit=7.0)
+    def test_a_clamp_without_alpha_is_the_clamped_silu(self):
+        # GLM-5.3-Flash sets a clamp and no alpha: silu(gate) * up, without the
+        # + 1 of SwiGLU-OAI. A clamp no value reaches must give the plain SiLU.
+        plain = MoeRunnerConfig(activation="silu")
+        clamped = MoeRunnerConfig(activation="silu", gemm1_clamp_limit=1e4)
+        batch = (self.hidden_states, self.topk_weights, self.topk_ids)
 
-        with self.assertRaises(NotImplementedError):
-            _build_rank(self.weights, slice(None), clamped)
+        expected = _run(*_build_rank(self.weights, slice(None), plain), *batch)
+        out = _run(*_build_rank(self.weights, slice(None), clamped), *batch)
+
+        torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
 
     def test_clamped_swiglu_oai_config_is_supported(self):
         # The OpenAI variant (alpha + clamp, e.g. MiniMax-M3 / gpt-oss) is the
@@ -378,6 +382,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         # and is not batch invariant: its sums follow the batch's routing.
         for name, config, deterministic in (
             ("no clamp", dict(gemm1_alpha=None, gemm1_clamp_limit=None), False),
+            ("clamp without alpha", dict(gemm1_alpha=None), False),
             ("fused shared experts", dict(num_fused_shared_experts=1), False),
             ("deterministic inference", {}, True),
         ):
