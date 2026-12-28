@@ -112,6 +112,7 @@ del _mod, _fn
 # Public entry points inventoried by logical operator group (RFC #29630).
 for _op in (
     "mamba.fused_qwen4_short_conv_state",
+    "mamba.fused_qwen4_decode_conv",
     "mamba.fused_qwen4_varlen_conv",
     "mamba.fused_qwen4_verify_conv",
 ):
