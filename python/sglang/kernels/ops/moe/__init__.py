@@ -69,6 +69,7 @@ register_op(
 )
 
 register_op("moe.cutlass_prepare_moe_input", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("moe.routed_block_fp8", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 register_op("moe.shuffle_weighted_sum", KernelBackend.JIT, spec.CUDA_ONLY)
 
 register_op(

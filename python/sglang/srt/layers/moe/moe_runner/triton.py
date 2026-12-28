@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, List, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
@@ -256,6 +257,85 @@ def _try_routed_bf16_sm120(
     )
 
 
+def _try_routed_block_fp8(
+    dispatch_output: StandardDispatchOutput,
+    quant_info: TritonMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> Optional[torch.Tensor]:
+    x = dispatch_output.hidden_states
+    supported_quant = (
+        dispatch_output.hidden_states_pre_quant is None
+        and dispatch_output.hidden_states_scale is None
+        and quant_info.block_shape == [128, 128]
+        and quant_info.w2_block_shape in (None, [128, 128])
+        and not quant_info.use_mxfp8
+        and not quant_info.use_int8_w8a8
+        and not quant_info.use_int8_w8a16
+        and not quant_info.use_int4_w4a16
+        and not quant_info.per_channel_quant
+        and not quant_info.fuse_swiglu_interleaved
+        and quant_info.b13 is None
+        and quant_info.b2 is None
+        and quant_info.w13_zp is None
+        and quant_info.w2_zp is None
+        and quant_info.a13_scale is None
+        and quant_info.a2_scale is None
+    )
+    supported_runner = (
+        runner_config.activation == "silu"
+        and runner_config.is_gated
+        and not runner_config.no_combine
+        and not runner_config.apply_router_weight_on_input
+        and runner_config.gemm1_alpha is None
+        and runner_config.gemm1_beta is None
+        and runner_config.gemm1_clamp_limit is None
+        and runner_config.swiglu_limit is None
+        and not runner_config.use_tp_all_gather_activation
+        and not runner_config.silu_mul_keep_fp32
+        and runner_config.paged_expert_info is None
+    )
+    if not (
+        x.ndim == 2 and 0 < x.shape[0] <= 16 and supported_quant and supported_runner
+    ):
+        return None
+
+    from sglang.kernels.ops.moe.routed_block_fp8 import (
+        can_use_routed_block_fp8,
+        routed_block_fp8,
+    )
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.moe.topk import TopKOutputChecker
+    from sglang.srt.runtime_context import get_exec
+
+    topk = dispatch_output.topk_output
+    config = get_exec()
+    if (
+        config.deterministic.enable_deterministic_inference
+        or config.moe.enable_fused_moe_sum_all_reduce
+        or (config.comm.enable_symm_mem and not runner_config.inplace)
+        or is_batch_invariant_mode_enabled()
+        or not TopKOutputChecker.format_is_standard(topk)
+    ):
+        return None
+
+    args = (
+        x,
+        quant_info.w13_weight,
+        quant_info.w2_weight,
+        quant_info.w13_scale,
+        quant_info.w2_scale,
+        topk.topk_weights,
+        topk.topk_ids,
+    )
+    if not can_use_routed_block_fp8(*args):
+        return None
+    return routed_block_fp8(
+        *args,
+        inplace=runner_config.inplace,
+        routed_scaling_factor=runner_config.routed_scaling_factor,
+    )
+
+
 @register_fused_func("none", "triton")
 def fused_experts_none_to_triton(
     dispatch_output: StandardDispatchOutput,
@@ -263,6 +343,15 @@ def fused_experts_none_to_triton(
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+
+    if (
+        quant_info.use_fp8_w8a8
+        and is_cuda()
+        and envs.SGLANG_OPT_HOPPER_BLOCK_FP8_MOE.get()
+    ):
+        output = _try_routed_block_fp8(dispatch_output, quant_info, runner_config)
+        if output is not None:
+            return StandardCombineInput(hidden_states=output)
 
     sm120_output = _try_routed_bf16_sm120(dispatch_output, quant_info, runner_config)
     if sm120_output is not None:
