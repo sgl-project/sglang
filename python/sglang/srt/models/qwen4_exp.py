@@ -1344,13 +1344,8 @@ class Qwen4ExpPLELayer(nn.Module):
             bias=False,
         )
         nn.init.zeros_(self.conv1d.weight)
-        # A gather on its own stream waits there for the previous forward, which the PP
-        # copy engine avoids (pp_copy_engine.py).
         self._prefetch_stream = (
-            torch.get_device_module().Stream()
-            if config.ple_offload_embedding
-            and get_parallel().pp_transport_backend != "copy_engine"
-            else None
+            torch.get_device_module().Stream() if config.ple_offload_embedding else None
         )
         self._graph_prefetch_buffers = {}
         self._eager_prefetch_buffer = None
@@ -1580,6 +1575,10 @@ class Qwen4ExpPLELayer(nn.Module):
     ) -> None:
         """Gather PLE rows via UVA while the preceding decoder layer runs."""
         if self._prefetch_stream is None:
+            return
+        # A gather on its own stream waits there for the previous forward, which the PP
+        # copy engine avoids (pp_copy_engine.py).
+        if get_parallel().pp_transport_backend == "copy_engine":
             return
         if self._prefetch_state is not None:
             raise RuntimeError("PLE prefetch state was not consumed before reuse")

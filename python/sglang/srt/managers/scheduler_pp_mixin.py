@@ -67,6 +67,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
+    get_context,
     get_disagg,
     get_exec,
     get_parallel,
@@ -1408,6 +1409,11 @@ class SchedulerPPMixin:
             logger.warning("PP transport: nccl (%s)", refusal)
         else:
             logger.info("PP transport: nccl")
+        # Model code that avoids streams of its own beside the copy engine reads this.
+        get_context().override(
+            "pp_copy_engine",
+            pp_transport_backend="copy_engine" if refusal is None else "nccl",
+        )
 
     def maybe_connect_pp_nccl_neighbours(self: Scheduler) -> None:
         if self.pp_copy_engine is None:

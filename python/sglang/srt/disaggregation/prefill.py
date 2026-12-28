@@ -536,7 +536,7 @@ def _prefetch_last_send_indices(
     shared hardware queues, and the send waits for them. ``rows_final``: that
     forward has ended, so a sender that needs completed copies takes them here
     too. Unified memory may remap ids before the send: not there."""
-    if scheduler.enable_staging:
+    if scheduler.enable_staging and not rows_final:
         return
     for req in reqs:
         sender = getattr(req, "disagg_kv_sender", None)
@@ -2677,7 +2677,6 @@ class SchedulerDisaggregationPrefillMixin:
         if not (
             prefetched is not None
             and last
-            and not self.enable_staging
             and prefetched.end == end_idx
             and prefetched.decode_prefix_len == req.disagg_decode_prefix_len
             and start_idx >= prefetched.start
@@ -2750,8 +2749,9 @@ class SchedulerDisaggregationPrefillMixin:
             indices_event = None
             if prefetched is not None:
                 skip = (seg_start - prefetched.start) // page_size
-                page_indices = prefetched.pages[skip:]
-                ledger_page_indices = prefetched.ledger_pages[skip:]
+                stop = -(-(seg_end - prefetched.start) // page_size)
+                page_indices = prefetched.pages[skip:stop]
+                ledger_page_indices = prefetched.ledger_pages[skip:stop]
                 indices_event = prefetched.event
             else:
                 page_indices, ledger_page_indices = _send_page_indices(

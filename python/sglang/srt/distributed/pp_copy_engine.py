@@ -18,7 +18,8 @@ write to a word of this rank's own memory, then a copy of that word.
 No stream but the forward's holds compute work that waits for a forward: on Hopper such
 work can add over 1 us to the launch of each of the running forward's kernels. A copy
 within the GPU is compute work, so a send goes behind its forward on the same stream; a
-receive only waits, copies between GPUs and writes flags.
+receive only waits, copies between GPUs and writes flags. The exception is the NCCL send
+of the last stage's outputs, for a batch whose outputs go around the ring.
 The metadata of every message (keys, shapes, dtypes, offsets) travels on the PP group's
 CPU channel, in send order.
 """
