@@ -23,6 +23,7 @@ from sglang.srt.kv_canary.storage.api import PoolKind
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
+    MHATokenToKVPool,
     MHATokenToKVPoolFP4,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -389,6 +390,73 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
         patch_label_copy(pool, labels=torch.empty(0))
         with self.assertRaisesRegex(ValueError, "list of layers"):
             pool.get_cpu_copy(torch.tensor([1]))
+
+
+class TestFp4BackupCarriesItsScales(PoolPatcherHelper, CustomTestCase):
+    """An FP4 KV cache keeps per-slot block scales beside its packed K and V,
+    and its CPU copy, the MHA one, moves them with K and V: rows restored into
+    reused slots dequantize to the values backed up. The canary claims
+    retraction carriage for such a pool, so PD decode on a supported platform takes it."""
+
+    def test_restored_rows_bring_their_scales(self):
+        from sglang.srt.kv_canary.gate import (
+            CanaryGateConfig,
+            refuse_unsupported_at_install,
+        )
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4MXBlock16KVCacheMethod,
+        )
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        pool = MHATokenToKVPool(
+            size=16,
+            page_size=1,
+            head_num=2,
+            head_dim=32,
+            dtype=torch.float4_e2m1fn_x2,
+            layer_num=2,
+            device=self.device,
+            enable_memory_saver=False,
+            quant_method=FP4MXBlock16KVCacheMethod(),
+        )
+        src = torch.tensor([3, 4], device=self.device)
+        dst = torch.tensor([9, 10], device=self.device)
+        # Source rows (K, V, K scales, V scales) = (1, 3, 5, 7); the reused
+        # destination slots hold old scales 6 and 8, which the restore replaces.
+        for layer in range(pool.layer_num):
+            pool.k_buffer[layer][src] = 1
+            pool.v_buffer[layer][src] = 3
+            pool.k_scale_buffer[layer][src] = 5
+            pool.v_scale_buffer[layer][src] = 7
+            pool.k_scale_buffer[layer][dst] = 6
+            pool.v_scale_buffer[layer][dst] = 8
+        backed_up = [
+            FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                pool.k_buffer[layer][src], pool.k_scale_buffer[layer][src]
+            )
+            for layer in range(pool.layer_num)
+        ]
+        pool.load_cpu_copy(pool.get_cpu_copy(src), dst)
+        for layer in range(pool.layer_num):
+            self.assertTrue(bool((pool.k_buffer[layer][dst] == 1).all()))
+            self.assertTrue(bool((pool.v_buffer[layer][dst] == 3).all()))
+            self.assertTrue(bool((pool.k_scale_buffer[layer][dst] == 5).all()))
+            self.assertTrue(bool((pool.v_scale_buffer[layer][dst] == 7).all()))
+            restored = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                pool.k_buffer[layer][dst], pool.k_scale_buffer[layer][dst]
+            )
+            self.assertTrue(torch.equal(restored, backed_up[layer]))
+        self.assertTrue(StaticCanaryStorage.retraction_carried(pool))
+        config = CanaryGateConfig(
+            backends=("trtllm_mha", "trtllm_mha"), disaggregation_mode="decode"
+        )
+        if torch.version.hip is not None:
+            with self.assertRaisesRegex(ValueError, "ROCm is unsupported"):
+                refuse_unsupported_at_install(pool=pool, config=config)
+        else:
+            refuse_unsupported_at_install(pool=pool, config=config)
 
 
 class TestCanaryBufferBudget(PoolPatcherHelper, CustomTestCase):

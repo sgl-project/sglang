@@ -255,6 +255,23 @@ class FlashAttentionBackend(AttentionBackend):
     # KV-index buffers directly, so it needs no backend-private replay state.
     supports_full_cuda_graph_chunked_prefix = True
 
+    def canary_physical_rows_refusal(
+        self, forward_mode: ForwardMode, *, sub_pool: str = IdSpaceKind.FULL
+    ) -> Optional[str]:
+        if (
+            self.use_mla
+            and self.page_size > 1
+            and forward_mode.is_extend_without_speculative()
+        ):
+            if self.fa_impl_ver == 4 and not get_platform().is_sm100_or_sm110:
+                return "paged FA4 MLA prefill requires SM100/SM110"
+            if (
+                not get_schedule().disable_chunked_prefix_cache
+                and self.mla_page_log is None
+            ):
+                return "paged MLA prefill requires a checked token gather"
+        return None
+
     def gather_mla_pages(self, requests, starts, lengths, indptr, out):
         """Check the actual MHA gather against the same table borrowed by the canary."""
         from sglang.kernels.ops.kv_canary.page_gather import gather_mla_pages

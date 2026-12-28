@@ -4168,7 +4168,7 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
 
 
 class MHATokenToKVPoolFP4(MHATokenToKVPool):
-    kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks")
+    kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks", packed_fp4=True)
 
     def _create_buffers(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):

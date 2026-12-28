@@ -75,6 +75,11 @@ class SimplePhaseChecker:
         self._enable_assert_device.fill_(1)
         _host_debug("[SimplePhaseChecker.enable_assert] assert ENABLED")
 
+    def disable_assert(self) -> None:
+        """Disable the device-side assert in place without changing phase."""
+        self._enable_assert_device.fill_(0)
+        _host_debug("[SimplePhaseChecker.disable_assert] assert DISABLED")
+
     def update(
         self,
         *,

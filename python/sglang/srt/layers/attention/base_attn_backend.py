@@ -177,6 +177,16 @@ class AttentionBackend(ABC):
         """
         return None
 
+    def canary_physical_rows_refusal(
+        self,
+        forward_mode: ForwardMode,
+        *,
+        sub_pool: str = IdSpaceKind.FULL,
+    ) -> Optional[str]:
+        """Return why ``physical_rows`` cannot cover every reachable execution
+        of ``forward_mode`` for ``sub_pool`` on this backend, or None."""
+        return None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.
 

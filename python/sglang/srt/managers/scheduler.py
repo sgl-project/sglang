@@ -1274,6 +1274,9 @@ class Scheduler(
 
         # FIXME: move tp worker's init logic outside of the scheduler.
         if use_mlx():
+            from sglang.srt.kv_canary.gate import refuse_mlx_if_canary_enabled
+
+            refuse_mlx_if_canary_enabled()
             from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker
 
             self.tp_worker = MlxTpModelWorker(**worker_kwargs)

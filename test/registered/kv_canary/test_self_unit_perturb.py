@@ -225,7 +225,7 @@ class TestRealKvPostForwardPerturb(CustomTestCase):
         diff = source.tensor != source_snapshot
         self.assertEqual(int(diff.sum().item()), 1)
         self.assertTrue(bool(diff[2, 0].item()))
-        self.assertEqual(int(source.tensor[2, 0].item()), 0 ^ 0xFF)
+        self.assertEqual(int(source.tensor[2, 0].item()), 1)
         self.assertTrue(torch.equal(group.labels, labels_snapshot))
 
 
@@ -334,7 +334,7 @@ class TestRealKvUsedPerturb(CustomTestCase):
             manager.perturb_real_kv_used(forward_batch)
 
         expected = snapshot.clone()
-        expected[2, 0] = int(snapshot[2, 0].item()) ^ 0xFF
+        expected[2, 0] = int(snapshot[2, 0].item()) ^ 1
         self.assertTrue(torch.equal(source.tensor, expected))
 
     def test_flip_first_byte_in_source_maps_swa_logical_slot_through_lut(
@@ -357,9 +357,9 @@ class TestRealKvUsedPerturb(CustomTestCase):
         snapshot = source.tensor.clone()
         result = flip_first_byte_in_source(group=group, source=source, slot_idx=1)
 
-        self.assertEqual(result, (1, 16, int(snapshot[1, 16].item())))
+        self.assertEqual(result, (1, 16, 48, 49))
         expected = snapshot.clone()
-        expected[1, 16] = int(snapshot[1, 16].item()) ^ 0xFF
+        expected[1, 16] = int(snapshot[1, 16].item()) ^ 1
         self.assertTrue(torch.equal(source.tensor, expected))
 
     def test_warmup_gate_prevents_perturbation_when_probabilities_are_one(self) -> None:
@@ -452,7 +452,7 @@ class TestRealKvUnusedCachePerturb(CustomTestCase):
             manager.perturb_real_kv_unused_cache(None)
 
         expected = snapshot.clone()
-        expected[3, 0] = int(snapshot[3, 0].item()) ^ 0xFF
+        expected[3, 0] = int(snapshot[3, 0].item()) ^ 1
         self.assertTrue(torch.equal(source.tensor, expected))
 
     def test_pick_sweep_slot_for_group_skips_locked_radix_nodes(self) -> None:
@@ -546,7 +546,7 @@ class TestPerturbUtils(CustomTestCase):
         """Verify a physical SWA slot selected from sweep is not LUT-translated again."""
         group = make_band(kind=PoolKind.SWA, has_real_kv=True)
         source = group.real_kv_sources[0]
-        source.tensor[2, 0] = 0x12
+        source.tensor[2, 0] = 0xFE
         source.tensor[3, 0] = 0x34
 
         result = flip_first_byte_in_source(
@@ -556,8 +556,8 @@ class TestPerturbUtils(CustomTestCase):
             slot_is_physical=True,
         )
 
-        self.assertEqual(result, (2, 0, 0x12))
-        self.assertEqual(int(source.tensor[2, 0].item()), 0xED)
+        self.assertEqual(result, (2, 0, 0xFE, 0xFC))
+        self.assertEqual(int(source.tensor[2, 0].item()), 0xFC)
         self.assertEqual(int(source.tensor[3, 0].item()), 0x34)
 
     def test_flip_first_byte_in_wider_dtype_source_flips_exactly_one_byte(
@@ -566,7 +566,7 @@ class TestPerturbUtils(CustomTestCase):
         """Verify byte indexing works on wider-dtype RealKvSource views."""
         raw = torch.zeros((2, 16), dtype=torch.int16, device=DEFAULT_DEVICE)
         raw_bytes = raw.view(torch.uint8)
-        raw_bytes[0, 16] = 0x5A
+        raw_bytes[0, 16] = 0x80
         source = RealKvSource(
             tensor=raw,
             page_size=2,
@@ -578,10 +578,10 @@ class TestPerturbUtils(CustomTestCase):
 
         result = flip_first_byte_in_source(group=group, source=source, slot_idx=1)
 
-        self.assertEqual(result, (0, 16, 0x5A))
+        self.assertEqual(result, (0, 16, 0x80, 0x81))
         diff = raw_bytes != before
         self.assertEqual(int(diff.sum().item()), 1)
-        self.assertEqual(int(raw_bytes[0, 16].item()), 0xA5)
+        self.assertEqual(int(raw_bytes[0, 16].item()), 0x81)
 
 
 if __name__ == "__main__":
