@@ -5,6 +5,9 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
+from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
+    contiguous_strided_rows,
+)
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -430,6 +433,14 @@ class ZImageAttention(nn.Module):
             dropout_rate=0,
             softmax_scale=None,
             causal=False,
+            capture_dense_attention=(
+                "cudnn"
+                if _is_cuda
+                and quant_config is None
+                and current_platform.get_device_capability() == (10, 3)
+                and get_world_size() == 1
+                else False
+            ),
         )
 
         self.rotary_emb = RotaryEmbedding(
@@ -500,10 +511,10 @@ class ZImageAttention(nn.Module):
                 dim=-1,
             )
             if not try_native_qk_norm:
-                q = q.contiguous()
-                k = k.contiguous()
+                q = contiguous_strided_rows(q)
+                k = contiguous_strided_rows(k)
             if not keep_strided_v:
-                v = v.contiguous()
+                v = contiguous_strided_rows(v)
         else:
             q, _ = self.to_q(hidden_states)
             k, _ = self.to_k(hidden_states)
@@ -1931,7 +1942,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         sp_world_size = get_sp_world_size()
         joint_sp = self.shard_joint_sequence and sp_world_size > 1
         if joint_sp:
-            from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+            from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
                 gather_seq,
             )
             from sglang.multimodal_gen.runtime.models.dits.zimage_joint_sp import (

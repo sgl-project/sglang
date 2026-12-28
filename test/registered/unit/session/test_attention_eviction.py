@@ -475,6 +475,7 @@ def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking
         hi.priority = 1
         adder = NS(
             chunked_req_waits=False,
+            mm_patches_fit=lambda req: True,
             running_batch=NS(reqs=[built]),
             preempt_list=[],
             priority_scheduling_preemption_threshold=0,
