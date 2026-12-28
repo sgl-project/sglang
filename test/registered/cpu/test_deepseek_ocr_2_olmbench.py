@@ -1,7 +1,9 @@
 """Nightly olmOCR-bench accuracy test for DeepSeek-OCR-2 on CPU (Xeon).
 
-GSM8K does not apply to this OCR model, so the full olmOCR-bench is run via
-``benchmark/ocr/bench_sglang.py`` against a server launched by this test.
+GSM8K does not apply to this OCR model, so olmOCR-bench is run via
+``benchmark/ocr/bench_sglang.py`` against a server launched by this test
+(defaulting to the first 50 pages per split; set OLMOCR_BENCH_MAX_SAMPLES=-1
+for the full 1,403-page benchmark).
 The dataset location is passed through the OLMOCR_BENCH_DIR env var.
 
 Registry: nightly-test-cpu-intel suite
@@ -25,7 +27,8 @@ from sglang.test.test_utils import (
     write_github_step_summary,
 )
 
-register_cpu_ci(est_time=7200, suite="nightly-test-cpu-intel")
+# 50 pages/split (~336 pages) takes ~45m including startup, well under the 3h limit.
+register_cpu_ci(est_time=3000, suite="nightly-test-cpu-intel")
 
 # test/registered/cpu/<this file> -> parents[3] is the repo root.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -44,14 +47,14 @@ _ALL_SPLITS = {
 
 class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
     model = "deepseek-ai/DeepSeek-OCR-2"
-    # Unweighted mean of per-split scores; H200 reference is 79.5%.
-    accuracy = 0.775
+    # Unweighted mean of per-split scores on the 50-page/split subset (Xeon measured 80.3%).
+    accuracy = 0.78
     # Errored samples are dropped from the score, so cap how many may be dropped.
     max_error_rate = 0.01
-    # Full run at concurrency 4 took ~3.6h, over the 3h per-file limit.
     concurrency = int(os.environ.get("OLMOCR_BENCH_CONCURRENCY", "8"))
     split = os.environ.get("OLMOCR_BENCH_SPLIT", "all")
-    max_samples = int(os.environ.get("OLMOCR_BENCH_MAX_SAMPLES", "-1"))
+    # Deterministic per-split slice (336/1403 pages); set -1 for the full benchmark.
+    max_samples = int(os.environ.get("OLMOCR_BENCH_MAX_SAMPLES", "50"))
 
     @classmethod
     def setUpClass(cls):
