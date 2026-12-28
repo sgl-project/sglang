@@ -1,5 +1,6 @@
 import glob
 import json
+import math
 import os
 import random
 import re
@@ -149,6 +150,8 @@ class VBenchDataset(BaseDataset):
                 if line:
                     prompts.append({"prompt": line})
 
+        if not prompts:
+            raise ValueError(f"No non-empty VBench prompts in {path}")
         return self._resize_data(prompts)
 
     def _auto_download_i2v_dataset(self) -> Optional[str]:
@@ -322,7 +325,20 @@ class RandomDataset(BaseDataset):
         self.random_request_config = args.random_request_config
         if self.random_request_config:
             self.random_request_config = json.loads(self.random_request_config)
-            weights = [p.pop("weight") for p in self.random_request_config]
+            weights = []
+            for index, profile in enumerate(self.random_request_config):
+                weight = profile.pop("weight", None)
+                if (
+                    not isinstance(weight, (int, float))
+                    or not math.isfinite(weight)
+                    or weight < 0
+                ):
+                    raise ValueError(
+                        f"Random profile {index} needs a finite, nonnegative weight"
+                    )
+                weights.append(weight)
+            if not any(weights):
+                raise ValueError("At least one random profile needs a positive weight")
             seed = args.random_request_seed
             rng = random.Random(seed)
             self._sampled_requests = rng.choices(
