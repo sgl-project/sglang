@@ -264,7 +264,12 @@ class GRPagedKVState:
         self.step += 1
         self._prepared_topk_indices = None
 
-    def release(self, free_tokens: Callable[[torch.Tensor], None]) -> None:
+    def release(
+        self,
+        free_tokens: Callable[[torch.Tensor], None],
+        *,
+        catalog_complete: bool = False,
+    ) -> None:
         """Retire once, including aborts before member rows were created.
 
         Cover the latest model/selection and this stream's metadata work before
@@ -273,8 +278,13 @@ class GRPagedKVState:
         if self.released:
             return
         if self.has_reservation and self.beam_pages.is_cuda:
-            self.wait_selection_ready()
-            torch.cuda.current_stream(self.beam_pages.device).synchronize()
+            if catalog_complete and self._selection_ready is not None:
+                # The terminal selection follows the group's final forward and
+                # relay. Later batches on the schedule stream do not use its KV.
+                self._selection_ready.synchronize()
+            else:
+                self.wait_selection_ready()
+                torch.cuda.current_stream(self.beam_pages.device).synchronize()
         if self.has_reservation and self.beam_pages.numel():
             # Free one representative token per whole owned page through the
             # caller's storage interface. At P=1 each token is its own page.

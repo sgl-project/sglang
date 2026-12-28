@@ -89,7 +89,11 @@ def free_member_rows(group, storage) -> None:
     paged_state = group.gr_paged_kv
     if paged_state is not None:
         # Reservation precedes prefill/member spawn, including D=1 and errors.
-        paged_state.release(storage.free_tokens)
+        paged_state.release(
+            storage.free_tokens,
+            catalog_complete=group.catalog is not None
+            and group.final_results is not None,
+        )
     if group.member_rows is None:
         return
     leader = group.leader

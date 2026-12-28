@@ -702,7 +702,19 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         scores = group.frontier_cum_logprobs[: n + 1]
         # A sole legal child adds zero log probability. Preserve topk's tie order
         # by falling back on any tie inside or at the edge of the returned set.
-        if not bool(forced.all() & (scores[:-1] > scores[1:]).all()):
+        can_finish = forced.all() & (scores[:-1] > scores[1:]).all()
+        if nodes.is_cuda and group.device_history:
+            group.stage_catalog_finish(
+                tick,
+                can_finish,
+                FinalSelect(
+                    tokens=catalog.tokens[starts.clamp_max(catalog.tokens.numel() - 1)],
+                    parent_idx=torch.arange(n, device=nodes.device),
+                    cum_logprobs=scores[:n],
+                ),
+            )
+            return False
+        if not bool(can_finish):
             return False
         group.advance_final_frontier(
             FinalSelect(
@@ -805,7 +817,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
             # Length placeholder only; the DAG owns history and member rows
             # have no host state.
-            group.leader.output_ids.append(0)
+            if group._catalog_finish is None:
+                group.leader.output_ids.append(0)
         self._stash_next_tokens(rows, next_tokens)
         if group.gr_paged_kv is not None:
             group.gr_paged_kv.record_selection_ready()

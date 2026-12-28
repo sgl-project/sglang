@@ -39,6 +39,7 @@ from sglang.srt.beam_search.types import (
     PACKED_TOKEN_DTYPE,
     PackedBeamOutput,
 )
+from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.catalog import DeviceItemCatalog
@@ -113,9 +114,9 @@ class BeamGroup:
         self._device_parents: List[torch.Tensor] = []
         self._device_final_tokens: Optional[torch.Tensor] = None
         self._device_final_cum_logprobs: Optional[torch.Tensor] = None
-        # Selection results staged by the launch half as (forward tick, sel),
-        # consumed in tick order by commit.
+        # Pending selections and their optional score checks, in commit order.
         self._pending_steps: List[tuple] = []
+        self._catalog_finish = None
         # Set once by the coordinator when the group leaves the live set
         # (finish / abort / dead-leader); guards double bookkeeping.
         self.retired = False
@@ -191,7 +192,28 @@ class BeamGroup:
 
     def launch_complete(self) -> bool:
         """Whether the launch half has already staged the terminal selection."""
+        if self._catalog_finish is not None:
+            self._resolve_catalog_finish()
         return self.num_generated >= self.max_new_tokens
+
+    def stage_catalog_finish(self, tick: int, forced: torch.Tensor, sel: FinalSelect):
+        # Prepare the optional final token on the selection stream. Wait only
+        # when filtering the next batch or committing this tick.
+        flag = async_d2h(forced)
+        output = self._stage_catalog_output(sel)
+        ready = torch.cuda.current_stream(forced.device).record_event()
+        self._catalog_finish = (tick, flag, ready, sel, output)
+
+    def _resolve_catalog_finish(self):
+        tick, flag, ready, sel, output = self._catalog_finish
+        self._catalog_finish = None
+        ready.synchronize()
+        if bool(flag):
+            # The preceding selection already checks every score in this prefix.
+            self.num_generated += 1
+            self._pending_steps.append((tick, sel, None, None, output))
+        elif self.leader is not None:
+            self.leader.output_ids.append(0)
 
     def advance_frontier(self, sel: SelectResult, tick: int = 0) -> None:
         """Launch half of one selection step: evolve the frontier tensor and
@@ -199,14 +221,52 @@ class BeamGroup:
         assert self.state == BeamGroupState.DECODING
         self.frontier_cum_logprobs = sel.new_cum_logprobs
         self.num_generated += 1
-        self._pending_steps.append((tick, sel))
+        self._stage_selection(tick, sel)
 
     def advance_final_frontier(self, sel: FinalSelect, tick: int = 0) -> None:
         """Launch half of a length-terminated step: stage only (the final step
         needs no next frontier)."""
         assert self.state == BeamGroupState.DECODING
         self.num_generated += 1
-        self._pending_steps.append((tick, sel))
+        self._stage_selection(tick, sel)
+
+    def _stage_selection(self, tick: int, sel: SelectResult | FinalSelect) -> None:
+        finite = ready = output = None
+        if self.catalog is not None:
+            scores = (
+                sel.cum_logprobs
+                if isinstance(sel, FinalSelect)
+                else sel.new_cum_logprobs
+            )
+            finite = torch.isfinite(scores).all()
+            if scores.is_cuda:
+                # Queue the check before a later batch can occupy the forward stream.
+                finite = async_d2h(finite)
+                if (
+                    self.device_history
+                    and isinstance(sel, FinalSelect)
+                    and self.num_generated == self.max_new_tokens
+                ):
+                    output = self._stage_catalog_output(sel)
+                ready = torch.cuda.current_stream(scores.device).record_event()
+        self._pending_steps.append((tick, sel, finite, ready, output))
+
+    def _stage_catalog_output(self, sel: FinalSelect):
+        # A preceding selection can still be pending, including a forced
+        # terminal token's parent on the same tick.
+        history = list(zip(self._device_tokens, self._device_parents))
+        for _, step, *_ in self._pending_steps:
+            history.append((step.next_tokens, step.parent_idx))
+        n = self.num_return
+        path = [sel.tokens[:n]]
+        indices = sel.parent_idx[:n]
+        for i in reversed(range(len(history))):
+            tokens, parents = history[i]
+            path.append(tokens[indices])
+            if i:
+                indices = parents[indices]
+        tokens = torch.stack(path[::-1], dim=1)
+        return async_d2h(tokens), async_d2h(sel.cum_logprobs[:n])
 
     def last_staged_selection(self):
         """The most recently staged selection (SelectResult or FinalSelect)."""
@@ -214,37 +274,38 @@ class BeamGroup:
 
     def clear_staged(self) -> None:
         """Drop every staged selection without committing it."""
+        self._catalog_finish = None
         self._pending_steps.clear()
 
     def commit_pending(self, up_to_tick: Optional[int] = None) -> bool:
         """Deferred half: consume staged selections into the DAG (the D2H sync
         point). Returns True when this commit finishes the group."""
         if self.state == BeamGroupState.FINISHED:
-            self._pending_steps.clear()
+            self.clear_staged()
             return False
+        if self._catalog_finish is not None and (
+            up_to_tick is None or self._catalog_finish[0] <= up_to_tick
+        ):
+            self._resolve_catalog_finish()
         while self._pending_steps:
-            tick, sel = self._pending_steps[0]
+            tick, sel, finite, ready, output = self._pending_steps[0]
             # Tick gate: copy_done covers only kernels enqueued up to that
             # forward, so a later-staged step may not be readable yet.
             if up_to_tick is not None and tick > up_to_tick:
                 break
             self._pending_steps.pop(0)
-            if self.catalog is not None:
-                scores = (
-                    sel.cum_logprobs
-                    if isinstance(sel, FinalSelect)
-                    else sel.new_cum_logprobs
-                )
-                if not bool(torch.isfinite(scores).all()):
-                    from sglang.srt.managers.req_types import FINISH_ABORT
+            if ready is not None:
+                ready.synchronize()
+            if finite is not None and not bool(finite):
+                from sglang.srt.managers.req_types import FINISH_ABORT
 
-                    self.leader.request_finish(
-                        FINISH_ABORT("Catalog selection produced non-finite scores.")
-                    )
-                    self._pending_steps.clear()
-                    return True
+                self.leader.request_finish(
+                    FINISH_ABORT("Catalog selection produced non-finite scores.")
+                )
+                self.clear_staged()
+                return True
             finished = (
-                self._commit_final(sel)
+                self._commit_final(sel, output)
                 if isinstance(sel, FinalSelect)
                 else self._commit_step(sel)
             )
@@ -294,22 +355,20 @@ class BeamGroup:
             return True
         return False
 
-    def _commit_final(self, sel: FinalSelect) -> bool:
+    def _commit_final(self, sel: FinalSelect, output=None) -> bool:
         new_len = self.num_committed + 1
         if self.device_history:
-            parent_idx = sel.parent_idx
-            reversed_tokens = [sel.tokens]
-            for tokens, parents in zip(
-                reversed(self._device_tokens),
-                reversed(self._device_parents),
-            ):
-                reversed_tokens.append(tokens[parent_idx])
-                parent_idx = parents[parent_idx]
-            self._device_final_tokens = torch.stack(
-                list(reversed(reversed_tokens)),
-                dim=1,
-            )
-            self._device_final_cum_logprobs = sel.cum_logprobs
+            if output is None:
+                parent_idx = sel.parent_idx
+                reversed_tokens = [sel.tokens]
+                for tokens, parents in zip(
+                    reversed(self._device_tokens),
+                    reversed(self._device_parents),
+                ):
+                    reversed_tokens.append(tokens[parent_idx])
+                    parent_idx = parents[parent_idx]
+                output = torch.stack(reversed_tokens[::-1], dim=1), sel.cum_logprobs
+            self._device_final_tokens, self._device_final_cum_logprobs = output
             self._device_tokens.clear()
             self._device_parents.clear()
             self.num_committed = new_len
