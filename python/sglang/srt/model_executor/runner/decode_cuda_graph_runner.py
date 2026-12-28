@@ -142,6 +142,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_parallel,
     get_platform,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.utils import empty_context, get_available_gpu_memory
@@ -2396,13 +2397,45 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         elif self.model_runner.spec_algorithm.uses_block_verify():
             from sglang.srt.speculative.dflash_info import DFlashVerifyInput
             from sglang.srt.speculative.dflash_utils import (
+                resolve_dflash_tree_verify_blocker,
                 resolve_dflash_verify_mask_policy,
             )
+            from sglang.srt.speculative.ragged_verify import (
+                RaggedVerifyMode,
+                read_ragged_verify_mode,
+            )
 
-            # Avoid enabling custom-mask modes during graph capture for backends that
-            # can express DFLASH verify via their built-in causal path.
-            _, build_custom_mask = resolve_dflash_verify_mask_policy(
+            spec_cfg = get_spec()
+            draft_cfg = (
+                self.model_runner.spec_aux_config.draft_model_config.hf_config
+                if self.model_runner.spec_aux_config is not None
+                and self.model_runner.spec_aux_config.draft_model_config is not None
+                else None
+            )
+            backend_name, _ = resolve_dflash_verify_mask_policy(
                 self.model_runner.attn_backend
+            )
+            is_dflash_tree = (
+                resolve_dflash_tree_verify_blocker(
+                    selector_mode=spec_cfg.speculative_dflash_selector,
+                    is_draft_worker=self.model_runner.is_draft_worker,
+                    spec_algorithm=self.model_runner.spec_algorithm,
+                    block_size=self.captured_req_width,
+                    model_config=self.model_runner.model_config,
+                    draft_hf_config=draft_cfg,
+                    attn_backend_name=backend_name,
+                    page_size=get_schedule().page_size,
+                    ragged_verify_compact=(
+                        read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+                    ),
+                )
+                is None
+            )
+            # Avoid enabling custom-mask modes during graph capture for backends that
+            # can express linear DFLASH verify via their built-in causal path.
+            _, build_custom_mask = resolve_dflash_verify_mask_policy(
+                self.model_runner.attn_backend,
+                is_tree=is_dflash_tree,
             )
             spec_info = DFlashVerifyInput(
                 draft_token=None,
@@ -2418,6 +2451,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     if (self.model_runner.is_draft_worker or not build_custom_mask)
                     else self.buffers.custom_mask
                 ),
+                is_tree=is_dflash_tree,
                 capture_hidden_mode=(
                     CaptureHiddenMode.NULL
                     if self.model_runner.is_draft_worker

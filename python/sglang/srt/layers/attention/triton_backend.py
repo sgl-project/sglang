@@ -346,12 +346,46 @@ class TritonAttnBackend(AttentionBackend):
         self.target_verify_num_tokens_per_req = model_runner.decode_num_tokens_per_req()
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.topk = get_spec().speculative_eagle_topk or 0
+        from sglang.srt.speculative.dflash_utils import (
+            resolve_dflash_tree_verify_blocker,
+        )
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        _spec_aux = getattr(model_runner, "spec_aux_config", None)
+        _draft_hf_cfg = (
+            _spec_aux.draft_model_config.hf_config
+            if _spec_aux is not None and _spec_aux.draft_model_config is not None
+            else None
+        )
+        self.use_dflash_tree_verify = (
+            resolve_dflash_tree_verify_blocker(
+                selector_mode=get_spec().speculative_dflash_selector,
+                is_draft_worker=model_runner.is_draft_worker,
+                spec_algorithm=model_runner.spec_algorithm,
+                block_size=get_spec().speculative_num_draft_tokens,
+                model_config=model_runner.model_config,
+                draft_hf_config=_draft_hf_cfg,
+                attn_backend_name=type(self).__name__,
+                page_size=self.page_size,
+                ragged_verify_compact=(
+                    read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+                ),
+            )
+            is None
+        )
         # Split-KV verify is bit-equivalent only for a pure-causal chain (topk==1)
         # and runs on gfx95 and CUDA (its HIP-only launch kwargs are gated inside
         # verify_splitkv.py); else fall back to extend_attention_fwd. On CUDA that
         # fallback loops the whole prefix serially per (seq, head), so long-context
         # verify degrades linearly with prefix length.
-        self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
+        self.use_verify_splitkv = (
+            (_is_cuda or is_gfx95_supported())
+            and self.topk == 1
+            and not self.use_dflash_tree_verify
+        )
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
         # GQA with exactly one TP-local KV head.
@@ -996,7 +1030,8 @@ class TritonAttnBackend(AttentionBackend):
             self._verify_mask.buffer if self._verify_mask is not None else None
         )
         if spec_info is not None and spec_info.custom_mask is not None:
-            custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
+            if spec_info.custom_mask.data_ptr() != custom_mask.data_ptr():
+                custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
         else:
             custom_mask = None
         seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
@@ -2334,6 +2369,7 @@ class TritonAttnBackend(AttentionBackend):
             verify_fwd = None
         if (
             verify_fwd is not None
+            and custom_mask is None
             and score_mod is None
             and forward_batch.forward_mode.is_target_verify()
             and verify_fwd(

@@ -406,6 +406,37 @@ class FlashAttentionBackend(AttentionBackend):
         self.needs_cpu_seq_lens = self._kv_shard_pool is not None
 
         self.topk = get_spec().speculative_eagle_topk or 0
+        from sglang.srt.speculative.dflash_utils import (
+            resolve_dflash_tree_verify_blocker,
+        )
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        _spec_aux = getattr(model_runner, "spec_aux_config", None)
+        _draft_hf_cfg = (
+            _spec_aux.draft_model_config.hf_config
+            if _spec_aux is not None and _spec_aux.draft_model_config is not None
+            else None
+        )
+        self.use_dflash_tree_verify = (
+            resolve_dflash_tree_verify_blocker(
+                selector_mode=get_spec().speculative_dflash_selector,
+                is_draft_worker=model_runner.is_draft_worker,
+                spec_algorithm=model_runner.spec_algorithm,
+                block_size=get_spec().speculative_num_draft_tokens,
+                model_config=model_runner.model_config,
+                draft_hf_config=_draft_hf_cfg,
+                attn_backend_name=type(self).__name__,
+                page_size=self.page_size,
+                ragged_verify_compact=(
+                    read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+                ),
+            )
+            is None
+        )
+        self._use_target_tree_verify = self.topk > 1 or self.use_dflash_tree_verify
         self.speculative_num_steps = speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         if (
@@ -797,7 +828,7 @@ class FlashAttentionBackend(AttentionBackend):
             forward_batch.forward_mode.is_target_verify()
             and self.fa_impl_ver == 4
             and self.runner_ids.reads_are_translated
-            and self.topk <= 1
+            and not self._use_target_tree_verify
             and forward_batch.encoder_lens is None
             and forward_batch.ragged_verify_layout is None
         )
@@ -1054,7 +1085,7 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 return
 
-            if forward_mode.is_target_verify() and self.topk > 1:
+            if forward_mode.is_target_verify() and self._use_target_tree_verify:
                 # topk>1 target verify: replay needs spec_info.positions and .custom_mask
                 # which are not populated at capture time.
                 self.forward_metadata = self.target_verify_metadata_topk_normal[bs]
@@ -1314,7 +1345,7 @@ class FlashAttentionBackend(AttentionBackend):
         delta bounds it."""
         if spec_info is None:
             return 0
-        if forward_mode.is_target_verify() and self.topk <= 1:
+        if forward_mode.is_target_verify() and not self._use_target_tree_verify:
             return self.speculative_num_draft_tokens
         if (
             forward_mode.is_decode_or_idle()
@@ -1667,7 +1698,7 @@ class FlashAttentionBackend(AttentionBackend):
             # TODO: we need to test this part for llama 4 eagle case
             self._maybe_init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
-            if self.topk <= 1:
+            if not self._use_target_tree_verify:
                 verify_seq_lens = self._ring_seq_lens(
                     forward_batch.forward_mode,
                     forward_batch.req_pool_indices,
@@ -1758,16 +1789,25 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata_expand.cache_seqlens_int32 = torch.empty(
                     num_queries, dtype=torch.int32, device=device
                 )
-                prepare_tree_spec_metadata(
-                    self.req_to_token,
-                    forward_batch.req_pool_indices,
-                    forward_batch.seq_lens,
-                    metadata.cu_seqlens_k,
-                    forward_batch.spec_info.custom_mask,
-                    metadata_expand.page_table,
-                    metadata_expand.cache_seqlens_int32,
-                    num_queries,
+                custom_mask = (
+                    forward_batch.spec_info.custom_mask
+                    if forward_batch.spec_info is not None
+                    else None
                 )
+                if custom_mask is not None:
+                    prepare_tree_spec_metadata(
+                        self.req_to_token,
+                        forward_batch.req_pool_indices,
+                        forward_batch.seq_lens,
+                        metadata.cu_seqlens_k,
+                        custom_mask,
+                        metadata_expand.page_table,
+                        metadata_expand.cache_seqlens_int32,
+                        num_queries,
+                    )
+                else:
+                    metadata_expand.page_table.zero_()
+                    metadata_expand.cache_seqlens_int32.zero_()
                 metadata_expand.cu_seqlens_k = torch.nn.functional.pad(
                     torch.cumsum(
                         metadata_expand.cache_seqlens_int32, dim=0, dtype=torch.int32
@@ -2259,7 +2299,7 @@ class FlashAttentionBackend(AttentionBackend):
         # - The overhead of duplicated computation of the common prefix part is small for sliding window layers (seq_len <= window_size), so we can just expand it.
         use_cascade_attn = (
             forward_batch.forward_mode.is_target_verify()
-            and self.topk > 1
+            and self._use_target_tree_verify
             and not is_swa_layer
         )
 
@@ -3479,7 +3519,7 @@ class FlashAttentionBackend(AttentionBackend):
                 max_kv_len=self.max_kv_len,
                 num_draft_tokens=self.speculative_num_draft_tokens,
                 device=self.device,
-                is_read=self.topk > 1,
+                is_read=self._use_target_tree_verify,
             )
 
             self.draft_extend_metadata = {
@@ -3522,7 +3562,7 @@ class FlashAttentionBackend(AttentionBackend):
                     device=self.device,
                 )
 
-        if self.topk > 1:
+        if self._use_target_tree_verify:
             self.target_verify_metadata_topk_normal = {
                 "cache_seqlens": torch.zeros(
                     max_bs, dtype=torch.int32, device=self.device
@@ -3724,7 +3764,7 @@ class FlashAttentionBackend(AttentionBackend):
                 self.decode_cuda_graph_metadata[bs] = metadata
 
         elif forward_mode.is_target_verify():
-            if self.topk <= 1:
+            if not self._use_target_tree_verify:
                 metadata.cache_seqlens_int32 = self.target_verify_metadata[
                     "cache_seqlens"
                 ][:bs]
@@ -4081,7 +4121,7 @@ class FlashAttentionBackend(AttentionBackend):
                         self._sched_meta_buf[n:] = 0
 
         elif forward_mode.is_target_verify():
-            if self.topk <= 1:
+            if not self._use_target_tree_verify:
                 metadata = self.target_verify_metadata[bs]
                 seq_lens = self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens)
                 if ragged_verify_layout is not None:
@@ -4130,16 +4170,26 @@ class FlashAttentionBackend(AttentionBackend):
 
                 # metadata_expand.max_seq_len_q = 1, already set in capture
                 # metadata_expand.cu_seqlens_q already set in capture
-                prepare_tree_spec_metadata(
-                    self.req_to_token,
-                    req_pool_indices,
-                    seq_lens,
-                    metadata.cu_seqlens_k,
-                    spec_info.custom_mask,
-                    metadata_expand.page_table,
-                    metadata_expand.cache_seqlens_int32,
-                    spec_info.positions.numel(),
-                )
+                custom_mask = spec_info.custom_mask if spec_info is not None else None
+                if custom_mask is not None:
+                    num_actual_tokens = (
+                        spec_info.positions.numel()
+                        if spec_info.positions is not None
+                        else bs * self.speculative_num_draft_tokens
+                    )
+                    prepare_tree_spec_metadata(
+                        self.req_to_token,
+                        req_pool_indices,
+                        seq_lens,
+                        metadata.cu_seqlens_k,
+                        custom_mask,
+                        metadata_expand.page_table,
+                        metadata_expand.cache_seqlens_int32,
+                        num_actual_tokens,
+                    )
+                else:
+                    metadata_expand.page_table.zero_()
+                    metadata_expand.cache_seqlens_int32.zero_()
                 metadata_expand.cu_seqlens_k[1:].copy_(
                     torch.cumsum(
                         metadata_expand.cache_seqlens_int32,

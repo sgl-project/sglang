@@ -198,12 +198,148 @@ def dflash_draft_cell_size_per_token(
     return int(num_kv_heads * kv_dim_per_head * int(draft_num_layers) * dtype_size)
 
 
-def resolve_dflash_verify_mask_policy(attn_backend: Any) -> tuple[str, bool]:
+_DFLASH_TREE_VERIFY_BACKENDS = frozenset(
+    {
+        "FlashInferAttnBackend",
+        "TritonAttnBackend",
+        "FlashAttentionBackend",
+    }
+)
+
+
+def resolve_dflash_verify_mask_policy(
+    attn_backend: Any, *, is_tree: bool = False
+) -> tuple[str, bool]:
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
     backend = attn_backend.resolve(ForwardMode.TARGET_VERIFY)
     backend_name = type(backend).__name__
+    if is_tree:
+        return backend_name, True
     return backend_name, (backend_name not in _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS)
+
+
+def resolve_dflash_tree_verify_blocker(
+    *,
+    selector_mode: str,
+    is_draft_worker: bool,
+    spec_algorithm: Any,
+    block_size: Optional[int],
+    model_config: Any,
+    draft_hf_config: Any,
+    attn_backend_name: str,
+    page_size: int,
+    ragged_verify_compact: bool = False,
+    need_mamba_verify_commit: bool = False,
+) -> Optional[str]:
+    """Return None when calibrated DFlash-2 tree target verify is supported."""
+    if selector_mode != "tree":
+        return f"selector mode is {selector_mode!r}"
+    if is_draft_worker:
+        return "draft worker always runs flat bidirectional block attention"
+    if not spec_algorithm.is_dflash_family():
+        return f"speculative algorithm {spec_algorithm} is not DFLASH"
+    if block_size is None or not (2 <= int(block_size) <= 16):
+        return f"block_size must be in [2, 16], got {block_size}"
+    if draft_hf_config is not None:
+        draft_cfg = parse_dflash_draft_config(draft_hf_config=draft_hf_config)
+        if draft_cfg.selector_rank <= 0:
+            return "draft model has no DFlash2 candidate selector"
+    if attn_backend_name not in _DFLASH_TREE_VERIFY_BACKENDS:
+        return f"target attention backend {attn_backend_name} lacks tree custom_mask support"
+    if need_mamba_verify_commit:
+        return "hybrid Mamba/GDN target verify commit does not yet support trees"
+    from sglang.srt.configs.hybrid_arch import mambaish_config
+
+    if model_config is not None and mambaish_config(model_config) is not None:
+        return "hybrid Mamba/GDN target models fall back until tree state commit lands"
+    if ragged_verify_compact:
+        return "ragged compact verify planner is incompatible with tree verify"
+    if attn_backend_name == "FlashAttentionBackend" and int(page_size) > 1:
+        if model_config is not None:
+            swa = model_config.get_attention_sliding_window_size()
+            if swa is not None and swa > -1:
+                return "FlashAttention backend with page_size > 1 and SWA lacks tree verify"
+    if attn_backend_name == "TritonAttnBackend" and model_config is not None:
+        swa = model_config.get_attention_sliding_window_size()
+        if swa is not None and swa > -1:
+            return (
+                "Triton backend extend_attention_fwd applies linear-row SWA "
+                "rather than tree-depth SWA"
+            )
+    return None
+
+
+def compute_dflash_tree_sampling_accept(
+    *,
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    retrieve_index: torch.Tensor,
+    retrieve_next_token: torch.Tensor,
+    retrieve_next_sibling: torch.Tensor,
+    next_token_logits: torch.Tensor,
+    sampling_info: Any,
+    seq_lens: torch.Tensor,
+    max_top_k: Optional[int] = None,
+    use_sparse_topk: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Lossless target-only tree rejection sampling with zero draft_probs."""
+    from sglang.srt.speculative.dflash_tree import verify_tree_sampled_target_only_torch
+    from sglang.srt.speculative.eagle_utils import _verify_coins
+
+    bs, draft_token_num = candidates.shape
+    device = candidates.device
+    target_probs = build_speculative_verify_target_probs(
+        next_token_logits=next_token_logits,
+        sampling_info=sampling_info,
+        draft_token_num=draft_token_num,
+        bs=bs,
+        max_top_k=max_top_k,
+        use_sparse_topk=use_sparse_topk,
+    )
+    coins, coins_for_final = _verify_coins(
+        sampling_info=sampling_info,
+        seq_lens=seq_lens,
+        draft_token_num=draft_token_num,
+        candidates=candidates,
+        device=device,
+    )
+    if candidates.is_cuda and tree_speculative_sampling_target_only is not None:
+        draft_probs = torch.zeros_like(target_probs)
+        tree_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            retrive_index=retrieve_index,
+            retrive_next_token=retrieve_next_token,
+            retrive_next_sibling=retrieve_next_sibling,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=coins_for_final,
+            target_probs=target_probs,
+            draft_probs=draft_probs,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+            deterministic=True,
+        )
+        return predicts, accept_index, accept_token_num
+
+    return verify_tree_sampled_target_only_torch(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_token_num,
+        candidates=candidates,
+        retrieve_index=retrieve_index,
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=coins_for_final,
+        target_probs=target_probs,
+        threshold_single=1.0,
+        threshold_acc=1.0,
+    )
 
 
 def _get_or_create_chain_verify_buffers(

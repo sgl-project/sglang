@@ -146,6 +146,7 @@ def _fa3_ok(module, backend) -> bool:
         and not backend.use_mla
         and backend.fa_impl_ver == 3
         and backend.topk <= 1
+        and not getattr(backend, "_use_target_tree_verify", False)
         and backend.page_size == 1
         and backend.kv_cache_dtype == torch.float8_e4m3fn
         and module.attn.k_scale is None
@@ -167,7 +168,11 @@ def run_attention(
     from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 
     spec = forward_batch.spec_info
-    if not isinstance(spec, DFlashVerifyInput) or spec.ragged_verify_layout is not None:
+    if (
+        not isinstance(spec, DFlashVerifyInput)
+        or spec.ragged_verify_layout is not None
+        or spec.is_tree
+    ):
         return None
     return _run_verify_attention(module, qkv, forward_batch)
 

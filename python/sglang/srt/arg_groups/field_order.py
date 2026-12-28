@@ -648,5 +648,12 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_live_scale",
     "model_forward_backend",
     "hicache_mamba_size",
+    "speculative_dflash_selector",
+    "speculative_dflash_tau",
+    "speculative_dflash_beta0",
+    "speculative_dflash_beta_deep",
+    "speculative_dflash_gamma",
+    "speculative_dflash_tau_ramp",
+    "speculative_dflash_logz_power",
 )
 # fmt: on

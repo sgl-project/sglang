@@ -699,6 +699,53 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 f"window_size={cfg.speculative_draft_window_size}, block_size={draft_tokens}."
             )
 
+    selector_mode = cfg.speculative_dflash_selector
+    if selector_mode not in ("greedy", "bellman", "viterbi", "tree"):
+        raise ValueError(
+            "Invalid --speculative-dflash-selector="
+            f"{selector_mode!r}; expected one of 'greedy', 'bellman', 'viterbi', 'tree'."
+        )
+    calibrated = selector_mode != "greedy"
+    tau = cfg.speculative_dflash_tau
+    beta0 = cfg.speculative_dflash_beta0
+    beta_deep = cfg.speculative_dflash_beta_deep
+    if tau is None:
+        tau = 1.5 if calibrated else 1.0
+    if beta0 is None:
+        beta0 = 0.5 if calibrated else 1.0
+    if beta_deep is None:
+        beta_deep = 0.5 if calibrated else 1.0
+    if not (0.1 <= float(tau) <= 10.0):
+        raise ValueError(f"--speculative-dflash-tau must be in [0.1, 10.0], got {tau}.")
+    if float(beta0) < 0.0:
+        raise ValueError(f"--speculative-dflash-beta0 must be >= 0.0, got {beta0}.")
+    if float(beta_deep) < 0.0:
+        raise ValueError(
+            f"--speculative-dflash-beta-deep must be >= 0.0, got {beta_deep}."
+        )
+    if not (0.1 <= float(cfg.speculative_dflash_gamma) <= 1.0):
+        raise ValueError(
+            "--speculative-dflash-gamma must be in [0.1, 1.0], "
+            f"got {cfg.speculative_dflash_gamma}."
+        )
+    if not (0.0 <= float(cfg.speculative_dflash_tau_ramp) <= 1.0):
+        raise ValueError(
+            "--speculative-dflash-tau-ramp must be in [0.0, 1.0], "
+            f"got {cfg.speculative_dflash_tau_ramp}."
+        )
+    if not (0.0 <= float(cfg.speculative_dflash_logz_power) <= 2.0):
+        raise ValueError(
+            "--speculative-dflash-logz-power must be in [0.0, 2.0], "
+            f"got {cfg.speculative_dflash_logz_power}."
+        )
+    declare_resolution(
+        server_args,
+        "_handle_dflash",
+        speculative_dflash_tau=float(tau),
+        speculative_dflash_beta0=float(beta0),
+        speculative_dflash_beta_deep=float(beta_deep),
+    )
+
     _resolve_dflash_draft_attention_backend(server_args)
     _resolve_dflash_mla_draft_window(server_args)
     _resolve_dflash_draft_kv_ring(server_args)

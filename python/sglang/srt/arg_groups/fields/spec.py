@@ -89,6 +89,50 @@ class Spec(msgspec.Struct):
         "DFLASH draft input block size. Equal to --speculative-num-draft-tokens "
         "except for DMTP checkpoints whose verify window includes an extra proposal.",
     ] = None
+    speculative_dflash_selector: A[
+        Literal["greedy", "bellman", "viterbi", "tree"],
+        "DFLASH2 selector strategy. 'greedy' preserves the stock linear chain; "
+        "'tree' builds a calibrated best-first draft tree (up to 16 nodes); "
+        "'bellman' and 'viterbi' select calibrated linear chains.",
+    ] = "greedy"
+    speculative_dflash_tau: A[
+        Optional[float],
+        Arg(
+            help="DFLASH2 softmax calibration temperature in [0.1, 10.0]. Defaults to 1.0 "
+            "for 'greedy' and 1.5 for 'tree', 'bellman', and 'viterbi'.",
+            resolvable=True,
+        ),
+    ] = None
+    speculative_dflash_beta0: A[
+        Optional[float],
+        Arg(
+            help="DFLASH2 bilinear edge weight at depth 0 (anchor transition). Defaults to "
+            "1.0 for 'greedy' and 0.5 for 'tree', 'bellman', and 'viterbi'.",
+            resolvable=True,
+        ),
+    ] = None
+    speculative_dflash_beta_deep: A[
+        Optional[float],
+        Arg(
+            help="DFLASH2 bilinear edge weight at depths >= 1. Defaults to 1.0 for "
+            "'greedy' and 0.5 for 'tree', 'bellman', and 'viterbi'.",
+            resolvable=True,
+        ),
+    ] = None
+    speculative_dflash_gamma: A[
+        float,
+        "DFLASH2 tree expansion depth discount factor in [0.1, 1.0].",
+    ] = 1.0
+    speculative_dflash_tau_ramp: A[
+        float,
+        "DFLASH2 per-depth temperature ramp added as tau + tau_ramp * depth, "
+        "in [0.0, 1.0].",
+    ] = 0.0
+    speculative_dflash_logz_power: A[
+        float,
+        "DFLASH2 exponent in [0.0, 2.0] applied to the top-k probability mass "
+        "alpha = sum(exp(topk - lse)) to scale row probabilities in tree mode.",
+    ] = 0.0
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

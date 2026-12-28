@@ -97,6 +97,10 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
             _selector_sample=None,
             _acceptance_estimator=None,
             _fused_select=None,
+            _dflash_selector_mode="greedy",
+            _dflash_tau=1.0,
+            _dflash_beta0=1.0,
+            _dflash_beta_deep=1.0,
         )
         tokens = worker_mod.DFlashWorkerV2._propose_selector_block(
             worker,
@@ -694,6 +698,10 @@ def test_disabled_selector_sampling_forces_greedy_draft():
         _fused_select=None,
         _selector_sample=None,
         _acceptance_estimator=None,
+        _dflash_selector_mode="greedy",
+        _dflash_tau=1.0,
+        _dflash_beta0=1.0,
+        _dflash_beta_deep=1.0,
     )
     draft_logits_output = SimpleNamespace(hidden_states=torch.zeros((2, 4)))
 
