@@ -44,6 +44,8 @@
 //! | `sgl_router_mm_prefetch_cache_evictions_total` | Counter | `reason` |
 //! | `sgl_router_policy_decisions_total` | Counter | `policy`, `reason` |
 //! | `sgl_router_policy_selection_failures_total` | Counter | `policy`, `reason` |
+//! | `sgl_router_live_decode_rank_total` | Counter | `outcome` |
+//! | `sgl_router_admission_exhausted_total` | Counter | `stage`, `reason` |
 //! | `sgl_router_cache_admission_evaluated_total` | Counter | — |
 //! | `sgl_router_cache_admission_rejected_total` | Counter | — |
 //! | `sgl_router_cache_pressure_guard_compared_total` | Counter | — |
@@ -126,7 +128,9 @@
 //! The exposition is text/plain; version=0.0.4 per the Prometheus spec.
 
 use crate::config::PolicyKind;
+use crate::discovery::WorkerMode;
 use crate::proxy::sse::{StreamEnd, StreamEndReason};
+use crate::state::load_monitor::engine_reported_load::RankLoadError;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -513,6 +517,8 @@ pub struct MetricsRegistry {
     mm_prefetch: mm_prefetch::MmPrefetchMetrics,
     policy_decisions_total: Mutex<HashMap<PolicyDecisionKey, Arc<AtomicU64>>>,
     policy_selection_failures_total: Mutex<HashMap<PolicyDecisionKey, Arc<AtomicU64>>>,
+    live_decode_rank_total: [AtomicU64; 5],
+    admission_exhausted_total: [[AtomicU64; 2]; 4],
     cache_admission_evaluated_total: AtomicU64,
     cache_admission_rejected_total: AtomicU64,
     cache_pressure_guard_compared_total: AtomicU64,
@@ -925,6 +931,28 @@ impl MetricsRegistry {
             .clone();
         drop(guard);
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_live_decode_rank(&self, fallback: Option<RankLoadError>) {
+        let index = match fallback {
+            Some(RankLoadError::SingleRank) => 0,
+            Some(RankLoadError::NoLoad) => 1,
+            Some(RankLoadError::IncompleteRanks) => 2,
+            Some(RankLoadError::StaleTtl) => 3,
+            None => 4,
+        };
+        self.live_decode_rank_total[index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_admission_exhausted(&self, stage: Option<WorkerMode>, max_waiting: bool) {
+        let index = match stage {
+            Some(WorkerMode::Prefill) => 0,
+            Some(WorkerMode::Decode) => 1,
+            Some(WorkerMode::Plain) => 2,
+            None => 3,
+        };
+        self.admission_exhausted_total[index][usize::from(!max_waiting)]
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Cache-Aware candidates evaluated by hard admission.
@@ -1420,6 +1448,35 @@ impl MetricsRegistry {
             ));
         }
         drop(guard);
+
+        out.push_str(
+            "# HELP sgl_router_live_decode_rank_total Live decode rank decisions by outcome.\n",
+        );
+        out.push_str("# TYPE sgl_router_live_decode_rank_total counter\n");
+        let outcomes = [
+            "fallback_single_rank",
+            "fallback_no_load",
+            "fallback_incomplete_ranks",
+            "fallback_stale_ttl",
+            "hit",
+        ];
+        for (outcome, count) in outcomes.into_iter().zip(&self.live_decode_rank_total) {
+            out.push_str(&format!(
+                "sgl_router_live_decode_rank_total{{outcome=\"{outcome}\"}} {}\n",
+                count.load(Ordering::Relaxed),
+            ));
+        }
+        out.push_str("# HELP sgl_router_admission_exhausted_total Selection attempts exhausted by admission, classified as max_waiting_requests if any rejection reached that limit.\n");
+        out.push_str("# TYPE sgl_router_admission_exhausted_total counter\n");
+        let stages = ["prefill", "decode", "plain", "mixed"];
+        for (stage, counts) in stages.into_iter().zip(&self.admission_exhausted_total) {
+            for (reason, count) in ["max_waiting_requests", "other"].into_iter().zip(counts) {
+                out.push_str(&format!(
+                    "sgl_router_admission_exhausted_total{{stage=\"{stage}\",reason=\"{reason}\"}} {}\n",
+                    count.load(Ordering::Relaxed),
+                ));
+            }
+        }
 
         out.push_str(
             "# HELP sgl_router_cache_admission_evaluated_total Cache-Aware candidates evaluated by hard admission.\n",
