@@ -198,3 +198,57 @@ def test_simulation_server_args_supports_dflash(monkeypatch):
     )
     with pytest.raises(ValueError, match="NEXTN/EAGLE/DFLASH"):
         parallel_mod.simulation_server_args(bad_algo)
+
+
+def test_step_ranges_and_step_profiles_distribution():
+    dist = CorrectDraftsDistribution(
+        {
+            "step_ranges": [
+                {"end_step": 2, "histogram": [1, 0, 0, 0]},
+                {"end_step": 5, "histogram": [0, 1, 0, 0]},
+            ],
+            "histogram": [0, 0, 0, 1],
+        },
+        seed=5,
+    )
+    assert dist.max_correct_drafts == 3
+    req = SimpleNamespace()
+    assert [dist.sample(3, req) for _ in range(7)] == [0, 0, 1, 1, 1, 3, 3]
+    # Zero-cap calls must not advance step counter.
+    r_cap = SimpleNamespace()
+    assert dist.sample(0, r_cap) == 0
+    assert [dist.sample(3, r_cap) for _ in range(3)] == [0, 0, 1]
+
+    prof = CorrectDraftsDistribution(
+        {
+            "step_profiles": [
+                {
+                    "step_ranges": [{"end_step": 2, "histogram": [1, 0, 0, 0]}],
+                    "histogram": [0, 1, 0, 0],
+                },
+                {
+                    "step_ranges": [{"end_step": 2, "histogram": [0, 0, 1, 0]}],
+                    "histogram": [0, 0, 0, 1],
+                },
+            ]
+        },
+        seed=9,
+    )
+    assert prof.max_correct_drafts == 3
+    r1, r2 = SimpleNamespace(), SimpleNamespace()
+    s1 = [prof.sample(3, r1) for _ in range(4)]
+    s2 = [prof.sample(3, r2) for _ in range(4)]
+    assert {tuple(s1), tuple(s2)} == {(0, 0, 1, 1), (2, 2, 3, 3)}
+
+    with pytest.raises(ValueError, match="cannot combine 'step_profiles'"):
+        CorrectDraftsDistribution({"step_profiles": [{"histogram": [1, 1]}], "histogram": [1, 1]})
+    with pytest.raises(ValueError, match="strictly increasing"):
+        CorrectDraftsDistribution(
+            {
+                "step_ranges": [
+                    {"end_step": 4, "histogram": [1, 0]},
+                    {"end_step": 4, "histogram": [0, 1]},
+                ],
+                "histogram": [1, 1],
+            }
+        )
