@@ -395,7 +395,11 @@ class DeepSeekRecipeChatEncodingAdapter:
             text,
             parse_tool_calls=True,
             thinking=False,
-            callable_names=_native_callable_names(tools, "auto"),
+            callable_names=(
+                None
+                if envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+                else frozenset(tool.function.name for tool in tools)
+            ),
         )
         # When forwarding is enabled, unknown calls use index -1.
         indices = {tool.function.name: i for i, tool in enumerate(tools)}
