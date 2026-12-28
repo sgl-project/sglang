@@ -640,6 +640,20 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
     )
 del _name
 
+# mma.sync e4m3, cp.async.bulk and clusters; built and checked on SM100 and SM103.
+for _fn in (
+    "fp8_sparse_mla_decode_splits",
+    "fp8_sparse_mla_merge",
+    "fp8_sparse_mla_merge_w_uv",
+):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_SM100_OR_SM103,
+        module="dsa.fp8_sparse_mla_decode",
+    )
+del _fn
+
 register_op(
     "attention.sparse_gqa_prefill_sm120",
     KernelBackend.JIT,

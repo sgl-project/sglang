@@ -275,6 +275,19 @@ class GateGemvMode(IntEnum):
     FUSED = 2
 
 
+class SparseMlaWUvFusion(IntEnum):
+    """Where the fused DSA sparse MLA decode merges its splits.
+
+    OFF: a merge kernel writes the latent; the W_UV bmm follows unchanged
+    CLUSTER: merge + W_UV in one kernel, an 8-CTA cluster per head (split-K)
+    PER_ROW: merge + W_UV in one kernel, one CTA per (v slice, head, row)
+    """
+
+    OFF = 0
+    CLUSTER = 1
+    PER_ROW = 2
+
+
 class ToolStrictLevel(IntEnum):
     """
     Defines the strictness levels for tool call parsing and validation.
@@ -2585,6 +2598,15 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    # trtllm route, nope-only FP8 calls of 1-32 rows: a sparse MLA kernel with
+    # trtllm-gen's FP8 P quantization (kernels/ops/attention/dsa/
+    # fp8_sparse_mla_decode.py) instead of trtllm-gen; not bitwise equal.
+    SGLANG_OPT_DSA_FUSED_SPARSE_MLA = EnvBool(False)
+    # With it: one bulk copy per gathered KV row (bitwise equal).
+    SGLANG_OPT_DSA_FUSED_SPARSE_MLA_BULK_KV_GATHER = EnvBool(False)
+    # With it: merge the splits inside the W_UV projection (SparseMlaWUvFusion);
+    # the unfused bmm's roundings, accumulation order only.
+    SGLANG_OPT_DSA_FUSED_SPARSE_MLA_W_UV = EnvInt(SparseMlaWUvFusion.OFF)
     # ROCm: decode / MTP-verify PAGED top-k (<= 128 rows) on the Triton/Gluon
     # single-pass selector (kernels/ops/attention/dsa/triton_topk_transform.py)
     # instead of top-k v2 or HIP top-k. Exact top-k; tie order among equal keys at

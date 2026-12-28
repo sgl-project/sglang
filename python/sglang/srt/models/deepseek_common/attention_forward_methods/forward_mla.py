@@ -13,6 +13,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa import fused_sparse_mla
 from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
 from sglang.srt.layers.attention.dsa_backend import (
     prepare_kv_for_attention,
@@ -1172,21 +1173,25 @@ class DeepseekMLAForwardMixin:
                     ),
                 )
             else:
-                attn_output = self.attn_mqa(
-                    q_nope_out,
-                    k_nope,
-                    k_nope,
-                    forward_batch,
-                    save_kv_cache=save_kv_cache,
-                    q_rope=q_pe,
-                    k_rope=k_pe,
-                    **extra_args,
-                    **(
-                        dict(topk_indices=topk_indices)
-                        if topk_indices is not None
-                        else {}
-                    ),
-                )
+                with fused_sparse_mla.defer_merge_to_w_uv(
+                    fused_sparse_mla.w_uv_fusion_enabled()
+                    and self._w_uv_is_plain_bf16_bmm()
+                ):
+                    attn_output = self.attn_mqa(
+                        q_nope_out,
+                        k_nope,
+                        k_nope,
+                        forward_batch,
+                        save_kv_cache=save_kv_cache,
+                        q_rope=q_pe,
+                        k_rope=k_pe,
+                        **extra_args,
+                        **(
+                            dict(topk_indices=topk_indices)
+                            if topk_indices is not None
+                            else {}
+                        ),
+                    )
         else:
             q = torch.cat([q_nope_out, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe], dim=-1)
@@ -1334,6 +1339,17 @@ class DeepseekMLAForwardMixin:
             self, attn_bmm_output, attention_output_gate, topk_indices
         )
 
+    def _w_uv_is_plain_bf16_bmm(self: DeepseekV2AttentionMLA) -> bool:
+        """project_mla_values runs its bf16 bmm and no LoRA correction reads the latent."""
+        return (
+            not getattr(self, "_kimi_split_gguf_kv_b", False)
+            and not self.use_deep_gemm_bmm
+            and not _is_musa
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and kv_b_lora_correction(self) is None
+            and fused_sparse_mla.is_w_uv_eligible(self.w_vc, self.num_local_heads)
+        )
+
     def project_mla_values(
         self: DeepseekV2AttentionMLA,
         attn_output: torch.Tensor,
@@ -1416,6 +1432,10 @@ class DeepseekMLAForwardMixin:
                 dtype=attn_output.dtype,
                 device=attn_output.device,
             )
+            if fused_sparse_mla.project_deferred_merge(
+                attn_output=attn_output, w_uv=self.w_vc, out=attn_bmm_output
+            ):
+                return attn_bmm_output
             torch.bmm(
                 attn_output.transpose(0, 1),
                 self.w_vc,

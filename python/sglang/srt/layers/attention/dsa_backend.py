@@ -70,6 +70,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsa import fused_sparse_mla
 from sglang.srt.layers.attention.dsa.dsa_backend_fused_qpad import (
     DeepseekSparseAttnBackendFusedQPadMixin,
 )
@@ -5401,6 +5402,31 @@ class DeepseekSparseAttnBackend(
                     ]
                 )
             return _restore_live_rows(out, row_plan), lse
+
+        if (
+            fused_sparse_mla.is_enabled()
+            and not row_plan.meta_pad_rows
+            and fused_sparse_mla.is_eligible(
+                q=q_all,
+                kv_cache=kv,
+                page_table=page_table_1,
+                lengths=sparse_mla_top_k_lens,
+                kv_cache_dim=self.kv_cache_dim,
+                num_heads=num_heads,
+                kernel_heads=kernel_heads,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+            )
+        ):
+            out = fused_sparse_mla.forward(
+                q=q_all,
+                kv_cache=kv,
+                page_table=page_table_1,
+                lengths=sparse_mla_top_k_lens,
+                bmm1_scale=bmm1_scale,
+                # the zero-filled copy below would hide the latent from W_UV
+                allow_defer=not row_plan.q_pad_rows,
+            )
+            return _restore_live_rows(out, row_plan)
 
         out_target = None
         if (
