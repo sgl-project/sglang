@@ -1205,27 +1205,43 @@ class CommonKVManager(BaseKVManager):
             logger.error("Dropping a PD control message: %s", e)
             return None
 
-    def _serve_control_messages(self, recv, parse, handle) -> None:
-        """Parse and handle each control message until teardown."""
-        while not self._stopped:
-            msg = recv()
-            if msg is None:
-                continue
+    def _serve_control_messages(
+        self, recv, parse, handle, *, isolate_errors: bool = False
+    ) -> None:
+        """Parse and handle each control message until teardown.
+
+        With isolate_errors, log unexpected parse or handler failures and
+        continue with the next message. Receive errors always propagate.
+        """
+
+        def dispatch(msg):
             try:
                 parsed = parse(msg)
             except ValueError as e:
                 # WireError, msgspec.DecodeError, and the UnicodeDecodeError
                 # msgspec before 0.23 raises for a str field that is not
-                # UTF-8. Only the parse is guarded, so a handler's own
-                # ValueError still surfaces.
+                # UTF-8.
                 logger.error("Dropping a PD control message: %s", e)
-                continue
+                return
             if parsed is None:
-                continue
+                return
             try:
                 handle(parsed)
             except WireError as e:
                 logger.error("Dropping a PD control message: %s", e)
+
+        while not self._stopped:
+            msg = recv()
+            if msg is None:
+                continue
+            try:
+                dispatch(msg)
+            except Exception:
+                if not isolate_errors:
+                    raise
+                logger.exception(
+                    "Failed to process a PD control message in %s", type(self).__name__
+                )
 
     def drop_from_unregistered(self, body) -> None:
         """Drops an hv1 message from a decode rank this prefill has no REGISTER

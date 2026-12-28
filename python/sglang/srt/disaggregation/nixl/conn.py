@@ -880,6 +880,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 self.server_socket.recv_multipart,
                 self._parse_decode_inbound,
                 self._on_decode_inbound,
+                # One failed message must not strand other rooms' statuses or abort ACKs.
+                isolate_errors=True,
             )
 
         threading.Thread(target=decode_listener_thread, daemon=True).start()
