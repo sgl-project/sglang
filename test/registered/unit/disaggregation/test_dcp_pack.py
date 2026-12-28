@@ -21,7 +21,7 @@ from sglang.srt.disaggregation.prefill import (
     _drop_send_prefetch,
     _prefetch_last_send_indices,
 )
-from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
@@ -227,6 +227,31 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         self.assertTrue(
             all(call.kwargs["indices_event"] is events[-1] for call in segments)
         )
+
+        # A metadata row on the GPU is written after the early copies: the transfer
+        # must wait for that write too, or decode waits forever for the row's room.
+        order = []
+        scheduler.device_module.Event = lambda: Mock(
+            record=lambda _: order.append("event")
+        )
+        scheduler.disagg_metadata_buffers = Mock(
+            spec=MetadataBuffers,
+            on_device=True,
+            set_buf=lambda *_: order.append("row"),
+            set_kv_checksum=lambda *_: order.append("checksum"),
+        )
+        scheduler.kv_checksum_computer = Mock(compute=Mock(return_value=1))
+        scheduler.disagg_prefill_bootstrap_queue.kv_checksum_signature = 0
+        scheduler.enable_staging = False
+        req.start_send_idx = page_size
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, [req])
+        sender.send.side_effect = lambda *_, **__: order.append("send")
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        self.assertEqual(order, ["event", "row", "checksum", "event", "send"])
 
 
 class TestTryDcpPack(CustomTestCase):

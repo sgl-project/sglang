@@ -2744,6 +2744,11 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             segments = [(start_idx, end_idx)]
 
+        buffers = self.disagg_metadata_buffers
+        metadata_on_device = isinstance(buffers, MetadataBuffers) and buffers.on_device
+        if metadata_on_device and prefetched is not None and not host_indices:
+            # This sender takes no event, and no index copy waited for the row.
+            self.device_module.current_stream().synchronize()
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
             indices_event = None
@@ -2752,14 +2757,17 @@ class SchedulerDisaggregationPrefillMixin:
                 stop = -(-(seg_end - prefetched.start) // page_size)
                 page_indices = prefetched.pages[skip:stop]
                 ledger_page_indices = prefetched.ledger_pages[skip:stop]
-                indices_event = prefetched.event
+                if not metadata_on_device:
+                    indices_event = prefetched.event
             else:
                 page_indices, ledger_page_indices = _send_page_indices(
                     self, req, seg_start, seg_end, host_indices
                 )
-                if host_indices:
-                    indices_event = self.device_module.Event()
-                    indices_event.record(self.device_module.current_stream())
+            if host_indices and indices_event is None:
+                # The engine also reads a metadata row on the GPU, written above;
+                # read too early, its unset room leaves decode waiting forever.
+                indices_event = self.device_module.Event()
+                indices_event.record(self.device_module.current_stream())
             segment_is_last = last and is_final_segment
             # The last send goes out even when empty: it carries the metadata
             # and state, and the sender concludes on it.
