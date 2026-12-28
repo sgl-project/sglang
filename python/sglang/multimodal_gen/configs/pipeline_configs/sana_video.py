@@ -12,10 +12,25 @@ from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
 from sglang.multimodal_gen.configs.models.encoders.base import EncoderConfig
 from sglang.multimodal_gen.configs.models.encoders.gemma2 import Gemma2Config
 from sglang.multimodal_gen.configs.models.vaes import WanVAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import (
-    ModelTaskType,
-    PipelineConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
+
+SANA_VIDEO_DEFAULT_PROMPT_LENGTH = 300
+SANA_VIDEO_COMPACT_PROMPT_LENGTH = 64
+
+
+def select_sana_video_prompt_window(
+    tensor: torch.Tensor, max_sequence_length: int
+) -> torch.Tensor:
+    """Keep the BOS token and the final prompt window, matching Diffusers."""
+    if tensor.shape[1] < max_sequence_length:
+        raise ValueError(
+            f"Encoded prompt has {tensor.shape[1]} tokens, expected at least "
+            f"{max_sequence_length}"
+        )
+    if max_sequence_length == 1:
+        return tensor[:, :1]
+    return torch.cat([tensor[:, :1], tensor[:, -(max_sequence_length - 1) :]], dim=1)
 
 
 def sana_video_postprocess_text(

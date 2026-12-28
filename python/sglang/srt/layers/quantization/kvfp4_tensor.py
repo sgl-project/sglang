@@ -17,7 +17,6 @@ import torch
 from sglang.srt.runtime_context import get_platform
 
 E2M1_MAX = 6.0
-MAX_BLOCK_SCALE_FP8 = 448.0  # Maximum FP8 E4M3 value
 # E2M1 format: 1 sign bit + 2 exponent bits + 1 mantissa bit = 4 bits
 # 16 possible values: 0x0-0xF
 # Negative values: 0x8-0xF (sign bit = 1)
@@ -277,6 +276,6 @@ class NVFP4KVQuantizeUtil:
             values = quant_tensor.new_tensor(E2M1_VALUES, dtype=torch.float32)
             float_vals = values[fp4_vals.long()]
             reshaped = float_vals.view(b, m * n // 16, 16)
-            block_scales_float = block_scales.float().unsqueeze(-1)
+            block_scales_float = block_scales.float().reshape(b, m * n // 16, 1)
             scaled = reshaped * block_scales_float
             return (scaled.view(b, m, n) * global_scale).to(dtype)

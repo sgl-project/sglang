@@ -12,9 +12,8 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.attention import (
-    dsv4_attn_metadata_kernels as attn_metadata_kernels,
-)
+from sglang.kernels.ops.attention.dsv4 import attn_metadata_kernels
+from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.kernels.ops.speculative import ragged_verify_kernels
 from sglang.kernels.ops.speculative.dspark import (
     dspark_accept,
@@ -23,16 +22,22 @@ from sglang.kernels.ops.speculative.dspark import (
     dspark_schedule,
     dspark_verify_window,
 )
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_context, reset_context
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkScheduleConfig,
 )
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import get_device
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
+# backend-specific: HIP top-p uses the dense verify probability builder.
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
-DEVICE = torch.device("cuda")
+DEVICE = get_device()
 VOCAB = 129280
 
 
@@ -63,13 +68,23 @@ def _case_accept_greedy(tc):
     candidates = _ri(0, 200, (bs, t))
     target_logits = torch.randn(bs * t, 200, device=DEVICE)
     for cutoff in (None, _ri(1, t + 1, (bs,), torch.int32)):
-        tc._parity(
+        got, _ = tc._parity(
             dspark_accept.AcceptGreedy,
             candidates=candidates,
             target_logits=target_logits,
             verify_num_draft_tokens=t,
             cutoff_verify_lens=cutoff,
         )
+        # A caller holding the argmax ids passes them instead of the logits.
+        from_ids, _ = tc._parity(
+            dspark_accept.AcceptGreedy,
+            candidates=candidates,
+            target_logits=None,
+            target_predict=target_logits.argmax(dim=-1),
+            verify_num_draft_tokens=t,
+            cutoff_verify_lens=cutoff,
+        )
+        tc._eq(from_ids, got)
     # gather_row_bonus: bonus token at a per-row column index.
     table, idx = _ri(0, VOCAB, (64, t)), _ri(0, t, (64,), torch.int32)
     ref = table[torch.arange(64, device=DEVICE), idx.long()]
@@ -90,6 +105,163 @@ def _case_accept_sampling(tc):
     tc._eq(got, ref)
 
 
+def _case_accept_sampling_row_split(tc):
+    # Each rank runs _accept_sampling_rows on its slice with the full batch's coins;
+    # the slices must reassemble the full-batch result bitwise.
+    reset_context()
+    tc.addCleanup(reset_context)
+    g = torch.Generator(device=DEVICE).manual_seed(21)
+    bs, t = 13, 6
+    gamma = t - 1
+    logits = torch.randn(bs * t, VOCAB, device=DEVICE, generator=g) * 2.0
+    candidates = _ri(0, VOCAB, (bs, t), g=g)
+    # Peak each verify row on the next draft so most drafts are accepted.
+    hit = torch.rand(bs, gamma, device=DEVICE, generator=g) < 0.8
+    for i in range(gamma):
+        rows = hit[:, i].nonzero().flatten()
+        logits.view(bs, t, VOCAB)[rows, i, candidates[rows, i + 1]] += 16.0
+    draft_ids = torch.cat(
+        [candidates[:, 1:, None], _ri(0, VOCAB, (bs, gamma, 3), g=g)], dim=-1
+    )
+    draft_probs = torch.zeros(bs, gamma, VOCAB, device=DEVICE)
+    draft_probs.scatter_(
+        -1, draft_ids, torch.rand(bs, gamma, 4, device=DEVICE, generator=g).softmax(-1)
+    )
+    rows = dict(
+        vocab_size=VOCAB,
+        temperatures=torch.rand(bs, 1, device=DEVICE, generator=g) + 0.5,
+        top_ps=torch.full((bs,), 0.9, device=DEVICE),
+        top_ks=torch.zeros(bs, dtype=torch.int32, device=DEVICE),
+        sampling_seeds=None,
+    )
+    sampling_infos = (
+        SamplingBatchInfo(**rows, min_ps=None, facts=SamplingFacts(need_top_p=True)),
+        # Top-p with min-p: each slice must carry its rows' min_ps.
+        SamplingBatchInfo(
+            **rows,
+            min_ps=torch.rand(bs, device=DEVICE, generator=g) * 0.2,
+            facts=SamplingFacts(need_top_p=True, need_min_p=True),
+        ),
+    )
+    draft_input = types.SimpleNamespace(max_top_k=None, uniform_top_k_value=None)
+    cutoff = _ri(1, t + 1, (bs,), torch.int32, g=g)
+    # tp_size > 1 selects the deterministic top-p renorm, as on the split ranks.
+    with get_context().override_server_args(tp_size=2):
+        for sampling_info in sampling_infos:
+            for block_verification in (False, True):
+                for cutoff_verify_lens in (None, cutoff):
+                    kw = dict(
+                        candidates=candidates,
+                        target_logits=logits,
+                        draft_probs=draft_probs,
+                        sampling_info=sampling_info,
+                        draft_input=draft_input,
+                        gamma=gamma,
+                        verify_num_draft_tokens=t,
+                        cutoff_verify_lens=cutoff_verify_lens,
+                        block_verification=block_verification,
+                    )
+                    torch.manual_seed(5)
+                    ref = tuple(x.clone() for x in dspark_accept.accept_sampling(**kw))
+                    ref_next = torch.rand(1, device=DEVICE)
+                    # A one-rank group runs the split's own coin draws and packing.
+                    one_rank = types.SimpleNamespace(
+                        world_size=1,
+                        rank_in_group=0,
+                        broadcast=lambda x, src: x,
+                        all_gather_into_tensor=lambda out, x: out.copy_(x),
+                    )
+                    torch.manual_seed(5)
+                    split = dspark_accept._accept_sampling_split(group=one_rank, **kw)
+                    split_next = torch.rand(1, device=DEVICE)
+                    tc._eq(split, ref)
+                    tc.assertTrue(torch.equal(split_next, ref_next))
+                    torch.manual_seed(5)
+                    uniform_samples = torch.rand((bs, gamma), device=DEVICE)
+                    uniform_samples_final = torch.rand((bs,), device=DEVICE)
+                    for world in (3, 8):
+                        chunk = (bs + world - 1) // world
+                        parts = []
+                        for rank in range(world):
+                            start = min(rank * chunk, bs)
+                            end = min(start + chunk, bs)
+                            if end > start:
+                                parts.append(
+                                    [
+                                        x.clone()
+                                        for x in dspark_accept._accept_sampling_rows(
+                                            start=start,
+                                            end=end,
+                                            uniform_samples=uniform_samples,
+                                            uniform_samples_final=uniform_samples_final,
+                                            **kw,
+                                        )
+                                    ]
+                                )
+                        tc._eq(
+                            tuple(torch.cat([p[k] for p in parts]) for k in range(3)),
+                            ref,
+                        )
+
+
+def _case_accept_sampling_split_gate(tc):
+    dense = SamplingBatchInfo(vocab_size=VOCAB, facts=SamplingFacts(need_top_p=True))
+    group = types.SimpleNamespace(world_size=4)
+    gate = dspark_accept._split_eligible
+    # Far above any threshold, so only the group and sampling checks can refuse.
+    many = 10**12
+    filtered = SamplingBatchInfo(
+        vocab_size=VOCAB,
+        facts=dense.facts,
+        request_filtered_rows=torch.tensor([1], device=DEVICE),
+    )
+    tc.assertFalse(gate(group=group, sampling_info=filtered, num_logits=many))
+    seeded = SamplingBatchInfo(
+        vocab_size=VOCAB, facts=SamplingFacts(need_top_p=True, seeded=True)
+    )
+    tc.assertFalse(gate(group=group, sampling_info=seeded, num_logits=many))
+    tc.assertFalse(gate(group=None, sampling_info=dense, num_logits=many))
+    tc.assertFalse(
+        gate(
+            group=types.SimpleNamespace(world_size=1),
+            sampling_info=dense,
+            num_logits=many,
+        )
+    )
+    with envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.override(0):
+        tc.assertFalse(gate(group=group, sampling_info=dense, num_logits=0))
+    with envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.override(1000):
+        # The threshold counts the batch's logits, whatever the group size.
+        for world_size in (2, 8):
+            sized = types.SimpleNamespace(world_size=world_size)
+            tc.assertFalse(gate(group=sized, sampling_info=dense, num_logits=999))
+            tc.assertTrue(gate(group=sized, sampling_info=dense, num_logits=1000))
+    tc.assertFalse(
+        gate(
+            group=group,
+            sampling_info=SamplingBatchInfo(
+                vocab_size=VOCAB, facts=SamplingFacts(need_top_k=True, need_top_p=True)
+            ),
+            num_logits=many,
+        )
+    )
+    tc.assertFalse(
+        gate(
+            group=group,
+            sampling_info=SamplingBatchInfo(vocab_size=VOCAB),
+            num_logits=many,
+        )
+    )
+    tc.assertFalse(
+        gate(
+            group=group,
+            sampling_info=dense,
+            num_logits=many,
+            has_predrawn_coins=True,
+        )
+    )
+
+
 def _case_build_block_seq_lens_causal(tc):
     torch.manual_seed(2)
     seq_lens = _ri(1, 100000, (128,))
@@ -108,14 +280,21 @@ def _case_build_out_tokens(tc):
     for cl_dtype in (torch.int32, torch.int64):
         # Bonus insertion swept through every position 0..gamma.
         cl = (torch.arange(bs, device=DEVICE) % (gamma + 1)).to(cl_dtype)
-        tc._parity(
+        # Rejected drafts (id beyond the target vocab) must not reach out_tokens.
+        draft_tokens = _ri(0, VOCAB, (bs, gamma))
+        draft_tokens[:, -1] = VOCAB + 10_000
+        got, _ = tc._parity(
             dspark_verify_window.BuildOutTokens,
-            draft_tokens=_ri(0, VOCAB, (bs, gamma)),
+            draft_tokens=draft_tokens,
             correct_len=cl,
             bonus=_ri(0, VOCAB, (bs,)),
             verify_num_draft_tokens=gamma + 1,
             gamma=gamma,
         )
+        # Slots past the bonus position (rejected drafts / tail) must be 0.
+        pos = torch.arange(gamma + 1, device=DEVICE)[None, :]
+        rejected = pos > cl.to(torch.int64)[:, None]
+        tc.assertTrue((got[rejected] == 0).all().item())
 
 
 def _case_build_ragged_verify_window(tc):
@@ -131,42 +310,34 @@ def _case_build_ragged_verify_window(tc):
             req_to_token=_ri(0, 1_000_000, (bs + 3, 64), torch.int32)
         )
     )
-    for graph_num_tokens in (bs * t, (bs + 3) * t):  # tight and bucket padding
-        tc._parity(
-            dspark_verify_window.BuildRaggedVerifyWindow,
-            batch=batch,
-            layout=_layout(verify_lens, graph_num_tokens),
-            draft_block_ids=_ri(0, VOCAB, (bs, gamma)),
-            draft_tokens=_ri(0, VOCAB, (bs, gamma)),
-            bs=bs,
-            device=DEVICE,
-            verify_num_draft_tokens=t,
-            model_runner=model_runner,
-        )
-
-
-def _case_build_step_local(tc):
-    torch.manual_seed(5)
-    for org_width, per_partition, bias_dtype in (
-        (32320, 32384, torch.bfloat16),
-        (5000, 8192, torch.float32),
-    ):
-        bias = (torch.randn(3, org_width, device=DEVICE) * 3.0).to(bias_dtype)
-        base = torch.randn(3, per_partition, device=DEVICE)
-        got, _ = tc._parity(
-            dspark_draft_model.BuildStepLocal, bias=bias, base_local=base
-        )
-        # Padding columns beyond org_width must stay pure base.
-        tc.assertTrue(torch.equal(got[:, org_width:], base[:, org_width:]))
+    # tight and bucket padding; DSpark's gamma-wide anchor block and DFLASH's
+    # gamma + 1 wide one (anchor and drafts)
+    for graph_num_tokens in (bs * t, (bs + 3) * t):
+        for block_width in (gamma, t):
+            tc._parity(
+                dspark_verify_window.BuildRaggedVerifyWindow,
+                batch=batch,
+                layout=_layout(verify_lens, graph_num_tokens),
+                draft_block_ids=_ri(0, VOCAB, (bs, block_width)),
+                draft_tokens=_ri(0, VOCAB, (bs, gamma)),
+                bs=bs,
+                device=DEVICE,
+                verify_num_draft_tokens=t,
+                model_runner=model_runner,
+            )
 
 
 def _case_cap_correct_len(tc):
     torch.manual_seed(6)
     bs, nd = 64, 6
-    verify_lens = _ri(1, nd + 1, (bs,), torch.int32)
+    # verify_lens == 0 (padded graph rows) must clamp to 0, never -1.
+    verify_lens = _ri(0, nd + 1, (bs,), torch.int32)
     for cl_dtype in (torch.int32, torch.int64):
         cl = (torch.arange(bs, device=DEVICE) % (nd + 1)).to(cl_dtype)
-        tc._parity(dspark_accept.CapCorrectLen, correct_len=cl, verify_lens=verify_lens)
+        (capped, _trim), _ = tc._parity(
+            dspark_accept.CapCorrectLen, correct_len=cl, verify_lens=verify_lens
+        )
+        tc.assertGreaterEqual(int(capped.min().item()), 0)
 
 
 def _case_causal_swa_page_indices(tc):
@@ -209,12 +380,15 @@ def _case_commit_inject_layout(tc):
     )
     tc._parity(dspark_verify_window.BuildCommitInjectLayout, **kw)
     # commit_len edges: 0 masks the whole row to -1, stride keeps it all.
+    # The uncommitted row holds out-of-range entries that must not be loaded.
+    rp0, p0 = int(kw["req_pool_indices"][0]), int(kw["prefix_lens"][0])
+    kw["req_to_token"][rp0, p0 : p0 + stride] = 1 << 40
     kw.update(
         req_pool_indices=kw["req_pool_indices"][:2],
         prefix_lens=kw["prefix_lens"][:2],
         commit_lens=torch.tensor([0, stride], device=DEVICE, dtype=torch.int32),
     )
-    edge = dspark_verify_window.BuildCommitInjectLayout.triton(**kw)
+    edge, _ = tc._parity(dspark_verify_window.BuildCommitInjectLayout, **kw)
     swa_2d = edge.swa_loc.view(2, stride)
     tc.assertTrue(bool((swa_2d[0] == -1).all()))
     tc.assertTrue(bool((swa_2d[1] >= 0).all()))
@@ -236,6 +410,13 @@ def _case_commit_kv_proj(tc):
     )
     cls = dspark_draft_model.CommitKvProj
     ref = cls.torch(main_x=main_x, wkv_linears=linears)
+    # A BF16 projection cannot consume swizzled scales or recover a dense input.
+    quantized = Mxfp8SwizzledInput(
+        main_x.to(torch.float8_e4m3fn),
+        torch.zeros(128 * (hidden // 32), device=DEVICE, dtype=torch.uint8),
+    )
+    with tc.assertRaisesRegex(ValueError, "Prequantized commit KV input"):
+        cls.execute(main_x=quantized, wkv_linears=linears)
     got = cls.triton(main_x=main_x, wkv_linears=linears)
     tc.assertEqual(len(got), num_stages)
     for kv_got, kv_ref in zip(got, ref):
@@ -255,36 +436,25 @@ def _case_commit_kv_proj(tc):
     tc._eq(dspark_draft_model._dequant_linear_weight(stub), expected)
 
 
-def _case_compact_layout(tc):
-    torch.manual_seed(10)
-    gamma, t, bs = 5, 6, 64
-    verify_lens = _ri(1, t + 1, (bs,), torch.int32)
-    total = int(verify_lens.sum().item())
-    for padded_total in (total, bs * t):  # exact and bucket padding
-        tc._parity(
-            dspark_verify_window.CompactRowIndex,
-            verify_lens=verify_lens,
-            padded_total=padded_total,
-            device=DEVICE,
-        )
-        tc._parity(
-            dspark_verify_window.CompactVerifyIds,
-            draft_block_ids=_ri(0, VOCAB, (bs, gamma)),
-            draft_tokens=_ri(0, VOCAB, (bs, gamma)),
-            layout=_layout(verify_lens, padded_total),
-            device=DEVICE,
-        )
-
-
 def _case_swa_page_indices(tc):
     torch.manual_seed(11)
     block_size, num_q, max_reqs, n_full = 5, 320, 300, 50000
+    seq_lens_casual = _ri(1, 300, (num_q,), torch.int32)
+    req_pool_indices_repeated = _ri(0, max_reqs, (num_q,))
     _, gather = tc._parity(
         dspark_attn_metadata.ComputeDsparkWindowGather,
-        seq_lens_casual=_ri(1, 300, (num_q,), torch.int32),
-        req_pool_indices_repeated=_ri(0, max_reqs, (num_q,)),
+        seq_lens_casual=seq_lens_casual,
+        req_pool_indices_repeated=req_pool_indices_repeated,
         block_size=block_size,
         swa_window=128,
+    )
+    tc._parity(
+        dspark_attn_metadata.ComputeDsparkWindowGather,
+        seq_lens_casual=seq_lens_casual,
+        req_pool_indices_repeated=req_pool_indices_repeated,
+        block_size=block_size,
+        swa_window=128,
+        valid_from=_ri(0, 300, (max_reqs,)),
     )
     tc._parity(
         dspark_attn_metadata.BuildDsparkSwaPageIndices,
@@ -320,6 +490,21 @@ def _case_expand_prefill_causally(tc):
         num_tokens=num_tokens,
         padded_num_tokens=num_tokens + 5,
     )
+    # Large decode-verify batch: a 16-token BLOCK against a 256-wide request tile.
+    bs_large = 223
+    seq_lens_large = _ri(8, 500, (bs_large,))
+    extend_large = torch.full((bs_large,), 4, device=DEVICE)
+    tc._parity(
+        attn_metadata_kernels.ExpandPrefillCausally,
+        req_pool_indices=torch.randperm(512, device=DEVICE)[:bs_large],
+        seq_lens=seq_lens_large,
+        extend_seq_lens=extend_large,
+        extend_start_loc=torch.cumsum(extend_large, dim=0) - extend_large,
+        seq_lens_cpu=None,
+        extend_seq_lens_cpu=None,
+        num_tokens=bs_large * 4,
+        padded_num_tokens=bs_large * 4 + 61,
+    )
     # Loop branch: uniform extend with CPU lens and no padding.
     bs2, block = 8, 6
     tc._parity(
@@ -329,6 +514,18 @@ def _case_expand_prefill_causally(tc):
         extend_seq_lens=torch.full((bs2,), block, device=DEVICE),
         extend_start_loc=None,
         seq_lens_cpu=[int(x) for x in seq_lens[:bs2].tolist()],
+        extend_seq_lens_cpu=[block] * bs2,
+        num_tokens=bs2 * block,
+        padded_num_tokens=None,
+    )
+    # Device lengths only: the DSpark draft block without host lens.
+    tc._parity(
+        attn_metadata_kernels.ExpandPrefillCausally,
+        req_pool_indices=req_pool_indices[:bs2],
+        seq_lens=seq_lens[:bs2],
+        extend_seq_lens=torch.full((bs2,), block, device=DEVICE),
+        extend_start_loc=None,
+        seq_lens_cpu=None,
         extend_seq_lens_cpu=[block] * bs2,
         num_tokens=bs2 * block,
         padded_num_tokens=None,
@@ -365,21 +562,50 @@ def _case_mixed_accept_select(tc):
 
 def _case_padded_to_bucket(tc):
     torch.manual_seed(15)
-    for bs, padded_bs, graph_num_tokens in ((3, 6, 16), (2, 8, 16), (8, 128, 768)):
+    for bs, padded_bs, graph_num_tokens in (
+        (3, 6, 16),
+        (2, 8, 16),
+        (8, 128, 768),
+        (8, 8, 48),
+    ):
         verify_lens = _ri(1, 7, (bs,), torch.int32)
         if int(verify_lens.sum()) > graph_num_tokens:
             verify_lens = torch.ones(bs, dtype=torch.int32, device=DEVICE)
-        got, _ = tc._parity(
-            ragged_verify_kernels.PaddedToBucket,
-            verify_lens=verify_lens,
-            graph_num_tokens=graph_num_tokens,
-            bs=bs,
-            padded_bs=padded_bs,
-        )
-        # Padding rows must absorb exactly the leftover budget.
-        tc.assertEqual(int(got.to(torch.int64).sum()), graph_num_tokens)
-        if padded_bs > bs:
-            tc.assertTrue(torch.equal(got[:bs], verify_lens))
+        for cap in (None, 6):
+            got, _ = tc._parity(
+                ragged_verify_kernels.PadVerifyLayout,
+                verify_lens=verify_lens,
+                graph_num_tokens=graph_num_tokens,
+                padded_bs=padded_bs,
+                cap=cap,
+            )
+            if cap is None:
+                # Padding rows must absorb exactly the leftover budget.
+                tc.assertEqual(
+                    int(got.verify_lens.to(torch.int64).sum()), graph_num_tokens
+                )
+            if padded_bs > bs:
+                tc.assertTrue(torch.equal(got.verify_lens[:bs], verify_lens))
+            out = ragged_verify_kernels.PaddedLayout(
+                verify_lens=torch.full(
+                    (padded_bs,), -1, dtype=torch.int32, device=DEVICE
+                ),
+                qo_indptr=torch.full(
+                    (padded_bs + 1,), -1, dtype=torch.int32, device=DEVICE
+                ),
+                extend_start_loc=torch.full(
+                    (padded_bs,), -1, dtype=torch.int32, device=DEVICE
+                ),
+            )
+            staged = ragged_verify_kernels.PadVerifyLayout.triton(
+                verify_lens=verify_lens,
+                graph_num_tokens=graph_num_tokens,
+                padded_bs=padded_bs,
+                cap=cap,
+                out=out,
+            )
+            tc.assertIs(staged, out)
+            tc._eq(out, got)
 
 
 def _case_page_table_positions(tc):
@@ -403,52 +629,16 @@ def _case_qo_indptr(tc):
     torch.manual_seed(17)
     cls = ragged_verify_kernels.BuildQoIndptr
     for dtype in (torch.int32, torch.int64):
-        verify_lens = _ri(1, 8, (129,), dtype)  # straddles the 128 block
-        ref = cls.torch(verify_lens=verify_lens)
-        got = cls.triton(verify_lens=verify_lens.to(torch.int32))
-        tc._eq(got, ref)
+        for bs in (129, 600):
+            verify_lens = _ri(1, 8, (bs,), dtype)
+            ref = cls.torch(verify_lens=verify_lens)
+            got = cls.triton(verify_lens=verify_lens.to(torch.int32))
+            tc._eq(got, ref)
     # Aliasing regression: the two outputs must not share storage.
     vl = torch.tensor([3, 1, 5], device=DEVICE, dtype=torch.int32)
     got = cls.triton(verify_lens=vl)
     got.extend_start_loc.fill_(-7)
     tc.assertEqual(got.qo_indptr[:2].tolist(), [0, 3])
-
-
-def _case_sample_step_tokens(tc):
-    torch.manual_seed(18)
-    cls = dspark_draft_model.SampleStepTokens
-    # Injected noise makes stochastic sampling exactly comparable.
-    for vocab, dtype in ((130000, torch.bfloat16), (5003, torch.float32)):
-        bs = 3
-        tc._parity(
-            cls,
-            step_logits=(torch.randn(bs, vocab, device=DEVICE) * 4.0).to(dtype),
-            temperatures=torch.rand(bs, device=DEVICE) + 0.5,
-            greedy_mask=(torch.arange(bs, device=DEVICE) % 2) == 0,
-            exp_noise=torch.empty(bs, vocab, device=DEVICE).exponential_(1),
-        )
-    # Greedy tie straddling a triton block boundary picks the smaller index.
-    logits = torch.zeros(1, 2050, device=DEVICE)
-    logits[0, 1000] = logits[0, 1100] = 5.0
-    tokens = cls.triton(
-        step_logits=logits,
-        temperatures=torch.tensor([1.0], device=DEVICE),
-        greedy_mask=torch.tensor([True], device=DEVICE),
-        exp_noise=torch.ones(1, 2050, device=DEVICE),
-    )
-    tc.assertEqual(tokens.item(), 1000)
-    # Non-contiguous strided cropped view must match its contiguous copy.
-    view = (torch.randn(2, 129536, device=DEVICE) * 4.0)[:, :VOCAB]
-    tc.assertFalse(view.is_contiguous())
-    kw = dict(
-        temperatures=torch.rand(2, device=DEVICE) + 0.5,
-        greedy_mask=torch.tensor([True, False], device=DEVICE),
-        exp_noise=torch.empty(2, VOCAB, device=DEVICE).exponential_(1),
-    )
-    tc._eq(
-        cls.triton(step_logits=view, **kw),
-        cls.triton(step_logits=view.contiguous(), **kw),
-    )
 
 
 def _case_scatter_compact_to_strided(tc):
@@ -460,13 +650,15 @@ def _case_scatter_compact_to_strided(tc):
         compact = torch.randn(
             graph_num_tokens, dim, dtype=torch.bfloat16, device=DEVICE
         )
-        tc._parity(
-            dspark_verify_window.ScatterCompactToStrided,
-            compact=compact,
-            layout=_layout(verify_lens, graph_num_tokens),
-            fill_value=0.0,
-            verify_num_draft_tokens=t,
-        )
+        for fill_value, point_mass_fill in ((0.0, False), (-1.0e4, True)):
+            tc._parity(
+                dspark_verify_window.ScatterCompactToStrided,
+                compact=compact,
+                layout=_layout(verify_lens, graph_num_tokens),
+                fill_value=fill_value,
+                verify_num_draft_tokens=t,
+                point_mass_fill=point_mass_fill,
+            )
 
 
 def _case_schedule_verify_lens_topk(tc):
@@ -511,15 +703,15 @@ def _case_softmax_temp(tc):
 _CASES = [
     ("accept_greedy", _case_accept_greedy),
     ("accept_sampling", _case_accept_sampling),
+    ("accept_sampling_row_split", _case_accept_sampling_row_split),
+    ("accept_sampling_split_gate", _case_accept_sampling_split_gate),
     ("build_block_seq_lens_causal", _case_build_block_seq_lens_causal),
     ("build_out_tokens", _case_build_out_tokens),
     ("build_ragged_verify_window", _case_build_ragged_verify_window),
-    ("build_step_local", _case_build_step_local),
     ("cap_correct_len", _case_cap_correct_len),
     ("causal_swa_page_indices", _case_causal_swa_page_indices),
     ("commit_inject_layout", _case_commit_inject_layout),
     ("commit_kv_proj", _case_commit_kv_proj),
-    ("compact_layout", _case_compact_layout),
     ("swa_page_indices", _case_swa_page_indices),
     ("expand_prefill_causally", _case_expand_prefill_causally),
     ("finalize_accept_lens", _case_finalize_accept_lens),
@@ -527,7 +719,6 @@ _CASES = [
     ("padded_to_bucket", _case_padded_to_bucket),
     ("page_table_positions", _case_page_table_positions),
     ("qo_indptr", _case_qo_indptr),
-    ("sample_step_tokens", _case_sample_step_tokens),
     ("scatter_compact_to_strided", _case_scatter_compact_to_strided),
     ("schedule_verify_lens_topk", _case_schedule_verify_lens_topk),
     ("softmax_temp", _case_softmax_temp),

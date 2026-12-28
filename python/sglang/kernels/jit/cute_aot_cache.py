@@ -21,6 +21,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Hashable, TypeAlias
 
+from sglang.kernels.arch import current_arch
+
 logger = logging.getLogger(__name__)
 
 _runtime_library_handles: list[Any] = []
@@ -93,11 +95,9 @@ def _compute_source_fingerprint(
 def _resolve_target_arch() -> str:
     if target_arch := os.getenv("CUTE_DSL_ARCH"):
         return target_arch
-
-    import torch
-
-    major, minor = torch.cuda.get_device_capability()
-    return f"sm_{major}{minor}"
+    cuda = current_arch().cuda
+    assert cuda is not None
+    return f"sm_{cuda.major}{cuda.minor}"
 
 
 # Pre-load cute DSL runtime libraries with RTLD_GLOBAL so that their symbols
@@ -218,6 +218,9 @@ class JITCache:
     def __contains__(self, key: CompileKeyType) -> bool:
         return key in self.cache
 
+    def get(self, key: CompileKeyType) -> CallableFunction | None:
+        return self[key] if key in self else None
+
     def clear(self) -> None:
         """
         Clear in-memory cache of compiled functions
@@ -262,7 +265,11 @@ class JITPersistentCache(JITCache):
         self._try_export_to_storage(key, fn)
 
     def __getitem__(self, key: CompileKeyType) -> CallableFunction:
-        # Use __contains__ to try populating in-memory cache with persistent storage
+        # Every call of a compiled kernel looks it up here: serve the in-memory hit
+        # with one dict lookup, and only otherwise try persistent storage.
+        fn = self.cache.get(key)
+        if fn is not None:
+            return fn
         self.__contains__(key)
         return JITCache.__getitem__(self, key)
 

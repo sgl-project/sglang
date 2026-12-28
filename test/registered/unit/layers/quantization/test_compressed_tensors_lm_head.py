@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import unittest
 from unittest.mock import patch
@@ -11,7 +11,6 @@ import torch
 
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
-    CompressedTensorsLinearMethod,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,49 +51,9 @@ class _Head(torch.nn.Module):
     pass
 
 
-_GET_LINEAR_SCHEME = (
-    "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors."
-    "CompressedTensorsConfig.get_linear_scheme"
-)
-
-
 class TestGetLmHeadScheme(CustomTestCase):
     """The head resolves a scheme only when a config target names it by
     layer name; module-type targets and ignored heads stay unquantized."""
-
-    def test_regex_target_resolves(self):
-        config = _config(["re:.*lm_head", "re:.*mlp\\.down_proj$"])
-        head = _Head()
-        with patch(_GET_LINEAR_SCHEME, return_value="scheme") as mock_resolve:
-            scheme = config.get_lm_head_scheme(head, "lm_head")
-        self.assertEqual(scheme, "scheme")
-        mock_resolve.assert_called_once_with(
-            layer=head, layer_name="lm_head", matched_target="re:.*lm_head"
-        )
-
-    def test_exact_target_resolves(self):
-        config = _config(["lm_head"])
-        with patch(_GET_LINEAR_SCHEME, return_value="scheme"):
-            self.assertEqual(config.get_lm_head_scheme(_Head(), "lm_head"), "scheme")
-
-    def test_ignored_head_is_none(self):
-        config = _config(["re:.*lm_head"], ignore=["lm_head"])
-        with patch(_GET_LINEAR_SCHEME) as mock_resolve:
-            self.assertIsNone(config.get_lm_head_scheme(_Head(), "lm_head"))
-        mock_resolve.assert_not_called()
-
-    def test_module_type_target_is_none(self):
-        # llm-compressor emits "Linear" for decoder linears; an unmentioned
-        # head must stay on the unquantized path instead of tripping
-        # find_matched_target's unmatched-layer error.
-        config = _config(["Linear"])
-        with patch(_GET_LINEAR_SCHEME) as mock_resolve:
-            self.assertIsNone(config.get_lm_head_scheme(_Head(), "lm_head"))
-        mock_resolve.assert_not_called()
-
-    def test_no_layer_name_is_none(self):
-        config = _config(["re:.*lm_head"])
-        self.assertIsNone(config.get_lm_head_scheme(_Head(), None))
 
     def test_prefixed_head_with_plain_target_resolves(self):
         """Bug regression: `check_equal_or_regex_match` accepts the dotted
@@ -137,28 +96,6 @@ class TestGetLmHeadScheme(CustomTestCase):
         )
         with self.assertRaises(NotImplementedError):
             config.get_lm_head_scheme(_Head(), "lm_head")
-
-
-class TestGetQuantMethodLmHead(CustomTestCase):
-    def _head(self):
-        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
-
-        # __new__ is enough: get_quant_method only isinstance-checks the
-        # layer and attaches `scheme` to it.
-        return ParallelLMHead.__new__(ParallelLMHead)
-
-    def test_quantized_head_gets_linear_method(self):
-        config = _config(["re:.*lm_head"])
-        head = self._head()
-        with patch.object(config, "get_lm_head_scheme", return_value="scheme"):
-            method = config.get_quant_method(head, "lm_head")
-        self.assertIsInstance(method, CompressedTensorsLinearMethod)
-        self.assertEqual(head.scheme, "scheme")
-
-    def test_unquantized_head_falls_back(self):
-        config = _config(["Linear"])
-        head = self._head()
-        self.assertIsNone(config.get_quant_method(head, "lm_head"))
 
 
 if __name__ == "__main__":

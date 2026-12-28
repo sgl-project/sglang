@@ -7,8 +7,8 @@ raw logit-based probabilities computed directly from a reference Hugging Face mo
 The test covers the following scenarios:
 - Next-token prediction: Verifies that the log probability of the next token from
   SGLang matches the Hugging Face model.
-- Top-k logprobs: Ensures that the top-k original logprobs returned by SGLang are
-  consistent with Hugging Face outputs.
+- Top-k logprobs: Checks the requested count, unique token IDs, and both top-k
+  scores and per-token values against Hugging Face outputs.
 - Specified token IDs: Confirms that the original logprobs for specific token IDs
   match the values computed from Hugging Face logits.
 """
@@ -23,10 +23,11 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 import sglang as sgl
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST
+from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST, CustomTestCase
 
-register_cuda_ci(est_time=52, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=54, stage="base-b", runner_config="1-gpu-small")
+# backend-specific: detect HIP log-softmax/top-k numerical drift against HF.
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
 # ------------------------- Configurable via env ------------------------- #
 MODEL_ID = DEFAULT_SMALL_MODEL_NAME_FOR_TEST
@@ -49,7 +50,7 @@ if torch.cuda.is_available():
     torch.backends.cudnn.allow_tf32 = False
 
 
-class TestOriginalLogprob(unittest.TestCase):
+class TestOriginalLogprob(CustomTestCase):
     def setUp(self):
         # ----- HF side (float32 weights) -----
         self.tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, padding_side="right")
@@ -88,19 +89,37 @@ class TestOriginalLogprob(unittest.TestCase):
             msg=f"[{tag}] token‑level mismatch at indices {sgl_idxs.tolist()}",
         )
 
-        hf_topk, _ = torch.topk(hf_log_probs, k=TOP_LOGPROBS_NUM, dim=-1)
-
+        self.assertEqual(len(top_log_probs), 1, msg=f"[{tag}] output-step count")
+        self.assertEqual(
+            len(top_log_probs[0]), TOP_LOGPROBS_NUM, msg=f"[{tag}] top-k count"
+        )
+        topk_vals, topk_ids, _ = zip(*top_log_probs[0])
+        self.assertEqual(
+            len(set(topk_ids)), TOP_LOGPROBS_NUM, msg=f"[{tag}] duplicate top-k IDs"
+        )
+        self.assertTrue(
+            all(
+                isinstance(token_id, int) and 0 <= token_id < hf_log_probs.numel()
+                for token_id in topk_ids
+            ),
+            msg=f"[{tag}] invalid top-k IDs: {topk_ids}",
+        )
         sgl_topk = torch.tensor(
-            [float(t[0]) for t in top_log_probs[0] if t and t[0] is not None][
-                :TOP_LOGPROBS_NUM
-            ],
+            topk_vals,
             dtype=torch.float32,
             device=self.hf_model.device,
         )
-
-        k = min(hf_topk.numel(), sgl_topk.numel())
+        topk_indices = torch.tensor(
+            topk_ids, dtype=torch.long, device=hf_log_probs.device
+        )
         self.assertTrue(
-            torch.allclose(hf_topk[:k], sgl_topk[:k], rtol=RTOL, atol=ATOL),
+            torch.allclose(hf_log_probs[topk_indices], sgl_topk, rtol=RTOL, atol=ATOL),
+            msg=f"[{tag}] top-k token ID/value mismatch",
+        )
+        # Compare scores, not exact IDs: tied scores can select different tokens.
+        hf_topk, _ = torch.topk(hf_log_probs, k=TOP_LOGPROBS_NUM, dim=-1)
+        self.assertTrue(
+            torch.allclose(hf_topk, sgl_topk, rtol=RTOL, atol=ATOL),
             msg=f"[{tag}] top‑k mismatch",
         )
 
@@ -128,17 +147,16 @@ class TestOriginalLogprob(unittest.TestCase):
         vocab_size = self.tokenizer.vocab_size
 
         for env_val in ["True", "False"]:
-            with self.subTest(SGLANG_RETURN_ORIGINAL_LOGPROB=env_val):
-                os.environ["SGLANG_RETURN_ORIGINAL_LOGPROB"] = env_val
-
-                # ----- SGLang side -----
-                sgl_engine = sgl.Engine(
+            os.environ["SGLANG_RETURN_ORIGINAL_LOGPROB"] = env_val
+            with (
+                self.subTest(SGLANG_RETURN_ORIGINAL_LOGPROB=env_val),
+                sgl.Engine(
                     model_path=MODEL_ID,
                     skip_tokenizer_init=True,
                     trust_remote_code=True,
                     mem_fraction_static=0.60,
-                )
-
+                ) as sgl_engine,
+            ):
                 for prompt in PROMPTS:
                     random_token_ids = sorted(
                         random.sample(range(vocab_size), NUM_RANDOM_TOKEN_IDS)
@@ -192,7 +210,6 @@ class TestOriginalLogprob(unittest.TestCase):
                             random_token_ids=random_token_ids,
                             tag=f"logprobs SGLang vs HF: {prompt} ({env_val})",
                         )
-                sgl_engine.shutdown()
 
 
 if __name__ == "__main__":

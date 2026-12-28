@@ -5,9 +5,11 @@ import unittest
 import requests
 
 from sglang.test.test_utils import (
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     CustomTestCase,
+    admin_post,
     popen_launch_server,
 )
 
@@ -27,6 +29,7 @@ class TestWeightVersion(CustomTestCase):
                 "test_version_1.0",
                 "--attention-backend",
                 "flashinfer",
+                *ADMIN_LAUNCH_ARGS_FOR_TEST,
             ],
         )
 
@@ -39,7 +42,7 @@ class TestWeightVersion(CustomTestCase):
     def test_weight_version_comprehensive(self):
         """Comprehensive test for all weight_version functionality."""
 
-        response = requests.get(f"{self.base_url}/get_model_info")
+        response = requests.get(f"{self.base_url}/model_info")
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertIn("weight_version", data)
@@ -91,8 +94,9 @@ class TestWeightVersion(CustomTestCase):
             "new_version": "updated_version_2.0",
             "abort_all_requests": False,
         }
-        response = requests.post(
-            f"{self.base_url}/update_weight_version", json=update_data
+        response = admin_post(
+            f"{self.base_url}/update_weight_version",
+            json=update_data,
         )
         self.assertEqual(response.status_code, 200)
         data = response.json()
@@ -125,16 +129,17 @@ class TestWeightVersion(CustomTestCase):
         self.assertEqual(data["metadata"]["weight_version"], "updated_version_2.0")
 
         update_data = {"new_version": "final_version_3.0", "abort_all_requests": True}
-        response = requests.post(
-            f"{self.base_url}/update_weight_version", json=update_data
+        response = admin_post(
+            f"{self.base_url}/update_weight_version",
+            json=update_data,
         )
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertTrue(data["success"])
         self.assertEqual(data["new_version"], "final_version_3.0")
 
-        # Check /get_model_info
-        response = requests.get(f"{self.base_url}/get_model_info")
+        # Check /model_info
+        response = requests.get(f"{self.base_url}/model_info")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["weight_version"], "final_version_3.0")
 
@@ -173,7 +178,7 @@ class TestWeightVersion(CustomTestCase):
         print("Testing weight_version update with real weight operations...")
 
         # Get current model info for reference
-        model_info_response = requests.get(f"{self.base_url}/get_model_info")
+        model_info_response = requests.get(f"{self.base_url}/model_info")
         self.assertEqual(model_info_response.status_code, 200)
         current_model_path = model_info_response.json()["model_path"]
 
@@ -184,8 +189,9 @@ class TestWeightVersion(CustomTestCase):
             "weight_version": "disk_update_v2.0.0",
         }
 
-        response = requests.post(
-            f"{self.base_url}/update_weights_from_disk", json=update_data
+        response = admin_post(
+            f"{self.base_url}/update_weights_from_disk",
+            json=update_data,
         )
         self.assertEqual(
             response.status_code,

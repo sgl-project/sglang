@@ -29,18 +29,19 @@ from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.inkling import InklingForConditionalGeneration
 from sglang.srt.multimodal.inkling import (
     InklingAudioFeatureExtractor,
     InklingImageProcessor,
     InklingProcessor,
 )
+from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
+    download_remote_media,
+    media_url_timeout,
+)
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -52,7 +53,6 @@ from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID as INKLING_IMAGE_
 from sglang.srt.parser.inkling_tokenizer import (
     INKLING_SPECIAL_TOKEN_IDS,
 )
-from sglang.srt.utils.common import download_remote_media
 
 logger = logging.getLogger(__name__)
 
@@ -78,11 +78,21 @@ def _resolve_media_item(item):
         url = getattr(item, "url")
     if not isinstance(url, str):
         return item
-    if url.startswith("data:"):
-        header, _, payload = url.partition(",")
-        return base64.b64decode(payload) if ";base64" in header else payload.encode()
-    if url.startswith(("http://", "https://")):
-        return download_remote_media(url, timeout=30)
+    if not url.strip():
+        raise ValueError("empty media URL")
+    try:
+        if url.startswith("data:"):
+            header, _, payload = url.partition(",")
+            return (
+                base64.b64decode(payload) if ";base64" in header else payload.encode()
+            )
+        if url.startswith(("http://", "https://")):
+            return download_remote_media(url, timeout=media_url_timeout(30))
+    except CLIENT_MEDIA_EXCEPTIONS as e:
+        url_str = url
+        if len(url_str) > 100:
+            url_str = url_str[:100] + "..."
+        raise ValueError(f"Error while resolving media {url_str}: {e}") from e
     return url  # plain path / file:// -> handled by the per-modality byte loader
 
 
@@ -123,22 +133,18 @@ class InklingMultimodalProcessor(SGLangBaseProcessor):
         audio_enabled = _cfg(audio_config, "decoder_dmodel") is not None
 
         patch_size = _cfg(vision_config, "patch_size", 40)
-        if envs.SGLANG_INKLING_RS_MM_PREPROCESS.get():
-            try:
-                from sglang.srt.multimodal.inkling.image_processing_rust import (
-                    InklingRustImageProcessor,
-                )
+        try:
+            from sglang.srt.multimodal.inkling.image_processing_rust import (
+                InklingRustImageProcessor,
+            )
 
-                image_processor = InklingRustImageProcessor(patch_size=patch_size)
-                logger.info("Using Rust-accelerated Inkling image processor")
-            except ImportError:
-                logger.warning(
-                    "SGLANG_INKLING_RS_MM_PREPROCESS=1 but "
-                    "sglang.srt.rust_extensions._multimodal is not available; "
-                    "falling back to the default image processor."
-                )
-                image_processor = InklingImageProcessor(patch_size=patch_size)
-        else:
+            image_processor = InklingRustImageProcessor(patch_size=patch_size)
+            logger.info("Using Rust-accelerated Inkling image processor")
+        except ImportError:
+            logger.warning(
+                "sglang.srt.rust_extensions._multimodal is not available; "
+                "falling back to the default image processor."
+            )
             image_processor = InklingImageProcessor(patch_size=patch_size)
         # The dmel grid used here at encode time must equal what the model de-bins with
         # at decode (InklingAudio reads it from audio_config); require it when audio

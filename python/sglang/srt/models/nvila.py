@@ -14,21 +14,54 @@ from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
 from transformers.models.siglip import SiglipVisionConfig, SiglipVisionModel
 
+import sglang.srt.layers.utils as utils
 import sglang.srt.managers.mm_utils as mm_utils
 import sglang.srt.model_loader.weight_utils as weight_utils
-import sglang.srt.utils as utils
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.managers.mm_utils import MultiModalityDataPaddingPatternMultimodalTokens
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.mm_utils import pad_mm_tokens
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
+from sglang.srt.multimodal.modality import Modality
 
 MM_HIDDEN_SIZE = 3456
+
+
+def _init_nvila_config(
+    config, text_config, vision_config, image_token_id, video_token_id
+) -> None:
+    config.text_config = (
+        Qwen2Config(**text_config) if text_config is not None else Qwen2Config()
+    )
+    config.vision_config = (
+        SiglipVisionConfig(**vision_config)
+        if vision_config is not None
+        else SiglipVisionConfig()
+    )
+
+    config.image_token_id = image_token_id if image_token_id is not None else -1
+    config.video_token_id = video_token_id if video_token_id is not None else -1
+
+
+def _load_nvila_weights(
+    model: nn.Module, weights: Iterable[tuple[str, Tensor]]
+) -> None:
+    params_dict = dict(model.named_parameters())
+
+    for name, loaded_weight in weights:
+        if name.startswith("llm."):
+            model.llm.load_weights([(name[len("llm.") :], loaded_weight)])
+        else:
+            if name not in params_dict and name.startswith(
+                "vision_tower.vision_model."
+            ):
+                name = "vision_tower." + name[len("vision_tower.vision_model.") :]
+            param = params_dict[name]
+            weight_loader = getattr(
+                param, "weight_loader", weight_utils.default_weight_loader
+            )
+            weight_loader(param, loaded_weight)
 
 
 class NVILAConfig(PretrainedConfig):
@@ -48,17 +81,9 @@ class NVILAConfig(PretrainedConfig):
         video_token_id: int | None = None,
         **kwargs,
     ):
-        self.text_config = (
-            Qwen2Config(**text_config) if text_config is not None else Qwen2Config()
+        _init_nvila_config(
+            self, text_config, vision_config, image_token_id, video_token_id
         )
-        self.vision_config = (
-            SiglipVisionConfig(**vision_config)
-            if vision_config is not None
-            else SiglipVisionConfig()
-        )
-
-        self.image_token_id = image_token_id if image_token_id is not None else -1
-        self.video_token_id = video_token_id if video_token_id is not None else -1
 
         super().__init__(**kwargs)
 
@@ -203,25 +228,10 @@ class NVILAForConditionalGeneration(nn.Module):
         return vision_features
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> None:
-        params_dict = dict(self.named_parameters())
-
-        for name, loaded_weight in weights:
-            if name.startswith("llm."):
-                self.llm.load_weights([(name[len("llm.") :], loaded_weight)])
-            else:
-                if name not in params_dict and name.startswith(
-                    "vision_tower.vision_model."
-                ):
-                    name = "vision_tower." + name[len("vision_tower.vision_model.") :]
-                param = params_dict[name]
-                weight_loader = getattr(
-                    param, "weight_loader", weight_utils.default_weight_loader
-                )
-                weight_loader(param, loaded_weight)
+        _load_nvila_weights(self, weights)
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
+        return pad_mm_tokens(input_ids, mm_inputs)
 
 
 def merge_chessboard(x, num_split_h, num_split_w):

@@ -4,7 +4,7 @@ Controller behavior.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 
@@ -16,24 +16,28 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 
 
-class ReplaceWriteThroughOnNodeSplit(msgspec.Struct, frozen=True):
-    """Replace the pending write-through node on a node split:
+def device_kv_slots(
+    indices: torch.Tensor, rotation_phase: Optional[int]
+) -> torch.Tensor | tuple[torch.Tensor, int]:
+    """Tag a page-aligned run of device KV slots with the rotation phase of its
+    first page under logical-page KV sharding (the Rust binding returns the same
+    pair): page k is owned by class ``(rotation_phase + k) % shard_size``, so
+    the free types each page's owner on the host instead of reading the slots
+    back. Without sharding (None) keep the bare tensor."""
+    return indices if rotation_phase is None else (indices, rotation_phase)
 
-        parent -> node    =>    parent -> new_node -> new_child
 
-    old_node_id (the pre-split node) is replaced by new_node_id + new_child_node_id.
-    """
-
-    ack_id: int
-    old_node_id: NodeId
-    new_node_id: NodeId
-    new_child_node_id: NodeId
+def unpack_device_kv_slots(
+    item: torch.Tensor | tuple[torch.Tensor, int],
+) -> tuple[torch.Tensor, Optional[int]]:
+    """The slots of a device free item and their rotation phase (None untagged)."""
+    return item if isinstance(item, tuple) else (item, None)
 
 
 class FreeDeviceKV(msgspec.Struct, frozen=True):
     """Free unreferenced device KV slots (a SWA-aware combined free)."""
 
-    indices: list[torch.Tensor]
+    indices: list[torch.Tensor | tuple[torch.Tensor, int]]
 
 
 class FreeDeviceKVFullOnly(msgspec.Struct, frozen=True):
@@ -41,6 +45,8 @@ class FreeDeviceKVFullOnly(msgspec.Struct, frozen=True):
     FreeDeviceKV would release the SWA side twice."""
 
     indices: list[torch.Tensor]
+    # Whether the slots were a tree node's value rather than the inserting request's.
+    tree_owned: bool = False
 
 
 class ComponentAction(msgspec.Struct, frozen=True):
@@ -49,10 +55,26 @@ class ComponentAction(msgspec.Struct, frozen=True):
     declares its ``component_type`` field."""
 
 
+class UpdatePendingBackupOnNodeSplit(ComponentAction, frozen=True):
+    """Update pending backups for the prefix and child produced by a split.
+
+    The cache first relocates write-through/linker publication lists when
+    ``ack_id`` is present, then routes this same action once to FULL for
+    component-owned buffer-write dependencies. Buffer-only splits may have
+    no tree acknowledgment.
+    """
+
+    ack_id: int | None
+    old_node_id: NodeId
+    new_node_id: NodeId
+    new_child_node_id: NodeId
+    component_type: ComponentType = ComponentType.FULL
+
+
 class FreeComponentDeviceSlot(ComponentAction, frozen=True):
     """Free only the given ``component_type``'s device KV slots."""
 
-    indices: list[torch.Tensor]
+    indices: list[torch.Tensor | tuple[torch.Tensor, int]]
     component_type: ComponentType
 
 
@@ -98,6 +120,15 @@ class RecoverSWAWithLockedFull(ComponentAction, frozen=True):
     component_type: ComponentType = ComponentType.SWA
 
 
+class RecoverEvictedSWA(ComponentAction, frozen=True):
+    """Recover evicted SWA on kept Full IDs by moving the incoming SWA mapping,
+    leaving Full cleanup and tree publication to the caller."""
+
+    component_type: ComponentType
+    kept_full: torch.Tensor
+    incoming_full: torch.Tensor
+
+
 class SWARebuild(ComponentAction, frozen=True):
     """Rebuild a node's SWA value by translating its source full value, then store it."""
 
@@ -106,7 +137,7 @@ class SWARebuild(ComponentAction, frozen=True):
     component_type: ComponentType = ComponentType.SWA
 
 
-# Cache-owned actions, applied by UnifiedRadixCache itself.
+# The cache handles these directly; split updates also reach their component.
 CacheAction = (
-    ReplaceWriteThroughOnNodeSplit | FreeDeviceKV | FreeDeviceKVFullOnly | BackupKV
+    UpdatePendingBackupOnNodeSplit | FreeDeviceKV | FreeDeviceKVFullOnly | BackupKV
 )

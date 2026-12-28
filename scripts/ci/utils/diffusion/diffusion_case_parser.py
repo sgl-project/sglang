@@ -2,21 +2,22 @@
 """
 AST-based parser for diffusion test cases.
 
-This module parses the diffusion case source and run_suite.py using AST to
-extract test case information without requiring sglang dependencies. The case
+This module parses the diffusion case source using AST to extract test case
+and standalone-file information without requiring sglang dependencies. The case
 source file is discovered from ONE_GPU_CASES/TWO_GPU_CASES imports in
-run_suite.py so CI keeps a single source of truth.
+runner/diffusion_suite_runner.py so CI keeps a single source of truth.
 
 Usage:
     # From sibling scripts in this directory:
     from diffusion_case_parser import collect_diffusion_suites, resolve_case_config_path
     case_config_path = resolve_case_config_path(repo_root, run_suite_path)
-    suites = collect_diffusion_suites(case_config_path, run_suite_path, baseline_path)
+    suites = collect_diffusion_suites(case_config_path, baseline_path)
 """
 
 import ast
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -24,16 +25,29 @@ from typing import Dict, List, Optional
 # Mapping from list variable names to suite names
 CASE_LIST_TO_SUITE = {
     "ONE_GPU_CASES": "1-gpu",
-    "ONE_GPU_CASES_A": "1-gpu",
-    "ONE_GPU_CASES_B": "1-gpu",
-    "ONE_GPU_CASES_C": "1-gpu-b200",
     "ONE_GPU_MODELOPT_FP8_CASES": "1-gpu",
-    "ONE_GPU_MODELOPT_CASES": "1-gpu-b200",
     "ONE_GPU_B200_CASES": "1-gpu-b200",
     "TWO_GPU_CASES": "2-gpu",
-    "TWO_GPU_CASES_A": "2-gpu",
-    "TWO_GPU_CASES_B": "2-gpu",
 }
+
+# Only these H100 cases can be deferred. Every other case and standalone file
+# runs on the usual cadence, including the Klein Base regression on the 5090.
+H100_MODEL_CASES = {
+    "qwen": {"qwen_image_edit_ti2i"},
+    "wan": {"wan2_1_t2v_14b_2gpu", "wan2_1_i2v_14b_480P_2gpu"},
+    "flux": {"flux_2_klein_base_image_t2i"},
+}
+
+# Recognize model-specific modules only. Shared encoders, VAEs, kernels,
+# loaders, registry, sampling logic and unknown modules require the full suite.
+MODEL_MODULE = re.compile(
+    r"python/sglang/multimodal_gen/"
+    r"(?:configs/(?:models/dits|pipeline_configs|sample)|runtime/(?:models/dits|pipelines))/"
+    r"(?P<family>qwen_?image|wan|flux|ltx|sana|zimage|kandinsky|minimax|hunyuan|"
+    r"ideogram|cosmos|ming_image|llada_image|joy_image|longcat_image)"
+    r"[a-z0-9_]*\.py"
+)
+
 
 # Default estimated time for cases without baseline (5 minutes)
 DEFAULT_EST_TIME_SECONDS = 300.0
@@ -82,12 +96,25 @@ class DiffusionSuiteInfo:
     ]  # standalone files without configured estimate
 
 
+def pr_model_families(paths: list[str]) -> set[str]:
+    families = set()
+    for path in paths:
+        if path.startswith("docs/") and path.endswith((".md", ".mdx")):
+            continue
+        match = MODEL_MODULE.fullmatch(path)
+        if not match:
+            return set()
+        family = match["family"]
+        families.add("qwen" if family.startswith("qwen") else family)
+    return families
+
+
 class DiffusionTestCaseVisitor(ast.NodeVisitor):
     """
     AST visitor to extract DiffusionTestCase definitions from the case config.
 
     Parses assignments like:
-        ONE_GPU_CASES_A: list[DiffusionTestCase] = [
+        ONE_GPU_CASES: list[DiffusionTestCase] = [
             DiffusionTestCase("case_id", ...),
             ...
         ]
@@ -96,6 +123,8 @@ class DiffusionTestCaseVisitor(ast.NodeVisitor):
     def __init__(self):
         self.cases: Dict[str, List[str]] = {}  # list_name -> [case_id, ...]
         self.factory_case_ids: Dict[str, str] = {}
+        # case_id -> the DiffusionTestCase(...) calls that build it
+        self.case_calls: Dict[str, List[ast.Call]] = {}
 
     def visit_Module(self, node: ast.Module):
         for stmt in node.body:
@@ -225,6 +254,7 @@ class DiffusionTestCaseVisitor(ast.NodeVisitor):
             "_make_modelopt_ci_case",
         }:
             if node.args and isinstance(node.args[0], ast.Constant):
+                self.case_calls.setdefault(node.args[0].value, []).append(node)
                 return node.args[0].value
         if isinstance(node.func, ast.Name) and not node.args:
             return self.factory_case_ids.get(node.func.id)
@@ -285,9 +315,9 @@ def resolve_case_config_path(repo_root: Path, run_suite_path: Path) -> Path:
     return case_config_path
 
 
-class RunSuiteVisitor(ast.NodeVisitor):
+class StandaloneFilesVisitor(ast.NodeVisitor):
     """
-    AST visitor to extract standalone metadata from run_suite.py.
+    AST visitor to extract standalone metadata from the case config.
 
     Parses:
         STANDALONE_FILES = {
@@ -400,7 +430,7 @@ def parse_testcase_configs(config_path: Path) -> Dict[str, List[str]]:
 
     Returns:
         Dictionary mapping list name to case IDs.
-        e.g., {"ONE_GPU_CASES_A": ["qwen_image_t2i", ...], ...}
+        e.g., {"ONE_GPU_CASES": ["qwen_image_t2i", ...], ...}
     """
     with open(config_path, "r", encoding="utf-8") as f:
         content = f.read()
@@ -412,22 +442,22 @@ def parse_testcase_configs(config_path: Path) -> Dict[str, List[str]]:
     return visitor.cases
 
 
-def parse_run_suite_standalone_data(
-    run_suite_path: Path,
+def parse_standalone_data(
+    case_config_path: Path,
 ) -> tuple[Dict[str, List[str]], Dict[str, Dict[str, float]]]:
     """
-    Parse run_suite.py to extract standalone file metadata.
+    Parse the case config to extract standalone file metadata.
 
     Returns:
         Tuple of:
           - suite -> standalone file list
           - suite -> standalone file -> estimated seconds
     """
-    with open(run_suite_path, "r", encoding="utf-8") as f:
+    with open(case_config_path, "r", encoding="utf-8") as f:
         content = f.read()
 
-    tree = ast.parse(content, filename=str(run_suite_path))
-    visitor = RunSuiteVisitor()
+    tree = ast.parse(content, filename=str(case_config_path))
+    visitor = StandaloneFilesVisitor()
     visitor.visit(tree)
 
     return visitor.standalone_files, visitor.standalone_est_times
@@ -452,15 +482,15 @@ def validate_standalone_est_times(
 
 def collect_diffusion_suites(
     case_config_path: Path,
-    run_suite_path: Path,
     baseline_path: Path,
+    *,
+    pr_families: tuple[str, ...] = (),
 ) -> Dict[str, DiffusionSuiteInfo]:
     """
     Collect all diffusion test suite information using AST parsing.
 
     Args:
         case_config_path: Path to case config (resolved from run_suite.py)
-        run_suite_path: Path to run_suite.py
         baseline_path: Path to perf_baselines/ or a single baseline JSON file
 
     Returns:
@@ -469,10 +499,8 @@ def collect_diffusion_suites(
     # Parse case IDs from the single source case config.
     case_lists = parse_testcase_configs(case_config_path)
 
-    # Parse standalone files from run_suite.py
-    standalone_files, standalone_est_times = parse_run_suite_standalone_data(
-        run_suite_path
-    )
+    # STANDALONE_FILES is defined next to the cases.
+    standalone_files, standalone_est_times = parse_standalone_data(case_config_path)
     missing_standalone_estimates = validate_standalone_est_times(
         standalone_files, standalone_est_times
     )
@@ -480,6 +508,12 @@ def collect_diffusion_suites(
     # Load baselines for time estimation
     baselines = load_baselines(baseline_path)
 
+    deferred = {
+        case_id
+        for family, ids in H100_MODEL_CASES.items()
+        if pr_families and family not in pr_families
+        for case_id in ids
+    }
     # Build suite info
     suites = {}
     for list_name, suite in CASE_LIST_TO_SUITE.items():
@@ -491,6 +525,7 @@ def collect_diffusion_suites(
                 est_time=get_case_est_time(cid, baselines),
             )
             for cid in case_ids
+            if suite not in ("1-gpu", "2-gpu") or cid not in deferred
         ]
 
         if suite not in suites:

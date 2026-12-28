@@ -1,0 +1,910 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import test from "node:test";
+
+const docs = fileURLToPath(new URL("../..", import.meta.url));
+const walk = (dir) =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? walk(join(dir, entry.name)) : [join(dir, entry.name)],
+  );
+const pages = walk(join(docs, "cookbook/diffusion")).filter((path) => path.endsWith(".mdx"));
+const configs = new Map();
+for (const page of pages) {
+  const content = readFileSync(page, "utf8");
+  const path = content.match(/import\s+\{\s*config\s*\}\s+from\s+["']([^"']+)["']/)?.[1];
+  if (!path) continue;
+  const source = readFileSync(join(docs, path), "utf8");
+  configs.set(page, (await import("data:text/javascript," + encodeURIComponent(source))).config);
+}
+const get = (suffix) => [...configs].find(([path]) => path.endsWith(join(...suffix.split("/"))))[1];
+const selection = (config, overrides = {}) => ({
+  ...config.commandBuilder.defaultSelection,
+  ...Object.fromEntries(config.overlayDims.map((dim) => [dim.id, dim.default])),
+  ...overrides,
+});
+const resolve = (config, overrides = {}) => config.commandBuilder.resolveDeployment(selection(config, overrides));
+const curl = (config, overrides = {}) =>
+  typeof config.curl === "function" ? config.curl(selection(config, overrides)) : config.curl;
+const body = (config, overrides = {}) => JSON.parse(curl(config, overrides).match(/-d '([\s\S]+)'$/)[1]);
+const migrated = [...configs.values()].filter((config) =>
+  config.commandBuilder.resource.verifiedRecipes.some((recipe) => recipe.id.endsWith("-documented")),
+);
+
+test("every diffusion model uses one shared builder before model capabilities", () => {
+  const models = pages.filter((path) => readFileSync(path, "utf8").includes("## 1. Quick start"));
+  assert.ok(models.length >= 29);
+  for (const page of models) {
+    const content = readFileSync(page, "utf8");
+    const quick = content.indexOf("## 1. Quick start");
+    const builder = content.indexOf("<Deployment config={config} />");
+    const capabilities = content.indexOf("## 2. Model capabilities");
+    assert.ok(quick >= 0 && quick < builder && builder < capabilities, page);
+    assert.equal(content.match(/<Deployment\b/g)?.length, 1, page);
+    assert.ok(configs.get(page)?.commandBuilder, page);
+    assert.doesNotMatch(content, /snippets\/diffusion\/[^'"\n]*-deployment\.jsx|Interactive Command Generator/, page);
+  }
+  assert.ok(!walk(join(docs, "src/snippets/diffusion")).some((path) => path.endsWith("-deployment.jsx")));
+});
+
+test("action quick starts pair checkpoints with matching observations", () => {
+  const pi = get("OpenPI/Pi0.5.mdx");
+  const flux = get("FLUX/FLUX-3-Action.mdx");
+  const praxis = get("Runway/Praxis-1.mdx");
+  for (const [config, weights, model, cameras, state] of [
+    [pi, "base", "lerobot/pi05_base", ["base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"], "[0.0] * 32"],
+    [pi, "libero", "lerobot/pi05_libero_base", ["image", "image2"], "[0.0] * 8"],
+    [flux, "base", "black-forest-labs/flux-3-action-droid", ["wrist", "left", "right"], "[0.0] * 8"],
+    [praxis, "droid", "runwayml/praxis-1-droid-lerobot", ["exterior", "wrist"], "[arm]"],
+    [praxis, "yam", "runwayml/praxis-1-yam-lerobot", ["exterior", "wrist_left", "wrist_right"], "[arm + arm]"],
+  ]) {
+    const result = resolve(config, { weights });
+    assert.ok(result.flags.includes(`--model-path ${model}`));
+    assert.ok(result.flags.includes("--model-type diffusion"));
+    assert.deepEqual(result.builder.errors, []);
+    assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+    assert.ok(resolve(config, { weights, gpus_per_node: 2 }).builder.errors.length);
+    const request = curl(config, { weights });
+    assert.match(request, /\/v1\/actions\/generations/);
+    assert.deepEqual(JSON.parse(request.match(/^cameras = (.+)$/m)[1]), cameras);
+    assert.ok(request.includes(`state = ${state}\n`));
+    const metadata = { weights, request_type: "metadata" };
+    assert.match(curl(config, metadata), /\/v1\/actions\/metadata$/);
+    assert.deepEqual(resolve(config, metadata).flags, result.flags);
+  }
+  for (const weights of ["base", "fp8r", "gd", "gd-fp8r", "sd", "sd-fp8r"]) {
+    const flags = resolve(flux, { weights }).flags.filter((flag) => flag.startsWith("--model-variant"));
+    assert.deepEqual(flags, weights === "base" ? [] : [`--model-variant ${weights}`]);
+    assert.equal(curl(flux, { weights }), curl(flux));
+  }
+});
+
+test("server builder has a footer link to the CLI reference", () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  assert.match(shared, /builderScope === "serve" && \(\s*<p className="sgd-builder-docs-tip">/);
+  const tip = shared.indexOf('className="sgd-builder-docs-tip"');
+  assert.ok(tip > shared.indexOf('className="sgd-builder-output-rail"'));
+  const href = shared.slice(tip).match(/href="([^"]+)"/)[1];
+  assert.equal(href, "/docs/sglang-diffusion/api/cli");
+  assert.match(readFileSync(join(docs, `${href}.mdx`), "utf8"), /title: CLI reference/);
+});
+
+test("migrated recipes retain unverified status, valid scopes and editable ports", () => {
+  assert.equal(migrated.length, 23);
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const builtInIds = new Set([...shared.matchAll(/\bid: "([^"]+)"/g)].map((match) => match[1]));
+  for (const config of migrated) {
+    for (const hw of config.supportedHardware) {
+      assert.ok(builtInIds.has(hw) || config.hardware.some((entry) => entry.id === hw), `${config.modelName}: hidden ${hw}`);
+    }
+    for (const dim of config.overlayDims) assert.ok(["base", "serve", "request"].includes(dim.scope));
+    for (const recipe of config.commandBuilder.resource.verifiedRecipes) {
+      const result = resolve(config, { ...recipe, topology_mode: "manual" });
+      assert.deepEqual(result.builder.errors, [], config.modelName + " " + recipe.hw);
+      if (recipe.id.endsWith("-documented")) {
+        assert.equal(recipe.unverified, true);
+        assert.equal(result.verified, false);
+        assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      } else {
+        assert.equal(result.verified, true);
+        assert.deepEqual(result.builder.verification, { serve: "verified", request: "verified" });
+      }
+      assert.equal(result.flags.filter((flag) => flag.startsWith("--port ")).length, 1);
+      assert.ok(result.flags.includes("--port {{PORT}}"));
+      assert.equal(config.placeholders.PORT.default, config.placeholders.CURL_PORT.default);
+    }
+  }
+});
+
+test("migrated builders reject invalid resources and undocumented topology", () => {
+  for (const config of migrated) {
+    for (const overrides of [
+      { hw: "unknown" },
+      { nodes: 2 },
+      { gpus_per_node: 0 },
+      { gpus_per_node: 1.5 },
+      { gpus_per_node: config.commandBuilder.resource.limits.gpus_per_node.max + 1 },
+      { topology_mode: "manual", tp_size: 16, ulysses_degree: 16, ring_degree: 8 },
+    ]) {
+      const result = resolve(config, overrides);
+      assert.ok(result.builder.errors.length, config.modelName + JSON.stringify(overrides));
+      assert.deepEqual(result.builder.verification, { serve: "error", request: "error" });
+      assert.equal(result.verified, false);
+    }
+  }
+});
+
+test("all reachable migrated options produce valid shell requests and no unresolved model", () => {
+  let checked = 0;
+  for (const config of migrated) {
+    let states = config.supportedHardware.map((hw) => selection(config, { hw }));
+    for (const dim of config.overlayDims) {
+      states = states.flatMap((s) =>
+        dim.options
+          .filter((option) => !option.showWhen || option.showWhen(s))
+          .map((option) => ({ ...s, [dim.id]: option.id })),
+      );
+    }
+    for (const s of states) {
+      const result = config.commandBuilder.resolveDeployment(s);
+      assert.doesNotMatch(result.flags.join(" "), /undefined|NaN/);
+      const command = typeof config.curl === "function" ? config.curl(s) : config.curl;
+      assert.doesNotMatch(command, /undefined|\\n/);
+      const shell = spawnSync("bash", ["-n"], { input: command, encoding: "utf8" });
+      assert.equal(shell.status, 0, config.modelName + shell.stderr);
+      const json = command.match(/-d '([\s\S]+)'$/)?.[1];
+      if (json) assert.doesNotThrow(() => JSON.parse(json));
+      checked++;
+    }
+  }
+  assert.ok(checked > 300);
+});
+
+test("legacy image hardware, precision and checkpoint choices remain available", () => {
+  const flux = get("/FLUX/FLUX.mdx");
+  const qwen = get("/Qwen-Image/Qwen-Image.mdx");
+  const edit = get("/Qwen-Image/Qwen-Image-Edit.mdx");
+  const zimage = get("/Z-Image/Z-Image-Turbo.mdx");
+  assert.equal(flux.supportedHardware.length, 11);
+  assert.equal(qwen.supportedHardware.length, 10);
+  assert.equal(edit.supportedHardware.length, 8);
+  assert.equal(zimage.supportedHardware.length, 10);
+  assert.ok(resolve(flux, { hw: "arc_b", version: "flux2-dev", gpus_per_node: 4 }).flags.includes("--tp-size 4"));
+  assert.ok(resolve(flux, { hw: "a2", version: "flux2-dev", gpus_per_node: 2 }).flags.includes("--tp-size 2"));
+  assert.ok(
+    resolve(qwen, { hw: "b200", precision: "nvfp4" }).flags.includes(
+      "--model-path lmsys/qwen-image-2512-modelopt-nvfp4-sglang",
+    ),
+  );
+  assert.equal(qwen.overlayDims[0].options[1].showWhen({ hw: "h100" }), false);
+  assert.ok(resolve(zimage, { hw: "a3", gpus_per_node: 2 }).flags.includes("--tp-size 2"));
+  assert.match(curl(edit), /\/v1\/images\/edits/);
+  assert.match(curl(edit), /image=@\{\{INPUT_IMAGE\}\}/);
+});
+
+test("H3-Image recommends the measured topology within the selected capacity", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const resource = config.commandBuilder.resource;
+  for (const [gpus, ulysses] of [[1, 1], [2, 2]]) {
+    const s = selection(config, { hw: "h200", gpus_per_node: gpus, size: "4736x3552" });
+    const recipe = resource.recommendedRecipe(s);
+    assert.equal(recipe.gpus_per_node, gpus);
+    assert.equal(recipe.ulysses_degree, ulysses);
+    assert.equal(recipe.verifiedWhen(s), true);
+    assert.equal(recipe.verifiedWhen({ ...s, size: "5472x3072" }), false);
+    assert.equal(recipe.verifiedWhen({ ...s, mode: "edit" }), false);
+  }
+  const four = resource.recommendedRecipe(selection(config, { hw: "h200", gpus_per_node: 4 }));
+  assert.equal(four.gpus_per_node, 4);
+  assert.equal(four.ulysses_degree, 4);
+  assert.equal(four.unverified, true);
+  assert.equal(four.verifiedWhen(selection(config, { hw: "h200", gpus_per_node: 4 })), false);
+});
+
+test("H3-Image derives capacity-aware commands without borrowing video-only features", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const resource = config.commandBuilder.resource;
+  for (const [hw, gpus, tp, ulysses, placement] of [
+    ["b200", 1, 1, 1, "auto"], ["gb300", 4, 1, 4, "auto"],
+    ["h100", 1, 1, 1, "offload"], ["h100", 2, 1, 2, "resident"],
+    ["h800", 2, 1, 2, "resident"],
+    ["rtx3060", 1, 1, 1, "layerwise"], ["rtx4090", 1, 1, 1, "layerwise"],
+    ["rtx5090", 1, 1, 1, "layerwise"], ["rtx6000ada", 1, 1, 1, "layerwise"],
+    ["rtx3090", 2, 1, 2, "layerwise"],
+  ]) {
+    const selected = selection(config, { hw, gpus_per_node: gpus });
+    const recipe = resource.recommendedRecipe(selected);
+    assert.ok(recipe, hw);
+    assert.equal(recipe.gpus_per_node, gpus);
+    assert.equal(recipe.tp_size, tp);
+    assert.equal(recipe.ulysses_degree, ulysses);
+    assert.equal(recipe.placement, placement);
+    assert.equal(recipe.encoder, gpus > 1 ? "fold" : "auto");
+    assert.equal(recipe.adaln, "online");
+    assert.equal(recipe.unverified, true);
+    const result = resolve(config, { ...recipe, topology_mode: "manual" });
+    assert.deepEqual(result.builder.errors, []);
+    assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+    assert.equal(recipe.verifiedWhen(selected), false);
+    assert.match(result.builder.warnings.join(" "), /[Dd]erived/);
+  }
+  for (const hw of config.supportedHardware) {
+    const recipes = resource.verifiedRecipes.filter((recipe) => recipe.hw === hw);
+    assert.ok(recipes.length, hw);
+    const starting = recipes.find((recipe) => recipe.default) || recipes[0];
+    assert.deepEqual(resolve(config, { ...starting, topology_mode: "manual" }).builder.errors, []);
+  }
+  const small = resolve(config, { hw: "rtx5090", gpus_per_node: 1 });
+  assert.match(small.builder.errors.join(" "), /Layerwise offload/);
+  assert.equal(small.verified, false);
+  assert.equal(small.builder.verification.serve, "error");
+  const flags = config.overlayDims.filter((dim) => dim.scope === "serve")
+    .flatMap((dim) => dim.options.flatMap((option) => option.flags || []));
+  assert.match(flags.join(" "), /all=layerwise-offload/);
+  assert.match(flags.join(" "), /--layerwise-prefetch-size transformer=1,text_encoder=1,video_vae=1/);
+});
+
+test("H3-Image omits multi-GPU recipes without NVLink and streams small GPUs", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const resource = config.commandBuilder.resource;
+  for (const hw of config.supportedHardware.filter((hw) => hw.startsWith("rtx") && hw !== "rtx3090")) {
+    assert.equal(resource.limits.gpus_per_node.disabledWhen({ hw }), true);
+    assert.ok(resource.verifiedRecipes.filter((recipe) => recipe.hw === hw).every((recipe) => recipe.gpus_per_node === 1));
+    assert.match(resolve(config, { hw, gpus_per_node: 2 }).builder.errors.join(" "), /require NVLink/);
+  }
+  for (const gpus_per_node of [1, 2]) {
+    const recipe = resource.recommendedRecipe(selection(config, { hw: "rtx3090", gpus_per_node }));
+    assert.equal(recipe.placement, "layerwise");
+    assert.deepEqual(resolve(config, recipe).builder.errors, []);
+  }
+  assert.match(resolve(config, { hw: "rtx3090", gpus_per_node: 4 }).builder.errors.join(" "), /two-card NVLink pair/);
+});
+
+test("H3-Image RTX PRO single-card coverage requires AdaLN precomputation", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const s = selection(config, { hw: "rtxpro6000" });
+  const recipe = config.commandBuilder.resource.recommendedRecipe(s);
+  assert.equal(recipe.placement, "resident");
+  assert.equal(recipe.adaln, "auto");
+  assert.equal(recipe.unverified, undefined);
+  for (const placement of ["resident", "offload"]) {
+    const selected = { ...s, placement, size: "4736x3552" };
+    assert.equal(resolve(config, selected).verified, true);
+    assert.equal(resolve(config, { ...selected, adaln: "resident" }).verified, false);
+    assert.equal(resolve(config, { ...selected, gpus_per_node: 2, encoder: "fold" }).verified, false);
+    assert.equal(resolve(config, { ...selected, mode: "edit", references: "two" }).verified, false);
+    assert.equal(resolve(config, { ...selected, mode: "edit", size: "2048x2048", references: "two", quality: "lossless" }).verified, true);
+    assert.deepEqual(resolve(config, { ...selected, mode: "edit", size: "2048x2048", references: "two", quality: "exact" }).builder.verification,
+      { serve: "verified", request: "unverified" });
+  }
+});
+
+test("H3-Image 4K verification stays within measured tasks and server settings", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  for (const topology of [
+    { gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto" },
+    { gpus_per_node: 2, tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "fold" },
+    { gpus_per_node: 2, tp_size: 1, ulysses_degree: 2, ring_degree: 1, encoder: "fold" },
+    { gpus_per_node: 2, tp_size: 1, ulysses_degree: 1, ring_degree: 2, encoder: "fold" },
+  ]) {
+    const base = { hw: "h200", topology_mode: "manual", ...topology };
+    for (const quality of ["exact", "lossless"]) {
+      for (const task of [
+        { mode: "t2i", size: "4736x3552" },
+        { mode: "t2i", size: "6272x2688" },
+        { mode: "edit", size: "4096x4096" },
+      ]) {
+        assert.equal(resolve(config, { ...base, ...task, quality }).verified, true);
+        for (const override of [{ placement: "resident" }, { placement: "offload" }, { adaln: "resident" }, { warmup: "off" }]) {
+          const result = resolve(config, { ...base, ...task, quality, ...override });
+          assert.equal(result.verified, false, JSON.stringify({ ...base, ...task, ...override }));
+          assert.deepEqual(result.builder.errors, []);
+        }
+        assert.equal(resolve(config, { ...base, ...task, quality, hw: "b300", placement: "resident" }).verified, true);
+      }
+    }
+    assert.equal(resolve(config, { ...base, mode: "edit", size: "4096x4096", references: "two" }).verified, false);
+  }
+  const invalid = resolve(config, { hw: "h200", gpus_per_node: 3 });
+  assert.ok(invalid.builder.errors.length);
+  assert.equal(invalid.verified, false);
+  assert.equal(invalid.builder.verification.request, "error");
+});
+
+test("H3-Image request controls preserve reference order, seed and native canvas", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const command = curl(config, { mode: "edit", references: "two", size: "4096x4096", seed: 1234 });
+  assert.equal(command.match(/-F 'image=@/g).length, 2);
+  assert.ok(command.indexOf("{{IMAGE_PATH}}") < command.indexOf("{{IMAGE_PATH_2}}"));
+  assert.match(command, /seed=1234/);
+  assert.match(command, /<Picture 1>.*<Picture 2>/);
+  assert.equal(spawnSync("bash", ["-n"], { input: command }).status, 0);
+  const json = JSON.parse(curl(config, { seed: 1234, size: "4736x3552" }).match(/-d '([\s\S]+)' \|/)[1]);
+  assert.equal(json.seed, 1234);
+  assert.equal(json.size, "4736x3552");
+  assert.equal(json.generator_device, "cpu");
+  assert.equal(json.min_generation_area, undefined);
+  assert.deepEqual(resolve(config, { seed: 1234, size: "4736x3552" }).flags, resolve(config).flags);
+});
+
+test("H3-Image graph warmup matches the generated request and server references", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  for (const mode of ["t2i", "edit"]) {
+    const s = { mode, references: "two", size: "4096x4096", execution: "bcg", placement: "resident", adaln: "online" };
+    const result = resolve(config, s);
+    const flag = result.flags.find((value) => value.startsWith("--warmup-sampling-params "));
+    const warmup = JSON.parse(flag.match(/'(.+)'$/)[1]);
+    assert.equal(warmup.width, 4096);
+    assert.equal(warmup.height, 4096);
+    assert.equal(warmup.quality, "lossless");
+    if (mode === "edit") {
+      assert.deepEqual(warmup.image_path, ["{{WARMUP_IMAGE_PATH}}", "{{WARMUP_IMAGE_PATH_2}}"]);
+      assert.ok(curl(config, s).includes(warmup.prompt));
+    } else {
+      assert.equal(warmup.image_path, undefined);
+      assert.equal(warmup.prompt, JSON.parse(curl(config, s).match(/-d '([\s\S]+)' \|/)[1]).prompt);
+    }
+    assert.equal(spawnSync("bash", ["-n"], { input: "sglang serve " + result.flags.join(" ") }).status, 0);
+  }
+  assert.match(resolve(config, { execution: "bcg", warmup: "off" }).builder.errors.join(" "), /capture CUDA graphs/);
+});
+
+test("H3-Image quantization remains opt-in with separate hardware and placement coverage", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const dim = config.overlayDims.find((item) => item.id === "quantization");
+  assert.equal(dim.default, "native");
+  assert.ok(dim.options.find((option) => option.id === "mxfp8-all").flags.includes("--component-quantizations.text_encoder mxfp8"));
+  assert.equal(resolve(config, { quantization: "fp8-all", placement: "layerwise", adaln: "online" }).builder.verification.serve, "verified");
+  assert.equal(resolve(config, { quantization: "fp8-dit", placement: "layerwise", adaln: "online" }).builder.verification.serve, "unverified");
+  assert.match(resolve(config, { hw: "rtx4090", quantization: "mxfp8-all", placement: "layerwise", adaln: "online" }).builder.errors.join(" "), /Hopper or newer/);
+  assert.equal(resolve(config, { hw: "rtxpro6000", quantization: "mxfp8-all", placement: "resident" }).builder.verification.serve, "verified");
+  assert.equal(resolve(config, { hw: "rtxpro6000", quantization: "mxfp8-dit", placement: "resident" }).builder.verification.serve, "unverified");
+  assert.deepEqual(resolve(config, { quantization: "fp8-all", placement: "resident", adaln: "resident" }).builder.errors, []);
+  assert.equal(resolve(config, { execution: "compile", placement: "resident" }).builder.verification.serve, "verified");
+  assert.equal(resolve(config, { execution: "compile", placement: "layerwise", adaln: "online" }).builder.verification.serve, "unverified");
+  assert.doesNotMatch(curl(config, { quantization: "fp8-all" }), /--quantization|component-quantizations/);
+});
+
+test("H3-Image file URLs couple persistent output with a separate image download", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const base = { hw: "b300", gpus_per_node: 2, encoder: "fold", size: "4736x3552" };
+  const temporary = resolve(config, base);
+  const persistent = resolve(config, { ...base, delivery: "url" });
+  assert.ok(!temporary.flags.some((flag) => flag.startsWith("--output-path")));
+  assert.ok(persistent.flags.includes("--output-path {{OUTPUT_DIR}}"));
+  assert.deepEqual(persistent.flags.filter((flag) => !flag.startsWith("--output-path")), temporary.flags);
+  assert.equal(persistent.verified, true);
+  assert.equal(resolve(config, { ...base, delivery: "url", png: "none" }).verified, true);
+  for (const override of [
+    { hw: "h200" }, { gpus_per_node: 1, encoder: "auto" }, { quality: "exact" },
+    { size: "2048x2048" }, { topology_mode: "manual", tp_size: 2, ulysses_degree: 1 },
+    { mode: "edit", size: "4096x4096", references: "two" },
+  ]) assert.equal(resolve(config, { ...base, delivery: "url", ...override }).verified, false);
+  assert.match(config.overlayDims.find((dim) => dim.id === "delivery").description, /restart.*server process/);
+  for (const mode of ["t2i", "edit"]) {
+    const command = curl(config, { ...base, mode, delivery: "url" });
+    assert.match(command, /urllib\.request\.urlretrieve/);
+    assert.match(command, /urllib\.parse\.urljoin/);
+    assert.doesNotMatch(command, /base64\.b64decode/);
+    assert.equal(spawnSync("bash", ["-n"], { input: command }).status, 0);
+    if (mode === "edit") assert.match(command, /response_format=url/);
+    else assert.equal(JSON.parse(command.match(/-d '([\s\S]+)' \|/)[1]).response_format, "url");
+  }
+  assert.equal(JSON.parse(curl(config).match(/-d '([\s\S]+)' \|/)[1]).response_format, "b64_json");
+});
+
+test("H3-Image FP8 attention is explicit and scoped to measured Spark workloads", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const dim = config.overlayDims.find((item) => item.id === "attention");
+  assert.equal(dim.default, "native");
+  const fp8 = dim.options.find((option) => option.id === "fp8");
+  assert.deepEqual(fp8.flags, ["--component-attention-backends.transformer fp8_fa_sm120"]);
+  const server = { hw: "dgx-spark", quantization: "mxfp8-all", attention: "fp8" };
+  for (const task of [
+    { size: "2048x2048" }, { size: "4736x3552" },
+    { mode: "edit", size: "4096x4096" },
+  ]) assert.equal(resolve(config, { ...server, ...task }).verified, true);
+  for (const task of [
+    { size: "6272x2688" }, { quality: "exact" }, { mode: "edit", size: "2048x2048" },
+    { mode: "edit", size: "4096x4096", references: "two" },
+  ]) assert.deepEqual(resolve(config, { ...server, ...task }).builder.verification,
+    { serve: "verified", request: "unverified" });
+  assert.equal(resolve(config, { ...server, quantization: "native" }).verified, false);
+  assert.equal(resolve(config, { ...server, hw: "rtxpro6000", placement: "resident" }).verified, false);
+  assert.match(resolve(config, { ...server, hw: "h200" }).builder.errors.join(" "), /SM120\/SM121/);
+  assert.match(resolve(config, { ...server, topology_mode: "manual", ring_degree: 2 }).builder.errors.join(" "), /Ring parallelism/);
+  assert.doesNotMatch(curl(config, server), /attention-backends/);
+});
+
+test("H3-Image request coverage does not change measured server coverage", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const server = { hw: "h200", gpus_per_node: 2, encoder: "fold" };
+  const baseline = resolve(config, server);
+  assert.equal(baseline.verified, true);
+  for (const request of [
+    { size: "1024x1024" },
+    { size: "5472x3072" },
+    { quality: "exact" },
+    { mode: "edit", size: "4096x4096", references: "two" },
+  ]) {
+    const result = resolve(config, { ...server, ...request });
+    assert.deepEqual(result.flags, baseline.flags);
+    assert.deepEqual(result.builder.verification, { serve: "verified", request: "unverified" });
+  }
+  assert.equal(resolve(config, { ...server, warmup: "off" }).builder.verification.serve, "unverified");
+});
+
+test("H3-Image Spark verifies native single-GB10 Auto recipes within measured scope", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const resource = config.commandBuilder.resource;
+  const s = selection(config, { hw: "dgx-spark" });
+  const recipe = resource.recommendedRecipe(s);
+  assert.equal(recipe.unverified, undefined);
+  assert.equal(recipe.adaln, "auto");
+  assert.equal(recipe.encoder, "auto");
+  assert.equal(recipe.placement, "auto");
+  assert.equal(resource.limits.gpus_per_node.disabledWhen(s), true);
+  assert.equal(resource.limits.gpus_per_node.disabledValue, 1);
+  for (const task of [
+    { size: "2048x2048" }, { mode: "edit", size: "2048x2048" },
+    { size: "4736x3552" }, { mode: "edit", size: "4096x4096" }, { size: "6272x2688" },
+  ]) {
+    const result = resolve(config, { ...recipe, ...task });
+    assert.deepEqual(result.builder.errors, []);
+    assert.equal(result.builder.resolvedSettings.adaln, "Precompute");
+    assert.deepEqual(result.builder.verification, { serve: "verified", request: "verified" });
+    assert.equal(result.verified, true);
+  }
+  for (const override of [
+    { size: "3552x4736" }, { size: "4096x4096" }, { delivery: "url" }, { png: "none" },
+    { mode: "edit", size: "4096x4096", references: "two" }, { placement: "resident" },
+    { placement: "offload" }, { warmup: "off" }, { conditioning: "off" },
+    { mode: "edit", references: "two", quality: "exact" },
+  ]) assert.equal(resolve(config, { ...recipe, ...override }).verified, false);
+  assert.ok(resolve(config, { ...recipe, gpus_per_node: 2 }).builder.errors.length);
+  assert.match(resolve(config, { ...recipe, adaln: "resident" }).builder.errors.join(" "), /requires native AdaLN precomputation/);
+});
+
+test("H3-Image conditioning reuse is a server choice with separate coverage", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const dim = config.overlayDims.find((entry) => entry.id === "conditioning");
+  assert.equal(dim.scope, "serve");
+  assert.deepEqual(dim.options.find((option) => option.id === "off").flags, ["--disable-conditioning-cache"]);
+  const base = { hw: "h200", mode: "edit", size: "2048x2048" };
+  assert.equal(resolve(config, base).verified, true);
+  const off = resolve(config, { ...base, conditioning: "off" });
+  assert.deepEqual(off.builder.errors, []);
+  assert.deepEqual(off.builder.verification, { serve: "verified", request: "verified" });
+  for (const request of [{ mode: "t2i" }, { size: "4096x4096" }, { references: "two" }, { quality: "exact" }]) {
+    assert.deepEqual(resolve(config, { ...base, conditioning: "off", ...request }).builder.verification, { serve: "verified", request: "unverified" });
+  }
+  for (const server of [{ hw: "b300" }, { placement: "offload" }, { adaln: "online" }, { warmup: "off" }]) {
+    assert.equal(resolve(config, { ...base, conditioning: "off", ...server }).verified, false);
+  }
+  assert.equal(curl(config, { ...base, conditioning: "off" }), curl(config, base));
+  const recipe = config.commandBuilder.resource.recommendedRecipe(selection(config, { ...base, conditioning: "off" }));
+  assert.equal(recipe.conditioning, "on");
+  assert.equal(recipe.verifiedWhen(selection(config, { ...base, conditioning: "off" })), true);
+});
+
+test("H3-Image VAE scheduling keeps local coverage separate from request choices", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const dim = config.overlayDims.find((entry) => entry.id === "vae");
+  assert.equal(dim.scope, "serve");
+  assert.deepEqual(dim.options.find((option) => option.id === "local").flags, ["--vae-config.use-parallel-tiling false"]);
+  const base = { hw: "h200", gpus_per_node: 2, encoder: "fold", size: "4736x3552" };
+  assert.equal(resolve(config, { ...base, vae: "local" }).verified, true);
+  assert.equal(resolve(config, { ...base, hw: "b300", vae: "local" }).verified, true);
+  assert.deepEqual(resolve(config, { ...base, vae: "local", size: "2048x2048" }).builder.verification, { serve: "verified", request: "unverified" });
+  for (const server of [{ conditioning: "off" }, { placement: "resident" }, { adaln: "online" }, { gpus_per_node: 1 }]) {
+    assert.equal(resolve(config, { ...base, vae: "local", ...server }).verified, false);
+  }
+  assert.equal(curl(config, { ...base, vae: "local" }), curl(config, base));
+  const recipe = config.commandBuilder.resource.recommendedRecipe(selection(config, { ...base, vae: "local" }));
+  assert.equal(recipe.vae, "auto");
+});
+
+test("H3-Image PNG compression stays request-scoped and preserves the default payload", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  assert.equal(config.overlayDims.find((dim) => dim.id === "png").scope, "request");
+  assert.doesNotMatch(curl(config), /output_compression/);
+  const server = { hw: "h200", gpus_per_node: 2, encoder: "fold", size: "4736x3552" };
+  const uncompressed = resolve(config, { ...server, png: "none" });
+  assert.deepEqual(uncompressed.flags, resolve(config, server).flags);
+  assert.deepEqual(uncompressed.builder.verification, { serve: "verified", request: "verified" });
+  assert.deepEqual(resolve(config, { ...server, hw: "b300", png: "none" }).builder.verification, { serve: "verified", request: "verified" });
+  const payload = JSON.parse(curl(config, { ...server, png: "none" }).match(/-d '([\s\S]+)' \|/)[1]);
+  assert.equal(payload.output_compression, 0);
+  assert.equal(payload.output_format, "png");
+  assert.equal(payload.quality, "lossless");
+  const edit = curl(config, { ...server, mode: "edit", size: "4096x4096", png: "none" });
+  assert.match(edit, /-F 'output_compression=0'/);
+  assert.equal(spawnSync("bash", ["-n"], { input: edit }).status, 0);
+  for (const request of [{ size: "2048x2048" }, { quality: "exact" }, { mode: "edit", size: "4096x4096", references: "two" }, { vae: "local" }]) {
+    assert.equal(resolve(config, { ...server, png: "none", ...request }).builder.verification.request, "unverified");
+  }
+});
+
+test("H3-Image AMD recipes use AITER Auto placement and their measured 4K scope", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const resource = config.commandBuilder.resource;
+  for (const hw of ["mi355x", "mi350x", "mi325x", "mi300x"]) {
+    assert.ok(config.supportedHardware.includes(hw), hw);
+    assert.equal(config.hardware.find((entry) => entry.id === hw).vendor, "amd");
+    for (const [gpus_per_node, tp_size, ulysses_degree] of [[1, 1, 1], [2, 2, 1], [2, 1, 2], [4, 4, 1], [4, 1, 4], [8, 1, 8], [8, 8, 1]]) {
+      const base = { hw, gpus_per_node, topology_mode: "manual", tp_size, ulysses_degree, ring_degree: 1 };
+      for (const task of [
+        { size: "4736x3552" }, { size: "6272x2688" }, { mode: "edit", size: "4096x4096" },
+        { size: "2048x2048" }, { mode: "edit", size: "2048x2048" },
+      ]) {
+        const result = resolve(config, { ...base, ...task });
+        assert.deepEqual(result.builder.errors, []);
+        assert.equal(result.verified, true, JSON.stringify({ ...base, ...task }));
+        assert.equal(result.builder.resolvedSettings.attention, "AITER (auto)");
+        assert.equal(result.builder.resolvedSettings.adaln, "Keep weights");
+        assert.ok(!result.flags.some((flag) => flag.startsWith("--attention-backend")));
+      }
+      for (const override of [
+        { size: "5472x3072" }, { quality: "exact" }, { placement: "resident" }, { adaln: "online" },
+        { warmup: "off" }, { quantization: "fp8-all" }, { mode: "edit", size: "4096x4096", references: "two" },
+      ]) assert.equal(resolve(config, { ...base, size: "4736x3552", ...override }).verified, false);
+    }
+    for (const gpus_per_node of [1, 2, 4, 8]) {
+      const recipe = resource.recommendedRecipe(selection(config, { hw, gpus_per_node }));
+      assert.equal(recipe.ulysses_degree, gpus_per_node);
+      assert.equal(recipe.unverified, undefined);
+    }
+    const ring = resolve(config, { hw, gpus_per_node: 2, topology_mode: "manual", tp_size: 1, ulysses_degree: 1, ring_degree: 2 });
+    assert.match(ring.builder.errors.join(" "), /Ring parallelism requires FlashAttention/);
+  }
+  assert.equal(resolve(config, { hw: "h200", size: "4736x3552" }).builder.resolvedSettings.attention, undefined);
+});
+
+test("H3-Image Ascend A3 recipes use LaserAttention, resident fold, online AdaLN and measured scope", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const resource = config.commandBuilder.resource;
+  assert.ok(config.supportedHardware.includes("a3"));
+  assert.equal(config.hardware.find((entry) => entry.id === "a3").vendor, "npu");
+  const rec = resource.recommendedRecipe(selection(config, { hw: "a3", gpus_per_node: 4 }));
+  assert.equal(rec.tp_size, 2);
+  assert.equal(rec.ulysses_degree, 2);
+  assert.equal(rec.ring_degree, 1);
+  assert.equal(rec.placement, "resident");
+  assert.equal(rec.encoder, "fold");
+  assert.equal(rec.adaln, "online");
+  assert.equal(rec.unverified, undefined);
+  for (const [tp_size, ulysses_degree] of [[2, 2], [4, 1], [1, 4]]) {
+    const base = {
+      hw: "a3",
+      gpus_per_node: 4,
+      topology_mode: "manual",
+      tp_size,
+      ulysses_degree,
+      ring_degree: 1,
+      placement: "resident",
+      encoder: "fold",
+      adaln: "online",
+    };
+    for (const task of [
+      { size: "2048x2048" },
+      { size: "4736x3552" },
+      { mode: "edit", size: "2048x2048", references: "one" },
+      { mode: "edit", size: "2048x2048", references: "two" },
+    ]) {
+      const result = resolve(config, { ...base, ...task });
+      assert.deepEqual(result.builder.errors, []);
+      assert.equal(result.verified, true, JSON.stringify({ ...base, ...task }));
+      assert.equal(result.builder.resolvedSettings.attention, "LaserAttention");
+      assert.ok(result.flags.includes("--attention-backend laser_attn"));
+    }
+    for (const override of [
+      { size: "6272x2688" },
+      { mode: "edit", size: "4096x4096" },
+      { quality: "exact" },
+      { placement: "auto" },
+      { adaln: "resident" },
+      { warmup: "off" },
+    ]) assert.equal(resolve(config, { ...base, size: "4736x3552", ...override }).verified, false);
+  }
+  const ring = resolve(config, {
+    hw: "a3",
+    gpus_per_node: 4,
+    topology_mode: "manual",
+    tp_size: 2,
+    ulysses_degree: 1,
+    ring_degree: 2,
+    placement: "resident",
+    encoder: "fold",
+    adaln: "online",
+  });
+  assert.match(ring.builder.errors.join(" "), /LaserAttention on Ascend A3 does not support Ring/);
+  const fp8 = resolve(config, {
+    hw: "a3",
+    gpus_per_node: 4,
+    placement: "resident",
+    encoder: "fold",
+    adaln: "online",
+    quantization: "fp8-all",
+  });
+  assert.match(fp8.builder.errors.join(" "), /Native BF16/);
+});
+
+test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
+  const wan21 = get("/Wan/Wan2.1.mdx");
+  assert.equal(wan21.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
+  for (const hw of wan21.supportedHardware.filter((id) => !["a2", "a3", "xeon"].includes(id))) {
+    const result = resolve(wan21, { hw, gpus_per_node: 4 });
+    assert.deepEqual(result.builder.errors, []);
+    for (const flag of [
+      "--dit-layerwise-offload true",
+      "--num-gpus 4",
+      "--ulysses-degree 2",
+      "--enable-cfg-parallel",
+    ])
+      assert.ok(result.flags.includes(flag));
+  }
+  const ascend21 = resolve(wan21, { hw: "a3", gpus_per_node: 8 });
+  for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
+    assert.ok(ascend21.flags.includes(flag));
+  assert.equal(body(wan21, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  assert.ok(resolve(wan21).flags.includes("--lora-path NIVEDAN/wan2.1-lora"));
+
+  const wan22 = get("/Wan/Wan2.2.mdx");
+  assert.equal(wan22.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
+  for (const hw of ["b200", "b300", "h200"]) {
+    for (const [gpus, cfg, ulysses] of [[1, 1, 1], [2, 2, 1], [4, 2, 2], [8, 2, 4]]) {
+      const result = resolve(wan22, { hw, gpus_per_node: gpus });
+      assert.deepEqual(result.builder.errors, []);
+      assert.ok(result.flags.includes("--performance-mode speed"));
+      assert.ok(!result.flags.some((flag) => flag.startsWith("--flow-shift")));
+      assert.ok(result.flags.includes("--warmup-resolutions 1280x720"));
+      if (gpus > 1) assert.ok(result.flags.includes(`--num-gpus ${gpus}`));
+      if (cfg > 1) assert.ok(result.flags.includes(`--cfg-parallel-size ${cfg}`));
+      if (ulysses > 1) assert.ok(result.flags.includes(`--ulysses-degree ${ulysses}`));
+    }
+  }
+  const h100g4 = resolve(wan22, { hw: "h100", gpus_per_node: 4 });
+  assert.deepEqual(h100g4.builder.errors, []);
+  for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed"])
+    assert.ok(h100g4.flags.includes(flag));
+  const h100g8 = resolve(wan22, { hw: "h100", gpus_per_node: 8 });
+  assert.deepEqual(h100g8.builder.errors, []);
+  for (const flag of ["--num-gpus 8", "--cfg-parallel-size 2", "--ulysses-degree 4", "--warmup-num-frames 21", "--performance-mode speed"])
+    assert.ok(h100g8.flags.includes(flag));
+  for (const hw of ["mi300x", "mi325x", "mi355x"]) {
+    const result = resolve(wan22, { hw, gpus_per_node: 4 });
+    assert.deepEqual(result.builder.errors, []);
+    for (const flag of ["--dit-layerwise-offload true", "--num-gpus 4", "--ulysses-degree 2", "--enable-cfg-parallel"])
+      assert.ok(result.flags.includes(flag));
+  }
+  const ascend22 = resolve(wan22, { hw: "a3", gpus_per_node: 8 });
+  for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
+    assert.ok(ascend22.flags.includes(flag));
+  assert.equal(body(wan22, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  assert.ok(!resolve(wan22).flags.some((flag) => flag.startsWith("--lora-path")));
+});
+
+test("LTX request controls do not leak into startup and decoder loading is explicit", () => {
+  const config = get("/LTX/LTX2.5.mdx");
+  const startup = resolve(config, { decoder_weights: "loaded" });
+  const request = resolve(config, { decoder_weights: "loaded", decoder: "diffusion", duration: "auto" });
+  assert.deepEqual(request.flags, startup.flags);
+  assert.ok(request.flags.includes("--load-diffusion-decoder"));
+  assert.ok(resolve(config, { decoder: "diffusion" }).builder.errors.length);
+  assert.equal(body(config, { decoder: "diffusion", duration: "auto" }).use_diffusion_decoder, true);
+  assert.equal(body(config, { duration: "auto" }).auto_duration, true);
+  assert.equal(body(config, { duration: "auto" }).num_frames, undefined);
+  assert.equal(body(config).num_frames, 121);
+  assert.equal(body(config, { pipeline: "two-stage", weights: "dev" }).size, "1920x1088");
+  assert.equal(body(config, { weights: "dev" }).guidance_scale, 3);
+  const previous = get("/LTX/LTX2 & LTX2.3.mdx");
+  assert.equal(
+    previous.commandBuilder.resource.verifiedRecipes.find((recipe) => recipe.hw === "cuda").device,
+    "original",
+  );
+  assert.ok(
+    resolve(previous, { gpus_per_node: 4, lora: "transition" }).flags.includes(
+      "--lora-weight-name ltx2.3-transition.safetensors",
+    ),
+  );
+});
+
+test("structured prompts and realtime protocols remain model-specific", () => {
+  const ideogram = get("/Ideogram/Ideogram4.mdx");
+  const fal = body(ideogram, { checkpoint: "instant" });
+  assert.ok(JSON.parse(fal.prompt).compositional_deconstruction.elements.length);
+  assert.equal(fal.preset, undefined);
+  assert.equal(body(ideogram).preset, "V4_QUALITY_48");
+  for (const [checkpoint, suffix] of [["dev46", ""], ["dev46fp8", "-fp8"], ["dev46nf4", "-nf4"]]) {
+    const request = body(ideogram, { checkpoint });
+    assert.equal(request.model, "ideogram-ai/Ideogram-4.6-dev" + suffix);
+    assert.equal(request.preset, undefined);
+    const editCurl = curl(ideogram, { hw: "rtx5090", checkpoint, mode: "edit" });
+    assert.match(editCurl, /\/v1\/images\/edits/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH\}\}/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH_2\}\}/);
+    for (const mode of ["t2i", "edit"]) {
+      const rtx = resolve(ideogram, { hw: "rtx5090", checkpoint, mode });
+      assert.equal(rtx.verified, true);
+      assert.deepEqual(rtx.builder.errors, []);
+      if (checkpoint === "dev46") {
+        assert.ok(rtx.flags.includes("--component-residency dit=resident text_encoder=layerwise-offload vae=resident"));
+      } else if (checkpoint === "dev46fp8") {
+        assert.ok(rtx.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      } else {
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      }
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "rtx5090", checkpoint: "nf4", mode: "edit" }).builder.errors.length);
+  const gpuLimit = ideogram.commandBuilder.resource.limits.gpus_per_node;
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46" })), false);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46fp8" })), false);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46nf4" })), true);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), true);
+  for (const checkpoint of ["dev46", "dev46fp8"]) {
+    for (const mode of ["t2i", "edit"]) {
+      const tp2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint, mode });
+      assert.equal(tp2.verified, true);
+      assert.deepEqual(tp2.builder.errors, []);
+      assert.ok(tp2.flags.includes("--num-gpus 2"));
+      assert.ok(tp2.flags.includes("--tp-size 2"));
+      assert.ok(tp2.flags.includes("--component-residency all=resident"));
+      if (checkpoint === "dev46fp8") assert.ok(tp2.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46nf4" }).builder.errors.length);
+  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "dev46" }).builder.errors.length);
+  assert.ok(
+    resolve(ideogram, {
+      hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46",
+      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 1,
+    }).builder.errors.length,
+  );
+  const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
+  assert.ok(lingbot.prominent_elements[0].actions.length);
+  for (const suffix of ["/LingBot-World/LingBot-World.mdx", "/LingBot-World/LingBot-World-2.0.mdx"])
+    assert.match(curl(get(suffix)), /\/v1\/models$/);
+  const sana = get("/SANA-WM/SANA-WM.mdx");
+  assert.match(curl(sana, { checkpoint: "streaming", mode: "realtime" }), /\/v1\/models$/);
+  assert.equal(body(sana).diffusers_kwargs.action, "w-80,wl-80,l-80,wj-80");
+  assert.ok(resolve(sana, { checkpoint: "dense", mode: "realtime" }).builder.errors.length);
+});
+
+test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
+  const page = readFileSync(join(docs, "cookbook/diffusion/GensPI/Motubrain-2.0.mdx"), "utf8")
+  assert.match(page, /href="\/cookbook\/browse\/by-modality\?tag=wam">WAM</)
+  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
+  assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
+  const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
+  const { config: mb } = await import("data:text/javascript," + encodeURIComponent(src))
+  for (const [key, bounds] of Object.entries(mb.commandBuilder.resource.limits)) {
+    if (bounds.disabledWhen?.(selection(mb, { weights: "base" }))) {
+      assert.equal(bounds.disabledValue, 1, `missing disabledValue on ${key}`)
+    }
+  }
+  const bf16 = resolve(mb, { weights: "base", precision: "native", source: "hub" })
+  assert.deepEqual(bf16.builder.errors, [])
+  assert.equal(bf16.verified, false)
+  assert.ok(!bf16.flags.includes("--mxfp8"))
+  assert.ok(bf16.flags.includes("--pipeline-config-path '{{PIPELINE_CONFIG}}'"))
+  const localMxfp8 = resolve(mb, { weights: "piper", precision: "mxfp8", source: "local" })
+  assert.deepEqual(localMxfp8.builder.errors, [])
+  assert.ok(localMxfp8.flags.includes("--model-path '{{LOCAL_MODEL_PATH}}'"))
+  assert.ok(localMxfp8.flags.includes("--mxfp8"))
+  assert.ok(resolve(mb, { precision: "mxfp8", source: "hub" }).builder.errors.length > 0)
+  const precisionOpt = mb.overlayDims.find((d) => d.id === "precision").options.find((o) => o.id === "mxfp8")
+  assert.equal(precisionOpt.disabled(selection(mb, { source: "hub" })), true)
+  assert.equal(precisionOpt.disabled(selection(mb, { source: "local" })), false)
+})
+
+test("Vidu S3 verification follows the measured GPU and variant", () => {
+  const config = get("GensPI/Vidu-S3.mdx");
+  for (const hw of ["b300", "b200", "rtxpro6000", "rtx5090"]) {
+    for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
+      for (const gpus of [1, 4]) {
+        const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
+        const mini = weights.endsWith("-mini");
+        const oneGpuOnly = hw === "rtx5090" || hw === "rtxpro6000";
+        const valid = mini ? gpus === 1 || !oneGpuOnly : gpus === 4;
+        const measured = hw === "b300" || (hw === "b200" && gpus === 1) ||
+          (hw === "rtxpro6000" && mini) || (hw === "rtx5090" && weights === "editing-mini");
+        const expected = !valid ? "error" : measured ? "verified" : "unverified";
+        assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
+        assert.ok(!cell.flags.some((flag) => flag.startsWith("--revision")));
+        assert.deepEqual(cell.flags.filter((flag) => flag.startsWith("--attention-backend")),
+          hw === "b300" ? [] : ["--attention-backend torch_sdpa"]);
+        assert.equal(cell.flags.includes("--text-encoder-cpu-offload true"), hw === "rtx5090");
+      }
+    }
+  }
+});
+
+test("diffusion builder uses unified single-flow rows, dimension help, resolved settings, clean text, and header-placed Copy", () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const builderStart = shared.indexOf("if (commandBuilder) {");
+  assert.ok(builderStart >= 0);
+  const builderSrc = shared.slice(builderStart);
+
+  assert.doesNotMatch(builderSrc, /sgd-builder-setting-layout|sgd-builder-request-direct|builderServerSetting/);
+
+  const rowStart = builderSrc.indexOf("const renderUnifiedRow =");
+  const rowEnd = builderSrc.indexOf("const renderServerScope =", rowStart);
+  assert.ok(rowStart >= 0 && rowEnd > rowStart);
+  const rowSrc = builderSrc.slice(rowStart, rowEnd);
+  assert.match(rowSrc, /const resolvedValue = cleanBuilderText\(builderMeta\.resolvedSettings\?\.\[dim\.id\]\)/);
+  assert.match(rowSrc, /className="sgd-builder-resolved-val">\{resolvedValue\}/);
+  assert.match(rowSrc, /const dimDesc = cleanBuilderText\(dim\.description\)/);
+  assert.match(rowSrc, /\{dimDesc && <p>\{dimDesc\}<\/p>\}/);
+  assert.match(rowSrc, /\{showOptionDesc && <p>\{optionDesc\}<\/p>\}/);
+
+  const minimax = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const minimaxRes = resolve(minimax);
+  const vaeDim = minimax.overlayDims.find((d) => d.id === "vae");
+  const quantDim = minimax.overlayDims.find((d) => d.id === "quantization");
+  assert.equal(minimaxRes.builder.resolvedSettings.vae, "Local tiles");
+  assert.notEqual(minimaxRes.builder.resolvedSettings.vae, vaeDim.options.find((o) => o.id === vaeDim.default).label);
+  assert.match(quantDim.description, /Restart to change this setting/);
+
+  const flux3 = get("/FLUX/FLUX.3.mdx");
+  const flux3Res = resolve(flux3);
+  const attnDim = flux3.overlayDims.find((d) => d.id === "attention");
+  assert.equal(flux3Res.builder.resolvedSettings.attention, "Torch SDPA");
+  assert.notEqual(flux3Res.builder.resolvedSettings.attention, attnDim.options.find((o) => o.id === attnDim.default).label);
+
+  const cleanMatch = builderSrc.match(/const cleanBuilderText = (\([^)]*\) => [^\n]+);/);
+  assert.ok(cleanMatch, "missing cleanBuilderText helper");
+  const cleanBuilderText = new Function(`return ${cleanMatch[1]}`)();
+  assert.equal(cleanBuilderText("Quality · 50-step, CFG 3.5"), "Quality, 50-step, CFG 3.5");
+  assert.equal(cleanBuilderText("1024x1024 · square"), "1024x1024, square");
+  assert.equal(cleanBuilderText(null), null);
+  assert.doesNotMatch(builderSrc, /" \u00b7 "/);
+
+  const headerStart = builderSrc.indexOf("<header>");
+  const headerEnd = builderSrc.indexOf("</header>", headerStart);
+  const codeStart = builderSrc.indexOf('className="sgd-builder-code"', headerEnd);
+  assert.ok(headerStart >= 0 && headerEnd > headerStart && codeStart > headerEnd);
+  const headerSrc = builderSrc.slice(headerStart, headerEnd);
+  assert.match(headerSrc, /className="sgd-builder-output-actions"/);
+  assert.match(headerSrc, /className="sgd-builder-copy"/);
+  assert.doesNotMatch(builderSrc.slice(codeStart, codeStart + 200), /sgd-builder-copy/);
+  assert.match(builderSrc, /className="sgd-builder-hw-line"/);
+  assert.match(builderSrc, /recommendedInUse\s*\?\s*renderStatus\(recommendedIsVerified \? "verified" : "unverified"\)\s*:\s*<button/);
+});
+
+test("diffusion builder and bare bash blocks enforce neutral palette, edge alignment, flush corners, and overflow fade", () => {
+  const css = readFileSync(join(docs, "custom.css"), "utf8");
+  const start = css.indexOf("/* Premium responsive diffusion command builder.");
+  const end = css.indexOf("html.dark .sgc-dir-bar", start);
+  assert.ok(start >= 0 && end > start);
+  const builderCss = css.slice(start, end);
+
+  assert.doesNotMatch(builderCss, /oklch\([^)]*258\)/);
+  assert.doesNotMatch(builderCss, /sgd-builder-setting-layout|sgd-builder-request-direct/);
+  assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
+  assert.match(builderCss, /\.sgd-builder-hardware\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/);
+  assert.match(builderCss, /\.sgd-builder-hw-line\s*\{[^}]*align-items:\s*baseline;/);
+  assert.match(builderCss, /\.sgd-builder-output-title\s*\{[^}]*align-items:\s*center;/);
+  assert.match(builderCss, /\.sgd-builder-output-title strong\s*\{[^}]*flex-shrink:\s*0;[^}]*line-height:\s*1;/);
+  assert.match(builderCss, /\.sgd-builder-output-title span\s*\{[^}]*line-height:\s*1;/);
+  assert.match(builderCss, /\.sgd-builder-status\s*\{[^}]*line-height:\s*1;/);
+  assert.doesNotMatch(builderCss, /\.sgd-builder-status > span\s*\{[^}]*transform:\s*translateY\(-1px\);/);
+  assert.match(builderCss, /\.sgd-builder-output\s*\{[^}]*width:\s*100%;[^}]*margin:\s*0;[^}]*border:\s*1px solid var\(--sgdb-line\);/);
+  assert.match(builderCss, /\.sgd-builder-code > pre\s*\{[^}]*white-space:\s*pre;/);
+  assert.doesNotMatch(builderCss, /overflow-wrap:\s*anywhere/);
+  assert.match(builderCss, /@container command-builder \(min-width: 560px\)\s*\{[\s\S]*\.sgd-builder-row-section\s*\{[^}]*grid-template-columns:\s*108px minmax\(0, 1fr\);/);
+
+  const bashStart = css.indexOf('.code-block[data-has-floating-buttons][language="shellscript"]');
+  assert.ok(bashStart >= 0);
+  const bashCss = css.slice(bashStart);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]\s*\{[^}]*padding-top:\s*36px;[^}]*overflow:\s*hidden;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*12px;[^}]*font-weight:\s*500;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-component-part="code-block-root"\]\s*\{[^}]*--code-padding-right:\s*16px;[^}]*border-top-left-radius:\s*0;[^}]*border-top-right-radius:\s*0;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-floating-buttons="true"\]\s*\{[^}]*top:\s*5px;[^}]*right:\s*12px;[^}]*z-index:\s*2;/);
+  assert.doesNotMatch(bashCss, /display:\s*none|visibility:\s*hidden/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \.code-block-fade-overlay\s*\{[^}]*top:\s*36px;[^}]*bottom:\s*0;[^}]*height:\s*auto;[^}]*width:\s*48px;[^}]*border-top-right-radius:\s*0;[^}]*opacity:\s*0;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]:has\(> \[data-component-part="code-block-root"\]\[data-overflow-x-end\]\) > \.code-block-fade-overlay\s*\{[^}]*opacity:\s*1;/);
+});

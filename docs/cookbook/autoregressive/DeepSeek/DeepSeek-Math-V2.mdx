@@ -2,9 +2,14 @@
 title: DeepSeek-Math-V2
 metatags:
     description: "Deploy DeepSeek-Math-V2 with SGLang - advanced mathematical reasoning model with gold-level IMO/CMO performance and theorem-proving capabilities."
+modalities: [text]
+capabilities: [moe, reasoning]
 ---
 
-import { DeepSeekMathV2Deployment } from '/src/snippets/autoregressive/deepseek-math-v2-deployment.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/deepseek-ai/deepseek-math-v2.jsx";
 
 ## 1. Model Introduction
 
@@ -36,7 +41,7 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, quantization method, and deployment strategy.
 
-<DeepSeekMathV2Deployment />
+<Deployment config={config} />
 
 <Warning>
   DeepSeek-Math-V2 is built on DeepSeek-V3.2 and uses DSA sparse attention. All recipes here run the DSA indexer top-k on the default `--dsa-topk-backend sgl-kernel`. Other top-k backend choices have not been fully validated on this model.
@@ -52,7 +57,7 @@ This section provides deployment configurations optimized for different hardware
 **DP Attention:**
 
 - Enable DP attention for high-throughput scenarios
-- The `--dp` value commonly matches the `--tp` value
+- The `--attn-dp-size` value commonly matches the `--tp` value
 - Trade-off: Higher throughput at the cost of slightly increased latency
 
 ## 4. Model Invocation
@@ -419,7 +424,7 @@ Output throughput: 540.162 token/s
 **Benchmark Command:**
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -477,7 +482,7 @@ Max ITL (ms):                            24.93
 **Benchmark Command:**
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
