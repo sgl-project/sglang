@@ -32,7 +32,7 @@ from sglang.srt.mem_cache.kv.alloc.page_usage import Consumer
 from sglang.srt.mem_cache.kv.alloc.signals import TransferRelease, signals_of
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, run_in_child
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
     build_unified_bundle,
@@ -177,12 +177,12 @@ class TestWaiterAgreesAcrossRanks(CustomTestCase):
         import os
         import tempfile
 
-        ctx = mp.get_context("spawn")
+        ctx = mp.get_context("fork")
         out = ctx.Queue()
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "store")
             procs = [
-                ctx.Process(target=_agreeing_rank, args=(rank, path, out))
+                ctx.Process(target=run_in_child, args=(_agreeing_rank, rank, path, out))
                 for rank in range(2)
             ]
             for proc in procs:

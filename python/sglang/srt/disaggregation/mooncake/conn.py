@@ -31,6 +31,8 @@ from sglang.srt.disaggregation.common.dcp.plan import (
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
+    paged_segment_ranges,
+    token_major_head_segments,
 )
 from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.legacy import (
@@ -1220,7 +1222,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             return None
         try:
-            if _uses_flat_entry_layout(
+            if self._slices_draft_heads(layout):
+                mismatch = self._sliced_draft_kv_mismatch(peer)
+            elif _uses_flat_entry_layout(
                 mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
                 force_flat=False,
                 has_layer_ids=bool(self.kv_args.kv_layer_ids or layout.kv_layer_ids),
@@ -1254,6 +1258,95 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "KV cache layouts, e.g. different DSA attention backends "
             "(--dsa-prefill-backend / --dsa-decode-backend) or --kv-cache-dtype; "
             "use the same settings on both roles."
+        )
+
+    def _slices_draft_heads(self, layout: PeerLayout) -> bool:
+        """Whether ``send_kvcache`` head-slices the MHA draft K/V appended to a
+        hybrid-MLA pool. Drafts without a head count, or as wide on both sides
+        (one replicated head per rank), keep whole pages as on main."""
+        return (
+            self.is_hybrid_mla_backend
+            and layout.attn_tp_size != self.attn_tp_size
+            and self.kv_args.draft_kv_head_num > 0
+            and layout.kv_item_lens[-1:] != self.kv_args.kv_item_lens[-1:]
+        )
+
+    def _skips_replicated_target_kv(self, layout: PeerLayout) -> bool:
+        """Hybrid-MLA target KV is the same on every prefill rank that feeds one
+        decode rank of a smaller attention TP; only the first of them sends it."""
+        return (
+            self.attn_tp_size > layout.attn_tp_size
+            and (self.kv_args.engine_rank % self.attn_tp_size)
+            % (self.attn_tp_size // layout.attn_tp_size)
+            != 0
+            and self.is_hybrid_mla_backend
+        )
+
+    def _draft_head_slice_copies(
+        self,
+        peer: MooncakePeer,
+        src_pages: npt.NDArray[np.int32],
+        dst_pages: npt.NDArray[np.int32],
+    ) -> List[Copy]:
+        """One head-sliced copy per draft K/V entry, paired by layer id. Raises
+        ValueError or RuntimeError if the draft does not split into whole heads."""
+        kv_args, layout = self.kv_args, peer.layout
+        if not (kv_args.kv_layer_ids and layout.kv_layer_ids) or len(
+            layout.kv_item_lens
+        ) != len(peer.keys.kv):
+            raise ValueError("needs layer IDs on both peers and decode item lengths")
+        num_target = len(kv_args.kv_data_ptrs) - kv_args.num_draft_entries
+        ranges, copies = {}, []
+        for i, j in build_transfer_entry_pairs(
+            kv_args.kv_layer_ids,
+            layout.kv_layer_ids,
+            len(kv_args.kv_data_ptrs),
+            len(peer.keys.kv),
+        ):
+            if i < num_target:
+                continue
+            lens = (kv_args.kv_item_lens[i], layout.kv_item_lens[j])
+            if lens not in ranges:
+                ranges[lens] = paged_segment_ranges(
+                    src_page_indices=src_pages,
+                    dst_page_indices=dst_pages,
+                    src_page_bytes=lens[0],
+                    dst_page_bytes=lens[1],
+                    segments=token_major_head_segments(
+                        total_kv_heads=kv_args.draft_kv_head_num * self.attn_tp_size,
+                        src_item_len=lens[0],
+                        dst_item_len=lens[1],
+                        page_size=kv_args.page_size,
+                        src_attn_tp_size=self.attn_tp_size,
+                        dst_attn_tp_size=layout.attn_tp_size,
+                        src_tp_rank=kv_args.engine_rank,
+                        dst_tp_rank=layout.tp_rank,
+                    ),
+                )
+            copies.append(
+                Copy(
+                    src=self._local_keys.kv[i], dst=peer.keys.kv[j], ranges=ranges[lens]
+                )
+            )
+        return copies
+
+    def _sliced_draft_kv_mismatch(self, peer: MooncakePeer) -> Optional[str]:
+        """Target entries are copied whole, so their strides must match; draft
+        entries must split into the heads ``send_kvcache`` sends."""
+        no_pages = np.empty(0, dtype=np.int32)
+        try:
+            self._draft_head_slice_copies(peer, no_pages, no_pages)
+        except (ValueError, RuntimeError) as e:
+            # The caller admits the peer on an exception, so return the reason.
+            return f"head-sliced draft KV: {e}"
+        num_target = len(self.kv_args.kv_data_ptrs) - self.kv_args.num_draft_entries
+        return self._state_stride_mismatch(
+            num_src_entries=num_target,
+            num_dst_entries=len(peer.keys.kv),
+            item_lens=self.kv_args.kv_item_lens[:num_target],
+            dst_item_lens=peer.layout.kv_item_lens,
+            src_layer_ids=self.kv_args.kv_layer_ids[:num_target],
+            dst_layer_ids=peer.layout.kv_layer_ids,
         )
 
     def _mha_kv_stride_mismatch(self, peer: MooncakePeer) -> Optional[str]:
@@ -1782,20 +1875,42 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 host_backed_kv_count = num_dst_kv_entries - num_draft_entries
             dst_device_entries = set(range(host_backed_kv_count, num_dst_kv_entries))
-        return self._send_kvcache_generic(
-            peer=peer,
-            item_lens=self.kv_args.kv_item_lens,
-            prefill_data_indices=prefill_kv_indices,
-            dst_data_indices=dst_kv_indices,
-            executor=executor,
-            force_flat=get_memory().enable_unified_memory,
-            src_layer_ids=self.kv_args.kv_layer_ids,
-            dst_layer_ids=layout.kv_layer_ids,
-            dst_item_lens=layout.kv_item_lens if peer.has_elided_kv else None,
-            dst_device_data_indices=dst_device_kv_indices,
-            dst_device_entries=dst_device_entries,
-            src_keys=self._local_keys.kv,
-            dst_keys=peer.keys.kv,
+        num_target = len(self.kv_args.kv_data_ptrs)
+        draft_copies = []
+        if self._slices_draft_heads(layout):
+            try:
+                draft_copies = self._draft_head_slice_copies(
+                    peer,
+                    prefill_kv_indices,
+                    dst_kv_indices
+                    if dst_device_kv_indices is None
+                    else dst_device_kv_indices,
+                )
+            except (ValueError, RuntimeError) as e:
+                logger.error(f"[{peer.session_id}] head-sliced draft KV: {e}")
+                return -1
+            num_target -= self.kv_args.num_draft_entries
+        ret = 0
+        if not (draft_copies and self._skips_replicated_target_kv(layout)):
+            ret = self._send_kvcache_generic(
+                peer=peer,
+                item_lens=self.kv_args.kv_item_lens[:num_target],
+                prefill_data_indices=prefill_kv_indices,
+                dst_data_indices=dst_kv_indices,
+                executor=executor,
+                force_flat=get_memory().enable_unified_memory,
+                src_layer_ids=self.kv_args.kv_layer_ids[:num_target],
+                dst_layer_ids=layout.kv_layer_ids,
+                dst_item_lens=layout.kv_item_lens if peer.has_elided_kv else None,
+                dst_device_data_indices=dst_device_kv_indices,
+                dst_device_entries=dst_device_entries,
+                src_keys=self._local_keys.kv[:num_target],
+                dst_keys=peer.keys.kv,
+            )
+        if ret != 0 or not draft_copies:
+            return ret
+        return self._await_transfer_futures(
+            [executor.submit(self._transfer_copies, peer, [c]) for c in draft_copies]
         )
 
     def _dsa_index_k_dcp_copies(
@@ -1974,15 +2089,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if plan.empty():
             return 0
 
-        entry_copies = self._dcp_target_copies(
-            plan=plan,
-            pack_buffer=pack_buffer,
-            src_ptrs=src_kv_ptrs[:num_target],
-            token_bytes=dcp_token_item_lens[:num_target],
-            src_keys=src_keys[:num_target],
-            dst_keys=dst_keys[:num_target],
+        # Other ranks of a TP-down group come here only for their draft heads.
+        skip_target = num_draft > 0 and self._skips_replicated_target_kv(layout)
+        entry_copies = (
+            []
+            if skip_target
+            else self._dcp_target_copies(
+                plan=plan,
+                pack_buffer=pack_buffer,
+                src_ptrs=src_kv_ptrs[:num_target],
+                token_bytes=dcp_token_item_lens[:num_target],
+                src_keys=src_keys[:num_target],
+                dst_keys=dst_keys[:num_target],
+            )
         )
-        if dsa_index_k is not None and plan.target_src_token_indices.size:
+        if (
+            dsa_index_k is not None
+            and plan.target_src_token_indices.size
+            and not skip_target
+        ):
             entry_copies += self._dsa_index_k_dcp_copies(
                 dsa_index_k,
                 plan.target_src_token_indices,
@@ -2686,14 +2811,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not self.is_hybrid_mla_backend:
             return skip_kv, skip_state
 
-        if layout is not None and self.attn_tp_size > layout.attn_tp_size:
-            sub_rank = (self.kv_args.engine_rank % self.attn_tp_size) % (
-                self.attn_tp_size // layout.attn_tp_size
-            )
-            if sub_rank != 0:
-                skip_kv = True
-                # Hybrid-MLA KV is replicated across these source ranks, but
-                # TP-sharded state needs every rank for the aggregation path.
+        if layout is not None and self._skips_replicated_target_kv(layout):
+            # A head-sliced draft differs per rank, so only its target is skipped.
+            skip_kv = not self._slices_draft_heads(layout)
+            # Hybrid-MLA KV is replicated across these source ranks, but
+            # TP-sharded state needs every rank for the aggregation path.
 
         return skip_kv, skip_state
 

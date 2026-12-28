@@ -45,9 +45,7 @@ class TransferKVChunk:
     # dropped if decode later reports a non-zero cached prefix.
     speculative_zero_prefix: bool = False
     # A later peer can defer this chunk after earlier peers consumed their slots.
-    # Track completed peers across re-enqueues (Peer registrations for Mooncake,
-    # agent names for NIXL).
-    staging_sent: Optional[set[Union["Peer", str]]] = None
+    staging_sent: Optional[set["Peer"]] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:
