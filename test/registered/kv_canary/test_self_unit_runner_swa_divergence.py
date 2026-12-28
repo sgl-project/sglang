@@ -21,18 +21,13 @@ from sglang.test.ci.ci_register import (
     register_cuda_ci,
     register_xpu_ci,
 )
-from sglang.test.kv_canary.fixtures import DEFAULT_DEVICE, make_band
+from sglang.test.kv_canary.fixtures import DEFAULT_DEVICE, make_band, make_forward_batch
 from sglang.test.kv_canary.runner_test_base import CanaryManagerTestCase, make_manager
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=45, suite="extra-a-test-1-gpu-small-amd")
 register_xpu_ci(est_time=60, suite="extra-test-1-gpu-xpu")
-
-_EMPTY_FORWARD_BATCH = SimpleNamespace(
-    req_pool_indices=torch.empty(0, dtype=torch.int64, device=DEFAULT_DEVICE),
-    seq_lens=torch.empty(0, dtype=torch.int64, device=DEFAULT_DEVICE),
-)
 
 
 def _make_verify_plan(value: int) -> VerifyPlan:
@@ -85,131 +80,6 @@ def _run_compute(
         maybe_inaccurate_forward_batch=forward_batch,
     )
     return int(count.item())
-
-
-class TestSwaDivergenceReporter(CustomTestCase):
-    def test_swa_divergence_log_emitted(self) -> None:
-        d2h_stream = create_device_stream(DEFAULT_DEVICE)
-        stats = SwaDivergenceReporter(
-            device=DEFAULT_DEVICE,
-            d2h_stream=d2h_stream,
-            interval=10,
-            swa_allocator=None,
-            req_to_token_pool=None,
-        )
-        # First 3 forwards stay below the interval trigger (1, 2, 3 % 10 != 0) so
-        # step() just bumps forward_ct and stages nothing.
-        for forward_idx in range(3):
-            stats.observe_after_invoke_plan(
-                group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1),
-                verify_plan=_make_verify_plan(10),
-            )
-            stats.observe_after_invoke_plan(
-                group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1),
-                verify_plan=_make_verify_plan(3),
-            )
-            stats.step(
-                outer_step_counter=forward_idx + 1,
-                maybe_inaccurate_forward_batch=_EMPTY_FORWARD_BATCH,
-            )
-        # 4th forward lands on outer_step_counter=10 = interval, so compute_on_device
-        # snapshots {forward_ct:4, verify_full:40, verify_swa:12} into the dict and
-        # the staged future hangs onto it. forward_ct is now 4.
-        stats.observe_after_invoke_plan(
-            group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1),
-            verify_plan=_make_verify_plan(10),
-        )
-        stats.observe_after_invoke_plan(
-            group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1),
-            verify_plan=_make_verify_plan(3),
-        )
-        stats.step(
-            outer_step_counter=10, maybe_inaccurate_forward_batch=_EMPTY_FORWARD_BATCH
-        )
-
-        # 5th step drains the previous stage and emits the log; forward_ct is now 5
-        # but the staged dict still carries the snapshot forward_ct=4 from step 4.
-        with self.assertLogs(
-            swa_div_module.logger.name, level=logging.INFO
-        ) as captured:
-            stats.step(
-                outer_step_counter=11,
-                maybe_inaccurate_forward_batch=_EMPTY_FORWARD_BATCH,
-            )
-
-        lines = [
-            line for line in captured.output if SwaDivergenceLog.parse(line) is not None
-        ]
-        self.assertEqual(len(lines), 1, lines)
-        fields = _parse_swa_divergence_line(lines[0])
-        self.assertEqual(fields.forward_ct, 4)
-        self.assertEqual(fields.verify_full, 40)
-        self.assertEqual(fields.verify_swa, 12)
-        self.assertEqual(fields.swa_full_idx_divergence, 0)
-
-    def test_swa_divergence_counts_monotonic_increasing(self) -> None:
-        d2h_stream = create_device_stream(DEFAULT_DEVICE)
-        stats = SwaDivergenceReporter(
-            device=DEFAULT_DEVICE,
-            d2h_stream=d2h_stream,
-            interval=10,
-            swa_allocator=None,
-            req_to_token_pool=None,
-        )
-
-        snapshots: list[SwaDivergenceLog] = []
-
-        def _take_snapshot(stage_step: int, drain_step: int) -> None:
-            # Stage the dict at the interval-aligned step (no log emitted yet,
-            # DelayedDeviceHostHandler still has nothing to drain), then call
-            # step() again at the next counter to drain and emit the log.
-            stats.step(
-                outer_step_counter=stage_step,
-                maybe_inaccurate_forward_batch=_EMPTY_FORWARD_BATCH,
-            )
-            with self.assertLogs(
-                swa_div_module.logger.name, level=logging.INFO
-            ) as captured:
-                stats.step(
-                    outer_step_counter=drain_step,
-                    maybe_inaccurate_forward_batch=_EMPTY_FORWARD_BATCH,
-                )
-            matching = [
-                line
-                for line in captured.output
-                if SwaDivergenceLog.parse(line) is not None
-            ]
-            self.assertTrue(matching, captured.output)
-            snapshots.append(_parse_swa_divergence_line(matching[-1]))
-
-        for batch in range(3):
-            for _ in range(5):
-                stats.observe_after_invoke_plan(
-                    group=make_band(
-                        device=DEFAULT_DEVICE,
-                        kind=PoolKind.FULL,
-                        num_slots=1,
-                    ),
-                    verify_plan=_make_verify_plan(7),
-                )
-                stats.observe_after_invoke_plan(
-                    group=make_band(
-                        device=DEFAULT_DEVICE,
-                        kind=PoolKind.SWA,
-                        num_slots=1,
-                    ),
-                    verify_plan=_make_verify_plan(2),
-                )
-            stage_step = 10 + 20 * batch
-            _take_snapshot(stage_step=stage_step, drain_step=stage_step + 1)
-
-        for idx in range(1, len(snapshots)):
-            self.assertGreaterEqual(
-                snapshots[idx].verify_full, snapshots[idx - 1].verify_full
-            )
-            self.assertGreaterEqual(
-                snapshots[idx].verify_swa, snapshots[idx - 1].verify_swa
-            )
 
 
 class TestSwaFullIdxDivergenceCompute(CustomTestCase):
@@ -365,64 +235,6 @@ class TestSwaFullIdxDivergenceCompute(CustomTestCase):
         )
 
 
-class TestSwaDivergenceReporterWithCompute(CustomTestCase):
-    def test_swa_divergence_report_emits_swa_full_idx_divergence_from_compute(
-        self,
-    ) -> None:
-        mapping = _make_identity_mapping(size=64)
-        req_to_token = _make_identity_req_to_token(num_reqs=4, max_seq_len=16)
-
-        mapping[0] = 50
-        mapping[1] = 51
-        mapping[2] = 52
-
-        forward_batch = _make_forward_batch(
-            req_pool_indices=torch.tensor(
-                [0], dtype=torch.int64, device=DEFAULT_DEVICE
-            ),
-            seq_lens=torch.tensor([8], dtype=torch.int64, device=DEFAULT_DEVICE),
-        )
-
-        swa_allocator = _make_allocator_stub(mapping)
-        req_to_token_pool = _make_req_to_token_pool_stub(req_to_token)
-        d2h_stream = create_device_stream(DEFAULT_DEVICE)
-        stats = SwaDivergenceReporter(
-            device=DEFAULT_DEVICE,
-            d2h_stream=d2h_stream,
-            interval=10,
-            swa_allocator=swa_allocator,
-            req_to_token_pool=req_to_token_pool,
-        )
-        stats.observe_after_invoke_plan(
-            group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1),
-            verify_plan=_make_verify_plan(11),
-        )
-        stats.observe_after_invoke_plan(
-            group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1),
-            verify_plan=_make_verify_plan(3),
-        )
-
-        # Stage at the interval-aligned step, then drain on the next step so the
-        # DelayedDeviceHostHandler has a pending future to postprocess.
-        stats.step(outer_step_counter=10, maybe_inaccurate_forward_batch=forward_batch)
-        with self.assertLogs(
-            swa_div_module.logger.name, level=logging.INFO
-        ) as captured:
-            stats.step(
-                outer_step_counter=11, maybe_inaccurate_forward_batch=forward_batch
-            )
-
-        matching = [
-            line for line in captured.output if SwaDivergenceLog.parse(line) is not None
-        ]
-        self.assertEqual(len(matching), 1, matching)
-        parsed = SwaDivergenceLog.parse(matching[0])
-        assert parsed is not None
-        self.assertEqual(parsed.swa_full_idx_divergence, 3)
-        self.assertEqual(parsed.verify_full, 11)
-        self.assertEqual(parsed.verify_swa, 3)
-
-
 class TestSwaDivergenceLogFindAll(CustomTestCase):
     def test_find_all_returns_every_sample_in_order(self) -> None:
         text = "\n".join(
@@ -458,6 +270,57 @@ class TestSwaDivergenceLogFindAll(CustomTestCase):
 
 
 class TestCanaryManagerSwaDivergenceWiring(CanaryManagerTestCase):
+    def test_report_pairs_live_mapping_with_completed_forward_counts(self) -> None:
+        batch = make_forward_batch(self.device, bs=1, seq_lens_list=(6,))
+        full = make_band(device=self.device, kind=PoolKind.FULL, num_slots=1)
+        swa = make_band(device=self.device, kind=PoolKind.SWA, num_slots=1)
+        full_plan, swa_plan = _make_verify_plan(10), _make_verify_plan(3)
+        for has_window in (False, True):
+            with self.subTest(has_window=has_window):
+                manager = make_manager(device=self.device)
+                mapping = _make_identity_mapping(16)
+                rows = _make_identity_req_to_token(2, 6)
+                reporter = SwaDivergenceReporter(
+                    device=self.device,
+                    d2h_stream=create_device_stream(self.device),
+                    interval=2,
+                    swa_allocator=_make_allocator_stub(mapping) if has_window else None,
+                    req_to_token_pool=_make_req_to_token_pool_stub(rows),
+                )
+                manager._swa_divergence_report = reporter
+                with self.assertLogs(
+                    swa_div_module.logger.name, level=logging.INFO
+                ) as logs:
+                    for step in range(1, 6):
+                        # Request 1 uses slots 6..11. Reuse them once the forward starts.
+                        mapping[6:12] = 0
+                        mapping[6 : 6 + step] = 15
+                        with manager.with_ops_outside_graph(
+                            single_forward_indices=[],
+                            maybe_inaccurate_forward_batch=batch,
+                        ):
+                            mapping[6:12] = -1
+                            reporter.observe_after_invoke_plan(
+                                group=full, verify_plan=full_plan
+                            )
+                            reporter.observe_after_invoke_plan(
+                                group=swa, verify_plan=swa_plan
+                            )
+                        self.assertEqual(len(logs.output), (step - 1) // 2)
+                self.assertEqual(
+                    [_parse_swa_divergence_line(line) for line in logs.output],
+                    [
+                        SwaDivergenceLog(
+                            forward_ct=i,
+                            verify_full=10 * i,
+                            verify_swa=3 * i,
+                            swa_full_idx_divergence=i if has_window else 0,
+                            swa_out_of_window_tokens=6 - i if has_window else 0,
+                        )
+                        for i in (2, 4)
+                    ],
+                )
+
     def test_swa_divergence_report_is_none_when_env_disabled(self) -> None:
         with (
             envs.SGLANG_KV_CANARY_SWA_DIVERGENCE_STATS_INTERVAL.override(0),

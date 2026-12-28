@@ -85,6 +85,8 @@ class CanaryManager:
         self.config = config
         self._outer_step_counter: int = 0
         self._candidate_width = 0
+        self._failed: bool = False
+        self._last_launch_read_shared_tables_after_forward: bool = False
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
 
@@ -226,7 +228,11 @@ class CanaryManager:
         return self._outer_step_counter
 
     def prefix_result(self, before: int, lanes: int) -> torch.Tensor | None:
-        if self._workspace.observations is None or self.prefix_generation != before + 1:
+        if (
+            getattr(self, "_failed", False)
+            or self._workspace.observations is None
+            or self.prefix_generation != before + 1
+        ):
             return None
         observed = self._workspace.observations[:, :lanes]
         width = self._candidate_width
@@ -297,27 +303,55 @@ class CanaryManager:
         finally:
             self._model_forward_bracket_depth -= 1
 
+    def snapshot(self, forward_batch: ForwardBatch) -> None:
+        self._active_single_forward_manager().snapshot(forward_batch)
+
+    def resolve(self, forward_batch: ForwardBatch, backend=None) -> None:
+        """Borrow final attention rows and save the current write destinations.
+
+        The runner can publish read_done once all shared inputs are consumed.
+        Both canary passes retain the same rows through the end of the forward.
+        """
+        self._active_single_forward_manager().resolve(forward_batch, backend)
+
+    @property
+    def reads_shared_tables_after_forward(self) -> bool:
+        """A post-forward diagnostic can still read the shared window table."""
+        return (
+            self._perturb_manager.reads_window_table_after_forward
+            or self._sweep_orchestrator.due
+        )
+
+    def consume_late_shared_table_read(self) -> bool:
+        """Return whether the just-launched forward enqueued a post-forward
+        read of scheduler-shared tables (e.g. radix sweep or post-forward
+        perturbation) and clear the per-launch flag."""
+        flag = self._last_launch_read_shared_tables_after_forward
+        self._last_launch_read_shared_tables_after_forward = False
+        return flag
+
     def pre_ops_maybe_inside_graph(
         self, forward_batch: ForwardBatch
     ) -> PreparedForward:
+        return self._active_single_forward_manager().pre_ops_maybe_inside_graph(
+            forward_batch
+        )
+
+    def _active_single_forward_manager(self) -> SingleForwardManager:
         assert self._active_single_forward_manager_index is not None, (
-            "kv-canary: pre_ops_maybe_inside_graph called without active SingleForwardManager; "
+            "kv-canary: forward ops called without active SingleForwardManager; "
             "caller must wrap in CanaryManager.with_active_single_forward_manager(i)"
         )
-        sfm = self._single_forward_managers[self._active_single_forward_manager_index]
-        return sfm.pre_ops_maybe_inside_graph(forward_batch)
+        return self._single_forward_managers[self._active_single_forward_manager_index]
 
     def post_ops_maybe_inside_graph(
         self,
         forward_batch: ForwardBatch,
         pre_ops_output: PreparedForward,
     ) -> None:
-        assert self._active_single_forward_manager_index is not None, (
-            "kv-canary: post_ops_maybe_inside_graph called without active SingleForwardManager; "
-            "caller must wrap in CanaryManager.with_active_single_forward_manager(i)"
+        self._active_single_forward_manager().post_ops_maybe_inside_graph(
+            forward_batch, pre_ops_output
         )
-        sfm = self._single_forward_managers[self._active_single_forward_manager_index]
-        sfm.post_ops_maybe_inside_graph(forward_batch, pre_ops_output)
 
     @contextlib.contextmanager
     def with_ops_outside_graph(
@@ -326,21 +360,37 @@ class CanaryManager:
         single_forward_indices: Sequence[int],
         maybe_inaccurate_forward_batch: ForwardBatch,
     ) -> Iterator[None]:
+        if self._failed:
+            raise RuntimeError(
+                "kv-canary: manager failed closed after an aborted forward step"
+            )
+        step_before = self._outer_step_counter
         try:
             self._pre_ops_outside_graph(
                 single_forward_indices=single_forward_indices,
                 maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
             )
+            reporter = self._swa_divergence_report
+            if reporter is not None:
+                sample = reporter.sample_before_forward(
+                    forward_ct=step_before + 1,
+                    maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
+                )
             yield
+            self._post_ops_outside_graph(
+                single_forward_indices=single_forward_indices,
+                maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
+            )
+            if reporter is not None:
+                reporter.report_after_forward(sample)
         except BaseException:
-            # Preparation or forward can abort before the GPU reaches the post-op phase.
+            self._failed = True
+            self._outer_step_counter = step_before
             for idx in single_forward_indices:
-                self._single_forward_managers[idx].phase_checker.reset_to_idle()
+                sfm = self._single_forward_managers[idx]
+                sfm.abort_forward()
+                sfm.phase_checker.reset_to_idle()
             raise
-        self._post_ops_outside_graph(
-            single_forward_indices=single_forward_indices,
-            maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
-        )
 
     def _pre_ops_outside_graph(
         self,
@@ -372,6 +422,11 @@ class CanaryManager:
     ) -> None:
         for idx in single_forward_indices:
             self._single_forward_managers[idx].post_ops_outside_graph()
+        # Capture BEFORE maybe_run_sweep updates _last_sweep_step so the
+        # scheduler's post-launch ordering sees this launch's actual late reads.
+        self._last_launch_read_shared_tables_after_forward = (
+            self.reads_shared_tables_after_forward
+        )
         self._perturb_manager.perturb_post_forward(
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
         )
@@ -385,11 +440,6 @@ class CanaryManager:
         self._violation_manager.step()
         self._health_checker.step()
         self._stats_logger.step()
-        if self._swa_divergence_report is not None:
-            self._swa_divergence_report.step(
-                outer_step_counter=self._outer_step_counter,
-                maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
-            )
 
     def _compute_canary_info(
         self,
