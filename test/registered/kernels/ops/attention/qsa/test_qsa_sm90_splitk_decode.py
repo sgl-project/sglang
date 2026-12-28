@@ -144,6 +144,7 @@ def _run_backend(backend, q, indices, seq_lens, row_req):
     [
         (1, 16, 2, 256, TOPK),
         (7, 16, 2, 256, TOPK),
+        (128, 6, 1, 256, TOPK),  # Qwen3.8-Flash-Next TP4
         (32, 16, 2, 256, DRAFT_TOPK),
         (140, 16, 2, 256, TOPK),  # exercises NUM_SPLITS == 1 direct-store path
         (4, 8, 1, 128, 512),
@@ -229,7 +230,7 @@ def test_sm90_splitk_edge_cases(kv_dtype, q_dtype):
     torch.testing.assert_close(got[1], torch.zeros_like(got[1]), rtol=0, atol=0)
     torch.testing.assert_close(got.float(), ref.float(), rtol=2e-2, atol=2e-2)
 
-    # Empty batch and empty topk
+    # Empty batch
     empty_out = sparse_gqa_decode_splitk_triton(
         q[:0],
         k_pool,
@@ -241,17 +242,6 @@ def test_sm90_splitk_edge_cases(kv_dtype, q_dtype):
         HEAD_DIM**-0.5,
     )
     assert empty_out.shape == (0, Q_HEADS, HEAD_DIM)
-    zero_topk_out = sparse_gqa_decode_splitk_triton(
-        q,
-        k_pool,
-        v_pool,
-        req_to_token,
-        row_req,
-        indices[:, :0],
-        seq_lens,
-        HEAD_DIM**-0.5,
-    )
-    torch.testing.assert_close(zero_topk_out, torch.zeros_like(q), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

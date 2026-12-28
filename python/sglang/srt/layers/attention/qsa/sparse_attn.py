@@ -11,7 +11,7 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip, is_sm90_supported
+from sglang.srt.utils import is_sm90_supported
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -530,36 +530,19 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
 
 
 @triton.jit
-def _e4m3x2_to_fp16(pairs, HIGH: tl.constexpr):
-    """Unpack the low (even dim) or high (odd dim) byte of each int16 e4m3 pair
-    exactly to fp16 using SM89+/SM90 hardware cvt.rn.f16x2.e4m3x2."""
-    if HIGH:
-        return tl.inline_asm_elementwise(
-            asm="""
-            {
-                .reg .b32 h2;
-                cvt.rn.f16x2.e4m3x2 h2, $1;
-                shr.b32 h2, h2, 16;
-                cvt.u16.u32 $0, h2;
-            }
-            """,
-            constraints="=h,h",
-            args=[pairs],
-            dtype=tl.float16,
-            is_pure=True,
-            pack=1,
-        )
+def _e4m3x2_to_fp16(pairs):
+    """Convert each packed E4M3 pair once and return even and odd lanes."""
     return tl.inline_asm_elementwise(
         asm="""
         {
             .reg .b32 h2;
-            cvt.rn.f16x2.e4m3x2 h2, $1;
-            cvt.u16.u32 $0, h2;
+            cvt.rn.f16x2.e4m3x2 h2, $2;
+            mov.b32 {$0, $1}, h2;
         }
         """,
-        constraints="=h,h",
+        constraints="=h,=h,h",
         args=[pairs],
-        dtype=tl.float16,
+        dtype=(tl.float16, tl.float16),
         is_pure=True,
         pack=1,
     )
@@ -600,6 +583,7 @@ def _sparse_gqa_decode_split(
     HEAD_DIM: tl.constexpr,
     SPLIT_LEN: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
+    PRE_SCALE_Q: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     """One query row x one KV head group over one split of its selected tokens.
@@ -625,7 +609,11 @@ def _sparse_gqa_decode_split(
         mask=head_mask[:, None],
         other=0.0,
     )
-    score_scale = scale * 1.4426950408889634
+    if PRE_SCALE_Q:
+        # Preserve the original ROCm rounding before the dot product.
+        q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    else:
+        score_scale = scale * 1.4426950408889634
     k_base = k + group * sk_h
     v_base = v + group * sv_h
     idx_row = indices + row * si_m
@@ -654,7 +642,9 @@ def _sparse_gqa_decode_split(
             other=0.0,
             eviction_policy="evict_first",
         ).to(q_values.dtype)
-        scores = tl.dot(q_values, keys, out_dtype=tl.float32) * score_scale
+        scores = tl.dot(q_values, keys, out_dtype=tl.float32)
+        if not PRE_SCALE_Q:
+            scores = scores * score_scale
         scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         # A split can start with no visible token; keep exp2 away from -inf - -inf.
@@ -783,8 +773,7 @@ def _sparse_gqa_decode_split_fp8_pair(
             other=0,
             eviction_policy="evict_first",
         )
-        k_lo = _e4m3x2_to_fp16(kp, False)
-        k_hi = _e4m3x2_to_fp16(kp, True)
+        k_lo, k_hi = _e4m3x2_to_fp16(kp)
         scores = tl.dot(q_lo, k_lo, out_dtype=tl.float32)
         scores = tl.dot(q_hi, k_hi, acc=scores, out_dtype=tl.float32) * score_scale
         scores = tl.where(valid[None, :], scores, -float("inf"))
@@ -794,8 +783,7 @@ def _sparse_gqa_decode_split_fp8_pair(
             other=0,
             eviction_policy="evict_first",
         )
-        v_lo = _e4m3x2_to_fp16(vp, False)
-        v_hi = _e4m3x2_to_fp16(vp, True)
+        v_lo, v_hi = _e4m3x2_to_fp16(vp)
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
         alpha = tl.where(
@@ -896,10 +884,7 @@ _DECODE_SPLIT_TARGET_PROGRAMS = 512
 def _can_use_fp8_pair_splitk(q, k_cache, v_cache) -> bool:
     head_dim = q.shape[-1]
     return (
-        q.is_cuda
-        and not is_hip()
-        and torch.cuda.get_device_capability(q.device) >= (8, 9)
-        and k_cache.dtype == torch.float8_e4m3fn
+        k_cache.dtype == torch.float8_e4m3fn
         and v_cache.dtype == torch.float8_e4m3fn
         and q.dtype in (torch.bfloat16, torch.float16)
         and head_dim >= 32
@@ -965,7 +950,7 @@ def sparse_gqa_decode_splitk_triton(
 
     Row ``r`` attends the logical positions ``indices[r]`` of request
     ``row_req_pool_indices[r]`` that are ``>= 0`` and below ``seq_lens[r]``,
-    reading K/V in place (no packed copy). On SM89+/SM90 with an unscaled
+    reading K/V in place (no packed copy). On SM90 with an unscaled
     float8_e4m3fn KV pool, K/V are loaded as int16 pairs and unpacked exactly
     to fp16 via cvt.rn.f16x2.e4m3x2. When ``num_splits == 1`` (large batches or
     batch-invariant mode), the split kernel stores directly to ``out`` without
@@ -977,16 +962,13 @@ def sparse_gqa_decode_splitk_triton(
     out = torch.empty_like(q)
     if rows == 0:
         return out
-    if topk == 0:
-        out.zero_()
-        return out
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
 
     block_m = max(16, triton.next_power_of_2(group_size))
-    use_fp8_pair = _can_use_fp8_pair_splitk(q, k_cache, v_cache)
     use_sm90_cfg = q.is_cuda and is_sm90_supported()
+    use_fp8_pair = use_sm90_cfg and _can_use_fp8_pair_splitk(q, k_cache, v_cache)
     batch_invariant = is_batch_invariant_mode_enabled()
     if batch_invariant:
         # Keep tile geometry and split count independent of batch size.
@@ -1114,6 +1096,7 @@ def sparse_gqa_decode_splitk_triton(
             BLOCK_N=block_n,
             HEAD_DIM=head_dim,
             SPLIT_LEN=tiles_per_split * block_n,
+            PRE_SCALE_Q=not use_sm90_cfg,
             NUM_SPLITS=resolved_splits,
             USE_PDL=use_pdl,
             num_warps=num_warps,
