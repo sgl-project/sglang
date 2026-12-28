@@ -24,22 +24,27 @@ class DPStepRegressor:
 
     def _trend_features(self, work):
         if self.decode:
-            # Slopes from short prompts can overestimate long-context costs.
-            return np.minimum(work[:, 2:], self.kv_max)
+            # Sublinear batch terms (log1p(total), log1p(peak)) capture MoE/GEMM
+            # scaling above the calibration batch size without exploding, while
+            # unclamped peak_attn captures linear per-rank KV-read scaling.
+            mean_kv_cap = (
+                self.kv_max[0]
+                if np.ndim(self.kv_max) > 0
+                else float(self.kv_max)
+            )
+            return np.column_stack(
+                (
+                    np.ones(len(work)),
+                    np.log1p(work[:, 0]),
+                    np.log1p(work[:, 1]),
+                    np.minimum(work[:, 2], mean_kv_cap),
+                    work[:, 3],
+                )
+            )
         # Allow a different slope above half the largest observed local chunk.
         return np.column_stack(
             (np.ones(len(work)), work, np.maximum(work[:, 1] - self.knee, 0))
         )
-
-    @staticmethod
-    def _center_decode_in_place(counts, design, target):
-        # Compare lengths only within the same (total, peak) request counts.
-        # Otherwise graph transitions and rank imbalance bias the KV slopes.
-        order = np.lexsort(counts.T)
-        boundaries = np.flatnonzero(np.any(np.diff(counts[order], axis=0), axis=1))
-        for group in np.split(order, boundaries + 1):
-            design[group] -= np.median(design[group], axis=0)
-            target[group] -= np.median(target[group])
 
     def _fit_trend(self, work, latency):
         from scipy.optimize import least_squares
@@ -52,21 +57,26 @@ class DPStepRegressor:
         # Tokens and attention work have very different magnitudes. Normalize
         # the target too so the soft-L1 transition is 1% of the median step.
         scale = design.max(axis=0).clip(min=1)
-        design /= scale
-        median = np.median(latency)
+        design_norm = design / scale
+        median = float(np.median(latency))
         target = latency / median
         if self.decode:
-            self._center_decode_in_place(work[:, :2], design, target)
-            varying = design.any(axis=0)
-            # Shrink slopes toward zero when prefixes vary by only a few
-            # tokens. Each normalized slope gets one soft-L1 penalty term.
-            size = design.shape[1]
-            design = np.vstack((design, np.eye(size)))
-            target = np.append(target, np.zeros(size))
+            varying = np.ptp(design[:, 1:], axis=0) > 0
+            # Mild regularization on non-intercept slopes keeps collinear batch
+            # and KV features stable while allowing genuine scaling to extrapolate.
+            reg = np.zeros((4, 5))
+            reg[:, 1:] = np.eye(4) * 0.05
+            design_fit = np.vstack((design_norm, reg))
+            target_fit = np.append(target, np.zeros(4))
+            x0 = np.array([1.0, 0.05, 0.05, 0.01, 0.01])
+        else:
+            design_fit = design_norm
+            target_fit = target
+            x0 = np.full(design.shape[1], 0.1)
         result = least_squares(
-            lambda coef: design @ coef - target,
-            x0=np.full(design.shape[1], 0.1),
-            jac=lambda coef: design.copy(),
+            lambda coef: design_fit @ coef - target_fit,
+            x0=x0,
+            jac=lambda coef: design_fit.copy(),
             bounds=(0, np.inf),
             loss="soft_l1",
             f_scale=0.01,
@@ -75,7 +85,7 @@ class DPStepRegressor:
             raise ValueError(f"DP trend fit failed: {result.message}")
         self.coef = result.x * median / scale
         if self.decode:
-            self.coef[~varying] = 0
+            self.coef[1:][~varying] = 0
 
     def fit(self, features, latency, seed):
         from sklearn.ensemble import GradientBoostingRegressor
@@ -83,7 +93,8 @@ class DPStepRegressor:
         work = self._work(features)
         self._fit_trend(work, latency)
         residual = latency - self._trend_features(work) @ self.coef
-        # Keep discrete Decode costs independent of the continuous KV trend.
+        # Keep discrete Decode costs (e.g. CUDA-graph padding jumps) on top of
+        # the smooth nonnegative batch + KV trend.
         self.tree = GradientBoostingRegressor(
             loss="absolute_error",
             n_estimators=80 if self.decode else 40,

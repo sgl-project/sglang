@@ -360,3 +360,46 @@ def test_v1_and_v2_align_single_token_extend_phase_between_train_and_inference(
         _PhaseConstReg.last_rows = []
         assert ml_pred.predict_infer_time(batch) == pytest.approx(0.080)
         assert _PhaseConstReg.last_rows == [train_feats]
+
+
+def test_dp_step_regressor_decode_extrapolates_sublinearly():
+    import numpy as np
+    from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
+
+    # Synthetic C24 Fit: DP4, local_bs in {1, 2}, latency grows with bs + peak_kv.
+    rng = np.random.RandomState(42)
+    rows = []
+    lat = []
+    for _ in range(300):
+        lbs = rng.choice([1, 2])
+        tot = lbs * 4
+        kv = rng.uniform(20_000, 120_000)
+        rows.append([tot, lbs, tot * kv, lbs * kv, 0.0, 1.0])
+        lat.append(0.008 + 0.0012 * np.log1p(lbs) + 1e-9 * lbs * kv)
+    X = np.asarray(rows)
+    y = np.asarray(lat)
+    reg = DPStepRegressor(decode=True).fit(X, y, seed=42)
+
+    # Out-of-distribution C64 batches (lbs = 4, 6) must strictly increase above lbs = 2
+    # rather than flatlining, and grow sublinearly.
+    p2, p4, p6 = [
+        float(reg.predict(np.array([[b * 4, b, b * 4 * 80_000, b * 80_000, 0.0, 1.0]]))[0])
+        for b in (2, 4, 6)
+    ]
+    assert p6 > p4 > p2
+    assert (p6 - p4) < (p4 - p2) * 1.2
+
+    # Constant (total, peak) must not leak intercept into zero-variance slopes.
+    X_const = np.column_stack(
+        [
+            np.full(80, 4.0),
+            np.full(80, 1.0),
+            np.linspace(10_000, 100_000, 80) * 4,
+            np.linspace(10_000, 100_000, 80),
+            np.zeros(80),
+            np.ones(80),
+        ]
+    )
+    y_const = 0.008 + 1e-8 * X_const[:, 3]
+    reg_const = DPStepRegressor(decode=True).fit(X_const, y_const, seed=42)
+    assert reg_const.coef[1] == 0.0 and reg_const.coef[2] == 0.0
