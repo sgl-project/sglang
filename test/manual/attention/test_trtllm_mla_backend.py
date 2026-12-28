@@ -1268,7 +1268,7 @@ class TestTRTLLMMLA(CustomTestCase):
         """Test TRTLLM MLA Triton kernels: pad_draft_extend_query_kernel and unpad_draft_extend_output_kernel."""
 
         # Import the kernels
-        from sglang.srt.layers.attention.trtllm_mla_backend import (
+        from sglang.kernels.ops.attention.pad import (
             pad_draft_extend_query_kernel,
             unpad_draft_extend_output_kernel,
         )
@@ -1354,7 +1354,11 @@ class TestTRTLLMMLA(CustomTestCase):
 
             # Launch kernel
             BLOCK_SIZE = 64
-            grid = (batch_size * max_seq_len,)
+            grid = (
+                batch_size * max_seq_len,
+                (num_heads + BLOCK_SIZE - 1) // BLOCK_SIZE,
+                (head_dim + BLOCK_SIZE - 1) // BLOCK_SIZE,
+            )
 
             pad_draft_extend_query_kernel[grid](
                 q_ptr=q_input,
@@ -1365,6 +1369,13 @@ class TestTRTLLMMLA(CustomTestCase):
                 max_seq_len=max_seq_len,
                 num_heads=num_heads,
                 head_dim=head_dim,
+                stride_q_tok=q_input.stride(0),
+                stride_q_head=q_input.stride(1),
+                stride_q_dim=q_input.stride(2),
+                stride_pad_batch=padded_q.stride(0),
+                stride_pad_seq=padded_q.stride(1),
+                stride_pad_head=padded_q.stride(2),
+                stride_pad_dim=padded_q.stride(3),
                 BLOCK_SIZE=BLOCK_SIZE,
             )
 
@@ -1408,7 +1419,11 @@ class TestTRTLLMMLA(CustomTestCase):
 
             # Launch kernel
             BLOCK_SIZE = 64
-            grid = (batch_size * token_per_batch,)
+            grid = (
+                batch_size * token_per_batch,
+                (tp_q_head_num + BLOCK_SIZE - 1) // BLOCK_SIZE,
+                (v_head_dim + BLOCK_SIZE - 1) // BLOCK_SIZE,
+            )
 
             unpad_draft_extend_output_kernel[grid](
                 raw_out_ptr=raw_out,
@@ -1419,6 +1434,13 @@ class TestTRTLLMMLA(CustomTestCase):
                 token_per_batch=token_per_batch,
                 tp_q_head_num=tp_q_head_num,
                 v_head_dim=v_head_dim,
+                stride_raw_batch=raw_out.stride(0),
+                stride_raw_seq=raw_out.stride(1),
+                stride_raw_head=raw_out.stride(2),
+                stride_raw_dim=raw_out.stride(3),
+                stride_out_tok=output.stride(0),
+                stride_out_head=output.stride(1),
+                stride_out_dim=output.stride(2),
                 BLOCK_SIZE=BLOCK_SIZE,
             )
 

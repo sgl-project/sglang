@@ -1010,6 +1010,48 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             cu_seqlens_q,
         )
 
+    def _can_reuse_unpad_output_buffer(
+        self, raw_out: torch.Tensor, sum_seq_lens_q: int
+    ) -> bool:
+        output_buffer = self.unpad_output_buffer
+        return (
+            output_buffer is not None
+            and output_buffer.device == raw_out.device
+            and output_buffer.ndim == 3
+            and output_buffer.shape[0] >= sum_seq_lens_q
+            and output_buffer.shape[1] == raw_out.shape[2]
+            and output_buffer.shape[2] == raw_out.shape[3]
+            and output_buffer.is_contiguous()
+        )
+
+    def _get_padded_q_workspace(
+        self,
+        bs: int,
+        max_seq_len_q: int,
+        num_heads: int,
+        head_dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        buf = self.padded_q_buffer
+        if (
+            buf is not None
+            and buf.device == device
+            and buf.ndim == 4
+            and buf.shape[0] >= bs
+            and buf.shape[1] >= max_seq_len_q
+            and buf.shape[2] == num_heads
+            and buf.shape[3] == head_dim
+        ):
+            padded_q = buf[:bs, :max_seq_len_q, :, :].to(dtype=dtype)
+            padded_q.zero_()
+            return padded_q
+        return torch.zeros(
+            (bs, max_seq_len_q, num_heads, head_dim),
+            dtype=dtype,
+            device=device,
+        )
+
     def unpad_draft_extend_output(
         self,
         raw_out: torch.Tensor,
@@ -1025,17 +1067,21 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         (draft_extend writes every position and does not need this).
         """
         output_buffer = self.unpad_output_buffer
+        can_reuse = self._can_reuse_unpad_output_buffer(raw_out, sum_seq_lens_q)
         if zero_uncovered:
-            if output_buffer is not None:
+            if can_reuse:
                 output_buffer[:sum_seq_lens_q].zero_()
             else:
-                # No persistent buffer without cuda graph state; the triton
-                # wrapper's dynamic fallback is torch.empty.
+                # Persistent CUDA-graph buffers can be smaller than an eager
+                # ragged verify batch; the Triton wrapper's empty fallback
+                # would leave uncovered rows uninitialized.
                 output_buffer = torch.zeros(
                     (sum_seq_lens_q, raw_out.shape[2], raw_out.shape[3]),
                     dtype=raw_out.dtype,
                     device=raw_out.device,
                 )
+        elif not can_reuse:
+            output_buffer = None
         return unpad_draft_extend_output_triton(
             raw_out,
             cu_seqlens_q,
@@ -1824,26 +1870,23 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                         (1, 0),
                     )
 
-                    if self.padded_q_buffer is not None:
-                        padded_q = self.padded_q_buffer[
-                            :bs, :actual_max_seq_len_q, :, :
-                        ].to(dtype=q.dtype)
-                        padded_q.zero_()
-                    else:
-                        padded_q = torch.zeros(
-                            (
-                                bs,
-                                actual_max_seq_len_q,
-                                layer.tp_q_head_num,
-                                layer.head_dim,
-                            ),
-                            dtype=q.dtype,
-                            device=q.device,
-                        )
+                    padded_q = self._get_padded_q_workspace(
+                        bs,
+                        actual_max_seq_len_q,
+                        layer.tp_q_head_num,
+                        layer.head_dim,
+                        q.dtype,
+                        q.device,
+                    )
 
                     q = self.pad_draft_extend_query(
                         q, padded_q, actual_seq_lens_q, actual_cu_seqlens_q
                     )
+                    # FlashInfer decode expects a packed [bs, max_q, H, D] query.
+                    # A prefix slice of padded_q_buffer is non-contiguous whenever
+                    # max_q is shorter than the captured per-request capacity.
+                    if not q.is_contiguous():
+                        q = q.contiguous()
                     needs_unpad = True
                     unpad_zero_uncovered = False
                     unpad_seq_lens_q = actual_seq_lens_q
