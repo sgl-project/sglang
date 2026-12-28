@@ -142,28 +142,71 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             run_mode=1,
         )
 
-        query, key, value = torch.split(
-            mixed_qkv,
-            [layer.q_dim, layer.k_dim, layer.v_dim],
-            dim=-1,
-        )
         bs = forward_batch.batch_size
-        query = query.view(1, bs, layer.num_q_heads, layer.head_q_dim)
-        key = key.view(1, bs, layer.num_k_heads, layer.head_k_dim)
-        value = value.view(1, bs, layer.num_v_heads, layer.head_v_dim)
-
-        core_attn_out = self.kernel_dispatcher.decode(
-            q=query,
-            k=key,
-            v=value,
-            a=a,
-            b=b,
-            A_log=layer.A_log,
-            dt_bias=layer.dt_bias,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
+        replayssm_write_pos = getattr(
+            self.forward_metadata, "replayssm_write_pos", None
         )
+        replayssm_d = getattr(layer_cache, "replayssm_d", None)
+        replayssm_k = getattr(layer_cache, "replayssm_k", None)
+        replayssm_g = getattr(layer_cache, "replayssm_g", None)
+        if (
+            replayssm_write_pos is not None
+            and replayssm_d is not None
+            and replayssm_k is not None
+            and replayssm_g is not None
+        ):
+            assert mixed_qkv.shape[0] == bs == cache_indices.shape[0], (
+                "GDN ReplaySSM decode requires one token per sequence (T=1): "
+                f"got mixed_qkv={mixed_qkv.shape[0]}, bs={bs}, "
+                f"cache_indices={cache_indices.shape[0]}."
+            )
+            from sgl_kernel_npu.operators.attention import (
+                fused_linear_replayssm_decode,
+            )
+
+            out = mixed_qkv.new_empty(bs, 1, layer.num_v_heads, layer.head_v_dim)
+            force_flush = getattr(self.forward_metadata, "replayssm_force_flush", None)
+            fused_linear_replayssm_decode(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                scale=layer.head_k_dim**-0.5,
+                initial_state=ssm_states,
+                d_cache=replayssm_d,
+                k_cache=replayssm_k,
+                g_cache=replayssm_g,
+                out=out,
+                ssm_state_indices=cache_indices,
+                write_pos=replayssm_write_pos,
+                force_flush=force_flush,
+                use_qk_l2norm_in_kernel=True,
+                is_kda=False,
+            )
+            core_attn_out = out.transpose(0, 1)
+        else:
+            query, key, value = torch.split(
+                mixed_qkv,
+                [layer.q_dim, layer.k_dim, layer.v_dim],
+                dim=-1,
+            )
+            query = query.view(1, bs, layer.num_q_heads, layer.head_q_dim)
+            key = key.view(1, bs, layer.num_k_heads, layer.head_k_dim)
+            value = value.view(1, bs, layer.num_v_heads, layer.head_v_dim)
+
+            core_attn_out = self.kernel_dispatcher.decode(
+                q=query,
+                k=key,
+                v=value,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+            )
 
         self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices

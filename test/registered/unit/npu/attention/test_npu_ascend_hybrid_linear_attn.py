@@ -484,5 +484,132 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
                 torch.testing.assert_close(state, expected)
 
 
+class TestAscendReplaySSMMetadata(CustomTestCase):
+    def test_graph_cursor_advance_and_padding(self):
+        with get_context().override_server_args(
+            device="cpu", mamba_track_interval=8, disable_radix_cache=False
+        ):
+            mamba_map = torch.tensor([0, 2, 4, 5], dtype=torch.int32)
+            runner = _make_model_runner(mamba_map)
+            pool = runner.token_to_kv_pool.layer_router.part_view(None)
+            pool.enable_linear_replayssm = True
+            pool.linear_replayssm_cache_len = 3
+            pool.replayssm_is_kda = False
+            pool.replayssm_write_pos = torch.zeros((6,), dtype=torch.int32)
+
+            backend = AscendMambaAttnBackendBase(runner)
+            backend.init_cuda_graph_state(max_bs=3, max_num_tokens=6)
+
+            meta_cap = backend._capture_metadata(
+                bs=3,
+                req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int32),
+                forward_mode=ForwardMode.DECODE,
+                spec_info=None,
+            )
+            self.assertIs(
+                meta_cap.replayssm_write_pos, backend.replayssm_write_pos_list[2]
+            )
+
+            # Active req 1 -> slot 2; two padded rows -> -1; L=3 wraps 0, 1, 2 -> 0.
+            seen = []
+            for seq_len in (5, 6, 7):
+                meta = backend._replay_metadata(
+                    bs=3,
+                    req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int32),
+                    forward_mode=ForwardMode.DECODE,
+                    spec_info=None,
+                    seq_lens_cpu=torch.tensor([seq_len, 0, 0], dtype=torch.int32),
+                )
+                self.assertEqual(meta.mamba_cache_indices.tolist(), [2, -1, -1])
+                seen.append(int(meta.replayssm_write_pos[0].item()))
+            self.assertEqual(seen, [0, 1, 2])
+            self.assertEqual(pool.replayssm_write_pos.tolist(), [0] * 6)
+
+            # Track boundary (seq_len=8 % 8 == 0) force-flushes mid-ring and resets to 0.
+            pool.replayssm_write_pos[2] = 1
+            meta_ff = backend._replay_metadata(
+                bs=3,
+                req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int32),
+                forward_mode=ForwardMode.DECODE,
+                spec_info=None,
+                seq_lens_cpu=torch.tensor([8, 0, 0], dtype=torch.int32),
+            )
+            self.assertEqual(int(meta_ff.replayssm_force_flush[0].item()), 1)
+            self.assertTrue(backend._replayssm_ff_dirty[2])
+            self.assertEqual(int(pool.replayssm_write_pos[2].item()), 0)
+
+            # Next non-flush step clears dirty force_flush buffer back to 0 (even with padded rows).
+            meta_clear = backend._replay_metadata(
+                bs=3,
+                req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int32),
+                forward_mode=ForwardMode.DECODE,
+                spec_info=None,
+                seq_lens_cpu=torch.tensor([9, 0, 0], dtype=torch.int32),
+            )
+            self.assertEqual(meta_clear.replayssm_force_flush.tolist(), [0, 0, 0])
+            self.assertFalse(backend._replayssm_ff_dirty[2])
+            self.assertEqual(int(meta_clear.replayssm_write_pos[0].item()), 0)
+            self.assertEqual(int(pool.replayssm_write_pos[2].item()), 1)
+
+    def test_disable_radix_cache_skips_force_flush_allocation(self):
+        with get_context().override_server_args(
+            device="cpu", mamba_track_interval=8, disable_radix_cache=True
+        ):
+            mamba_map = torch.tensor([0, 2, 4, 5], dtype=torch.int32)
+            runner = _make_model_runner(mamba_map)
+            pool = runner.token_to_kv_pool.layer_router.part_view(None)
+            pool.enable_linear_replayssm = True
+            pool.linear_replayssm_cache_len = 3
+            pool.replayssm_is_kda = False
+            pool.replayssm_write_pos = torch.zeros((6,), dtype=torch.int32)
+
+            backend = AscendMambaAttnBackendBase(runner)
+            backend.init_cuda_graph_state(max_bs=3, max_num_tokens=6)
+            self.assertIsNone(backend.replayssm_force_flush_list)
+            self.assertIsNone(backend._replayssm_ff_dirty)
+
+            seen = []
+            for seq_len in (7, 8, 9, 10):
+                meta = backend._replay_metadata(
+                    bs=3,
+                    req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int32),
+                    forward_mode=ForwardMode.DECODE,
+                    spec_info=None,
+                    seq_lens_cpu=torch.tensor([seq_len, 0, 0], dtype=torch.int32),
+                )
+                self.assertIsNone(meta.replayssm_force_flush)
+                seen.append(int(meta.replayssm_write_pos[0].item()))
+            self.assertEqual(seen, [0, 1, 2, 0])
+            self.assertEqual(int(pool.replayssm_write_pos[2].item()), 1)
+
+            # Non-decode modes (e.g. TARGET_VERIFY) must not populate ReplaySSM
+            # metadata or launch the cursor helper.
+            spec_info = SimpleNamespace(draft_token_num=2, topk=1)
+            meta_verify_cap = backend._capture_metadata(
+                bs=3,
+                req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int32),
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                spec_info=spec_info,
+            )
+            self.assertIsNone(meta_verify_cap.replayssm_write_pos)
+            self.assertIsNone(meta_verify_cap.replayssm_force_flush)
+
+            before_verify = pool.replayssm_write_pos.clone()
+            with patch.object(
+                hla_mod, "snapshot_and_advance_replayssm_write_pos"
+            ) as cursor_mock:
+                meta_verify = backend._replay_metadata(
+                    bs=3,
+                    req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int32),
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    spec_info=spec_info,
+                    seq_lens_cpu=torch.tensor([10, 0, 0], dtype=torch.int32),
+                )
+            cursor_mock.assert_not_called()
+            self.assertIsNone(meta_verify.replayssm_write_pos)
+            self.assertIsNone(meta_verify.replayssm_force_flush)
+            self.assertTrue(torch.equal(pool.replayssm_write_pos, before_verify))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -170,7 +170,53 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             run_mode=1,
         )
 
-        if self.kernel_dispatcher.supports_packed_decode:
+        replayssm_write_pos = getattr(
+            self.forward_metadata, "replayssm_write_pos", None
+        )
+        replayssm_force_flush = getattr(
+            self.forward_metadata, "replayssm_force_flush", None
+        )
+        replayssm_d = getattr(layer_cache, "replayssm_d", None)
+        replayssm_k = getattr(layer_cache, "replayssm_k", None)
+        replayssm_g = getattr(layer_cache, "replayssm_g", None)
+        if (
+            replayssm_write_pos is not None
+            and replayssm_d is not None
+            and replayssm_k is not None
+            and replayssm_g is not None
+        ):
+            assert qkv.shape[0] == cache_indices.shape[0], (
+                "KDA ReplaySSM decode requires one token per sequence (T=1): "
+                f"got {qkv.shape[0]} tokens for {cache_indices.shape[0]} requests."
+            )
+            from sgl_kernel_npu.operators.attention import (
+                fused_linear_replayssm_decode,
+            )
+
+            B = qkv.shape[0]
+            K = ssm_states.shape[-1]
+            out = qkv.new_empty(B, 1, layer.num_v_heads, layer.head_v_dim)
+            fused_linear_replayssm_decode(
+                mixed_qkv=qkv,
+                a=a.reshape(B, layer.num_v_heads, K).contiguous(),
+                b=b.reshape(B, layer.num_v_heads).contiguous(),
+                A_log=layer.A_log.reshape(-1),
+                dt_bias=layer.dt_bias.reshape(layer.num_v_heads, K).contiguous(),
+                scale=layer.head_k_dim**-0.5,
+                initial_state=ssm_states,
+                d_cache=replayssm_d,
+                k_cache=replayssm_k,
+                g_cache=replayssm_g,
+                out=out,
+                ssm_state_indices=cache_indices,
+                write_pos=replayssm_write_pos,
+                force_flush=replayssm_force_flush,
+                use_qk_l2norm_in_kernel=True,
+                is_kda=True,
+                lower_bound=layer.lower_bound,
+            )
+            core_attn_out = out.transpose(0, 1)
+        elif self.kernel_dispatcher.supports_packed_decode:
             assert qkv.shape[0] == cache_indices.shape[0], (
                 "KDA packed decode requires one token per sequence (T=1): "
                 f"got {qkv.shape[0]} tokens for {cache_indices.shape[0]} requests."
@@ -187,15 +233,11 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 num_v_heads=layer.num_v_heads,
                 head_v_dim=layer.head_v_dim,
                 lower_bound=layer.lower_bound,
-                replayssm_d=layer_cache.replayssm_d,
-                replayssm_k=layer_cache.replayssm_k,
-                replayssm_g=layer_cache.replayssm_g,
-                replayssm_write_pos=getattr(
-                    self.forward_metadata, "replayssm_write_pos", None
-                ),
-                replayssm_force_flush=getattr(
-                    self.forward_metadata, "replayssm_force_flush", None
-                ),
+                replayssm_d=replayssm_d,
+                replayssm_k=replayssm_k,
+                replayssm_g=replayssm_g,
+                replayssm_write_pos=replayssm_write_pos,
+                replayssm_force_flush=replayssm_force_flush,
             )
         else:
             q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)

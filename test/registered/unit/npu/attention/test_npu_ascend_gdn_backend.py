@@ -18,9 +18,7 @@ register_npu_ci(est_time=9, suite="extra-a-test-npu")
 
 maybe_stub_npu()
 
-from sglang.srt.hardware_backend.npu.attention import (  # noqa: E402
-    ascend_gdn_backend as gdn_mod,
-)
+from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as gdn_mod  # noqa: E402
 from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (  # noqa: E402
     AscendGDNAttnBackend,
 )
@@ -339,6 +337,78 @@ class TestForwardDecode(CustomTestCase):
         self.assertEqual(kwargs["q"].shape, (1, 2, 2, 4))
         self.assertEqual(kwargs["v"].shape, (1, 2, 2, 4))
         backend.track_mamba_state_decode.assert_called_once()
+
+    def test_replayssm_decode_dispatches_fused_op(self):
+        backend = _make_backend()
+        layer = _make_layer(
+            head_q_dim=64,
+            head_k_dim=64,
+            head_v_dim=64,
+            A_log=torch.randn(2, dtype=torch.float32),
+            dt_bias=torch.randn(2, dtype=torch.float32),
+        )
+        layer_cache = _make_layer_cache(k_dim=64, v_dim=64)
+        layer_cache.temporal = torch.zeros(4, 2, 64, 64, dtype=torch.bfloat16)
+        layer_cache.replayssm_d = torch.zeros(4, 2, 16, 64, dtype=torch.bfloat16)
+        layer_cache.replayssm_k = torch.zeros(4, 2, 16, 64, dtype=torch.bfloat16)
+        layer_cache.replayssm_g = torch.zeros(4, 2, 16, dtype=torch.float32)
+        backend.state_layer_cache = MagicMock(return_value=layer_cache)
+        backend.track_mamba_state_decode = MagicMock()
+
+        meta = _make_metadata()
+        meta.replayssm_write_pos = torch.tensor([1, 2], dtype=torch.int32)
+        meta.replayssm_force_flush = torch.tensor([0, 1], dtype=torch.int32)
+        backend.forward_metadata = meta
+
+        with (
+            patch.object(
+                gdn_mod,
+                "causal_conv1d",
+                MagicMock(return_value=torch.zeros(2, 384, dtype=torch.bfloat16)),
+            ),
+            patch(
+                "sgl_kernel_npu.operators.attention.fused_linear_replayssm_decode",
+                create=True,
+            ) as fused_op,
+        ):
+            out = backend.forward_decode(
+                layer,
+                SimpleNamespace(batch_size=2),
+                torch.zeros(2, 384, dtype=torch.bfloat16),
+                torch.zeros(2, 2, dtype=torch.bfloat16),
+                torch.zeros(2, 2, dtype=torch.bfloat16),
+            )
+
+        self.assertEqual(tuple(out.shape), (1, 2, 2, 64))
+        backend.kernel_dispatcher.decode.assert_not_called()
+        fused_op.assert_called_once()
+        kwargs = fused_op.call_args.kwargs
+        self.assertFalse(kwargs["is_kda"])
+        self.assertIs(kwargs["write_pos"], meta.replayssm_write_pos)
+        self.assertIs(kwargs["force_flush"], meta.replayssm_force_flush)
+        backend.track_mamba_state_decode.assert_called_once()
+
+        # Token/batch mismatch must fail loudly before launching the op.
+        with (
+            patch.object(
+                gdn_mod,
+                "causal_conv1d",
+                MagicMock(return_value=torch.zeros(3, 384, dtype=torch.bfloat16)),
+            ),
+            patch(
+                "sgl_kernel_npu.operators.attention.fused_linear_replayssm_decode",
+                create=True,
+            ) as fused_op,
+            self.assertRaises(AssertionError),
+        ):
+            backend.forward_decode(
+                layer,
+                SimpleNamespace(batch_size=2),
+                torch.zeros(3, 384, dtype=torch.bfloat16),
+                torch.zeros(3, 2, dtype=torch.bfloat16),
+                torch.zeros(3, 2, dtype=torch.bfloat16),
+            )
+        fused_op.assert_not_called()
 
 
 class TestForwardExtend(CustomTestCase):
