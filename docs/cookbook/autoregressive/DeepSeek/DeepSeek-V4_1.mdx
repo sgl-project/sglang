@@ -197,6 +197,26 @@ import { agentxMi355x } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1-mi3
 
 Overriding them is the most common cause of a disappointing measurement: it leaves the 32-wide ue8m0 blocks on the Triton `_w8a8_block_fp8_matmul` fallback, which dominates the decode step and costs most of the model's bs=1 throughput. If your decode rate looks like a small fraction of what you expected, check the resolved backends first.
 
+### B300 (SM103) Aggregated Tuning
+
+- **CUDA MXFP4 decode MoE.** `SGLANG_USE_CUDA_MXFP4_DECODE_MOE=1` (default off) enables SM100/SM103 CUDA MXFP4 decode MoE kernels for supported shapes with SiTU or limited SwiGLU, no expert bias, and MXFP8 activations; other layers fall back to FlashInfer. Used in B300 TP4 and TP2 cells with `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1`.
+- **TP4.** Pass `--dsv4-attn-backend flashmla --enable-megakernel --cuda-graph-backend-prefill breakable` with `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1`.
+- **DEP4.** Pass `--attn-dp-size 4 --expert-parallel-size 4` behind `sgl-router`:
+
+```bash
+sgl-router \
+  --worker-urls http://<worker-host>:<port> \
+  --dp-aware \
+  --policy session_aware \
+  --session-id-header x-correlation-id \
+  --no-tokenizer \
+  --request-timeout-secs 14400 \
+  --stream-idle-timeout-secs 14400 \
+  --stale-request-timeout-secs 14400
+```
+
+For legacy sticky routing, swap in `--chat-routing legacy --policy sticky --routing-key-header x-correlation-id --sticky-fallback-policy load_based`.
+
 ### RTX PRO 6000 (SM120)
 
 The RTX PRO 6000 cell serves the 1017 checkpoint on eight 96 GB cards with TP8 and EP8. The cards are connected over PCIe only, without NVLink. The base Flash checkpoint has not been run on this hardware.
@@ -285,6 +305,8 @@ What to expect:
 - A DSpark step costs meaningfully more than a plain decode step, so the win at bs=1 is roughly the accept length divided by that fixed step cost. It is a real speed-up on interactive workloads, but not proportional to the number of draft tokens.
 - Acceptance is strongly workload-dependent — highest on maths and code, lower on open-ended chat, lower still on agentic traces. Size your expectations from the workload you actually run, and measure it rather than assuming.
 - The step cost does not move with accept length or with the draft block size, so tuning `--speculative-dspark-block-size` will not buy throughput. This is also why the High-Throughput recipe turns speculation off: at large batch the fixed step cost stops paying for itself.
+
+For probabilistic DSpark sampling, add `--speculative-use-block-verification` (see [Block verification](../../../docs/advanced_features/speculative_decoding#block-verification)).
 
 ### 3.4 PD Disaggregation
 
