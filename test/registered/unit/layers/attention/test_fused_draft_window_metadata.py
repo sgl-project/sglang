@@ -672,7 +672,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         """Every expanded verify row reads ``kind``'s ids over the window that
         ends at the request's last draft token."""
         end = seq_len + _VERIFY
-        live = slice(end - window, end)
+        live = slice(max(end - window, 0), end)
         expected = (
             self.reader.space(IdSpaceKind.SLIDING_WINDOW).ids(self.virtual)
             if kind == IdSpaceKind.SLIDING_WINDOW
@@ -685,24 +685,36 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
     @unittest.skipUnless(is_cuda(), "trtllm_mha runs on CUDA only")
     def test_trtllm_expanded_encoder_only_verify_reads_the_window_table(self):
         """An all-sliding non-causal DFLASH draft on a window band verifies
-        through expanded ENCODER_ONLY rows, which take one page table for every
-        layer. Those rows must hold the window ids in eager metadata and on
-        every graph replay; the full table holds other ids for the same
-        tokens, so a draft reading it attends the wrong KV without failing."""
-        window, seq_len = 64, 300
+        through expanded ENCODER_ONLY rows while its KV fits the window. The
+        rows take one page table for every layer and must hold the window ids
+        in eager metadata and on every graph replay; the full table holds other
+        ids for the same tokens, so a draft reading it attends the wrong KV
+        without failing. A longer KV takes one call per block position, which
+        reads no expanded rows."""
+        window, seq_len = 64, 20
         backend = self._encoder_only_verify_backend(window)
         if not backend.expand_encoder_only_verify:
             self.skipTest("expanded ENCODER_ONLY BF16 verify requires XQA")
         self.assertTrue(backend._encoder_only_reads_swa)
 
-        backend.init_forward_metadata(self._verify_batch(seq_len))
+        batch = self._verify_batch(seq_len)
+        batch.seq_lens_cpu = batch.seq_lens.cpu()
+        backend.init_forward_metadata(batch)
         self._assert_encoder_rows_read(
             backend.forward_metadata, IdSpaceKind.SLIDING_WINDOW, seq_len, window
         )
 
+        batch = self._verify_batch(300)
+        batch.seq_lens_cpu = batch.seq_lens.cpu()
+        backend.init_forward_metadata(batch)
+        self.assertIsNone(backend.forward_metadata.encoder_page_table)
+
         backend.init_cuda_graph_state(max_bs=1, max_num_tokens=_VERIFY)
         batch = self._verify_batch(seq_len)
-        backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        with patch.object(
+            tm, "get_capture_attention_variant", return_value=tm.VERIFY_SHARED_WINDOW
+        ):
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()

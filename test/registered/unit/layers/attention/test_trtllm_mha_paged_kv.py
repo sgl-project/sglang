@@ -387,6 +387,7 @@ class _AttnTypeModule(torch.nn.Module):
     def __init__(self, attn_type: AttentionType):
         super().__init__()
         self.attn_type = attn_type
+        self.sliding_window_size = -1
 
 
 def _paged_gqa_single_token_decode(

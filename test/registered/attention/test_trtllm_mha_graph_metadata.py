@@ -24,7 +24,11 @@ from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     update_trtllm_mha_graph_metadata,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
+from sglang.srt.layers.attention.trtllm_mha_backend import (
+    VERIFY_PER_POSITION_WINDOW,
+    VERIFY_SHARED_WINDOW,
+    TRTLLMHAAttnBackend,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -72,7 +76,7 @@ def make_xqa_backend(monkeypatch):
         lambda *a, **k: None,
     )
 
-    def make(draft_len, is_xqa=True):
+    def make(draft_len, is_xqa=True, modules=()):
         monkeypatch.setattr(
             trtllm_mha_backend,
             "get_spec",
@@ -97,7 +101,7 @@ def make_xqa_backend(monkeypatch):
             req_to_token_pool=SimpleNamespace(size=4, row_width=128, req_to_token=None),
             device="cpu",
             max_running_requests=4,
-            model=SimpleNamespace(modules=lambda: []),
+            model=SimpleNamespace(modules=lambda: list(modules)),
             is_draft_worker=False,
             server_args=SimpleNamespace(enable_nvidia_megakernel=False),
         )
@@ -123,12 +127,24 @@ def test_xqa_mask_not_allocated_when_unused(make_xqa_backend, draft_len, is_xqa)
     assert make_xqa_backend(draft_len, is_xqa)._xqa_spec_dec_mask is None
 
 
-def _run_decode_mode_extend(backend, monkeypatch, *, mode, width, decode):
+def _run_decode_mode_extend(
+    backend,
+    monkeypatch,
+    *,
+    mode,
+    width,
+    decode,
+    shares_verify_window=False,
+    **layer_overrides,
+):
     bs = 5
     seq_lens = torch.tensor([30, 10, 50, 20, 40], dtype=torch.int32)
     page_table = torch.arange(bs, dtype=torch.int32)[:, None]
     backend.forward_metadata = SimpleNamespace(
-        is_ragged_verify=False, max_seq_len_q=width, cache_seqlens_int32=seq_lens
+        is_ragged_verify=False,
+        max_seq_len_q=width,
+        cache_seqlens_int32=seq_lens,
+        shares_verify_window=shares_verify_window,
     )
     backend.token_to_kv_pool = _routed(
         SimpleNamespace(get_kv_buffer=lambda _: (None, None))
@@ -158,6 +174,7 @@ def _run_decode_mode_extend(backend, monkeypatch, *, mode, width, decode):
         sliding_window_size=-1,
         attn_type=trtllm_mha_backend.AttentionType.DECODER,
     )
+    vars(layer).update(layer_overrides)
     fb = SimpleNamespace(out_cache_loc=None, forward_mode=mode, batch_size=bs)
     out = backend.forward_extend(q, None, None, layer, fb, save_kv_cache=False)
     return q, out
@@ -224,6 +241,66 @@ def test_decode_mode_query_dtype_with_fp8_kv(
 
     _run_decode_mode_extend(backend, monkeypatch, mode=mode, width=width, decode=decode)
     assert query_dtypes == [expected_q_dtype]
+
+
+def _encoder_only_layer(window):
+    return SimpleNamespace(
+        attn_type=trtllm_mha_backend.AttentionType.ENCODER_ONLY,
+        sliding_window_size=window,
+    )
+
+
+def test_bidirectional_window_verify_layers_set_the_expansion_policy(make_xqa_backend):
+    all_sliding = make_xqa_backend(
+        8, modules=[_encoder_only_layer(255), _encoder_only_layer(127)]
+    )
+    assert all_sliding.expand_encoder_only_verify
+    assert all_sliding._per_position_verify_window == 127
+    assert not all_sliding._expands_every_encoder_only_verify
+
+    # A full-attention ENCODER_ONLY layer reads the expanded rows on every verify.
+    mixed = make_xqa_backend(
+        8, modules=[_encoder_only_layer(255), _encoder_only_layer(-1)]
+    )
+    assert mixed._per_position_verify_window == 255
+    assert mixed._expands_every_encoder_only_verify
+
+    causal = make_xqa_backend(8)
+    assert causal._per_position_verify_window is None
+    assert causal.get_decode_graph_variants(ForwardMode.TARGET_VERIFY, 8) is None
+
+
+@pytest.mark.parametrize("shares_verify_window", [True, False])
+def test_bidirectional_window_verify_shares_a_window_only_when_told(
+    make_xqa_backend, monkeypatch, shares_verify_window
+):
+    """One shared-window call while every KV fits the window, else one call
+    per block position with that position's window."""
+    width, window = 8, 15
+    backend = make_xqa_backend(width, is_xqa=False)
+    windows = []
+
+    def decode(**kwargs):
+        windows.append(kwargs["window_left"])
+        return kwargs["query"] + 1
+
+    q, out = _run_decode_mode_extend(
+        backend,
+        monkeypatch,
+        mode=ForwardMode.TARGET_VERIFY,
+        width=width,
+        decode=decode,
+        shares_verify_window=shares_verify_window,
+        attn_type=trtllm_mha_backend.AttentionType.ENCODER_ONLY,
+        sliding_window_size=window,
+        tp_k_head_num=1,
+    )
+    torch.testing.assert_close(out, (q + 1).view(-1, 8))
+    assert windows == (
+        [window]
+        if shares_verify_window
+        else [window + width - 1 - i for i in range(width)]
+    )
 
 
 @pytest.mark.parametrize(
@@ -847,6 +924,87 @@ def test_draft_kv_ring_other_modes_stay_inside_the_ring(monkeypatch):
     table = backend.forward_metadata.page_table
     assert backend.forward_metadata.cache_seqlens_int32.tolist() == [1000, 20]
     assert int(table.max()) < 1 + 4 * ring.pages_per_req and int(table.min()) >= 1
+
+
+def _windowed_ring_backend(monkeypatch):
+    """An XQA ring draft whose ENCODER_ONLY layers all slide a 255-key window."""
+    backend, ring = _ring_backend(monkeypatch)
+    backend._per_position_verify_window = 255
+    backend._expands_every_encoder_only_verify = False
+    return backend, ring
+
+
+def test_bidirectional_window_verify_graph_variants(monkeypatch):
+    backend, _ = _windowed_ring_backend(monkeypatch)
+    variants = backend.get_decode_graph_variants(ForwardMode.TARGET_VERIFY, 8)
+    assert variants.capture_labels == (VERIFY_SHARED_WINDOW, VERIFY_PER_POSITION_WINDOW)
+
+    def select(seq_lens):
+        return variants.select(
+            _graph_batch(seq_lens, ForwardMode.TARGET_VERIFY, None, 8)
+        )
+
+    # The window holds 256 keys and the block takes 8 of them.
+    assert select([248, 3]) == VERIFY_SHARED_WINDOW
+    assert select([249, 3]) == VERIFY_PER_POSITION_WINDOW
+    no_host_lens = _graph_batch([3, 3], ForwardMode.TARGET_VERIFY, None, 8)
+    no_host_lens.seq_lens_cpu = None
+    assert variants.select(no_host_lens) == VERIFY_PER_POSITION_WINDOW
+
+    assert backend.get_decode_graph_variants(ForwardMode.DECODE, 1) is None
+    assert backend.get_decode_graph_variants(ForwardMode.TARGET_VERIFY, 1) is None
+    # A window the block alone overflows never fits.
+    assert backend.get_decode_graph_variants(ForwardMode.TARGET_VERIFY, 256) is None
+
+
+@pytest.mark.parametrize(
+    "variant,expands",
+    [
+        (VERIFY_SHARED_WINDOW, True),
+        (VERIFY_PER_POSITION_WINDOW, False),
+        (None, False),
+    ],
+)
+def test_windowed_draft_graph_expands_rows_only_for_a_shared_window(
+    monkeypatch, variant, expands
+):
+    backend, ring = _windowed_ring_backend(monkeypatch)
+    monkeypatch.setattr(
+        trtllm_mha_backend, "get_capture_attention_variant", lambda: variant
+    )
+    capture = _graph_batch([1, 1], ForwardMode.TARGET_VERIFY, None, 8)
+    backend.init_forward_metadata_out_graph(capture, in_capture=True)
+    backend.init_forward_metadata_in_graph(capture)
+    assert backend.forward_metadata.shares_verify_window == expands
+
+    seq_lens = [240, 12]
+    replay = _graph_batch(seq_lens, ForwardMode.TARGET_VERIFY, None, 8)
+    replay.req_pool_indices = torch.tensor([3, 0], dtype=torch.int64)
+    backend.init_forward_metadata_out_graph(replay)
+    backend.init_forward_metadata_in_graph(replay)
+    if expands:
+        _assert_reads_the_ring(backend, ring, replay.req_pool_indices, seq_lens, 8)
+    else:
+        assert backend.forward_metadata.encoder_page_table is None
+        assert backend.forward_metadata.encoder_cache_seqlens is None
+
+
+@pytest.mark.parametrize("seq_lens,shares", [([240, 12], True), ([310, 12], False)])
+def test_windowed_draft_eager_verify_shares_a_window_only_when_every_kv_fits(
+    monkeypatch, seq_lens, shares
+):
+    backend, ring = _windowed_ring_backend(monkeypatch)
+    forward_batch = _eager_batch(seq_lens, ForwardMode.TARGET_VERIFY, tokens_per_req=8)
+    forward_batch.req_pool_indices = torch.tensor([3, 0], dtype=torch.int64)
+    backend.runner_ids.bind_own_plan(forward_batch)
+    backend.init_forward_metadata(forward_batch)
+    assert backend.forward_metadata.shares_verify_window == shares
+    if shares:
+        _assert_reads_the_ring(
+            backend, ring, forward_batch.req_pool_indices, seq_lens, 8
+        )
+    else:
+        assert backend.forward_metadata.encoder_page_table is None
 
 
 def _eager_batch(seq_lens, forward_mode, spec_info=None, tokens_per_req=1):

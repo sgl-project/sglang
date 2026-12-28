@@ -9,7 +9,8 @@ draft worker.
 
 A third pin covers a sliding-window ENCODER_ONLY layer: the kernel takes one
 window per call, counted back from the end of the KV, so each block position
-takes its own call with its own window.
+takes its own call with its own window. While the KV is no longer than the
+window, one shared window reads the same keys.
 """
 
 import math
@@ -93,6 +94,26 @@ def _sdpa_reference(q, kv_cache, block_tables, *, bidirectional, window_left=-1)
     return torch.cat(outs, dim=0).to(q.dtype)
 
 
+def _decode_single_token_rows(
+    query, kv_cache, workspace, block_tables, seq_lens, window_left
+):
+    import flashinfer
+
+    return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+        query=query.contiguous(),
+        kv_cache=kv_cache,
+        workspace_buffer=workspace,
+        block_tables=block_tables,
+        seq_lens=seq_lens,
+        max_seq_len=PREFIX + L,
+        bmm1_scale=1.0 / math.sqrt(HEAD_DIM),
+        bmm2_scale=1.0,
+        window_left=window_left,
+        out_dtype=torch.bfloat16,
+        q_len_per_req=1,
+    )
+
+
 class TestTrtllmMhaEncoderOnlyVerify(CustomTestCase):
     def test_spec_decode_call_is_causal_in_window(self):
         import flashinfer
@@ -155,24 +176,12 @@ class TestTrtllmMhaEncoderOnlyVerify(CustomTestCase):
         )
 
     def test_per_position_calls_match_windowed_bidirectional_reference(self):
-        import flashinfer
-
         q, kv_cache, block_tables, workspace = _build_inputs()
         seq_lens = torch.full((BS,), PREFIX + L, dtype=torch.int32, device=DEVICE)
 
         def decode(query, tables, lens, window_left):
-            return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                query=query.contiguous(),
-                kv_cache=kv_cache,
-                workspace_buffer=workspace,
-                block_tables=tables,
-                seq_lens=lens,
-                max_seq_len=PREFIX + L,
-                bmm1_scale=1.0 / math.sqrt(HEAD_DIM),
-                bmm2_scale=1.0,
-                window_left=window_left,
-                out_dtype=torch.bfloat16,
-                q_len_per_req=1,
+            return _decode_single_token_rows(
+                query, kv_cache, workspace, tables, lens, window_left
             )
 
         windowed_ref = _sdpa_reference(
@@ -205,6 +214,30 @@ class TestTrtllmMhaEncoderOnlyVerify(CustomTestCase):
                 atol=2e-2,
                 rtol=2e-2,
             )
+        )
+
+    def test_shared_window_matches_reference_while_kv_fits_the_window(self):
+        q, kv_cache, block_tables, workspace = _build_inputs()
+        seq_lens = torch.full((BS,), PREFIX + L, dtype=torch.int32, device=DEVICE)
+        # The KV is window_left + 1 keys: no block position's window clips.
+        window_left = PREFIX + L - 1
+        row_map = torch.arange(BS * L, device=DEVICE) // L
+        shared_window = _decode_single_token_rows(
+            q,
+            kv_cache,
+            workspace,
+            block_tables[row_map].contiguous(),
+            seq_lens[row_map],
+            window_left,
+        )
+        windowed_ref = _sdpa_reference(
+            q, kv_cache, block_tables, bidirectional=True, window_left=window_left
+        )
+        torch.testing.assert_close(
+            shared_window.view(-1, NUM_Q_HEADS, HEAD_DIM).float(),
+            windowed_ref.float(),
+            atol=2e-2,
+            rtol=2e-2,
         )
 
 
