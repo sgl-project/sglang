@@ -2550,7 +2550,6 @@ class Scheduler(
         return result_dict
 
     def release_host_resources(self) -> None:
-        self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
@@ -3532,16 +3531,6 @@ class Scheduler(
         return resolve_forward_inputs(batch, future_map)
 
     def init_request_receiver(self) -> None:
-        rust_server_mode = envs.SGLANG_RUST_SERVER.get()
-        async_shm_materializer = (
-            self.uocr_runtime.create_async_shm_materializer(
-                max_recv_per_poll=self.max_recv_per_poll,
-                scripted_runtime=self.scripted_scheduler_hook is not None,
-                rust_server=rust_server_mode,
-            )
-            if self.uocr_runtime is not None
-            else None
-        )
         self.request_receiver = SchedulerRequestReceiver(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
@@ -3552,10 +3541,9 @@ class Scheduler(
             ),
             max_recv_per_poll=self.max_recv_per_poll,
             get_last_batch=lambda: self.last_batch,
-            rust_server_mode=rust_server_mode,
+            rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
-            async_shm_materializer=async_shm_materializer,
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -7766,7 +7754,6 @@ class Scheduler(
                 # between I/O calls. Singleton PD polls no longer yield through
                 # a collective.
                 time.sleep(0)
-            self.request_receiver.wait_for_progress()
             return
         self.metrics_reporter.record_scheduler_idle()
 
@@ -7876,7 +7863,6 @@ class Scheduler(
         idle &= not any(lists.get(name) for name in busy_lists)
 
         if not for_health_check:
-            idle &= not self.request_receiver.has_pending()
             if self.uocr_runtime is not None:
                 idle &= not self.uocr_runtime.blocks_flush(
                     ignore_waiting=ignore_waiting

@@ -12,10 +12,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ReqList,
     move,
 )
-from sglang.srt.models.unlimited_ocr_v2_support.async_shm import (
-    AsyncShmMaterializer,
-    create_async_shm_materializer,
-)
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import (
     DocPrefetch,
     EarlyEmbeddings,
@@ -29,7 +25,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import (
 from sglang.srt.models.unlimited_ocr_v2_support.overlap_release import (
     DeferredOverlapRelease,
 )
-from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
+from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
     import torch
@@ -273,27 +269,6 @@ class UocrSchedulerRuntime:
 
     def close(self) -> None:
         self._crop_transfer.close()
-
-    def create_async_shm_materializer(
-        self,
-        *,
-        max_recv_per_poll: int,
-        scripted_runtime: bool,
-        rust_server: bool,
-    ) -> Optional[AsyncShmMaterializer]:
-        parallel = get_parallel()
-        return create_async_shm_materializer(
-            max_recv_per_poll=max_recv_per_poll,
-            tp_size=parallel.tp_size,
-            pp_size=parallel.pp_size,
-            dp_size=parallel.num_dp_ranks,
-            attn_cp_size=parallel.attn_cp_size if parallel.attn_dp_enabled else 1,
-            nnodes=parallel.nnodes,
-            mm_feature_transport=get_mm().mm_feature_transport,
-            scripted_runtime=scripted_runtime,
-            rust_server=rust_server,
-            is_unlimited_ocr=True,
-        )
 
     def prefetch_requests(self, requests: List) -> None:
         self._crop_transfer.prefetch_requests(requests)
