@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolGroup
 from sglang.srt.mem_cache.storage.mooncake_store.lease_refresh import LeaseRefresher
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
@@ -237,19 +238,14 @@ class TestLeaseRefresh(CustomTestCase):
             PoolName.DEEPSEEK_V4_C4_STATE,
         }
 
-        def resolve_transfers(
-            transfers, *, allow_partial=False, allow_missing_kv=False
-        ):
-            self.assertTrue(allow_partial)
-            self.assertTrue(allow_missing_kv)
-            by_name = {t.name: t for t in transfers}
-            return [
-                PoolTransfer(name=name, keys=list(by_name[source].keys))
+        linker.pool_group = DevicePoolGroup(
+            [
+                SimpleNamespace(name=name, indices_from_pool=source, placement=None)
                 for name, source in sources.items()
-                if source in by_name
-            ]
-
-        linker.pool_group = SimpleNamespace(resolve_transfers=resolve_transfers)
+            ],
+            num_layers=1,
+            page_size=2,
+        )
         batches = []
         linker.storage = SimpleNamespace(
             _get_hybrid_page_component_keys=lambda hashes, child: (
