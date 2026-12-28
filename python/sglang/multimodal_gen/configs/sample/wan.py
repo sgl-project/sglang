@@ -348,6 +348,10 @@ class Wan2_2_S2V_14B_SamplingParam(Wan2_2_Base_SamplingParams):
         ]
     )
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return frozenset({"audio_path", "pose_video_path"})
+
     def __post_init__(self) -> None:
         # The S2V DiT is not a CachableDiT, so the denoising stage would accept both
         # flags and never consult them.

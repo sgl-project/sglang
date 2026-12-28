@@ -532,11 +532,11 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
             for bad_request in (
                 {"json": {"prompt": "test", "num_outputs": 2}},
                 {"json": {"prompt": "test", "extra_body": {"num_outputs": 2}}},
-                {"data": {"prompt": "test", "num_outputs": "2"}},
+                {"files": {"prompt": (None, "test"), "num_outputs": (None, "2")}},
                 {
-                    "data": {
-                        "prompt": "test",
-                        "extra_body": json.dumps({"num_outputs": 2}),
+                    "files": {
+                        "prompt": (None, "test"),
+                        "extra_body": (None, json.dumps({"num_outputs": 2})),
                     }
                 },
             ):
