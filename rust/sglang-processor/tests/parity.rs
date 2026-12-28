@@ -137,7 +137,7 @@ fn check_case(
     let defaults: HashMap<String, Value> = (case["default_chat_template_kwargs"].as_object())
         .map(|defaults| defaults.clone().into_iter().collect())
         .unwrap_or_default();
-    let mut body = case["request"].clone();
+    let body = case["request"].clone();
     let tokenize = case["tokenize"].is_object();
     let format = case["tokenize"]["add_generation_prompt"]
         .as_bool()
@@ -161,24 +161,16 @@ fn check_case(
                 PreparedChat::new(rendered.prompt, rendered.prefix)
             })
     } else if tokenize {
-        ChatFormatter::normalize_tokenize_effort(&mut body).and_then(|()| {
-            if let Some((generation, specials)) = format {
-                encoder.prepare_chat_format(
-                    &body,
-                    &defaults,
-                    generation,
-                    specials,
-                    Default::default(),
-                )
-            } else {
-                sglang_processor::ValidatedTokenizeChat::new(
-                    body.clone(),
-                    &defaults,
-                    Default::default(),
-                )
-                .and_then(|chat| chat.prepare(encoder, &defaults, multimodal))
-            }
-        })
+        if let Some((generation, specials)) = format {
+            encoder.prepare_chat_format(&body, &defaults, generation, specials, Default::default())
+        } else {
+            sglang_processor::ValidatedTokenizeChat::new(
+                body.clone(),
+                &defaults,
+                Default::default(),
+            )
+            .and_then(|chat| chat.prepare(encoder, &defaults, multimodal))
+        }
     } else {
         let strict = encoder.prepare_chat(&body, &defaults);
         // Multimodal fixtures carry media content parts that the text-only
