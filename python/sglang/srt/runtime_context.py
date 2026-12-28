@@ -1203,14 +1203,10 @@ class RuntimeContext:
                     "different process or behind a per-instance boundary."
                 )
 
-    def override(self, source: str, **fields) -> None:
-        """Update resolved config leaves without changing the raw input.
-
-        Validate all field names and target bags before writing. Record ``source``
-        and the changed fields for provenance.
-        """
-        if not fields:
-            return
+    def _resolve_override_targets(
+        self, fields: dict[str, Any]
+    ) -> list[tuple[Any, str, Any]]:
+        """Validate all override field names and resolve their target bags."""
         bags = self._config_bags
         if bags is None:
             raise ValueError("config not published; cannot override")
@@ -1238,9 +1234,47 @@ class RuntimeContext:
             if name not in bag:
                 raise ValueError(f"override: field {name!r} not projected on {path!r}")
             targets.append((bag, name, value))
+        return targets
+
+    def override(self, source: str, **fields) -> None:
+        """Update resolved config leaves without changing the raw input.
+
+        Validate all field names and target bags before writing. Record ``source``
+        and the changed fields for provenance.
+        """
+        if not fields:
+            return
+        targets = self._resolve_override_targets(fields)
         for bag, name, value in targets:
             bag._set(name, value)
         self._overrides_log.append((source, dict(fields)))
+
+    def override_coalesced(self, source: str, **fields) -> None:
+        """Update resolved config leaves like ``override`` while bounding provenance.
+
+        Replaces any previous entry from the same ``source`` with the exact same
+        field keys while preserving newest-wins ordering at the tail of
+        ``_overrides_log`` so ``resolved_server_args_dict()`` stays accurate.
+        """
+        if not fields:
+            return
+        targets = self._resolve_override_targets(fields)
+        for bag, name, value in targets:
+            bag._set(name, value)
+        field_keys = fields.keys()
+        if (
+            self._overrides_log
+            and self._overrides_log[-1][0] == source
+            and self._overrides_log[-1][1].keys() == field_keys
+        ):
+            self._overrides_log[-1] = (source, dict(fields))
+        else:
+            self._overrides_log = [
+                entry
+                for entry in self._overrides_log
+                if not (entry[0] == source and entry[1].keys() == field_keys)
+            ]
+            self._overrides_log.append((source, dict(fields)))
 
     def config_leaf(self, name: str):
         """Read a resolved config leaf by its flat field name."""

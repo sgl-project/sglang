@@ -108,6 +108,42 @@ class TestContextOverride(CustomTestCase):
         self.assertEqual(rc.get_model().kv_cache_dtype, "fp8_e4m3")
         self.assertEqual(sa.kv_cache_dtype, raw)
 
+    def test_override_coalesced_updates_bag_and_rejects_unknown_atomically(self):
+        sa = self._publish()
+        before = rc.get_memory().hicache_ratio
+        pristine = sa.hicache_ratio
+        rc.get_context().override_coalesced("srcA", hicache_ratio=before + 1.0)
+        self.assertEqual(rc.get_memory().hicache_ratio, before + 1.0)
+        self.assertEqual(sa.hicache_ratio, pristine)
+        log_before = rc.get_context().overrides_log()
+
+        with self.assertRaises(ValueError):
+            rc.get_context().override_coalesced(
+                "srcA", hicache_ratio=before + 5.0, not_a_real_field=1
+            )
+        self.assertEqual(rc.get_memory().hicache_ratio, before + 1.0)
+        self.assertEqual(rc.get_context().overrides_log(), log_before)
+
+    def test_override_coalesced_consecutive_stays_bounded(self):
+        self._publish()
+        for value in (16, 32, 64, 128):
+            rc.get_context().override_coalesced("srcA", page_size=value)
+        self.assertEqual(rc.get_context().overrides_log(), [("srcA", {"page_size": 128})])
+        self.assertEqual(rc.get_schedule().page_size, 128)
+        self.assertEqual(rc.get_context().resolved_server_args_dict()["page_size"], 128)
+
+    def test_override_coalesced_interleaved_preserves_newest_wins(self):
+        self._publish()
+        rc.get_context().override_coalesced("srcA", page_size=16)
+        rc.get_context().override("srcB", page_size=32)
+        rc.get_context().override_coalesced("srcA", page_size=64)
+
+        log = rc.get_context().overrides_log()
+        self.assertEqual(len(log), 2)
+        self.assertEqual(log[0], ("srcB", {"page_size": 32}))
+        self.assertEqual(log[1], ("srcA", {"page_size": 64}))
+        self.assertEqual(rc.get_context().resolved_server_args_dict()["page_size"], 64)
+
     def test_bare_server_args_write_raises_after_resolution(self):
         # server_args is read-only after resolution: resolved config changes go
         # to the bags, a per-runner config to a derived variant.
