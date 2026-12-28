@@ -127,7 +127,7 @@ once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook
 
 | Code | Mirrors | Hook |
 |---|---|---|
-| `thinking.rs` | `parser/template_detection.py` | Reads the Jinja template's thinking toggle and its default; `resolve_thinking` writes that default into the kwargs before rendering. |
+| `thinking.rs`, `thinking/default_filters.rs` | `parser/template_detection.py` | Reads the Jinja template's thinking toggle and its default (including AST-based guarded default-assignment inspection); `resolve_thinking` writes that default into the kwargs before rendering. |
 | `legacy/` | `parser/conversation.py` | Replaces Dynamo: a native port of `Conversation.get_prompt()`, the built-in templates, and model-path inference. |
 | `models/beam.rs` | `entrypoints/openai/serving_chat.py`, `parser/beam.py`, `parser/response_template.py`, `parser/template_detection.py` (`_is_beam`), `function_call/beam_detector.py` | Picked by the template (`<|channel|>` + `<rfl:parameter`). Validates `tool_choice`, `reasoning_effort`, and `chat_template_kwargs`, preserves Beam-1.0 messages (including `root` and `latest_reminder` roles, name-only tool results, and parsed tool arguments), and renders with Dynamo's Jinja formatter. Media, `-0` in tool arguments or schemas, tool arguments nested beyond serde_json's recursion limit, and `bos_token`/`eos_token`/`unk_token` kwargs are left to the engine. |
 | `models/deepseek_v4.rs` | `entrypoints/openai/serving_deepseek_recipe.py`, `parser/deepseek_recipe_renderer.py` | Replaces the OAI formatter. It applies SGLang's request semantics (thinking, request and default effort, the env effort, V4.1 numeric budgets, the final assistant turn, `task`, the handler's tool dumps) around deepseek-recipe's Chat Completions conversion and V4 / V4.1 encodings. Media is left to the engine. |
@@ -305,6 +305,8 @@ ChatResponseProcessor::new(tool_parser, reasoning_parser, tools, tool_choice, us
     .process_stream(Stream<DecodedChatEvent>) -> Stream<ChatEvent>
 split_reasoning(reasoning_parser, &options, text, token_ids) -> (reasoning, normal)
 ReasoningStreamSplitter::new(reasoning_parser, options).split(text, token_ids)
+prompt_starts_in_reasoning(reasoning_parser, prompt) -> bool  // Dynamo-backed parsers (gemma4, qwen4, deepseek-v4, deepseek-v41, minimax-m3)
+GEMMA4_REASONING_START: &str
 tool_constraint(tool_parser, &dynamo_tool_choice(&tool_choice), &tools, parallel_tool_calls)
     -> Result<Option<ToolConstraint>, ProcessorError>
 tool_call_stream(tool_parser, tool_choice, tools, uses_tool_call_structural_tag, Stream<chunk>) -> Stream<chunk>
@@ -339,6 +341,11 @@ SGLang additions:
 - **Parser names** from SGLang are mapped onto Dynamo's before construction,
   mirroring `parser/reasoning_parser.py` and
   `function_call/function_call_parser.py`.
+- **`prompt_starts_in_reasoning`** inspects the rendered prompt for
+  Dynamo-backed parsers whose opening marker can already appear in the prompt
+  (`gemma4`, `qwen4`, `deepseek-v4`, `deepseek-v41`, `minimax-m3`); native
+  `think/models/` parsers decide initial reasoning state from template kwargs
+  via `ChatModel::request_thinking`.
 - **Special tokens after a tool call** (qwen25 and glm47 terminators) are
   dropped.
 - **`parallel_tool_calls=false`** keeps only the first call.
