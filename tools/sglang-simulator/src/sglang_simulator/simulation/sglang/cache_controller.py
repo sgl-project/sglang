@@ -188,18 +188,23 @@ class C_HiCacheController(BaseHook):
         def handle_prefetch_operation(self):
             if not self.enable_storage:
                 return
+            if not _has_inflight_prefetch(self):
+                self.sim_last_prefetch_wall_ts = None
+                return
 
             disk_read_bw = (
                 C_HiCacheController.DISK_READ_BANDWIDTH_BYTES
                 if C_HiCacheController.DISK_READ_BANDWIDTH_BYTES is not None
                 else ConfigManager.get_platform_config().disk_read_bandwidth
             )
+            if disk_read_bw is None or disk_read_bw <= 0:
+                raise ValueError(
+                    "platform.disk_read_bandwidth_gb must be set to a positive number "
+                    "when HiCache L3 storage is enabled"
+                )
 
             blocking_mode = Envs.simulation_mode() == "BLOCKING"
             if blocking_mode:
-                if not _has_inflight_prefetch(self):
-                    self.sim_last_prefetch_wall_ts = None
-                    return
                 now_wall = time.monotonic()
                 prev_wall = self.sim_last_prefetch_wall_ts
                 remain_dur = (

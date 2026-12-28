@@ -602,3 +602,14 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     ctrl.handle_prefetch_operation()
     assert blk_op.completed_tokens == 32 and blk_op._terminated_flag is True
     assert ctrl.sim_last_prefetch_wall_ts is None
+
+    # Missing or non-positive disk_read_bandwidth_gb fails with a clear ValueError.
+    monkeypatch.setattr(C_HiCacheController, "DISK_READ_BANDWIDTH_BYTES", None)
+    monkeypatch.setattr(
+        ConfigManager,
+        "get_platform_config",
+        classmethod(lambda cls: SimpleNamespace(disk_read_bandwidth=None)),
+    )
+    ctrl.prefetch_queue.put(probe_op)
+    with pytest.raises(ValueError, match="disk_read_bandwidth_gb"):
+        ctrl.handle_prefetch_operation()
