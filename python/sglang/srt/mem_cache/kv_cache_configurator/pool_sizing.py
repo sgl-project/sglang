@@ -144,7 +144,7 @@ def _dspark_hybrid_draft_cell_sizes(
     (cell_size, 0) when the draft is not a split full/window pool."""
     unsplit = (cell_size, 0)
     if (
-        not _is_hip
+        not sizing_helpers._is_hip
         or not envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.get()
         or not kvc.spec_algorithm.is_dspark()
         or kvc.dflash_draft_loc_space_scale != 1

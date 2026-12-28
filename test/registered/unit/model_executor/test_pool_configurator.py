@@ -1325,11 +1325,12 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
     @contextlib.contextmanager
     def _budget_env(self, *, kv_size, tp=1, knob=True):
         from sglang.srt.environ import envs
-        from sglang.srt.model_executor import pool_configurator as pool
+        from sglang.srt.mem_cache.kv_cache_configurator import pool_sizing as pool
+        from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
 
         with (
             mock_cpu_env(kv_size=kv_size, tp_size=tp),
-            patch.object(pool, "_is_hip", True),
+            patch.object(sizing_helpers, "_is_hip", True),
             envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.override(knob),
             envs.SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV.override(False),
         ):
@@ -1638,7 +1639,8 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
 
     def test_drafts_that_are_not_split_pools_keep_the_whole_cell(self):
         from sglang.srt.environ import envs
-        from sglang.srt.model_executor import pool_configurator as pool
+        from sglang.srt.mem_cache.kv_cache_configurator import pool_sizing as pool
+        from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
 
         cell_size = self.NUM_LAYERS * 8 * (128 + 128) * 2
 
@@ -1653,7 +1655,7 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
                 draft_attn_tp_size=1,
             )
             with (
-                patch.object(pool, "_is_hip", hip),
+                patch.object(sizing_helpers, "_is_hip", hip),
                 envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.override(knob),
             ):
                 return pool._dspark_hybrid_draft_cell_sizes(
