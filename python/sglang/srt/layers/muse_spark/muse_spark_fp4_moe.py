@@ -821,6 +821,12 @@ class MuseSpark1xFp4Experts(nn.Module):
                     partition_resources=self.prims_ts_resources,
                     partition_strategy="tp_n_tp_n",
                 )
+        elif (
+            localized_sm_count := self._localized_moe_kwargs(num_tokens).get(
+                "localized_sm_count"
+            )
+        ) is not None:
+            extra_kwargs = dict(localized_sm_count=localized_sm_count)
         tile_n = routing_tile_n(
             packed_topk_ids,
             hs_fp4,

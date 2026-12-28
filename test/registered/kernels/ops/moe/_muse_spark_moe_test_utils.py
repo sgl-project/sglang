@@ -40,7 +40,9 @@ def make_fp4_experts(*, use_prims_ts: bool, weights: dict[str, torch.Tensor]):
         else MoeRunnerBackend.FLASHINFER_TRTLLM
     )
     quant_config = ModelOptFp4Config(
-        is_checkpoint_nvfp4_serialized=True, group_size=16
+        is_checkpoint_nvfp4_serialized=True,
+        group_size=16,
+        use_per_token_activation=False,
     )
     with (
         get_flags().moe.override(
@@ -60,7 +62,7 @@ def make_fp4_experts(*, use_prims_ts: bool, weights: dict[str, torch.Tensor]):
             params_dtype=torch.bfloat16,
         )
     for name, value in weights.items():
-        getattr(layer, name).data.copy_(value)
+        layer.get_parameter(name).data.copy_(value)
     return layer
 
 
