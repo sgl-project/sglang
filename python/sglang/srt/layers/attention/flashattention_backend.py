@@ -626,9 +626,12 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self, batch_size, page_table, cache_seqlens, cu_seqlens_q
     ):
         """Compute FA3 scheduler metadata for decode.
+
+        ``page_table`` must be the table the kernel reads: FA3 derives its own
+        max_seqlen_k, and with it the metadata layout, from that table's width.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -645,7 +648,7 @@ class FlashAttentionBackend(AttentionBackend):
         return self._get_scheduler_metadata(
             batch_size=batch_size,
             max_seqlen_q=1,
-            max_seqlen_k=max_seq_len_k,
+            max_seqlen_k=page_table.shape[1] * self.page_size,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
             headdim=self.head_dim,
@@ -1044,7 +1047,7 @@ class FlashAttentionBackend(AttentionBackend):
                 if self._sched_meta_buf is not None:
                     sched = self._compute_scheduler_metadata(
                         bs,
-                        max(metadata.max_seq_len_k, 1),
+                        metadata.page_table,
                         metadata.cache_seqlens_int32,
                         metadata.cu_seqlens_q,
                     )
@@ -1474,10 +1477,9 @@ class FlashAttentionBackend(AttentionBackend):
         batch_size = forward_batch.batch_size
         device = seqlens_in_batch.device
         # Eager (non-cuda-graph) path: max_seq_len_k only feeds Python-side
-        # page-table slicing and the scheduler_metadata heuristic -- never the
-        # kernel. Use the CPU mirror when published; otherwise the static
-        # max_kv_len bound (over-wide page table, slightly suboptimal
-        # split heuristic, but no D2H sync).
+        # page-table slicing -- never the kernel. Use the CPU mirror when
+        # published; otherwise the static max_kv_len bound (over-wide page
+        # table, slightly suboptimal split heuristic, but no D2H sync).
         seq_lens_cpu = forward_batch.seq_lens_cpu
         eager_max_k = (
             seq_lens_cpu.max().item()
@@ -1603,14 +1605,6 @@ class FlashAttentionBackend(AttentionBackend):
                     )
                     metadata.pa_swa_page_table = pa_page_table
                     metadata.pa_swa_cache_seqlens = pa_kv_lens
-                # Precompute FA3 scheduler metadata to avoid per-layer
-                # prepare_varlen_num_blocks kernel calls
-                metadata.scheduler_metadata = self._compute_scheduler_metadata(
-                    batch_size,
-                    metadata.max_seq_len_k,
-                    metadata.cache_seqlens_int32,
-                    metadata.cu_seqlens_q,
-                )
             # TODO: we need to test this part for llama 4 eagle case
             self._maybe_init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
@@ -1923,6 +1917,19 @@ class FlashAttentionBackend(AttentionBackend):
             page_table = torch.empty_like(metadata.page_table, dtype=torch.int32)
             self._fill_ring_page_table(forward_batch.req_pool_indices, page_table)
             metadata.page_table = page_table
+
+        if (
+            forward_batch.forward_mode.is_decode_or_idle()
+            and forward_batch.spec_info is None
+        ):
+            # Precompute FA3 scheduler metadata to avoid per-layer
+            # prepare_varlen_num_blocks kernel calls; the page table is final here.
+            metadata.scheduler_metadata = self._compute_scheduler_metadata(
+                batch_size,
+                metadata.page_table,
+                metadata.cache_seqlens_int32,
+                metadata.cu_seqlens_q,
+            )
 
         self.forward_metadata = metadata
 
@@ -3988,9 +3995,8 @@ class FlashAttentionBackend(AttentionBackend):
                             dst_kv_lens=metadata.cache_seqlens_int32,
                         )
                 else:
-                    # Page table uses the static max_num_pages bound (no D2H).
-                    # max_seq_len_k only feeds scheduler_metadata below, so use
-                    # the free CPU mirror for a tight split heuristic when present.
+                    # Page table uses the static max_num_pages bound (no D2H);
+                    # max_seq_len_k is the live bound when the CPU mirror is present.
                     metadata.max_seq_len_k = (
                         seq_lens_cpu.max().item()
                         if seq_lens_cpu is not None
@@ -4018,7 +4024,7 @@ class FlashAttentionBackend(AttentionBackend):
                 ):
                     sched = self._compute_scheduler_metadata(
                         bs,
-                        metadata.max_seq_len_k,
+                        metadata.page_table,
                         metadata.cache_seqlens_int32,
                         metadata.cu_seqlens_q,
                     )

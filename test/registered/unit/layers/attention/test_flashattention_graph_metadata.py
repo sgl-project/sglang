@@ -41,7 +41,7 @@ def _plain_id_spaces():
 class _DraftWidthModelRunner:
     decode_num_tokens_per_req = ModelRunner.decode_num_tokens_per_req
 
-    def __init__(self, *, algorithm, is_draft_worker, sample_from_anchor):
+    def __init__(self, *, algorithm, is_draft_worker, sample_from_anchor, page_size=1):
         self.is_draft_worker = is_draft_worker
         self.spec_algorithm = algorithm
         self.model_config = SimpleNamespace(
@@ -65,7 +65,7 @@ class _DraftWidthModelRunner:
         )
         self.kv_cache_dtype = torch.float16
         self.kv_cache_dtype_str = "auto"
-        self.page_size = 1
+        self.page_size = page_size
         self.sliding_window_size = None
         self.runner_ids = SimpleNamespace(is_translating=False)
         self.attention_chunk_size = None
@@ -92,7 +92,13 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
     """
 
     def _make_backend(
-        self, *, algorithm, is_draft_worker, sample_from_anchor, fa_impl_ver
+        self,
+        *,
+        algorithm,
+        is_draft_worker,
+        sample_from_anchor,
+        fa_impl_ver,
+        page_size=1,
     ):
         spec = SimpleNamespace(
             speculative_algorithm=algorithm.name,
@@ -103,6 +109,7 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
             algorithm=algorithm,
             is_draft_worker=is_draft_worker,
             sample_from_anchor=sample_from_anchor,
+            page_size=page_size,
         )
         parallel = SimpleNamespace(
             attn_cp_size=1,
@@ -232,6 +239,75 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
         self.assertEqual(
             backend.target_verify_metadata[2].max_seq_len_k, backend.max_kv_len
         )
+
+    def test_decode_scheduler_metadata_matches_the_kernel_page_table(self):
+        """FA3 rejects, or misreads, decode metadata planned for any bound other
+        than the width of the page table it is given."""
+
+        def plan(*, max_seqlen_k, **_):
+            # FA3 on SM8x prepends one slot once the bound is long enough to split.
+            split = int(max_seqlen_k > 64)
+            return torch.full((split + 4,), max_seqlen_k, dtype=torch.int32)
+
+        def fill(cache_seqlens, _cu_seqlens_k, _page_table, *args, **_):
+            seq_lens = args[3]
+            cache_seqlens[: seq_lens.numel()].copy_(seq_lens)
+
+        # 48 divides neither the row width nor the live lengths, so the paged
+        # table is wider than both.
+        for page_size in (1, 48):
+            backend = self._make_backend(
+                algorithm=SpeculativeAlgorithm.EAGLE,
+                is_draft_worker=False,
+                sample_from_anchor=False,
+                fa_impl_ver=3,
+                page_size=page_size,
+            )
+            backend._get_scheduler_metadata = plan
+            backend.runner_ids = RunnerIds(
+                req_to_token=backend.req_to_token,
+                token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
+                token_to_kv_pool=SimpleNamespace(id_spaces=_plain_id_spaces),
+                page_size=page_size,
+                device="cpu",
+            )
+            backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
+            for path, seq_lens in (
+                ("capture", [1, 1]),
+                ("replay", [3, 5]),
+                ("eager", [40, 60]),
+            ):
+                seq_lens = torch.tensor(seq_lens, dtype=torch.int64)
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.DECODE,
+                    batch_size=2,
+                    input_ids=torch.zeros(2, dtype=torch.int64),
+                    positions=seq_lens - 1,
+                    req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+                    seq_lens=seq_lens,
+                    seq_lens_cpu=seq_lens,
+                    seq_lens_sum=int(seq_lens.sum()),
+                    out_cache_loc=torch.arange(2, dtype=torch.int64),
+                )
+                with (
+                    self.subTest(path=path, page_size=page_size),
+                    patch.object(
+                        flashattention_module, "normal_decode_set_metadata", fill
+                    ),
+                ):
+                    if path == "eager":
+                        backend.init_forward_metadata(batch)
+                        metadata = backend.forward_metadata
+                    else:
+                        backend.init_forward_metadata_out_graph(
+                            batch, in_capture=path == "capture"
+                        )
+                        metadata = backend.decode_cuda_graph_metadata[2]
+                    kernel_bound = metadata.page_table.shape[1] * page_size
+                    self.assertEqual(
+                        metadata.scheduler_metadata.tolist(),
+                        plan(max_seqlen_k=kernel_bound).tolist(),
+                    )
 
 
 class TestFlashAttentionGraphMetadata(CustomTestCase):
