@@ -218,6 +218,13 @@ def test_legacy_plaintext_key_file_migrates_cleanly(
         assert store.get("legacy_k0") is not None and store.get("legacy_k2") is None
         dst = torch.zeros(4)
         assert store.batch_get(["legacy_k0", "legacy_k2"], [dst, dst]) == [dst, None]
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(store.exists, "legacy_k0").result()
+            store.close()
+            assert pool.submit(store.exists, "legacy_k0").result()
     finally:
         store.close()
 

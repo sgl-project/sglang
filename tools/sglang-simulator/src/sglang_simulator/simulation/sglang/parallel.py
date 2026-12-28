@@ -279,8 +279,8 @@ def model_parallel_layout(
         enable_cp_tp_group_sharing=topology.enable_cp_tp_group_sharing,
         moe_tp_size=tp // ep,
     )
-    dcp = getattr(topology, "dcp_size", 1)
-    if include_dcp and dcp > 1:
+    if include_dcp and topology.dcp_size > 1:
+        dcp = topology.dcp_size
         dcp_rank = tp_rank % dcp
         fields.update(
             dcp_size=dcp,

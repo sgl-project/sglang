@@ -34,8 +34,8 @@ _DEFAULT_KV_POOLS = (None, "__default__", PoolName.KV)
 HiCacheStorageConfig._sim_folded_configs = None
 
 
-class _LocalState(threading.local):
-    conn: Optional[sqlite3.Connection] = None
+def _pool_storage_key(key: str, pool_name: Optional[str] = None) -> str:
+    return key if pool_name in _DEFAULT_KV_POOLS else f"{key}.{pool_name}"
 
 
 def _iter_chunks(items: Sequence[str]) -> Iterator[Sequence[str]]:
@@ -79,7 +79,7 @@ def _resolve_lane_keys(
         if cfg.dcp_size > 1
         else ""
     )
-    base = key if pool_name in _DEFAULT_KV_POOLS else f"{key}.{pool_name}"
+    base = _pool_storage_key(key, pool_name)
     use_tp = (
         force_tp
         or not cfg.is_rank_replicated
@@ -155,14 +155,11 @@ class MockHiCacheStorage(HiCacheStorage):
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
 
-        self._local = _LocalState()
         self._connections_lock = threading.Lock()
-        self._connections: list[sqlite3.Connection] = []
+        self._conns_by_tid: dict[int, sqlite3.Connection] = {}
         self._ensure_db_initialized()
 
-    @staticmethod
-    def _pool_storage_key(key: str, pool_name: Optional[str] = None) -> str:
-        return key if pool_name in _DEFAULT_KV_POOLS else f"{key}.{pool_name}"
+    _pool_storage_key = staticmethod(_pool_storage_key)
 
     def _is_mha_draft_sidecar(self, pool_name: Optional[str]) -> bool:
         if self.backend_name != "mooncake" or pool_name not in (
@@ -193,7 +190,10 @@ class MockHiCacheStorage(HiCacheStorage):
 
     def _open_configured_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
-            self.storage_file_path, timeout=30.0, isolation_level=None
+            self.storage_file_path,
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
         )
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA journal_mode=WAL")
@@ -263,13 +263,18 @@ class MockHiCacheStorage(HiCacheStorage):
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def _conn(self) -> sqlite3.Connection:
-        if self._local.conn is not None:
-            return self._local.conn
+        tid = threading.get_ident()
+        conn = self._conns_by_tid.get(tid)
+        if conn is not None:
+            return conn
         conn = self._open_configured_connection()
         with self._connections_lock:
-            self._connections.append(conn)
-        self._local.conn = conn
-        return conn
+            existing = self._conns_by_tid.get(tid)
+            if existing is not None:
+                conn.close()
+                return existing
+            self._conns_by_tid[tid] = conn
+            return conn
 
     def _existing_raw_keys(self, raw_keys: Iterable[str]) -> set[str]:
         unique = list(dict.fromkeys(raw_keys))
@@ -502,8 +507,7 @@ class MockHiCacheStorage(HiCacheStorage):
 
     def close(self) -> None:
         with self._connections_lock:
-            conns = list(self._connections)
-            self._connections.clear()
-        self._local.conn = None
+            conns = list(self._conns_by_tid.values())
+            self._conns_by_tid.clear()
         for conn in conns:
             conn.close()
