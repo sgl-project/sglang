@@ -29,7 +29,7 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 # The ROCm images set TORCHINDUCTOR_MAX_AUTOTUNE=1. On gfx942 that swaps the mix's down
 # projection for a Triton mm template; the default lowering is 1.35-2.27x faster at
-# 2-16384 rows on MI325X (Qwen3.8-Flash-Next).
+# 2-16384 rows on MI325X (Qwen3.8-Flash-Next) and 1.8 us slower at 1 row.
 _MIX_COMPILE_OPTIONS = (
     {"max_autotune": False, "max_autotune_gemm": False}
     if is_gfx942_supported()

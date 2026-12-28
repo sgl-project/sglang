@@ -173,7 +173,7 @@ def fused_hc_mix_supported(
         return False
     return (
         not _is_npu
-        # 2.7x slower than the torch.compile mix at 1-16 rows on MI325X.
+        # 2.6-3.0x slower than the torch.compile mix (no max-autotune) at 1-16 rows on MI325X.
         and not _is_gfx942
         and hyper_input_normed.is_cuda
         and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
