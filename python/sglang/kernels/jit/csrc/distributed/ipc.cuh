@@ -32,7 +32,9 @@ struct AllocationRange {
 
 /// The driver's `cuMemGetAddressRange`, resolved once through the runtime, so the
 /// module does not link libcuda (the pip CUDA wheels ship no stub to link against).
-inline PFN_cuMemGetAddressRange_v3020 get_address_range_fn() {
+/// decltype preserves the driver ABI and lets sailify map the function name on PPU;
+/// the versioned PFN_ typedef is not translated by sailify.
+inline decltype(&cuMemGetAddressRange) get_address_range_fn() {
   static const auto fn = [] {
     void* sym = nullptr;
     cudaDriverEntryPointQueryResult status;
@@ -42,7 +44,7 @@ inline PFN_cuMemGetAddressRange_v3020 get_address_range_fn() {
     CHECK_CUDA(cudaGetDriverEntryPoint("cuMemGetAddressRange", &sym, cudaEnableDefault, &status));
 #endif
     RuntimeCheck(status == cudaDriverEntryPointSuccess && sym != nullptr, "cuMemGetAddressRange unavailable");
-    return reinterpret_cast<PFN_cuMemGetAddressRange_v3020>(sym);
+    return reinterpret_cast<decltype(&cuMemGetAddressRange)>(sym);
   }();
   return fn;
 }

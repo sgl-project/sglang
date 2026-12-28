@@ -1,7 +1,7 @@
 """Unit tests for the optional DeepStack BCG replay slot.
 
 Covers the allocation contract (registry gating, buffer allocation,
-buffer-to-registry adoption), the model capability opt-in, and the
+buffer-to-registry adoption), replay-width resolution, and the
 per-replay refresh of the slot (``_refresh_deepstack_replay_slot``).
 
 CPU-only; the logic under test is GPU-agnostic.
@@ -21,13 +21,8 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
     _refresh_deepstack_replay_slot,
     _resolve_deepstack_replay_width,
-    _SupportsDeepStackReplay,
 )
 from sglang.srt.model_executor.runner_utils.buffers import PrefillInputBuffers
-from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
-from sglang.srt.models.qwen3 import Qwen3ForCausalLM
-from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -124,17 +119,7 @@ class TestPrefillInputBuffersDeepStackField(CustomTestCase):
         )
 
 
-class TestQwen3VLCapabilityOptIn(CustomTestCase):
-    def test_only_deepstack_capable_models_opt_in(self):
-        for cls, expected in [
-            (Qwen3VLForConditionalGeneration, True),
-            (Qwen3VLMoeForConditionalGeneration, True),
-            (Qwen2_5_VLForConditionalGeneration, False),
-            (Qwen3ForCausalLM, False),
-        ]:
-            with self.subTest(cls=cls.__name__):
-                self.assertEqual(issubclass(cls, _SupportsDeepStackReplay), expected)
-
+class TestDeepStackReplayWidth(CustomTestCase):
     def test_replay_width_requires_eager_tail_and_model_support(self):
         class Model:
             def get_num_deepstack_embeddings(self):
