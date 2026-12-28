@@ -91,6 +91,7 @@ PM starts this at [S3.5](performance-tuning.md#s35-baseline-diagnosis). Keep P a
 - Prediction before change: <control cost and source, expected trace change, phase metric and expected gain or testable direction, guardrails>
 - Candidate ranking: <priority by exposed cost, risk and implementation effort>
 - Comparison: <control and candidate revisions, coupled changes, workload, actual shapes, unprofiled results and gap to prediction>
+- Capture: <per-arm phase, profiler mode and settings, local evidence index, coverage gaps, stop and parse status across recipients>
 - Traces: <SGLang capture command, Ascend analysis tool and report paths, rank, stream, time range, active calls and fallback counts; evidence for any tooling exception>
 - Critical path: <caller and dependency, time saved and added per unit of work excluding overlap>
 - Diagnosis: <hypothesis, single change, predicted vs observed effect, confirmed cause or falsified explanation>

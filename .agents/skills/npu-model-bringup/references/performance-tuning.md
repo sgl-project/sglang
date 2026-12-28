@@ -4,51 +4,93 @@ Before S3.5–S5, including resume, check the verified control with PM. Require 
 
 ## Native profiling
 
-The [service owner](adaptation.md#device-ownership) chooses **one** SGLang entry point per diagnostic window. Both trigger the same server profiler. Check the [deployed version's Ascend guide](#official-sources) for supported modes, stage filters and authentication. Use a private output directory visible to the server. Provide `SGLANG_ADMIN_API_KEY` securely to the server and the authorized profiling client. Never print the key or pass it in command arguments.
+The [service owner](adaptation.md#device-ownership) uses **one** native entry point per window under `direct`. Check the [deployed version](#official-sources), effective server profiler mode, port, locks and space on every target. Provide `SGLANG_ADMIN_API_KEY` securely to the server before launch and to the authorized client. Never print it or include it in argv, logs or evidence.
 
-Replay the matching [AISBench case](measurement.md#aisbench) separately from [formal timing](gates.md#tuning-checks-s3s5). Profile warmed P chunks or sustained D steps after native prefix warmup. Keep enough traffic running to cover the window. Neither entry point generates inference requests.
+For each attempt choose a fresh `$REMOTE_TRIAL/profiles/P` or `$REMOTE_TRIAL/profiles/D` visible to the server. Run the matching [AISBench case](measurement.md#aisbench) separately in a traffic shell. Neither profiler generates requests. Preserve the frozen workload and concurrency. Exclude the entire diagnostic run from [formal timing](gates.md#tuning-checks-s3s5).
+
+- **P:** Finish compilation and service warmup first. Capture representative prefill chunks. For a short burst, start immediately before the target traffic if needed. Replaying frozen prompts can raise cache hits. Compare new and cached tokens with S3.
+- **D:** Keep native prefix warmup. Trigger during sustained decode in the next pass, before the tail. Check reuse and active rows against S3 using counters or repeated `Decode batch` logs. A fixed delay or stage filter alone can catch warmup.
+
+Choose [fixed steps](#fixed-forward-steps-in-the-serving-environment) or [HTTP](#direct-http-control), then [verify the window and cleanup](#verify-and-analyze). For automatic capture, allow enough subsequent batches on every recipient to trigger closure. If traffic may end too soon, use supported manual control or a verified alternative.
 
 ### Fixed forward steps in the serving environment
 
-Use [profile.sh](../assets/profile/profile.sh) when the client shares the server's SGLang environment and output path. The script runs `exec python3 -m sglang.profiler` with `--num-steps 5`. Capture ends automatically after five forward steps. The service keeps running. Do not send `/stop_profile`.
+Use [profile.sh](../assets/profile/profile.sh) for the default profiler when the client shares the server's SGLang environment and output path. Check `python3 -m sglang.profiler --help` and the script's loopback URL. For V2 at this revision use [HTTP](#direct-http-control) to specify one stage.
 
-Check `python3 -m sglang.profiler --help` on that build. Keep the script in the local trial under `scripts/<full-model-name>/profile/` and [stage the verified copy](state-templates.md#artifact-transfer). Run from its model directory in the serving container. Use separate fresh `P` and `D` output paths visible to the server.
+Keep the script under `$LOCAL_TRIAL/scripts/<full-model-name>/profile/` and [stage the verified copy](state-templates.md#artifact-transfer). From the staged model directory in the container, set `PHASE=P` or `PHASE=D` and run at the trigger.
 
 ```bash
-export SGLANG_TORCH_PROFILER_DIR="${REMOTE_TRIAL:?}/profiles/P"
+case ${PHASE:-} in P|D) ;; *) exit 2 ;; esac
+export SGLANG_TORCH_PROFILER_DIR="${REMOTE_TRIAL:?}/profiles/$PHASE"
 bash profile/profile.sh
 ```
 
+The script runs `exec python3 -m sglang.profiler` with `--num-steps 5`. The CLI prints a timestamped directory and a waiting message before POST. Confirm actual start and stop in server logs. The CLI exit alone cannot establish completion. Skip `/stop_profile` and [verify](#verify-and-analyze).
+
 ### Direct HTTP control
 
-Use HTTP to coordinate with existing traffic, set fields the module omits or control a verified service without the matching Python client. Use loopback or an authorized loopback tunnel. The example uses `SGLANG_TORCH_PROFILER_DIR` set **on the server before launch**. To separate windows on an existing service, pass a fresh absolute server-side `output_dir` in each start request. On Ascend, SGLang maps the `GPU` activity to the NPU.
-
-For an event-bounded window, confirm this build supports manual stop. In a separate control terminal, start once when the target phase is active. End the window after the event, even if the diagnostic workload fails. Stop only a capture you started. For a fixed window add `"num_steps": 5` to the start body and **omit the stop request**.
+Use loopback or an authorized loopback tunnel. Prepare the following in a dedicated control shell before traffic. Set `PORT` to the verified local port, `REMOTE_TRIAL` to the absolute trial path **on the server**, `PHASE=P` or `PHASE=D`, `IMPL=default` or `IMPL=v2` from the server's effective `SGLANG_PROFILE_V2` setting, and `MODE=auto` or `MODE=manual`. These client variables only select the request. The explicit `output_dir` overrides the server default `SGLANG_TORCH_PROFILER_DIR`. Ascend maps `GPU` to NPU. Adjust the example step count to available work.
 
 ```bash
 set +x
 set -eo pipefail
-url=http://127.0.0.1:30000
-: "${SGLANG_ADMIN_API_KEY:?}"
-printf 'Authorization: Bearer %s\n' "$SGLANG_ADMIN_API_KEY" |
-    curl -qfsS --noproxy '*' -H @- -H 'Content-Type: application/json' \
-        --data '{"activities":["CPU","GPU"],"record_shapes":true,"with_stack":false}' \
-        "$url/start_profile"
+umask 077
+: "${SGLANG_ADMIN_API_KEY:?}" "${PORT:?}" "${REMOTE_TRIAL:?}"
+: "${IMPL:?}" "${MODE:?}" "${PHASE:?}"
+[[ $REMOTE_TRIAL = /* && $PORT =~ ^[0-9]+$ && $PHASE =~ ^(P|D)$ ]] || exit 2
+url="http://127.0.0.1:$PORT"
+out="$REMOTE_TRIAL/profiles/$PHASE"
+body=$(MSYS2_ARG_CONV_EXCL='*' python3 -I - "$out" "$IMPL" "$MODE" "$PHASE" "${STEPS:-5}" <<'PY'
+import json, sys
+out, impl, mode, phase, steps = sys.argv[1:]
+req = dict(output_dir=out, activities=["CPU", "GPU"],
+           record_shapes=True, with_stack=False, merge_profiles=False)
+if impl == "v2" and mode == "auto":
+    req.update(profile_by_stage=True, profile_stages=[{"P": "prefill", "D": "decode"}[phase]])
+elif impl != "default":
+    raise SystemExit("Check IMPL and MODE. V2 requires auto.")
+if mode == "auto" and steps.isdecimal() and int(steps) > 0:
+    req["num_steps"] = int(steps)
+elif mode != "manual":
+    raise SystemExit("Check MODE and STEPS")
+print(json.dumps(req))
+PY
+)
 ```
 
-**Manual mode only.** End the capture in the same shell after the target interval.
+At the trigger, start once. Check the response and server logs.
 
 ```bash
-: "${SGLANG_ADMIN_API_KEY:?}"
 printf 'Authorization: Bearer %s\n' "$SGLANG_ADMIN_API_KEY" |
-    curl -qfsS --noproxy '*' -H @- -X POST "$url/stop_profile"
+    curl -qfsS --noproxy '*' -H @- -H 'Content-Type: application/json' \
+        --data "$body" "$url/start_profile"
 ```
+
+**Manual only.** End a confirmed capture you started in the same shell at the window boundary, even if traffic failed.
+
+```bash
+if [[ $IMPL == default && $MODE == manual ]]; then
+    printf 'Authorization: Bearer %s\n' "$SGLANG_ADMIN_API_KEY" |
+        curl -qfsS --noproxy '*' -H @- -X POST "$url/stop_profile"
+fi
+```
+
+Automatic capture can close on a later batch. V2 can also stop on a stage change and lacks manual stop at this revision. Count complete forwards in the trace. Always [verify](#verify-and-analyze) before reuse.
 
 ### Verify and analyze
 
-A successful response does not prove export completion. Wait for parsing, check server logs and verify per-rank `*_ascend_pt/ASCEND_PROFILER_OUTPUT/` results for the requested phase and actual NPU events. Check the slow rank and its communication peers. Analyze large exports on the target with compatible official tools such as msprof-analyze. Use MindStudio Insight for `trace_view.json` and inspect available `kernel_details.csv`, `operator_details.csv` and `step_trace_time.csv`. Save conclusions, supporting numbers and the [raw file index](state-templates.md#artifact-transfer) under `$LOCAL_TRIAL/profiles/`. Reparse incomplete exports on a copy only. Use `llm-torch-profiler-analysis` only as a reference after checking format support. Its CUDA examples and accuracy checks do not define this workflow.
+1. **Reconcile capture.** An HTTP 200 or one exported rank cannot confirm global cleanup. Check start, stop and export status for every worker that received the request, including idle replicas. On a lost reply or an uncertain window, [reconcile live jobs](../SKILL.md#progress-and-recovery) before retrying. Keep formal timing on hold until no capture is armed or active, interfering export and analysis have cleared, and service health and reference conditions are restored.
+2. **Find the output.** Follow server logs on each worker host or container. Inspect individual `*_ascend_pt/ASCEND_PROFILER_OUTPUT/trace_view.json` files. Merges may be incomplete. For background parsing check `sglang_analysis.json` for `state=succeeded` and inspect `sglang_analysis.log` on failure. Native parsing needs no such files. Reparse only a copy.
+3. **Validate coverage.** Match PID, device, rank, stream and interval to the launch. Correlate complete target steps with NPU events. Check the slow rank and relevant peers. Compare batch shapes, sequence lengths, reuse and effective work per rank with unprofiled evidence. Exclude warmup, drain and partial steps. Limit claims to supported coverage. Keep gaps open and retry only affected windows in fresh trials.
+4. **Return evidence.** Analyze large exports on the target with compatible official tools such as msprof-analyze. Use MindStudio Insight for `trace_view.json` and inspect available `kernel_details.csv`, `operator_details.csv` and `step_trace_time.csv`. Save the sanitized command, exits, logs, coverage, conclusions, supporting numbers and [raw file index](state-templates.md#artifact-transfer) under `$LOCAL_TRIAL/profiles/`. Use `llm-torch-profiler-analysis` only as a reference after checking format support. Its CUDA examples and accuracy checks do not define this workflow.
+
+For graphs see [Verify served replay](#verify-served-replay). Return to the assigned [baseline diagnosis](#s35-baseline-diagnosis) or [expected gain and repair](#expected-gain-and-repair).
 
 If blocked, record the sanitized command, version, error or missing evidence. Fix authentication, configuration and export issues first. If native capture is unsupported, use the installed Ascend `msprof` workflow for the owned job. Do not inject scheduler hooks or build custom collectors, load generators or database analyzers. If official tools cannot answer a specific question, report the gap and obtain explicit user approval before minimal supplemental instrumentation. Continue independent work.
+
+### Verify served replay
+
+Inspect resolved phase settings in `/server_info`. Follow comparable served forwards through `ModelRunner._forward_raw`. Distinguish deliberate eager execution from fallback. When a graph runner is selected, correlate the actual shape, bucket and host launch with NPU work and graph or segment replay. Check `NPUCudaGraphBackend.replay` where applicable. Breakable graphs may include eager work between segments. Startup capture and eligibility alone cannot prove replay. Report ambiguous paths and the next check. Keep [G3](gates.md#g3-state-graph-speculation) and unprofiled timing separate.
 
 ## Official sources
 
@@ -95,7 +137,7 @@ Apply this to S3.5 fixes and every S4/S5 optimization. Investigate a smaller gai
 | 1. Parallelism | Compare feasible splits on the same devices. Check head/expert divisibility and group mapping. Test prefill CP for long-input work and decode CP for replicated KV/index storage separately. | Check cross-rank causal bounds, global selection, merge precision, communication and draft acceptance. Establish a control at the chosen topology. |
 | 2. Attention and state | Separate prefill, decode and verify. Check which backend runs at actual lengths, batch shapes, page layouts and sparsity. For sparse paths, look for redundant ranking, expanded indices or reusable selection. | Preserve masking, precision and window semantics. Verify actual dispatch and fallback around transitions with [G3](gates.md#g3-state-graph-speculation). |
 | 3. Scheduling | At fixed concurrency vary prefill chunk and admission limits independently. Check the per-rank chunk after partitioning. | Queueing, actual batch sizes, preemption, TTFT and peak memory. Do not use mixed traffic as P/D evidence. |
-| 4. Graphs | Compare eager with decode replay, then prefill if applicable. Choose buckets from actual per-rank batches. Check how indices, page tables and valid lengths refresh between replays. | Record replay vs fallback, alignment, padding and memory. Recheck when topology or speculation changes. |
+| 4. Graphs | Compare eager with decode replay, then prefill if applicable. Choose buckets from actual per-rank batches. Check how indices, page tables and valid lengths refresh between replays. | Record [replay vs fallback](#verify-served-replay), alignment, padding and memory. Recheck when topology or speculation changes. |
 | 5. Speculation | Check draft weights and positions. Inspect draft decode, target verify and draft extension separately. Compare fixed vs compact verification where supported and check safe reuse of shared computations. | Check commit/rollback, actual verified vs padded rows, acceptance length/rate, TPOT and throughput against non-speculative decode at target load. |
 | 6. Multi-stream and overlap | Isolate scheduling, transfers, communication and shared-expert overlap. Test shared-expert fusion separately in S5. Speculation is optional. | Compare overlap off/on. Check stream joins during capture, buffer lifetime, concurrent outputs and replay. |
 | 7. Communication and MoE | Compare collectives and dispatch/combine, including padded buffer capacity. Test EPLB or redundant experts only on measured routing skew. | Same EP topology off/on. Check routing weights, packed storage and graph addresses after migration. Include migration cost and tail latency. |
