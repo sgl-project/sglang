@@ -9,19 +9,12 @@ This package contains diffusion pipelines for generating videos and images.
 
 from typing import cast
 
-from sglang.multimodal_gen.registry import get_model_info
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.lora_pipeline import LoRAPipeline
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    maybe_download_model as maybe_download_model,
-)
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    verify_model_config_and_directory as verify_model_config_and_directory,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -43,25 +36,24 @@ def build_pipeline(
     2. verify the model config and directory
     3. based on the config, determine the pipeline class
     """
+    from sglang.multimodal_gen.registry import get_model_info
+
     model_path = server_args.model_path
 
     # Check if pipeline class is explicitly specified
     if server_args.pipeline_class_name:
         from sglang.multimodal_gen.registry import (
-            _PIPELINE_REGISTRY,
-            _discover_and_register_pipelines,
+            get_declared_pipeline_names,
+            get_pipeline_class,
         )
 
-        _discover_and_register_pipelines()
         logger.info(f"Requested pipeline_class_name: {server_args.pipeline_class_name}")
-        logger.info(
-            f"Available pipelines in registry: {list(_PIPELINE_REGISTRY.keys())}"
-        )
-        pipeline_cls = _PIPELINE_REGISTRY.get(server_args.pipeline_class_name)
+        pipeline_cls = get_pipeline_class(server_args.pipeline_class_name)
         if pipeline_cls is None:
+            # Listing every pipeline imports them all, so only on failure.
             raise ValueError(
                 f"Pipeline class '{server_args.pipeline_class_name}' not found in registry. "
-                f"Available pipelines: {list(_PIPELINE_REGISTRY.keys())}"
+                f"Known pipelines: {get_declared_pipeline_names()}"
             )
         logger.info(
             f"✓ Using explicitly specified pipeline: {server_args.pipeline_class_name} (class: {pipeline_cls.__name__})"
@@ -73,6 +65,7 @@ def build_pipeline(
             model_path,
             backend=server_args.backend,
             model_id=server_args.model_id,
+            revision=server_args.revision,
         )
         pipeline_cls = model_info.pipeline_cls
         logger.info(f"Using pipeline from model_index.json: {pipeline_cls.__name__}")

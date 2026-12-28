@@ -2,17 +2,14 @@
 Run few-shot GSM-8K evaluation.
 
 .. deprecated::
-    This module is deprecated. Use ``sglang.test.run_eval`` with
-    ``eval_name="gsm8k"`` instead, which routes through the unified
-    Chat API evaluation framework with dump_metric support.
+    This module is deprecated. Use ``sgl-eval run gsm8k`` or
+    ``sglang.test.sgl_eval_utils.run_sgl_eval`` instead.
 
 Usage:
 python3 -m sglang.test.few_shot_gsm8k --num-questions 200
 """
 
 import argparse
-import ast
-import re
 import time
 import warnings
 
@@ -20,6 +17,12 @@ import numpy as np
 
 from sglang.lang.api import set_default_backend
 from sglang.lang.backend.runtime_endpoint import RuntimeEndpoint
+from sglang.test.gsm8k_utils import (
+    INVALID,
+    get_answer_value,
+    get_few_shot_examples,
+    get_one_example,
+)
 from sglang.utils import (
     download_and_cache_file,
     dump_state_text,
@@ -27,38 +30,11 @@ from sglang.utils import (
     read_jsonl,
 )
 
-INVALID = -9999999
-
-
-def get_one_example(lines, i, include_answer):
-    ret = "Question: " + lines[i]["question"] + "\nAnswer:"
-    if include_answer:
-        ret += " " + lines[i]["answer"]
-    return ret
-
-
-def get_few_shot_examples(lines, k):
-    ret = ""
-    for i in range(k):
-        ret += get_one_example(lines, i, True) + "\n\n"
-    return ret
-
-
-def get_answer_value(answer_str):
-    answer_str = answer_str.replace(",", "")
-    numbers = re.findall(r"\d+", answer_str)
-    if len(numbers) < 1:
-        return INVALID
-    try:
-        return ast.literal_eval(numbers[-1])
-    except SyntaxError:
-        return INVALID
-
 
 def run_eval(args):
     warnings.warn(
         "sglang.test.few_shot_gsm8k is deprecated. "
-        "Use sglang.test.run_eval with eval_name='gsm8k' instead.",
+        "Use `sgl-eval run gsm8k` or sglang.test.sgl_eval_utils.run_sgl_eval instead.",
         DeprecationWarning,
         stacklevel=2,
     )
@@ -118,9 +94,25 @@ def run_eval(args):
     )
     latency = time.perf_counter() - tic
 
+    # Request errors are fatal unless the caller opts into a bounded tolerance;
+    # tolerated failures are scored as invalid.
+    max_request_errors = getattr(args, "max_request_errors", 0)
+    errors = [s.error() for s in states if s.error() is not None]
+    num_errors = len(errors)
+    if num_errors > max_request_errors:
+        raise RuntimeError(
+            f"{num_errors}/{len(states)} requests failed "
+            f"(max_request_errors={max_request_errors}): {errors[0]}"
+        ) from errors[0]
+    if num_errors:
+        warnings.warn(f"{num_errors}/{len(states)} requests failed; scored as invalid")
+
     preds = []
-    for i in range(len(states)):
-        preds.append(get_answer_value(states[i]["answer"]))
+    for s in states:
+        if s.error() is not None:
+            preds.append(INVALID)
+        else:
+            preds.append(get_answer_value(s["answer"]))
 
     # print(f"{preds=}")
     # print(f"{labels=}")
@@ -131,7 +123,9 @@ def run_eval(args):
 
     # Compute speed
     num_output_tokens = sum(
-        s.get_meta_info("answer")["completion_tokens"] for s in states
+        s.get_meta_info("answer")["completion_tokens"]
+        for s in states
+        if s.error() is None
     )
     output_throughput = num_output_tokens / latency
 
@@ -140,6 +134,17 @@ def run_eval(args):
     print(f"Invalid: {invalid:.3f}")
     print(f"Latency: {latency:.3f} s")
     print(f"Output throughput: {output_throughput:.3f} token/s")
+    from sglang.test.test_utils import dump_metric
+
+    metric_labels = {"eval": "few_shot_gsm8k", "num_shots": args.num_shots}
+    dump_metric("gsm8k_accuracy", acc, labels=metric_labels)
+    dump_metric("gsm8k_invalid", invalid, labels=metric_labels)
+    dump_metric("gsm8k_latency", latency, labels={**metric_labels, "unit": "s"})
+    dump_metric(
+        "gsm8k_output_throughput",
+        output_throughput,
+        labels={**metric_labels, "unit": "token/s"},
+    )
 
     # Dump results
     dump_state_text("tmp_output_gsm8k.txt", states)
@@ -147,6 +152,7 @@ def run_eval(args):
     return {
         "accuracy": acc,
         "invalid": invalid,
+        "num_errors": num_errors,
         "latency": latency,
         "output_throughput": output_throughput,
     }

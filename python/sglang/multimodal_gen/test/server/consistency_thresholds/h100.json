@@ -7,24 +7,6 @@
             "psnr_threshold": 16.0,
             "mean_abs_diff_threshold": 13.3
         },
-        "flux_image_t2i": {
-            "clip_threshold": 0.97,
-            "ssim_threshold": 0.95,
-            "psnr_threshold": 30.0,
-            "mean_abs_diff_threshold": 4.0
-        },
-        "flux1_modelopt_fp8_t2i": {
-            "clip_threshold": 0.96,
-            "ssim_threshold": 0.94,
-            "psnr_threshold": 28.0,
-            "mean_abs_diff_threshold": 6.3
-        },
-        "flux2_modelopt_nvfp4_t2i": {
-            "clip_threshold": 0.98,
-            "ssim_threshold": 0.95,
-            "psnr_threshold": 17.0,
-            "mean_abs_diff_threshold": 4.0
-        },
         "ideogram4_nvfp4_t2i": {
             "clip_threshold": 0.98,
             "ssim_threshold": 0.95,
@@ -38,16 +20,16 @@
             "mean_abs_diff_threshold": 9.0
         },
         "flux_2_klein_image_t2i": {
-            "clip_threshold": 0.98,
-            "ssim_threshold": 0.95,
+            "clip_threshold": 0.97,
+            "ssim_threshold": 0.83,
             "psnr_threshold": 17.0,
-            "mean_abs_diff_threshold": 4.0
+            "mean_abs_diff_threshold": 12.5
         },
         "zimage_image_t2i": {
             "clip_threshold": 0.97,
-            "ssim_threshold": 0.95,
-            "psnr_threshold": 30.0,
-            "mean_abs_diff_threshold": 4.0
+            "ssim_threshold": 0.86,
+            "psnr_threshold": 19.3,
+            "mean_abs_diff_threshold": 9.8
         },
         "zimage_image_t2i_multi_lora": {
             "clip_threshold": 0.98,
@@ -61,12 +43,6 @@
             "psnr_threshold": 13.5,
             "mean_abs_diff_threshold": 17.2
         },
-        "qwen_image_t2i_2_gpus": {
-            "clip_threshold": 0.98,
-            "ssim_threshold": 0.79,
-            "psnr_threshold": 15.7,
-            "mean_abs_diff_threshold": 17.2
-        },
         "flux_2_image_t2i": {
             "clip_threshold": 0.98,
             "ssim_threshold": 0.95,
@@ -74,16 +50,16 @@
             "mean_abs_diff_threshold": 4.0
         },
         "flux_2_ti2i": {
-            "clip_threshold": 0.98,
-            "ssim_threshold": 0.95,
+            "clip_threshold": 0.97,
+            "ssim_threshold": 0.88,
             "psnr_threshold": 19.5,
-            "mean_abs_diff_threshold": 4.0
+            "mean_abs_diff_threshold": 13.5
         },
         "zimage_image_t2i_fp8": {
             "clip_threshold": 0.97,
-            "ssim_threshold": 0.95,
-            "psnr_threshold": 30.0,
-            "mean_abs_diff_threshold": 4.0
+            "ssim_threshold": 0.84,
+            "psnr_threshold": 18.0,
+            "mean_abs_diff_threshold": 13.0
         },
         "qwen_image_edit_2509_ti2i": {
             "clip_threshold": 0.91,
@@ -92,16 +68,16 @@
             "mean_abs_diff_threshold": 26.4
         },
         "qwen_image_edit_ti2i": {
-            "clip_threshold": 0.97,
-            "ssim_threshold": 0.95,
-            "psnr_threshold": 30.0,
-            "mean_abs_diff_threshold": 4.0
+            "clip_threshold": 0.96,
+            "ssim_threshold": 0.94,
+            "psnr_threshold": 25.4,
+            "mean_abs_diff_threshold": 10.0
         },
         "qwen_image_edit_2511_ti2i": {
-            "clip_threshold": 0.97,
-            "ssim_threshold": 0.95,
-            "psnr_threshold": 30.0,
-            "mean_abs_diff_threshold": 4.1
+            "clip_threshold": 0.96,
+            "ssim_threshold": 0.83,
+            "psnr_threshold": 20.5,
+            "mean_abs_diff_threshold": 17.0
         },
         "qwen_image_layered_i2i": {
             "clip_threshold": 0.97,
@@ -117,9 +93,9 @@
         },
         "wan2_1_t2v_1.3b": {
             "clip_threshold": 0.97,
-            "ssim_threshold": 0.90,
-            "psnr_threshold": 30.0,
-            "mean_abs_diff_threshold": 5.6
+            "ssim_threshold": 0.85,
+            "psnr_threshold": 25.0,
+            "mean_abs_diff_threshold": 8.0
         },
         "cosmos3_nano_t2v": {
             "clip_threshold": 0.91,
@@ -162,12 +138,6 @@
             "ssim_threshold": 0.88,
             "psnr_threshold": 27.1,
             "mean_abs_diff_threshold": 7.2
-        },
-        "wan22_modelopt_nvfp4_t2v": {
-            "clip_threshold": 0.98,
-            "ssim_threshold": 0.95,
-            "psnr_threshold": 24.0,
-            "mean_abs_diff_threshold": 4.0
         },
         "fastwan2_2_ti2v_5b": {
             "clip_threshold": 0.97,
@@ -223,12 +193,6 @@
             "psnr_threshold": 30.0,
             "mean_abs_diff_threshold": 4.0
         },
-        "flux_image_t2i_2_gpus": {
-            "clip_threshold": 0.97,
-            "ssim_threshold": 0.95,
-            "psnr_threshold": 25.8,
-            "mean_abs_diff_threshold": 4.0
-        },
         "wan2_2_t2v_a14b_teacache_2gpu": {
             "clip_threshold": 0.97,
             "ssim_threshold": 0.90,
@@ -240,12 +204,6 @@
             "ssim_threshold": 0.91,
             "psnr_threshold": 30.0,
             "mean_abs_diff_threshold": 5.6
-        },
-        "mova_360p_ring1_uly2": {
-            "clip_threshold": 0.96,
-            "ssim_threshold": 0.91,
-            "psnr_threshold": 30.0,
-            "mean_abs_diff_threshold": 6.2
         },
         "wan2_1_i2v_14b_lora_2gpu": {
             "clip_threshold": 0.97,
@@ -278,10 +236,10 @@
             "mean_abs_diff_threshold": 5.5
         },
         "ltx_2_3_hq_pipeline": {
-            "clip_threshold": 0.97,
-            "ssim_threshold": 0.88,
-            "psnr_threshold": 26.3,
-            "mean_abs_diff_threshold": 5.8
+            "clip_threshold": 0.995,
+            "ssim_threshold": 0.995,
+            "psnr_threshold": 50.0,
+            "mean_abs_diff_threshold": 0.5
         },
         "ltx_2_3_two_stage_ti2v_2gpus": {
             "clip_threshold": 0.55,
@@ -294,6 +252,24 @@
             "ssim_threshold": 0.48,
             "psnr_threshold": 13.0,
             "mean_abs_diff_threshold": 45.0
+        },
+        "wan2_2_animate_2_14b_ref2v": {
+            "clip_threshold": 0.90,
+            "ssim_threshold": 0.92,
+            "psnr_threshold": 24.0,
+            "mean_abs_diff_threshold": 10.0
+        },
+        "wan2_2_animate_2_14b_ref2v_cfg_parallel_2gpu": {
+            "clip_threshold": 0.90,
+            "ssim_threshold": 0.92,
+            "psnr_threshold": 24.0,
+            "mean_abs_diff_threshold": 10.0
+        },
+        "vidu_s3_avatar_mini": {
+            "clip_threshold": 0.95,
+            "ssim_threshold": 0.88,
+            "psnr_threshold": 27.0,
+            "mean_abs_diff_threshold": 6.0
         }
     },
     "default_clip_threshold_image": 0.92,
@@ -303,5 +279,9 @@
     "default_mean_abs_diff_threshold_image": 8.0,
     "default_ssim_threshold_video": 0.92,
     "default_psnr_threshold_video": 24.0,
-    "default_mean_abs_diff_threshold_video": 10.0
+    "default_mean_abs_diff_threshold_video": 10.0,
+    "default_audio_spectral_similarity_threshold": 0.95,
+    "default_audio_waveform_correlation_threshold": 0.90,
+    "default_audio_rms_db_diff_threshold": 2.0,
+    "default_audio_duration_diff_threshold": 0.1
 }

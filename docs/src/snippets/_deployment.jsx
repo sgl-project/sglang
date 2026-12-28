@@ -1,0 +1,4894 @@
+// ENGINE half of the SGLang cookbook deployment-command generator. Reads a
+// per-model `config` prop (no model-specific code here). Full field semantics
+// (resolution rules, key layering) live in the cookbook-add-model skill:
+// .claude/skills/cookbook-add-model/references/authoring-reference.md.
+//
+// Config fields the engine reads:
+//   modelName          display label
+//   supportedHardware  hw ids shown in the catalog (subset of HARDWARE_CATALOG ∪ config.hardware)
+//   hardware           optional — per-model GPUs the shared HARDWARE_CATALOG lacks:
+//                      {id, label, vram, vendor}[] merged into the catalog at render
+//                      (so a model-specific GPU never needs an engine-catalog edit);
+//                      vendor picks the selector group: blackwell | hopper | amd |
+//                      npu | cpu | tpu (cpu and tpu drop GPU passthrough from docker run).
+//                      `multiNodeDockerFlags: string[]` (either source) adds
+//                      `docker run` flags the platform's fabric needs
+//   groupHardware      optional — set false to show one flat hardware row
+//   hardwareGroups     optional — custom hardware rows [{ label, items: hwId[] }]
+//                      overriding the default vendor rows from HARDWARE_CATALOG
+//   variants/quantizations/strategies/nodesOptions  LEGACY 4-dim option lists,
+//                      used when `matchDims` is absent (nodesOptions id is
+//                      `single` or `multi-N` → --nnodes N)
+//   matchDims          optional — replaces the legacy four. {id, title, options}[]
+//                      where each option is {id, label, showWhen?(sel), disabled?,
+//                      disableReason?, soft?, softReason?}. `hw` is always the
+//                      implicit first dim. Cells are then keyed on (hw × <these
+//                      ids>). `disabled` is for combinations that cannot work;
+//                      an option that runs but sits outside the verified matrix
+//                      should declare `soft` instead — it stays selectable and
+//                      announces itself as unverified (tooltip + in-cell note).
+//                      Blocked options flash their disableReason under the row
+//                      when tapped, so the reason also reaches touch readers.
+//                      Set disableReason to false for a silent disabled radio.
+//   overlayDims        optional — rows that do NOT participate in cell lookup; the
+//                      picked option layers onto the matched cell, so an orthogonal
+//                      knob does not multiply the cell count. Same option shape plus
+//                      `flags` / `env` / `hints` (each a literal array or a function
+//                      of the whole selection), and a row-level `default` / `showWhen`.
+//                      `hints` render as `# ...` lines above the command.
+//                      Builder-aware dimensions may additionally declare
+//                      `scope: "base" | "serve" | "request"`, `description`,
+//                      `quality`, `verifiedWhen`, and `learnMore`. Legacy configs
+//                      omit these fields and keep the original renderer.
+//   commandBuilder     optional — opts this config into the responsive diffusion
+//                      builder while reusing this engine's overlay composition and
+//                      command rendering. Shape:
+//                      {defaultSelection, resource: {limits, verifiedRecipes,
+//                      recommendedRecipe?(sel),
+//                      autoTopology(sel), validateTopology(sel)},
+//                      resolveDeployment(sel)}. Recipes may use verifiedWhen(sel)
+//                      to qualify the recommendation badge by checkpoint or mode.
+//                      The resolver returns a cell plus
+//                      `builder` metadata (topologySummary, errors, warnings,
+//                      verification, resolvedSettings). UI-only scope/expand and
+//                      local head-address/rank state never enter the URL hash.
+//   cells              {match, verified?, verificationStatus?, nnodes?, warn?, redirect?,
+//                      env, flags}[] — one per
+//                      (hw × match dims); env/flags are flat literals, only
+//                      {{PLACEHOLDER}} subst applied. `nnodes` supplies the node
+//                      count for configs with no `nodes` dim (default 1). `warn`
+//                      renders as a ⚠️ banner under the cell's command; it may
+//                      embed [label](#anchor) links. `redirect: true` renders the
+//                      banner ALONE — no command, header, or copy buttons — for
+//                      cells that only point somewhere else.
+//                      `verified` is the boolean badge baseline.
+//                      `verificationStatus` overrides it with a third state —
+//                      "verified" | "in-progress" | "unverified" — for a recipe
+//                      whose verification round is open rather than absent. It
+//                      may also be a function of the selection, for a cell whose
+//                      verification depends on an overlay pick (e.g. one
+//                      speculative option still being validated).
+//   resolveRecipe      optional — (cell, selection) => resolved cell. Used for
+//                      PD role/concurrency recipes; shared with the playground.
+//                      For cell.pd, cell.nnodes is the per-worker node count
+//                      (a 1P1D deployment has two nodes, one per worker).
+//                      cell.pd, pdMode, router, commands, hints, dockerImage,
+//                      dockerMounts carry role-specific rendering metadata.
+//   modelNames         HF slug lookup, `hw|variant|quant`, `variant|quant`,
+//                      `hw|quant`, `quant`, `hw`, then `default`
+//   placeholders       {{KEY}} → {target: 'command'|'curl', label, default?, showWhen?(sel)}
+//   curl               cURL template (uses {{MODEL_NAME}} + placeholders), or
+//                      `(selection, cell) => template` when the request payload
+//                      depends on a custom match/overlay dimension
+//   benchmarkCommands  optional — powers the "Reproduce" modal (speed +
+//                      per-eval accuracy templates)
+//   defaultAccuracy    optional — per-variant accuracy merged under cell.accuracy
+//   accuracyLabels     [key, label, unit][] — the eval set shown in the
+//                      benchmark card + "Reproduce". NO engine default:
+//                      required whenever benchmarks carry accuracy data
+//   latencyPercentile  optional, TEMPORARY — "Mean" | "P50" (default "P50"); the
+//                      percentile the TTFT/TPOT values are, shown as "TTFT (<pct>)".
+//                      A benchmarks entry may carry its own latencyPercentile to
+//                      override the page value per cell (entry → config → "P50").
+//                      Legacy "Mean" data is being re-measured to P50; drop once done
+//   specDefaultMaxRunningRequests optional — positive integer overriding the
+//                      generic 48 ceiling in the speculative-decoding
+//                      --max-running-requests hint banner (default 48)
+//   multiNodeHints     optional — {[hwId]: string[]} prepended as `# ...` lines
+//   dockerImages       optional — `docker run` image, keyed by
+//                      `hw|variant|quant` then `variant|quant` then
+//                      `hw|quant|strategy` then `hw|quant` then `hw`;
+//                      falls back to `lmsysorg/sglang-nightly:dev`
+//   dockerHostNetworkWhen optional — `(selection, {flags, env}) => boolean`
+//   dockerMounts       optional — additional `-v` mount specs, as an array or
+//                      `(selection) => array`
+//   dockerRunCommand   optional — command placed after the image and before
+//                      generated server flags; string or
+//                      `(selection) => string`
+//   pythonCommand      optional — command used in Python mode; string or
+//                      `(selection) => string`; defaults to `sglang serve`
+//   runModes           optional — command output tabs to show (`python` and/or
+//                      `docker`), as an array or `(selection) => array`;
+//                      defaults to both, in that order
+//   showPlaygroundLink optional — false hides the "Open the Playground" footer
+//                      for cookbooks that only expose the deployment matrix
+//   ratings            optional — false hides the per-recipe 👍/👎 row (it is
+//                      also off for commandBuilder pages and redirect cells).
+//                      A recipe is keyed by page path + hw, match-dim and applied
+//                      overlay-dim ids (ratingKey), so renaming any of them
+//                      resets that recipe's ratings
+// Recipe broadcast: the panel dispatches a "sglang-deploy-recipe" window event
+// ({tags, command}: the selection as ratingKey tags and the shown command with
+// placeholders unfilled) and leaves the latest on window.__sglangDeployRecipe.
+// The Community notes section (_community.jsx) reads it.
+// Component props besides `config` / `benchmarks`:
+//   agenticLink        optional — heading id of the page's agentic long-context
+//                      section; adds a footer link to it under the Playground link
+//   github             optional — "Submit verified cell" issue-template overrides
+//   playgroundFeatures optional — consumed by _playground.jsx (see its header)
+//
+// Mintlify caveats this file routes around:
+//   - Module-level statements are stripped — everything lives inside the
+//     wrapper function body.
+//   - Capitalized JSX tags get rebound by _provideComponents() — lowercase
+//     HTML tags only; factor into helper functions, not sub-components.
+//   - Import plain-data config from the MDX file, pass through as a prop.
+
+export const Deployment = ({ config, benchmarks, agenticLink }) => {
+  if (!config) {
+    return <div style={{padding: 12, color: "#b91c1c"}}>Deployment: missing <code>config</code> prop</div>;
+  }
+
+  // ==== COMMAND ENGINE ====
+  // docs/scripts/export_commands.mjs runs this block in Node; keep it free of JSX and React.
+
+  // ==== 1. Hardware catalog (shared across cookbooks) ====
+  // VRAM is per-GPU on-chip memory, not per-module.
+  const AMD_RDMA_DOCKER_FLAGS = [
+    "--device /dev/infiniband", "--cap-add IPC_LOCK",
+    "--ulimit memlock=-1", "--ulimit stack=67108864",
+    "--ulimit nofile=1048576:1048576",
+  ];
+  const HARDWARE_CATALOG = {
+    blackwell: [
+      { id: "b300",  label: "B300",  vram: "288GB" },
+      { id: "gb300", label: "GB300", vram: "288GB" },
+      { id: "b200",  label: "B200",  vram: "192GB" },
+      { id: "gb200", label: "GB200", vram: "192GB" },
+      // GB10 Grace Blackwell — 128 GB coherent unified system memory (not discrete VRAM).
+      // Multi-node runs over ConnectX-7 RDMA (pinned memory + IB passthrough).
+      { id: "dgx-spark", label: "DGX Spark", vram: "128GB",
+        multiNodeDockerFlags: [
+          "--ulimit memlock=-1:-1", "--cap-add IPC_LOCK", "--device /dev/infiniband",
+        ] },
+    ],
+    hopper: [
+      { id: "h200",  label: "H200",  vram: "141GB" },
+      { id: "h100",  label: "H100",  vram: "80GB"  },
+      { id: "h20-3e", label: "H20-3e", vram: "141GB" },
+      { id: "h800",  label: "H800",  vram: "80GB"  },
+    ],
+    rubin: [],
+    // ROCm multi-node runs the RDMA NICs straight through: /dev/infiniband
+    // covers rdma_cm plus the per-NIC uverbsN nodes, IPC_LOCK + an unlimited
+    // memlock let the transport pin its registered buffers, and the stack /
+    // nofile raises are for the per-QP file descriptors a full 8-NIC mesh opens.
+    amd: [
+      { id: "mi300x", label: "MI300X", vram: "192GB",
+        multiNodeDockerFlags: [...AMD_RDMA_DOCKER_FLAGS] },
+      { id: "mi325x", label: "MI325X", vram: "256GB",
+        multiNodeDockerFlags: [...AMD_RDMA_DOCKER_FLAGS] },
+      { id: "mi350x", label: "MI350X", vram: "288GB",
+        multiNodeDockerFlags: [...AMD_RDMA_DOCKER_FLAGS] },
+      { id: "mi355x", label: "MI355X", vram: "288GB",
+        multiNodeDockerFlags: [...AMD_RDMA_DOCKER_FLAGS] },
+    ],
+    // Ascend device layout: one /dev/davinciN per core. An A3 Series card is
+    // the exception — 2 dies per card, so an 8-card node exposes 16 devices
+    // and --tp-size is twice the card count. A 950PR/DT Series card is a
+    // single core, so the device count and --tp-size follow the cards. Both
+    // counts feed the docker `--device` list (`npuDevices`).
+    npu: [
+      { id: "a3", label: "A3 Series",        vram: "64GB/die", npuDevices: 16 },
+      { id: "a5", label: "950PR/DT Series",  vram: "128GB / 96GB",    npuDevices: 8  },
+    ],
+  };
+
+  // ==== 2. Style helper (dark-mode-aware) ====
+  const makeStyles = (isDark) => ({
+    container: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "3px" },
+    card: {
+      padding: "8px 12px",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      borderRadius: "4px",
+      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px",
+      background: isDark ? "#242424" : "#fff",
+    },
+    cardColumn: {
+      padding: "8px 12px",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      borderRadius: "4px",
+      display: "flex", flexDirection: "column", gap: "8px",
+      background: isDark ? "#242424" : "#fff",
+    },
+    title: { fontSize: "12px", fontWeight: "600", minWidth: "108px", flexShrink: 0, color: isDark ? "#ededed" : "#171717" },
+    vendorRow: { display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px 10px" },
+    vendorRowSeparated: {
+      display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px 10px",
+      paddingTop: "8px",
+      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+    },
+    selectorRow: { display: "flex", alignItems: "flex-start", gap: "6px 10px", flexWrap: "wrap" },
+    selectorRowSeparated: {
+      display: "flex", alignItems: "flex-start", gap: "6px 10px", flexWrap: "wrap",
+      paddingTop: "8px",
+      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+    },
+    selectorRowLabel: {
+      display: "flex", alignItems: "center",
+      fontSize: "11.5px", fontWeight: 600, lineHeight: "14px",
+      width: "108px", minHeight: "28px", flexShrink: 0,
+      textWrap: "balance",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    fixedChoicePill: {
+      display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "4px 6px",
+      maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
+      padding: "5px 10px", borderRadius: "6px",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      background: isDark ? "#181818" : "#f5f5f5",
+      color: isDark ? "#ededed" : "#171717",
+      fontSize: "12px", fontWeight: 500, lineHeight: "16px",
+    },
+    fixedChoiceDot: {
+      width: "6px", height: "6px", borderRadius: "50%",
+      background: isDark ? "#E85D4D" : "#D45D44",
+      alignSelf: "center", flexShrink: 0,
+    },
+    // Fixed width so every row's chips start at the same x regardless of the
+    // group name ("BLACKWELL" is the widest).
+    vendorLabel: {
+      display: "flex", alignItems: "center",
+      fontSize: "10px", fontWeight: "600", lineHeight: "16px",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      width: "108px", minHeight: "28px", flexShrink: 0,
+      textTransform: "uppercase", letterSpacing: "0.05em",
+    },
+    hwItemsRow: {
+      display: "flex", flexWrap: "wrap", gap: "6px", flex: "1 1 220px", minWidth: 0,
+    },
+    hwChoiceBase: {
+      padding: "5px 10px",
+      maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px", cursor: "pointer",
+      display: "inline-flex", flexDirection: "row", flexWrap: "wrap",
+      alignItems: "center", justifyContent: "flex-start", gap: "2px 6px",
+      fontWeight: "500", fontSize: "12px", lineHeight: "16px",
+      userSelect: "none", textAlign: "left",
+    },
+    multiChipBase: {
+      padding: "5px 10px",
+      maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px", cursor: "pointer",
+      display: "inline-flex", flexDirection: "row", flexWrap: "wrap",
+      alignItems: "center", justifyContent: "flex-start", gap: "2px 5px",
+      fontWeight: "500", fontSize: "12px", lineHeight: "16px",
+      userSelect: "none", textAlign: "left",
+    },
+    inlineTextInput: {
+      width: "100%", maxWidth: "420px", height: "28px",
+      padding: "4px 10px", boxSizing: "border-box",
+      borderRadius: "6px", fontSize: "12.5px", lineHeight: "18px",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      background: isDark ? "#181818" : "#fff",
+      color: isDark ? "#ededed" : "#171717",
+      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+    },
+    rowCaption: {
+      flexBasis: "100%", margin: "2px 0 0",
+      fontSize: "12px", lineHeight: "1.5",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    cardNote: {
+      display: "flex", alignItems: "flex-start", gap: "7px",
+      paddingTop: "8px",
+      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+      fontSize: "12px", lineHeight: "1.5",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    commandFormatLabel: {
+      fontSize: "11px", fontWeight: 600, letterSpacing: "0.02em",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      padding: "2px 2px",
+    },
+    stackedChoiceBase: {
+      padding: "6px 10px",
+      maxWidth: "100%", boxSizing: "border-box",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px", cursor: "pointer",
+      display: "inline-flex", flexDirection: "column",
+      alignItems: "flex-start", justifyContent: "center", gap: "2px",
+      fontWeight: "500", fontSize: "12px", lineHeight: "1.3",
+      userSelect: "none", textAlign: "left",
+    },
+    checked: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
+    disabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
+    hwSubtitle: {
+      fontSize: "10.5px", fontWeight: 400, lineHeight: "1.25",
+      fontVariantNumeric: "tabular-nums",
+      whiteSpace: "normal", overflowWrap: "anywhere", flexShrink: 1, minWidth: 0,
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    commandWrap: {
+      position: "relative", flex: "1 1 240px", minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
+      background: isDark ? "#181818" : "#f5f5f5",
+      borderRadius: "6px",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      overflow: "hidden",
+    },
+    commandHeader: {
+      display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
+      gap: "6px 10px",
+      padding: "6px 10px",
+      borderBottom: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      background: isDark ? "#242424" : "#fafafa",
+    },
+    commandFooter: {
+      display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
+      gap: "6px 12px",
+      padding: "6px 10px",
+      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      background: isDark ? "#242424" : "#fafafa",
+      fontSize: "12px",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    ratingGroup: {
+      display: "inline-grid",
+      gridTemplateColumns: "minmax(50px, 1fr) 1px minmax(50px, 1fr)",
+      alignItems: "center",
+      borderRadius: "9999px",
+      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      background: isDark ? "#181818" : "#fff",
+    },
+    ratingDivider: {
+      width: "1px",
+      height: "14px",
+      alignSelf: "center",
+      background: isDark ? "#3f3f3f" : "#d4d4d4",
+    },
+    ratingButton: (vote, active, busy) => ({
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
+      height: "26px",
+      padding: "0 10px",
+      border: "none",
+      borderRadius: vote === "up" ? "9999px 0 0 9999px" : "0 9999px 9999px 0",
+      ...(active
+        ? {
+            background: vote === "up"
+              ? (isDark ? "#0f2e22" : "#d1fae5")
+              : (isDark ? "#431c10" : "#ffedd5"),
+            color: vote === "up"
+              ? (isDark ? "#6ee7b7" : "#065f46")
+              : (isDark ? "#fdba74" : "#9a3412"),
+          }
+        : {}),
+      fontSize: "12px", fontWeight: active ? 600 : 500,
+      fontVariantNumeric: "tabular-nums",
+      lineHeight: "1",
+      cursor: busy ? "not-allowed" : "pointer",
+      opacity: busy ? 0.6 : 1,
+    }),
+    commandPre: {
+      padding: "12px 16px",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontSize: "12px", lineHeight: "1.5",
+      color: isDark ? "#ededed" : "#262626",
+      whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
+    },
+    // Hanging indent: wrapped rows start at the flag column.
+    commandLine: { display: "block", paddingInlineStart: "2ch", textIndent: "-2ch" },
+    // Amber callout under the command when speculative decoding (MTP, DSpark, ...)
+    // is on but --max-running-requests isn't set (SGLang then caps it at 48).
+    mtpWarn: {
+      display: "flex", alignItems: "flex-start", gap: "8px",
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "8px",
+      fontSize: "12px", lineHeight: "1.65",
+      background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
+      color: isDark ? "#fde68a" : "#92400e",
+      border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
+    },
+    mtpWarnIcon: {
+      display: "inline-flex", flexShrink: 0, marginTop: "2px",
+    },
+    // Takes either a boolean (legacy `cell.verified`) or a status id — see
+    // VERIFY_LABEL / verifyStatusOf in section 3.
+    badge: (status) => ({
+      display: "inline-flex", alignItems: "center", gap: "6px",
+      minHeight: "22px", boxSizing: "border-box",
+      padding: "3px 8px", borderRadius: "10px",
+      background: {
+        verified:      isDark ? "#0f2e22" : "#d1fae5",
+        "in-progress": isDark ? "#1e3a8a" : "#dbeafe",
+        unverified:    isDark ? "#431c10" : "#fef3c7",
+      }[verifyStatusOf(status)],
+      color: {
+        verified:      isDark ? "#6ee7b7" : "#065f46",
+        "in-progress": isDark ? "#bfdbfe" : "#1e40af",
+        unverified:    isDark ? "#fde68a" : "#92400e",
+      }[verifyStatusOf(status)],
+      // The in-progress label is long; keep the pill on one line and let the
+      // header row wrap around it instead of breaking the text mid-badge.
+      fontSize: "11px", fontWeight: 600, lineHeight: "16px", whiteSpace: "nowrap",
+    }),
+    badgeDot: (status) => ({
+      width: "8px", height: "8px", borderRadius: "50%",
+      background: { verified: "#10b981", "in-progress": "#3b82f6", unverified: "#f59e0b" }[
+        verifyStatusOf(status)
+      ],
+    }),
+    iconButton: {
+      padding: "3px 10px",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px",
+      fontSize: "11px", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
+      display: "inline-flex", alignItems: "center", gap: "5px",
+    },
+    copyLabelStack: {
+      display: "inline-grid", alignItems: "center", justifyItems: "center",
+    },
+    copyLabelItem: {
+      gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px",
+    },
+    iconRow: { display: "inline-flex", flexWrap: "wrap", gap: "6px" },
+    runModeWrap: {
+      display: "inline-flex", alignItems: "center",
+      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      borderRadius: "6px",
+      background: isDark ? "#181818" : "#f4f4f5",
+      fontSize: "11px",
+      fontWeight: 600,
+      userSelect: "none",
+    },
+    runModeChip: (active, index = 0, count = 2) => ({
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      height: "20px",
+      padding: "0 10px",
+      boxSizing: "border-box",
+      border: "none",
+      borderRadius: count === 1
+        ? "5px"
+        : index === 0
+          ? "5px 0 0 5px"
+          : index === count - 1
+            ? "0 5px 5px 0"
+            : "0",
+      ...(index < count - 1
+        ? { borderRight: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}` }
+        : {}),
+      cursor: "pointer",
+      lineHeight: "1",
+      fontSize: "11px",
+      fontWeight: 600,
+      ...(active
+        ? {
+            background: isDark ? "#333333" : "#ffffff",
+            color: isDark ? "#f5f5f5" : "#171717",
+            boxShadow: isDark ? "none" : "0 1px 2px rgba(0,0,0,0.06)",
+          }
+        : {}),
+    }),
+    headerLeft: { display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "8px" },
+    modalBackdrop: {
+      position: "fixed", inset: 0,
+      background: "rgba(0,0,0,0.5)",
+      display: "flex", alignItems: "center", justifyContent: "center",
+      zIndex: 9999,
+    },
+    modalBox: {
+      background: isDark ? "#242424" : "#fff",
+      color: isDark ? "#ededed" : "#171717",
+      borderRadius: "8px", padding: "20px",
+      maxWidth: "720px", width: "92%", maxHeight: "min(85dvh, calc(100% - 24px))", overflowY: "auto",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
+    },
+    modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "14px" },
+    modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
+    modalSubtitle: {
+      fontSize: "11px", marginTop: "3px",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      wordBreak: "break-all",
+    },
+    modalCloseBtn: {
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      width: "28px", height: "28px", padding: 0, boxSizing: "border-box", lineHeight: 0,
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "6px", cursor: "pointer", flexShrink: 0,
+    },
+    formGrid: {
+      display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+      gap: "10px 12px",
+    },
+    formField: { display: "flex", flexDirection: "column", justifyContent: "flex-start", gap: "5px" },
+    formLabel: {
+      display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
+      fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
+    },
+    formKeyBadge: {
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontSize: "10.5px", fontWeight: 400,
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    formInput: {
+      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "13px", lineHeight: "normal",
+      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      borderRadius: "6px",
+      background: isDark ? "#181818" : "#fff",
+      color: isDark ? "#ededed" : "#171717",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+    },
+    sectionHeading: {
+      fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
+      letterSpacing: "0.05em",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      margin: "14px 0 8px 0",
+    },
+    modalFooter: {
+      display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
+      gap: "10px", marginTop: "16px", paddingTop: "12px",
+      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+    },
+    modalFooterCode: {
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontSize: "11px", fontWeight: 500,
+      color: isDark ? "#d4d4d4" : "#262626",
+    },
+    modalFooterNote: {
+      fontSize: "11px", lineHeight: "1.4", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
+    },
+    modalActionGrid: {
+      display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
+    },
+    modalActionBtn: {
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "13px", lineHeight: "1", justifyContent: "center",
+    },
+    primaryBtn: {
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", background: "#C54E36", color: "white",
+      border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
+      fontSize: "13px", fontWeight: 500, lineHeight: "1",
+    },
+
+    benchCard: {
+      padding: "8px 12px",
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      borderRadius: "4px",
+      background: isDark ? "#242424" : "#fff",
+      display: "flex", flexDirection: "column", gap: "8px",
+      minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
+    },
+    benchHeader: {
+      display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between",
+      gap: "6px 12px", minWidth: 0,
+    },
+    benchTitle: {
+      fontSize: "13px", fontWeight: 600, lineHeight: "1.2",
+      color: isDark ? "#ededed" : "#171717",
+    },
+    benchVersion: {
+      display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: "5px",
+      fontSize: "11px", lineHeight: "1.2",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere",
+    },
+    benchHeaderRight: {
+      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px 10px",
+      minWidth: 0, maxWidth: "100%",
+    },
+    benchChipRow: {
+      display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap",
+      margin: "2px 0 8px",
+    },
+    benchChip: {
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      height: "24px", padding: "1px 9px 0", boxSizing: "border-box",
+      fontSize: "12px", lineHeight: 1, cursor: "pointer",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+    },
+    benchChipActive: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
+    benchBlock: {
+      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      borderRadius: "6px",
+      padding: "8px 10px",
+      background: isDark ? "#181818" : "#fafafa",
+    },
+    benchBlockTitle: {
+      fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
+      letterSpacing: "0.04em",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      marginBottom: "4px",
+    },
+    benchWorkload: {
+      fontSize: "11px", fontStyle: "italic",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      marginBottom: "6px",
+      lineHeight: "1.3",
+    },
+    benchRow: {
+      display: "flex", justifyContent: "space-between",
+      fontSize: "12px", padding: "2px 0",
+    },
+    benchKey: { color: isDark ? "#a1a1a1" : "#6b6b6b" },
+    benchVal: {
+      color: isDark ? "#ededed" : "#171717",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontWeight: 500,
+    },
+    benchNotes: {
+      fontSize: "11px", fontStyle: "italic",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    benchLegend: {
+      fontSize: "11px", fontStyle: "italic",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      marginTop: "6px",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+    },
+    benchEmpty: {
+      fontSize: "12px", fontStyle: "italic",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+
+    // grid (not <table>) — Mintlify wraps <table> with scroll wrappers.
+    // gridTemplateColumns set inline (depends on measurements.length).
+    // Horizontal-scroll box for a table wider than the card. The class is
+    // what opts it out of the site-wide scrollbar suppression at the top of
+    // custom.css: without it the box scrolls but paints NO scrollbar, so the
+    // off-card columns look like they do not exist.
+    // marginTop lives here rather than on benchTable because overflow makes
+    // this box a BFC — a margin inside it would stop collapsing with the
+    // preceding sibling's margin-bottom and silently add 4px.
+    benchTableScroll: {
+      overflowX: "auto",
+      // Pin the block axis: a lone overflow-x would compute overflow-y to
+      // `auto` and clip anything painting outside the box.
+      overflowY: "hidden",
+      marginTop: "4px",
+    },
+    benchTable: {
+      display: "grid",
+      // columnGap 0 so cells' bottom borders form one continuous line.
+      columnGap: 0,
+      rowGap: "3px",
+      alignItems: "baseline",
+      // Without this the grid box stays at the scroll container's width while
+      // the tracks overflow past it, and the sticky label column — which can
+      // only stick inside its containing block — slides away after that
+      // width. Growing the box to the tracks makes the whole scroll range its
+      // containing block. Inert when the table fits: max-content is then
+      // narrower than the card and `width: auto` still wins.
+      minWidth: "max-content",
+    },
+    benchTableHead: {
+      textAlign: "right",
+      fontWeight: 500, fontSize: "11px",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      whiteSpace: "nowrap",
+    },
+    benchTableCornerHead: {
+      // Pinned with the label column below it; background must match
+      // benchBlock's so scrolled-under values do not show through.
+      position: "sticky",
+      left: 0,
+      background: isDark ? "#181818" : "#fafafa",
+      zIndex: 1,
+      alignSelf: "stretch",
+    },
+    // Header underline — one div spanning all columns (continuous line).
+    benchTableSeparator: {
+      gridColumn: "1 / -1",
+      height: "1px",
+      background: isDark ? "#323232" : "#e5e5e5",
+      marginTop: "-3px", // negate the rowGap so it hugs the header row
+    },
+    benchTableLabel: {
+      textAlign: "left", fontSize: "12px",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      whiteSpace: "nowrap",
+      // The table scrolls horizontally, so this column has to stay put:
+      // scrolled to the right end the rows are otherwise four unlabeled
+      // numbers in four different units. Inert when nothing overflows.
+      position: "sticky",
+      left: 0,
+      background: isDark ? "#181818" : "#fafafa",
+      zIndex: 1,
+    },
+    benchTableValue: {
+      textAlign: "right", fontSize: "12px",
+      color: isDark ? "#ededed" : "#171717",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontWeight: 500,
+      whiteSpace: "nowrap",
+    },
+    benchTableValueMissing: {
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+  });
+
+  // ==== 3. Pure helpers (no React state) ====
+  // Verification badge state. A cell's boolean `verified` is the baseline;
+  // `cell.verificationStatus` overrides it, which is how a recipe whose
+  // verification round is open reports that instead of collapsing into the flat
+  // Verified / Not Verified pair.
+  const VERIFY_LABEL = {
+    verified: "Verified",
+    "in-progress": "Verifying",
+    unverified: "Not Verified",
+  };
+  // Booleans keep their historical meaning; an unrecognized status id falls
+  // back to "unverified" rather than to truthiness (a typo must never read as
+  // a green Verified badge).
+  const verifyStatusOf = (v) =>
+    typeof v === "string"
+      ? (VERIFY_LABEL[v] ? v : "unverified")
+      : (v ? "verified" : "unverified");
+  const cellVerifyStatus = (c, sel) => {
+    if (!c) return "unverified";
+    const v =
+      typeof c.verificationStatus === "function"
+        ? c.verificationStatus(sel)
+        : c.verificationStatus;
+    return verifyStatusOf(v ?? c.verified);
+  };
+
+  // Two kinds of selector row:
+  //   match dims    participate in cell lookup (cell.match[dim] === sel[dim])
+  //   overlay dims  never touch cell lookup; the picked option contributes flags
+  //                 on top of the matched cell (so an orthogonal knob like
+  //                 speculative decoding does not multiply the cell count)
+  // A config that declares neither keeps the legacy fixed 5-dim shape, so model
+  // pages written before this existed render unchanged.
+  const LEGACY_MATCH_DIMS = [
+    { id: "variant",  title: "Model Variant", optionsKey: "variants" },
+    { id: "quant",    title: "Quantization",  optionsKey: "quantizations" },
+    { id: "strategy", title: "Strategy",      optionsKey: "strategies" },
+    { id: "nodes",    title: "Nodes",         optionsKey: "nodesOptions" },
+  ];
+  // `hw` is always the first match dim; it has its own vendor-grouped renderer.
+  const matchDimSpecs = (config.matchDims || LEGACY_MATCH_DIMS).map((d) => ({
+    ...d,
+    options: d.options || config[d.optionsKey] || [],
+  }));
+  const overlayDimSpecs = config.overlayDims || [];
+  const commandBuilder = config.commandBuilder || null;
+  const isDynamic = typeof config.resolveCommand === "function";
+  // DIMENSIONS is ordered by priority — higher-index dims adapt to lower-index
+  // picks, never the reverse. Drives the grey-out/snap logic below.
+  const DIMENSIONS = ["hw", ...matchDimSpecs.map((d) => d.id)];
+
+  // An option is visible when it declares no `showWhen`, or its predicate accepts
+  // the current selection. Hidden options are excluded from snapping and from the
+  // grey-out scan, so a stale pick can never survive a dependent-row switch.
+  // ==== MIRROR in _playground.jsx — keep the two copies identical ====
+  // Snippets cannot import each other, so the overlay-resolution rule is written
+  // twice. A divergence makes the Deploy command and the playground base disagree,
+  // which shows up as phantom +/- lines in the diff and no error anywhere.
+  // Guarded by docs/scripts/check_cookbook_configs.mjs.
+  const optionVisible = (opt, sel) =>
+    typeof opt.showWhen !== "function" || opt.showWhen(sel);
+  const optionDisabled = (opt, sel) =>
+    typeof opt.disabled === "function" ? opt.disabled(sel) : !!opt.disabled;
+  const visibleOptions = (spec, sel) =>
+    (spec.options || []).filter((o) => optionVisible(o, sel));
+  const rowVisible = (spec, sel) =>
+    (typeof spec.showWhen !== "function" || spec.showWhen(sel)) &&
+    visibleOptions(spec, sel).length > 0;
+  const overlayPick = (sel) => {
+    const picked = [];
+    for (const spec of (config.overlayDims || [])) {
+      if (!rowVisible(spec, sel)) continue;
+      const opt = (spec.options || []).find((o) => o.id === sel[spec.id]);
+      if (opt && !optionDisabled(opt, sel)) picked.push(opt);
+    }
+    return picked;
+  };
+  const overlayPart = (sel, key) => {
+    const out = [];
+    for (const opt of overlayPick(sel)) {
+      const add = typeof opt[key] === "function" ? opt[key](sel) : opt[key];
+      if (add) out.push(...add);
+    }
+    return out;
+  };
+  // An overlay option may also REMOVE cell flags, declared as `stripPrefixes`
+  // (a static list, or a function of the selection). L3 uses it to drop the
+  // whole DCP operating point, which the server rejects with an L3 backend.
+  //
+  // Overlay flags append, except a flag whose family the same overlay stripped:
+  // that one is spliced back where the stripped flag was, so a rewritten
+  // parallelism block (DSPARK folding a pipeline flat) stays put instead of
+  // landing past the --host/--port tail with the multi-node trio behind it.
+  const overlayCompose = (cellFlags, sel) => {
+    const strip = overlayPart(sel, "stripPrefixes");
+    const add = overlayPart(sel, "flags");
+    if (!strip.length) return [...(cellFlags || []), ...add];
+    const used = new Set();
+    // Consumed once, so a family the cell carries twice is not emitted twice.
+    const replacementsFor = (tok) => {
+      const out = [];
+      add.forEach((f, i) => {
+        if (used.has(i) || f.split(/[\s=]/)[0] !== tok) return;
+        used.add(i);
+        out.push(f);
+      });
+      return out;
+    };
+    const out = [];
+    for (const f of (cellFlags || [])) {
+      const tok = f.split(/[\s=]/)[0];
+      if (!strip.includes(tok)) out.push(f);
+      else out.push(...replacementsFor(tok));
+    }
+    add.forEach((f, i) => { if (!used.has(i)) out.push(f); });
+    return out;
+  };
+  // ==== end MIRROR ====
+  const resolveDimOptions = (spec, sel) => {
+    if (!spec) return [];
+    const raw = typeof spec.options === "function" ? spec.options(sel) : (spec.options || []);
+    return raw.filter((o) => optionVisible(o, sel));
+  };
+  const dynamicDimVisible = (spec, sel) => {
+    if (typeof spec.showWhen === "function" && !spec.showWhen(sel)) return false;
+    if (spec.kind === "text") return true;
+    return resolveDimOptions(spec, sel).length > 0;
+  };
+  const initialDynamicSelection = () => {
+    const sel = { ...(config.defaultSelection || {}) };
+    if (sel.hw === undefined && (config.supportedHardware || []).length) {
+      sel.hw = config.supportedHardware[0];
+    }
+    for (const spec of matchDimSpecs) {
+      if (sel[spec.id] !== undefined) continue;
+      if (spec.kind === "text") {
+        sel[spec.id] = spec.default ?? "";
+      } else if (spec.kind === "multi") {
+        const opts = resolveDimOptions(spec, sel);
+        sel[spec.id] = opts.filter((o) => o.default || o.required).map((o) => o.id);
+      } else {
+        const opts = resolveDimOptions(spec, sel);
+        const def = opts.find((o) => o.default && !optionDisabled(o, sel))
+          || opts.find((o) => !optionDisabled(o, sel))
+          || opts[0];
+        sel[spec.id] = spec.default ?? (def && def.id) ?? "";
+      }
+    }
+    return typeof config.normalizeSelection === "function"
+      ? config.normalizeSelection(sel, null, null, sel)
+      : sel;
+  };
+  const normalizeDynamicSelection = (prev, dimId = null, nextValue = null) => {
+    let next = dimId ? { ...prev, [dimId]: nextValue } : { ...prev };
+    if ((config.supportedHardware || []).length && !config.supportedHardware.includes(next.hw)) {
+      next.hw = config.defaultSelection?.hw || config.supportedHardware[0];
+    }
+    if (typeof config.normalizeSelection === "function") {
+      next = config.normalizeSelection(next, dimId, nextValue, prev);
+    }
+    const hwMeta = config.hardware || [];
+    if (hwMeta.length) {
+      const hwDisabled = (id) => {
+        const entry = hwMeta.find((h) => h.id === id);
+        return entry ? optionDisabled(entry, next) : false;
+      };
+      if (hwDisabled(next.hw)) {
+        const enabledHw = (config.supportedHardware || []).find((id) => !hwDisabled(id));
+        if (enabledHw) next = { ...next, hw: enabledHw };
+      }
+    }
+    for (const spec of matchDimSpecs) {
+      if (spec.kind === "text") {
+        if (typeof next[spec.id] !== "string") next[spec.id] = String(spec.default ?? "");
+        continue;
+      }
+      const opts = resolveDimOptions(spec, next);
+      if (!opts.length) continue;
+      if (spec.kind === "multi") {
+        const cur = Array.isArray(next[spec.id]) ? next[spec.id] : [];
+        const allowed = new Set(opts.map((o) => o.id));
+        const kept = cur.filter((id) => {
+          if (!allowed.has(id)) return false;
+          const opt = opts.find((o) => o.id === id);
+          return opt && (opt.required || !optionDisabled(opt, next));
+        });
+        for (const opt of opts) {
+          if (opt.required && !kept.includes(opt.id)) kept.unshift(opt.id);
+        }
+        next = { ...next, [spec.id]: kept };
+      } else {
+        const currentOpt = opts.find((o) => o.id === next[spec.id]);
+        if (!currentOpt || optionDisabled(currentOpt, next)) {
+          const fallback = opts.find((o) => o.default && !optionDisabled(o, next))
+            || opts.find((o) => !optionDisabled(o, next));
+          if (fallback) next = { ...next, [spec.id]: fallback.id };
+        }
+      }
+    }
+    return next;
+  };
+  const isCommentOnlyCommand = (text) => {
+    const trimmed = String(text || "").trim();
+    if (!trimmed) return false;
+    return trimmed.split("\n").every((line) => !line.trim() || line.trim().startsWith("#"));
+  };
+  const extractCommandFlags = (text) => {
+    const flags = [];
+    for (const raw of String(text || "").split("\n")) {
+      const line = raw.trim().replace(/\s*\\$/, "").trim();
+      if (!line || line.startsWith("#")) continue;
+      const matches = line.matchAll(/(--[a-z0-9-]+)(?:(?:=|\s+)([^\s\\]+))?/gi);
+      for (const m of matches) {
+        flags.push(m[2] && !m[2].startsWith("--") ? `${m[1]} ${m[2]}` : m[1]);
+      }
+    }
+    return flags;
+  };
+  // Recipe-rating key for a selection: every dim that shapes the command, i.e.
+  // the match dims plus the overlay dims whose pick applies (an overlay such
+  // as speculative decoding changes the command, so its on and off states are
+  // rated apart). Same test as overlayPick: a visible row holding a disabled
+  // pick (every option disabled on this hardware) adds nothing to the command,
+  // so it stays out of the key. These ids are the ratings' storage keys:
+  // renaming hw, a dim, or an option id (or moving the page) starts its
+  // recipes from zero. docs/scripts/export_rating_ids.mjs lists every
+  // reachable key.
+  const ratingKey = (sel) => {
+    if (isDynamic) {
+      const parts = [];
+      if (config.pickerId) parts.push(`picker=${config.pickerId}`);
+      if ((config.supportedHardware || []).length) parts.push(`hw=${sel.hw}`);
+      for (const spec of matchDimSpecs) {
+        if (spec.kind === "text" || !dynamicDimVisible(spec, sel)) continue;
+        const rawVal = typeof spec.getValue === "function" ? spec.getValue(sel) : sel[spec.id];
+        const val = Array.isArray(rawVal) ? [...rawVal].sort().join(",") : String(rawVal ?? "");
+        parts.push(`${spec.id}=${val}`);
+      }
+      return parts.join("&");
+    }
+    const applied = overlayDimSpecs.filter((spec) => {
+      if (!rowVisible(spec, sel)) return false;
+      const opt = (spec.options || []).find((o) => o.id === sel[spec.id]);
+      return !!opt && !optionDisabled(opt, sel);
+    });
+    const prefix = config.pickerId ? [`picker=${config.pickerId}`] : [];
+    return [...prefix, ...DIMENSIONS.map((d) => `${d}=${sel[d]}`), ...applied.map((d) => `${d.id}=${sel[d.id]}`)]
+      .join("&");
+  };
+  // `soft` marks an option that is plausible but outside the verified matrix:
+  // it stays selectable (the status badge reports verification separately),
+  // where `disabled` is reserved for combinations that cannot work at all.
+  const optionSoft = (opt, sel) =>
+    typeof opt.soft === "function" ? opt.soft(sel) : !!opt.soft;
+  const findCell = (cells, sel) => {
+    if (isDynamic) return { dynamic: true, flags: [], env: [] };
+    const cell = cells.find((c) => DIMENSIONS.every((d) => c.match[d] === sel[d]));
+    return cell && typeof config.resolveRecipe === "function"
+      ? config.resolveRecipe(cell, sel) : cell;
+  };
+
+  // Entries may also key on overlay dims (e.g. kvDsaPair): an entry applies
+  // only when every declared key equals the selection, and the most specific
+  // match wins, so plain hw×strategy entries stay the fallback.
+  const findBenchmark = (list, sel) => {
+    const hits = (list || []).filter((b) =>
+      Object.entries(b.match || {}).every(([k, v]) => sel[k] === v));
+    return hits.sort((a, b) => Object.keys(b.match).length - Object.keys(a.match).length)[0] || null;
+  };
+
+  // Accepts a single measurement object or an array; always returns an array.
+  const normalizeSpeed = (speed) => {
+    if (!speed) return [];
+    return Array.isArray(speed) ? speed : [speed];
+  };
+
+  // Variant default accuracy merged UNDER per-cell measured accuracy — but ONLY when
+  // a benchmark entry exists for the cell. A cell with no entry was never measured, so
+  // it shows the empty/"pending" state instead of borrowing the variant's accuracy.
+  const effectiveAccuracy = (entry, sel) =>
+    entry
+      ? {
+          ...((config.defaultAccuracy && config.defaultAccuracy[sel.variant]) || {}),
+          ...(entry.accuracy || {}),
+        }
+      : {};
+
+  // Empty = every speed measurement null-only AND accuracy null-only. `workload`
+  // is metadata, not a measurement — skip it so a workload-only stub stays empty.
+  const benchmarkIsEmpty = (entry, accuracy) => {
+    for (const m of normalizeSpeed(entry && entry.speed)) {
+      if (m && typeof m === "object") {
+        for (const [key, v] of Object.entries(m)) {
+          if (key === "workload") continue;
+          if (v !== null && v !== undefined) return false;
+        }
+      }
+    }
+    if (accuracy && typeof accuracy === "object") {
+      for (const v of Object.values(accuracy)) {
+        if (v !== null && v !== undefined) return false;
+      }
+    }
+    return true;
+  };
+
+  // Grey-out predicate: (dim, value) is enabled iff some cell matches every
+  // HIGHER-priority dim in `sel` AND has dim === value. Lower dims may differ
+  // (snapToValidCell adapts them on click).
+  const isOptionAvailable = (cells, sel, dim, value) => {
+    const idx = DIMENSIONS.indexOf(dim);
+    const higher = DIMENSIONS.slice(0, idx);
+    return cells.some(
+      (c) => c.match[dim] === value && higher.every((d) => c.match[d] === sel[d]),
+    );
+  };
+
+  // Snap to a real cell on click: higher dims stay locked, `dim` := value,
+  // lower dims adopt the best-fit cell (the one preserving the most lower picks).
+  const snapToValidCell = (cells, sel, dim, value) => {
+    const idx = DIMENSIONS.indexOf(dim);
+    const higher = DIMENSIONS.slice(0, idx);
+    const lower = DIMENSIONS.slice(idx + 1);
+    let best = null, bestLowerMatches = -1;
+    for (const c of cells) {
+      if (c.match[dim] !== value) continue;
+      if (!higher.every((d) => c.match[d] === sel[d])) continue;
+      let s = 0;
+      for (const d of lower) if (c.match[d] === sel[d]) s++;
+      if (s > bestLowerMatches) { bestLowerMatches = s; best = c; }
+    }
+    if (!best) return sel; // defensive — shouldn't be reachable
+    const next = { ...sel, [dim]: value };
+    for (const d of lower) next[d] = best.match[d];
+    return next;
+  };
+
+  // Snap a parsed (possibly stale) URL-hash selection to a real cell, walking
+  // dims in priority order and falling back per-dim to the first consistent cell.
+  const validateSelection = (cells, parsed) => {
+    const valid = {};
+    for (const dim of DIMENSIONS) {
+      const want = parsed[dim];
+      const works = cells.some(
+        (c) =>
+          c.match[dim] === want &&
+          DIMENSIONS.slice(0, DIMENSIONS.indexOf(dim)).every((d) => c.match[d] === valid[d]),
+      );
+      if (works) {
+        valid[dim] = want;
+      } else {
+        const fallback = cells.find((c) =>
+          DIMENSIONS.slice(0, DIMENSIONS.indexOf(dim)).every((d) => c.match[d] === valid[d]),
+        );
+        valid[dim] = fallback ? fallback.match[dim] : want;
+      }
+    }
+    // Overlay dims ride along: they never key cells, so snapping must not drop
+    // them (it did — a strict-mode hash round-trip lost the spec default).
+    // Keep the parsed value when it names a real option, else the row default.
+    // A hash can also name an option that showWhen hides (or a rule disables)
+    // for the composed selection; snap those like an interactive reseat would.
+    for (const spec of overlayDimSpecs) {
+      const want = parsed[spec.id];
+      const opts = spec.options || [];
+      const picked = opts.some((o) => o.id === want)
+        ? want
+        : spec.default ?? (opts[0] && opts[0].id) ?? "";
+      const withPick = { ...valid, [spec.id]: picked };
+      const usable = visibleOptions(spec, withPick).filter((o) => !optionDisabled(o, withPick));
+      valid[spec.id] = usable.some((o) => o.id === picked)
+        ? picked
+        : (usable[0] && usable[0].id) ?? picked;
+    }
+    return valid;
+  };
+
+  // Lookup walks most-specific to least so a config that drops the variant/quant
+  // dims can key its HF slug on `hw` alone, or on the single "default" entry.
+  // The `hw|quant` and bare `quant` rungs cover a `matchDims` config that declares
+  // no variant dim at all — there `sel.variant` is undefined, so the two leading
+  // keys can never hit.
+  const resolveModelName = (sel) => {
+    if (!config.modelNames) return "";
+    const keys = [
+      `${sel.hw}|${sel.variant}|${sel.quant}`,
+      `${sel.variant}|${sel.quant}`,
+      `${sel.hw}|${sel.quant}`,
+      sel.quant,
+      sel.hw,
+      "default",
+    ];
+    for (const k of keys) {
+      const hit = config.modelNames[k];
+      if (hit) return hit;
+    }
+    return "";
+  };
+
+  const interpolate = (text, env, modelName) =>
+    text.replace(/{{(\w+)}}/g, (_, key) =>
+      key === "MODEL_NAME" ? modelName : (env[key] ?? `{{${key}}}`));
+
+  // Node count comes from the `nodes` dim when the config has one; without that
+  // dim it is a property of the cell itself (`nnodes`), since the deployment
+  // shape is then fixed by the hardware rather than picked by the reader.
+  const parseNnodes = (id) => {
+    if (Number.isInteger(id)) return id;
+    if (/^\d+$/.test(id || "")) return parseInt(id, 10);
+    if (id === "single") return 1;
+    const m = /^multi-(\d+)$/.exec(id || "");
+    return m ? parseInt(m[1], 10) : 1;
+  };
+  const cellNnodes = (cell, sel) =>
+    cell.pd ? (cell.nnodes || 1)
+      : sel.nodes !== undefined ? parseNnodes(sel.nodes) : (cell.nnodes || 1);
+
+  // Role-specific serving ports for PD deployments — keep in sync with PD_PORTS
+  // in _playground.jsx, which the generated router command targets. Each role
+  // derives 5 ZMQ/dist ports from its --port, so the serve ports are spaced 100
+  // apart to keep those ranges from overlapping on a same-host deployment.
+  const PD_SERVE_PORTS = { prefill: 30000, decode: 30100 };
+
+  // `flags` / `env` / `hints` may each be a function of the whole selection, so an
+  // "Auto" option can resolve against another row (draft tokens per strategy).
+  const overlayEnv = (sel) => overlayPart(sel, "env");
+  const overlayHints = (sel) => overlayPart(sel, "hints");
+
+  // python mode → bare `sglang serve`; docker mode → wrapped in `docker run`.
+  const renderCommand = (cell, sel, envValues, mode = "python") => {
+    if (isDynamic) return String(config.resolveCommand(sel) ?? "");
+    if (!cell) return "# No command available for the current selection.";
+    const modelName = resolveModelName(sel);
+    if (cell.pd && cell.commands) return interpolate(cell.commands[mode] || cell.commands.python, envValues, modelName);
+    const nnodes = cellNnodes(cell, sel);
+    // Xeon's "nodes" selector sizes --tp-size, not a real multi-machine launch.
+    const multinode = nnodes > 1 && sel.hw !== "xeon";
+    const cellEnv = [...(cell.env || []), ...overlayEnv(sel)];
+    const flags = overlayCompose(cell.flags, sel);
+    if (multinode) {
+      // Insert the multi-node trio after the last parallelism flag,
+      // falling back to right after --model-path.
+      const PARALLELISM_ANCHORS = new Set([
+        "--attn-dp-size", "--attention-data-parallel-size",
+        "--dp-size", "--dp", "--tp-size", "--tp",
+        "--sp-degree", "--ulysses-degree", "--ring-degree",
+      ]);
+      let i = flags.reduce(
+        (last, flag, index) => PARALLELISM_ANCHORS.has(flag.split(/[\s=]/)[0]) ? index : last,
+        -1,
+      );
+      if (i === -1) i = flags.findIndex((f) => f.startsWith("--model-path"));
+      flags.splice(i + 1, 0,
+        `--nnodes ${nnodes}`,
+        `--node-rank {{NODE_RANK}}`,
+        `--dist-init-addr {{NODE0_IP}}:20000`);
+    }
+
+    // A resolved recipe owns its role; hidden picks from that overlay must
+    // not alter a legacy cell after switching hardware or model.
+    const pdServePort = PD_SERVE_PORTS[cell.pd ? cell.pdMode
+      : config.resolveRecipe ? null : sel.pdMode];
+    if (pdServePort !== undefined) {
+      for (let j = 0; j < flags.length; j++) {
+        if (flags[j].split(/[\s=]/)[0] === "--port") {
+          flags[j] = `--port ${pdServePort}`;
+        }
+      }
+    }
+
+    let cmd;
+    if (mode === "docker") {
+      // Image keyed by `hw|variant|quant` (most specific), then `variant|quant`,
+      // then `hw|quant|strategy`, `hw|quant`, `hw`; `:dev` if unmapped. The
+      // variant keys cover a checkpoint that needs its own build (e.g. a
+      // new-variant preview image); the strategy key covers a tier that needs
+      // one (e.g. a spec-decoding preview image).
+      const di = config.dockerImages || {};
+      const image = (cell.pd && cell.dockerImage) || di[`${sel.hw}|${sel.variant}|${sel.quant}`]
+        || di[`${sel.variant}|${sel.quant}`]
+        || di[`${sel.hw}|${sel.quant}|${sel.strategy}`]
+        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang-nightly:dev";
+      const dockerRunCommand = typeof config.dockerRunCommand === "function"
+        ? config.dockerRunCommand(sel)
+        : (config.dockerRunCommand || "sglang serve");
+      const portFlag = flags.find((x) => x.split(/[\s=]/)[0] === "--port");
+      const servePort = portFlag ? portFlag.slice("--port".length).trim() : "{{PORT}}";
+      const hostNetwork = multinode || cell.pd || (typeof config.dockerHostNetworkWhen === "function"
+        && config.dockerHostNetworkWhen(sel, { flags, env: cellEnv }));
+      const vendorOf = (hwId) => {
+        for (const [vendor, list] of Object.entries(HARDWARE_CATALOG)) {
+          if (list.some((h) => h.id === hwId)) return vendor;
+        }
+        const extra = (config.hardware || []).find((h) => h.id === hwId);
+        return (extra && extra.vendor) || "nvidia";
+      };
+      // `config.hardware` overrides by id, as in buildHardwareGroups.
+      const catalogEntryOf = (hwId) => {
+        const extra = (config.hardware || []).find((h) => h.id === hwId);
+        if (extra) return extra;
+        for (const list of Object.values(HARDWARE_CATALOG)) {
+          const hit = list.find((h) => h.id === hwId);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const fabricFlagsOf = (hwId) =>
+        (catalogEntryOf(hwId) || {}).multiNodeDockerFlags || [];
+      // NPU cards are reached with --device, one per /dev/davinciN core;
+      // `npuDevices` carries the per-product-line count (16 on an A3 Series
+      // node, 8 on a 950PR/DT Series node), four devices per line as the host
+      // docs show.
+      const davinciLines = (devices) => {
+        const lines = [];
+        for (let i = 0; i < devices; i += 4) {
+          const group = [];
+          for (let k = i; k < Math.min(i + 4, devices); k++) {
+            group.push(`--device=/dev/davinci${k}`);
+          }
+          lines.push("  " + group.join(" "));
+        }
+        return lines;
+      };
+      const gpuAccessLines = vendorOf(sel.hw) === "amd"
+        ? [
+            "docker run",
+            "  --device=/dev/kfd --device=/dev/dri",
+            "  --group-add video",
+            "  --cap-add=SYS_PTRACE --security-opt seccomp=unconfined",
+            "  --shm-size 32g",
+          ]
+        : vendorOf(sel.hw) === "npu"
+        ? [
+            // NPU: --privileged grants the davinci devices; the host CANN
+            // driver/firmware/state must be mounted in.
+            "docker run --privileged --shm-size=16g",
+            ...davinciLines((catalogEntryOf(sel.hw) || {}).npuDevices || 16),
+            "  --device=/dev/davinci_manager",
+            "  --device=/dev/hisi_hdc",
+            "  -v /usr/local/sbin:/usr/local/sbin",
+            "  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver",
+            "  -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware",
+            "  -v /etc/ascend_install.info:/etc/ascend_install.info",
+            "  -v /var/queue_schedule:/var/queue_schedule",
+            "  -v ~/.cache/:/root/.cache/",
+          ]
+        : vendorOf(sel.hw) === "cpu"
+        ? [
+            // CPU-only platform: no GPU device passthrough. --privileged and a
+            // large /dev/shm are what the CPU TP ranks need for their shared
+            // memory transport.
+            "docker run --privileged",
+            "  --shm-size 32g",
+          ]
+        : vendorOf(sel.hw) === "tpu"
+        ? [
+            "docker run --privileged",
+            "  --shm-size 64g",
+          ]
+        : vendorOf(sel.hw) === "intel"
+        ? [
+            // Intel XPU: The GPU is reached through the render-node device plus
+            // the host's video group GID, per docs/docs/hardware-platforms/xpu.mdx.
+            "docker run --privileged",
+            "  --user root",
+            "  --group-add $(getent group video | cut -d: -f3)",
+            "  --device /dev/dri",
+            "  -v /dev/dri/by-path:/dev/dri/by-path",
+            "  -v /dev/shm:/dev/shm",
+            "  --shm-size 32g",
+          ]
+        : [
+            "docker run --gpus all",
+            "  --shm-size 32g",
+          ];
+      const dockerLines = [
+        ...gpuAccessLines,
+        // Multi-node needs host networking so the cross-node rendezvous port
+        // (--dist-init-addr) and NCCL/GLOO traffic are reachable; single-node
+        // just maps the serve port.
+        hostNetwork ? "  --network host" : `  -p ${servePort}:${servePort}`,
+        // A single-node PD role on the host network moves KV over RDMA too.
+        ...((multinode || cell.pd || (hostNetwork && PD_SERVE_PORTS[sel.pdMode] !== undefined))
+          ? fabricFlagsOf(sel.hw).map((f) => "  " + f) : []),
+        // The NPU device block already mounts ~/.cache/.
+        ...(vendorOf(sel.hw) === "npu"
+          ? [] : ["  -v ~/.cache/huggingface:/root/.cache/huggingface"]),
+        ...[
+          ...(typeof config.dockerMounts === "function" ? config.dockerMounts(sel) : config.dockerMounts || []),
+          ...(cell.pd ? cell.dockerMounts || [] : []),
+        ].map((mount) => `  -v ${mount}`),
+        // HF token only for gated checkpoints — configs that declare an HF_TOKEN placeholder.
+        ...(config.placeholders && config.placeholders.HF_TOKEN
+          ? [`  --env "HF_TOKEN={{HF_TOKEN}}"`] : []),
+        ...cellEnv.map((e) => `  --env ${e}`),
+        "  --ipc=host",
+        `  ${image}`,
+        `  ${dockerRunCommand}`,
+        ...flags.map((f) => "    " + f),
+      ];
+      cmd = dockerLines.join(" \\\n");
+    } else {
+      const flagBlock = flags.map((f) => "  " + f).join(" \\\n");
+      const envBlock = cellEnv.length ? cellEnv.join(" \\\n") + " \\\n" : "";
+      const pythonSetupCommand = typeof config.pythonSetupCommand === "function"
+        ? config.pythonSetupCommand(sel)
+        : (config.pythonSetupCommand || "");
+      const pythonCommand = typeof config.pythonCommand === "function"
+        ? config.pythonCommand(sel)
+        : (config.pythonCommand || "sglang serve");
+      const setupBlock = pythonSetupCommand ? `${pythonSetupCommand} &&\n` : "";
+      cmd = `${setupBlock}${envBlock}${pythonCommand} \\\n${flagBlock}`;
+    }
+
+    const hintLines = [
+      ...(cell.pd ? cell.hints || [] : []),
+      ...overlayHints(sel),
+      ...(multinode && config.multiNodeHints && config.multiNodeHints[sel.hw]
+        ? config.multiNodeHints[sel.hw]
+        : []),
+    ];
+    if (hintLines.length) {
+      const hint = hintLines
+        .map((line) => (line.length ? "# " + line : "#")).join("\n");
+      cmd = `${hint}\n${cmd}`;
+    }
+    cmd = interpolate(cmd, envValues, modelName);
+    if (multinode) {
+      const header =
+        `# Multi-node (${nnodes} nodes). Run the same command on every node with:\n` +
+        `#   <node-rank> = 0 on the head node, 1..${nnodes - 1} on the others\n` +
+        `#   <node0-ip>  = IP of the head node (reachable from all others)`;
+      cmd = `${header}\n${cmd}`;
+    }
+    return cmd;
+  };
+  // ==== end COMMAND ENGINE ====
+
+  // Accuracy labels: [field-key, display-label, unit]. Declared per model via
+  // `config.accuracyLabels` — the engine ships NO default eval set. A config
+  // without it renders no accuracy rows (and no Accuracy section in the
+  // "Reproduce" modal). Keys must match the `accuracy` fields in the
+  // benchmarks file + `benchmarkCommands.accuracy`.
+  const ACCURACY_LABELS = config.accuracyLabels || [];
+
+  const renderBenchmarkCard = (entry) => {
+    // [key, label, unit, compute?]. Optional compute(measurement) supplies
+    // derived metrics (preferred over measurement[key] when present).
+    const pct = (entry && entry.latencyPercentile) || config.latencyPercentile || "P50";
+    const SPEED_LABELS = [
+      ["ttft_ms",                `TTFT (${pct})`,      "ms"],
+      ["tpot_ms",                `TPOT (${pct})`,      "ms"],
+      // throughput per gpu = total(input+output)/elapsed/GPU;
+      // stored directly in the benchmarks file (= output tok/s/GPU × (isl+osl)/osl).
+      ["tokens_per_sec_per_gpu", "Throughput per GPU", "tok/s"],
+      ["interactivity",          "Interactivity",   "tokens/s/user",
+        (m) => (m.tpot_ms != null && m.tpot_ms !== 0)
+          ? Math.round((1000 / m.tpot_ms) * 10) / 10
+          : null],
+    ];
+    const WORKLOAD_KEYS = ["dataset", "isl", "osl", "max_concurrency"];
+
+    const fmt = (val, unit) => {
+      if (val === null || val === undefined) return null;
+      return `${val}${unit ? " " + unit : ""}`;
+    };
+
+    // Format a subset of workload keys into a comma-separated phrase.
+    const formatWorkloadParts = (workload, keys) => {
+      if (!workload) return "";
+      const parts = [];
+      if (keys.has("dataset") && workload.dataset) parts.push(workload.dataset);
+      // in/out rendered as one token even if only one of isl/osl is present.
+      if (keys.has("isl") || keys.has("osl")) {
+        if (workload.isl != null || workload.osl != null) {
+          parts.push(`in/out=${workload.isl != null ? workload.isl : "?"}/${workload.osl != null ? workload.osl : "?"}`);
+        }
+      }
+      if (keys.has("max_concurrency") && workload.max_concurrency != null) {
+        parts.push(`max-concurrency=${workload.max_concurrency}`);
+      }
+      return parts.join(", ");
+    };
+
+    // Split workload fields into shared (uniform → context line) vs differing
+    // (→ per-column header). max_concurrency is always per-column.
+    const ALWAYS_PER_COLUMN = new Set(["max_concurrency"]);
+    // isl and osl print as one `in/out=I/O` token, so they have to be
+    // classified together. Classified apart — isl varying, osl uniform — the
+    // shared context line rendered the FIRST measurement's isl as if it held
+    // for every column: the GLM-5.3-Flash FP8 + TRT-LLM cell says
+    // "in/out=1000/1000" above a table that is half 8000/1000.
+    const ATOMIC_WORKLOAD_GROUPS = [["isl", "osl"]];
+    const partitionWorkload = (measurements) => {
+      const shared = new Set();
+      const differing = new Set();
+      for (const k of WORKLOAD_KEYS) {
+        const seen = new Set();
+        let anyPresent = false;
+        for (const m of measurements) {
+          const v = m && m.workload ? m.workload[k] : undefined;
+          if (v != null) anyPresent = true;
+          seen.add(v);
+        }
+        if (!anyPresent) continue;
+        if (ALWAYS_PER_COLUMN.has(k) || seen.size > 1) differing.add(k);
+        else shared.add(k);
+      }
+      for (const group of ATOMIC_WORKLOAD_GROUPS) {
+        if (!group.some((k) => differing.has(k))) continue;
+        for (const k of group) if (shared.delete(k)) differing.add(k);
+      }
+      return { shared, differing };
+    };
+
+    const renderBenchTable = ({ title, sharedText, colHeaders, rows, colCount, legend }) => {
+      if (rows.length === 0) return null;
+      const showColHeaders = colHeaders.length > 0
+        && colHeaders.some((h) => h !== "");
+      return (
+        <div style={s.benchBlock}>
+          <div style={s.benchBlockTitle}>{title}</div>
+          {sharedText && (
+            <div style={s.benchWorkload}>{sharedText}</div>
+          )}
+          {/* tabIndex + role: a scroll box with no focusable child is
+              unreachable without a pointer (WCAG 2.1.1). A lone value column
+              is `max-content` + `1fr` and so can never exceed the card — no
+              scrolling, hence no tab stop. */}
+          <div className="sg-bench-scroll-wrap">
+            <div
+              className="sg-bench-scroll"
+              style={s.benchTableScroll}
+              ref={bindOverflowX(`bench-${title}`)}
+              onScroll={(e) => syncOverflowAttr(e.currentTarget)}
+              {...(colCount > 1 ? {
+                tabIndex: 0,
+                role: "region",
+                "aria-label": sharedText ? `${title}: ${sharedText}` : title,
+              } : {})}
+            >
+              <table className="sg-bench-table">
+                {showColHeaders && (
+                  <thead>
+                    <tr>
+                      <th scope="col" style={s.benchTableCornerHead}><span className="sr-only">Metric</span></th>
+                      {colHeaders.map((h, i) => (
+                        <th key={`hdr-${i}`} scope="col" style={s.benchTableHead}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                )}
+                <tbody>
+                  {rows.map((r) => (
+                    <tr key={`row-${r.label}`}>
+                      <th scope="row" style={s.benchTableLabel}>{r.label}</th>
+                      {r.values.map((v, i) => (
+                        <td
+                          key={`val-${r.label}-${i}`}
+                          style={
+                            v === null
+                              ? { ...s.benchTableValue, ...s.benchTableValueMissing }
+                              : s.benchTableValue
+                          }
+                        >
+                          {v !== null ? v : "-"}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          {legend && (
+            <div style={s.benchLegend}>
+              {(Array.isArray(legend) ? legend : [legend]).map((line, i) => (
+                <div key={`legend-${i}`}>{line}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    // All four metric rows always render (unmeasured cells show "—") so the
+    // table shape is identical across every cell.
+    const buildSpeedTable = (measurements) => {
+      if (measurements.length === 0) return null;
+      const { shared, differing } = partitionWorkload(measurements);
+      const sharedText = formatWorkloadParts(
+        measurements[0] && measurements[0].workload, shared);
+      const colHeaders = measurements.map((m) =>
+        formatWorkloadParts(m && m.workload, differing));
+      const rows = SPEED_LABELS.map((tup) => {
+        const [key, label, unit, compute] = tup;
+        const values = measurements.map((m) => {
+          const raw = compute ? compute(m) : m[key];
+          return fmt(raw, unit);
+        });
+        return { label, values };
+      });
+      return { title: "Speed", sharedText, colHeaders, rows,
+               colCount: measurements.length,
+               legend: [
+                 `Throughput per GPU = (input + output tokens) / elapsed / GPU`,
+                 `Interactivity = 1000 / TPOT (ms) (tokens/s/user)`,
+               ] };
+    };
+
+    // One row per ACCURACY_LABELS entry with a non-null value; single value column.
+    const buildAccuracyTable = (accuracy) => {
+      if (!accuracy) return null;
+      const rows = ACCURACY_LABELS
+        .map(([key, label, unit]) => {
+          const v = fmt(accuracy[key], unit);
+          if (v === null) return null;
+          return { label, values: [v] };
+        })
+        .filter((r) => r !== null);
+      if (rows.length === 0) return null;
+      return { title: "Accuracy", sharedText: null, colHeaders: [],
+               rows, colCount: 1 };
+    };
+
+    const accuracy = effectiveAccuracy(entry, sel);
+    const isEmpty = benchmarkIsEmpty(entry, accuracy);
+    const measurements = !isEmpty ? normalizeSpeed(entry && entry.speed) : [];
+    const accuracyTable = !isEmpty ? buildAccuracyTable(accuracy) : null;
+    const speedTable = !isEmpty ? buildSpeedTable(measurements) : null;
+    const hasBenchCmds = !isEmpty && buildBenchCommands(entry, sel) !== null;
+
+    return (
+      <div style={s.benchCard} className="sg-bench-card">
+        <div style={s.benchHeader} className="sg-bench-head">
+          <div style={s.benchTitle} className="sg-bench-title">Benchmark</div>
+          <div style={s.benchHeaderRight} className="sg-bench-right">
+            {!isEmpty && entry && entry.sglang_version && (
+              <div style={s.benchVersion} className="sg-bench-ver">
+                <span>Measured on SGLang</span>
+                <code>{entry.sglang_version}</code>
+              </div>
+            )}
+            {hasBenchCmds && (
+              <button type="button" className="sg-command-action-btn sg-bench-repro" style={s.iconButton} onClick={(e) => openModal("bench", e.currentTarget)}>
+                {renderUiIcon("bench")}
+                <span>Reproduce</span>
+              </button>
+            )}
+          </div>
+        </div>
+        {isEmpty ? (
+          <div style={s.benchEmpty}>
+            Benchmark data pending for this combination. Submit yours via the Playground Submit button.
+          </div>
+        ) : (
+          <>
+            {accuracyTable && renderBenchTable(accuracyTable)}
+            {speedTable && renderBenchTable(speedTable)}
+            {entry && entry.notes && (
+              <div style={s.benchNotes}>{renderWarn(entry.notes)}</div>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
+  // Build "Reproduce" modal data (raw templates + fill metadata). The {{...}}
+  // interpolation happens in the modal where `env` is in scope. Returns null
+  // when nothing is renderable (caller hides the button).
+  const buildBenchCommands = (entry, sel) => {
+    const bc = config.benchmarkCommands;
+    if (!bc) return null;
+
+    // One entry per eval with a value AND a template. A template is a string,
+    // or a {[variant]: string} object resolved by sel.variant.
+    const acc = effectiveAccuracy(entry, sel);
+    const accuracy = [];
+    if (bc.accuracy) {
+      for (const [key, label] of ACCURACY_LABELS) {
+        if (acc[key] == null) continue;
+        const tmpl = bc.accuracy[key];
+        const resolved = (typeof tmpl === "string")
+          ? tmpl
+          : (tmpl && tmpl[sel.variant]) || null;
+        if (resolved) accuracy.push({ key, label, template: resolved });
+      }
+    }
+
+    let speed = null;
+    if (bc.speed && entry) {
+      const ms = normalizeSpeed(entry.speed)
+        .filter((m) => m && m.workload && m.workload.max_concurrency != null);
+      const concurrencies = [...new Set(ms.map((m) => m.workload.max_concurrency))]
+        .sort((a, b) => a - b);
+      if (concurrencies.length) {
+        speed = {
+          template: bc.speed,
+          concurrencies,
+          workload: ms[0].workload,
+          // {{NUM_PROMPTS}} priority: per-row override → numPromptsByConc[c]
+          // → max(c*2, 200).
+          numPromptsOf: (c) => {
+            const m = ms.find((x) => x.workload.max_concurrency === c);
+            if (m && m.workload.num_prompts != null) return m.workload.num_prompts;
+            const tbl = bc.numPromptsByConc;
+            if (tbl && tbl[c] != null) return tbl[c];
+            return Math.max(c * 2, 200);
+          },
+        };
+      }
+    }
+
+    if (accuracy.length === 0 && !speed) return null;
+    return { accuracy, speed };
+  };
+
+  const buildHardwareGroups = () => {
+    const supported = new Set(config.supportedHardware || []);
+    // Effective catalog = shared common GPUs + the model's own `config.hardware`
+    // (model-specific / desktop / future GPUs the shared catalog doesn't carry).
+    // A model-specific GPU is therefore pure config data — no engine-catalog edit.
+    const catalog = {};
+    for (const [vendor, list] of Object.entries(HARDWARE_CATALOG)) catalog[vendor] = [...list];
+    for (const hw of (config.hardware || [])) {
+      const vendor = hw.vendor || "nvidia";
+      for (const [otherVendor, otherList] of Object.entries(catalog)) {
+        if (otherVendor === vendor) continue;
+        const idx = otherList.findIndex((x) => x.id === hw.id);
+        if (idx >= 0) otherList.splice(idx, 1);
+      }
+      const list = catalog[vendor] || (catalog[vendor] = []);
+      const entry = { id: hw.id, label: hw.label, vram: hw.vram, description: hw.description, disabled: hw.disabled, disableReason: hw.disableReason };
+      const i = list.findIndex((x) => x.id === hw.id);
+      if (i >= 0) list[i] = entry; else list.push(entry); // config overrides by id
+    }
+    if (Array.isArray(config.hardwareGroups) && config.hardwareGroups.length) {
+      const byId = new Map();
+      for (const list of Object.values(catalog)) {
+        for (const hw of list) byId.set(hw.id, hw);
+      }
+      const groups = [];
+      for (const g of config.hardwareGroups) {
+        const items = (g.items || [])
+          .filter((id) => supported.has(id) && byId.has(id))
+          .map((id) => {
+            const hw = byId.get(id);
+            return { id: hw.id, label: hw.label, subtitle: hw.vram, description: hw.description, disabled: hw.disabled, disableReason: hw.disableReason };
+          });
+        if (items.length) groups.push({ label: g.label, items });
+      }
+      return groups;
+    }
+    const groups = [];
+    for (const [vendor, list] of Object.entries(catalog)) {
+      const items = list.filter((hw) => supported.has(hw.id))
+        .map((hw) => ({ id: hw.id, label: hw.label, subtitle: hw.vram, description: hw.description, disabled: hw.disabled, disableReason: hw.disableReason }));
+      if (items.length) groups.push({ label: vendor.toUpperCase(), items });
+    }
+    if (config.groupHardware === false) {
+      return [{ label: null, items: groups.flatMap((group) => group.items) }];
+    }
+    return groups;
+  };
+
+  // Match dims seed from the first cell (authoring convention: put the flagship
+  // verified cell first). Overlay dims seed from their own `default`, or the
+  // first option, since no cell carries them.
+  const initialSelectionFromCells = () => {
+    if (isDynamic) return initialDynamicSelection();
+    const first = (config.cells || [])[0];
+    const sel = Object.fromEntries(
+      DIMENSIONS.map((d) => [d, first ? first.match[d] : ""]),
+    );
+    for (const spec of overlayDimSpecs) {
+      const opts = spec.options || [];
+      sel[spec.id] = spec.default ?? (opts[0] && opts[0].id) ?? "";
+    }
+    if (!commandBuilder) return sel;
+    return {
+      ...sel,
+      hw: commandBuilder.defaultSelection?.hw || config.supportedHardware?.[0] || "",
+      ...(commandBuilder.defaultSelection || {}),
+    };
+  };
+
+  // Builder hashes are semantic rather than cell ids. Keep known dimension
+  // values, clamp bounded resources, and discard stale topology overrides.
+  // UI state (active scope, expanded cards, head IP, node rank) is deliberately
+  // absent from this object, so shared links stay portable and credential-free.
+  const normalizeBuilderSelection = (parsed) => {
+    const out = { ...initialSelectionFromCells(), ...parsed };
+    if (!(config.supportedHardware || []).includes(out.hw)) {
+      out.hw = commandBuilder.defaultSelection?.hw || config.supportedHardware?.[0] || "";
+    }
+    for (const spec of overlayDimSpecs) {
+      if (spec.kind === "number") {
+        const value = Number.parseInt(out[spec.id], 10);
+        out[spec.id] = Math.min(
+          spec.max,
+          Math.max(spec.min, Number.isFinite(value) ? value : Number(spec.default ?? spec.min)),
+        );
+        continue;
+      }
+      const options = spec.options || [];
+      if (!options.some((option) => option.id === out[spec.id])) {
+        out[spec.id] = spec.default ?? options[0]?.id ?? "";
+      }
+    }
+    for (const [key, bounds] of Object.entries(commandBuilder.resource?.limits || {})) {
+      if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(out)) {
+        out[key] = bounds.disabledValue ?? 0;
+        continue;
+      }
+      const fallback = Number(commandBuilder.defaultSelection?.[key] ?? bounds.min ?? 1);
+      const value = Number.parseInt(out[key], 10);
+      const values = typeof bounds.allowedValues === "function"
+        ? bounds.allowedValues(out)
+        : (bounds.allowedValues || []);
+      const bounded = Math.min(bounds.max, Math.max(bounds.min, Number.isFinite(value) ? value : fallback));
+      out[key] = values.length
+        ? values.reduce((closest, candidate) =>
+            Math.abs(candidate - bounded) < Math.abs(closest - bounded) ? candidate : closest,
+          values[0])
+        : bounded;
+    }
+    for (const key of ["tp_size", "ulysses_degree", "ring_degree"]) {
+      const value = Number.parseInt(out[key], 10);
+      out[key] = Number.isFinite(value) && value > 0 ? value : 1;
+    }
+    out.topology_mode = out.topology_mode === "manual" ? "manual" : "auto";
+    return out;
+  };
+
+  const placeholderDefaults = (schema) => {
+    const out = {};
+    for (const [k, v] of Object.entries(schema || {})) out[k] = v.default ?? "";
+    return out;
+  };
+
+  // ==== 4. React state + effects ====
+  const [isDark, setIsDark] = useState(false);
+  useEffect(() => {
+    const check = () => {
+      const html = document.documentElement;
+      setIsDark(
+        html.classList.contains("dark") ||
+          html.getAttribute("data-theme") === "dark" ||
+          html.style.colorScheme === "dark"
+      );
+    };
+    check();
+    const observer = new MutationObserver(check);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme", "style"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  const STORAGE_KEY = "sglang-deploy-env";
+  const [env, setEnv] = useState(() => placeholderDefaults(config.placeholders));
+  // Host, port and token apply to every page. Paths and other fields belong to one page.
+  const SHARED_ENV_KEYS = ["HOST_IP", "PORT", "HF_TOKEN", "CURL_HOST", "CURL_PORT"];
+  const pageEnvKey = () => `${STORAGE_KEY}:${window.location.pathname}`;
+  const loadEnvStore = (key) => {
+    try { return JSON.parse(window.localStorage.getItem(key)) || {}; } catch { return {}; }
+  };
+  const readEnv = () => {
+    const defaults = placeholderDefaults(config.placeholders);
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    const out = { ...defaults };
+    for (const key of Object.keys(defaults)) {
+      const value = (SHARED_ENV_KEYS.includes(key) ? shared : own)[key];
+      if (typeof value === "string" && value.trim()) out[key] = value;
+    }
+    if (!shared.CURL_PORT && defaults.CURL_PORT === defaults.PORT) out.CURL_PORT = out.PORT;
+    return out;
+  };
+  useEffect(() => {
+    const sync = () => setEnv(readEnv());
+    sync();
+    window.addEventListener("sglang-env-change", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("sglang-env-change", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+  const saveEnv = (next) => {
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    for (const key of Object.keys(placeholderDefaults(config.placeholders))) {
+      const value = String(next[key] ?? "").trim();
+      if (value === env[key]) continue;
+      const store = SHARED_ENV_KEYS.includes(key) ? shared : own;
+      if (value) store[key] = value;
+      else delete store[key];
+    }
+    for (const key of Object.keys(shared)) if (!SHARED_ENV_KEYS.includes(key)) delete shared[key];
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(shared));
+      window.localStorage.setItem(pageEnvKey(), JSON.stringify(own));
+    } catch {}
+    window.dispatchEvent(new Event("sglang-env-change"));
+  };
+  const onBackdropPointerDown = (e) => {
+    e.currentTarget.dataset.press = e.target === e.currentTarget ? "1" : "";
+  };
+  const onBackdropClick = (e) => {
+    if (e.currentTarget.dataset.press) closeModal();
+  };
+
+  const [sel, setSel] = useState(() => initialSelectionFromCells());
+  const [selectionHydrated, setSelectionHydrated] = useState(false);
+  const INTERNAL_HASH_STATE_KEY = "__sglangDeployInternalHash";
+  const DEPLOYMENT_COMPONENT_ID = config.pickerId
+    ? `deployment-configurator-${config.pickerId}`
+    : "deployment-configurator";
+  const syncHash = config.syncHash !== false;
+  useEffect(() => {
+    if (!syncHash) {
+      setSelectionHydrated(true);
+      return;
+    }
+    const hydrate = () => {
+      const raw = window.location.hash.replace(/^#/, "");
+      if (!raw) return;
+      const params = new URLSearchParams(raw);
+      const initial = initialSelectionFromCells();
+      const parsed = { ...initial };
+      let touched = false;
+      params.forEach((value, key) => {
+        if (!(key in parsed)) return;
+        const spec = matchDimSpecs.find((d) => d.id === key);
+        if (spec && spec.kind === "text") return;
+        parsed[key] = spec && spec.kind === "multi"
+          ? value.split(",").filter(Boolean)
+          : value;
+        touched = true;
+      });
+      if (!touched) return;
+      // Cell configs snap to a real recipe; builders normalize their semantic
+      // resource state without forcing a custom-but-valid topology to a preset.
+      setSel(
+        commandBuilder
+          ? normalizeBuilderSelection(parsed)
+          : isDynamic
+            ? normalizeDynamicSelection(parsed)
+            : validateSelection(config.cells, parsed),
+      );
+      const historyState = window.history.state;
+      const isInternalHash =
+        historyState &&
+        typeof historyState === "object" &&
+        historyState[INTERNAL_HASH_STATE_KEY] === `#${raw}`;
+      if (isInternalHash) return;
+      // External selection hashes land on the interactive configurator. Hashes
+      // written internally while initializing or changing chips do not scroll.
+      const el = document.getElementById(DEPLOYMENT_COMPONENT_ID);
+      if (el) el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+    };
+    const onSelectionRequest = (e) => {
+      const incoming = e && e.detail;
+      if (!incoming || typeof incoming !== "object") return;
+      e.preventDefault();
+      setSel((prev) => {
+        const merged = { ...prev };
+        for (const [key, val] of Object.entries(incoming)) {
+          if (val !== undefined && key in merged) merged[key] = val;
+        }
+        return commandBuilder
+          ? reseatHiddenPicks(normalizeBuilderSelection(merged))
+          : isDynamic
+            ? normalizeDynamicSelection(merged)
+            : reseatHiddenPicks(validateSelection(config.cells, merged));
+      });
+    };
+    hydrate();
+    setSelectionHydrated(true);
+    window.addEventListener("hashchange", hydrate);
+    window.addEventListener("sglang-deploy-request-selection", onSelectionRequest);
+    return () => {
+      window.removeEventListener("hashchange", hydrate);
+      window.removeEventListener("sglang-deploy-request-selection", onSelectionRequest);
+    };
+  }, []);
+  // history.replaceState does NOT fire hashchange — dispatch a custom event so
+  // the Playground hears chip-click selection changes.
+  useEffect(() => {
+    if (!selectionHydrated || !syncHash) return;
+    const hashParams = new URLSearchParams();
+    for (const [key, val] of Object.entries(sel)) {
+      const spec = matchDimSpecs.find((d) => d.id === key);
+      if (spec && spec.kind === "text") continue;
+      hashParams.set(key, Array.isArray(val) ? val.join(",") : String(val ?? ""));
+    }
+    const target = "#" + hashParams.toString();
+    if (window.location.hash !== target) {
+      const historyState =
+        window.history.state && typeof window.history.state === "object"
+          ? window.history.state
+          : {};
+      window.history.replaceState(
+        { ...historyState, [INTERNAL_HASH_STATE_KEY]: target },
+        "",
+        target
+      );
+    }
+    window.dispatchEvent(new CustomEvent("sglang-deploy-sel", { detail: sel }));
+  }, [sel, selectionHydrated, syncHash]);
+
+  const [modal, setModal] = useState(null); // 'curl' | 'env' | 'bench' | null
+  const modalBoxRef = useRef(null);
+  const modalTriggerRef = useRef(null);
+  const [modalSwap, setModalSwap] = useState(false);
+  // Plays the CSS exit on `el`, then commits the state change that unmounts it.
+  const closeWithExit = (el, ms, commit) => {
+    if (!el || !el.isConnected || scrollBehavior() === "instant") {
+      commit();
+      return;
+    }
+    if (el.dataset.closing) return;
+    el.dataset.closing = "true";
+    // Counts from the first painted frame, so a slow page still shows the exit.
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(commit, ms)));
+  };
+  const closeModal = () => {
+    closeWithExit(modalBoxRef.current, 150, () => setModal((cur) => (cur === modal ? null : cur)));
+  };
+  // The backdrop opens in the browser's top layer, above the header and outside page stacking.
+  const [showInTopLayer] = useState(() => (el) => {
+    if (el && typeof el.showPopover === "function" && !el.matches(":popover-open")) el.showPopover();
+  });
+  const openModal = (next, triggerEl) => {
+    setModalSwap(modal !== null);
+    if (modal === null) {
+      modalTriggerRef.current = triggerEl
+        || (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null);
+    }
+    setModal(next);
+  };
+  useEffect(() => {
+    if (modal === null) {
+      const trigger = modalTriggerRef.current;
+      modalTriggerRef.current = null;
+      if (trigger && typeof trigger.focus === "function" && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (modalBoxRef.current && !modalBoxRef.current.contains(document.activeElement)) {
+      const initialTarget = modalBoxRef.current.querySelector(
+        "input.sg-command-input, .sg-modal-close-btn, button:not(:disabled)"
+      );
+      if (initialTarget) initialTarget.focus();
+    }
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        closeModal();
+        return;
+      }
+      if (e.key === "Tab" && modalBoxRef.current) {
+        const focusables = [...modalBoxRef.current.querySelectorAll(
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
+        )];
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && (document.activeElement === first || !modalBoxRef.current.contains(document.activeElement))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !modalBoxRef.current.contains(document.activeElement))) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    // Lock the root scroller. Locking body turns it into a scroll container and detaches the sticky header.
+    const page = document.documentElement;
+    const prev = page.style.overflow;
+    page.style.overflow = "hidden";
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      page.style.overflow = prev;
+    };
+  }, [modal]);
+
+  const [copied, setCopied] = useState(false);
+  const [curlCopied, setCurlCopied] = useState(false);
+  const [envDraft, setEnvDraft] = useState(env);
+  // "Reproduce" modal: chip-selected concurrency / eval / last-copied block.
+  // null falls back to the first option in the render.
+  const [benchConc, setBenchConc] = useState(null);
+  const [benchAcc, setBenchAcc] = useState(null);
+  const [benchCopied, setBenchCopied] = useState(null);
+  const configuredRunModes = typeof config.runModes === "function"
+    ? config.runModes(sel)
+    : config.runModes;
+  const runModes = configuredRunModes || (isDynamic ? ["python"] : ["python", "docker"]);
+  const [runMode, setRunMode] = useState(runModes[0]); // "python" | "docker"
+  const [builderScope, setBuilderScope] = useState("base");
+  const [builderAdvanced, setBuilderAdvanced] = useState(false);
+  const [openTopologySelect, setOpenTopologySelect] = useState(null);
+  const [topologyActiveIdx, setTopologyActiveIdx] = useState(0);
+  const [topologyAlignEnd, setTopologyAlignEnd] = useState(false);
+  const [topologyPlaceTop, setTopologyPlaceTop] = useState(false);
+  const [topologyMenuMaxH, setTopologyMenuMaxH] = useState(220);
+  const topologyFieldRefs = useRef({});
+  const topologyTriggerRefs = useRef({});
+  const overflowObserversRef = useRef(new Map());
+  const syncOverflowAttr = (el) => {
+    if (!el || !el.parentElement) return;
+    const hasOverflow = el.scrollWidth - el.clientWidth > 2;
+    const hasOverflowY = el.scrollHeight - el.clientHeight > 2;
+    const hbarH = Math.max(0, el.offsetHeight - el.clientHeight);
+    const vbarW = Math.max(0, el.offsetWidth - el.clientWidth);
+    const hasHbar = hbarH > 2;
+    const hasVbar = vbarW > 2;
+    const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+    el.parentElement.dataset.overflowX = hasOverflow ? "true" : "false";
+    el.parentElement.dataset.overflowY = hasOverflowY ? "true" : "false";
+    el.parentElement.dataset.hasHbar = hasHbar ? "true" : "false";
+    el.parentElement.dataset.hasVbar = hasVbar ? "true" : "false";
+    el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
+    el.parentElement.dataset.overflowXStart = el.scrollLeft > 2 ? "true" : "false";
+    el.parentElement.style.setProperty("--sg-hbar-h", `${hbarH}px`);
+    el.parentElement.style.setProperty("--sg-vbar-w", `${vbarW}px`);
+  };
+  const bindOverflowX = (key) => (el) => {
+    const prev = overflowObserversRef.current.get(key);
+    if (prev) {
+      prev.disconnect();
+      overflowObserversRef.current.delete(key);
+    }
+    if (!el) return;
+    syncOverflowAttr(el);
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => syncOverflowAttr(el));
+      ro.observe(el);
+      if (el.firstElementChild) ro.observe(el.firstElementChild);
+      overflowObserversRef.current.set(key, ro);
+    }
+  };
+  useEffect(() => () => {
+    for (const ro of overflowObserversRef.current.values()) ro.disconnect();
+    overflowObserversRef.current.clear();
+  }, []);
+  const copyTimerRef = useRef(null);
+  const curlCopyTimerRef = useRef(null);
+  const benchCopyTimerRef = useRef(null);
+  const [serveExpanded, setServeExpanded] = useState(false);
+  const [requestExpanded, setRequestExpanded] = useState(false);
+  const [builderHeadAddress, setBuilderHeadAddress] = useState("<head-node-ip>");
+  const [builderNodeRank, setBuilderNodeRank] = useState(0);
+  useEffect(() => {
+    if (!builderAdvanced || builderScope !== "base") setOpenTopologySelect(null);
+  }, [builderAdvanced, builderScope]);
+  useEffect(() => {
+    if (!openTopologySelect) return;
+    const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${openTopologySelect}`;
+    const optEl = document.getElementById(`${menuId}-opt-${topologyActiveIdx}`);
+    if (optEl && typeof optEl.scrollIntoView === "function") {
+      optEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [openTopologySelect, topologyActiveIdx]);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (curlCopyTimerRef.current) clearTimeout(curlCopyTimerRef.current);
+      if (benchCopyTimerRef.current) clearTimeout(benchCopyTimerRef.current);
+    };
+  }, []);
+  const closeTopologySelect = () => {
+    const key = openTopologySelect;
+    const menu = document.getElementById(`${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`);
+    closeWithExit(menu, 110, () => setOpenTopologySelect((cur) => (cur === key ? null : cur)));
+  };
+  const syncTopologyMenuLayout = (key, optionCount) => {
+    const trig = topologyTriggerRefs.current[key];
+    if (!trig || typeof window === "undefined") return;
+    const r = trig.getBoundingClientRect();
+    setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
+    const nav = typeof document !== "undefined" ? document.getElementById("navbar") : null;
+    const topSafe = Math.max(12, Math.ceil(nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0) + 8);
+    // Menus stop above the floating assistant bar while it is on screen.
+    const bar = document.querySelector('[data-assistant-bar]:not([data-sg-bar-hidden="true"]) .chat-assistant-floating-input > div > div');
+    const barRect = bar ? bar.getBoundingClientRect() : null;
+    const bottomSafe = barRect && barRect.height ? Math.min(window.innerHeight, barRect.top) : window.innerHeight;
+    const spaceBelow = Math.max(0, bottomSafe - r.bottom - 12);
+    const spaceAbove = Math.max(0, r.top - topSafe);
+    const estH = Math.min(220, Math.max(1, optionCount) * 32 + 10);
+    const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+    setTopologyPlaceTop(placeTop);
+    setTopologyMenuMaxH(Math.max(88, Math.min(220, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+  };
+  useEffect(() => {
+    if (!openTopologySelect) return;
+    const onPointerDown = (e) => {
+      const wrap = topologyFieldRefs.current[openTopologySelect];
+      if (wrap && !wrap.contains(e.target)) closeTopologySelect();
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        const trigger = topologyTriggerRefs.current[openTopologySelect];
+        closeTopologySelect();
+        if (trigger && typeof trigger.focus === "function") trigger.focus();
+      }
+    };
+    const openWidth = window.innerWidth;
+    const onResize = () => {
+      // A rotation or fold moves the trigger, so the menu closes with it.
+      if (window.innerWidth !== openWidth) {
+        setOpenTopologySelect(null);
+        return;
+      }
+      const menu = document.getElementById(`${DEPLOYMENT_COMPONENT_ID}-topo-menu-${openTopologySelect}`);
+      const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 4;
+      syncTopologyMenuLayout(openTopologySelect, count);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [openTopologySelect]);
+  // Tapping a disabled option surfaces its reason under the row — hover-only
+  // tooltips never reach touch readers. {dim, reason}; each note clears only
+  // itself, so a newer note is never cut short by an older timer.
+  const [blockedNote, setBlockedNote] = useState(null);
+  const flashBlockedNote = (dim, reason) => {
+    const note = { dim, reason };
+    setBlockedNote(note);
+    setTimeout(() => setBlockedNote((cur) => (cur === note ? null : cur)), 4000);
+  };
+  useEffect(() => {
+    if (builderNodeRank >= Number(sel.nodes || 1)) setBuilderNodeRank(0);
+  }, [sel.nodes, builderNodeRank]);
+  const hasRunMode = runModes.includes(runMode);
+  const fallbackRunMode = runModes[0];
+  const activeRunMode = hasRunMode ? runMode : fallbackRunMode;
+  useEffect(() => {
+    if (!hasRunMode) setRunMode(fallbackRunMode);
+  }, [hasRunMode, fallbackRunMode]);
+  useEffect(() => { if (modal === "env") setEnvDraft(env); }, [modal, env]);
+
+  // Live --mamba-full-memory-ratio from the ratio calculator (K3 pages):
+  // pool sizing is consolidated into this one flag, computed from the
+  // calculator's request length plus the current panel selection.
+  const [mambaRatio, setMambaRatio] = useState(null);
+  useEffect(() => {
+    // Deploy shows base flags only, so it takes the base-config ratio (the
+    // effective one belongs to the playground's composed command).
+    const onRatio = (e) =>
+      setMambaRatio((e.detail && (e.detail.baseRatio || e.detail.ratio)) || null);
+    window.addEventListener("sglang-k3-mamba-ratio", onRatio);
+    return () => window.removeEventListener("sglang-k3-mamba-ratio", onRatio);
+  }, []);
+
+  // ==== 5. Derived values ====
+  const s = makeStyles(isDark);
+  const cell = commandBuilder
+    ? commandBuilder.resolveDeployment(sel)
+    : findCell(config.cells, sel);
+  const builderMeta = (cell && cell.builder) || {};
+  const verifyStatus = cellVerifyStatus(cell, sel);
+
+  // ==== Recipe ratings (👍/👎 per cell) ====
+  // Votes live in an external service (sgl-project/sglang-cookbook-ratings);
+  // the browser talks to it directly. It answers only https://docs.sglang.io
+  // (CORS and an Origin check), so local and preview builds show no row.
+  // Off when the endpoint is empty, for builder pages (no discrete cells to
+  // rate), or when a page sets `config.ratings: false`.
+  const RATINGS_ENDPOINT = "https://sglang-cookbook-ratings.vercel.app/";
+  const ratingsEnabled =
+    !!RATINGS_ENDPOINT && !commandBuilder && config.ratings !== false;
+  // Keyed by page path + ratingKey(sel) (see the engine). The path is read
+  // after mount because the static render has no window.
+  const [ratingPath, setRatingPath] = useState(null);
+  const [ratings, setRatings] = useState({
+    cache: {},
+    available: false,
+    hasSucceeded: false,
+    busyById: {},
+    errorById: {},
+  });
+  const ratingRevRef = useRef({});
+  const ratingInflightRef = useRef(new Map());
+  const ratingPostInFlightRef = useRef({});
+  const ratingPendingGetRef = useRef({});
+  useEffect(() => {
+    setRatingPath(window.location.pathname.replace(/\/+$/, "").toLowerCase() || "/");
+    if (window.location.origin === "https://docs.sglang.io") {
+      setRatings((prev) => (prev.available ? prev : { ...prev, available: true }));
+    }
+    return () => {
+      for (const ctrl of ratingInflightRef.current.values()) ctrl.abort();
+      ratingInflightRef.current.clear();
+      ratingPendingGetRef.current = {};
+    };
+  }, []);
+  const dynamicCommentOnly = isDynamic && isCommentOnlyCommand(renderCommand(cell, sel, env, activeRunMode));
+  const recipeId =
+    ratingsEnabled && ratingPath && cell && !cell.redirect && !dynamicCommentOnly
+      ? `${ratingPath}|${ratingKey(sel)}`
+      : null;
+  // Fingerprint of the command the reader saw, stored with each vote so votes
+  // cast before a recipe fix can be told apart from votes cast after it. It
+  // hashes the whole rendered command (env, model, image, flags, PD commands)
+  // in the first run mode, with placeholders unfilled and no calculator
+  // ratio, so it depends on the recipe alone, not on the reader's inputs.
+  const recipeFingerprint = (() => {
+    if (!recipeId) return "";
+    let h = 0x811c9dc5; // FNV-1a, 32-bit
+    const text = renderCommand(cell, sel, {}, runModes[0]);
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, "0");
+  })();
+  // Cache answers per recipeId with per-recipe monotonic POST revisions so
+  // background GETs never cancel or overwrite an in-flight or saved POST vote,
+  // while failed POSTs recover counts/vote from any pending or subsequent GET.
+  const rating = recipeId ? ratings.cache[recipeId] || null : null;
+  const ratingAvailable = ratings.available;
+  const ratingBusy = !!(recipeId && ratings.busyById[recipeId]);
+  const ratingError = recipeId ? ratings.errorById[recipeId] || null : null;
+  const createRatingActions = ({ endpoint, fetchImpl, refs, setRatings }) => {
+    const fetchRecipeRating = (id, isPrimary) => {
+      if (!id || refs.inflight.current.has(id) || refs.postInFlight.current[id]) return null;
+      const ctrl = new AbortController();
+      const startRev = refs.rev.current[id] || 0;
+      refs.inflight.current.set(id, ctrl);
+      return fetchImpl(`${endpoint}?id=${encodeURIComponent(id)}`, { signal: ctrl.signal })
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((data) => {
+          if ((refs.rev.current[id] || 0) !== startRev) return;
+          if (refs.postInFlight.current[id]) {
+            if (data) {
+              refs.pendingGet.current[id] = { rev: startRev, data };
+            }
+            return;
+          }
+          if (data) {
+            setRatings((prev) => ({
+              ...prev,
+              available: true,
+              hasSucceeded: true,
+              cache: { ...prev.cache, [id]: data },
+            }));
+          } else if (isPrimary) {
+            setRatings((prev) => (prev.hasSucceeded || !prev.available ? prev : { ...prev, available: false }));
+          }
+        })
+        .catch((err) => {
+          if (err && err.name === "AbortError") return;
+          if ((refs.rev.current[id] || 0) !== startRev || refs.postInFlight.current[id]) return;
+          if (isPrimary) {
+            setRatings((prev) => (prev.hasSucceeded || !prev.available ? prev : { ...prev, available: false }));
+          }
+        }) // A down rating service must never break the page.
+        .finally(() => {
+          if (refs.inflight.current.get(id) === ctrl) {
+            refs.inflight.current.delete(id);
+          }
+        });
+    };
+
+    const castVote = (votedId, vote, currentRating, isBusy, fingerprint) => {
+      if (!votedId || isBusy || refs.postInFlight.current[votedId]) return null;
+      // Clicking the active thumb again withdraws the vote.
+      const next = currentRating && currentRating.mine === vote ? "none" : vote;
+      const startRev = refs.rev.current[votedId] || 0;
+      refs.postInFlight.current[votedId] = true;
+      setRatings((prev) => ({
+        ...prev,
+        busyById: { ...prev.busyById, [votedId]: true },
+        errorById: { ...prev.errorById, [votedId]: null },
+      }));
+      let failed = false;
+      let restoredFromPending = false;
+      const applyFailure = () => {
+        failed = true;
+        const pending = refs.pendingGet.current[votedId];
+        delete refs.pendingGet.current[votedId];
+        if (pending && pending.rev === startRev && (refs.rev.current[votedId] || 0) === startRev) {
+          restoredFromPending = true;
+          setRatings((prev) => ({
+            ...prev,
+            available: true,
+            hasSucceeded: true,
+            cache: { ...prev.cache, [votedId]: pending.data },
+            errorById: { ...prev.errorById, [votedId]: "Could not save vote." },
+          }));
+        } else {
+          setRatings((prev) => ({
+            ...prev,
+            errorById: { ...prev.errorById, [votedId]: "Could not save vote." },
+          }));
+        }
+      };
+      return fetchImpl(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: votedId, vote: next, fp: fingerprint }),
+      })
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((data) => {
+          if (data) {
+            refs.rev.current[votedId] = (refs.rev.current[votedId] || 0) + 1;
+            delete refs.pendingGet.current[votedId];
+            setRatings((prev) => ({
+              ...prev,
+              available: true,
+              hasSucceeded: true,
+              cache: { ...prev.cache, [votedId]: data },
+              errorById: { ...prev.errorById, [votedId]: null },
+            }));
+          } else {
+            applyFailure();
+          }
+        })
+        .catch(() => {
+          applyFailure();
+        })
+        .finally(() => {
+          refs.postInFlight.current[votedId] = false;
+          setRatings((prev) => ({
+            ...prev,
+            busyById: { ...prev.busyById, [votedId]: false },
+          }));
+          if (failed && !restoredFromPending && !currentRating && !refs.inflight.current.has(votedId)) {
+            fetchRecipeRating(votedId, true);
+          }
+        });
+    };
+
+    return { fetchRecipeRating, castVote };
+  };
+  const ratingActions = createRatingActions({
+    endpoint: RATINGS_ENDPOINT,
+    fetchImpl: (url, init) => fetch(url, init),
+    refs: {
+      rev: ratingRevRef,
+      inflight: ratingInflightRef,
+      postInFlight: ratingPostInFlightRef,
+      pendingGet: ratingPendingGetRef,
+    },
+    setRatings,
+  });
+  const fetchRecipeRating = ratingActions.fetchRecipeRating;
+  useEffect(() => {
+    if (!recipeId || ratings.cache[recipeId]) return;
+    fetchRecipeRating(recipeId, true);
+  }, [recipeId]);
+  const renderUiIcon = (name, size) => {
+    const dimNum = size || 14;
+    const dim = String(dimNum);
+    const sw = name === "check"
+      ? (dimNum <= 13 ? "1.45" : "1.3")
+      : (dimNum <= 12 ? "1.35" : dimNum <= 13 ? "1.25" : "1.15");
+    const svgProps = {
+      width: dim,
+      height: dim,
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: sw,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      style: { display: "block", flexShrink: 0 },
+      "aria-hidden": "true",
+    };
+    if (name === "up") {
+      return (
+        <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
+          <path d="M5.25 8.244C5.25 7.764 5.423 7.3 5.736 6.937L10 2C10.854 2.427 11.25 3.428 10.92 4.324L9.75 7.5H14.152C15.465 7.5 16.421 8.743 16.085 10.012L14.894 14.512C14.662 15.389 13.868 16 12.961 16H7.25C6.145 16 5.25 15.105 5.25 14" />
+          <path d="M4.25 7.5H2.75C2.19772 7.5 1.75 7.94772 1.75 8.5V15C1.75 15.5523 2.19772 16 2.75 16H4.25C4.80228 16 5.25 15.5523 5.25 15V8.5C5.25 7.94772 4.80228 7.5 4.25 7.5Z" />
+        </svg>
+      );
+    }
+    if (name === "down") {
+      return (
+        <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
+          <path d="M5.25 9.756C5.25 10.236 5.423 10.7 5.736 11.063L10 16C10.854 15.573 11.25 14.572 10.92 13.676L9.75 10.5H14.152C15.465 10.5 16.421 9.257 16.085 7.988L14.894 3.488C14.662 2.611 13.868 2 12.961 2H7.25C6.145 2 5.25 2.895 5.25 4" />
+          <path d="M4.25 2H2.75C2.19772 2 1.75 2.44772 1.75 3V9.5C1.75 10.0523 2.19772 10.5 2.75 10.5H4.25C4.80228 10.5 5.25 10.0523 5.25 9.5V3C5.25 2.44772 4.80228 2 4.25 2Z" />
+        </svg>
+      );
+    }
+    if (name === "copy") {
+      return (
+        <svg {...svgProps}>
+          <rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" />
+          <path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" />
+        </svg>
+      );
+    }
+    if (name === "check") {
+      return (
+        <svg {...svgProps}>
+          <path d="M2.75 8.65 6.15 12.05 13.25 3.95" />
+        </svg>
+      );
+    }
+    if (name === "curl") {
+      return (
+        <svg {...svgProps}>
+          <rect x="2.75" y="2.75" width="10.5" height="10.5" rx="2" />
+          <path d="M5.4 6.5 7.15 8 5.4 9.5" />
+          <path d="M8.5 9.5h2.1" />
+        </svg>
+      );
+    }
+    if (name === "bench") {
+      return (
+        <svg {...svgProps}>
+          <path d="M3.9 4.15c0-1.15 1.24-1.85 2.22-1.26l6.16 3.85c.92.57.92 1.95 0 2.52l-6.16 3.85c-.98.59-2.22-.11-2.22-1.26V4.15Z" />
+        </svg>
+      );
+    }
+    if (name === "close") {
+      return (
+        <svg {...svgProps} width="14" height="14" strokeWidth="1.25">
+          <path d="M4.25 4.25 11.75 11.75" />
+          <path d="M11.75 4.25 4.25 11.75" />
+        </svg>
+      );
+    }
+    if (name === "warning") {
+      const wNum = size || 16;
+      const wSize = String(wNum);
+      return (
+        <svg {...svgProps} width={wSize} height={wSize} strokeWidth={wNum <= 13 ? "1.25" : "1.15"}>
+          <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+          <path d="M8 6.55v2.75" />
+          <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    }
+    if (name === "info") {
+      const iNum = size || 16;
+      const iSize = String(iNum);
+      return (
+        <svg {...svgProps} width={iSize} height={iSize} strokeWidth={iNum <= 13 ? "1.25" : "1.15"}>
+          <circle cx="8" cy="8" r="5.25" />
+          <path d="M8 7.55v3" />
+          <circle cx="8" cy="5.5" r="0.68" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    }
+    if (name === "book") {
+      const bNum = size || 13;
+      const bSize = String(bNum);
+      return (
+        <svg {...svgProps} width={bSize} height={bSize} strokeWidth={bNum <= 12 ? "1.35" : "1.2"}>
+          <path d="M3.25 12.25A1.5 1.5 0 0 1 4.75 10.75h8" />
+          <path d="M4.75 2.5h8v11h-8a1.5 1.5 0 0 1-1.5-1.5v-8a1.5 1.5 0 0 1 1.5-1.5Z" />
+        </svg>
+      );
+    }
+    if (name === "arrow-right") {
+      const aNum = size || 14;
+      const aSize = String(aNum);
+      return (
+        <svg {...svgProps} width={aSize} height={aSize} strokeWidth={aNum <= 12 ? "1.35" : aNum <= 13 ? "1.25" : "1.15"}>
+          <path d="M2.75 8h10.5" />
+          <path d="M9.5 4.25 13.25 8 9.5 11.75" />
+        </svg>
+      );
+    }
+    if (name === "reset") {
+      return (
+        <svg {...svgProps}>
+          <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
+          <path d="M3.45 2.75v2.63h2.63" />
+        </svg>
+      );
+    }
+    if (name === "minus") {
+      const mNum = size || 13;
+      const mSize = String(mNum);
+      return (
+        <svg {...svgProps} width={mSize} height={mSize} strokeWidth={mNum <= 12 ? "1.45" : "1.3"}>
+          <path d="M3.5 8h9" />
+        </svg>
+      );
+    }
+    if (name === "plus") {
+      const pNum = size || 13;
+      const pSize = String(pNum);
+      return (
+        <svg {...svgProps} width={pSize} height={pSize} strokeWidth={pNum <= 12 ? "1.45" : "1.3"}>
+          <path d="M8 3.5v9" />
+          <path d="M3.5 8h9" />
+        </svg>
+      );
+    }
+    if (name === "chevrons-up-down") {
+      const cNum = size || 13;
+      const cSize = String(cNum);
+      return (
+        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+          <path d="M5.2 5.75 8 2.95l2.8 2.8" />
+          <path d="M5.2 10.25 8 13.05l2.8-2.8" />
+        </svg>
+      );
+    }
+    if (name === "chevrons-down-up") {
+      const cNum = size || 13;
+      const cSize = String(cNum);
+      return (
+        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+          <path d="M5.2 3.15 8 6.15l2.8-3" />
+          <path d="M5.2 12.85 8 9.85l2.8 3" />
+        </svg>
+      );
+    }
+    if (name === "chevron") {
+      const cNum = size || 13;
+      const cSize = String(cNum);
+      return (
+        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+          <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+        </svg>
+      );
+    }
+    return (
+      <svg {...svgProps}>
+        <path d="M2.75 4.65h1.5" />
+        <path d="M8.05 4.65h5.2" />
+        <circle cx="6.15" cy="4.65" r="1.9" />
+        <path d="M2.75 11.35h5.2" />
+        <path d="M11.75 11.35h1.5" />
+        <circle cx="9.85" cy="11.35" r="1.9" />
+      </svg>
+    );
+  };
+
+  const scrollBehavior = () => (
+    typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? "instant"
+      : "smooth"
+  );
+
+  const renderCopyLabel = (copyState) => {
+    const isCopied = copyState === true || copyState === "copied";
+    const isFailed = copyState === "failed";
+    return (
+      <span style={s.copyLabelStack}>
+        <span style={{ ...s.copyLabelItem, visibility: (isCopied || isFailed) ? "hidden" : "visible" }} aria-hidden={isCopied || isFailed}>
+          {renderUiIcon("copy")}
+          <span>Copy</span>
+        </span>
+        <span style={{ ...s.copyLabelItem, visibility: isCopied ? "visible" : "hidden" }} aria-hidden={!isCopied}>
+          {renderUiIcon("check")}
+          <span>Copied</span>
+        </span>
+        {isFailed && (
+          <span style={{ ...s.copyLabelItem, color: isDark ? "#fca5a5" : "#b91c1c" }}>
+            {renderUiIcon("warning", 14)}
+            <span>Failed</span>
+          </span>
+        )}
+      </span>
+    );
+  };
+
+  const castVote = (vote) => ratingActions.castVote(recipeId, vote, rating, ratingBusy, recipeFingerprint);
+
+  // Pin the calculator-computed ratio into the rendered command (before the
+  // host/port tail); cells themselves stay ratio-free. Cells sizing the pool
+  // with --max-mamba-cache-size opt out.
+  const cellWithRatio = (() => {
+    if (!cell || !mambaRatio) return cell;
+    if (cell.flags.some((f) =>
+      f.startsWith("--mamba-full-memory-ratio") || f.startsWith("--max-mamba-cache-size"))) return cell;
+    const flags = [...cell.flags];
+    const line = `--mamba-full-memory-ratio ${mambaRatio}`;
+    const i = flags.findIndex((f) => f.startsWith("--host"));
+    if (i >= 0) flags.splice(i, 0, line);
+    else flags.push(line);
+    return { ...cell, flags };
+  })();
+  const commandEnv = commandBuilder
+    ? {
+        ...env,
+        NODE_RANK: String(builderNodeRank),
+        NODE0_IP: builderHeadAddress || "<head-node-ip>",
+      }
+    : env;
+  const command = renderCommand(cellWithRatio, sel, commandEnv, activeRunMode);
+  // Broadcast the recipe for the Community notes section (_community.jsx): the
+  // selection as note tags (the dims the recipe key uses) and the command with
+  // placeholders unfilled, so a note never carries the reader's own values.
+  const recipeTags = (() => {
+    if (!cell || commandBuilder) return {};
+    const out = {};
+    for (const kv of ratingKey(sel).split("&")) {
+      const [k, v] = kv.split("=");
+      if (/^[A-Za-z0-9_]{1,40}$/.test(k) && /^[A-Za-z0-9_.+-]{1,60}$/.test(v || "")) out[k] = v;
+    }
+    return out;
+  })();
+  const recipeCommand = cell && !cell.redirect ? renderCommand(cellWithRatio, sel, {}, activeRunMode) : "";
+  const recipeTagsKey = JSON.stringify(recipeTags);
+  useEffect(() => {
+    const detail = { tags: recipeTags, command: recipeCommand };
+    window.__sglangDeployRecipe = detail;
+    window.dispatchEvent(new CustomEvent("sglang-deploy-recipe", { detail }));
+  }, [recipeTagsKey, recipeCommand]);
+  // Speculative-decoding hint on the EFFECTIVE flags — speculation can arrive via
+  // the Spec Decode overlay as well as the cell. SGLang resets
+  // --max-running-requests to 48 when spec is on and it's unset; verified for both
+  // EAGLE/MTP and DSPARK (server_args reports max_running_requests=48 either way).
+  const isCommentOnlyCmd = isDynamic && isCommentOnlyCommand(command);
+  const effFlags = isCommentOnlyCmd
+    ? []
+    : isDynamic
+      ? extractCommandFlags(command)
+      : (cell ? overlayCompose(cell.flags, sel) : []);
+  const specAlgoFlag = effFlags.find(
+    (f) => f.split(/[\s=]/)[0] === "--speculative-algorithm");
+  const specMrrFlag = effFlags.find(
+    (f) => f.split(/[\s=]/)[0] === "--max-running-requests");
+  // Two cases, both worth surfacing when speculation is on:
+  //   mtpHint       — the flag is MISSING, so SGLang silently caps at 48 (a hazard)
+  //   specPinnedHint— the recipe PINS it, which is safe but is a fixed number the
+  //                   reader still has to match to their own concurrency
+  const mtpHint = !!specAlgoFlag && !specMrrFlag;
+  const specPinnedHint = !!specAlgoFlag && !!specMrrFlag;
+  const specMrrValue = specMrrFlag
+    ? (specMrrFlag.split(/[\s=]/).filter(Boolean)[1] || "")
+    : "";
+  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
+  // Name the algorithm in the banner rather than hardcoding "MTP" — the same reset
+  // applies to DSpark and friends, and a DSpark user reading "(MTP)" would be
+  // misled. The cookbook calls the EAGLE-based path MTP, so keep that mapping.
+  const SPEC_ALGO_LABEL = {
+    EAGLE: "MTP", EAGLE3: "MTP", FROZEN_KV_MTP: "MTP", NEXTN: "MTP",
+    DSPARK: "DSpark", DFLASH: "DFlash", NGRAM: "N-gram",
+    STANDALONE: "standalone draft",
+  };
+  const specAlgoName = (() => {
+    if (!specAlgoFlag) return "MTP";
+    const v = specAlgoFlag.split(/[\s=]/).filter(Boolean)[1] || "";
+    return SPEC_ALGO_LABEL[v.toUpperCase()] || v || "MTP";
+  })();
+  // cell.warn may embed [label](#anchor), [label](https://...), and `code` spans.
+  // Anchor links render as scrollIntoView buttons so the selection hash is preserved.
+  const renderWarn = (text) => {
+    const out = [];
+    const re = /\[([^\]]+)\]\((#[^)]+|https:\/\/[^)]+)\)|`([^`]+)`/g;
+    const linkStyle = {
+      color: isDark ? "#FDBA74" : "#C2410C",
+      fontWeight: 600,
+      textDecoration: "underline",
+      textUnderlineOffset: "0.34em",
+      textDecorationThickness: "1px",
+      textDecorationSkipInk: "none",
+    };
+    let last = 0;
+    for (let m; (m = re.exec(text)); last = m.index + m[0].length) {
+      if (m.index > last) out.push(text.slice(last, m.index));
+      if (m[3] !== undefined) {
+        out.push(<code key={m.index}>{m[3]}</code>);
+      } else if (m[2].startsWith("#")) {
+        const anchor = m[2].slice(1);
+        out.push(
+          <button
+            key={m.index}
+            type="button"
+            onClick={() => {
+              const el = document.getElementById(anchor);
+              if (el) el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+            }}
+            style={{
+              font: "inherit",
+              ...linkStyle,
+              background: "transparent",
+              border: "none",
+              padding: 0,
+              cursor: "pointer",
+            }}
+          >
+            {m[1]}
+          </button>
+        );
+      } else {
+        out.push(
+          <a
+            key={m.index}
+            href={m[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={linkStyle}
+          >
+            {m[1]}
+          </a>
+        );
+      }
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
+  };
+  const modelName = resolveModelName(sel);
+  const curlTemplate =
+    typeof config.curl === "function" ? config.curl(sel, cell) : config.curl;
+  const curlText = interpolate(curlTemplate || "",
+    cell && cell.pd && cell.router ? { ...env, CURL_PORT: String(cell.router.port) } : env, modelName);
+  const hwGroups = buildHardwareGroups();
+  const benchEntry = benchmarks ? findBenchmark(benchmarks, sel) : null;
+
+  // Overlay dims have no cells to constrain them, so an option is selectable
+  // unless it says otherwise; only match dims get the grey-out scan.
+  const isOverlayDim = (dim) => overlayDimSpecs.some((d) => d.id === dim);
+  const findOption = (dim, value) => {
+    if (dim === "hw") {
+      for (const g of hwGroups) {
+        const hit = g.items.find((o) => o.id === value);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    const spec = [...matchDimSpecs, ...overlayDimSpecs].find((d) => d.id === dim);
+    if (!spec) return null;
+    const opts = isDynamic ? resolveDimOptions(spec, sel) : (spec.options || []);
+    return opts.find((o) => o.id === value);
+  };
+  const isEnabled = (dim, value) => {
+    const opt = findOption(dim, value);
+    if (opt && optionDisabled(opt, sel)) return false;
+    if (isDynamic) return true;
+    if (commandBuilder && dim === "hw") return true;
+    return isOverlayDim(dim) || isOptionAvailable(config.cells || [], sel, dim, value);
+  };
+
+  // Switching a match dim can hide the option a dependent row currently holds
+  // (Strategy's option set differs per PD mode). Re-seat any overlay/match pick
+  // that just became invisible onto the first visible option of its row.
+  const reseatHiddenPicks = (next) => {
+    let out = next;
+    for (const spec of [...matchDimSpecs, ...overlayDimSpecs]) {
+      const opts = visibleOptions(spec, out).filter((o) => !optionDisabled(o, out));
+      if (!opts.length) continue;
+      if (!opts.some((o) => o.id === out[spec.id])) {
+        out = { ...out, [spec.id]: opts[0].id };
+      }
+    }
+    return out;
+  };
+
+  // Prefetch 1-click reachable sibling ratings once the initial rating GET
+  // succeeds so switching strategies or hardware renders live counts at 0ms.
+  useEffect(() => {
+    if (!ratingsEnabled || !ratingPath || !ratings.hasSucceeded || !recipeId) return;
+    const siblingIds = [];
+    const seen = new Set([recipeId]);
+    const enqueue = (nextSel) => {
+      if (isDynamic) {
+        if (isCommentOnlyCommand(config.resolveCommand(nextSel))) return;
+      } else {
+        const c = findCell(config.cells || [], nextSel);
+        if (!c || c.redirect) return;
+      }
+      const id = `${ratingPath}|${ratingKey(nextSel)}`;
+      if (seen.has(id) || ratings.cache[id] || ratingInflightRef.current.has(id) || ratingPostInFlightRef.current[id]) return;
+      seen.add(id);
+      siblingIds.push(id);
+    };
+    for (const spec of [...matchDimSpecs, ...overlayDimSpecs]) {
+      if (isDynamic) {
+        if (spec.kind === "text" || !dynamicDimVisible(spec, sel)) continue;
+        const opts = resolveDimOptions(spec, sel);
+        if (spec.kind === "multi") {
+          const cur = Array.isArray(sel[spec.id]) ? sel[spec.id] : [];
+          for (const opt of opts) {
+            if (opt.required || optionDisabled(opt, sel)) continue;
+            const nextList = cur.includes(opt.id)
+              ? cur.filter((id) => id !== opt.id)
+              : [...cur, opt.id];
+            enqueue(normalizeDynamicSelection(sel, spec.id, nextList));
+          }
+        } else {
+          for (const opt of opts) {
+            if (opt.id === sel[spec.id] || optionDisabled(opt, sel)) continue;
+            enqueue(normalizeDynamicSelection(sel, spec.id, opt.id));
+          }
+        }
+        continue;
+      }
+      if (!rowVisible(spec, sel)) continue;
+      for (const opt of visibleOptions(spec, sel)) {
+        if (opt.id === sel[spec.id] || !isEnabled(spec.id, opt.id)) continue;
+        const nextSel = reseatHiddenPicks(
+          isOverlayDim(spec.id)
+            ? { ...sel, [spec.id]: opt.id }
+            : snapToValidCell(config.cells || [], sel, spec.id, opt.id),
+        );
+        enqueue(nextSel);
+      }
+    }
+    for (const g of hwGroups) {
+      for (const item of g.items) {
+        if (item.id === sel.hw || !isEnabled("hw", item.id)) continue;
+        enqueue(
+          isDynamic
+            ? normalizeDynamicSelection(sel, "hw", item.id)
+            : reseatHiddenPicks(snapToValidCell(config.cells || [], sel, "hw", item.id)),
+        );
+      }
+    }
+    if (!siblingIds.length) return;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(4, siblingIds.length) }, async () => {
+      while (cursor < siblingIds.length) {
+        const nextId = siblingIds[cursor++];
+        const p = fetchRecipeRating(nextId, false);
+        if (p) await p;
+      }
+    });
+    void Promise.all(workers);
+  }, [ratingsEnabled, ratingPath, ratings.hasSucceeded, recipeId]);
+
+  const recommendedBuilderRecipe = (hw, selection) => {
+    // Model-specific recommendations can preserve the selected capacity and
+    // workload. Hardware switches still use the platform default below.
+    if (selection && typeof commandBuilder.resource?.recommendedRecipe === "function") {
+      return commandBuilder.resource.recommendedRecipe(selection);
+    }
+    const recipes = commandBuilder.resource?.verifiedRecipes || [];
+    return recipes.find((entry) => entry.hw === hw && entry.default)
+      || recipes.find((entry) => entry.hw === hw);
+  };
+
+  const handleSelect = (dim, value) => {
+    if (commandBuilder) {
+      setSel((prev) => {
+        if (prev[dim] === value) return prev;
+        let next = { ...prev, [dim]: value };
+        if (dim === "hw") {
+          const currentRecipe = recommendedBuilderRecipe(prev.hw);
+          const nextRecipe = recommendedBuilderRecipe(value);
+          const gpuBounds = commandBuilder.resource?.limits?.gpus_per_node;
+          const fixedGpuCount = typeof gpuBounds?.disabledWhen === "function"
+            && gpuBounds.disabledWhen(next);
+          const previousFixedGpuCount = typeof gpuBounds?.disabledWhen === "function"
+            && gpuBounds.disabledWhen(prev);
+          const resourcesFollowPlatformDefault = fixedGpuCount || previousFixedGpuCount || (!!currentRecipe
+            && Number(prev.nodes) === Number(currentRecipe.nodes)
+            && Number(prev.gpus_per_node) === Number(currentRecipe.gpus_per_node));
+          next = {
+            ...next,
+            ...Object.fromEntries(resourcesFollowPlatformDefault && nextRecipe
+              ? overlayDimSpecs
+                .filter((spec) => spec.scope === "serve" && nextRecipe[spec.id] !== undefined)
+                .map((spec) => [spec.id, nextRecipe[spec.id]])
+              : []),
+            nodes: resourcesFollowPlatformDefault
+              ? (nextRecipe?.nodes ?? next.nodes)
+              : next.nodes,
+            gpus_per_node: (() => {
+              const bounds = commandBuilder.resource?.limits?.gpus_per_node;
+              if (typeof bounds?.disabledWhen === "function" && bounds.disabledWhen(next)) {
+                return bounds.disabledValue ?? 0;
+              }
+              return resourcesFollowPlatformDefault
+                ? (nextRecipe?.gpus_per_node ?? next.gpus_per_node)
+                : next.gpus_per_node;
+            })(),
+            topology_mode: "auto",
+            tp_size: resourcesFollowPlatformDefault
+              ? (nextRecipe?.tp_size ?? 1)
+              : next.tp_size,
+            ulysses_degree: resourcesFollowPlatformDefault
+              ? (nextRecipe?.ulysses_degree ?? 1)
+              : next.ulysses_degree,
+            ring_degree: resourcesFollowPlatformDefault
+              ? (nextRecipe?.ring_degree ?? 1)
+              : next.ring_degree,
+            // Placement and encoder are per-hardware recipe facts just like
+            // the resource shape: keeping the previous card's picks produces
+            // a command the new card cannot run (e.g. a resident 61.7 GB DiT
+            // on a single consumer GPU) shown as "unverified".
+            placement: resourcesFollowPlatformDefault
+              ? (nextRecipe?.placement || "auto")
+              : next.placement,
+            encoder: resourcesFollowPlatformDefault
+              ? (nextRecipe?.encoder || "auto")
+              : next.encoder,
+          };
+        }
+        return reseatHiddenPicks(normalizeBuilderSelection(next));
+      });
+      return;
+    }
+    if (isDynamic) {
+      setSel((prev) => normalizeDynamicSelection(prev, dim, value));
+      return;
+    }
+    setSel((prev) =>
+      reseatHiddenPicks(
+        isOverlayDim(dim)
+          ? { ...prev, [dim]: value }
+          : snapToValidCell(config.cells, prev, dim, value),
+      ),
+    );
+  };
+  const handleMultiToggle = (dim, itemId) => {
+    setSel((prev) => {
+      const cur = Array.isArray(prev[dim]) ? prev[dim] : [];
+      const nextList = cur.includes(itemId)
+        ? cur.filter((id) => id !== itemId)
+        : [...cur, itemId];
+      return normalizeDynamicSelection(prev, dim, nextList);
+    });
+  };
+  const handleTextChange = (dim, value) => {
+    setSel((prev) => ({ ...prev, [dim]: value }));
+  };
+
+  const commitBuilderNumber = (event, currentValue, bounds, commit) => {
+    const raw = event.currentTarget.value.trim();
+    const parsed = event.currentTarget.valueAsNumber;
+    if (raw === "" || !Number.isInteger(parsed)) {
+      event.currentTarget.value = String(currentValue);
+      return;
+    }
+    const value = Math.min(bounds.max, Math.max(bounds.min, parsed));
+    event.currentTarget.value = String(value);
+    if (value !== Number(currentValue)) commit(value);
+  };
+
+  const renderBuilderNumberInput = ({ identity, value, min, max, label, disabled, onCommit }) => (
+    <input
+      key={identity}
+      ref={(el) => {
+        if (!el) return;
+        const canonical = `${value}|${min}|${max}|${disabled ? 1 : 0}`;
+        const changedExternally = el.dataset.canonical !== canonical;
+        el.dataset.canonical = canonical;
+        if (changedExternally || document.activeElement !== el) {
+          const next = String(value);
+          if (el.value !== next) el.value = next;
+        }
+      }}
+      type="number"
+      inputMode="numeric"
+      disabled={disabled}
+      min={min}
+      max={max}
+      step="1"
+      defaultValue={value}
+      aria-label={label}
+      onFocus={(event) => event.currentTarget.select()}
+      onBlur={(event) => commitBuilderNumber(
+        event,
+        value,
+        { min, max },
+        onCommit,
+      )}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.currentTarget.value = String(value);
+          event.currentTarget.blur();
+        } else if (event.key === "Enter") {
+          event.currentTarget.blur();
+        }
+      }}
+    />
+  );
+
+  const updateBuilderResource = (key, delta) => {
+    if (!commandBuilder) return;
+    const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
+    setSel((prev) => {
+      if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(prev)) return prev;
+      const values = typeof bounds.allowedValues === "function"
+        ? bounds.allowedValues(prev)
+        : (bounds.allowedValues || []);
+      const current = Number(prev[key]);
+      const value = values.length
+        ? values[Math.max(0, Math.min(values.length - 1,
+            values.findIndex((candidate) => candidate === current) + delta))]
+        : Math.min(bounds.max, Math.max(bounds.min, current + delta));
+      return normalizeBuilderSelection({ ...prev, [key]: value, topology_mode: "auto" });
+    });
+  };
+
+  const setBuilderResource = (key, rawValue) => {
+    if (!commandBuilder) return;
+    const value = Number.parseInt(rawValue, 10);
+    if (!Number.isFinite(value)) return;
+    const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
+    setSel((prev) => {
+      if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(prev)) return prev;
+      const values = typeof bounds.allowedValues === "function"
+        ? bounds.allowedValues(prev)
+        : (bounds.allowedValues || []);
+      const bounded = Math.min(bounds.max, Math.max(bounds.min, value));
+      return normalizeBuilderSelection({
+      ...prev,
+      [key]: values.length
+        ? values.reduce((closest, candidate) =>
+            Math.abs(candidate - bounded) < Math.abs(closest - bounded) ? candidate : closest,
+          values[0])
+        : bounded,
+      topology_mode: "auto",
+      });
+    });
+  };
+
+  const editBuilderTopology = (key, value) => {
+    if (!commandBuilder) return;
+    setSel((prev) => normalizeBuilderSelection({
+      ...prev,
+      topology_mode: "manual",
+      [key]: Number.parseInt(value, 10) || 1,
+    }));
+  };
+
+  const writeClipboard = async (text) => {
+    if (!text) return false;
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to legacy textarea copy.
+      }
+    }
+    let ta = null;
+    const prevFocus = typeof document !== "undefined" ? document.activeElement : null;
+    try {
+      const activeDialog = typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
+      const mount = activeDialog || document.body;
+      if (!mount) return false;
+      ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      ta.style.left = "-1000px";
+      ta.style.opacity = "0";
+      mount.appendChild(ta);
+      if (typeof ta.focus === "function") ta.focus({ preventScroll: true });
+      ta.select();
+      if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, text.length);
+      return !!document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      if (prevFocus && prevFocus !== ta && typeof prevFocus.focus === "function" && prevFocus.isConnected) {
+        try { prevFocus.focus({ preventScroll: true }); } catch {}
+      }
+    }
+  };
+  useEffect(() => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(false);
+  }, [command]);
+  useEffect(() => {
+    if (curlCopyTimerRef.current) clearTimeout(curlCopyTimerRef.current);
+    setCurlCopied(false);
+  }, [curlText]);
+  const handleCopy = async () => {
+    const ok = await writeClipboard(command);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(ok ? "copied" : "failed");
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1400);
+  };
+  const copyCurl = async () => {
+    const ok = await writeClipboard(curlText);
+    if (curlCopyTimerRef.current) clearTimeout(curlCopyTimerRef.current);
+    setCurlCopied(ok ? "copied" : "failed");
+    curlCopyTimerRef.current = setTimeout(() => setCurlCopied(false), 1400);
+  };
+  // `key` identifies which Reproduce-modal block flashed "✓ Copied" or failed.
+  const copyBench = async (key, text) => {
+    const ok = await writeClipboard(text);
+    if (benchCopyTimerRef.current) clearTimeout(benchCopyTimerRef.current);
+    setBenchCopied(ok ? key : `${key}:failed`);
+    benchCopyTimerRef.current = setTimeout(() => setBenchCopied(null), 1400);
+  };
+
+  // Group placeholders by `target` for the Env modal.
+  const placeholderGroups = (() => {
+    const out = { command: [], curl: [] };
+    for (const [key, meta] of Object.entries(config.placeholders || {})) {
+      if (typeof meta.showWhen === "function" && !meta.showWhen(sel)) continue;
+      (out[meta.target] || (out[meta.target] = [])).push({ key, ...meta });
+    }
+    return out;
+  })();
+
+  // ==== 6. JSX render ====
+  const parseCurlEndpoint = (text) => {
+    const src = String(text || "");
+    const methodMatch = src.match(/(?:^|\s)(?:-X|--request)\s+(GET|POST|PUT|DELETE|PATCH)\b/i);
+    const urlMatch = src.match(/https?:\/\/[^\s\x27\x22/]+(\/[^\s\x27\x22\\]*)/);
+    if (urlMatch && urlMatch[1]) {
+      const method = methodMatch
+        ? methodMatch[1].toUpperCase()
+        : (/\s(-d|--data|--data-raw|--data-binary|-F|--form)\b/.test(src) ? "POST" : "GET");
+      return `${method} ${urlMatch[1]}`;
+    }
+    return "cURL";
+  };
+
+  const describeCurlFooter = (template, text, routedPort) => {
+    const raw = String(template || "");
+    const usesHost = /\{\{CURL_HOST\}\}/.test(raw);
+    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT)\}\}/);
+    const portVar = portVarMatch ? portVarMatch[1] : null;
+    if (usesHost && portVar && (routedPort == null || portVar !== "CURL_PORT")) {
+      return { kind: "host-and-port", portVar };
+    }
+    if (usesHost && portVar === "CURL_PORT" && routedPort != null) {
+      return { kind: "host-routed", port: String(routedPort) };
+    }
+    const fixedMatch = !portVar ? String(text || "").match(/https?:\/\/[^\s\x27\x22/:]+:(\d+)\b/) : null;
+    if (usesHost && fixedMatch) {
+      return { kind: "host-fixed", port: fixedMatch[1] };
+    }
+    if (usesHost) {
+      return { kind: "host-only" };
+    }
+    return { kind: "generic" };
+  };
+
+  const curlEndpointLabel = parseCurlEndpoint(curlText);
+  const routedCurlPort = cell && cell.pd && cell.router ? cell.router.port : null;
+  const curlFooterInfo = describeCurlFooter(curlTemplate, curlText, routedCurlPort);
+
+  const renderAutoParenthetical = (text) => {
+    if (typeof text !== "string") return text;
+    const normalized = text.replace(/\s*\u00b7\s*/g, ", ");
+    const parts = normalized.split(/(\([^)]{1,28}\))/g);
+    if (parts.length === 1) return normalized;
+    return parts.map((part, i) =>
+      part.startsWith("(") && part.endsWith(")")
+        ? <span key={i} style={{ display: "inline-block", whiteSpace: "nowrap", maxWidth: "100%" }}>{part}</span>
+        : part
+    );
+  };
+
+  const renderButton = (item, dim, selectedId, stacked = false) => {
+    const checked = selectedId === item.id;
+    const disabled = !isEnabled(dim, item.id);
+    const rawReason = item.disableReason ?? item.disabledReason;
+    const disableReason = disabled && rawReason !== false
+      ? (typeof rawReason === "function"
+          ? rawReason(sel)
+          : rawReason) || "Not supported for the current selection"
+      : "";
+    const baseStyle = stacked ? s.stackedChoiceBase : s.hwChoiceBase;
+    return (
+      <label
+        key={item.id}
+        className="sg-command-visualizer-choice"
+        role="radio"
+        aria-checked={checked}
+        aria-disabled={disabled}
+        tabIndex={disabled ? -1 : (checked ? 0 : -1)}
+        style={{
+          ...baseStyle,
+          ...(checked ? s.checked : {}),
+          ...(disabled ? (checked ? { cursor: "default" } : s.disabled) : {}),
+        }}
+        title={disabled && !checked ? disableReason : ""}
+        onClick={(e) => {
+          if (disabled) {
+            e.preventDefault();
+            if (!checked && disableReason) flashBlockedNote(dim, disableReason);
+            return;
+          }
+          handleSelect(dim, item.id);
+        }}
+        onKeyDown={(e) => {
+          if (disabled) return;
+          if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowUp") {
+            const scope = e.currentTarget.closest('[role="radiogroup"]');
+            if (!scope) return;
+            const radios = [...scope.querySelectorAll('[role="radio"][aria-disabled="false"]')];
+            const pos = radios.indexOf(e.currentTarget);
+            if (pos < 0 || radios.length < 2) return;
+            e.preventDefault();
+            const delta = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+            const target = radios[(pos + delta + radios.length) % radios.length];
+            if (target) {
+              target.focus();
+              target.click();
+            }
+            return;
+          }
+          if (e.key !== "Enter" && e.key !== " ") return;
+          e.preventDefault();
+          handleSelect(dim, item.id);
+        }}
+      >
+        <input type="radio" checked={checked} disabled={disabled} readOnly style={{ display: "none" }} />
+        <span>{typeof item.label === "string" ? item.label.replace(/\s*\u00b7\s*/g, ", ") : item.label}</span>
+        {item.subtitle && (
+          <small style={{ ...s.hwSubtitle, ...(checked ? { color: "#ffffff" } : {}) }}>
+            {renderAutoParenthetical(item.subtitle)}
+          </small>
+        )}
+      </label>
+    );
+  };
+
+  const renderMultiChip = (item, dim, selectedIds) => {
+    if (item.required) {
+      return (
+        <span
+          key={item.id}
+          style={s.fixedChoicePill}
+          data-fixed="true"
+          title="Always enabled"
+        >
+          <span style={s.fixedChoiceDot} aria-hidden="true" />
+          <span>{typeof item.label === "string" ? item.label.replace(/\s*\u00b7\s*/g, ", ") : item.label}</span>
+          {item.subtitle && (
+            <small style={s.hwSubtitle}>{renderAutoParenthetical(item.subtitle)}</small>
+          )}
+        </span>
+      );
+    }
+    const checked = selectedIds.includes(item.id);
+    const disabled = optionDisabled(item, sel);
+    const rawReason = item.disableReason ?? item.disabledReason;
+    const disableReason = disabled
+      ? (typeof rawReason === "function" ? rawReason(sel) : rawReason) || "Not supported for the current selection"
+      : "";
+    return (
+      <button
+        key={item.id}
+        type="button"
+        className="sg-command-visualizer-choice sg-multi-chip"
+        aria-pressed={checked}
+        aria-disabled={disabled}
+        style={{
+          ...s.multiChipBase,
+          ...(checked ? s.checked : {}),
+          ...(disabled ? s.disabled : {}),
+        }}
+        title={disableReason}
+        onClick={(e) => {
+          if (disabled) {
+            e.preventDefault();
+            flashBlockedNote(dim, disableReason);
+            return;
+          }
+          handleMultiToggle(dim, item.id);
+        }}
+      >
+        <span
+          className="sg-multi-chip-icon"
+          aria-hidden="true"
+          style={{ display: "inline-flex", alignItems: "center", opacity: checked ? 1 : 0.65 }}
+        >
+          {renderUiIcon(checked ? "check" : "plus", 12)}
+        </span>
+        <span>{typeof item.label === "string" ? item.label.replace(/\s*\u00b7\s*/g, ", ") : item.label}</span>
+        {item.subtitle && (
+          <small style={{ ...s.hwSubtitle, ...(checked ? { color: "rgba(255,255,255,0.88)" } : {}) }}>
+            {renderAutoParenthetical(item.subtitle)}
+          </small>
+        )}
+      </button>
+    );
+  };
+
+  const visibleSelectorDims = isDynamic
+    ? matchDimSpecs.filter((d) => dynamicDimVisible(d, sel))
+    : [
+        ...matchDimSpecs.filter((d) => rowVisible(d, sel)),
+        ...overlayDimSpecs.filter((d) => rowVisible(d, sel)),
+      ];
+
+  if (commandBuilder) {
+    const scopeLabel = { base: "Setup", serve: "Server", request: "Request" };
+    const scopedDims = (scope) => overlayDimSpecs.filter((dim) => {
+      if ((dim.scope || "base") !== scope) return false;
+      if (dim.kind === "number") {
+        return typeof dim.showWhen !== "function" || dim.showWhen(sel);
+      }
+      return rowVisible(dim, sel);
+    });
+    const baseDims = scopedDims("base");
+    const serveDims = scopedDims("serve");
+    const requestDims = scopedDims("request");
+    const errors = builderMeta.errors || [];
+    const warnings = builderMeta.warnings || [];
+    const invalid = errors.length > 0;
+    const totalGpus = Number(sel.nodes) * Number(sel.gpus_per_node);
+    const topology = builderMeta.topology || {};
+    const verification = builderMeta.verification || {};
+    const scopeIsVerified = (scope) => scopedDims(scope).every((dim) => {
+      const option = (dim.options || []).find((entry) => entry.id === sel[dim.id]);
+      // A pick whose `soft` predicate is active is by definition outside the
+      // verified matrix — the scope badge must not keep reading Verified.
+      if (option && optionSoft(option, sel)) return false;
+      const predicate = option?.verifiedWhen ?? dim.verifiedWhen;
+      return typeof predicate === "function" ? !!predicate(sel) : predicate !== false;
+    });
+    const serveStatus = invalid
+      ? "error"
+      : (scopeIsVerified("serve") ? (verification.serve || verifyStatus) : "unverified");
+    const requestStatus = invalid
+      ? "error"
+      : (scopeIsVerified("request") ? (verification.request || verifyStatus) : "unverified");
+    const statusText = (status) => ({
+      verified: "Verified",
+      unverified: "Unverified",
+      "in-progress": "Verification in progress",
+      error: "Invalid configuration",
+    }[status] || "Unverified");
+    const selectedOption = (dim) => (dim.options || []).find((option) => option.id === sel[dim.id]);
+    const hardwareLabel = hwGroups.flatMap((group) => group.items)
+      .find((hardware) => hardware.id === sel.hw)?.label || sel.hw.toUpperCase();
+    const recommendedRecipe = recommendedBuilderRecipe(sel.hw, sel);
+    const recommendedIsVerified = !!recommendedRecipe && !recommendedRecipe.unverified
+      && (typeof recommendedRecipe.verifiedWhen !== "function" || recommendedRecipe.verifiedWhen(sel));
+    const recommendedInUse = !!recommendedRecipe
+      && (!recommendedIsVerified || serveStatus === "verified")
+      && Number(sel.nodes) === recommendedRecipe.nodes
+      && Number(sel.gpus_per_node) === recommendedRecipe.gpus_per_node
+      && sel.topology_mode === "auto"
+      && serveDims.every((dim) => {
+        if (typeof dim.showWhen === "function" && !dim.showWhen(sel)) return true;
+        const expected = recommendedRecipe[dim.id] ?? dim.default;
+        return expected === undefined
+          || String(sel[dim.id]) === String(expected)
+          || (sel[dim.id] === "auto" && (dim.id === "placement" || dim.default === "auto"));
+      });
+
+    const restoreRecommendedRecipe = () => {
+      if (!recommendedRecipe) return;
+      setSel((prev) => reseatHiddenPicks(normalizeBuilderSelection({
+        ...prev,
+        ...Object.fromEntries(serveDims
+          .map((dim) => [dim.id, recommendedRecipe[dim.id] ?? dim.default ?? dim.options?.[0]?.id])),
+        nodes: recommendedRecipe.nodes,
+        gpus_per_node: recommendedRecipe.gpus_per_node,
+        topology_mode: "auto",
+        tp_size: recommendedRecipe.tp_size,
+        ulysses_degree: recommendedRecipe.ulysses_degree,
+        ring_degree: recommendedRecipe.ring_degree,
+        ...(serveDims.some((dim) => dim.id === "placement")
+          ? { placement: recommendedRecipe.placement || "auto" }
+          : {}),
+      })));
+    };
+
+    const cleanBuilderText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
+
+    const renderBuilderChoice = (item, dim) => {
+      const checked = sel[dim.id] === item.id;
+      const disabled = !isEnabled(dim.id, item.id);
+      const soft = !disabled && optionSoft(item, sel);
+      const reason = disabled
+        ? item.disableReason || "Not available for this configuration"
+        : soft
+          ? item.softReason || "Runs, but this combination is not a verified recipe yet."
+          : "";
+      // aria-disabled instead of the disabled attribute: the control stays
+      // focusable and hoverable, so the reason is reachable by tooltip, by
+      // keyboard, and by the tap-feedback note below the row.
+      return (
+        <button
+          key={item.id}
+          type="button"
+          className="sgd-builder-choice"
+          data-selected={checked ? "true" : "false"}
+          data-blocked={disabled ? "true" : undefined}
+          data-soft={soft ? "true" : undefined}
+          aria-disabled={disabled}
+          aria-pressed={checked}
+          title={reason}
+          onClick={() => {
+            if (disabled) { flashBlockedNote(dim.id, reason); return; }
+            handleSelect(dim.id, item.id);
+          }}
+        >
+          <span className="sgd-builder-choice-dot" aria-hidden="true" />
+          <span>{cleanBuilderText(item.label)}</span>
+          {item.subtitle && <small>{renderAutoParenthetical(cleanBuilderText(item.subtitle))}</small>}
+        </button>
+      );
+    };
+
+    const renderBuilderDimension = (dim) => {
+      const currentOption = selectedOption(dim);
+      const dimDesc = cleanBuilderText(dim.description);
+      const optionDesc = cleanBuilderText(currentOption?.description);
+      const showOptionDesc = Boolean(optionDesc && optionDesc !== dimDesc);
+      const isCurrentSoft = Boolean(currentOption && optionSoft(currentOption, sel));
+      const softNoteText = isCurrentSoft
+        ? (cleanBuilderText(
+            typeof currentOption.softReason === "function"
+              ? currentOption.softReason(sel)
+              : currentOption.softReason
+          ) || "Not verified yet for this hardware configuration.")
+        : "";
+      return (
+        <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
+          <div className="sgd-builder-section-heading">
+            <span>{dim.title}</span>
+          </div>
+          <div className="sgd-builder-row-body">
+            <div
+              className="sgd-builder-choice-grid"
+              data-has-subtitles={visibleOptions(dim, sel).some((option) => Boolean(option.subtitle)) ? "true" : "false"}
+            >
+              {visibleOptions(dim, sel).map((option) => renderBuilderChoice(option, dim))}
+            </div>
+            {blockedNote && blockedNote.dim === dim.id && (
+              <p className="sgd-builder-blocked-note" role="status">
+                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
+                <span>{blockedNote.reason}</span>
+              </p>
+            )}
+            {(isCurrentSoft || dimDesc || showOptionDesc || dim.learnMore || dim.docsHref) && (
+              <div className="sgd-builder-row-note">
+                {isCurrentSoft && <p className="sgd-builder-soft-note">{softNoteText}</p>}
+                {dimDesc && <p>{dimDesc}</p>}
+                {showOptionDesc && <p>{optionDesc}</p>}
+                {(dim.learnMore || dim.docsHref) && (
+                  <div className="sgd-builder-row-links">
+                    {dim.learnMore && (
+                      <a href={dim.learnMore}>
+                        {renderUiIcon("info", 12)}
+                        Learn more
+                      </a>
+                    )}
+                    {dim.docsHref && (
+                      <a href={dim.docsHref}>
+                        {renderUiIcon("book", 12)}
+                        SGLang docs
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      );
+    };
+
+    const renderStepper = (key, label, detail) => {
+      const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
+      const disabled = typeof bounds.disabledWhen === "function" && bounds.disabledWhen(sel);
+      return (
+        <div className="sgd-builder-stepper-field">
+          <div>
+            <span>{label}</span>
+            {detail && <small>{detail}</small>}
+          </div>
+          <div className="sgd-builder-stepper" aria-label={label}>
+            <button
+              type="button"
+              aria-label={`Decrease ${label}`}
+              disabled={disabled || Number(sel[key]) <= bounds.min}
+              onClick={() => updateBuilderResource(key, -1)}
+            >{renderUiIcon("minus", 12)}</button>
+            {renderBuilderNumberInput({
+              identity: `resource-${key}`,
+              value: sel[key],
+              min: bounds.min,
+              max: bounds.max,
+              label,
+              disabled,
+              onCommit: (value) => setBuilderResource(key, value),
+            })}
+            <button
+              type="button"
+              aria-label={`Increase ${label}`}
+              disabled={disabled || Number(sel[key]) >= bounds.max}
+              onClick={() => updateBuilderResource(key, 1)}
+            >{renderUiIcon("plus", 12)}</button>
+          </div>
+        </div>
+      );
+    };
+
+    const renderBaseScope = () => (
+      <div className="sgd-builder-scope-panel" data-scope="base">
+        <section className="sgd-builder-section sgd-builder-row-section">
+          <div className="sgd-builder-section-heading"><span>Hardware</span></div>
+          <div className="sgd-builder-row-body">
+            <div className="sgd-builder-hardware-grid">
+              {hwGroups.flatMap((group) => group.items).map((item) => {
+                const selected = sel.hw === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="sgd-builder-hardware"
+                    data-selected={selected ? "true" : "false"}
+                    aria-pressed={selected}
+                    onClick={() => handleSelect("hw", item.id)}
+                  >
+                    <span className="sgd-builder-choice-dot" aria-hidden="true" />
+                    <span className="sgd-builder-hw-line">
+                      <strong>{cleanBuilderText(item.label)}</strong>
+                      {cleanBuilderText(item.subtitle) ? <small>{cleanBuilderText(item.subtitle)}</small> : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+        {recommendedRecipe && (
+          <section className="sgd-builder-recipe">
+            <div>
+              {/* Derived marks an estimated hardware recipe; an untested
+                  request does not turn a measured server into an estimate. */}
+              <span>{recommendedRecipe.unverified ? "Derived recipe" : "Recommended recipe"} / {hardwareLabel}</span>
+              <strong>
+                {[
+                  `${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node} GPU${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node === 1 ? "" : "s"}`,
+                  recommendedRecipe.tp_size > 1 && `TP ${recommendedRecipe.tp_size}`,
+                  `Ulysses ${recommendedRecipe.ulysses_degree}`,
+                  recommendedRecipe.ring_degree > 1 && `Ring ${recommendedRecipe.ring_degree}`,
+                  overlayDimSpecs.find((dim) => dim.id === "placement")?.options
+                    ?.find((option) => option.id === recommendedRecipe.placement)?.label
+                    || { resident: "Resident", fsdp: "FSDP", offload: "Offload" }[recommendedRecipe.placement],
+                ].filter(Boolean).join(", ")}
+              </strong>
+            </div>
+            <div>
+              {recommendedInUse
+                ? renderStatus(recommendedIsVerified ? "verified" : "unverified")
+                : <button type="button" className="sgd-builder-text-action" onClick={restoreRecommendedRecipe}>{renderUiIcon("check", 14)}<span>{recommendedIsVerified ? "Use verified recipe" : "Apply recipe"}</span></button>}
+            </div>
+          </section>
+        )}
+
+        <section className="sgd-builder-section sgd-builder-row-section">
+          <div className="sgd-builder-section-heading">
+            <span>Resources</span>
+            <small>{cleanBuilderText(builderMeta.topologySummary || "No valid topology")}</small>
+          </div>
+          <div className="sgd-builder-row-body">
+            <div className="sgd-builder-resource-grid">
+              {renderStepper("nodes", "Nodes")}
+              {renderStepper("gpus_per_node", "GPUs / node")}
+            </div>
+            {Number(sel.nodes) > 1 && (
+              <p className="sgd-builder-resource-summary">
+                {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} GPUs
+              </p>
+            )}
+            <button
+              type="button"
+              className="sgd-builder-text-action sgd-builder-topology-toggle"
+              aria-expanded={builderAdvanced}
+              onClick={() => setBuilderAdvanced((open) => !open)}
+            >
+              <span>Advanced topology</span>
+              <span className="sgd-builder-topology-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+            </button>
+            {builderAdvanced && (
+              <div className="sgd-builder-advanced">
+                <p>Auto uses an exact verified recipe when one exists. Manual values are allowed when the model constraints remain valid.</p>
+                <div className="sgd-builder-topology-inputs">
+                  {[
+                    ["tp_size", "Tensor parallel", [1, 2, 4, 8]],
+                    ["ulysses_degree", "Ulysses", [1, 2, 4, 8, 16]],
+                    ["ring_degree", "Ring", [1, 2, 4, 8]],
+                  ].map(([key, label, values]) => {
+                    const currentVal = Number(sel.topology_mode === "manual" ? sel[key] : (topology[key] || 1));
+                    const isOpen = openTopologySelect === key;
+                    const labelId = `${DEPLOYMENT_COMPONENT_ID}-topo-label-${key}`;
+                    const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`;
+                    const selectedIdx = Math.max(0, values.indexOf(currentVal));
+                    const openMenu = (startIdx) => {
+                      syncTopologyMenuLayout(key, values.length);
+                      setTopologyActiveIdx(Math.max(0, startIdx));
+                      setOpenTopologySelect(key);
+                    };
+                    const chooseValue = (value) => {
+                      editBuilderTopology(key, value);
+                      closeTopologySelect();
+                      const trigger = topologyTriggerRefs.current[key];
+                      if (trigger && typeof trigger.focus === "function") trigger.focus();
+                    };
+                    return (
+                      <div
+                        key={key}
+                        className="sgd-builder-topology-field"
+                        data-open={isOpen ? "true" : "false"}
+                        ref={(el) => { topologyFieldRefs.current[key] = el; }}
+                      >
+                        <span
+                          id={labelId}
+                          className="sgd-builder-topology-label"
+                          onClick={() => {
+                            const trigger = topologyTriggerRefs.current[key];
+                            if (trigger) trigger.focus();
+                            if (isOpen) closeTopologySelect();
+                            else openMenu(selectedIdx);
+                          }}
+                        >{label}</span>
+                        <div className="sgd-builder-select-wrap">
+                          <button
+                            type="button"
+                            ref={(el) => { topologyTriggerRefs.current[key] = el; }}
+                            className="sgd-builder-select-trigger"
+                            role="combobox"
+                            aria-haspopup="listbox"
+                            aria-expanded={isOpen}
+                            aria-controls={isOpen ? menuId : undefined}
+                            aria-labelledby={labelId}
+                            aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
+                            onClick={() => {
+                              if (isOpen) closeTopologySelect();
+                              else openMenu(selectedIdx);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                                e.preventDefault();
+                                if (!isOpen) {
+                                  openMenu(selectedIdx);
+                                } else {
+                                  const delta = e.key === "ArrowDown" ? 1 : -1;
+                                  setTopologyActiveIdx((idx) => (idx + delta + values.length) % values.length);
+                                }
+                              } else if (e.key === "Home" && isOpen) {
+                                e.preventDefault();
+                                setTopologyActiveIdx(0);
+                              } else if (e.key === "End" && isOpen) {
+                                e.preventDefault();
+                                setTopologyActiveIdx(values.length - 1);
+                              } else if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                if (!isOpen) openMenu(selectedIdx);
+                                else chooseValue(values[topologyActiveIdx] ?? currentVal);
+                              } else if (e.key === "Tab" && isOpen) {
+                                setOpenTopologySelect(null);
+                              }
+                            }}
+                          >
+                            <span className="sgd-builder-select-value">{currentVal}</span>
+                            <span className="sgd-builder-select-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                          </button>
+                          {isOpen && (
+                            <div
+                              id={menuId}
+                              role="listbox"
+                              aria-labelledby={labelId}
+                              className="sgd-builder-select-menu"
+                              data-align={topologyAlignEnd ? "end" : "start"}
+                              data-placement={topologyPlaceTop ? "top" : "bottom"}
+                              style={{ maxHeight: `${topologyMenuMaxH}px` }}
+                            >
+                              {values.map((value, idx) => {
+                                const active = value === currentVal;
+                                const highlighted = idx === topologyActiveIdx;
+                                return (
+                                  <button
+                                    key={value}
+                                    id={`${menuId}-opt-${idx}`}
+                                    type="button"
+                                    role="option"
+                                    tabIndex={-1}
+                                    aria-selected={active}
+                                    data-highlighted={highlighted ? "true" : "false"}
+                                    className="sgd-builder-select-option"
+                                    onMouseEnter={() => setTopologyActiveIdx(idx)}
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => chooseValue(value)}
+                                  >
+                                    <span>{value}</span>
+                                    {active && <span className="sgd-builder-select-check" aria-hidden="true">{renderUiIcon("check")}</span>}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  className="sgd-builder-text-action"
+                  disabled={sel.topology_mode === "auto"}
+                  onClick={() => setSel((prev) => normalizeBuilderSelection({ ...prev, topology_mode: "auto" }))}
+                >{renderUiIcon("reset", 14)}<span>Use automatic topology</span></button>
+              </div>
+            )}
+            {(errors.length > 0 || warnings.length > 0) && (
+              <div className="sgd-builder-messages" data-state={errors.length ? "error" : "warning"}>
+                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
+                <div className="sgd-builder-messages-body">
+                  {(errors.length ? errors : warnings).map((message, index) => <p key={index}>{message}</p>)}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {baseDims.map(renderBuilderDimension)}
+      </div>
+    );
+
+    const renderUnifiedRow = (dim) => {
+      if (!dim) return null;
+      const options = visibleOptions(dim, sel);
+      const currentOption = selectedOption(dim);
+      const recommended = typeof currentOption?.recommendedWhen === "function"
+        ? currentOption.recommendedWhen(sel)
+        : !!currentOption?.recommended;
+      const hasSubtitles = options.some((option) => Boolean(option.subtitle));
+      const resolvedValue = cleanBuilderText(builderMeta.resolvedSettings?.[dim.id]);
+      const currentLabel = cleanBuilderText(currentOption?.label);
+      const showResolved = Boolean(resolvedValue && resolvedValue !== currentLabel);
+      const dimDesc = cleanBuilderText(dim.description);
+      const optionDesc = cleanBuilderText(currentOption?.description);
+      const showOptionDesc = Boolean(optionDesc && optionDesc !== dimDesc);
+      const isCurrentSoft = Boolean(currentOption && optionSoft(currentOption, sel));
+      const softNoteText = isCurrentSoft
+        ? (cleanBuilderText(
+            typeof currentOption.softReason === "function"
+              ? currentOption.softReason(sel)
+              : currentOption.softReason
+          ) || "Not verified yet for this hardware configuration.")
+        : "";
+      const showRecTag = recommended && !/^recommended$/i.test(String(currentLabel || "").trim());
+      return (
+        <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
+          <div className="sgd-builder-section-heading">
+            <span>{dim.title}</span>
+            {(showResolved || showRecTag || (!recommended && dim.quality)) && (
+              <div className="sgd-builder-section-meta">
+                {showResolved && <small className="sgd-builder-resolved-val">{resolvedValue}</small>}
+                {showRecTag && <small className="sgd-builder-rec-tag">Recommended</small>}
+                {!recommended && dim.quality && <small>{cleanBuilderText(dim.quality)}</small>}
+              </div>
+            )}
+          </div>
+          <div className="sgd-builder-row-body">
+            {dim.kind === "number" ? (() => {
+              const unitText = dim.unit ?? "outputs";
+              const wideStepper = Number(dim.max) >= 10000;
+              return (
+                <div
+                  className="sgd-builder-stepper-field sgd-builder-stepper-field--inline"
+                  data-has-unit={unitText ? "true" : "false"}
+                >
+                  {unitText && (
+                    <div>
+                      <span>{unitText}</span>
+                    </div>
+                  )}
+                  <div className="sgd-builder-stepper" data-wide={wideStepper ? "true" : undefined} aria-label={dim.title}>
+                    <button
+                      type="button"
+                      aria-label={`Decrease ${dim.title}`}
+                      disabled={Number(sel[dim.id]) <= dim.min}
+                      onClick={() => setSel((prev) => ({
+                        ...prev,
+                        [dim.id]: Math.max(dim.min, Number(prev[dim.id]) - 1),
+                      }))}
+                    >{renderUiIcon("minus", 12)}</button>
+                    {renderBuilderNumberInput({
+                      identity: `dim-${dim.id}`,
+                      value: sel[dim.id],
+                      min: dim.min,
+                      max: dim.max,
+                      label: dim.title,
+                      onCommit: (value) => setSel((prev) => ({ ...prev, [dim.id]: value })),
+                    })}
+                    <button
+                      type="button"
+                      aria-label={`Increase ${dim.title}`}
+                      disabled={Number(sel[dim.id]) >= dim.max}
+                      onClick={() => setSel((prev) => ({
+                        ...prev,
+                        [dim.id]: Math.min(dim.max, Number(prev[dim.id]) + 1),
+                      }))}
+                    >{renderUiIcon("plus", 12)}</button>
+                  </div>
+                </div>
+              );
+            })() : (
+              <div className="sgd-builder-choice-grid" data-has-subtitles={hasSubtitles ? "true" : "false"}>
+                {options.map((option) => renderBuilderChoice(option, dim))}
+              </div>
+            )}
+            {blockedNote && blockedNote.dim === dim.id && (
+              <p className="sgd-builder-blocked-note" role="status">
+                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
+                <span>{blockedNote.reason}</span>
+              </p>
+            )}
+            {(isCurrentSoft || dimDesc || showOptionDesc || dim.learnMore || dim.docsHref) && (
+              <div className="sgd-builder-row-note">
+                {isCurrentSoft && <p className="sgd-builder-soft-note">{softNoteText}</p>}
+                {dimDesc && <p>{dimDesc}</p>}
+                {showOptionDesc && <p>{optionDesc}</p>}
+                {(dim.learnMore || dim.docsHref) && (
+                  <div className="sgd-builder-row-links">
+                    {dim.learnMore && (
+                      <a href={dim.learnMore}>
+                        {renderUiIcon("info", 12)}
+                        Learn more
+                      </a>
+                    )}
+                    {dim.docsHref && (
+                      <a href={dim.docsHref}>
+                        {renderUiIcon("book", 12)}
+                        SGLang docs
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      );
+    };
+
+    const renderBuilderMessages = () => (
+      (errors.length > 0 || warnings.length > 0) ? (
+        <div className="sgd-builder-messages" data-state={errors.length ? "error" : "warning"}>
+          <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
+          <div className="sgd-builder-messages-body">
+            {(errors.length ? errors : warnings).map((message, index) => <p key={index}>{message}</p>)}
+          </div>
+        </div>
+      ) : null
+    );
+
+    const renderServerScope = () => (
+      <div className="sgd-builder-scope-panel" data-scope="serve">
+        {serveDims.map(renderUnifiedRow)}
+        {renderBuilderMessages()}
+      </div>
+    );
+
+    const renderRequestScope = () => (
+      <div className="sgd-builder-scope-panel" data-scope="request">
+        {requestDims.map(renderUnifiedRow)}
+        {renderBuilderMessages()}
+      </div>
+    );
+
+    const renderScopeControls = () => {
+      if (builderScope === "base") return renderBaseScope();
+      if (builderScope === "serve") return renderServerScope();
+      return renderRequestScope();
+    };
+
+    const renderStatus = (status) => (
+      <span className="sgd-builder-status" data-status={status}>
+        <span aria-hidden="true" />
+        <span>{statusText(status)}</span>
+      </span>
+    );
+
+    const renderOutputCard = (type) => {
+      const serve = type === "serve";
+      const text = serve ? command : curlText;
+      const canExpand = text.split("\n").length > 9;
+      const expanded = serve ? serveExpanded : requestExpanded;
+      const setExpanded = serve ? setServeExpanded : setRequestExpanded;
+      const status = serve ? serveStatus : requestStatus;
+      const emphasized = builderScope === "base" || builderScope === type;
+      return (
+        <section
+          className="sgd-builder-output"
+          data-output={type}
+          data-emphasized={emphasized ? "true" : "false"}
+        >
+          <header>
+            <div className="sgd-builder-output-index"><span>{serve ? "1" : "2"}</span></div>
+            <div className="sgd-builder-output-title">
+              <strong>{serve ? "Serve" : "Request"}</strong>
+              <span>
+                {serve
+                  ? `${hardwareLabel} / ${activeRunMode === "docker" ? "Docker" : "Python"}`
+                  : "cURL"}
+              </span>
+            </div>
+            <div className="sgd-builder-output-actions">
+              {renderStatus(status)}
+              {(() => {
+                const copyVal = serve ? copied : curlCopied;
+                const isCopied = copyVal === "copied" || copyVal === true;
+                const isFailed = copyVal === "failed";
+                return (
+                  <button
+                    type="button"
+                    className="sgd-builder-copy"
+                    disabled={invalid}
+                    aria-label={isCopied ? "Copied" : isFailed ? "Copy failed" : "Copy command"}
+                    data-copied={isCopied ? "true" : undefined}
+                    data-copy-failed={isFailed ? "true" : undefined}
+                    onClick={serve ? handleCopy : copyCurl}
+                  >
+                    <svg className="sgd-builder-copy-glyph" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>
+                    <svg className="sgd-builder-copy-check" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.75 8.65 6.15 12.05 13.25 3.95" /></svg>
+                    <svg className="sgd-builder-copy-fail" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.55v2.75" /><circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" /></svg>
+                  </button>
+                );
+              })()}
+            </div>
+          </header>
+          {serve && runModes.length > 1 && (
+            <div className="sgd-builder-output-tabs" role="tablist" aria-label="Serve command format">
+              {runModes.map((mode) => (
+                <button
+                  type="button"
+                  role="tab"
+                  id={`${DEPLOYMENT_COMPONENT_ID}-serve-tab-${mode}`}
+                  aria-controls={`${DEPLOYMENT_COMPONENT_ID}-serve-panel`}
+                  aria-selected={activeRunMode === mode}
+                  data-selected={activeRunMode === mode ? "true" : "false"}
+                  key={mode}
+                  onClick={() => setRunMode(mode)}
+                ><span>{mode === "docker" ? "Docker" : "Python"}</span></button>
+              ))}
+            </div>
+          )}
+          {serve && Number(sel.nodes) > 1 && (
+            <div className="sgd-builder-node-fields">
+              <label>
+                <span>Head address</span>
+                <input
+                  value={builderHeadAddress}
+                  disabled={sel.hw === "xeon"}
+                  onChange={(event) => setBuilderHeadAddress(event.target.value)}
+                />
+              </label>
+              <label>
+                <span>Node rank</span>
+                {renderBuilderNumberInput({
+                  identity: "node-rank",
+                  value: builderNodeRank,
+                  min: 0,
+                  max: Number(sel.nodes) - 1,
+                  label: "Node rank",
+                  disabled: sel.hw === "xeon",
+                  onCommit: setBuilderNodeRank,
+                })}
+              </label>
+            </div>
+          )}
+          <div
+            className="sgd-builder-code"
+            role={serve && runModes.length > 1 ? "tabpanel" : undefined}
+            id={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-panel` : undefined}
+            aria-labelledby={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-tab-${activeRunMode}` : undefined}
+          >
+            <pre
+              className={expanded ? "is-expanded" : ""}
+              ref={bindOverflowX(`builder-${type}`)}
+              onScroll={(e) => syncOverflowAttr(e.currentTarget)}
+            ><code>{text}</code></pre>
+          </div>
+          {invalid && (
+            <div className="sgd-builder-output-error">
+              <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
+              <span>{errors[0]}</span>
+            </div>
+          )}
+          <footer>
+            {canExpand && (
+              <button type="button" className="sgd-builder-text-action" onClick={() => setExpanded(!expanded)}>
+                <span style={{ display: "inline-grid", alignItems: "center", justifyItems: "start" }}>
+                  <span style={{ gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px", visibility: expanded ? "hidden" : "visible" }} aria-hidden={expanded || undefined}>
+                    {renderUiIcon("chevrons-up-down", 14)}
+                    <span>Expand</span>
+                  </span>
+                  <span style={{ gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px", visibility: expanded ? "visible" : "hidden" }} aria-hidden={!expanded || undefined}>
+                    {renderUiIcon("chevrons-down-up", 14)}
+                    <span>Collapse</span>
+                  </span>
+                </span>
+              </button>
+            )}
+            <div>
+              <button type="button" className="sgd-builder-text-action" onClick={(e) => openModal("env", e.currentTarget)}>
+                {renderUiIcon("env", 14)}
+                <span>Variables</span>
+              </button>
+            </div>
+          </footer>
+        </section>
+      );
+    };
+
+    return (
+      <section
+        id={DEPLOYMENT_COMPONENT_ID}
+        className="not-prose sg-command-visualizer sgd-command-builder"
+        aria-label={`${config.modelName} command builder`}
+      >
+        <div className="sgd-builder-scope-tabs" role="tablist" aria-label="Command builder scope">
+          {["base", "serve", "request"].map((scope, idx, scopes) => (
+            <button
+              type="button"
+              role="tab"
+              key={scope}
+              tabIndex={builderScope === scope ? 0 : -1}
+              aria-label={scopeLabel[scope]}
+              aria-selected={builderScope === scope}
+              aria-controls={`${DEPLOYMENT_COMPONENT_ID}-controls`}
+              data-active={builderScope === scope ? "true" : "false"}
+              onClick={() => setBuilderScope(scope)}
+              onKeyDown={(e) => {
+                if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+                e.preventDefault();
+                const nextIdx = e.key === "Home" ? 0
+                  : e.key === "End" ? scopes.length - 1
+                  : (idx + (e.key === "ArrowRight" ? 1 : -1) + scopes.length) % scopes.length;
+                setBuilderScope(scopes[nextIdx]);
+                const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
+                if (btns && btns[nextIdx]) btns[nextIdx].focus();
+              }}
+            >
+              <span>{scopeLabel[scope]}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="sgd-builder-main" data-scope={builderScope}>
+          <div
+            id={`${DEPLOYMENT_COMPONENT_ID}-controls`}
+            className="sgd-builder-controls"
+            role="tabpanel"
+            aria-label={`${scopeLabel[builderScope]} settings`}
+          >
+            {renderScopeControls()}
+          </div>
+          <div className="sgd-builder-output-rail">
+            {builderScope !== "request" && renderOutputCard("serve")}
+            {builderScope !== "serve" && renderOutputCard("request")}
+          </div>
+        </div>
+
+        {builderScope === "serve" && (
+          <p className="sgd-builder-docs-tip">
+            <strong>Tip:</strong> For more server options, see the{" "}
+            <a href="/docs/sglang-diffusion/api/cli">CLI reference</a>.
+          </p>
+        )}
+
+        {modal === "env" && (
+          <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Command variables" className="sg-modal-box" style={s.modalBox} onClick={(event) => event.stopPropagation()}>
+              <div className="sg-modal-head" style={s.modalHeader}>
+                <div style={s.modalTitle}>Command variables</div>
+                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
+                  {renderUiIcon("close")}
+                </button>
+              </div>
+              <div className="sg-modal-body">
+              {["command", "curl"].map((target) => placeholderGroups[target].length > 0 && (
+                <div key={target}>
+                  <div style={s.sectionHeading}>{target === "command" ? "Serve" : "Request"}</div>
+                  <div className="sg-modal-form-grid" style={s.formGrid}>
+                    {placeholderGroups[target].map(({ key, label }, fieldIndex) => {
+                      const inputId = `sg-dep-builder-env-${target}-${key}`;
+                      return (
+                        <div key={key} style={s.formField}>
+                          <label htmlFor={inputId} style={s.formLabel}>
+                            <span>{label}</span>
+                            <span style={s.formKeyBadge}>{key}</span>
+                          </label>
+                          <input
+                            id={inputId}
+                            className="sg-command-input"
+                            style={s.formInput}
+                            autoFocus={target === "command" && fieldIndex === 0}
+                            value={envDraft[key] ?? ""}
+                            onChange={(event) => setEnvDraft({ ...envDraft, [key]: event.target.value })}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+              </div>
+              <div className="sg-modal-foot" style={s.modalFooter}>
+                <p style={s.modalFooterNote}>Saved locally in browser storage across cookbooks.</p>
+                <div className="sg-modal-actions" style={s.modalActionGrid}>
+                  <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
+                  <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); closeModal(); }}><span>Save</span></button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  const selectedHwDesc = hwGroups.flatMap((g) => g.items).find((item) => item.id === sel.hw)?.description || "";
+  const dynamicNote = typeof config.note === "function" ? config.note(sel) : config.note;
+  const showVerifyBadge = !isDynamic || typeof config.verificationStatus === "function" || !!config.verifyStatus;
+  const showCurlBtn = !!config.curl;
+  const showEnvBtn = Object.keys(config.placeholders || {}).length > 0;
+  const commentOnlyLines = isCommentOnlyCmd
+    ? command.trim().split("\n").map((line) => line.replace(/^#\s?/, "").trim()).filter(Boolean)
+    : [];
+
+  return (
+    <div
+      id={DEPLOYMENT_COMPONENT_ID}
+      style={s.container}
+      className="not-prose sg-command-visualizer"
+    >
+      <div className="sg-visualizer-flow" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+      {hwGroups.length > 0 && (
+        <div style={s.cardColumn} role="radiogroup" aria-label="Hardware Platform">
+          <div style={s.title}>Hardware Platform</div>
+          {hwGroups.map((g, groupIndex) => (
+            <div
+              key={g.label || "hardware"}
+              className="sg-dep-row"
+              style={groupIndex > 0 ? s.vendorRowSeparated : s.vendorRow}
+            >
+              {g.label && (
+                <div className="sg-dep-row-label" style={s.vendorLabel}>
+                  {g.label}
+                </div>
+              )}
+              <div className="sg-hw-choices" style={s.hwItemsRow}>
+                {g.items.map((item) => renderButton(item, "hw", sel.hw))}
+                {selectedHwDesc && g.items.some((item) => item.id === sel.hw) && (
+                  <p style={s.rowCaption}>{selectedHwDesc}</p>
+                )}
+              </div>
+            </div>
+          ))}
+          {blockedNote && blockedNote.dim === "hw" && (
+            <p className="sg-dep-blocked-note" role="status">
+              <span aria-hidden="true">{renderUiIcon("warning")}</span>
+              <span>{blockedNote.reason}</span>
+            </p>
+          )}
+        </div>
+      )}
+
+      {visibleSelectorDims.length > 0 && (
+        <div style={s.cardColumn}>
+          {visibleSelectorDims.map((d, rowIndex) => {
+            const rowTitle = typeof d.title === "function" ? d.title(sel) : d.title;
+            if (d.kind === "text") {
+              const inputId = `${DEPLOYMENT_COMPONENT_ID}-field-${d.id}`;
+              return (
+                <div key={d.id} className="sg-dep-row" style={rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow}>
+                  <label htmlFor={inputId} className="sg-dep-row-label" style={s.selectorRowLabel}>
+                    {rowTitle}
+                  </label>
+                  <div className="sg-sel-choices" style={s.hwItemsRow}>
+                    <input
+                      id={inputId}
+                      type="text"
+                      className="sg-command-input"
+                      value={String(sel[d.id] ?? "")}
+                      placeholder={d.placeholder || ""}
+                      onChange={(e) => handleTextChange(d.id, e.target.value)}
+                      style={s.inlineTextInput}
+                    />
+                  </div>
+                </div>
+              );
+            }
+            const opts = isDynamic ? resolveDimOptions(d, sel) : visibleOptions(d, sel);
+            const displayVal = typeof d.getValue === "function" ? d.getValue(sel) : sel[d.id];
+            if (d.kind === "multi") {
+              const selectedList = Array.isArray(displayVal) ? displayVal : [];
+              return (
+                <div key={d.id} className="sg-dep-row" style={rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow}>
+                  <div className="sg-dep-row-label" style={s.selectorRowLabel}>{rowTitle}</div>
+                  <div
+                    className="sg-sel-choices"
+                    role="group"
+                    aria-label={rowTitle}
+                    style={s.hwItemsRow}
+                  >
+                    {opts.map((item) => renderMultiChip(item, d.id, selectedList))}
+                    {blockedNote && blockedNote.dim === d.id && (
+                      <p className="sg-dep-blocked-note" role="status" style={{ flexBasis: "100%", margin: "2px 0 0" }}>
+                        <span aria-hidden="true">{renderUiIcon("warning")}</span>
+                        <span>{blockedNote.reason}</span>
+                      </p>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+            const isSingle = opts.length === 1;
+            const stackRow = opts.some((o) => o.subtitle && (
+              String(o.subtitle).length > 14
+              || (String(o.label || "").length + String(o.subtitle).length) > 28
+            ));
+            const selectedDesc = opts.find((o) => o.id === displayVal)?.description || "";
+            return (
+              <div key={d.id} className="sg-dep-row" style={{ ...(rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow), ...(isSingle && stackRow ? { alignItems: "center" } : {}) }}>
+                <div className="sg-dep-row-label" style={{ ...s.selectorRowLabel, ...(stackRow && !isSingle ? { minHeight: "44px" } : {}) }}>{rowTitle}</div>
+                <div
+                  className="sg-sel-choices"
+                  role={isSingle ? undefined : "radiogroup"}
+                  aria-label={isSingle ? undefined : rowTitle}
+                  data-stacked={stackRow && !isSingle ? "true" : undefined}
+                  style={s.hwItemsRow}
+                >
+                  {isSingle ? (
+                    <span
+                      style={{
+                        ...s.fixedChoicePill,
+                        ...(stackRow ? { flexDirection: "column", alignItems: "flex-start", gap: "2px" } : {}),
+                      }}
+                      data-fixed="true"
+                    >
+                      {stackRow ? (
+                        <>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                            <span style={s.fixedChoiceDot} aria-hidden="true" />
+                            <span>{typeof opts[0].label === "string" ? opts[0].label.replace(/\s*\u00b7\s*/g, ", ") : opts[0].label}</span>
+                          </span>
+                          {opts[0].subtitle && <small style={s.hwSubtitle}>{typeof opts[0].subtitle === "string" ? opts[0].subtitle.replace(/\s*\u00b7\s*/g, ", ") : opts[0].subtitle}</small>}
+                        </>
+                      ) : (
+                        <>
+                          <span style={s.fixedChoiceDot} aria-hidden="true" />
+                          <span>{typeof opts[0].label === "string" ? opts[0].label.replace(/\s*\u00b7\s*/g, ", ") : opts[0].label}</span>
+                          {opts[0].subtitle && <small style={s.hwSubtitle}>{typeof opts[0].subtitle === "string" ? opts[0].subtitle.replace(/\s*\u00b7\s*/g, ", ") : opts[0].subtitle}</small>}
+                        </>
+                      )}
+                    </span>
+                  ) : (
+                    opts.map((item) => renderButton(item, d.id, displayVal, stackRow))
+                  )}
+                  {selectedDesc && <p style={s.rowCaption}>{selectedDesc}</p>}
+                  {blockedNote && blockedNote.dim === d.id && (
+                    <p className="sg-dep-blocked-note" role="status" style={{ flexBasis: "100%", margin: "2px 0 0" }}>
+                      <span aria-hidden="true">{renderUiIcon("warning")}</span>
+                      <span>{blockedNote.reason}</span>
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {dynamicNote && (
+            <div role="note" style={s.cardNote}>
+              <span style={{ display: "inline-flex", flexShrink: 0, marginTop: "2px" }} aria-hidden="true">
+                {renderUiIcon("info", 13)}
+              </span>
+              <span>{dynamicNote}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Command box */}
+      <div className="sg-dep-cmd-card" style={{ ...s.card, alignItems: "flex-start" }}>
+        <div
+          className="sg-dep-cmd-title"
+          style={{
+            ...s.title,
+            display: "flex",
+            alignItems: "center",
+            boxSizing: "border-box",
+            ...(((cell && cell.redirect) || isCommentOnlyCmd)
+              ? { minHeight: "38px", paddingTop: "18px", lineHeight: "16px" }
+              : { minHeight: "36px", paddingTop: "1px", lineHeight: "16px" }),
+          }}
+        >
+          <span>Command</span>
+        </div>
+        <div style={s.commandWrap}>
+          {cell && cell.redirect ? (
+            cell.warn && (
+              <div style={s.mtpWarn}>
+                <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                <div>{renderWarn(cell.warn)}</div>
+              </div>
+            )
+          ) : isCommentOnlyCmd ? (
+            <div style={s.mtpWarn} role="status">
+              <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                {commentOnlyLines.map((line, i) => <div key={i}>{line}</div>)}
+              </div>
+            </div>
+          ) : (<>
+            <div className="sg-cmd-head" style={s.commandHeader}>
+              <div className="sg-cmd-head-left" style={s.headerLeft}>
+                {showVerifyBadge && (
+                  <div
+                    style={s.badge(verifyStatus)}
+                    title={verifyStatus === "in-progress" ? "Final verification in progress" : undefined}
+                  >
+                    <span style={s.badgeDot(verifyStatus)} />
+                    <span>{VERIFY_LABEL[verifyStatus]}</span>
+                  </div>
+                )}
+                {runModes.length > 1 ? (
+                  <div style={s.runModeWrap} role="tablist" aria-label="Output format">
+                    {runModes.map((mode, index) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className="sg-command-visualizer-tab"
+                        tabIndex={activeRunMode === mode ? 0 : -1}
+                        style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
+                        onClick={() => setRunMode(mode)}
+                        onKeyDown={(e) => {
+                          if (runModes.length < 2) return;
+                          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+                          e.preventDefault();
+                          const nextIdx = e.key === "Home" ? 0
+                            : e.key === "End" ? runModes.length - 1
+                            : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
+                          setRunMode(runModes[nextIdx]);
+                          const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
+                          if (btns && btns[nextIdx]) btns[nextIdx].focus();
+                        }}
+                        role="tab"
+                        id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
+                        aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
+                        aria-selected={activeRunMode === mode}
+                      >
+                        <span>{mode === "docker" ? "Docker" : "Python"}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <span style={s.commandFormatLabel}>
+                    {isDynamic ? "Shell" : (activeRunMode === "docker" ? "Docker" : "Python")}
+                  </span>
+                )}
+              </div>
+              <div className="sg-cmd-head-actions" style={s.iconRow}>
+                <button
+                  type="button"
+                  className="sg-command-action-btn"
+                  data-copied={copied === "copied" || copied === true ? "true" : undefined}
+                  data-copy-failed={copied === "failed" ? "true" : undefined}
+                  style={s.iconButton}
+                  onClick={handleCopy}
+                >
+                  {renderCopyLabel(copied)}
+                </button>
+                {showCurlBtn && (
+                  <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={(e) => openModal("curl", e.currentTarget)}>
+                    {renderUiIcon("curl")}
+                    <span>cURL</span>
+                  </button>
+                )}
+                {showEnvBtn && (
+                  <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={(e) => openModal("env", e.currentTarget)}>
+                    {renderUiIcon("env")}
+                    <span>Env</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            <pre
+              className="sg-cmd-pre"
+              role={runModes.length > 1 ? "tabpanel" : undefined}
+              id={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-panel` : undefined}
+              aria-labelledby={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-tab-${activeRunMode}` : undefined}
+              style={s.commandPre}
+            >
+              {command.split("\n").map((line, i, lines) => (
+                <span key={i} style={s.commandLine}>{line}{i < lines.length - 1 ? "\n" : ""}</span>
+              ))}
+            </pre>
+            {cell && cell.warn && (
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
+                <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                <div>{renderWarn(cell.warn)}</div>
+              </div>
+            )}
+            {mtpHint && (
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
+                <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                <div>Speculative decoding ({specAlgoName}) is on. SGLang {specDefaultMrr === 48 ? "resets" : "defaults"} <code>--max-running-requests</code> to <strong>{specDefaultMrr}</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</div>
+              </div>
+            )}
+            {specPinnedHint && (
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
+                <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("info")}</span>
+                <div>Speculative decoding ({specAlgoName}) is on and this recipe pins <code>--max-running-requests</code> to <strong>{specMrrValue}</strong>. Adjust it to match your target concurrency. Removing the flag falls back to <strong>{specDefaultMrr}</strong>.</div>
+              </div>
+            )}
+            {recipeId && ratingAvailable && (
+              <div style={s.commandFooter} className="sg-recipe-rating-bar" aria-busy={!rating || ratingBusy}>
+                <span>
+                  Did this recipe work for you?
+                  {ratingError && (
+                    <span role="status" style={{ marginLeft: "8px", color: isDark ? "#fca5a5" : "#b91c1c" }}>
+                      {ratingError}
+                    </span>
+                  )}
+                </span>
+                <div style={s.ratingGroup} role="group" aria-label="Recipe feedback">
+                  <button
+                    type="button"
+                    className="sg-recipe-rating-btn"
+                    disabled={ratingBusy}
+                    aria-pressed={rating ? rating.mine === "up" : false}
+                    aria-label={rating ? `This recipe worked (${rating.up})` : "This recipe worked"}
+                    onClick={() => castVote("up")}
+                    style={s.ratingButton("up", rating ? rating.mine === "up" : false, ratingBusy)}
+                  >
+                    {renderUiIcon("up", 14)}
+                    <span style={{ lineHeight: 1 }}>{rating ? rating.up : 0}</span>
+                  </button>
+                  <span style={s.ratingDivider} aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="sg-recipe-rating-btn"
+                    disabled={ratingBusy}
+                    aria-pressed={rating ? rating.mine === "down" : false}
+                    aria-label={rating ? `This recipe did not work (${rating.down})` : "This recipe did not work"}
+                    onClick={() => castVote("down")}
+                    style={s.ratingButton("down", rating ? rating.mine === "down" : false, ratingBusy)}
+                  >
+                    {renderUiIcon("down", 14)}
+                    <span style={{ lineHeight: 1 }}>{rating ? rating.down : 0}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </>)}
+        </div>
+      </div>
+      {activeRunMode === "python" && config.pythonCommandNote && (() => {
+        const note = typeof config.pythonCommandNote === "function"
+          ? config.pythonCommandNote(sel)
+          : config.pythonCommandNote;
+        return note ? (
+          <div role="note" className="sg-dep-footer-note" style={{
+            padding: "6px 12px",
+            fontSize: "12px",
+            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "2px 6px",
+          }}>
+            <strong style={{ color: isDark ? "#ededed" : "#171717" }}>
+              {note.text}
+            </strong>{" "}
+            <a href={note.href} style={{
+              color: isDark ? "#FDBA74" : "#C2410C",
+              fontWeight: 600,
+              textDecoration: "underline",
+              textUnderlineOffset: "0.34em",
+              textDecorationThickness: "1px",
+              textDecorationSkipInk: "none",
+              textDecorationColor: "currentColor",
+            }}>
+              {note.label}
+            </a>
+          </div>
+        ) : null;
+      })()}
+
+      {/* Benchmark card (only with a `benchmarks` prop + matched cell). */}
+      {benchmarks && cell && renderBenchmarkCard(benchEntry)}
+
+      {/* Playground link — scrollIntoView, not an href, so the hash (which
+          carries the selection) isn't overwritten. */}
+      {(isDynamic ? config.showPlaygroundLink === true : config.showPlaygroundLink !== false) && (
+        <div
+          className="sg-dep-footer-note"
+          style={{
+            padding: "6px 12px",
+            fontSize: "12px",
+            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "2px 6px",
+          }}
+        >
+          <span>Need to go beyond the verified matrix?</span>
+          <button
+            type="button"
+            onClick={() => {
+              const el = document.getElementById("playground");
+              if (el) el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+            }}
+            style={{
+              background: "transparent",
+              border: "none",
+              padding: 0,
+              color: isDark ? "#FDBA74" : "#C2410C",
+              cursor: "pointer",
+              fontSize: "12px",
+              fontWeight: 600,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
+            }}
+          >
+            <span style={{ textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" }}>Open the Playground</span>
+            {renderUiIcon("arrow-right", 12)}
+          </button>
+        </div>
+      )}
+
+      {/* Agentic long-context link (opt-in per page) — same scroll-only pattern. */}
+      {agenticLink && (
+        <div
+          style={{
+            padding: "0 12px 6px",
+            fontSize: "12px",
+            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "2px 6px",
+          }}
+        >
+          <span>Need to serve agentic long-context workloads?</span>
+          <button
+            type="button"
+            onClick={() => {
+              const el = document.getElementById(agenticLink);
+              if (el) el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+            }}
+            style={{
+              background: "transparent",
+              border: "none",
+              padding: 0,
+              color: isDark ? "#FDBA74" : "#C2410C",
+              cursor: "pointer",
+              fontSize: "12px",
+              fontWeight: 600,
+              lineHeight: "1.55",
+              textAlign: "left",
+              display: "inline",
+            }}
+          >
+            <span
+              style={{
+                textDecoration: "underline",
+                textUnderlineOffset: "0.34em",
+                textDecorationThickness: "1px",
+                textDecorationSkipInk: "none",
+              }}
+            >
+              Jump to the Agentic Long-Context{" "}
+              <span style={{ whiteSpace: "nowrap" }}>
+                section
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    verticalAlign: "-0.15em",
+                    marginLeft: "4px",
+                  }}
+                >
+                  {renderUiIcon("arrow-right", 12)}
+                </span>
+              </span>
+            </span>
+          </button>
+        </div>
+      )}
+      </div>
+
+      {/* cURL modal */}
+      {modal === "curl" && (
+        <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+          <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+            <div className="sg-modal-head" style={s.modalHeader}>
+              <div>
+                <div style={s.modalTitle}>cURL example</div>
+                <div style={s.modalSubtitle}>{modelName || "(unresolved)"}</div>
+              </div>
+              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
+                {renderUiIcon("close")}
+              </button>
+            </div>
+            <div className="sg-modal-body">
+              <div style={s.commandWrap}>
+                <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+                  <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                    {curlEndpointLabel}
+                  </span>
+                  <button
+                    type="button"
+                    className="sg-command-action-btn"
+                    data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                    data-copy-failed={curlCopied === "failed" ? "true" : undefined}
+                    style={s.iconButton}
+                    onClick={copyCurl}
+                  >
+                    {renderCopyLabel(curlCopied)}
+                  </button>
+                </div>
+                <pre className="sg-cmd-pre" style={s.commandPre}>{curlText}</pre>
+              </div>
+            </div>
+            <div className="sg-modal-foot" style={s.modalFooter}>
+              <p style={s.modalFooterNote}>
+                {curlFooterInfo.kind === "host-and-port" && (<>Host and port come from <span style={s.modalFooterCode}>CURL_HOST</span> and <span style={s.modalFooterCode}>{curlFooterInfo.portVar || "CURL_PORT"}</span>.</>)}
+                {curlFooterInfo.kind === "host-routed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is set by the PD router.</>)}
+                {curlFooterInfo.kind === "host-fixed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is fixed by this recipe.</>)}
+                {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
+                {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
+              </p>
+              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
+                {renderUiIcon("env")}
+                <span>Open Env</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Env modal */}
+      {modal === "env" && (
+        <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+          <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+            <div className="sg-modal-head" style={s.modalHeader}>
+              <div style={s.modalTitle}>Env / placeholder values</div>
+              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
+                {renderUiIcon("close")}
+              </button>
+            </div>
+            <div className="sg-modal-body">
+            {placeholderGroups.curl.length > 0 && (
+              <div>
+                <div style={{ ...s.sectionHeading, marginTop: 0 }}>cURL placeholders</div>
+                <div className="sg-modal-form-grid" style={s.formGrid}>
+                  {placeholderGroups.curl.map(({ key, label }, fieldIndex) => {
+                    const inputId = `sg-dep-env-curl-${key}`;
+                    return (
+                      <div key={key} style={s.formField}>
+                        <label htmlFor={inputId} style={s.formLabel}>
+                          <span>{label}</span>
+                          <span style={s.formKeyBadge}>{key}</span>
+                        </label>
+                        <input
+                          id={inputId}
+                          className="sg-command-input"
+                          style={s.formInput}
+                          autoFocus={fieldIndex === 0}
+                          value={envDraft[key] ?? ""}
+                          onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {placeholderGroups.command.length > 0 && (
+              <div>
+                <div style={s.sectionHeading}>Command placeholders</div>
+                <div className="sg-modal-form-grid" style={s.formGrid}>
+                  {placeholderGroups.command.map(({ key, label }, fieldIndex) => {
+                    const inputId = `sg-dep-env-cmd-${key}`;
+                    return (
+                      <div key={key} style={s.formField}>
+                        <label htmlFor={inputId} style={s.formLabel}>
+                          <span>{label}</span>
+                          <span style={s.formKeyBadge}>{key}</span>
+                        </label>
+                        <input
+                          id={inputId}
+                          className="sg-command-input"
+                          style={s.formInput}
+                          autoFocus={placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                          value={envDraft[key] ?? ""}
+                          onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            </div>
+            <div className="sg-modal-foot" style={s.modalFooter}>
+              <p style={s.modalFooterNote}>
+                Host, port, and token apply to every cookbook page. Other values apply to this page.
+              </p>
+              <div className="sg-modal-actions" style={s.modalActionGrid}>
+                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
+                <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); closeModal(); }}><span>Save</span></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* "Reproduce" modal — benchmark commands for the current selection. */}
+      {modal === "bench" && benchEntry && (() => {
+        const bc = buildBenchCommands(benchEntry, sel);
+        if (!bc) return null;
+        const selSummary = [
+          sel.hw && sel.hw.toUpperCase(),
+          sel.variant,
+          sel.quant && sel.quant.toUpperCase(),
+          sel.strategy,
+          sel.kvDsaPair,
+          sel.nodes,
+        ]
+          .filter((part) => part !== undefined && part !== null && part !== "")
+          .join(" / ");
+        let selConc = null;
+        let speedCmd = null;
+        if (bc.speed) {
+          selConc = bc.speed.concurrencies.includes(benchConc)
+            ? benchConc : bc.speed.concurrencies[0];
+          const w = bc.speed.workload;
+          speedCmd = interpolate(bc.speed.template, {
+            ...env,
+            DATASET: w.dataset,
+            ISL: w.isl,
+            OSL: w.osl,
+            MAX_CONCURRENCY: selConc,
+            NUM_PROMPTS: bc.speed.numPromptsOf(selConc),
+          }, modelName);
+        }
+        // Accuracy chip-selected; stale benchAcc falls back to the first eval.
+        let selAcc = null;
+        let accCmd = null;
+        if (bc.accuracy.length > 0) {
+          selAcc = bc.accuracy.find((a) => a.key === benchAcc) || bc.accuracy[0];
+          accCmd = interpolate(selAcc.template, env, modelName);
+        }
+        return (
+          <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+              <div className="sg-modal-head" style={s.modalHeader}>
+                <div style={s.modalTitle}>Benchmark commands</div>
+                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
+                  {renderUiIcon("close")}
+                </button>
+              </div>
+              <div className="sg-modal-body">
+              <p style={{ fontSize: 11, lineHeight: 1.65, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 12px" }}>
+                For <code>{selSummary}</code>. Start the server with the Deploy command above, then run these against it.
+              </p>
+
+              {selAcc && (
+                <div>
+                  <div style={s.sectionHeading}>Accuracy</div>
+                  {bc.accuracy.length > 1 && (
+                    <div style={s.benchChipRow}>
+                      <span style={{ fontSize: 11, opacity: 0.7 }}>Benchmark:</span>
+                      {bc.accuracy.map((a) => (
+                        <button
+                          key={a.key}
+                          type="button"
+                          className="sg-command-visualizer-choice"
+                          aria-pressed={a.key === selAcc.key}
+                          style={{ ...s.benchChip, ...(a.key === selAcc.key ? s.benchChipActive : {}) }}
+                          onClick={() => setBenchAcc(a.key)}
+                        >
+                          {a.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ ...s.commandWrap, marginBottom: 6 }}>
+                    <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+                      <span style={{ fontSize: 11, lineHeight: 1.2, opacity: 0.7 }}>{selAcc.label}</span>
+                      <button
+                        type="button"
+                        className="sg-command-action-btn"
+                        data-copied={benchCopied === "acc" ? "true" : undefined}
+                        data-copy-failed={benchCopied === "acc:failed" ? "true" : undefined}
+                        style={s.iconButton}
+                        onClick={() => copyBench("acc", accCmd)}
+                      >
+                        {renderCopyLabel(benchCopied === "acc" ? "copied" : benchCopied === "acc:failed" ? "failed" : false)}
+                      </button>
+                    </div>
+                    <pre className="sg-cmd-pre" style={s.commandPre}>{accCmd}</pre>
+                  </div>
+                  {bc.accuracy.length > 1 && (
+                    <p style={{ fontSize: 11, opacity: 0.7, margin: "0 0 4px" }}>
+                      Switch the benchmark chip to see each evaluation command.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {bc.speed && (
+                <div>
+                  <div style={s.sectionHeading}>Speed</div>
+                  {bc.speed.concurrencies.length > 1 && (
+                    <div style={s.benchChipRow}>
+                      <span style={{ fontSize: 11, opacity: 0.7 }}>Max concurrency:</span>
+                      {bc.speed.concurrencies.map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          className="sg-command-visualizer-choice"
+                          aria-pressed={c === selConc}
+                          style={{ ...s.benchChip, ...(c === selConc ? s.benchChipActive : {}) }}
+                          onClick={() => setBenchConc(c)}
+                        >
+                          {c}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ ...s.commandWrap, marginBottom: 6 }}>
+                    <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+                      <span style={{ fontSize: 11, lineHeight: 1.2, opacity: 0.7 }}>max-concurrency = {selConc}</span>
+                      <button
+                        type="button"
+                        className="sg-command-action-btn"
+                        data-copied={benchCopied === "speed" ? "true" : undefined}
+                        data-copy-failed={benchCopied === "speed:failed" ? "true" : undefined}
+                        style={s.iconButton}
+                        onClick={() => copyBench("speed", speedCmd)}
+                      >
+                        {renderCopyLabel(benchCopied === "speed" ? "copied" : benchCopied === "speed:failed" ? "failed" : false)}
+                      </button>
+                    </div>
+                    <pre className="sg-cmd-pre" style={s.commandPre}>{speedCmd}</pre>
+                  </div>
+                  <p style={{ fontSize: 11, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 4px" }}>
+                    One command: switch the concurrency chip (or edit <code>--max-concurrency</code>) to reproduce each Speed column.
+                  </p>
+                </div>
+              )}
+              </div>
+              <div className="sg-modal-foot" style={s.modalFooter}>
+                <p style={s.modalFooterNote}>
+                  Edit <span style={s.modalFooterCode}>CURL_HOST</span> / <span style={s.modalFooterCode}>CURL_PORT</span> in the Env panel.
+                </p>
+                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
+                  {renderUiIcon("env")}
+                  <span>Open Env</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+};

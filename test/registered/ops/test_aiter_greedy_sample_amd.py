@@ -15,26 +15,34 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.utils.common import is_hip
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.utils.device import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
 
 def _mock_global_server_args(backend="pytorch"):
-    from sglang.srt.layers import sampler as sampler_mod
-    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.server_args import (
+        ServerArgs,
+        set_global_server_args_for_scheduler,
+    )
 
-    sampler_mod.get_global_server_args = lambda: ServerArgs(
-        model_path="dummy",
-        sampling_backend=backend,
+    # Publish for real: the sampler reads the context slot through
+    # get_server_args(), which a module-attribute rebinding cannot intercept.
+    set_global_server_args_for_scheduler(
+        ServerArgs(model_path="dummy", sampling_backend=backend)
     )
 
     class _DummyTPGroup:
         device_group = None
 
-    sampler_mod.get_tp_group = lambda: _DummyTPGroup()
-    sampler_mod.is_dp_attention_enabled = lambda: False
+    # Provide a TP group for sampler initialization without distributed setup.
+    get_parallel().override_permanently(tp_group=_DummyTPGroup())
+    from sglang.srt.runtime_context import get_flags
+
+    get_flags().dp.enabled = False
 
 
 def _make_sampling_info(batch_size, vocab_size, device="cuda"):
@@ -45,10 +53,7 @@ def _make_sampling_info(batch_size, vocab_size, device="cuda"):
         top_ps=torch.ones(batch_size, device=device),
         top_ks=torch.zeros(batch_size, device=device, dtype=torch.int32),
         min_ps=torch.zeros(batch_size, device=device),
-        is_all_greedy=True,
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
-        need_min_p_sampling=False,
+        facts=SamplingFacts(all_greedy=True, any_greedy=True),
         vocab_size=vocab_size,
         device=device,
     )

@@ -9,10 +9,14 @@ from sglang.srt.compilation.compile_phase import (
     get_pcg_capture_stream,
     is_in_torch_compile_warmup,
 )
-from sglang.srt.compilation.cuda_piecewise_backend import (
-    CUDAPiecewiseBackend,
+from sglang.srt.compilation.cuda_piecewise_backend import CUDAPiecewiseBackend
+from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+    arc_allreduce_graph_capture,
+)
+from sglang.srt.model_executor.runner_backend_utils.weak_ref_tensor import (
     weak_ref_tensors,
 )
+from sglang.srt.utils.log_utils import print_warning_once
 
 
 class XPUPiecewiseBackend(CUDAPiecewiseBackend):
@@ -57,10 +61,22 @@ class XPUPiecewiseBackend(CUDAPiecewiseBackend):
                 entry.num_finished_warmup += 1
                 return entry.runnable(*args)
 
+            # During normal capture (PiecewiseCudaGraphRunner.capture()),
+            # set_pcg_capture_stream() guarantees a valid stream. However,
+            # Dynamo may silently recompile on serving batches whose token
+            # count exceeds the captured range (e.g. chunked prefill running
+            # at 8192 tokens when the capture grid tops out at 512). The
+            # recompiled backend instance has no capture stream; fall back to
+            # eager for that sub-graph instead of crashing the scheduler.
+            # Mirrors the CUDA fallback in CUDAPiecewiseBackend.__call__.
             stream = get_pcg_capture_stream()
-            assert (
-                stream is not None
-            ), "PCG capture stream is not set, please check if runtime recompilation happened"
+            if stream is None:
+                print_warning_once(
+                    "PCG capture stream is not set; likely a Dynamo runtime "
+                    "recompilation. Falling back to eager execution for this "
+                    "subgraph."
+                )
+                return entry.runnable(*args)
 
             if self.compile_config.get_enable_debug_mode():
                 entry.input_addresses = [
@@ -77,7 +93,13 @@ class XPUPiecewiseBackend(CUDAPiecewiseBackend):
                 with torch.xpu.graph(
                     xpu_graph=xpugraph, pool=self.graph_pool, stream=stream
                 ):
-                    output = entry.runnable(*args)
+                    # Exit the ARC guard (which may allocate and all-reduce a
+                    # dummy buffer from the graph pool) while `output` is still
+                    # strongly referenced. Weak-referencing first would release
+                    # its pool block, letting the dummy buffer alias it and
+                    # zero `entry.output` on every replay.
+                    with arc_allreduce_graph_capture():
+                        output = entry.runnable(*args)
                     if self.is_last_graph:
                         output = weak_ref_tensors(output)
 

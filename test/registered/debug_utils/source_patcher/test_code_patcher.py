@@ -10,10 +10,22 @@ from sglang.srt.debug_utils.source_patcher.code_patcher import (
 from sglang.srt.debug_utils.source_patcher.types import EditSpec, PatchSpec
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu", nightly=True)
-register_cpu_ci(est_time=7, suite="base-c-test-cpu")
+register_cpu_ci(est_time=10, stage="weekly", runner_config="cpu")
 
 SAMPLE_MODULE_NAME = "_source_patcher_test_fixtures.sample_module"
+
+
+def _patch_replacement(target, match: str, replacement: str):
+    return patch_function(
+        target=target, edits=[EditSpec(match=match, replacement=replacement)]
+    )
+
+
+def _greeting_patch(replacement: str) -> PatchSpec:
+    return PatchSpec(
+        target=f"{SAMPLE_MODULE_NAME}.SampleClass.greet",
+        edits=[EditSpec(match='greeting = f"hello {name}"', replacement=replacement)],
+    )
 
 
 class TestPatchFunction:
@@ -22,14 +34,8 @@ class TestPatchFunction:
         obj = cls()
         assert obj.greet("world") == "hello world"
 
-        state = patch_function(
-            target=cls.greet,
-            edits=[
-                EditSpec(
-                    match='greeting = f"hello {name}"',
-                    replacement='greeting = f"patched {name}"',
-                )
-            ],
+        state = _patch_replacement(
+            cls.greet, 'greeting = f"hello {name}"', 'greeting = f"patched {name}"'
         )
         try:
             assert obj.greet("world") == "patched world"
@@ -43,14 +49,10 @@ class TestPatchFunction:
         obj = cls()
         assert obj.uses_global() == "value=global_value"
 
-        state = patch_function(
-            target=cls.uses_global,
-            edits=[
-                EditSpec(
-                    match='return f"value={GLOBAL_VAR}"',
-                    replacement='return f"patched_value={GLOBAL_VAR}"',
-                )
-            ],
+        state = _patch_replacement(
+            cls.uses_global,
+            'return f"value={GLOBAL_VAR}"',
+            'return f"patched_value={GLOBAL_VAR}"',
         )
         try:
             assert obj.uses_global() == "patched_value=global_value"
@@ -61,14 +63,8 @@ class TestPatchFunction:
         cls = sample_module.SampleClass
         fn_id_before = id(cls.greet)
 
-        state = patch_function(
-            target=cls.greet,
-            edits=[
-                EditSpec(
-                    match='greeting = f"hello {name}"',
-                    replacement='greeting = f"patched {name}"',
-                )
-            ],
+        state = _patch_replacement(
+            cls.greet, 'greeting = f"hello {name}"', 'greeting = f"patched {name}"'
         )
         try:
             assert id(cls.greet) == fn_id_before
@@ -79,15 +75,7 @@ class TestPatchFunction:
         fn = sample_module.standalone_function
         assert fn(2, 3) == 5
 
-        state = patch_function(
-            target=fn,
-            edits=[
-                EditSpec(
-                    match="return a + b",
-                    replacement="return a * b",
-                )
-            ],
-        )
+        state = _patch_replacement(fn, "return a + b", "return a * b")
         try:
             assert fn(2, 3) == 6
         finally:
@@ -102,14 +90,8 @@ class TestPatchFunction:
         cls = sample_module.SampleClass
         obj = cls()
 
-        state = patch_function(
-            target=cls.greet,
-            edits=[
-                EditSpec(
-                    match='greeting = f"hello {name}"',
-                    replacement='greeting = f"{GLOBAL_VAR} {name}"',
-                )
-            ],
+        state = _patch_replacement(
+            cls.greet, 'greeting = f"hello {name}"', 'greeting = f"{GLOBAL_VAR} {name}"'
         )
         try:
             assert obj.greet("world") == "global_value world"
@@ -123,14 +105,10 @@ class TestPatchFunction:
         cls = sample_module.SampleClass
         obj = cls()
 
-        state = patch_function(
-            target=cls.greet,
-            edits=[
-                EditSpec(
-                    match='greeting = f"hello {name}"',
-                    replacement="greeting = HelperClass.format_value(name)",
-                )
-            ],
+        state = _patch_replacement(
+            cls.greet,
+            'greeting = f"hello {name}"',
+            "greeting = HelperClass.format_value(name)",
         )
         try:
             assert obj.greet("world") == "[world]"
@@ -145,14 +123,10 @@ class TestPatchFunction:
         obj = cls()
         assert obj.uses_helper("test") == "[test]"
 
-        state = patch_function(
-            target=cls.uses_helper,
-            edits=[
-                EditSpec(
-                    match="return HelperClass.format_value(value)",
-                    replacement='return HelperClass.format_value("patched_" + value)',
-                )
-            ],
+        state = _patch_replacement(
+            cls.uses_helper,
+            "return HelperClass.format_value(value)",
+            'return HelperClass.format_value("patched_" + value)',
         )
         try:
             assert obj.uses_helper("test") == "[patched_test]"
@@ -184,17 +158,7 @@ class TestCodePatcher:
         obj = cls()
         assert obj.greet("world") == "hello world"
 
-        patches = [
-            PatchSpec(
-                target=f"{SAMPLE_MODULE_NAME}.SampleClass.greet",
-                edits=[
-                    EditSpec(
-                        match='greeting = f"hello {name}"',
-                        replacement='greeting = f"ctx_patched {name}"',
-                    )
-                ],
-            )
-        ]
+        patches = [_greeting_patch('greeting = f"ctx_patched {name}"')]
 
         with CodePatcher(patches=patches):
             assert obj.greet("world") == "ctx_patched world"
@@ -206,15 +170,7 @@ class TestCodePatcher:
         obj = cls()
 
         patches = [
-            PatchSpec(
-                target=f"{SAMPLE_MODULE_NAME}.SampleClass.greet",
-                edits=[
-                    EditSpec(
-                        match='greeting = f"hello {name}"',
-                        replacement='greeting = f"p1 {name}"',
-                    )
-                ],
-            ),
+            _greeting_patch('greeting = f"p1 {name}"'),
             PatchSpec(
                 target=f"{SAMPLE_MODULE_NAME}.SampleClass.compute",
                 edits=[
@@ -237,17 +193,7 @@ class TestCodePatcher:
         cls = sample_module.SampleClass
         obj = cls()
 
-        patches = [
-            PatchSpec(
-                target=f"{SAMPLE_MODULE_NAME}.SampleClass.greet",
-                edits=[
-                    EditSpec(
-                        match='greeting = f"hello {name}"',
-                        replacement='greeting = f"err_patched {name}"',
-                    )
-                ],
-            )
-        ]
+        patches = [_greeting_patch('greeting = f"err_patched {name}"')]
 
         with pytest.raises(RuntimeError):
             with CodePatcher(patches=patches):
