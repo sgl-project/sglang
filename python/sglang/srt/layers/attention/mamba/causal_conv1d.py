@@ -85,8 +85,16 @@ def causal_conv1d_fn(
     # or (2) input is non-contiguous and seq_lens_cpu is pre-computed by caller.
     # The Triton kernel accepts arbitrary strides, avoiding a .contiguous()
     # copy that can cost >0.6 ms/layer on large prefill batches.
-    use_triton = not _HAS_CONV1D_KERNEL or (
-        x.stride(-1) != 1 and "seq_lens_cpu" in kwargs
+    needs_triton_features = (
+        not kwargs.get("inplace_update", True)
+        or kwargs.get("src_start_loc") is not None
+        or kwargs.get("out_num_tokens") is not None
+        or kwargs.get("block_table") is not None
+    )
+    use_triton = (
+        not _HAS_CONV1D_KERNEL
+        or needs_triton_features
+        or (x.stride(-1) != 1 and "seq_lens_cpu" in kwargs)
     )
     if use_triton:
         if "seq_lens_cpu" not in kwargs:

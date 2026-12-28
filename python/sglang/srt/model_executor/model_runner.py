@@ -1559,6 +1559,8 @@ class ModelRunner:
             getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
         )
 
+        self._precapture_mis_subgraphs()
+
         # Must match the joiner init's predicate exactly: a second post waits forever.
         if self._joiner_ready_is_deferred():
             if defer_decode_capture:
@@ -2115,14 +2117,59 @@ class ModelRunner:
 
         self.init_decode_cuda_graph()
 
+    def _release_mis_subgraphs(self) -> None:
+        linear_backend = getattr(
+            getattr(self, "attn_backend", None), "linear_attn_backend", None
+        )
+        if linear_backend is not None and hasattr(
+            linear_backend, "release_mis_subgraphs"
+        ):
+            linear_backend.release_mis_subgraphs()
+
+    def _precapture_mis_subgraphs(self) -> None:
+        prefill_runner = self.prefill_cuda_graph_runner
+        prefill_backend = getattr(prefill_runner, "backend", None)
+        memory_saver_enabled = (
+            get_exec().features.enable_memory_saver
+            or getattr(getattr(self, "memory_saver_adapter", None), "enabled", False)
+            or getattr(
+                getattr(prefill_backend, "_memory_saver_adapter", None),
+                "enabled",
+                False,
+            )
+        )
+        debug_cuda_graph = (
+            get_exec().graph.debug_cuda_graph
+            or getattr(prefill_backend, "_debug_eager", False)
+        )
+        if (
+            prefill_runner is not None
+            and not isinstance(prefill_runner, EagerRunner)
+            and type(prefill_backend).__name__ == "BreakableCudaGraphBackend"
+            and not debug_cuda_graph
+            and not memory_saver_enabled
+        ):
+            linear_backend = getattr(self.attn_backend, "linear_attn_backend", None)
+            if linear_backend is not None and hasattr(
+                linear_backend, "precapture_mis_subgraphs"
+            ):
+                linear_backend.precapture_mis_subgraphs(
+                    model=self.model,
+                    dtype=self.dtype,
+                    device=torch.device(self.device),
+                    max_capture_tokens=getattr(prefill_runner, "max_num_tokens", None),
+                )
+
     @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
+        self._release_mis_subgraphs()
         self.prefill_cuda_graph_runner = None
         self.prefill_cuda_graph_runner = capture_prefill_graph(
             model_runner=self,
             eager_runner=self.eager_runner,
             force_for_draft_worker=force_for_draft_worker,
         )
+        self._precapture_mis_subgraphs()
 
     def apply_torch_tp(self):
         model_parallel.apply_torch_tp(

@@ -207,13 +207,24 @@ def handle_gpu_memory_settings(server_args: Any):
         decode_cuda_graph_config.max_bs = cfg.torch_compile_max_bs
 
     if prefill_cuda_graph_config.max_bs is None:
+        # Unchunked MIS (--enable-mis forces chunked_prefill_size=-1) still
+        # needs positive prefill capture buckets from the GPU tier; keep
+        # non-MIS --chunked-prefill-size=-1 behavior unchanged.
+        prefill_token_budget = (
+            chunk_size
+            if cfg.enable_mis
+            and (cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0)
+            else cfg.chunked_prefill_size
+        )
+        # Default to the chunked prefill size; cap MLA capture at 8192 tokens
+        # unless post-capture KV sizing is enabled.
         if (
             not use_mla_backend(server_args)
             or auto_kv_sizing_candidate(server_args).active
         ):
-            prefill_cuda_graph_config.max_bs = cfg.chunked_prefill_size
+            prefill_cuda_graph_config.max_bs = prefill_token_budget
         else:
-            prefill_cuda_graph_config.max_bs = min(8192, cfg.chunked_prefill_size)
+            prefill_cuda_graph_config.max_bs = min(8192, prefill_token_budget)
 
         # For opt-in PP breakable graphs, capture small aggregate-token
         # buckets by default and leave larger forwards on the eager path.
@@ -242,7 +253,8 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if prefill_cuda_graph_config.bs is None:
         prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
-            prefill_cuda_graph_config.max_bs
+            prefill_cuda_graph_config.max_bs,
+            enable_mis=bool(cfg.enable_mis),
         )
 
     if cuda_graph_config != cfg.cuda_graph_config:

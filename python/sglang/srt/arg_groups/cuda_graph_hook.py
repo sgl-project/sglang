@@ -334,7 +334,7 @@ def apply_deepep_adjustments(server_args: Any):
         if bs is None:
             # 2048 = documented prefill default; max_bs unresolved here.
             max_bs = cfg.cuda_graph_config.prefill.max_bs or 2048
-            bs = generate_prefill_cuda_graph_batch_sizes(max_bs)
+            bs = generate_prefill_cuda_graph_batch_sizes(max_bs, enable_mis=bool(getattr(cfg, "enable_mis", False)))
         aligned = sorted({((b + 7) // 8) * 8 for b in bs})
         if aligned != sorted(bs):
             logger.info(
@@ -610,20 +610,33 @@ def finalize_cuda_graph_prefill_max_context(server_args: Any) -> None:
     )
 
 
-def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
+def generate_prefill_cuda_graph_batch_sizes(
+    max_bs: int, *, enable_mis: bool = False
+):
     """
     Generate the list of batch sizes for prefill CUDA graph capture
     based on max_bs. For prefill, bs carries the
     captured token count (one shape knob per phase).
     """
-    capture_sizes = (
-        list(range(4, 33, 4))
-        + list(range(48, 257, 16))
-        + list(range(288, 513, 32))
-        + list(range(576, 1024 + 1, 64))
-        + list(range(1280, 4096 + 1, 256))
-        + list(range(4608, max_bs + 1, 512))
-    )
+    if enable_mis:
+        capture_sizes = (
+            list(range(4, 33, 4))
+            + list(range(48, 257, 16))
+            + list(range(288, 513, 32))
+            + list(range(576, 1024 + 1, 64))
+            + list(range(1152, 4096 + 1, 128))
+            + list(range(4352, 12288 + 1, 256))
+            + list(range(12800, max_bs + 1, 512))
+        )
+    else:
+        capture_sizes = (
+            list(range(4, 33, 4))
+            + list(range(48, 257, 16))
+            + list(range(288, 513, 32))
+            + list(range(576, 1024 + 1, 64))
+            + list(range(1280, 4096 + 1, 256))
+            + list(range(4608, max_bs + 1, 512))
+        )
 
     capture_sizes = [s for s in capture_sizes if s <= max_bs]
 
