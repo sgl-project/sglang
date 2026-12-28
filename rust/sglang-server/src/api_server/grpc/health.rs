@@ -406,6 +406,7 @@ mod tests {
             rust_server_endpoints: vec![RustServerEndpoint {
                 dp_rank: 1,
                 endpoint: unreachable,
+                tls_endpoint: None,
                 peer_token: None,
             }],
             ..Default::default()

@@ -530,7 +530,7 @@ mod tests {
         use crate::message::io_struct::{
             ControlRequest, ReleaseMemoryOccupationReqInput, ResumeMemoryOccupationReqInput,
         };
-        let state = FrontendState::new(&CoreMetadata::default());
+        let state = FrontendState::new(&CoreMetadata::default(), None);
         let release = || {
             effect_of(ControlRequest::ReleaseMemoryOccupationReqInput(
                 ReleaseMemoryOccupationReqInput::new("r".into(), None),
@@ -565,7 +565,7 @@ mod tests {
     /// its end, whatever the end reports; a map-encoded reply reads alike.
     #[tokio::test]
     async fn a_weight_update_session_blocks_inference_until_it_ends() {
-        let state = FrontendState::new(&CoreMetadata::default());
+        let state = FrontendState::new(&CoreMetadata::default(), None);
         let named = |success: bool| -> bytes::Bytes {
             #[derive(serde::Serialize)]
             struct Output {
@@ -594,7 +594,7 @@ mod tests {
     /// the scheduler, and no probe starts while it runs.
     #[tokio::test]
     async fn a_blocking_operation_waits_out_a_probe_and_blocks_new_ones() {
-        let state = Arc::new(FrontendState::new(&CoreMetadata::default()));
+        let state = Arc::new(FrontendState::new(&CoreMetadata::default(), None));
         let probe = state.begin_probe().unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
