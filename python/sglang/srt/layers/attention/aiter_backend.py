@@ -210,6 +210,17 @@ from sglang.srt.utils import get_bool_env_var
 
 logger = logging.getLogger(__name__)
 
+
+@functools.lru_cache(maxsize=1)
+def _log_inactive_fp8_prefill_q_once() -> None:
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        logger.info(
+            "SGLANG_ENABLE_AITER_FP8_PREFILL_Q is inactive for this backend configuration: "
+            "requires a target backend with generic non-MLA unified extend, FP8 KV and a 4D cache; "
+            "Muse models retain their existing Q policy, including generic fallbacks."
+        )
+
+
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
@@ -949,6 +960,7 @@ class AiterAttnBackend(AttentionBackend):
     # Set in __init__; declared here for tests that build the backend without it
     # (test_aiter_fp8_kv_scales_paths.py).
     deterministic_prefill_max_q: Optional[int] = None
+    _fp8_prefill_q_enabled: bool = False
     use_muse_attention_paths: bool = False
     muse_extend_fp8_q: bool = False
     muse_extend_gluon: bool = False
@@ -1129,10 +1141,7 @@ class AiterAttnBackend(AttentionBackend):
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
         self.gfx1250_mla_asm_decode = self._init_gfx1250_mla_asm_decode(model_runner)
 
-        # sliding window attention. Resolve the SWA pool rather than reading it
-        # straight off the active pool: a frozen-KV MTP draft worker's active
-        # pool is its own draft pool, but its draft path reads target KV, so the
-        # SWA mapping must still come from the target allocator.
+        # Sliding window attention.
         self.swa_kv_pool = resolve_window_kv_pool(model_runner)
         # The window id space of that pool, which these reads map through.
         self.swa_space = resolve_window_id_space(model_runner, self.swa_kv_pool)
@@ -1207,6 +1216,10 @@ class AiterAttnBackend(AttentionBackend):
         )
 
         self._init_unified_attention_paths(model_runner)
+        self._configure_fp8_prefill_q(
+            model_type=model_runner.model_config.hf_config.model_type,
+            is_draft_worker=model_runner.is_draft_worker,
+        )
 
         # aiter kernel related initialization
         self.max_num_partitions = (
@@ -1525,6 +1538,23 @@ class AiterAttnBackend(AttentionBackend):
         if self.kv_cache_dtype != fp8_dtype:
             return "auto"
         return "fp8_e4m3"
+
+    def _configure_fp8_prefill_q(
+        self, *, model_type: str, is_draft_worker: bool
+    ) -> None:
+        requested = envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.get()
+        self._fp8_prefill_q_enabled = (
+            requested
+            and not is_draft_worker
+            # Muse generic fallbacks must retain their existing dynamic Q policy.
+            and model_type not in ("muse_spark", "muse_spark_text")
+            and not self.use_mla
+            and not self.kv_cache_is_vectorized_5d
+            and self.use_triton_unified_attention
+            and self.kv_cache_dtype == fp8_dtype
+        )
+        if requested and not self._fp8_prefill_q_enabled:
+            _log_inactive_fp8_prefill_q_once()
 
     def _quantize_q_fp8(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize ``q`` to fp8 with the static q scale.
@@ -2285,6 +2315,14 @@ class AiterAttnBackend(AttentionBackend):
                 window=uni_window[0] + 1 if swa_gluon else 0,
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        # Startup excludes Muse, including generic fallbacks; per-call gates
+        # preserve already prepared Q and speculative/diffusion modes.
+        if (
+            self._fp8_prefill_q_enabled
+            and q_descale is None
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        ):
+            q_u, q_descale = self._quantize_q_fp8(q_u)
         unified_attention(
             q=q_u,
             k=k_paged,

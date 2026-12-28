@@ -18,7 +18,7 @@ Quantized MoE models are covered separately in
 
 ### Install From Source
 
-Currently SGLang XPU only supports installation from source. Please refer to ["Getting Started on Intel GPU"](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html) to install XPU dependency.
+To install SGLang XPU from source, please refer to ["Getting Started on Intel GPU"](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html) to install XPU dependency.
 
 ```bash Command
 # Below commands shows Ubuntu/Debian OS as example, other OS requires similar command change
@@ -125,11 +125,13 @@ It is recommended to use Docker for setting up the SGLang environment.
 #### Pull from Docker Hub
 
 Pull the prebuilt docker image of SGLang package releases from the [`lmsysorg/sglang-xpu`](https://hub.docker.com/r/lmsysorg/sglang-xpu/tags) repository, tagged by version (`lmsysorg/sglang-xpu:vX.Y.Z`).
-Releases earlier than v1.0.1 stay in `lmsysorg/sglang` with an `xpu` suffix (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)), so v1.0.0 is pulled with:
+For example, pull [v1.0.1](https://hub.docker.com/r/lmsysorg/sglang-xpu/tags?name=v1.0.1) with:
 
 ```bash Command
-docker pull lmsysorg/sglang:v1.0.0-xpu
+docker pull lmsysorg/sglang-xpu:v1.0.1
 ```
+
+Releases earlier than v1.0.1 stay in `lmsysorg/sglang` with an `xpu` suffix (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)).
 
 #### Build from Dockerfile
 
@@ -173,8 +175,43 @@ sglang serve                         \
     --host 0.0.0.0                   \
     --tp 2                           \   # using multi GPUs
     --attention-backend intel_xpu    \   # using intel optimized XPU attention backend
-    --page-size                      \   # intel_xpu attention backend supports [32, 64, 128]
+    --page-size                      \   # intel_xpu attention backend supports [1, 64, 128]
 ```
+
+`intel_xpu` is the default attention backend for supported XPU MHA
+configurations, so you can omit `--attention-backend` for them. These
+configurations default to `triton` instead, because the XPU kernels do not serve
+them:
+
+- An XPU other than Xe2 (Arc B-series) or Xe3P, the two architectures
+  `sglang-kernel-xpu` builds attention kernels for.
+- A compute dtype other than bfloat16 or float16, or float16 on Xe3P.
+- A quantized KV cache, including one the checkpoint asks for under
+  `--kv-cache-dtype auto`.
+- Head dimensions outside `{64, 80, 96, 128, 192, 256, 512}` on Xe2 or
+  `{64, 128, 256}` on Xe3P (`{64, 128}` there with `--page-size 1`),
+  asymmetric K/V rows, or a GQA group above 16 in any full-attention or
+  sliding-window layer.
+- Attention sinks at a head dimension other than 64, or together with
+  `--page-size 1`.
+- ALiBi at a head dimension other than 128, together with `--page-size 1`, or
+  on Xe3P.
+- A nonzero attention logit soft cap at a head dimension other than 128 or 256,
+  or on Xe3P.
+- Multimodal Gemma 3 together with `--page-size 1` or on Xe3P, which loses the
+  bidirectional image-block mask. Gemma 4 takes `triton` on XPU regardless.
+- `--page-size 1` together with CUDA graph capture.
+- A `--page-size` other than 1, 64 or 128, or a per-rank `--chunked-prefill-size`
+  that is not a multiple of the page size (128 when `--page-size` is unset).
+- `--enable-unified-memory` or `--enable-page-major-kv-layout`.
+- Grok's attention temperature scaling.
+
+MLA models and speculative decoding also default to `triton`, but the XPU kernels
+do serve them: `--attention-backend intel_xpu` runs DeepSeek-V2-Lite and the
+Qwen3.5 NEXTN draft on them.
+
+Naming `intel_xpu` explicitly still forces it. `--enable-deterministic-inference`
+picks a backend earlier, but applies the same list.
 
 To run the vision encoder and the language model of a multimodal model as separate servers, see [EPD disaggregation on Intel XPU](/docs/advanced_features/epd_disaggregation#intel-xpu).
 
@@ -270,18 +307,27 @@ SGLang enables XPU graph capture to reduce per-step kernel-launch overhead.
 
 | Phase | Backend | Mechanism | Default |
 |---|---|---|---|
-| Decode | `full` | One `torch.xpu.XPUGraph` per batch size, with context-aware variants where supported | **Off** (opt-in) |
+| Decode | `full` | One `torch.xpu.XPUGraph` per batch size, with context-aware variants where supported | **On** (`full`) |
 | Prefill | `full` | One `torch.xpu.XPUGraph` per token-length bucket, capturing the whole prefill forward | **Off** (opt-in) |
 | Prefill | `breakable` | Segmented graph capture/replay (no `torch.compile`), with eager breaks at attention / MoE boundaries | **Off** (opt-in) |
 
-### Enable Decode Graph
+### Decode Graph
 
-Decode graph capture is **opt-in** on XPU. Enable it explicitly:
+Decode graph capture uses the `full` backend by default on XPU. Graphs are
+captured at startup; to opt out, see [Disable XPU Graph](#disable-xpu-graph).
+You can also specify the default backend explicitly:
 
 ```bash
 sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-decode full
 ```
+
+When the decode graph backend is not explicitly set, SGLang disables it for PD
+`prefill` roles. If either attention phase uses `intel_xpu`, decode graphs are
+also disabled for DCP, encoder-decoder attention, and MHA `page_size=1`
+(including Mamba `no_buffer`), because those paths require Eager execution.
+Explicit decode graph backend settings are preserved, and pure `triton`
+attention keeps the default `full` decode graph.
 
 ### Enable Prefill Graph
 
@@ -340,10 +386,11 @@ sglang serve --model-path <MODEL> --device xpu \
 
 ### Disable XPU Graph
 
-Both phases are disabled by default. To explicitly disable them anyway:
+Decode full-graph capture is enabled by default; both prefill graph backends
+remain disabled by default. To explicitly disable either phase:
 
 ```bash
-# Disable decode graph (already off by default; explicit form)
+# Disable decode graph (explicit form)
 sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-decode=disabled
 
@@ -381,7 +428,7 @@ sglang serve \
 
 | Argument | XPU allowed values | Default | Description |
 |---|---|---|---|
-| `--cuda-graph-backend-decode` | `full`, `disabled` | `disabled` | Backend for the decode phase. Set to `full` to enable. |
+| `--cuda-graph-backend-decode` | `full`, `disabled` | `full` | Backend for the decode phase. Set to `disabled` to opt out. |
 | `--cuda-graph-backend-prefill` | `full`, `breakable`, `disabled` | `disabled`* | Backend for the prefill phase. Set to `full` or `breakable` explicitly to enable. |
 | `--cuda-graph-bs-prefill` | list of ints | auto | Explicit token-length buckets to capture for prefill. |
 | `--cuda-graph-bs-decode` | list of ints | auto | Explicit batch sizes to capture for decode. |
@@ -706,3 +753,9 @@ curl http://127.0.0.1:8000/v1/completions \
 ```
 
 > **Note:** If UCX's shared-memory transport fails to attach a peer's segment (it opens `/proc/<pid>/fd/<fd>`, which needs ptrace rights), set `UCX_POSIX_USE_PROC_LINK=n` to have it open the segment by its `/dev/shm` path instead.
+
+### Decode radix cache
+
+`--disaggregation-decode-enable-radix-cache` works on XPU with both Mooncake and NIXL: decode reports the prefix it already holds, and prefill sends only the KV pages after it. The XPU nightly P/D test covers it.
+
+The decode server can also publish KV destinations off the schedule stream (deferred destination publish). On XPU this needs `SGLANG_ENABLE_WAR_BARRIER=1` on the decode server, because the WAR barrier is on by default only on CUDA. The decode log shows `Decode deferred destination publish: enabled|disabled` at startup.
