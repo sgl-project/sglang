@@ -1784,6 +1784,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
     _async_copy_disagg_draft_to_cpu: bool = False
+    # StandaloneWorkerV2 skips this __init__ and keeps the draft prefill.
+    skip_zero_step_draft_prefill: bool = False
 
     @property
     def draft_worker(self) -> Optional[Any]:

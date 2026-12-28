@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.managers.scheduler_components.dp_attn import _update_gather_batch
@@ -286,7 +287,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 worker = _bare_eagle_worker_v2()
                 worker.device = "cpu"
                 worker.topk = 1
-                worker.skip_zero_step_draft_prefill = False
                 worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
                 worker._target_worker = SimpleNamespace(forward_batch_generation=target)
                 worker._draft_worker = SimpleNamespace(
