@@ -2298,7 +2298,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
 
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
-        return self.store.batch_is_exist(key_strs)
+        results = self.store.batch_is_exist(key_strs)
+        if len(results) != len(key_strs):
+            raise ValueError("Mooncake returned the wrong number of exist results")
+        return results
 
     def _batch_exist_pool_pages(
         self, keys: List[str], prepared: list, kv_pages: int, probe: bool
