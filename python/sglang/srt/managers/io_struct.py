@@ -831,28 +831,27 @@ class GenerateReqInput:
                     "The length of image_data should be equal to the batch size."
                 )
 
+            normalized_images = []
             self.modalities = []
-            if len(self.image_data) > 0 and isinstance(self.image_data[0], list):
-                # Already a list of lists, keep as is
-                for i in range(len(self.image_data)):
-                    if self.image_data[i] is None or self.image_data[i] == [None]:
+            for item in self.image_data:
+                if item is None:
+                    normalized_images.append(None)
+                    self.modalities.append(None)
+                elif isinstance(item, list):
+                    normalized_images.append(item)
+                    valid_count = sum(img is not None for img in item)
+                    if valid_count == 0:
                         self.modalities.append(None)
-                    elif len(self.image_data[i]) == 1:
+                    elif valid_count == 1:
                         self.modalities.append("image")
-                    elif len(self.image_data[i]) > 1:
-                        self.modalities.append("multi-images")
                     else:
-                        # Ensure len(self.modalities) == len(self.image_data)
-                        self.modalities.append(None)
-                # Expand parallel_sample_num
-                self.image_data = self.image_data * self.parallel_sample_num
-                self.modalities = self.modalities * self.parallel_sample_num
-            else:
-                # List of images for a batch, wrap each in a list
-                wrapped_images = [[img] for img in self.image_data]
-                # Expand for parallel sampling
-                self.image_data = wrapped_images * self.parallel_sample_num
-                self.modalities = ["image"] * num
+                        self.modalities.append("multi-images")
+                else:
+                    normalized_images.append([item])
+                    self.modalities.append("image")
+
+            self.image_data = normalized_images * self.parallel_sample_num
+            self.modalities = self.modalities * self.parallel_sample_num
 
     def _normalize_mm_hashes(self, num):
         """Align per-media hashes with normalized batched image inputs."""
@@ -870,6 +869,9 @@ class GenerateReqInput:
 
             normalized = []
             for request_index, request_hashes in enumerate(hashes):
+                if request_hashes is None:
+                    normalized.append(None)
+                    continue
                 images = self.image_data[request_index]
                 image_count = len(images or [])
                 if isinstance(request_hashes, list):

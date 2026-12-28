@@ -29,6 +29,7 @@ from sglang.srt.managers.kv_hints import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.kimi_k3_image_processing import KimiK3DeferredPreprocessing
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.transport.cuda_vmm import (
     CudaVmmPackedTensorTransportProxy,
@@ -1045,6 +1046,106 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         self._assert_parallel_samples(
             req, expected_images, expected_modalities, expected_text
         )
+
+    def test_mixed_batch_image_data_normalized_per_item(self):
+        """Each batch item's image_data must normalize independently of item 0."""
+        img_obj = ImageData(url="https://example.com/c.jpg")
+        cases = (
+            (
+                "leading_none_before_multi_image_list",
+                [None, ["a.jpg", "b.jpg"]],
+                [None, ["a.jpg", "b.jpg"]],
+                [None, "multi-images"],
+            ),
+            (
+                "leading_none_before_single_image",
+                [None, "a.jpg"],
+                [None, ["a.jpg"]],
+                [None, "image"],
+            ),
+            (
+                "single_image_before_multi_image_list",
+                ["a.jpg", ["b.jpg", "c.jpg"]],
+                [["a.jpg"], ["b.jpg", "c.jpg"]],
+                ["image", "multi-images"],
+            ),
+            (
+                "list_before_single_image_url",
+                [["a.jpg"], "https://example.com/b.jpg"],
+                [["a.jpg"], ["https://example.com/b.jpg"]],
+                ["image", "image"],
+            ),
+            (
+                "list_before_single_image_data_object",
+                [["a.jpg"], img_obj],
+                [["a.jpg"], [img_obj]],
+                ["image", "image"],
+            ),
+            (
+                "all_none_batch",
+                [None, None],
+                [None, None],
+                [None, None],
+            ),
+            (
+                "list_with_none_and_single_image",
+                [[None, "a.jpg"], [None, None]],
+                [[None, "a.jpg"], [None, None]],
+                ["image", None],
+            ),
+        )
+        for name, raw_images, expected_images, expected_modalities in cases:
+            with self.subTest(name=name):
+                req = GenerateReqInput(
+                    text=["Prompt 1", "Prompt 2"],
+                    image_data=list(raw_images),
+                )
+                req.normalize_batch_and_arguments()
+                self.assertEqual(req.image_data, expected_images)
+                self.assertEqual(req.modalities, expected_modalities)
+                self.assertEqual(
+                    [req[0].image_data, req[1].image_data], expected_images
+                )
+                self.assertEqual(
+                    [req[0].modalities, req[1].modalities], expected_modalities
+                )
+
+    def test_leading_none_mixed_batch_preserves_mm_hashes_labels_and_parallel_n(self):
+        """Leading text-only item must align mm_hashes, mm_routing_labels, and n > 1."""
+        req = GenerateReqInput(
+            text=["Text only", "Two images", "One image"],
+            image_data=[None, ["a.jpg", "b.jpg"], "c.jpg"],
+            mm_hashes=[None, ["h1", "h2"], "h3"],
+            mm_content_hashes=[[], ["c1", "c2"], "c3"],
+            mm_routing_labels=[None, ["lbl1", "lbl2"], ["lbl3"]],
+            sampling_params={"n": 2},
+        )
+        req.normalize_batch_and_arguments()
+
+        self.assertEqual(
+            req.image_data,
+            [None, ["a.jpg", "b.jpg"], ["c.jpg"]] * 2,
+        )
+        self.assertEqual(req.modalities, [None, "multi-images", "image"] * 2)
+        self.assertEqual(req.mm_hashes, [None, ["h1", "h2"], ["h3"]] * 2)
+        self.assertEqual(req.mm_content_hashes, [[], ["c1", "c2"], ["c3"]] * 2)
+        self.assertEqual(req.mm_routing_labels, [None, ["lbl1", "lbl2"], ["lbl3"]] * 2)
+        self.assertIsNone(req[0].image_data)
+        self.assertIsNone(req[0].mm_hashes)
+        self.assertEqual(req[0].mm_content_hashes, [])
+        self.assertEqual(req[1].image_data, ["a.jpg", "b.jpg"])
+        self.assertEqual(req[2].image_data, ["c.jpg"])
+        self.assertEqual(req[4].mm_hashes, ["h1", "h2"])
+        self.assertEqual(req[5].mm_routing_labels, ["lbl3"])
+
+        # Re-normalizing a text-only batch stays idempotent without wrapping None.
+        text_batch = GenerateReqInput(text=["Hello", "World"])
+        text_batch.normalize_batch_and_arguments()
+        text_batch.normalize_batch_and_arguments()
+        self.assertEqual(text_batch.image_data, [None, None])
+        self.assertEqual(text_batch.mm_hashes, [None, None])
+        self.assertEqual(text_batch.mm_content_hashes, [None, None])
+        self.assertEqual(text_batch.modalities, [None, None])
 
     def test_correlation_with_sampling_params(self):
         """Test that sampling parameters are correctly correlated with prompts during expansion."""
