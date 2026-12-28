@@ -152,31 +152,53 @@ class TestWholeExpertOffload(CustomTestCase):
         layers = [0, 3, 7, 8, 12]
         with self.assertRaisesRegex(RuntimeError, "pinned"):
             policy.reserve_expert_layers(
-                layer_ids=layers, layer_bytes=6, available_bytes=15
+                layer_ids=layers, allocation_bytes=(3, 3), available_bytes=15
             )
         selected = policy.reserve_expert_layers(
-            layer_ids=layers, layer_bytes=6, available_bytes=16
+            layer_ids=layers, allocation_bytes=(3, 3), available_bytes=16
         )
         self.assertEqual(selected, {3, 8})
         with self.assertRaisesRegex(ValueError, "one routed layer"):
             policy.reserve_expert_layers(
-                layer_ids=layers, layer_bytes=2, available_bytes=12
+                layer_ids=layers, allocation_bytes=(1, 1), available_bytes=12
             )
 
-    def test_pinned_capacity_is_separate_from_packed_weight_budget(self):
+    def test_pinned_capacity_rounds_each_allocation_independently(self):
         """Reject a shortfall in pinned storage without consuming the offload budget."""
         gib = 1 << 30
         policy = offloader.OffloaderV1(cpu_offload_max_bytes=6 * gib)
-        packed = 21 * gib // 4
+        half = 21 * gib // 8
         with self.assertRaisesRegex(RuntimeError, "pinned"):
             policy.reserve_expert_layers(
-                layer_ids=[29], layer_bytes=packed, available_bytes=8 * gib - 1
+                layer_ids=[29],
+                allocation_bytes=(half, half),
+                available_bytes=8 * gib - 1,
             )
         self.assertEqual(
             policy.reserve_expert_layers(
-                layer_ids=[29], layer_bytes=packed, available_bytes=8 * gib
+                layer_ids=[29],
+                allocation_bytes=(half, half),
+                available_bytes=8 * gib,
             ),
             {29},
+        )
+        # Asymmetric gated allocations (2.2 + 1.1 GiB) round individually to 4 + 2 = 6 GiB.
+        gated = offloader.OffloaderV1(cpu_offload_max_bytes=4 * gib)
+        w13_bytes = 22 * gib // 10
+        w2_bytes = 11 * gib // 10
+        with self.assertRaisesRegex(RuntimeError, "pinned"):
+            gated.reserve_expert_layers(
+                layer_ids=[5],
+                allocation_bytes=(w13_bytes, w2_bytes),
+                available_bytes=6 * gib - 1,
+            )
+        self.assertEqual(
+            gated.reserve_expert_layers(
+                layer_ids=[5],
+                allocation_bytes=(w13_bytes, w2_bytes),
+                available_bytes=6 * gib,
+            ),
+            {5},
         )
 
     def test_expert_stack_requires_exact_row_coverage_and_aliasing(self):

@@ -1127,11 +1127,17 @@ def _host_backed_expert_layers(config, quant_config) -> frozenset[int]:
         )
     ids = [i for i, kind in enumerate(config.layer_types) if kind in MOE_LAYER_TYPES]
     # Two non-gated MXFP4 projections at two values per byte. Scales stay on device.
-    size = (
-        config.n_routed_experts * config.moe_latent_size * config.moe_intermediate_size
+    projection_bytes = (
+        config.n_routed_experts
+        * config.moe_latent_size
+        * config.moe_intermediate_size
+        // 2
     )
+    size = 2 * projection_bytes
     selected = offloader.reserve_expert_layers(
-        layer_ids=ids, layer_bytes=size, available_bytes=get_free_cpu_memory()
+        layer_ids=ids,
+        allocation_bytes=(projection_bytes, projection_bytes),
+        available_bytes=get_free_cpu_memory(),
     )
     logger.info(
         "Mistral 5 host-backed expert layers %s (%.2f GiB)",
