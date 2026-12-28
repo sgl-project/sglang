@@ -104,6 +104,7 @@ class DraftExtendHost(msgspec.Struct, frozen=True):
     draft_runtime: Any
     seed_dsa_topk_from_draft_extend: bool
     dsa_seed_topk_width: Optional[int]
+    vocab_shard_draft: bool = False
 
 
 def init_dsa_index_share_state(
@@ -770,6 +771,7 @@ def draft_extend_for_decode(
     draft_runtime: EagleDraftRuntime,
     seed_dsa_topk_from_draft_extend: bool = False,
     get_dsa_extend_topk_buf: Optional[Callable[[int], torch.Tensor]] = None,
+    vocab_shard_draft: bool = False,
     iteration_ids: Optional[IterationIds] = None,
 ) -> None:
     draft_runtime.note_draft_extend()
@@ -892,6 +894,16 @@ def draft_extend_for_decode(
             ]
 
     def stock_extend_tokens():
+        if can_run_decode_cuda_graph and vocab_shard_draft:
+            runner = cuda_graph_runner_for_draft_extend
+            ret_topk_index = runner.buffers.vocab_shard_topk_index[
+                : runner.raw_bs
+            ].clone()
+            return (
+                None,
+                torch.ones_like(ret_topk_index, dtype=torch.float32),
+                ret_topk_index,
+            )
         if get_spec().speculative_use_rejection_sampling:
             if draft_logits_output.next_token_logits.device.type == "mlu":
                 from sglang.srt.hardware_backend.mlu.speculative.sampling import (

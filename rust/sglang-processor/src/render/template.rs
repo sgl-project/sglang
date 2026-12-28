@@ -6,11 +6,10 @@ use std::collections::HashMap;
 
 use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
 use dynamo_renderer::RenderedPrompt;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::models::{continues_final_message, function_dump, split_continuation};
+use super::models::{continues_final_message, split_continuation, tool_model_dump};
 use super::{ChatFormatter, TemplateArgsRequest, TemplateError, requested_thinking};
-use crate::chat_protocol::pydantic_bool;
 use crate::reasoning::normalized_request_effort;
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
@@ -18,7 +17,7 @@ use crate::reasoning::normalized_request_effort;
 pub struct TemplateArgs {
     kwargs: Result<HashMap<String, Value>, String>,
     continuing: Result<bool, String>,
-    tools: Option<Value>,
+    tools: Result<Option<Value>, String>,
 }
 
 impl TemplateArgs {
@@ -70,8 +69,12 @@ impl ChatFormatter {
             .continuing
             .clone()
             .map_err(|message| TemplateError::Renderer { message })?;
+        if let ChatFormatter::Legacy(legacy) = self {
+            return legacy
+                .render_with_continuation(request, continuing, kwargs.get("enable_thinking"))
+                .map(|prompt| (RenderedPrompt::text(prompt), String::new()));
+        }
         let (messages, continuation) = match self {
-            ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
             _ => last_assistant_message(request, continuing)?,
@@ -85,11 +88,23 @@ impl ChatFormatter {
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
         );
+        let tools = if jinja {
+            Some(
+                args.tools
+                    .as_ref()
+                    .map_err(|message| TemplateError::Renderer {
+                        message: message.clone(),
+                    })?
+                    .clone(),
+            )
+        } else {
+            None
+        };
         let request = TemplateArgsRequest {
             request,
             args: kwargs,
             messages,
-            tools: jinja.then(|| args.tools.clone()),
+            tools,
         };
         let prompt = self.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
@@ -98,37 +113,23 @@ impl ChatFormatter {
 
 /// The tools Python's Jinja path hands the template: the request's (only the
 /// named one under a named `tool_choice`, none under `"none"`), as `Tool.model_dump()`.
-fn jinja_tools(body: &Value) -> Option<Value> {
-    let tools = body["tools"].as_array()?;
-    let named = match &body["tool_choice"] {
-        Value::String(choice) if choice == "none" => return None,
-        choice => choice["function"]["name"].as_str(),
+fn jinja_tools(body: &Value) -> Result<Option<Value>, String> {
+    let Some(tools) = body["tools"].as_array() else {
+        return Ok(None);
     };
-    let tools: Vec<Value> = tools
+    let dumped = tools
         .iter()
-        .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
-        // A tool Python's validation rejects never reaches its template.
-        .filter_map(tool_model_dump)
-        .collect();
-    (!tools.is_empty()).then_some(Value::Array(tools))
-}
-
-/// `Tool.model_dump()`, after `_validate_request` normalizes the schema types.
-/// `Tool._serialize` drops an unset `defer_loading`, null included.
-fn tool_model_dump(tool: &Value) -> Option<Value> {
-    let defer = match &tool["defer_loading"] {
-        Value::Null => None,
-        defer => Some(pydantic_bool(defer).ok()?),
-    };
-    let kind = tool
-        .get("type")
-        .cloned()
-        .unwrap_or_else(|| "function".into());
-    let mut dump = json!({"type": kind, "function": function_dump(tool).ok()?});
-    if let Some(defer) = defer {
-        dump["defer_loading"] = defer.into();
+        .map(tool_model_dump)
+        .collect::<Result<Vec<_>, _>>()?;
+    if matches!(&body["tool_choice"], Value::String(choice) if choice == "none") {
+        return Ok(None);
     }
-    Some(dump)
+    let named = body["tool_choice"]["function"]["name"].as_str();
+    let tools: Vec<Value> = dumped
+        .into_iter()
+        .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
+        .collect();
+    Ok((!tools.is_empty()).then_some(Value::Array(tools)))
 }
 
 /// [`split_continuation`] over the request's messages when the last is an
@@ -370,5 +371,81 @@ mod tests {
                 ("other".to_owned(), json!(1)),
             ])
         );
+    }
+    /// Legacy templates honor `continue_final_message` across both `render_template`
+    /// and `render_request`, stripping trailing `stop_str`, `sep`, and `sep2` without
+    /// splitting off a separate continuation prefix.
+    #[test]
+    fn legacy_trailing_assistant_message_continues_and_strips_suffixes() {
+        let none = HashMap::new();
+        let assert_both = |template_name: &str, body: Value, expected: &str| {
+            let formatter =
+                super::super::load_chat_formatter(None, None, None, Some(template_name)).unwrap();
+            let (raw_prompt, raw_cont) = formatter.render_request(body.clone(), &none).unwrap();
+            assert_eq!(
+                (raw_prompt.into_text(), raw_cont),
+                (expected.to_owned(), String::new()),
+                "{template_name} (render_request)"
+            );
+            assert_eq!(
+                render(&formatter, body, &none),
+                (expected.to_owned(), String::new()),
+                "{template_name} (render_template)"
+            );
+        };
+
+        // `llama-2` strips `sep2` (" </s><s>"); lax boolean forms also continue.
+        for flag in [json!(true), json!(1), json!("true")] {
+            assert_both(
+                "llama-2",
+                json!({"messages": trailing("Hel".into()), "continue_final_message": flag}),
+                "[INST] Hi [/INST] Hel",
+            );
+        }
+        // Without a trailing assistant turn, `continue_final_message: true` still opens assistant.
+        assert_both(
+            "llama-2",
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "continue_final_message": true,
+            }),
+            "[INST] Hi [/INST]",
+        );
+        // `gme-qwen2-vl` strips single `stop_str` ("<|endoftext|>") and then `sep` ("<|im_end|>\n").
+        assert_both(
+            "gme-qwen2-vl",
+            json!({"messages": trailing("Hel".into()), "continue_final_message": true}),
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n\
+             <|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\nHel",
+        );
+        // `llama-4` strips the matching entry from multi-stop `stop_str` ("<|eot|>").
+        assert_both(
+            "llama-4",
+            json!({"messages": trailing("Hel".into()), "continue_final_message": true}),
+            "<|header_start|>user<|header_end|>\n\nHi<|eot|>\
+             <|header_start|>assistant<|header_end|>\n\nHel",
+        );
+    }
+
+    #[test]
+    fn tool_choice_none_still_validates_malformed_tool_definition() {
+        let formatter = jinja("{{ tools | default([]) | length }}");
+        let none = HashMap::new();
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+        let body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [{"type": null, "function": {"name": "f"}}],
+            "tool_choice": "none",
+        });
+        match formatter.render_template(&request, &TemplateArgs::new(&body, &none)) {
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("invalid tool definition") => {}
+            other => panic!("expected invalid tool definition error, got {other:?}"),
+        }
     }
 }
