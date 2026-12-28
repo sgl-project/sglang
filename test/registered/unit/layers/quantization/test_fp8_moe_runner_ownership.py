@@ -113,7 +113,6 @@ class TestMxfp4RoutedScale(CustomTestCase):
         from sglang.srt.layers.moe.fused_moe_triton.layer import (
             _fuses_routed_scaling_factor_in_topk,
         )
-        from sglang.srt.layers.quantization.expert_pack import ExpertPackMoEMethod
         from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
             maybe_fuse_routed_scale_and_shared_add,
         )
@@ -125,7 +124,6 @@ class TestMxfp4RoutedScale(CustomTestCase):
             (marlin, MoeRunnerBackend.LORA_CUTEDSL, False, 5.0),
             (marlin, MoeRunnerBackend.LORA_TRITON, False, 5.0),
             (marlin, MoeRunnerBackend.MARLIN, True, 5.0),
-            (ExpertPackMoEMethod(None, ""), None, False, 2.0),
         ):
             self.assertEqual(
                 _fuses_routed_scaling_factor_in_topk(method, backend), folded_in_topk

@@ -1161,55 +1161,6 @@ def filter_files_not_needed_for_inference(hf_weights_files: List[str]) -> List[s
     return hf_weights_files
 
 
-def np_cache_weights_iterator(
-    model_name_or_path: str,
-    cache_dir: Optional[str],
-    hf_folder: str,
-    hf_weights_files: List[str],
-) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model np files.
-
-    Will dump the model weights to numpy files if they are not already dumped.
-    """
-    enable_tqdm = (
-        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
-    )
-    # Convert the model weights from torch tensors to numpy arrays for
-    # faster loading.
-    np_folder = os.path.join(hf_folder, "np")
-    os.makedirs(np_folder, exist_ok=True)
-    weight_names_file = os.path.join(np_folder, "weight_names.json")
-    # Use file lock to prevent multiple processes from
-    # dumping the same model weights to numpy at the same time.
-    with get_lock(model_name_or_path, cache_dir):
-        if not os.path.exists(weight_names_file):
-            weight_names: List[str] = []
-            for bin_file in tqdm(
-                hf_weights_files,
-                desc="Loading np_cache checkpoint shards",
-                disable=not enable_tqdm,
-                bar_format=BAR_FORMAT,
-                position=tqdm._get_free_pos(),
-            ):
-                state = torch.load(bin_file, map_location="cpu", weights_only=True)
-                for name, param in state.items():
-                    param_path = os.path.join(np_folder, name)
-                    with open(param_path, "wb") as f:
-                        np.save(f, param.cpu().detach().numpy())
-                    weight_names.append(name)
-            with open(weight_names_file, "w") as f:
-                json.dump(weight_names, f)
-
-    with open(weight_names_file) as f:
-        weight_names = json.load(f)
-
-    for name in weight_names:
-        param_path = os.path.join(np_folder, name)
-        with open(param_path, "rb") as f:
-            param = np.load(f)
-        yield name, torch.from_numpy(param)
-
-
 _PREFETCH_RAM_THRESHOLD_PCT = 90
 
 

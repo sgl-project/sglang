@@ -647,8 +647,6 @@ class MoEGate(nn.Module):
             correction_bias = torch.empty(
                 (config.n_routed_experts), dtype=correction_bias_dtype
             )
-            if quant_config is not None and quant_config.get_name() == "expert_pack":
-                correction_bias.zero_()
             self.e_score_correction_bias = nn.Parameter(correction_bias)
         else:
             self.e_score_correction_bias = None

@@ -1129,11 +1129,8 @@ class MqaAttentionBase(nn.Module):
         )
         quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a
         if wo_a_keeps_quant_config is None:
-            keep_source_quant = (
-                quant_config is not None and quant_config.get_name() == "expert_pack"
-            )
             wo_a_quant_config: Optional[QuantizationConfig] = (
-                quant_config if quantize_wo_a or keep_source_quant else None
+                quant_config if quantize_wo_a else None
             )
         elif wo_a_keeps_quant_config:
             wo_a_quant_config = quant_config
@@ -1584,11 +1581,6 @@ class MQALayer(MqaAttentionBase):
         self.compressor = None
         self.indexer = None
         if self.compress_ratio in (4, 128):
-            expert_pack_quant_config = (
-                quant_config
-                if quant_config is not None and quant_config.get_name() == "expert_pack"
-                else None
-            )
             self.compressor = Compressor(
                 config,
                 layer_id=self.layer_id,
@@ -1598,7 +1590,7 @@ class MQALayer(MqaAttentionBase):
                 head_dim=self.head_dim,
                 rotate=False,
                 prefix=add_prefix("compressor", prefix),
-                quant_config=expert_pack_quant_config,
+                quant_config=None,
                 rotary_emb=self.rotary_emb,
             )
             if self.compress_ratio == 4:
@@ -4196,16 +4188,11 @@ class DeepseekV4Model(nn.Module):
         self.pp_group = get_parallel().pp_group
         self.hidden_size = config.hidden_size
         if self.pp_group.is_first_rank:
-            embedding_quant_config = (
-                quant_config
-                if quant_config is not None and quant_config.get_name() == "expert_pack"
-                else None
-            )
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 enable_tp=not is_dp_attention_enabled(),
-                quant_config=embedding_quant_config,
+                quant_config=None,
                 prefix=add_prefix("embed_tokens", prefix),
             )
         else:
@@ -6496,11 +6483,6 @@ def _prepare_deepseek_v4_weights(
     *,
     mxfp_checkpoint: bool = False,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
-    """Keep Expert Pack GGUF weights on the streaming load path."""
-
-    if quant_config is not None and quant_config.get_name() == "expert_pack":
-        logger.info("Keep Expert Pack GGUF weights on the streaming load path")
-        return weights
     if quant_config is not None and quant_config.get_name() == "quark":
         weights = _rename_quark_fp8_block_scales(weights)
     return _dequant_fp8_wo_a_streaming(weights, mxfp_checkpoint=mxfp_checkpoint)

@@ -3801,15 +3801,10 @@ class KimiK3LinearModel(nn.Module):
         self.carries_bank_slices = _carries_bank_slices(config)
 
         if self.pp_group.is_first_rank:
-            embedding_quant_config = (
-                quant_config
-                if quant_config is not None and quant_config.get_name() == "expert_pack"
-                else None
-            )
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
-                quant_config=embedding_quant_config,
+                quant_config=None,
                 prefix=f"{prefix}.embed_tokens",
                 # Under DP attention each rank embeds only its local tokens:
                 # reduce within the attention-TP group, not the full TP group.
