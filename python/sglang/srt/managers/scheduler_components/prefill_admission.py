@@ -1152,19 +1152,6 @@ class PrefillAdder:
         if self.tree_cache.buffer_pipeline is not None:
             self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
 
-    @staticmethod
-    def release_request_slot(tree_cache, waiting_queue) -> bool:
-        """reclaim a cache-owned request row when admission has no free row"""
-        return False
-
-    def should_defer(self, req: Req) -> bool:
-        """whether admission must wait before staging cache transfers for this candidate"""
-        return False
-
-    def batch_is_full_after_no_token(self, req: Req) -> bool:
-        """whether running work must finish before another admission attempt"""
-        return bool(self.can_run_list) or not self.running_batch.is_empty()
-
     @capacity_decision
     def add_one_req(
         self,

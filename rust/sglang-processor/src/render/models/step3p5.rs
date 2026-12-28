@@ -11,13 +11,12 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    CONTEXT_TOKENS, DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, has_negative_zero,
-    prepare_model_jinja_args, render_model_jinja, template_tools,
+    CONTEXT_TOKENS, DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, decline_unrepresentable_numbers,
+    has_unrepresentable_raw_numbers, prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::py::py_truthy;
 use crate::render::RenderError;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort};
 
 /// StepFun's templates (Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview):
 /// Qwen3-Coder's tool-call format, tool results in a `tool_response` turn, and
@@ -52,7 +51,6 @@ pub(crate) fn render(
         return Err("Messages cannot be empty.".into());
     }
     validate_tool_choice(&request, &messages)?;
-    coerce_effort(&mut request)?;
     let args = prepare_model_jinja_args(&request, defaults, |kwargs| {
         validate_kwargs(&request, kwargs)
     })?;
@@ -61,6 +59,7 @@ pub(crate) fn render(
     }
     let tools = template_tools(&request, true)?;
     let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -73,13 +72,7 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(has_negative_zero)
-    {
-        return Err(RenderError::Declined("-0".into()));
-    }
+    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
     let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
     Ok((prompt, prefix))
 }
@@ -159,30 +152,6 @@ fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), Strin
     if (1..names.len()).any(|i| names[..i].contains(&names[i])) {
         return Err("Tool names must be unique across request and message tools.".into());
     }
-    Ok(())
-}
-
-/// pydantic's `ReasoningEffortType` on the request's own effort (`reasoning`'s
-/// first, as `normalize_reasoning_inputs` reads it): a tier, or a float in
-/// [0, 0.99], numeric strings included. The float reaches the template, which
-/// cannot print it unless a kwargs effort replaces it.
-fn coerce_effort(request: &mut Value) -> Result<(), String> {
-    let Some(effort) = requested_effort(request).cloned() else {
-        return Ok(());
-    };
-    let float = match &effort {
-        Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => return Ok(()),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        Value::Number(number) => number.as_f64(),
-        _ => None,
-    }
-    .filter(|f| (0.0..=0.99).contains(f))
-    .ok_or_else(|| format!("invalid reasoning effort: {effort}"))?;
-    if let Some(reasoning) = request.get_mut("reasoning").and_then(Value::as_object_mut) {
-        reasoning.remove("effort");
-        reasoning.remove("reasoning_effort");
-    }
-    request["reasoning_effort"] = float.into();
     Ok(())
 }
 
