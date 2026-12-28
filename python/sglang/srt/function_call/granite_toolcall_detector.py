@@ -29,8 +29,7 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import (
     convert_string_union_value,
     get_schema_properties,
-    infer_type_from_json_schema,
-    resolve_local_ref,
+    infer_parameter_conversion_type,
     safe_literal_eval,
 )
 
@@ -111,24 +110,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
 
     @staticmethod
     def _declared_type(schema: Any, root_schema: Optional[dict] = None) -> str:
-        resolved = schema
-        if isinstance(resolved, dict) and isinstance(root_schema, dict):
-            seen = set()
-            while isinstance(ref := resolved.get("$ref"), str):
-                if ref in seen:
-                    break
-                seen.add(ref)
-                target = resolve_local_ref(ref, root_schema)
-                if not isinstance(target, dict):
-                    break
-                resolved = {
-                    **target,
-                    **{k: v for k, v in resolved.items() if k != "$ref"},
-                }
-        inferred = infer_type_from_json_schema(resolved)
-        if inferred is None:
-            return "string"
-        return str(inferred).strip().lower()
+        return infer_parameter_conversion_type(schema, root_schema)
 
     def _coerce(
         self,

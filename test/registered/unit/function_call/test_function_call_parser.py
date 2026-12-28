@@ -2332,6 +2332,79 @@ hello
                     collected += call.parameters
         self._assert_local_ref_place_args(json.loads(collected))
 
+    def test_nested_ref_in_union_keeps_enum_string(self):
+        """A `$ref` whose `anyOf`/`oneOf` target contains another `$ref` must keep
+        enum strings such as `"high"` instead of coercing them as booleans.
+        Unresolved or cyclic inner `$ref` branches must not narrow the union."""
+        name_schema = {"type": "string", "enum": ["low", "high"]}
+        cases = [
+            (
+                "anyOf",
+                {
+                    "Level": {"anyOf": [{"$ref": "#/$defs/Name"}, {"type": "boolean"}]},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "oneOf",
+                {
+                    "Level": {"oneOf": [{"$ref": "#/$defs/Name"}, {"type": "boolean"}]},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "chained",
+                {
+                    "Level": {
+                        "anyOf": [{"$ref": "#/$defs/Alias"}, {"type": "boolean"}]
+                    },
+                    "Alias": {"$ref": "#/$defs/Name"},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "unresolved",
+                {
+                    "Level": {
+                        "anyOf": [
+                            {"$ref": "#/$defs/Missing"},
+                            {"type": "boolean"},
+                        ]
+                    },
+                },
+            ),
+            (
+                "cyclic",
+                {
+                    "Level": {
+                        "anyOf": [{"$ref": "#/$defs/Level"}, {"type": "boolean"}]
+                    },
+                },
+            ),
+        ]
+        text = """<tool_call>
+<function=set_level>
+<parameter=level>high</parameter>
+</function>
+</tool_call>"""
+        for case_name, defs in cases:
+            with self.subTest(case=case_name):
+                tools = [
+                    function_tool(
+                        name="set_level",
+                        parameters={
+                            "type": "object",
+                            "properties": {"level": {"$ref": "#/$defs/Level"}},
+                            "$defs": defs,
+                        },
+                    )
+                ]
+                result = Qwen3CoderDetector().detect_and_parse(text, tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"level": "high"}
+                )
+
     def test_boolean_parameter_conversion(self):
         """
         Test correct type conversion for boolean parameters.

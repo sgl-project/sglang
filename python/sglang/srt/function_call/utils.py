@@ -158,6 +158,75 @@ def resolve_local_ref(
     return None
 
 
+_SCHEMA_BRANCH_KEYWORDS = ("anyOf", "oneOf", "allOf")
+_SCHEMA_UNION_KEYWORDS = ("anyOf", "oneOf")
+
+
+def resolve_local_schema_refs(
+    schema: Any,
+    root_schema: Optional[Dict[str, Any]],
+    seen: Optional[frozenset] = None,
+) -> Any:
+    """Inline local ``$ref`` targets, including ``anyOf``/``oneOf``/``allOf`` branches.
+
+    Sibling keywords override the resolved target. Unresolvable or cyclic
+    references are left in place. ``seen`` tracks refs already expanded on this
+    path so a cycle cannot recurse forever.
+    """
+    if not isinstance(schema, dict) or not isinstance(root_schema, dict):
+        return schema
+
+    resolved: Any = schema
+    open_refs = seen if seen is not None else frozenset()
+    while isinstance(resolved, dict) and isinstance(ref := resolved.get("$ref"), str):
+        if ref in open_refs:
+            break
+        target = resolve_local_ref(ref, root_schema)
+        if not isinstance(target, dict):
+            break
+        open_refs = open_refs | {ref}
+        resolved = {
+            **target,
+            **{key: value for key, value in resolved.items() if key != "$ref"},
+        }
+
+    if not isinstance(resolved, dict):
+        return resolved
+
+    updated = None
+    for keyword in _SCHEMA_BRANCH_KEYWORDS:
+        branches = resolved.get(keyword)
+        if isinstance(branches, list):
+            if updated is None:
+                updated = dict(resolved)
+            updated[keyword] = [
+                resolve_local_schema_refs(branch, root_schema, open_refs)
+                for branch in branches
+            ]
+    return resolved if updated is None else updated
+
+
+def _union_branch_has_unresolved_ref(schema: Any) -> bool:
+    """Return True when an ``anyOf``/``oneOf`` branch still contains a ``$ref``."""
+    if not isinstance(schema, dict):
+        return False
+    for keyword in _SCHEMA_UNION_KEYWORDS:
+        branches = schema.get(keyword)
+        if not isinstance(branches, list):
+            continue
+        for branch in branches:
+            if isinstance(branch, dict) and isinstance(branch.get("$ref"), str):
+                return True
+            if _union_branch_has_unresolved_ref(branch):
+                return True
+    all_of = schema.get("allOf")
+    if isinstance(all_of, list):
+        for branch in all_of:
+            if _union_branch_has_unresolved_ref(branch):
+                return True
+    return False
+
+
 def is_root_structure_ref(ref: Any) -> bool:
     """Return True when ``ref`` targets the root schema structure rather than
     a ``$defs`` or ``definitions`` pool."""
@@ -695,6 +764,27 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
         return "array"
 
     return None
+
+
+def infer_parameter_conversion_type(
+    schema: Any, root_schema: Optional[Dict[str, Any]] = None
+) -> str:
+    """Infer the conversion type used by XML tool-call detectors.
+
+    Local ``$ref`` values are resolved against ``root_schema`` first, including
+    refs nested in ``anyOf``/``oneOf``/``allOf``. If a union branch remains an
+    unresolved or cyclic ``$ref``, fall back to ``"string"`` so the remaining
+    branches cannot narrow the union to a type such as ``"boolean"``.
+    """
+    resolved = resolve_local_schema_refs(schema, root_schema)
+    if _union_branch_has_unresolved_ref(resolved):
+        return "string"
+    inferred_type = (
+        infer_type_from_json_schema(resolved) if isinstance(resolved, dict) else None
+    )
+    if inferred_type is None:
+        return "string"
+    return str(inferred_type).strip().lower()
 
 
 def _parse_finite_float(value: str) -> float:
