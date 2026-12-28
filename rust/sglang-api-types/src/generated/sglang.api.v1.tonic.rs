@@ -129,7 +129,7 @@ pub mod sglang_service_client {
             ));
             self.inner.unary(req, path, codec).await
         }
-        /// `/get_model_info`: static model metadata, no scheduler round-trip.
+        /// `/model_info`: static model metadata, no scheduler round-trip.
         pub async fn get_model_info(
             &mut self,
             request: impl tonic::IntoRequest<super::GetModelInfoRequest>,
@@ -1547,7 +1547,7 @@ pub mod sglang_service_server {
             &self,
             request: tonic::Request<super::HealthCheckRequest>,
         ) -> std::result::Result<tonic::Response<super::HealthCheckResponse>, tonic::Status>;
-        /// `/get_model_info`: static model metadata, no scheduler round-trip.
+        /// `/model_info`: static model metadata, no scheduler round-trip.
         async fn get_model_info(
             &self,
             request: tonic::Request<super::GetModelInfoRequest>,

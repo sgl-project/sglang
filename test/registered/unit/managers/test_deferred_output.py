@@ -25,9 +25,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.managers.scheduler_components.request_receiver import (
-    SchedulerRequestReceiver,
-)
 from sglang.srt.runtime_context import get_context, get_serving
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.weight_versions import (
@@ -188,8 +185,6 @@ def test_held_tokens_keep_their_weight_version():
 
 def _idle_scheduler():
     scheduler = _scheduler()
-    scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
-    object.__setattr__(scheduler.request_receiver, "input_blocker", None)
     scheduler.pause_state = PauseState()
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
