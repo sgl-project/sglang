@@ -34,6 +34,8 @@ from sglang.srt.entrypoints.openai.protocol import (
     DeltaMessage,
     Function,
     FunctionResponse,
+    JsonSchemaResponseFormat,
+    ResponseFormat,
     TokenizeRequest,
     Tool,
     ToolCall,
@@ -561,6 +563,61 @@ class TestChatCompletionRequest(CustomTestCase):
             renderer_handles_response_format=True,
         )
         self.assertNotIn("json_schema", sampling_params)
+
+    def test_validated_response_format_instance_is_accepted(self):
+        """An already-validated ResponseFormat must construct ChatCompletionRequest.
+
+        Responses API chat conversion passes ResponseFormat instances rather than
+        dicts. json_object must still emit json_schema '{"type": "object"}',
+        json_schema instances must keep the supplied schema, and the dict wire
+        form with a legacy top-level schema must still normalize.
+        """
+        json_object_request = self._chat_request(
+            response_format=ResponseFormat(type="json_object")
+        )
+        self.assertEqual(json_object_request.response_format.type, "json_object")
+        json_object_params = json_object_request.to_sampling_params(
+            stop=[], model_generation_config={}
+        )
+        self.assertEqual(
+            json.loads(json_object_params["json_schema"]), {"type": "object"}
+        )
+
+        schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+        }
+        json_schema_request = self._chat_request(
+            response_format=ResponseFormat(
+                type="json_schema",
+                json_schema=JsonSchemaResponseFormat(
+                    name="answer", schema=schema, strict=True
+                ),
+            )
+        )
+        self.assertEqual(json_schema_request.response_format.type, "json_schema")
+        self.assertEqual(json_schema_request.response_format.json_schema.name, "answer")
+        self.assertEqual(
+            json_schema_request.response_format.json_schema.schema_, schema
+        )
+        json_schema_params = json_schema_request.to_sampling_params(
+            stop=[], model_generation_config={}
+        )
+        self.assertEqual(json.loads(json_schema_params["json_schema"]), schema)
+
+        dict_request = self._chat_request(
+            response_format={
+                "type": "json_schema",
+                "schema": {"type": "object", "title": "Answer"},
+            }
+        )
+        self.assertEqual(dict_request.response_format.type, "json_schema")
+        self.assertEqual(dict_request.response_format.json_schema.name, "Answer")
+        self.assertEqual(
+            dict_request.response_format.json_schema.schema_,
+            {"type": "object", "title": "Answer"},
+        )
 
     def test_zero_output_limits_preserve_precedence(self):
         """An explicit zero completion limit must survive request conversion."""
