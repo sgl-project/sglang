@@ -3,7 +3,6 @@ title: MAGI-2-preview
 description: Run native MAGI-2-preview joint audio-video generation with SGLang Diffusion.
 metatags:
     description: "Serve MAGI-2-preview with SGLang Diffusion for text-to-video-and-audio and image+text-to-video-and-audio, with expert parallelism over its multi-head MoE DiT and a two-stage 1080p refiner."
-tag: NEW
 modalities: [video, audio]
 use_cases: [video-generation]
 capabilities: [t2v, i2v, moe]
@@ -16,6 +15,8 @@ import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SandAI/magi-2.jsx';
 
 ## 1. Quick start
+
+For the 482B checkpoint, use [MAGI-2](/cookbook/diffusion/SandAI/MAGI-2).
 
 Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation) for your GPU platform. On CUDA:
 
