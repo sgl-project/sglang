@@ -140,6 +140,7 @@ def copy_engine_refusal(
     disaggregation_mode: str,
     on_cuda: bool,
     attn_tp_size: int,
+    attn_cp_size: int,
     enable_memory_saver: bool,
     enable_pd_role_switch: bool,
 ) -> Optional[str]:
@@ -153,6 +154,8 @@ def copy_engine_refusal(
         (not on_cuda, "not on NVIDIA CUDA"),
         # The NCCL path slices a message and all-gathers it over attention TP.
         (attn_tp_size > 1, "attention TP size > 1"),
+        # Not measured against NCCL there.
+        (backend == "auto" and attn_cp_size > 1, "attention CP size > 1 under 'auto'"),
     )
     return next((reason for refused, reason in reasons if refused), None)
 
