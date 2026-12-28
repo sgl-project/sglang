@@ -106,6 +106,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_kv_layers,
 )
+from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     _load_fused_indexer_wk,
@@ -2083,8 +2084,12 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                             if param is None:
                                 continue
                             weight_loader = _get_param_weight_loader(param)
-                            futures.append(
-                                executor.submit(weight_loader, param, loaded_weight)
+                            maybe_executor_submit(
+                                executor=executor,
+                                futures=futures,
+                                use_async=should_async_load(loaded_weight),
+                                func=weight_loader,
+                                func_args=(param, loaded_weight),
                             )
                             continue
 
@@ -2136,8 +2141,12 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                         continue
                     param = params_dict[name]
                     weight_loader = param.weight_loader
-                    futures.append(
-                        executor.submit(weight_loader, param, loaded_weight, shard_id)
+                    maybe_executor_submit(
+                        executor=executor,
+                        futures=futures,
+                        use_async=should_async_load(loaded_weight),
+                        func=weight_loader,
+                        func_args=(param, loaded_weight, shard_id),
                     )
                     break
                 else:
@@ -2148,15 +2157,13 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                         name = name.replace(weight_name, param_name)
                         param = params_dict[name]
                         weight_loader = param.weight_loader
-                        futures.append(
-                            executor.submit(
-                                weight_loader,
-                                param,
-                                loaded_weight,
-                                name,
-                                shard_id=shard_id,
-                                expert_id=expert_id,
-                            )
+                        maybe_executor_submit(
+                            executor=executor,
+                            futures=futures,
+                            use_async=should_async_load(loaded_weight),
+                            func=weight_loader,
+                            func_args=(param, loaded_weight, name),
+                            func_kwargs={"shard_id": shard_id, "expert_id": expert_id},
                         )
                         break
                     else:
@@ -2240,8 +2247,12 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                                 continue
                             param = params_dict[name]
                             weight_loader = _get_param_weight_loader(param)
-                            futures.append(
-                                executor.submit(weight_loader, param, loaded_weight)
+                            maybe_executor_submit(
+                                executor=executor,
+                                futures=futures,
+                                use_async=should_async_load(loaded_weight),
+                                func=weight_loader,
+                                func_args=(param, loaded_weight),
                             )
 
             if cached_a_proj:

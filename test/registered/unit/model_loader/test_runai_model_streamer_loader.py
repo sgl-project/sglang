@@ -24,13 +24,13 @@ from sglang.srt.models.deepseek_v4 import (
 )
 from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
 from sglang.srt.models.dots3_common import nextn as dots3_nextn
-from sglang.srt.models.dots3_common.modeling import Dots3LanguageModelForCausalLM
 from sglang.srt.models.dots3_common.nextn import Dots3NoteForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
 from sglang.srt.models.hunyuan_v4_flash import HYV4FlashForConditionalGeneration
 from sglang.srt.models.kimi_k25_eagle3 import Eagle3DeepseekV2ForCausalLM
 from sglang.srt.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
+from sglang.srt.models.longcat_flash_nextn import LongcatFlashForCausalLMNextN
 from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -373,49 +373,121 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                     loader.load_weights(model, streamed_projections(checkpoint_prefix))
                 torch.testing.assert_close(fused, torch.cat([q_weight, kv_weight]))
 
-    def test_dots3_nextn_streams_weights_to_loader(self):
-        produced = []
+    def _load_reused_runai_storage(self, load_weights, expected):
+        """Load `expected` from one staging buffer while every worker is busy."""
+        drained = threading.Event()
 
-        def weights():
-            for name in ("model.mtp.embed_tokens.weight", "model.layers.0.w"):
-                produced.append(name)
-                yield name, torch.zeros(1)
+        def streamed_weights():
+            staging = torch.empty(2)
+            for name, weight in expected.items():
+                staging.copy_(weight)
+                view = staging.view_as(weight)
+                setattr(view, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, True)
+                yield name, view
+            drained.set()
 
-        def parent_load_weights(model, weights, is_nextn):
-            # Each tensor must reach the loader before the next one is read:
-            # RunAI reuses its staging buffer for the next tensor.
-            for name, _ in weights:
-                self.assertEqual(produced[-1], name)
+        thread_pool = concurrent.futures.ThreadPoolExecutor
+
+        def busy_executor():
+            executor = thread_pool(max_workers=1)
+            executor.submit(drained.wait)
+            return executor
+
+        with patch.object(concurrent.futures, "ThreadPoolExecutor", busy_executor):
+            load_weights(streamed_weights())
+
+    def test_dots3_nextn_preserves_reused_runai_storage(self):
+        """The real loader copies each view before the streamer refills it."""
 
         def empty_module(*args, **kwargs):
             return torch.nn.Identity()
 
-        with (
-            patch.multiple(
-                dots3_nextn,
-                Dot3NoteModelNextN=empty_module,
-                ParallelLMHead=empty_module,
-                LogitsProcessor=empty_module,
-                get_parallel=Mock(
-                    return_value=SimpleNamespace(pp_group=None, enable_dp_lm_head=False)
-                ),
-                get_num_fused_shared_experts=Mock(return_value=0),
+        with patch.multiple(
+            dots3_nextn,
+            Dot3NoteModelNextN=empty_module,
+            ParallelLMHead=empty_module,
+            LogitsProcessor=empty_module,
+            get_parallel=Mock(
+                return_value=SimpleNamespace(
+                    pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+                    enable_dp_lm_head=False,
+                )
             ),
-            patch.object(
-                Dots3LanguageModelForCausalLM, "load_weights", parent_load_weights
-            ),
+            get_num_fused_shared_experts=Mock(return_value=0),
         ):
             model = Dots3NoteForCausalLMNextN(
-                SimpleNamespace(vocab_size=2, hidden_size=2)
+                SimpleNamespace(
+                    vocab_size=2,
+                    hidden_size=2,
+                    num_hidden_layers=2,
+                    num_nextn_predict_layers=1,
+                    n_routed_experts=1,
+                    q_lora_rank=1,
+                )
             )
-            model.load_weights(weights())
-        self.assertTrue(model._mtp_loaded_embed)
-
-    def test_hunyuan_v4_flash_preserves_deferred_dfly_runai_weights(self):
-        """Reusing the staging buffer must preserve both deferred projections."""
+        # Checkpoint name -> parameter, for plain, stacked and expert weights.
+        targets = {
+            "model.mtp.embed_tokens.weight": "model.embed_tokens.weight",
+            "model.layers.2.mlp.gate_proj.weight": (
+                "model.heads.0.decoder.mlp.gate_up_proj.weight"
+            ),
+            "model.layers.2.mlp.experts.0.down_proj.weight": (
+                "model.heads.0.decoder.mlp.experts.w2_weight"
+            ),
+            "model.layers.2.enorm.weight": "model.heads.0.enorm.weight",
+        }
         expected = {
-            "0.self_attn.q_a_proj.weight": torch.tensor([[1.0, 2.0]]),
-            "0.self_attn.kv_a_proj_with_mqa.weight": torch.tensor([[3.0, 4.0]]),
+            name: torch.tensor([2.0 * k, 2.0 * k + 1]) for k, name in enumerate(targets)
+        }
+        params = {}
+        for name in targets.values():
+            param = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+            param.weight_loader = lambda p, weight, *args, **kwargs: p.copy_(weight)
+            params[name] = param
+
+        with (
+            patch.object(model, "named_parameters", params.items),
+            patch.object(model, "post_load_weights"),
+        ):
+            self._load_reused_runai_storage(model.load_weights, expected)
+
+        self.assertTrue(model._mtp_loaded_embed)
+        for name, weight in expected.items():
+            torch.testing.assert_close(params[targets[name]].data, weight, msg=name)
+
+    def test_longcat_nextn_preserves_reused_runai_storage(self):
+        expected = {
+            "model.mtp.layers.0.transformer_layer.mlp.gate_proj.weight": torch.tensor(
+                [1.0, 2.0]
+            ),
+            "model.mtp.layers.0.enorm.m.weight": torch.tensor([3.0, 4.0]),
+        }
+        params = {}
+        for name in ("model.decoder.mlp.gate_up_proj.weight", "model.enorm.weight"):
+            params[name] = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+            params[name].weight_loader = lambda p, weight, *args: p.copy_(weight)
+        model = SimpleNamespace(
+            config=SimpleNamespace(q_lora_rank=1),
+            quant_config=None,
+            named_parameters=params.items,
+            post_load_weights=lambda: None,
+        )
+        self._load_reused_runai_storage(
+            lambda weights: LongcatFlashForCausalLMNextN.load_weights(model, weights),
+            expected,
+        )
+        for param, weight in zip(params.values(), expected.values()):
+            torch.testing.assert_close(param.data, weight)
+
+    def test_hunyuan_v4_flash_preserves_deferred_runai_weights(self):
+        """Reusing the staging buffer must preserve the deferred DFly and vision weights."""
+        expected = {
+            "model.dfly_layers.0.self_attn.q_a_proj.weight": torch.tensor([[1.0, 2.0]]),
+            "model.dfly_layers.0.self_attn.kv_a_proj_with_mqa.weight": torch.tensor(
+                [[3.0, 4.0]]
+            ),
+            "vit.a.weight": torch.tensor([[5.0, 6.0]]),
+            "vit.b.weight": torch.tensor([[7.0, 8.0]]),
         }
 
         def streamed_weights():
@@ -424,14 +496,24 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 staging.copy_(weight)
                 view = staging.view_as(weight)
                 setattr(view, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, True)
-                yield f"model.dfly_layers.{name}", view
+                yield name, view
 
         received = {}
+
+        def receiver(prefix):
+            return SimpleNamespace(
+                load_weights=lambda weights: received.update(
+                    (prefix + name, weight) for name, weight in weights
+                )
+            )
+
         model = SimpleNamespace(
             model=SimpleNamespace(modules=tuple, engram_hasher=None),
             do_load_weights=list,
-            visual=None,
-            dfly=SimpleNamespace(load_weights=received.update),
+            named_parameters=lambda: (),
+            quant_config=None,
+            visual=receiver("vit."),
+            dfly=receiver("model.dfly_layers."),
         )
         HYV4FlashForConditionalGeneration.load_weights(model, streamed_weights())
 

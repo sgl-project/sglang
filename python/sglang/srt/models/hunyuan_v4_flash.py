@@ -2088,7 +2088,10 @@ class HYV4FlashForConditionalGeneration(
                 if name.startswith("vit."):
                     if self.visual is not None:
                         vision_weights.append(
-                            (name.removeprefix("vit."), loaded_weight)
+                            (
+                                name.removeprefix("vit."),
+                                clone_if_runai_streamed_tensor(loaded_weight),
+                            )
                         )
                     continue
                 if name.startswith("model.dfly_layers."):
