@@ -75,6 +75,18 @@ class Parallel(msgspec.Struct):
         int,
         "The async batch depth of pipeline parallelism.",
     ] = 0
+    pp_transport_backend: A[
+        str,
+        Arg(
+            help="'auto' sends each stage's hidden states to the next with copy "
+            "engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 "
+            "when every pipeline rank reaches the others over NVLink, and with NCCL "
+            "otherwise. The copy engine takes a staging buffer the size of the "
+            "largest prefill chunk's stage message on every rank, before the KV cache "
+            "is sized. 'nccl' turns it off.",
+            choices=["auto", "nccl"],
+        ),
+    ] = "auto"
     dp_size: A[
         int,
         Arg(

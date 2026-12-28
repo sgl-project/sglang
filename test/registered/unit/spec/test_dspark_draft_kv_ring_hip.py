@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import triton_backend, triton_draft_hip
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
@@ -23,10 +24,7 @@ from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state imp
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import (
-    BaseSpecWorker,
-    HiCacheDraftPlan,
-)
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dspark_components import (
     dspark_kv_inject,
     dspark_worker_v2,
@@ -71,6 +69,7 @@ def _make_triton_backend(*, window):
     pool.layer_router = PlainPoolRouter(pool, "full")
     config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["DSparkDraftModel"]),
+        context_len=128,
         attention_arch=AttentionArch.MHA,
         get_max_num_attention_heads=lambda: 4,
         get_num_kv_heads=lambda tp, dcp: 2,
@@ -89,7 +88,9 @@ def _make_triton_backend(*, window):
         sliding_window_size=window,
         token_to_kv_pool=pool,
         token_to_kv_pool_allocator=None,
-        req_to_token_pool=SimpleNamespace(size=4, row_width=128, req_to_token=None),
+        req_to_token_pool=SimpleNamespace(
+            size=4, row_width=config.context_len, req_to_token=None
+        ),
         runner_ids=SimpleNamespace(
             window_sub_pools=(), is_translating=False, window_storage="full"
         ),

@@ -108,10 +108,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             MultiLayerEagleDraftExtendCudaGraphRunner,
         )
 
-        if (
-            self._decode_runner.model_runner.kv_cache_configurator.modelslim_cache_layout
-            is not None
-        ):
+        if self._decode_runner.model_runner.modelslim_cache_layout is not None:
             return "actual_seq_kvlen"
 
         # FIA V1 uses actual_seq_lengths_kv; FIA V2 uses actual_seq_kvlen.
