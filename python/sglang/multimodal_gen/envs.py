@@ -221,17 +221,12 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_EAR_FAST: bool
     SGLANG_MAGI2_ASYM_KV_MAX_GIB: str | None
     SGLANG_MAGI2_EXPERT_MXFP4: str
-    SGLANG_MAGI2_MHMOE: str
-    SGLANG_MAGI2_MXFP8_ULYSSES: bool
     SGLANG_MAGI2_NPU_MHC_BACKEND: str
-    SGLANG_MAGI2_NPU_PACKED_QKV: bool
-    SGLANG_MAGI2_NPU_QKV_FUSION: bool
     SGLANG_MAGI2_PROJECTION_PREFETCH: bool
     SGLANG_MAGI2_QWEN_NPU_GDN: str
     SGLANG_MAGI2_SHARD_TEXT: bool
     SGLANG_MAGI2_SHARED_EXPERT_OVERLAP: bool
     SGLANG_MAGI2_STRIPED_PREFETCH: bool
-    SGLANG_MAGI2_W4A8: bool
     SGLANG_MAGI2_ASYM_KV_HEADROOM_GIB: str | None
     SGLANG_MAGI2_ASYM_KV_OFFLOAD: str
     SGLANG_USE_ROCM_FLYDSL: bool
@@ -559,17 +554,12 @@ _register_number("SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_FIRST_STEPS", in
 _register_number("SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_LAST_STEPS", int, 3)
 # MAGI-2 Ascend loading, precision and kernel selection.
 _register_str("SGLANG_MAGI2_EXPERT_MXFP4", "off")
-_register_str("SGLANG_MAGI2_MHMOE", "auto")
-_register_bool("SGLANG_MAGI2_MXFP8_ULYSSES")
-_register_str("SGLANG_MAGI2_NPU_MHC_BACKEND", "torch")
-_register_bool("SGLANG_MAGI2_NPU_PACKED_QKV")
-_register_bool("SGLANG_MAGI2_NPU_QKV_FUSION")
+_register_str("SGLANG_MAGI2_NPU_MHC_BACKEND", "auto")
 _register_bool("SGLANG_MAGI2_PROJECTION_PREFETCH")
 _register_str("SGLANG_MAGI2_QWEN_NPU_GDN", "auto")
 _register_bool("SGLANG_MAGI2_SHARD_TEXT", "true")
 _register_bool("SGLANG_MAGI2_SHARED_EXPERT_OVERLAP")
 _register_bool("SGLANG_MAGI2_STRIPED_PREFETCH")
-_register_bool("SGLANG_MAGI2_W4A8")
 
 # MAGI-2 Base high quality only. Gate reduction order and expert selection may differ.
 _register_bool("SGLANG_MAGI2_SM103_BF16X3_ROUTER", default=False)

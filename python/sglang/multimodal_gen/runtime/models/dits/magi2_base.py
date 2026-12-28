@@ -35,6 +35,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
     build_mha_v4_sol_modality_force_mask,
     build_mha_v4_sol_range_force_mask,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchange import (
+    request_wants_fp8_exchange,
+)
 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     uncached_a2a_staging,
 )
@@ -63,6 +66,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     register_modality_runs,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+    _NPU_MAX_OWNED_ROWS,
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
     Magi2MultiHeadMoE,
@@ -550,7 +554,7 @@ _FUSED_PRE_NORM: ContextVar[tuple[Magi2ModalityRMSNorm, torch.Tensor] | None] = 
 )
 
 
-def _mx_exchange(x, exchange):
+def _mx_pack(x):
     from sgl_kernel_npu.operators.quant import dynamic_mx_quant
 
     # Byte transport preserves the E4M3 payload and one E8M0 exponent per 32 channels.
@@ -561,12 +565,18 @@ def _mx_exchange(x, exchange):
     packed = torch.cat(
         (payload.view(torch.uint8), scale.view(torch.uint8).flatten(1)), -1
     )
-    received = exchange(packed.view(*x.shape[:-1], -1), head_dim=2)
-    values = received[..., :width].contiguous().view(torch.float8_e4m3fn).to(x.dtype)
+    return packed.view(*x.shape[:-1], -1)
+
+
+def _mx_unpack(received, width):
+    values = received[..., :width].contiguous().view(torch.float8_e4m3fn).bfloat16()
     exponent = received[..., width:].float() - 127
-    return (
-        values.unflatten(-1, (-1, 32)) * torch.exp2(exponent).to(x.dtype).unsqueeze(-1)
-    ).flatten(-2)
+    values.unflatten(-1, (-1, 32)).mul_(torch.exp2(exponent).bfloat16().unsqueeze(-1))
+    return values
+
+
+def _mx_exchange(x, exchange):
+    return _mx_unpack(exchange(_mx_pack(x), head_dim=2), x.shape[-1])
 
 
 def _pre_norm(norm, x, ids):
@@ -603,6 +613,14 @@ def _pre_norm(norm, x, ids):
             eps=norm.eps,
             out_dtype=x.dtype,
         )
+    if x.device.type == "npu" and len(x) > 4096 and not torch.is_grad_enabled():
+        # Bound the FP32 square, normalization and modality weight gather.
+        out = torch.empty_like(x)
+        for start in range(0, len(x), 4096):
+            rows = slice(start, start + 4096)
+            tags = ids[rows] if ids is not None and ids.numel() > 1 else ids
+            out[rows].copy_(norm(x[rows], tags))
+        return out
     return norm(x, ids)
 
 
@@ -633,14 +651,33 @@ def _rms(x):
         for rows in out.split(2048):
             rows.mul_(torch.rsqrt(rows.square().mean(-1, keepdim=True) + 1e-6))
         return out
+    if (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and not torch.is_grad_enabled()
+    ):
+        # The FP32 cast owns its storage, so the normalized output can reuse it.
+        out = x.float()
+        return out.mul_(torch.rsqrt(out.square().mean(-1, keepdim=True) + 1e-6))
     x = x.float()
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
 
 
+@lru_cache(maxsize=1)
+def _npu_triton_available():
+    from importlib.util import find_spec
+
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+    return is_ascend_950() and find_spec("triton") is not None
+
+
 def _npu_mhc_backend():
     backend = envs.SGLANG_MAGI2_NPU_MHC_BACKEND
-    if backend not in ("torch", "triton", "cann"):
-        raise ValueError("SGLANG_MAGI2_NPU_MHC_BACKEND expects torch, triton or cann")
+    if backend not in ("auto", "torch", "triton", "cann"):
+        raise ValueError(
+            "SGLANG_MAGI2_NPU_MHC_BACKEND expects auto, torch, triton or cann"
+        )
     return backend
 
 
@@ -680,6 +717,24 @@ class _HyperConnection(nn.Module):
         self.bias = nn.Parameter(torch.empty(n * (n + 2), dtype=torch.float32))
 
     def forward(self, streams, ids, branch, *args, reuse_streams=False):
+        def _run_branch(x_branch):
+            if (
+                type(branch) is _MoE
+                and len(args) <= 2
+                and "forward" not in branch.__dict__
+                and not branch._forward_hooks
+                and not branch._forward_pre_hooks
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+            ):
+                return branch._forward_parts(
+                    x_branch,
+                    ids,
+                    video_prefix_len=args[0] if len(args) >= 1 else 0,
+                    nonvideo_spans=args[1] if len(args) >= 2 else None,
+                )
+            return branch(x_branch, ids, *args), None, None
+
         if (
             streams.is_cuda
             and not torch.is_grad_enabled()
@@ -693,24 +748,6 @@ class _HyperConnection(nn.Module):
                 magi2_mhc_sinkhorn_pre_mix,
                 magi2_prenorm_bypass,
             )
-
-            def _run_branch(x_branch):
-                if (
-                    type(branch) is _MoE
-                    and len(args) <= 2
-                    and "forward" not in branch.__dict__
-                    and not branch._forward_hooks
-                    and not branch._forward_pre_hooks
-                    and not nn.modules.module._global_forward_hooks
-                    and not nn.modules.module._global_forward_pre_hooks
-                ):
-                    return branch._forward_parts(
-                        x_branch,
-                        ids,
-                        video_prefix_len=args[0] if len(args) >= 1 else 0,
-                        nonvideo_spans=args[1] if len(args) >= 2 else None,
-                    )
-                return branch(x_branch, ids, *args), None, None
 
             if _rocm_lossless(streams):
                 if (
@@ -823,7 +860,7 @@ class _HyperConnection(nn.Module):
             )
 
         n = self.streams
-        if streams.device.type == "npu" and len(streams) > 4096:
+        if streams.device.type == "npu" and len(streams) > 2048:
             logits = self.bias.new_empty((len(streams), self.bias.numel()))
             runs = (
                 [(0, len(streams), None)]
@@ -831,8 +868,8 @@ class _HyperConnection(nn.Module):
                 else modality_runs(ids)
             )
             for start, count, modality in runs:
-                for rows in range(start, start + count, 4096):
-                    part = slice(rows, min(rows + 4096, start + count))
+                for rows in range(start, start + count, 2048):
+                    part = slice(rows, min(rows + 2048, start + count))
                     values = _rms(streams[part].flatten(1))
                     if modality is None:
                         logits[part] = self.proj(values, ids) + self.bias
@@ -843,6 +880,7 @@ class _HyperConnection(nn.Module):
                             self.proj.in_features,
                         )[modality]
                         logits[part] = F.linear(values, weight) + self.bias
+                    del values
         else:
             logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
         pre, post, residual = logits.split((n, n, n * n), dim=-1)
@@ -852,7 +890,10 @@ class _HyperConnection(nn.Module):
         npu_mhc = streams.device.type == "npu" and n == 4 and len(streams) > 0
         triton_mix = (
             npu_mhc
-            and self.npu_mhc_backend == "triton"
+            and (
+                self.npu_mhc_backend == "triton"
+                or (self.npu_mhc_backend == "auto" and _npu_triton_available())
+            )
             and streams.dtype == torch.bfloat16
             and streams.shape[-1] == 6144
             and request_allows("high")
@@ -876,41 +917,98 @@ class _HyperConnection(nn.Module):
         if triton_mix:
             from sglang.kernels.ops.diffusion.modulate.magi2_mhc_triton import (
                 _launch_pre_mix_1d,
+                _mhc_pre_mix_rmsnorm_1pass_kernel,
                 magi2_mhc_post_mix,
             )
 
             x = streams.new_empty((len(streams), streams.shape[-1]))
-            _launch_pre_mix_1d(streams.contiguous(), pre_weight.contiguous(), x)
+            norm = (
+                branch.pre_norm if type(branch) in (_Attention, _Dense, _MoE) else None
+            )
+            fuse_norm = (
+                type(norm) is Magi2ModalityRMSNorm
+                and norm.weight.is_contiguous()
+                and (
+                    norm.num_modality == 1
+                    or (ids is not None and ids.numel() in (1, len(streams)))
+                )
+            )
+            if fuse_norm:
+                _mhc_pre_mix_rmsnorm_1pass_kernel[(len(streams),)](
+                    streams.contiguous(),
+                    pre_weight.contiguous(),
+                    norm.weight,
+                    ids.contiguous() if norm.num_modality > 1 else streams,
+                    x,
+                    len(streams),
+                    float(norm.eps),
+                    C=6144,
+                    NUM_STREAM=4,
+                    BLOCK_C=8192,
+                    NUM_MODALITY=norm.num_modality,
+                    IDS_SCALAR=ids is not None and ids.numel() == 1,
+                    num_warps=8,
+                )
+                logger.info_once(
+                    "[magi2] fused mHC pre-mix and branch RMSNorm executed"
+                )
+            else:
+                _launch_pre_mix_1d(streams.contiguous(), pre_weight.contiguous(), x)
         elif streams.device.type == "npu":
             x = streams.new_empty((len(streams), streams.shape[-1]))
-            for rows in range(0, len(streams), 4096):
-                part = slice(rows, rows + 4096)
+            for rows in range(0, len(streams), 2048):
+                part = slice(rows, rows + 2048)
                 x[part].copy_(
                     torch.bmm(pre_weight[part], streams[part].float()).squeeze(1)
                 )
         else:
             x = torch.bmm(pre_weight, streams.float()).squeeze(1).bfloat16()
-        y = branch(x, ids, *args)
-        del x
         if triton_mix:
+            if fuse_norm:
+                token = _FUSED_PRE_NORM.set((norm, x))
+                try:
+                    y, add1, add2 = _run_branch(x)
+                finally:
+                    _FUSED_PRE_NORM.reset(token)
+            else:
+                y, add1, add2 = _run_branch(x)
+            del x
             result = magi2_mhc_post_mix(
-                streams, y, (2 * post.sigmoid()).bfloat16(), mix.bfloat16()
+                streams,
+                y,
+                (2 * post.sigmoid()).bfloat16(),
+                mix.bfloat16(),
+                add1=add1,
+                add2=add2,
+                inplace=reuse_streams
+                and streams.is_contiguous()
+                and not torch.is_grad_enabled(),
             )
             logger.info_once("[magi2] fused Base mHC Triton mixing executed")
             return result
+        y = branch(x, ids, *args)
+        del x
         if post_op is not None:
             result = _mhc_post(post_op, streams, mix, y, post)
             logger.info_once("[magi2] CANN mHC post executed")
             return result
         if streams.device.type == "npu":
-            result = torch.empty_like(streams)
-            for rows in range(0, len(streams), 4096):
-                part = slice(rows, rows + 4096)
+            result = (
+                streams
+                if reuse_streams
+                and streams.is_contiguous()
+                and not torch.is_grad_enabled()
+                else torch.empty_like(streams)
+            )
+            for rows in range(0, len(streams), 2048):
+                part = slice(rows, rows + 2048)
                 mixed = torch.bmm(mix[part].bfloat16().float(), streams[part].float())
                 post_weight = (
                     (2 * post[part].sigmoid()).bfloat16().float().unsqueeze(-1)
                 )
-                result[part].copy_(mixed + post_weight * y[part].float().unsqueeze(1))
+                mixed.add_(post_weight * y[part].float().unsqueeze(1))
+                result[part].copy_(mixed)
+                del mixed
             return result
         spread = (2 * post.sigmoid()).bfloat16().float().unsqueeze(
             -1
@@ -1042,9 +1140,6 @@ class _Attention(nn.Module):
         self.linear_proj = _linear(self.widths[0], c, modalities)
         self.sinks = nn.Parameter(torch.empty(h, dtype=torch.float32))
         self.impl = None
-        self.npu_qkv_fusion = envs.SGLANG_MAGI2_NPU_QKV_FUSION
-        self.npu_packed_qkv = envs.SGLANG_MAGI2_NPU_PACKED_QKV
-        self.mxfp8_ulysses = envs.SGLANG_MAGI2_MXFP8_ULYSSES
         # Optional explicit MHA v4 format override ("bf16", "mxfp8", "fp8",
         # "bf16fp8", "i8fp8", "mxfp6", "mxfp6_all", "f6f4"); None reads
         # SGLANG_MAGI2_FP8_ATTN.
@@ -2612,7 +2707,7 @@ class _Attention(nn.Module):
                 and q.dtype == k.dtype == v.dtype == torch.bfloat16
                 and q.shape[-1] % 64 == 0
                 and request_allows("high")
-                and self.mxfp8_ulysses
+                and request_wants_fp8_exchange()
             ):
                 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
                     _usp_input_all_to_all,
@@ -2629,7 +2724,6 @@ class _Attention(nn.Module):
                 and q.shape[2] % self.size == 0
                 and k.shape[2] % self.size == 0
                 and q.dtype == k.dtype == v.dtype == torch.bfloat16
-                and self.npu_packed_qkv
             )
             exchange = (
                 _usp_input_all_to_all_gqa if packed_gqa else _usp_input_all_to_all_qkv
@@ -2685,8 +2779,15 @@ class _Attention(nn.Module):
             and self.dim == 128
             and request_allows("high")
             and x.dtype == torch.bfloat16
-            and self.npu_qkv_fusion
-            and not self.mxfp8_ulysses
+            and _npu_triton_available()
+            and (
+                not request_wants_fp8_exchange()
+                or (
+                    self.size > 1
+                    and self.num_heads % self.size == 0
+                    and self.num_kv_heads % self.size == 0
+                )
+            )
         )
         can_fuse = (
             (x.is_cuda or npu_fuse)
@@ -2715,6 +2816,7 @@ class _Attention(nn.Module):
         tokens = x.size(0)
         use_sdma = self._can_sdma_pipeline(x, tokens)
         pack_qkv = fuse_qkv and self.size > 1 and not use_sdma
+        packed_mx = pack_qkv and npu_fuse and request_wants_fp8_exchange()
         if fuse_qkv:
             if perm is None:
                 inv_perm = None
@@ -2768,11 +2870,16 @@ class _Attention(nn.Module):
                 h_q_local = self.num_heads // self.size
                 h_kv_local = self.num_kv_heads // self.size
                 pack_heads = h_q_local + 2 * h_kv_local
-                send_buf = _a2a_staging_buffer(
-                    "usp_packed_qkv_src",
-                    (self.size, tokens, pack_heads, self.dim),
-                    qkv.dtype,
-                    qkv.device,
+                # Avoid caching a full BF16 staging pair for byte transport.
+                send_buf = (
+                    None
+                    if packed_mx
+                    else _a2a_staging_buffer(
+                        "usp_packed_qkv_src",
+                        (self.size, tokens, pack_heads, self.dim),
+                        qkv.dtype,
+                        qkv.device,
+                    )
                 )
             projected = magi2_qkv_norm_rope_perm(
                 qkv,
@@ -2794,7 +2901,15 @@ class _Attention(nn.Module):
             )
             del qkv
             if pack_qkv:
-                recv = _usp_all_to_all_single(projected, role="usp_packed_qkv_recv")
+                if packed_mx:
+                    wire = _mx_pack(projected)
+                    del projected
+                    received = _usp_all_to_all_single(wire)
+                    del wire
+                    recv = _mx_unpack(received, self.dim)
+                    del received
+                else:
+                    recv = _usp_all_to_all_single(projected, role="usp_packed_qkv_recv")
                 recv = recv.view(1, self.size * tokens, pack_heads, self.dim)
                 q = recv[:, :, :h_q_local, :]
                 k = recv[:, :, h_q_local : h_q_local + h_kv_local, :]
@@ -2817,10 +2932,18 @@ class _Attention(nn.Module):
         if pack_qkv or self.size == 1:
             out = self._attend(q, k, v, valid, **attn_kwargs)
             if pack_qkv:
-                out = _usp_all_to_all_single(
-                    out.view(self.size, tokens, h_q_local, self.dim),
-                    role="usp_output",
-                )
+                del q, k, v, recv
+                out = out.view(self.size, tokens, h_q_local, self.dim)
+                if packed_mx:
+                    wire = _mx_pack(out)
+                    del out
+                    received = _usp_all_to_all_single(wire)
+                    del wire
+                    out = _mx_unpack(received, self.dim)
+                    del received
+                    logger.info_once("[magi2] packed MXFP8 Ulysses executed")
+                else:
+                    out = _usp_all_to_all_single(out, role="usp_output")
         else:
 
             def compute_gate():
@@ -2870,7 +2993,35 @@ class _Dense(nn.Module):
 
     def forward(self, x, ids):
         x = _pre_norm(self.pre_norm, x, ids)
+        if (
+            x.device.type == "npu"
+            and len(x) > 4096
+            and not torch.is_grad_enabled()
+            and self.gate_up_proj._npu_quant_scheme is not None
+            and self.down_proj._npu_quant_scheme is not None
+            and (
+                self.gate_up_proj.num_modality == 1
+                or (ids is not None and ids.numel() == len(x))
+            )
+        ):
+            return self._npu_chunked_ffn(x, ids)
         return _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
+
+    def _npu_chunked_ffn(self, x, ids):
+        # Bound the 32768-wide gate/up temporary, including the projections.
+        out = torch.empty_like(x)
+        runs = (
+            modality_runs(ids)
+            if self.gate_up_proj.num_modality > 1
+            else [(0, len(x), 0)]
+        )
+        for start, count, mod in runs:
+            gate_up = self.gate_up_proj._npu_quant_linears[mod]
+            down = self.down_proj._npu_quant_linears[mod]
+            for offset in range(start, start + count, 4096):
+                rows = slice(offset, min(offset + 4096, start + count))
+                out[rows].copy_(down(_swiglu(gate_up(x[rows]))))
+        return out
 
 
 class _MoE(nn.Module):
@@ -2911,6 +3062,43 @@ class _MoE(nn.Module):
         nonvideo_spans: tuple[tuple[int, int], ...] | None = None,
     ):
         x = _pre_norm(self.pre_norm, x, ids)
+        if (
+            x.device.type == "npu"
+            and not torch.is_grad_enabled()
+            and self.split_linear._npu_quant_scheme == "mxfp8"
+            and ids is not None
+            and ids.numel() == len(x)
+        ):
+            # Align with existing HCCL chunks. Bound split, routed and auxiliary
+            # activations together without adding any all-to-all calls.
+            chunk = max(1, _NPU_MAX_OWNED_ROWS // self.moe_mlp.ep_size)
+            if len(x) > chunk:
+                return self._npu_chunked_moe(x, ids, chunk), None, None
+        return self._project_parts(x, ids, unchunked, video_prefix_len, nonvideo_spans)
+
+    def _npu_chunked_moe(self, x, ids, chunk):
+        result = torch.empty_like(x)
+        runs = modality_runs(ids)
+        for start in range(0, len(x), chunk):
+            end = min(start + chunk, len(x))
+            tags = ids[start:end]
+            # Preserve precomputed runs so each shard avoids a device sync.
+            register_modality_runs(
+                tags,
+                [
+                    (max(i, start) - start, min(i + n, end) - max(i, start), mod)
+                    for i, n, mod in runs
+                    if i < end and i + n > start
+                ],
+            )
+            merged, shared, specific = self._project_parts(
+                x[start:end], tags, False, 0, None
+            )
+            result[start:end].copy_(merged + (shared + specific))
+            del merged, shared, specific
+        return result
+
+    def _project_parts(self, x, ids, unchunked, video_prefix_len, nonvideo_spans):
         share_fp8 = (
             self.split_linear._can_run_fp8(x)
             and self.shared_gate_up_proj._can_run_fp8(x)
@@ -2994,7 +3182,7 @@ class _MoE(nn.Module):
             video_prefix_len=video_prefix_len,
             nonvideo_spans=nonvideo_spans,
         )
-        return merged + (shared + specific)
+        return merged if shared is None else merged + (shared + specific)
 
     def forward(
         self,
@@ -3128,6 +3316,12 @@ class _Block(nn.Module):
                 attn_nonvideo_span,
                 reuse_streams=reuse,
             )
+            # Cache-DiT retains the block input, not the private attention result.
+            if (
+                hidden_states.device.type == "npu"
+                and self.mhc_attn.npu_mhc_backend != "cann"
+            ):
+                reuse = True
             if isinstance(self.mlp, _MoE):
                 return self.mhc_mlp(
                     hidden_states,
@@ -3573,7 +3767,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             or hasattr(self, "_sglang_cache_dit_adapter")
         )
         return (
-            (torch.version.cuda is not None or torch.version.hip is not None)
+            (
+                torch.version.cuda is not None
+                or torch.version.hip is not None
+                or current_platform.is_npu()
+            )
             and self.config.num_stream == 4
             and not is_cached
         )
@@ -3994,12 +4192,14 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             if span is not None:
                 lo, hi = span
                 if hi > lo:
-                    projected = proj(
-                        x_local[lo:hi, : proj.in_features].contiguous().float()
-                    )
-                    rows[lo:hi].copy_(projected)
+                    # The FP32 adapter expands to 24576 columns before the BF16 copy.
+                    chunk = 2048 if x.device.type == "npu" else hi - lo
+                    for start in range(lo, hi, chunk):
+                        part = slice(start, min(start + chunk, hi))
+                        rows[part].copy_(
+                            proj(x_local[part, : proj.in_features].contiguous().float())
+                        )
                     streams.append((name, slice(lo, hi)))
-                    del projected
             elif idx is not None and idx.numel() > 0:
                 projected = proj(
                     x_local[:, : proj.in_features].index_select(0, idx).float()
@@ -4243,7 +4443,13 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         for name, index in streams:
             proj = getattr(self.post_adapter, "final_linear_" + name)
             # Plans supply slices or integer indices, direct requests use slices or masks.
-            if isinstance(index, slice) or index.dtype == torch.bool:
+            if hidden.device.type == "npu" and isinstance(index, slice):
+                source = flat_hidden[index]
+                target = out[index, : proj.out_features]
+                for start in range(0, len(source), 2048):
+                    rows = slice(start, start + 2048)
+                    target[rows].copy_(proj(_rms(source[rows])))
+            elif isinstance(index, slice) or index.dtype == torch.bool:
                 out[index, : proj.out_features] = proj(_rms(flat_hidden[index]))
             else:
                 vals = proj(_rms(flat_hidden.index_select(0, index)))

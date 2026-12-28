@@ -494,23 +494,43 @@ class Magi2MultiHeadRouter(nn.Module):
         num_tokens = tokens.shape[0]
         heads, experts = self.num_heads, self.num_experts
 
-        with torch.amp.autocast(tokens.device.type, enabled=False):
-            per_head = tokens.float().transpose(0, 1)
-            gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
-            logits = torch.bmm(per_head, gate.float())
+        routed = None
+        if (
+            tokens.device.type == "npu"
+            and tokens.dtype == torch.bfloat16
+            and (self.head_dim, experts, self.top_k) == (512, 256, 8)
+            and self.score_func == "sigmoid"
+            and request_allows("high")
+        ):
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+                try_mhmoe_route,
+            )
 
-        scores = (
-            F.softmax(logits, dim=-1)
-            if self.score_func == "softmax"
-            else logits.sigmoid()
-        )
+            routed = try_mhmoe_route(self, tokens)
+        if routed is not None:
+            topk_ids, topk_weights = routed
+        else:
+            with torch.amp.autocast(tokens.device.type, enabled=False):
+                per_head = tokens.float().transpose(0, 1)
+                gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
+                logits = torch.bmm(per_head, gate.float())
 
-        biased = scores + self.expert_bias.view(heads, 1, experts)
-        topk_ids = torch.topk(biased, k=self.top_k, dim=-1, sorted=self.sorted_topk)[1]
-        topk_weights = scores.gather(-1, topk_ids)
-        if self.route_norm and self.top_k > 1:
-            topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
-        topk_weights = topk_weights * self.route_scale
+            scores = (
+                F.softmax(logits, dim=-1)
+                if self.score_func == "softmax"
+                else logits.sigmoid()
+            )
+
+            biased = scores + self.expert_bias.view(heads, 1, experts)
+            topk_ids = torch.topk(
+                biased, k=self.top_k, dim=-1, sorted=self.sorted_topk
+            )[1]
+            topk_weights = scores.gather(-1, topk_ids)
+            if self.route_norm and self.top_k > 1:
+                topk_weights = F.normalize(
+                    topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS
+                )
+            topk_weights = topk_weights * self.route_scale
 
         head_offset = (
             torch.arange(heads, device=tokens.device, dtype=topk_ids.dtype) * experts

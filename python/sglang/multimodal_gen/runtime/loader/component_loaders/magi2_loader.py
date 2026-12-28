@@ -1865,7 +1865,6 @@ def _load_base_mx(model, path, shard, description, device):
 
     schemes = {
         "W8A8_MXFP8": "mxfp8",
-        "W4A8_MXFP": "w4a8_mxfp",
         "W4A4_MXFP4": "mxfp4_npu",
     }
     files = _read_weight_map(path)
@@ -2018,6 +2017,8 @@ def _load_npu_blocks(
             len(permanent_blocks),
             total - len(permanent_blocks),
         )
+    if quantizer is not None:
+        quantizer.configure_w4a4_blocks(list(model.config.moe_layers))
     reader = None
     try:
 
@@ -2254,7 +2255,7 @@ def load_magi2_base_dit(
     if current_platform.is_npu():
         if resolved_tier is not None and resolved_tier.quantizes_weights:
             raise ValueError(
-                "Use --quantization mxfp8, mxfp4_npu or w4a8_mxfp on Ascend 950 instead of a GPU tier."
+                "Use --quantization mxfp8 or mxfp4_npu on Ascend 950 instead of a GPU tier."
             )
         offline = _load_offline_quant_description(component_path)
         if offline is None and path != component_path:
@@ -2965,10 +2966,10 @@ def _magi2_quantization(server_args: ServerArgs, component_name: str) -> str | N
         return None
     if quantization == "mxfp4":
         quantization = "mxfp4_npu"
-    if quantization not in ("mxfp8", "mxfp4_npu", "w4a8_mxfp"):
+    if quantization not in ("mxfp8", "mxfp4_npu"):
         raise ValueError(
             f"MAGI-2 Base supports --quantization mxfp8 or "
-            f"mxfp4_npu or w4a8_mxfp on Ascend; got {quantization!r}"
+            f"mxfp4_npu on Ascend; got {quantization!r}"
         )
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
