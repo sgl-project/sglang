@@ -518,13 +518,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             dt_bias=self.dt_bias,
         )
         if _is_npu:
-            original_conv_loader = self.conv1d.weight.weight_loader
+            from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend
 
-            def wrapped_conv_loader(param, loaded_weight):
-                original_conv_loader(param, loaded_weight)
-                self._refresh_npu_conv_weights()
-
-            self._override_weight_loader(self.conv1d.weight, wrapped_conv_loader)
+            conv_weight = self.conv1d.weight
+            self._override_weight_loader(
+                conv_weight,
+                ascend_gdn_backend.wrap_conv_loader(self, conv_weight.weight_loader),
+            )
 
         self.norm = RMSNormGated(
             self.head_v_dim,
@@ -572,17 +572,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 ):
                     proj.quant_method = AiterMxfp4OnlineLinearMethod()
 
-    @torch.inference_mode()
-    def _refresh_npu_conv_weights(self) -> None:
-        # Captured graphs keep the address of the [width, channels] copy.
-        cached = getattr(self.attn, "_conv_weights_t", None)
-        if cached is not None:
-            cached.copy_(self.attn.conv_weights.transpose(0, 1))
-
     def _refresh_after_direct_weight_update(self) -> None:
         # Direct updates bypass the parameter's weight loader.
         if _is_npu:
-            self._refresh_npu_conv_weights()
+            from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend
+
+            ascend_gdn_backend.refresh_cached_conv_weights(self.attn)
 
     @staticmethod
     def _override_weight_loader(param, loader):
