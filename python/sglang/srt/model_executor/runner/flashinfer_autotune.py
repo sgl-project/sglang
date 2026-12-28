@@ -391,6 +391,7 @@ def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
 def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     """Attach before anything tunes; serving reads only the attached store."""
     mr = model_runner
+    install_flashinfer_profile_side_stream()
     # First, so a target decides for the process even when it attaches nothing:
     # its draft then follows it, and never a target of an earlier engine.
     root = _process_managed_cache_root(mr)
@@ -582,6 +583,61 @@ def _profile_captures_on_current_stream():
         yield
     finally:
         graph_cls.default_capture_stream = None
+
+
+_autotune_side_streams: dict[int, torch.cuda.Stream] = {}
+_profile_side_stream_installed = False
+
+
+def install_flashinfer_profile_side_stream() -> bool:
+    """Run FlashInfer's per-tactic profiling on a dedicated stream; True once installed.
+
+    A profiling ``torch.cuda.CUDAGraph`` is captured on the caller's stream, and its
+    ``reset()`` clears the cuBLAS workspaces cached for that stream. A graph captured
+    there before tuning (e.g. an FP32 split-K GEMM's workspace) keeps the freed
+    address, and every replay then writes into whatever the allocator puts there.
+    On the side stream only the side stream's workspaces are cleared. Kernels,
+    tactics and served graphs are unchanged.
+    """
+    global _profile_side_stream_installed
+    if not envs.SGLANG_FLASHINFER_AUTOTUNE_SIDE_STREAM.get():
+        return False
+    if _profile_side_stream_installed:
+        return True
+    from flashinfer.autotuner import AutoTuner
+
+    profile = AutoTuner._profile_single_kernel
+
+    @functools.wraps(profile)
+    def _profile_on_side_stream(self, *args, **kwargs):
+        if torch.cuda.is_current_stream_capturing():
+            return profile(self, *args, **kwargs)
+        caller = torch.cuda.current_stream()
+        device = caller.device.index
+        side = _autotune_side_streams.get(device)
+        if side is None:
+            side = _autotune_side_streams[device] = torch.cuda.Stream(device=device)
+        # _profile_captures_on_current_stream points stream-less profile captures at
+        # the caller's stream; point them at the side stream instead, and put back
+        # exactly what was there (nothing else is touched when it is unset).
+        graph_cls = torch.cuda.graph
+        capture_stream = graph_cls.default_capture_stream
+        swapped = capture_stream is not None and capture_stream == caller
+        side.wait_stream(caller)
+        try:
+            with torch.cuda.stream(side):
+                if swapped:
+                    graph_cls.default_capture_stream = side
+                return profile(self, *args, **kwargs)
+        finally:
+            if swapped:
+                graph_cls.default_capture_stream = capture_stream
+            caller.wait_stream(side)
+
+    AutoTuner._profile_single_kernel = _profile_on_side_stream
+    _profile_side_stream_installed = True
+    logger.info("FlashInfer autotune profiles tactics on a side stream.")
+    return True
 
 
 @contextlib.contextmanager
