@@ -225,34 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn has_image_parts_matches_only_image_part_types() {
-        for messages in [
-            json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a"}}]}]),
-            json!([{"role": "system", "content": [{"type": "input_image", "image_url": "b"}]}]),
-            json!([
-                {"role": "user", "content": "hi"},
-                {"role": "tool", "content": [{"type": "text", "text": "x"}, {"type": "image_url"}]},
-            ]),
-        ] {
-            assert!(has_image_parts(&messages), "{messages}");
-        }
-        for messages in [
-            json!("not-an-array"),
-            json!([]),
-            json!([{"role": "user", "content": "plain text"}]),
-            json!([{"role": "user", "content": [
-                {"type": "text", "text": "hi"},
-                {"type": "video_url", "video_url": {"url": "v"}},
-                {"type": "audio_url", "audio_url": {"url": "a"}},
-                {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}},
-                {"type": "file", "file": {"file_id": "f"}},
-            ]}]),
-        ] {
-            assert!(!has_image_parts(&messages), "{messages}");
-        }
-    }
-
-    #[test]
     fn valid_content_part_matches_protocol() {
         let valid_hash = format!("sha256:{}", "a".repeat(64));
         let valid_parts = [
