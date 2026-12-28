@@ -125,7 +125,8 @@ def _extend_yarn_cache(
         return cache, None
     align = envs.SGLANG_ROPE_CACHE_ALIGN.get()
     new_len = ((needed_max_pos + align) // align) * align
-    inv_freq = compute_inv_freq().to(cache.device)
+    with torch.device(cache.device):
+        inv_freq = compute_inv_freq().to(cache.device)
     positions = torch.arange(
         cache.shape[0], new_len, dtype=inv_freq.dtype, device=cache.device
     )
