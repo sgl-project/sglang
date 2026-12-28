@@ -231,12 +231,28 @@ class PythonicDetector(BaseFormatDetector):
                 f"Constant has no JSON representation: {type(val.value).__name__}"
             )
         elif isinstance(val, ast.Dict):
-            return {
-                k.value: self._get_parameter_value(v)
-                for k, v in zip(val.keys, val.values)
-            }
+            result = {}
+            for k, v in zip(val.keys, val.values):
+                if k is None:
+                    # {**mapping} unpacking cannot be resolved statically;
+                    # raising lets the per-call handler skip this call
+                    # instead of an AttributeError dropping every sibling.
+                    raise ValueError("Dict unpacking is not a literal")
+                result[self._get_parameter_value(k)] = self._get_parameter_value(v)
+            return result
         elif isinstance(val, ast.List):
             return [self._get_parameter_value(v) for v in val.elts]
+        elif isinstance(val, ast.Tuple):
+            return tuple(self._get_parameter_value(v) for v in val.elts)
+        elif isinstance(val, ast.Set):
+            # JSON has no set type; decode as a list in source order.
+            return [self._get_parameter_value(v) for v in val.elts]
+        elif isinstance(val, ast.UnaryOp) and isinstance(val.op, (ast.USub, ast.UAdd)):
+            # Signed numbers parse as UnaryOp over a Constant, e.g. temp=-5.
+            inner = self._get_parameter_value(val.operand)
+            if isinstance(inner, (int, float)) and not isinstance(inner, bool):
+                return -inner if isinstance(val.op, ast.USub) else inner
+            raise ValueError(f"Cannot apply sign to non-numeric value: {inner}")
         else:
             raise ValueError("Tool call arguments must be literals")
 

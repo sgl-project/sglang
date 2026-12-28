@@ -628,6 +628,31 @@ class TestPythonicDetector(unittest.TestCase):
             [str(w.message) for w in caught],
         )
 
+    def test_signed_and_container_literals(self):
+        """Signed numbers and tuple/set literals must not drop the call.
+
+        ``-5`` parses as UnaryOp over a Constant, not a Constant, so it
+        used to raise in parameter conversion and the whole call was
+        skipped; a ``{**mapping}`` argument raised AttributeError and
+        dropped every sibling call in the block.
+        """
+        text = (
+            "[get_weather(location='Reykjavik', temp=-5, offset=+2.5, "
+            "coords=(64.1, -21.9), tags={'cold', 'windy'}), "
+            "search(query={**opts}), search(query='sibling')]"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+
+        self.assertEqual(
+            [call.name for call in result.calls], ["get_weather", "search"]
+        )
+        params = json.loads(result.calls[0].parameters)
+        self.assertEqual(params["temp"], -5)
+        self.assertEqual(params["offset"], 2.5)
+        self.assertEqual(params["coords"], [64.1, -21.9])
+        self.assertEqual(params["tags"], ["cold", "windy"])
+        self.assertEqual(json.loads(result.calls[1].parameters), {"query": "sibling"})
+
     def test_parse_streaming_no_brackets(self):
         """Test parsing text with no brackets (no tool calls)."""
         text = "This is just normal text without any tool calls."
