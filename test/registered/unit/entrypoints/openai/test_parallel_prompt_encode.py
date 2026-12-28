@@ -30,6 +30,7 @@ from tokenizers import (
     Tokenizer,
     decoders,
     models,
+    normalizers,
     pre_tokenizers,
     processors,
     trainers,
@@ -71,7 +72,7 @@ _SPECIALS = [
 
 @lru_cache(maxsize=1)
 def _safe_backend_json():
-    """A GLM / Llama-3 shaped backend: the pipeline `_intra_cut_safe` accepts.
+    """A GLM / Llama-3 shaped backend: safe for word cuts.
 
     Only the pre-tokenizer pipeline and the model type decide which cut points
     the helper takes, so a 900-token vocabulary exercises the same code path a
@@ -189,6 +190,53 @@ class _EncodeCase(CustomTestCase):
                 tokenizer.encode(text, **encode_kwargs),
                 f"{encode_kwargs} on {text[:60]!r}",
             )
+
+
+def _nfc_backend(backend):
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                Regex(ppe._O200K_SPLIT_REGEX), behavior="removed", invert=True
+            ),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+
+
+class TestNFCWordCuts(_EncodeCase):
+    def test_nfc_cuts_preserve_ids(self):
+        def configure(backend):
+            _nfc_backend(backend)
+            backend.add_tokens([AddedToken("go now", normalized=False)])
+
+        self._no_min_chars()
+        tokenizer = _tokenizer(configure)
+        self.assertEqual(
+            _chunk_ids(tokenizer, "go now\nHello world", all_cuts=True)[1],
+            ["go now", "\n", "Hello", " world"],
+        )
+        mixed = "go now cafe\u0301 a e\u0301 a fo\u0308 \u1100\u1161 \r\nNext line"
+        for text in [*_EDGE_TEXTS, mixed, mixed * 128]:
+            self.assertEqual(
+                _chunk_ids(tokenizer, text, all_cuts=True)[0],
+                tokenizer.encode(text, add_special_tokens=False),
+            )
+            self._assert_matches_encode(tokenizer, text)
+
+    def test_other_normalizers_and_normalized_tokens_disable_word_cuts(self):
+        def normalized_token(backend):
+            _nfc_backend(backend)
+            backend.add_tokens([AddedToken("café now", normalized=True)])
+
+        def other_normalizer(backend):
+            _nfc_backend(backend)
+            backend.normalizer = normalizers.NFKC()
+
+        for configure in (normalized_token, other_normalizer):
+            tokenizer = _tokenizer(configure)
+            text = "cafe\u0301 now see this\nnext turn"
+            self.assertEqual(_chunk_ids(tokenizer, text, all_cuts=True)[1], [text])
 
 
 class TestSafePipelineIdsAreIdentical(_EncodeCase):
