@@ -33,15 +33,16 @@ def _reference_mix(
     return (u.unflatten(-1, (hc, hs)) * x.unflatten(-1, (hc, hs))).mean(dim=-2)
 
 
-def _make_inputs(num_tokens: int, dtype: torch.dtype):
+def _make_inputs(
+    num_tokens: int,
+    dtype: torch.dtype,
+    hs: int = HIDDEN_SIZE,
+    lowrank: int = LOWRANK,
+):
     torch.manual_seed(0)
-    x = torch.randn(num_tokens, HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda")
-    w_down = (
-        torch.randn(LOWRANK, HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda") * 0.02
-    )
-    w_up = (
-        torch.randn(HC_COUNT * HIDDEN_SIZE, LOWRANK, dtype=dtype, device="cuda") * 0.02
-    )
+    x = torch.randn(num_tokens, HC_COUNT * hs, dtype=dtype, device="cuda")
+    w_down = torch.randn(lowrank, HC_COUNT * hs, dtype=dtype, device="cuda") * 0.02
+    w_up = torch.randn(HC_COUNT * hs, lowrank, dtype=dtype, device="cuda") * 0.02
     return x, w_down, w_up
 
 
@@ -84,23 +85,41 @@ def test_fused_hc_mix_gate_rejects_prefill_rows():
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="hc_mix_splitk's split-K epilogue GEMMs are tcgen05 (sm_100 family) only",
 )
-@pytest.mark.parametrize("num_tokens", [1, 4, 16, 32])
-def test_hc_mix_splitk_matches_reference_and_repeats_bitwise(num_tokens):
+@pytest.mark.parametrize("hs,lowrank", [(2560, 320), (2048, 256)])
+@pytest.mark.parametrize("num_tokens", [1, 4, 16, 32, 64, 128, 256, 512])
+def test_hc_mix_splitk_matches_reference_and_repeats_bitwise(hs, lowrank, num_tokens):
     """End-to-end values and run-to-run bits of ``hc_mix_splitk``.
 
     Not a race regression test: it repeats one input and reuses the scratch, so a stale partial would repeat too.
     """
     from sglang.kernels.ops.gemm.hc_mix_splitk import hc_mix, permute_pad_up_weight
 
-    x, w_down, w_up = _make_inputs(num_tokens, torch.bfloat16)
+    x, w_down, w_up = _make_inputs(num_tokens, torch.bfloat16, hs=hs, lowrank=lowrank)
     w_up_p = permute_pad_up_weight(w_up, HC_COUNT)
-    out = hc_mix(x, w_down, w_up_p, HC_COUNT, HIDDEN_SIZE)
-    ref = _reference_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
+    out = hc_mix(x, w_down, w_up_p, HC_COUNT, hs)
+    ref = _reference_mix(x, w_down, w_up, HC_COUNT, hs)
     torch.testing.assert_close(
         out.to(torch.float64), ref, **_TOLERANCES[torch.bfloat16]
     )
     for _ in range(3):
-        assert torch.equal(hc_mix(x, w_down, w_up_p, HC_COUNT, HIDDEN_SIZE), out)
+        assert torch.equal(hc_mix(x, w_down, w_up_p, HC_COUNT, hs), out)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="hc_mix_down_silu is tcgen05 (sm_100 family) only",
+)
+@pytest.mark.parametrize("hs,lowrank", [(2560, 320), (2048, 256)])
+@pytest.mark.parametrize("num_tokens", [1, 32, 64, 128, 256, 512])
+def test_hc_mix_down_silu_matches_reference(hs, lowrank, num_tokens):
+    from sglang.kernels.ops.gemm.hc_mix_splitk import hc_mix_down_silu
+
+    x, w_down, _ = _make_inputs(num_tokens, torch.bfloat16, hs=hs, lowrank=lowrank)
+    out = hc_mix_down_silu(x, w_down, HC_COUNT)
+    ref = F.silu(F.linear(x.to(torch.float64), w_down.to(torch.float64)) / HC_COUNT)
+    torch.testing.assert_close(
+        out.to(torch.float64), ref, **_TOLERANCES[torch.bfloat16]
+    )
 
 
 @pytest.mark.skipif(

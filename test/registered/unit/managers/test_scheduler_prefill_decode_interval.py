@@ -31,21 +31,29 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_scheduler(
-    *, interval: int, min_bs: int, require_mlp_sync: bool = False
+    *,
+    interval: int,
+    min_bs: int,
+    min_tokens: int = 0,
+    chunked_req=None,
+    require_mlp_sync: bool = False,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
+    scheduler.prefill_decode_interval_min_tokens = min_tokens
+    scheduler.chunked_reqs = [] if chunked_req is None else [chunked_req]
     scheduler.require_mlp_sync = require_mlp_sync
     return scheduler
 
 
-def _arm(scheduler: Scheduler) -> None:
+def _arm(scheduler: Scheduler, *, extend_num_tokens: int = 0) -> None:
     scheduler._arm_prefill_decode_interval(
         SimpleNamespace(
             forward_mode=SimpleNamespace(is_extend=lambda: True),
             is_extend_in_batch=True,
+            extend_num_tokens=extend_num_tokens,
         )
     )
 
@@ -284,6 +292,63 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
         ranks[0]._get_new_batch_prefill_raw.assert_not_called()
         ranks[1]._get_new_batch_prefill_raw.assert_called_once()
         self.assertEqual(self.group.log, [["mlp_sync"], ["mlp_sync"]])
+
+    def test_ranks_on_either_side_of_min_tokens_enter_the_same_collectives(self):
+        ranks = [
+            _make_dp_rank(self.group, min_bs=0, delayer=self._delayer())
+            for _ in range(2)
+        ]
+        for s in ranks:
+            s.prefill_decode_interval_min_tokens = 4096
+        _arm(ranks[0], extend_num_tokens=8192)
+        _arm(ranks[1], extend_num_tokens=512)
+        steps = [
+            (lambda s=s: s.get_next_batch_to_run(_DecodingBatch(3), None))
+            for s in ranks
+        ]
+        errors = self.group.run(steps)
+        self.assertEqual(errors, [None, None])
+        ranks[0]._get_new_batch_prefill_raw.assert_not_called()
+        ranks[1]._get_new_batch_prefill_raw.assert_called_once()
+        self.assertEqual(self.group.log[0], ["prefill_delayer", "mlp_sync"])
+        self.assertEqual(self.group.log[1], ["prefill_delayer", "mlp_sync"])
+
+
+class TestPrefillDecodeIntervalMinTokens(CustomTestCase):
+    """Gate arming the prefill/decode interval on extend_num_tokens or an active
+    chunked prefill request."""
+
+    def test_short_extend_below_min_tokens_does_not_arm(self):
+        scheduler = _make_scheduler(interval=4, min_bs=0, min_tokens=4096)
+        _arm(scheduler, extend_num_tokens=1024)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
+
+    def test_extend_at_or_above_min_tokens_arms(self):
+        scheduler = _make_scheduler(interval=3, min_bs=0, min_tokens=4096)
+        _arm(scheduler, extend_num_tokens=4096)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 3)
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
+
+    def test_active_chunked_req_arms_below_min_tokens(self):
+        scheduler = _make_scheduler(
+            interval=3, min_bs=0, min_tokens=4096, chunked_req=object()
+        )
+        _arm(scheduler, extend_num_tokens=512)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 3)
+
+    def test_negative_min_tokens_rejected_by_validator(self):
+        from sglang.srt.arg_groups.validation_hook import (
+            validate_prefill_decode_interval,
+        )
+
+        server_args = SimpleNamespace(
+            prefill_decode_interval=4,
+            prefill_decode_interval_min_bs=0,
+            prefill_decode_interval_min_tokens=-1,
+        )
+        with self.assertRaises(ValueError):
+            validate_prefill_decode_interval(server_args)
 
 
 if __name__ == "__main__":

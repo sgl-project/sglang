@@ -22,7 +22,8 @@ pytestmark = [
 ]
 
 DEVICE = "cuda"
-LAYERS, SLOTS, D, RING = 2, 12, 128, 16
+LAYERS, SLOTS, D = 2, 12, 128
+RINGS = (16, 32)
 B = 4  # request rows of each case
 # (H, HV): HV / H = 4, and Qwen3.8 at TP1 (16 key / 48 value heads, HV / H = 3)
 HEADS = [(2, 8), (16, 48)]
@@ -48,6 +49,7 @@ def _case(
     heads=HEADS[0],
     dtype=torch.bfloat16,
     rows_kind: str = "fold",
+    ring: int = RINGS[0],
 ):
     """rows_kind "fold": every row folds below a full ring; "mixed": row 1 folds a full
     ring (its track snapshot spans the whole ring) and row 3 does not fold, so with track
@@ -60,14 +62,14 @@ def _case(
 
     state = rand(LAYERS, SLOTS, HV, D, D, scale=0.05)
     caches = dict(
-        d_cache=rand(LAYERS, SLOTS, HV, RING, D, scale=0.05),
-        k_cache=rand(LAYERS, SLOTS, H, RING, D, scale=0.09),
-        g_cache=-torch.rand(LAYERS, SLOTS, HV, RING, device=DEVICE, generator=gen)
+        d_cache=rand(LAYERS, SLOTS, HV, ring, D, scale=0.05),
+        k_cache=rand(LAYERS, SLOTS, H, ring, D, scale=0.09),
+        g_cache=-torch.rand(LAYERS, SLOTS, HV, ring, device=DEVICE, generator=gen)
         * 0.5,
-        d_residual_cache=rand(LAYERS, SLOTS, HV, RING, D, scale=1e-4)
+        d_residual_cache=rand(LAYERS, SLOTS, HV, ring, D, scale=1e-4)
         if residual
         else None,
-        k_residual_cache=rand(LAYERS, SLOTS, H, RING, D, scale=1e-4)
+        k_residual_cache=rand(LAYERS, SLOTS, H, ring, D, scale=1e-4)
         if residual
         else None,
     )
@@ -88,14 +90,14 @@ def _case(
             ),
         )
     write_pos = torch.zeros(SLOTS, dtype=torch.int32, device=DEVICE)
-    history = [3, 12, 2, 1] if rows_kind == "fold" else [3, RING, 2, 1]
+    history = [3, 12, 2, 1] if rows_kind == "fold" else [3, ring, 2, 1]
     write_pos[rows["replay_indices"]] = torch.tensor(history, device=DEVICE).int()
     is_flush = torch.ones(SLOTS, dtype=torch.int8, device=DEVICE)
     if rows_kind == "mixed":
         is_flush[2] = 0  # row 3
     cursors = dict(
         write_pos=write_pos,
-        cache_base=torch.randint(0, RING, (SLOTS,), device=DEVICE, generator=gen).int(),
+        cache_base=torch.randint(0, ring, (SLOTS,), device=DEVICE, generator=gen).int(),
         is_flush=is_flush,
     )
     cursors = {k: _cursor(v, strided=strided) for k, v in cursors.items()}
@@ -112,6 +114,7 @@ def _commit(gdn, state, caches, rows, cursors):
     return out, cur
 
 
+@pytest.mark.parametrize("ring", RINGS)
 @pytest.mark.parametrize("seed", [0, 1])
 @pytest.mark.parametrize("residual", [True, False])
 @pytest.mark.parametrize("track", [True, False])
@@ -119,7 +122,9 @@ def _commit(gdn, state, caches, rows, cursors):
 @pytest.mark.parametrize("heads", HEADS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("rows_kind", ["fold", "mixed"])
-def test_tiled_equals_stock(seed, residual, track, strided, heads, dtype, rows_kind):
+def test_tiled_equals_stock(
+    ring, seed, residual, track, strided, heads, dtype, rows_kind
+):
     from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
 
     H, HV = heads
@@ -131,6 +136,7 @@ def test_tiled_equals_stock(seed, residual, track, strided, heads, dtype, rows_k
         heads=heads,
         dtype=dtype,
         rows_kind=rows_kind,
+        ring=ring,
     )
     with mock.patch.object(gdn, "_use_tiled_commit", return_value=False):
         stock, stock_cur = _commit(gdn, state, caches, rows, cursors)

@@ -27,6 +27,138 @@ from sglang.srt.utils import is_npu
 logger = logging.getLogger(__name__)
 
 
+class _DraftQuantLMHeadMethod:
+    """Draft-only quantized lm_head linear method (target lm_head stays exact BF16)."""
+
+    def __init__(self, mode: str, weight: torch.Tensor) -> None:
+        self.mode = mode
+        self.vocab_size = int(weight.shape[0])
+        self.hidden_size = int(weight.shape[1])
+        w_bf16 = weight.detach().to(torch.bfloat16).contiguous()
+        if mode == "nvfp4":
+            from flashinfer import NVFP44Over6Config, SfLayout, nvfp4_quantize
+
+            self._nvfp4_max = 6.0 * 448.0
+            nvfp4_4o6 = NVFP44Over6Config(
+                e4m3_max=448, err_mode="MSE", err_use_fast_math=True
+            )
+            w_amax = w_bf16.abs().nan_to_num().amax().float().clamp(min=1e-6)
+            self.w_scale_2 = (w_amax / self._nvfp4_max).reshape(1).contiguous()
+            w_fp4, w_sf = nvfp4_quantize(
+                w_bf16,
+                1.0 / self.w_scale_2,
+                sfLayout=SfLayout.layout_128x4,
+                backend="cute-dsl",
+                nvfp4_4over6=nvfp4_4o6,
+            )
+            self.w_fp4_t = w_fp4.T
+            self.w_sf_t = w_sf.T
+            self.backend = envs.SGLANG_DRAFT_LM_HEAD_FP4_BACKEND.get()
+            logger.info(
+                "Enabled draft-only NVFP4 4-over-6 lm_head (backend=%s, shape=%s, w_fp4=%s)",
+                self.backend,
+                tuple(w_bf16.shape),
+                tuple(w_fp4.shape),
+            )
+        elif mode == "fp8":
+            w_amax = w_bf16.abs().amax(dim=-1, keepdim=True).float().clamp(min=1e-6)
+            w_scale = (w_amax / 448.0).contiguous()
+            w_fp8 = (
+                (w_bf16.float() / w_scale)
+                .clamp(-448.0, 448.0)
+                .to(torch.float8_e4m3fn)
+                .contiguous()
+            )
+            self.w_fp8_t = w_fp8.t()
+            self.w_scale_t = w_scale.t()
+            logger.info(
+                "Enabled draft-only FP8 rowwise lm_head (shape=%s)",
+                tuple(w_bf16.shape),
+            )
+        else:
+            raise ValueError(f"Unsupported SGLANG_DRAFT_LM_HEAD_QUANT={mode!r}")
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        m = x_2d.shape[0]
+        if m == 0:
+            return x.new_empty((*orig_shape[:-1], self.vocab_size))
+        if x_2d.dtype != torch.bfloat16:
+            x_2d = x_2d.to(torch.bfloat16)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+
+        if self.mode == "nvfp4":
+            from flashinfer import SfLayout, mm_fp4, nvfp4_quantize
+
+            if (x_2d.numel() & 7) == 0:
+                from sglang.kernels.ops.quantization.nvfp4_scales import (
+                    compute_nvfp4_scales,
+                )
+
+                x_gscale, alpha = compute_nvfp4_scales(x_2d, self.w_scale_2)
+            else:
+                x_amax = x_2d.abs().amax().float().clamp(min=1e-6)
+                x_scale_2 = (x_amax / self._nvfp4_max).reshape(1)
+                x_gscale = 1.0 / x_scale_2
+                alpha = x_scale_2 * self.w_scale_2
+            x_fp4, x_sf = nvfp4_quantize(
+                x_2d,
+                x_gscale,
+                sfLayout=SfLayout.layout_128x4,
+                backend="cute-dsl",
+            )
+            out = mm_fp4(
+                x_fp4,
+                self.w_fp4_t,
+                x_sf,
+                self.w_sf_t,
+                alpha,
+                out_dtype=x.dtype,
+                backend=self.backend,
+            )
+        else:
+            from sgl_kernel import sgl_per_token_quant_fp8
+
+            x_q = torch.empty(x_2d.shape, dtype=torch.float8_e4m3fn, device=x_2d.device)
+            x_s = torch.empty((m, 1), dtype=torch.float32, device=x_2d.device)
+            sgl_per_token_quant_fp8(x_2d, x_q, x_s)
+            out = torch._scaled_mm(
+                x_q,
+                self.w_fp8_t,
+                scale_a=x_s,
+                scale_b=self.w_scale_t,
+                out_dtype=x.dtype,
+            )
+
+        if bias is not None:
+            out = out + bias
+        return out.reshape(*orig_shape[:-1], self.vocab_size)
+
+
+class _DraftQuantizedLMHead(nn.Module):
+    """Thin nn.Module proxy around target lm_head overriding only quant_method for draft."""
+
+    def __init__(self, target_lm_head: nn.Module, mode: str) -> None:
+        super().__init__()
+        object.__setattr__(self, "_target_lm_head", target_lm_head)
+        object.__setattr__(
+            self, "quant_method", _DraftQuantLMHeadMethod(mode, target_lm_head.weight)
+        )
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(object.__getattribute__(self, "_target_lm_head"), name)
+
+
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     draft_extend_hidden_only = False
 
@@ -236,6 +368,19 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             logits_output, hc_hidden_states, forward_batch
         )
         return logits_output
+
+    def set_lm_head_from_target(self, target_lm_head):
+        if self.config.tie_word_embeddings:
+            return
+        mode = envs.SGLANG_DRAFT_LM_HEAD_QUANT.get().strip().lower()
+        if (
+            mode in ("nvfp4", "fp8")
+            and hasattr(target_lm_head, "weight")
+            and target_lm_head.weight.dtype == torch.bfloat16
+        ):
+            self.lm_head = _DraftQuantizedLMHead(target_lm_head, mode)
+        else:
+            self.lm_head = target_lm_head
 
 
 EntryClass = [Qwen4ExpForCausalLMMTP]

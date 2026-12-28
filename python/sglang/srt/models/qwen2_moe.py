@@ -141,9 +141,8 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
-# Only enable the measured Qwen3.8 shape; other shapes have not been validated.
-_FUSED_FINALIZE_GATE_HIDDEN_DIM = 2560
-_FUSED_FINALIZE_GATE_TOP_K = 10
+# Validated shapes for fused TRTLLM MoE finalize + shared-expert sigmoid gate.
+_FUSED_FINALIZE_GATE_SHAPES = frozenset({(2560, 10), (2048, 8)})
 
 
 def get_num_shared_experts(config: PretrainedConfig) -> int:
@@ -934,10 +933,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             use_fused_gate
             and _is_cuda
             and hidden_states.dtype == torch.bfloat16
-            and hidden_dim == _FUSED_FINALIZE_GATE_HIDDEN_DIM
-            and self.topk.topk_config.top_k == _FUSED_FINALIZE_GATE_TOP_K
+            and (hidden_dim, self.topk.topk_config.top_k) in _FUSED_FINALIZE_GATE_SHAPES
             and not defer_finalize
-            and num_tokens > 0
+            and 0 < num_tokens <= 1024
             and self.supports_deferred_finalize
             and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
         )

@@ -55,3 +55,9 @@ register_cuda_fused_op(
     "sglang.kernels.ops.elementwise.beam_fused:BeamAttentionGateOp",
     KernelBackend.TRITON,
 )
+register_op(
+    "elementwise.hc_combine_norm_cuda",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="hc_combine",
+)

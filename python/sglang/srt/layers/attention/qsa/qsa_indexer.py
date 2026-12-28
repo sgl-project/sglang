@@ -40,14 +40,14 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 _is_npu = is_npu()
 _is_cuda = is_cuda()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
-_QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+_QSA_PREFILL_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 
 
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
@@ -568,12 +568,19 @@ class QSAIndexer(MultiPlatformOp):
         if rows == 0:
             return output
 
+        use_jit_relative = False
+        if not _is_npu and q.is_cuda and not is_hip():
+            from sglang.kernels.ops.attention.qsa_mqa import (
+                can_use_qsa_mqa_prefill_relative_jit,
+            )
+
+            use_jit_relative = can_use_qsa_mqa_prefill_relative_jit(q, compressed_keys)
         relative = (
             not _is_npu
             and max_row_keys is not None
             and max_row_keys > 0
             and q.is_cuda
-            and HAS_TILELANG
+            and (HAS_TILELANG or use_jit_relative)
         )
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,

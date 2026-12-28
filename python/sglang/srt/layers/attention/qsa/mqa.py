@@ -879,6 +879,16 @@ def qsa_mqa_prefill_relative(
     score_scale: Optional[float] = None,
 ) -> torch.Tensor:
     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
+    if q.is_cuda and not is_hip():
+        from sglang.kernels.ops.attention.qsa_mqa import (
+            can_use_qsa_mqa_prefill_relative_jit,
+            qsa_mqa_prefill_relative_fp8_jit,
+        )
+
+        if can_use_qsa_mqa_prefill_relative_jit(q, k):
+            return qsa_mqa_prefill_relative_fp8_jit(
+                q, k, row_starts, row_ends, width, score_scale=score_scale
+            )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill_relative(
             q, k, row_starts, row_ends, width, score_scale
@@ -906,6 +916,24 @@ def qsa_mqa_decode(
         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
 
         return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
+    if q.is_cuda and not is_hip():
+        from sglang.kernels.ops.attention.qsa_mqa import (
+            can_use_qsa_mqa_decode_jit,
+            qsa_mqa_decode_fp8_jit,
+        )
+
+        if can_use_qsa_mqa_decode_jit(q, k_cache, num_query_heads=num_query_heads):
+            _validate_decode_inputs(q, k_cache, page_table, context_lens)
+            return qsa_mqa_decode_fp8_jit(
+                q,
+                k_cache,
+                page_table,
+                context_lens,
+                max_model_len,
+                score_scale=score_scale,
+                min_scored_len=min_scored_len,
+                rows_per_request=rows_per_request,
+            )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(
             q,
