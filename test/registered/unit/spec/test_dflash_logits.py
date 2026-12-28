@@ -126,6 +126,33 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
     torch.testing.assert_close(observed["anchor_ids"], block_ids[:, 0])
 
 
+@pytest.mark.parametrize("shift_label", [True, False])
+@pytest.mark.parametrize("budget", [1, 7, 8, 15, 16, 32, 128])
+@pytest.mark.parametrize("block_size", [8, 12, 16])
+def test_tree_selector_scores_only_reachable_rows(shift_label, budget, block_size):
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    hidden = torch.arange(4 * block_size, dtype=torch.float32).view(2, block_size, 2)
+    ids = torch.arange(2 * block_size).view(2, block_size)
+    observed = {}
+    model = _tagged_selector_model(shift_label, observed)
+    expected = (hidden[:, :-1] if shift_label else hidden[:, 1:])[:, :budget]
+    sampler = worker_mod._TreeDraftSampler(
+        model, budget, 4, "cpu", block_size=block_size
+    )
+    build = mock.Mock()
+    module = SimpleNamespace(build_dflash_tree=build)
+    with patch.dict(sys.modules, {"sglang.srt.speculative.dflash_megatree": module}):
+        sampler(hidden.flatten(0, 1), ids.flatten(), None)
+    assert build.call_args.kwargs["block_size"] == block_size
+    candidates, scores, tree = build.call_args.args
+    assert tree.tokens.shape == (2, budget)
+    torch.testing.assert_close(candidates[..., 0], expected[..., 0].long())
+    torch.testing.assert_close(scores[..., 0, 0], expected[..., 0])
+    torch.testing.assert_close(observed["candidate_hidden"], expected.reshape(-1, 2))
+    torch.testing.assert_close(observed["anchor_ids"], ids[:, 0])
+
+
 def test_dflash_unary_logit_transform():
     logits = torch.tensor([[-100.0, 0.0, 100.0]], dtype=torch.bfloat16)
     for fields in ({}, {"output_multiplier": 0.2, "final_logit_softcapping": 20.0}):

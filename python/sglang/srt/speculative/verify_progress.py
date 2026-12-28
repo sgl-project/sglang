@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
-from sglang.srt.runtime_context import max_speculative_num_draft_tokens
+from sglang.srt.runtime_context import get_spec, max_speculative_num_draft_tokens
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -22,6 +22,11 @@ def max_decode_span(algorithm: SpeculativeAlgorithm | CustomSpecAlgo) -> int | N
     width = max_speculative_num_draft_tokens()
     if width is None:
         return None
+    if algorithm.is_dflash():
+        spec = get_spec()
+        if spec.speculative_dflash_tree_budget is not None:
+            # Only one path can commit, even when the tree has more rows.
+            return min(width, spec.speculative_dflash_block_size)
     # UNO commits a clean root before the verify window.
     return width + int(algorithm.is_uno())
 

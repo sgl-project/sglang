@@ -16,6 +16,7 @@ from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import TpModelWorker
+    from sglang.srt.speculative.dflash_tree_layout import DFlashTree
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 _is_npu = is_npu()
@@ -34,7 +35,7 @@ class DFlashVerifyInput(SpecInput):
     positions: torch.Tensor
     draft_token_num: int
     # Kept for compatibility with attention backends that gate tree metadata by `topk > 1`.
-    # DFLASH verify is linear (non-tree), so this is always 1.
+    # MegaTree passes explicit topology independently of EAGLE topk.
     topk: int = 1
     # Custom attention "allow mask" for TARGET_VERIFY in backends that require it.
     # Semantics follow SGLang speculative conventions: True means the (q, k) pair is allowed.
@@ -56,6 +57,7 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`IterationIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
     iteration_cols: Optional[Cols] = None
+    mega_tree: Optional[DFlashTree] = None
 
     # The draft sees up to this many prefix tokens plus the full bidirectional
     # block. Target verification still uses the full prefix.

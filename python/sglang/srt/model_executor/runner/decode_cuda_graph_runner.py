@@ -386,6 +386,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.capture_forward_mode = ForwardMode.DECODE
         self.capture_hidden_mode = self.return_hidden_states_mode
         # Static capture width.
+        self._mega_tree = None
         self.captured_req_width = model_runner.decode_num_tokens_per_req(
             num_draft_tokens=self.speculative_num_draft_tokens
         )
@@ -1870,6 +1871,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # Idle replay uses the same mask mode as capture.
             forward_batch.spec_info.custom_mask = self._capture_custom_mask
 
+        if self._mega_tree is not None:
+            self.stage_mega_tree(forward_batch, bs)
         self._init_replay_attn_metadata(
             forward_batch,
             raw_bs=raw_bs,
@@ -2193,6 +2196,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """Optional eager tail executed after graph replay and inside its timer."""
         return output
 
+    def stage_mega_tree(self, forward_batch, bs):
+        live = getattr(forward_batch.spec_info, "mega_tree", None)
+        if live is None and not forward_batch.forward_mode.is_idle():
+            raise RuntimeError("Missing MegaTree topology for target replay")
+        # Only GDN reads topology from inside the captured target forward.
+        # FIA builds its persistent mask from live visibility during metadata
+        # preparation. GDN also uses first_child to identify snapshots that
+        # non-adjacent children need during sparse tree verification.
+        self._mega_tree.batch(bs).stage_gdn(live)
+
     def get_spec_info(self, num_tokens: int, ragged_verify_layout=None):
         spec_info = None
         if (
@@ -2262,6 +2275,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 ),
                 ragged_verify_layout=ragged_verify_layout,
             )
+            budget = get_spec().speculative_dflash_tree_budget
+            if budget is not None and not self.model_runner.is_draft_worker:
+                from sglang.srt.speculative.dflash_tree_layout import DFlashTree
+
+                if self._mega_tree is None:
+                    self._mega_tree = DFlashTree.allocate(
+                        self.max_bs, budget, self.model_runner.device
+                    )
+                    self._mega_tree.visibility.zero_()
+                    self._mega_tree.parents.zero_()
+                    self._mega_tree.stage_gdn(None)
+                spec_info.mega_tree = self._mega_tree.batch(num_tokens // (budget + 1))
 
         elif self.model_runner.spec_algorithm.is_clover():
             from sglang.srt.speculative.clover_info import CloverVerifyInput

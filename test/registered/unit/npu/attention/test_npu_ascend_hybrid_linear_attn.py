@@ -375,6 +375,80 @@ class TestAscendMambaBackendInitAndReplay(CustomTestCase):
 
 
 class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
+    def test_tree_commit_uses_verify_slots_and_physical_nodes(self):
+        cache = SimpleNamespace(
+            conv=[torch.zeros(1, 8, 3, 2)],
+            intermediate_conv_window=[torch.zeros(1, 2, 6, 2, 3)],
+            temporal=torch.zeros(1, 8, 2, 8, 8),
+            intermediate_ssm=torch.zeros(1, 2, 6, 2, 8, 8),
+        )
+        cache.intermediate_ssm.copy_(
+            torch.arange(12).view(1, 2, 6, 1, 1, 1).expand_as(cache.intermediate_ssm)
+        )
+        linear = SimpleNamespace(
+            needs_cpu_seq_lens=True,
+            state_pool=SimpleNamespace(
+                get_speculative_mamba2_params_all_layers=lambda: cache
+            ),
+        )
+        backend = AscendHybridLinearAttnBackend(MagicMock(), linear, [])
+
+        def scatter(dst, src, dst_slots, src_slots, steps, **kwargs):
+            valid = steps >= 0
+            dst[:, dst_slots[valid]] = src[:, src_slots[valid], steps[valid]]
+
+        slots = SimpleNamespace(
+            working=torch.tensor([2, 1, 0]), track=torch.tensor([7, 6, 0])
+        )
+        commit = SimpleNamespace(
+            path=torch.tensor([[0, 2, 4, 5, 0, 0], [0, 3, 0, 0, 0, 0]]),
+            children=torch.full((2, 6), -1),
+            compact=MagicMock(return_value=False),
+        )
+
+        def update():
+            backend.update_mamba_state_after_mtp_verify(
+                last_correct_step_indices=torch.tensor([3, 1]),
+                mamba_track_indices=torch.tensor([4, 5]),
+                mamba_steps_to_track=torch.tensor([1, -1]),
+                model=None,
+                state_slots=slots,
+                tree_commit=commit,
+            )
+
+        with (
+            patch.object(
+                hla_mod, "move_intermediate_cache", side_effect=scatter
+            ) as move,
+            patch.object(hla_mod, "conv_state_rollback") as rollback,
+            patch.object(hla_mod, "commit_tree_windows") as windows,
+            patch.object(hla_mod, "commit_sparse_tree") as sparse,
+        ):
+            update()
+            self.assertEqual(
+                cache.temporal[0, [2, 1, 7, 6], 0, 0, 0].tolist(), [5, 9, 2, 0]
+            )
+            self.assertEqual(move.call_args_list[0].args[4].tolist(), [5, 3])
+            self.assertEqual(move.call_args_list[1].args[4].tolist(), [2, -1])
+            # Recover the tracked window before overwriting the prefix.
+            self.assertEqual(windows.call_args_list[0].args[2].tolist(), [7, 6])
+            self.assertEqual(windows.call_args_list[0].args[3].tolist(), [1, -1])
+            self.assertEqual(windows.call_args_list[1].args[2].tolist(), [2, 1])
+            self.assertEqual(windows.call_args_list[1].args[3].tolist(), [3, 1])
+            self.assertIs(windows.call_args.kwargs["raw_path"][0], commit.path)
+
+            commit.compact.return_value = True
+            update()
+            with patch.object(hla_mod, "use_sparse_tree", return_value=True):
+                update()
+            sparse.assert_called_once()
+            self.assertEqual(sparse.call_args.args[1].tolist(), [2, 1])
+            self.assertEqual(sparse.call_args.args[2].tolist(), [7, 6])
+            self.assertEqual(commit.compact.call_count, 3)
+            self.assertEqual(move.call_count, 2)
+            self.assertEqual(windows.call_count, 2)
+            rollback.assert_not_called()
+
     def test_update_mamba_state_after_mtp_verify_with_and_without_tracking(self):
         """Check state updates after MTP verify.
 

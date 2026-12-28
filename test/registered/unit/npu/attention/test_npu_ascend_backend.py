@@ -24,6 +24,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnMaskBuilder,
     ForwardMetadata,
     _expand_dsa_sparse_indices,
+    _fill_dflash_tree_mask,
     _reshape_kv_for_fia_nz,
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
@@ -58,6 +59,92 @@ class TestSparseKVGraphCapacity(CustomTestCase):
         backend.sparse_kv_manager = SimpleNamespace(budget=plan)
         with self.assertRaisesRegex(ValueError, "graph.*exceeds.*resident_rows=3"):
             backend.init_cuda_graph_state(8, 8)
+
+
+class TestDFlashTreeAttention(CustomTestCase):
+    def test_prefix_root_and_only_ancestors(self):
+        # Nodes 1 and 2 are siblings. Node 3 descends from node 1.
+        visibility = torch.tensor([[[1, 0, 0], [0, 1, 0], [1, 0, 1]]], dtype=torch.bool)
+        mask = torch.empty(2, 4, 12, dtype=torch.bool)
+        _fill_dflash_tree_mask(mask, torch.tensor([0, 5]), visibility.expand(2, -1, -1))
+        for row, prefix in enumerate([0, 5]):
+            for query, nodes in enumerate([[0], [0, 1], [0, 2], [0, 1, 3]]):
+                visible = (~mask[row, query]).nonzero().flatten().tolist()
+                self.assertEqual(
+                    visible, list(range(prefix)) + [prefix + n for n in nodes]
+                )
+
+    def test_graph_reuses_mask_and_refreshes_padding(self):
+        backend = SimpleNamespace()
+        backend.device = "cpu"
+        backend.page_size = 128
+        backend.speculative_num_draft_tokens = 3
+        backend.use_mla = backend.use_quant_flash_attn = backend.is_hybrid_swa = False
+        backend.graph_metadata = {"block_tables": torch.zeros(4, 2, dtype=torch.int32)}
+        metadata = ForwardMetadata()
+        tree = SimpleNamespace(visibility=torch.ones(2, 2, 2, dtype=torch.bool).tril())
+        fb = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=SimpleNamespace(mega_tree=tree),
+            positions=torch.tensor([0, 1, 2, 1, 2, 3]),
+        )
+        AscendAttnBackend._prepare_dflash_tree_mask(backend, fb, metadata, graph=True)
+        captured = metadata.dflash_tree_mask
+        self.assertEqual(captured.shape, (2, 3, 256))
+        self.assertFalse(captured[0, 2, 1])
+        fb.num_padding = 1
+        fb.positions[:3] = torch.tensor([127, 128, 128])
+        tree.visibility = torch.eye(2, dtype=torch.bool)[None]
+        AscendAttnBackend._prepare_dflash_tree_mask(backend, fb, metadata, graph=True)
+        self.assertEqual(captured.data_ptr(), metadata.dflash_tree_mask.data_ptr())
+        self.assertTrue(captured[1].all())
+        self.assertFalse(captured[0, :, :128].any())
+        self.assertTrue(captured[0, 2, 128])
+        self.assertFalse(captured[0, 2, 129])
+        self.assertTrue(captured[0, :, 130:].all())
+
+    def test_fia_uses_bsnd_and_host_kv_bounds(self):
+        backend = SimpleNamespace()
+        backend.use_mla = backend.use_flash_mla = backend.use_paged_mtp = False
+        backend.use_quant_flash_attn = backend.dense_mla_dcp_target = False
+        backend.is_hybrid_swa = backend.use_fias_v2_bsnd = False
+        backend.graph_mode = True
+        backend.page_size = 128
+        backend.speculative_num_draft_tokens = 3
+        backend.token_to_kv_pool = MagicMock()
+        backend.forward_metadata = ForwardMetadata(
+            block_tables=torch.zeros(2, 1, dtype=torch.int32),
+            seq_lens_cpu_list=[20, 33],
+            dflash_tree_mask=torch.zeros(2, 3, 128, dtype=torch.bool),
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=2,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            qk_head_dim=8,
+            v_head_dim=8,
+            sliding_window_size=-1,
+            scaling=0.5,
+        )
+        fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, spec_info=None)
+        q = torch.randn(6, 16)
+        with patch(
+            f"{AscendAttnBackend.__module__}.fused_infer_attention_score",
+            side_effect=lambda query, *args, **kwargs: (query, None),
+        ) as fia:
+            output = AscendAttnBackend.forward_mtp(
+                backend, q, None, None, layer, fb, save_kv_cache=False
+            )
+        torch.testing.assert_close(output, q)
+        self.assertEqual(fia.call_args.args[0].shape, (2, 3, 2, 8))
+        kwargs = fia.call_args.kwargs
+        self.assertEqual(kwargs["input_layout"], "BSND")
+        self.assertEqual(kwargs["sparse_mode"], 0)
+        self.assertEqual(kwargs["actual_seq_lengths"], [3, 3])
+        self.assertEqual(kwargs["actual_seq_lengths_kv"], [20, 33])
+        self.assertEqual(kwargs["atten_mask"].shape, (2, 3, 128))
 
 
 class TestExpandDsaSparseIndices(CustomTestCase):

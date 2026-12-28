@@ -18,6 +18,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [Multi Token Prediction](#multi-token-prediction)
 - [UNO decoding](#uno-decoding)
 - [DFlash Decoding](#dflash-decoding)
+  - [DFlash2 MegaTree on Ascend](#dflash2-megatree-on-ascend)
   - [XPress refinement](#xpress-refinement)
 - [Clover autoregressive verification](#clover-autoregressive-verification)
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
@@ -106,7 +107,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>DFLASH</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash draft model (linear block verification)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash draft model (linear block or Ascend MegaTree verification)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--speculative-algorithm DFLASH"}</code> + <code>{"--speculative-draft-model-path ..."}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA DP attention requires <code>{"--enable-dp-lm-head"}</code> and <code>attn_cp_size == 1</code>; <code>pp_size == 1</code></td>
@@ -591,7 +592,7 @@ print(response.choices[0].message.content)
 
 ## DFlash Decoding
 
-SGLang also supports **DFLASH** speculative decoding using a dedicated draft model checkpoint. Compared with EAGLE-style tree verification, DFLASH verifies a linear draft block and is configured around a block size / draft window. This path is useful when the target model has a matching DFlash draft checkpoint, such as `meta-llama/Llama-3.1-8B-Instruct` with `z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat`.
+SGLang also supports **DFLASH** speculative decoding using a dedicated draft model checkpoint. By default, DFLASH verifies a linear draft block and is configured around a block size / draft window. This path is useful when the target model has a matching DFlash draft checkpoint, such as `meta-llama/Llama-3.1-8B-Instruct` with `z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat`.
 
 Relevant parameters:
 
@@ -616,12 +617,17 @@ Relevant parameters:
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-num-draft-tokens"}</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash verify block size.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash draft block size. Linear verification uses the same width.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Inferred from draft config, otherwise <code>16</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-dflash-block-size"}</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Alias of <code>{"--speculative-num-draft-tokens"}</code> for DFlash.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash draft length including the anchor. For MegaTree, choose 8, 12 or 16.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-dflash-tree-budget"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ascend DFlash2 non-root nodes per request (1–128). Omit for linear verification.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
     </tr>
     <tr>
@@ -657,6 +663,46 @@ response = client.chat.completions.create(
 
 print(response.choices[0].message.content)
 ```
+
+### DFlash2 MegaTree on Ascend
+
+Use MegaTree with a BF16 Qwen3.x hybrid target that combines full attention
+and GDN on Ascend NPU. Set `SGLANG_TREE_TARGET` to the target checkpoint and
+`SGLANG_TREE_DRAFT` to a matching 16-row DFlash2 checkpoint with 64 selector
+candidates per position and contiguous rank-256 BF16 codebooks. Use
+unquantized KV and keep pipeline and context parallel sizes at 1.
+
+`--speculative-dflash-block-size` sets the draft length, including the
+anchor. Choose 8, 12 or 16 rows. `--speculative-dflash-tree-budget` sets the
+number of non-root nodes (1–128). The target verifies the root plus those
+nodes. For example, a block of 12 and a budget of 7 produce 8 verification
+rows per request. Only the first 7 draft positions need scoring. Omit the
+tree budget for linear verification. Leave block verification and ReplaySSM
+disabled when using MegaTree.
+
+```bash Command
+ASCEND_USE_FIA=1 sglang serve \
+    --device npu --dtype bfloat16 --tp-size 1 \
+    --max-running-requests 8 --port 30000 \
+    --model-path "$SGLANG_TREE_TARGET" \
+    --mamba-ssm-dtype bfloat16 \
+    --disable-prefill-cuda-graph \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path "$SGLANG_TREE_DRAFT" \
+    --speculative-dflash-block-size 12 \
+    --speculative-dflash-tree-budget 7
+```
+
+Use greedy sampling or temperature sampling with unrestricted top-k,
+`top_p=1` and `min_p=0`. Requests with output logprobs, sampling masks,
+constrained decoding or logits processors are rejected. Larger budgets
+increase temporary KV, attention mask and recurrent state storage.
+
+To compare linear DFlash, eager MegaTree and graph replay on the same prompts,
+run `python3 test/manual/ascend/test_dflash_megatree_server.py` from the
+repository root with the same environment variables. The test also exercises
+a three-request batch in a four-request graph bucket and seeded sampling
+after request reordering.
 
 ### Domino transformer correctors
 
@@ -1314,7 +1360,13 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-dflash-block-size"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash-only alias of <code>{"--speculative-num-draft-tokens"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash draft length including the anchor. MegaTree sets the target width separately.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-dflash-tree-budget"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ascend DFlash2 non-root nodes per request (1–128). The target also verifies the root.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-draft-window-size"}</code></td>

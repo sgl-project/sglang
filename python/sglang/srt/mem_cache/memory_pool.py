@@ -102,6 +102,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     ceil_align,
@@ -970,10 +971,18 @@ class MambaPool:
                         _init_npu_conv_state,
                     )
 
+                    # Tree verification writes per-node snapshots below. Only
+                    # linear verification rolls back an extended working window.
+                    rollback_width = speculative_num_draft_tokens
+                    if (
+                        rollback_width
+                        and get_spec().speculative_dflash_tree_budget is not None
+                    ):
+                        rollback_width = None
                     conv_state = _init_npu_conv_state(
                         conv_state[0],
                         conv_state_shape,
-                        speculative_num_draft_tokens,
+                        rollback_width,
                         is_kda=cache_params.is_kda,
                     )
 
