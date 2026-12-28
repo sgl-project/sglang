@@ -181,6 +181,9 @@ class _StandardA2ABackend:
     def is_mscclpp(self):
         return False
 
+    def is_mlu(self):
+        return False
+
     def is_ep_a2a(self):
         return False
 
