@@ -2569,6 +2569,76 @@ class TestGptOssDetector(unittest.TestCase):
     def test_get_model_structural_tag(self):
         _check_structural_tags(self, "search")
 
+    def _stream(self, chunks):
+        detector = GptOssDetector()
+        normal_parts = []
+        calls = []
+        for chunk in chunks:
+            res = detector.parse_streaming_increment(chunk, self.tools)
+            if res.normal_text:
+                normal_parts.append(res.normal_text)
+            calls.extend(res.calls)
+        end_res = detector.finish(self.tools)
+        if end_res.normal_text:
+            normal_parts.append(end_res.normal_text)
+        calls.extend(end_res.calls)
+        return "".join(normal_parts), [
+            (call.tool_index, call.name, json.loads(call.parameters)) for call in calls
+        ]
+
+    def test_streaming_preserves_tool_call_across_chunk_boundaries(self):
+        """Streamed tool calls must not be dropped when an earlier event finishes
+        in the same chunk where the next tool call begins."""
+        analysis_then_call = [
+            "<|channel|>analysis<|message|>Let me check<|end|>"
+            "<|start|>assistant<|channel|>commentary to=functions.get_weather"
+            '<|constrain|>json<|message|>{"city": "NYC"}',
+            "<|call|>",
+        ]
+        normal, calls = self._stream(analysis_then_call)
+        self.assertEqual(normal, "")
+        self.assertEqual(calls, [(0, "get_weather", {"city": "NYC"})])
+
+        parallel_split = [
+            "<|start|>assistant<|channel|>commentary to=functions.get_weather"
+            '<|constrain|>json<|message|>{"city": "NYC"}<|call|>'
+            "<|start|>assistant<|channel|>commentary to=functions.search"
+            '<|constrain|>json<|message|>{"query": "sglang"}',
+            "<|call|>",
+        ]
+        normal, calls = self._stream(parallel_split)
+        self.assertEqual(normal, "")
+        self.assertEqual(
+            calls,
+            [
+                (0, "get_weather", {"city": "NYC"}),
+                (1, "search", {"query": "sglang"}),
+            ],
+        )
+
+    def test_streaming_holds_partial_harmony_marker_without_leaking(self):
+        """A structural Harmony marker split across chunks must not leak its
+        leading fragment into normal_text."""
+        chunks = [
+            "<|st",
+            "art|>assistant<|channel|>commentary to=functions.get_weather"
+            '<|constrain|>json<|message|>{"city": "NYC"}<|call|>',
+        ]
+        normal, calls = self._stream(chunks)
+        self.assertEqual(normal, "")
+        self.assertEqual(calls, [(0, "get_weather", {"city": "NYC"})])
+
+    def test_streaming_plain_text_not_duplicated_or_truncated(self):
+        """Plain text streamed without Harmony markers must not duplicate earlier
+        chunks when words like 'analysis' appear, nor drop held suffixes on finish."""
+        normal, calls = self._stream(["Here is my", " analysis of the code."])
+        self.assertEqual(normal, "Here is my analysis of the code.")
+        self.assertEqual(calls, [])
+
+        normal, calls = self._stream(["An", " apple <"])
+        self.assertEqual(normal, "An apple <")
+        self.assertEqual(calls, [])
+
 
 def _glm_weather_tool():
     return function_tool(

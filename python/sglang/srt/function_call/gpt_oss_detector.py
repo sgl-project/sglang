@@ -11,9 +11,46 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.parser.harmony_parser import HarmonyParser
+from sglang.srt.parser.harmony_parser import (
+    CanonicalStrategy,
+    HarmonyParser,
+    prefix_hold,
+)
 
 logger = logging.getLogger(__name__)
+
+_HARMONY_GUARD_TOKENS = (
+    "<|start|>",
+    "<|channel|>",
+    "<|message|>",
+    "<|constrain|>",
+    "<|end|>",
+    "<|call|>",
+    "<|return|>",
+)
+_TEXT_STRATEGY_PREFIXES = (
+    "assistant",
+    "analysis",
+    "commentary",
+    "assistantfinal",
+)
+
+
+def _could_be_text_strategy_prefix(text: str) -> bool:
+    stripped = text.lstrip().lower()
+    if not stripped:
+        return True
+    if stripped.startswith("assistant"):
+        rest = stripped[len("assistant") :]
+        if not rest:
+            return True
+        if rest[0].isspace():
+            tail = rest.lstrip()
+            return not tail or any(
+                prefix.startswith(tail)
+                for prefix in ("analysis", "commentary", "assistantfinal")
+            )
+    return any(prefix.startswith(stripped) for prefix in _TEXT_STRATEGY_PREFIXES)
 
 
 class GptOssDetector(BaseFormatDetector):
@@ -77,62 +114,24 @@ class GptOssDetector(BaseFormatDetector):
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         """Parse incremental streaming text for TypeScript-style function calls."""
-        self._buffer += new_text
-
-        # Always use HarmonyParser for parsing to ensure proper filtering
         events = self.harmony_parser.parse(new_text)
 
-        # If there are no parsed events and the chunk contains no Harmony structural
-        # markers, treat it as plain text and pass it through. This fixes a bug where
-        # normal content was held in the buffer when tools were provided but not used.
-        if not events:
-            has_harmony_markers = any(
-                marker in self._buffer
-                for marker in (
-                    "<|start|>",
-                    "<|channel|>",
-                    "<|message|>",
-                    "<|constrain|>",
-                    "<|end|>",
-                    "<|call|>",
-                    "<|return|>",
-                    "assistantfinal",
-                )
-            )
-            if not has_harmony_markers:
-                # Plain text with no tool markers — emit as normal content
-                out = self._buffer
-                self._buffer = ""
-                return StreamingParseResult(normal_text=out, calls=[])
-
-        # Quick check if we might have tool calls
-        if (
-            "<|channel|>commentary to=" not in self._buffer
-            and not self.current_tool_name_sent
-        ):
-            # No tool calls detected, check for final content
-            if (
-                "<|channel|>final" in self._buffer
-                or "assistantfinal" in self._buffer.lower()
-            ):
-                # Extract normal text from events
-                normal_text = "".join(
-                    [e.content for e in events if e.event_type == "normal"]
-                )
-                if normal_text:
-                    self._buffer = ""
-                    return StreamingParseResult(normal_text=normal_text, calls=[])
-
-            # For other content, extract normal text from events (with filtering applied)
-            normal_text = "".join(
-                [e.content for e in events if e.event_type == "normal"]
-            )
-            if normal_text or events:
-                self._buffer = ""
-                return StreamingParseResult(normal_text=normal_text, calls=[])
-            else:
-                # No events processed, continue buffering
+        # While HarmonyParser has not matched any Harmony framing yet, pass
+        # plain text through while holding any trailing partial marker prefix,
+        # and switch to CanonicalStrategy once non-whitespace plain text is
+        # emitted so later ordinary words like "analysis" cannot trigger
+        # TextStrategy and replay or swallow buffered text.
+        if not events and self.harmony_parser.strategy is None:
+            buf = self.harmony_parser._buffer
+            if _could_be_text_strategy_prefix(buf):
                 return StreamingParseResult(normal_text="", calls=[])
+            emit, hold = prefix_hold(buf, _HARMONY_GUARD_TOKENS)
+            if not emit:
+                return StreamingParseResult(normal_text="", calls=[])
+            self.harmony_parser._buffer = hold
+            if emit.strip():
+                self.harmony_parser.strategy = CanonicalStrategy()
+            return StreamingParseResult(normal_text=emit, calls=[])
 
         if not events:
             # No complete events yet
@@ -189,10 +188,22 @@ class GptOssDetector(BaseFormatDetector):
             elif event.event_type == "normal":
                 normal_text += event.content
 
-        # Clear buffer since HarmonyParser handles buffering
-        self._buffer = ""
-
         return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Flush any held plain-text prefix at end of stream without emitting incomplete Harmony blocks."""
+        buf = self.harmony_parser._buffer
+        if not buf:
+            return StreamingParseResult()
+        if self.harmony_parser.strategy is None:
+            self.harmony_parser._buffer = ""
+            return StreamingParseResult(normal_text=buf, calls=[])
+        if isinstance(self.harmony_parser.strategy, CanonicalStrategy) and any(
+            tok.startswith(buf) for tok in _HARMONY_GUARD_TOKENS
+        ):
+            self.harmony_parser._buffer = ""
+            return StreamingParseResult(normal_text=buf, calls=[])
+        return StreamingParseResult()
 
     def _extract_tool_call_from_event(
         self, content: str, tool_indices: dict, tool_index: int
