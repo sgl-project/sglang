@@ -20,7 +20,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
-    def _runner(self, *, steps=2, width=6, pp_size=1):
+    def _runner(self, *, steps=2, width=6, pp_size=1, vocab_shard_draft=False):
         attn_backend = SimpleNamespace(
             init_cuda_graph_state=mock.Mock(),
             get_cuda_graph_seq_len_fill_value=lambda: width,
@@ -30,7 +30,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
         model_runner = SimpleNamespace(
             device="cpu",
             model=SimpleNamespace(),
-            kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+            modelslim_cache_layout=None,
             device_timer=None,
             model_config=SimpleNamespace(
                 dtype=torch.float32,
@@ -48,6 +48,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             draft_extend_attn_backend=attn_backend,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
             seed_dsa_topk_from_draft_extend=False,
+            vocab_shard_draft=vocab_shard_draft,
             topk=1,
         )
         device_module = SimpleNamespace(
@@ -172,6 +173,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             mod.LogitsProcessorOutput(next_token_logits=logits, hidden_states=hidden),
             bs=4,
             num_tokens=24,
+            return_rows=True,
         )
         self.assertIs(out.next_token_logits, logits)
         self.assertIs(out.hidden_states, hidden)
@@ -183,6 +185,30 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 out.dsa_seed_topk, runner.buffers.dsa_seed_topk_capture[select_index]
             )
         )
+
+    def test_sharded_top1_covers_only_this_shapes_rows(self):
+        # Only the first two of four captured request slots belong to this shape.
+        runner = self._runner(vocab_shard_draft=True)
+        buffers = runner.buffers
+        self.assertIsNone(buffers.next_token_logits_buffer)
+        buffers.dsa_seed_topk_capture = torch.arange(12 * 3).view(12, 3)
+        indices = torch.tensor([[11], [8]])
+        ret = mod.LogitsProcessorOutput(
+            next_token_logits=torch.randn(8, 4), next_token_logits_layout=object()
+        )
+        with mock.patch.object(mod, "distributed_argmax", return_value=indices):
+            rows, copied = (
+                runner._capture_top1(ret, bs=2, num_tokens=12, return_rows=return_rows)
+                for return_rows in (True, False)
+            )
+        self.assertIsNone(rows.next_token_logits)
+        self.assertTrue(torch.equal(rows.topk_index, indices))
+        self.assertEqual(
+            rows.dsa_seed_topk.tolist(),
+            buffers.dsa_seed_topk_capture[buffers.select_index[:2]].tolist(),
+        )
+        self.assertIsNone(copied.next_token_logits)
+        self.assertEqual(buffers.vocab_shard_topk_index.tolist(), [[11], [8], [0], [0]])
 
 
 if __name__ == "__main__":

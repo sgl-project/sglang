@@ -78,6 +78,7 @@ del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",
@@ -240,6 +241,19 @@ register_op(
     KernelBackend.TRITON,
     spec.HIP_ONLY,
     module="dspark_ring_window_hip",
+)
+# gfx950 DeepSeek-V4 attention block (srt/layers/attention/dsv4/hip_attn_block.py).
+register_op(
+    "attention.dsv4_fused_qkv_a_reduce_q_norm_quant",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.q_front_fused_hip:fused_qkv_a_reduce_q_norm_quant",
+)
+register_op(
+    "attention.dsv4_compress_forward_bf16in",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
 )
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
@@ -605,6 +619,12 @@ register_op(
 for _op in ("attention.indexer_q_quant_head_gate", "attention.indexer_head_gate"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_SM89_PLUS, module="dsa.head_gate")
 del _op
+register_op(
+    "attention.indexer_fp4_front_prenorm",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dsa.fp4_index_hip",
+)
 for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
@@ -612,6 +632,18 @@ for _mod, _fn in (
     ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _mod, _fn
+
+for _mod, _fn in (
+    ("verify_prepare", "prepare_verify_members"),
+    ("verify_commit", "commit_verify_pending_cuda"),
+):
+    register_op(
+        f"attention.ling_csa_{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.attention.ling.csa_{_mod}:{_fn}",
+    )
 del _mod, _fn
 
 register_op("attention.ssmax_scale_q", KernelBackend.TRITON, module="ssmax")
