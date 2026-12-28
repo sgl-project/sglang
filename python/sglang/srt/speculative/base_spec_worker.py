@@ -28,7 +28,6 @@ if TYPE_CHECKING:
 
 
 class BaseSpecWorker(ABC):
-    _draft_worker: Optional[Any] = None
     _hicache_draft_plan = HiCacheDraftPlan()
     draft_parallel_layout: DraftParallelLayout | None = None
     draft_weight_update_error: Optional[str] = None
@@ -74,10 +73,6 @@ class BaseSpecWorker(ABC):
     @property
     def target_worker(self) -> TpModelWorker:
         return self._target_worker
-
-    @property
-    def draft_worker(self) -> Optional[Any]:
-        return self._draft_worker
 
     @property
     def graph_memory_usage(self) -> dict[str, float]:
@@ -166,44 +161,28 @@ class BaseSpecWorker(ABC):
         token_to_kv_pool_allocator=None,
         sampling_params_pool=None,
     ):
-        if self.draft_worker is not None:
-            self.draft_worker.alloc_memory_pool(
-                memory_pool_config=memory_pool_config,
-                req_to_token_pool=req_to_token_pool,
-                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
-                sampling_params_pool=sampling_params_pool,
-            )
-        else:
-            alloc_draft_runner_memory_pool(
-                self.draft_model_runners(),
-                memory_pool_config=memory_pool_config,
-                req_to_token_pool=req_to_token_pool,
-                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
-                sampling_params_pool=sampling_params_pool,
-            )
+        alloc_draft_runner_memory_pool(
+            self.draft_model_runners(),
+            memory_pool_config=memory_pool_config,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
+        )
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
 
     def init_attention_backends(self):
-        if self.draft_worker is not None:
-            self.draft_worker.init_attention_backends()
-        else:
-            for runner in self.draft_model_runners():
-                runner.init_attention_backends()
+        for runner in self.draft_model_runners():
+            runner.init_attention_backends()
 
     def init_cuda_graphs(self):
-        if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs()
-        else:
-            for runner in self.draft_model_runners():
-                runner.init_cuda_graphs()
+        for runner in self.draft_model_runners():
+            runner.init_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
         """The graph runners init_cuda_graphs() captured, for release at shutdown.
         The target's are the scheduler's to release; a worker that captures more
         in init_cuda_graphs() adds those runners here."""
-        if self.draft_worker is not None:
-            return self.draft_worker.cuda_graph_runners()
         return collect_cuda_graph_runners(self.draft_model_runners())
 
     def extra_internal_state(self) -> dict[str, Any]:
