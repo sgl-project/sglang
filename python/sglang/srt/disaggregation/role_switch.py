@@ -165,6 +165,8 @@ def handle_pd_role_switch(
                 )
             except Exception:
                 logger.exception("Decode CUDA graph capture on role switch failed")
+            finally:
+                scheduler.emit_graph_memory_usage()
 
         # Break out of the old-role event loop so the supervisor re-dispatches.
         scheduler._event_loop_should_restart = True

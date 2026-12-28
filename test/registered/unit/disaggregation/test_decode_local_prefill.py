@@ -695,8 +695,10 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
             max_total_num_tokens=2000,
             max_running_requests=8,
             get_decode_moment_totals=lambda: (0,),
+            get_decode_moment_gang_totals=None,
             get_total_prefill_uncached_tokens=lambda: 0,
             get_total_prefill_busy_us=lambda: 0,
+            get_total_prefill_attention_pairs=None,
         )
         inquirer.get_num_waiting_uncached_tokens = lambda: (
             SchedulerLoadInquirer.get_num_waiting_uncached_tokens(inquirer)

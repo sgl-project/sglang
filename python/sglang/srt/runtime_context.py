@@ -2028,6 +2028,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
 _PLATFORM_VALUES: Dict[str, str] = {
     "device_sm": "get_device_sm",
     "device_capability": "get_device_capability",
+    "xpu_arch": "get_xpu_arch",
 }
 
 
