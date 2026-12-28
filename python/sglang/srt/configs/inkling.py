@@ -7,6 +7,7 @@ import torch
 from transformers import CONFIG_MAPPING
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
 from sglang.srt.runtime_context import (
     get_exec,
@@ -437,3 +438,17 @@ for _model_type, _config_cls in {
         CONFIG_MAPPING.register(_model_type, _config_cls)
     except Exception:
         CONFIG_MAPPING._extra_content[_model_type] = _config_cls
+
+
+def _configure_inkling_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "InklingForConditionalGenerationMTP"
+    if model_config.hf_text_config.mtp_local_layer_ids:
+        # A local MTP depth keeps the trunk's window unless it declares its own:
+        # the draft backend builds its window rail only if set.
+        model_config.sliding_window_size = (
+            model_config.hf_text_config.mtp_local_extent
+            or model_config.sliding_window_size
+        )
+
+
+register_draft_model_config("InklingForConditionalGeneration", _configure_inkling_draft)

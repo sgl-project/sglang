@@ -12,6 +12,10 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -19,7 +23,11 @@ from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeModel
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration, Glm4vVisionModel
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import get_device_sm, is_cuda, log_info_on_rank0
 
 _is_cuda = is_cuda()
@@ -53,12 +61,21 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
             quant_config,
             prefix=add_prefix("language_model", prefix),
         )
-        self.visual = Glm4vVisionModel(
-            config.vision_config,
-            quant_config=quant_config,
-            prefix=add_prefix("visual", prefix),
-            use_data_parallel=self.use_data_parallel,
-        )
+        if should_skip_vision_tower(config):
+            self.visual = None
+        else:
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                allow_serialized_fp8=True,
+                pass_through_other=True,
+                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+            )
+            self.visual = Glm4vVisionModel(
+                config.vision_config,
+                quant_config=vision_quant_config,
+                prefix=add_prefix("visual", prefix),
+                use_data_parallel=self.use_data_parallel,
+            )
 
         if self.pp_group.is_last_rank:
             if self.pp_group.world_size == 1 and self.config.tie_word_embeddings:
@@ -118,6 +135,8 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
 
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
+            if "visual" in name and self.visual is None:
+                continue
             if "language_model." in name:
                 name = name.replace("language_model.", "")
             if "model.visual." in name:

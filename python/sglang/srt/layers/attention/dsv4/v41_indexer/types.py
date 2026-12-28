@@ -35,7 +35,7 @@ class CandidateMetadata:
 
 
 class RowShard(msgspec.Struct, frozen=True, kw_only=True):
-    """This rank's share of a prefill chunk's query rows across a group whose
+    """This rank's share of query rows across a group whose
     ranks all hold the same rows.
 
     Each rank scores a contiguous share instead of scoring every row, then
