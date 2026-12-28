@@ -442,7 +442,7 @@ class TestPoolFactory(CustomTestCase):
         return pool
 
     def test_decode_radix_cache_layouts(self):
-        from sglang.srt.mem_cache.kv_cache_builder import validate_decode_radix_cache
+        from sglang.srt.mem_cache.tree_cache_builder import validate_decode_radix_cache
 
         def validate(pool):
             validate_decode_radix_cache(

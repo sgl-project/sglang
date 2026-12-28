@@ -10,8 +10,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    decline_reserved_kwargs, has_negative_zero, join_text_parts, prepare_model_jinja_args,
-    render_model_jinja, template_tools,
+    decline_reserved_kwargs, decline_unrepresentable_numbers, has_unrepresentable_raw_numbers,
+    join_text_parts, prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::render::RenderError;
 
@@ -39,12 +39,13 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
     let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
-    let tools = template_tools(&request, false)?;
+    let tools = template_tools(&request)?;
     // Read before `messages` is taken out of the request.
     let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
+    let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     let mut messages = messages
         .into_iter()
         .map(template_message)
@@ -55,23 +56,7 @@ pub(crate) fn render(
         return Err("no messages to render".into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(has_negative_zero)
-    {
-        return Err(RenderError::Declined("-0".into()));
-    }
-    // The template strips assistant content, and Python also strips U+001C..U+001F;
-    // drop once dynamo-renderer includes ai-dynamo/frontend-crates#395.
-    if messages
-        .iter()
-        .any(|m| m["role"] == "assistant" && has_python_only_space(&m["content"]))
-    {
-        return Err(RenderError::Declined(
-            "U+001C..U+001F in assistant content".into(),
-        ));
-    }
+    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
     let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
     Ok((prompt, prefix))
 }
@@ -80,7 +65,7 @@ pub(crate) fn render(
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
 fn template_message(message: Value) -> Result<Value, RenderError> {
-    let mut message = engine_message(message);
+    let mut message = engine_message(&message)?;
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
@@ -116,16 +101,6 @@ pub(crate) fn normalize_tool_content(message: &mut Value) {
             .filter_map(|part| part["text"].as_str())
             .collect();
         message["content"] = texts.join(" ").into();
-    }
-}
-
-/// Whether `value` holds a character Python counts as whitespace and Rust does not.
-fn has_python_only_space(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)),
-        Value::Array(items) => items.iter().any(has_python_only_space),
-        Value::Object(fields) => fields.values().any(has_python_only_space),
-        _ => false,
     }
 }
 
