@@ -386,7 +386,7 @@ def compute_post_capture_kv_resize(
 def finalize_post_capture_kv(
     *,
     tp_worker: BaseTpWorker,
-    draft_worker=None,
+    spec_worker=None,
 ) -> float:
     model_runner = tp_worker.model_runner
     if not model_runner.token_to_kv_pool.post_capture_active:
@@ -397,16 +397,16 @@ def finalize_post_capture_kv(
     resized_draft_runners = (
         tuple(
             r
-            for r in draft_worker.token_indexed_draft_runners()
+            for r in spec_worker.token_indexed_draft_runners()
             if r.token_to_kv_pool is not None and r.token_to_kv_pool.post_capture_active
         )
-        if draft_worker is not None
+        if spec_worker is not None
         else ()
     )
     configurator = build_kv_cache_configurator(
         model_runner,
         draft_parallel_layout=(
-            draft_worker.draft_parallel_layout if draft_worker is not None else None
+            spec_worker.draft_parallel_layout if spec_worker is not None else None
         ),
         draft_runners=resized_draft_runners,
     )
@@ -414,7 +414,7 @@ def finalize_post_capture_kv(
         model_runner,
         kv_cache_configurator=configurator,
         draft_runners=(
-            draft_worker.draft_model_runners() if draft_worker is not None else ()
+            spec_worker.draft_model_runners() if spec_worker is not None else ()
         ),
     )
     model_runner.apply_post_capture_kv_resize(resize)

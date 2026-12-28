@@ -3395,9 +3395,9 @@ class KVCacheConfigurator:
         if self.is_draft_worker or self.fixed_kv_overhead_bytes_fn is None:
             return 0
         configured = get_schedule().max_running_requests
-        if configured is None:
-            return 0
-        max_num_reqs = max(1, configured // self.attn_dp_size)
+        max_num_reqs = (
+            4096 if configured is None else max(1, configured // self.attn_dp_size)
+        )
         req_to_token_rows = (
             self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
         )
@@ -4844,7 +4844,7 @@ def allocate_runner_memory_pool(
     return result
 
 
-def allocate_target_memory_pool(*, tp_worker: BaseTpWorker, draft_worker=None) -> None:
+def allocate_target_memory_pool(*, tp_worker: BaseTpWorker, spec_worker=None) -> None:
     runner = tp_worker.model_runner
     pools_ready = (
         runner.req_to_token_pool is not None
@@ -4855,25 +4855,25 @@ def allocate_target_memory_pool(*, tp_worker: BaseTpWorker, draft_worker=None) -
     )
     if not pools_ready:
         preloaded_weights_bytes = tp_worker.preloaded_weights_bytes
-        if draft_worker is not None:
-            preloaded_weights_bytes += draft_worker.preloaded_weights_bytes
+        if spec_worker is not None:
+            preloaded_weights_bytes += spec_worker.preloaded_weights_bytes
         runner.account_preloaded_weights(preloaded_weights_bytes)
         runner.bind_memory_pool(
             allocate_runner_memory_pool(
                 runner,
                 draft_parallel_layout=(
-                    draft_worker.draft_parallel_layout
-                    if draft_worker is not None
+                    spec_worker.draft_parallel_layout
+                    if spec_worker is not None
                     else None
                 ),
                 draft_runners=(
-                    draft_worker.token_indexed_draft_runners()
-                    if draft_worker is not None
+                    spec_worker.token_indexed_draft_runners()
+                    if spec_worker is not None
                     else ()
                 ),
                 fixed_kv_overhead_bytes_fn=(
-                    draft_worker.fixed_kv_overhead_bytes
-                    if draft_worker is not None
+                    spec_worker.fixed_kv_overhead_bytes
+                    if spec_worker is not None
                     else None
                 ),
             )
