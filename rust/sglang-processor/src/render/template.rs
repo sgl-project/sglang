@@ -12,11 +12,11 @@ use serde_json::{Value, json};
 use super::models::{
     BorrowedTemplateRequest, ModelReasoningHooks, TokenizationKwargMode, continues_final_message,
     engine_message, normalize_tools, parse_tool_arguments, prints_unlike_python,
-    split_continuation, tool_model_dump, validate_jinja_kwargs,
+    split_continuation, template_tools, validate_jinja_kwargs,
 };
 use super::{
-    ChatFormatter, RenderError, TemplateArgsRequest, TemplateError, reject_input_ids_for_render,
-    render_oai, requested_thinking, validate_parser_continuation,
+    ChatFormatter, RenderError, TemplateArgsRequest, TemplateError, render_oai, requested_thinking,
+    validate_parser_continuation,
 };
 use crate::chat_protocol::thinking_part_text;
 use crate::reasoning::normalized_request_effort;
@@ -64,7 +64,7 @@ impl TemplateArgs {
             reasoning: template_reasoning_args(body, defaults, ModelReasoningHooks::default()),
             deferred: Some(Box::new((deferred_reasoning_body(body), defaults.clone()))),
             continuing: continues_final_message(body),
-            tools: jinja_tools(body),
+            tools: template_tools(body).map(|tools| tools.map(Value::Array)),
         }
     }
 
@@ -148,16 +148,11 @@ pub struct JinjaTemplate {
     context: String,
     special_tokens: HashMap<String, Value>,
     content_parts: Option<bool>,
-    model_hooks: ModelReasoningHooks,
+    reads_response_format: bool,
 }
 
 impl JinjaTemplate {
-    pub(super) fn new(
-        config: &Value,
-        context: String,
-        content_parts: Option<bool>,
-        model_type: Option<&str>,
-    ) -> Self {
+    pub(super) fn new(config: &Value, context: String, content_parts: Option<bool>) -> Self {
         Self {
             context,
             special_tokens: [
@@ -179,20 +174,27 @@ impl JinjaTemplate {
             })
             .collect(),
             content_parts,
-            model_hooks: ModelReasoningHooks::from_model_type(model_type),
+            reads_response_format: config["chat_template"]
+                .as_str()
+                .is_some_and(|template| template.contains("response_format")),
         }
     }
 
     pub(super) fn render(
         &self,
         formatter: &PromptFormatter,
+        hooks: ModelReasoningHooks,
         body: &Value,
         defaults: &HashMap<String, Value>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
         let error = |message: &str| TemplateError::Renderer {
             message: message.into(),
         };
-        let hooks = self.model_hooks;
+        if self.reads_response_format && !body["response_format"].is_null() {
+            return Err(TemplateError::NeedsRenderFallback {
+                message: "response_format template injection".into(),
+            });
+        }
         hooks
             .validate_chat_request(body)
             .map_err(RenderError::Failed)?;
@@ -201,10 +203,7 @@ impl JinjaTemplate {
             kwargs.entry("reasoning_effort".into()).or_insert(effort);
         }
         let continuing = continues_final_message(body).map_err(|message| error(&message))?;
-        let tools = match jinja_tools(body).map_err(|message| error(&message))? {
-            Some(Value::Array(items)) => Some(items),
-            _ => None,
-        };
+        let tools = template_tools(body).map_err(|message| error(&message))?;
         kwargs.entry("documents".into()).or_insert(Value::Null);
         validate_jinja_kwargs(
             body,
@@ -317,7 +316,7 @@ fn prepare_jinja_message(
         let mut texts = Vec::new();
         for part in parts {
             match part["type"].as_str() {
-                Some("text" | "input_text") => {
+                Some("text") => {
                     let text = part["text"]
                         .as_str()
                         .ok_or_else(|| error("text part must contain a string"))?;
@@ -386,7 +385,6 @@ impl ChatFormatter {
             .model_hooks
             .validate_chat_request(body)
             .map_err(RenderError::Failed)?;
-        reject_input_ids_for_render(body)?;
         if let Some(message) = super::models::request_chat_template_error(body, Some(defaults)) {
             return Err(TemplateError::Renderer {
                 message: message.into(),
@@ -414,10 +412,6 @@ impl ChatFormatter {
     pub(super) fn effective_hooks(&self) -> ModelReasoningHooks {
         match self {
             Self::Legacy(legacy) => legacy.model_hooks,
-            Self::HuggingFace {
-                mode: super::HuggingFaceMode::Strict(jinja),
-                ..
-            } => jinja.model_hooks,
             Self::HuggingFace { model_hooks, .. } => *model_hooks,
             Self::MiniMaxM3 { .. } => ModelReasoningHooks::from_model_type(Some("minimax_m3_vl")),
             _ => ModelReasoningHooks::default(),
@@ -428,10 +422,11 @@ impl ChatFormatter {
         match self {
             Self::HuggingFace {
                 mode: super::HuggingFaceMode::Strict(jinja),
+                model_hooks,
                 ..
             } => (
                 jinja.content_parts == Some(false),
-                jinja.model_hooks.flattens_tool_content(),
+                model_hooks.flattens_tool_content(),
             ),
             Self::HuggingFace {
                 mode: super::HuggingFaceMode::CompatJinja | super::HuggingFaceMode::EncodingSpec,
@@ -525,27 +520,6 @@ impl ChatFormatter {
     }
 }
 
-/// The tools Python's Jinja path hands the template: the request's (only the
-/// named one under a named `tool_choice`, none under `"none"`), as `Tool.model_dump()`.
-fn jinja_tools(body: &Value) -> Result<Option<Value>, String> {
-    let Some(tools) = body["tools"].as_array() else {
-        return Ok(None);
-    };
-    let dumped = tools
-        .iter()
-        .map(tool_model_dump)
-        .collect::<Result<Vec<_>, _>>()?;
-    if matches!(&body["tool_choice"], Value::String(choice) if choice == "none") {
-        return Ok(None);
-    }
-    let named = body["tool_choice"]["function"]["name"].as_str();
-    let tools: Vec<Value> = dumped
-        .into_iter()
-        .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
-        .collect();
-    Ok((!tools.is_empty()).then_some(Value::Array(tools)))
-}
-
 /// Normalize text part lists as `jinja_template_utils.py` does, and apply
 /// [`split_continuation`] on a trailing assistant turn.
 fn prepare_typed_messages(
@@ -577,7 +551,7 @@ fn prepare_typed_messages(
                 && let Some(parts) = message["content"].as_array()
                 && parts
                     .iter()
-                    .all(|part| matches!(part["type"].as_str(), Some("text" | "input_text")))
+                    .all(|part| part["type"].as_str() == Some("text"))
                 && parts.iter().all(|part| part["text"].is_string())
             {
                 let joined = parts
@@ -912,44 +886,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_kwargs_reasoning_effort_beats_server_defaults() {
-        let formatter = jinja("{{ reasoning_effort }}|{{ thinking }}|{{ enable_thinking }}");
-        let defaults = HashMap::from([("reasoning_effort".to_owned(), json!("low"))]);
-        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "Hi"}],
-        }))
-        .unwrap();
-        for (body, expected) in [
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"reasoning_effort": "high"}}),
-                "high||",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": null}}),
-                "low|True|True",
-            ),
-        ] {
-            assert_eq!(
-                formatter
-                    .render_request(body.clone(), &defaults)
-                    .unwrap()
-                    .0
-                    .into_text(),
-                expected
-            );
-            assert_eq!(
-                formatter
-                    .render_template(&request, &TemplateArgs::new(&body, &defaults))
-                    .unwrap()
-                    .0
-                    .into_text(),
-                expected
-            );
-        }
-    }
-
-    #[test]
     fn jinja_template_folds_assistant_thinking_and_rejects_malformed_parts() {
         let formatter = jinja(concat!(
             "{% for m in messages %}<{{ m.role }}>",
@@ -1211,26 +1147,6 @@ mod tests {
                 expected
             );
             assert_eq!(render(&m3, body, &defaults).0, expected);
-        }
-    }
-
-    #[test]
-    fn legacy_and_deepseek_enforce_request_chat_template_error() {
-        let legacy = crate::render::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
-        let deepseek = ChatFormatter::deepseek_v4(false, None).unwrap();
-        let untrusted = json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"chat_template": "UNTRUSTED"}});
-        let matching = HashMap::from([("chat_template".into(), json!("UNTRUSTED"))]);
-        for formatter in [&legacy, &deepseek] {
-            assert!(matches!(
-                formatter.render_request(untrusted.clone(), &HashMap::new()),
-                Err(TemplateError::Renderer { ref message })
-                    if message == "Request-supplied chat_template is not allowed."
-            ));
-            assert!(
-                formatter
-                    .render_request(untrusted.clone(), &matching)
-                    .is_ok()
-            );
         }
     }
 

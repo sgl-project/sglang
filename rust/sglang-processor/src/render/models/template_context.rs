@@ -156,18 +156,19 @@ pub(super) fn prepare_model_jinja_args(
 
 /// `_process_messages`: the request tools as `Tool.model_dump()` gives them; only
 /// the named tool for a named `tool_choice`, and none for `"none"`.
-pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
-    let choice = &request["tool_choice"];
+/// Validates every tool entry before checking `tool_choice == "none"`.
+pub(in crate::render) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
     let Some(raw_tools) = request["tools"]
         .as_array()
         .filter(|tools| !tools.is_empty())
     else {
         return Ok(None);
     };
+    let mut tools = normalize_tools(raw_tools)?;
+    let choice = &request["tool_choice"];
     if choice == "none" {
         return Ok(None);
     }
-    let mut tools = normalize_tools(raw_tools)?;
     if choice.is_object() {
         tools.retain(|tool| tool["function"]["name"] == choice["function"]["name"]);
     }

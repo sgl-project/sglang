@@ -30,8 +30,8 @@ pub(super) use self::minimax_m3::{
 };
 pub use self::pydantic_dump::continues_final_message;
 pub(super) use self::pydantic_dump::{
-    engine_message, normalize_tools, parse_tool_arguments, split_continuation, tool_model_dump,
-    validate_tools_only, validated_tools,
+    engine_message, normalize_tools, parse_tool_arguments, split_continuation, validate_tools_only,
+    validated_tools,
 };
 pub(super) use self::qwen38::{
     DEVELOPER_ERROR as QWEN38_DEVELOPER_ERROR, is_qwen38, render as render_qwen38,
@@ -40,7 +40,7 @@ pub(super) use self::qwen38::{
 pub(super) use self::step3p5::{is_step3p5, render as render_step3p5};
 pub(super) use self::template_context::{
     BorrowedTemplateRequest, TokenizationKwargMode, preserve_jinja_context, preserve_messages,
-    prints_unlike_python, request_chat_template_error, validate_jinja_kwargs,
+    prints_unlike_python, request_chat_template_error, template_tools, validate_jinja_kwargs,
 };
 
 /// Model-specific effort and request-normalization hooks invoked by generic
@@ -90,7 +90,7 @@ impl ModelReasoningHooks {
 
     pub(super) fn validate_reasoning_inputs(self, body: &serde_json::Value) -> Result<(), String> {
         if self.minimax_m3 {
-            minimax_m3::validate_thinking(body)?;
+            minimax_m3::validate_reasoning_inputs(body)?;
         }
         Ok(())
     }
