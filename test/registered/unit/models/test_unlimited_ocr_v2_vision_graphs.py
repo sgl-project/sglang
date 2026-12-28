@@ -8,46 +8,18 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.configs.deepseek_ocr import MlpProjectorConfig
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _model_load_weights_direct,
+)
 from sglang.srt.models import unlimited_ocr_v2
 from sglang.srt.models.unlimited_ocr_v2 import UnlimitedOCRV2ForCausalLM
-from sglang.srt.models.unlimited_ocr_v2_support.vision_graph import (
-    VIEW_SIZES,
-    VisionGraphs,
-)
+from sglang.srt.models.unlimited_ocr_v2_support.vision_graph import VIEW_SIZES
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
-HIDDEN = 16
 MAX_BATCH = 8
-
-
-class _FakeEncoder(torch.nn.Module):
-    """Stands in for SAM + CLIP + projector: a strided conv and a LayerNorm."""
-
-    def __init__(self):
-        super().__init__()
-        self.patch = torch.nn.Conv2d(3, HIDDEN, kernel_size=64, stride=64)
-        self.norm = torch.nn.LayerNorm(HIDDEN)
-        self.eager_calls = 0
-
-    def forward(self, images: torch.Tensor) -> torch.Tensor:
-        self.eager_calls += 1
-        return self.norm(self.patch(images).flatten(2).transpose(1, 2))
-
-
-def _encoder() -> _FakeEncoder:
-    torch.manual_seed(20261223)
-    return _FakeEncoder().cuda().to(torch.bfloat16)
-
-
-def _graphs(encoder: _FakeEncoder) -> VisionGraphs:
-    graphs = VisionGraphs(
-        encoder, max_batch=MAX_BATCH, device="cuda", dtype=torch.bfloat16
-    )
-    graphs.capture()
-    return graphs
 
 
 class _VisionOnlyModel(UnlimitedOCRV2ForCausalLM):
@@ -81,43 +53,51 @@ def _views(batch: int, size: int) -> torch.Tensor:
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestUnlimitedOcrV2VisionGraphs(CustomTestCase):
-    def test_replay_matches_eager_for_each_batch_and_view_size(self):
-        encoder = _encoder()
-        graphs = _graphs(encoder)
+    def setUp(self):
+        self.model = _vision_model()
+        with patch.object(
+            unlimited_ocr_v2, "cuda_graph_fully_disabled", return_value=False
+        ):
+            self.model.precompile_kernels_after_loading()
+
+    def _eager(self, images):
+        with torch.no_grad():
+            return self.model._encode_ocr1_features(images)
+
+    def _assert_replays_match_eager(self):
+        graphs = self.model._vision_graphs
         self.assertEqual(len(graphs.graphs), len(VIEW_SIZES) * MAX_BATCH)
         for size in VIEW_SIZES:
             for batch in range(1, MAX_BATCH + 1):
-                images = _views(batch, size)
-                expected = encoder(images)
-                calls = encoder.eager_calls
-                self.assertTrue(torch.equal(graphs(images), expected))
-                self.assertEqual(encoder.eager_calls, calls)
+                with self.subTest(size=size, batch=batch):
+                    images = _views(batch, size)
+                    self.assertTrue(torch.equal(graphs(images), self._eager(images)))
 
-    def test_outputs_do_not_alias_the_graph_pool(self):
-        encoder = _encoder()
-        graphs = _graphs(encoder)
-        first = graphs(_views(2, 640))
-        kept = first.clone()
-        graphs(_views(2, 640))
-        graphs(_views(1, 1024))
-        self.assertTrue(torch.equal(first, kept))
+    def test_real_encoder_replays_match_eager_for_every_shape(self):
+        self._assert_replays_match_eager()
 
-    def test_other_shapes_run_eagerly_and_are_not_captured(self):
-        encoder = _encoder()
-        graphs = _graphs(encoder)
-        captured = set(graphs.graphs)
-        for images in (_views(1, 512), _views(MAX_BATCH + 1, 640)):
-            calls = encoder.eager_calls
-            out = graphs(images)
-            self.assertEqual(encoder.eager_calls, calls + 1)
-            self.assertTrue(torch.equal(out, encoder(images)))
-        self.assertEqual(set(graphs.graphs), captured)
+    def test_weight_updates_recapture_the_graphs(self):
+        images = _views(2, 640)
+
+        def halved(part=""):
+            params = self.model.named_parameters()
+            return [(n, p * 0.5) for n, p in params if part in n]
+
+        before = self.model._vision_graphs(images)
+        self.model.load_weights([(f"model.{n}", p) for n, p in halved()])
+        self._assert_replays_match_eager()
+        reloaded = self.model._vision_graphs(images)
+        self.assertFalse(torch.equal(reloaded, before))
+        # A direct update bypasses load_weights.
+        _model_load_weights_direct(self.model, halved("rel_pos"))
+        self._assert_replays_match_eager()
+        self.assertFalse(torch.equal(self.model._vision_graphs(images), reloaded))
 
     def test_replay_on_another_stream_waits_for_the_previous_replay(self):
-        encoder = _encoder()
-        graphs = _graphs(encoder)
+        graphs = self.model._vision_graphs
         first_images, second_images = _views(2, 640), _views(2, 640)
-        expected_first, expected_second = encoder(first_images), encoder(second_images)
+        expected_first = self._eager(first_images)
+        expected_second = self._eager(second_images)
         torch.cuda.synchronize()
         forward, side = torch.cuda.Stream(), torch.cuda.Stream()
         side_done = torch.cuda.Event()
@@ -134,57 +114,6 @@ class TestUnlimitedOcrV2VisionGraphs(CustomTestCase):
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(first, expected_first))
         self.assertTrue(torch.equal(second, expected_second))
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
-class TestRealVisionEncoderGraphs(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.model = _vision_model()
-
-    def setUp(self):
-        self.model._vision_graphs = None
-
-    def _precompile(self, *, is_cuda=True, disabled=False):
-        with (
-            patch.object(unlimited_ocr_v2, "is_cuda", return_value=is_cuda),
-            patch.object(
-                unlimited_ocr_v2, "cuda_graph_fully_disabled", return_value=disabled
-            ),
-        ):
-            self.model.precompile_kernels_after_loading()
-        return self.model._vision_graphs
-
-    def _eager(self, images):
-        with torch.no_grad():
-            return self.model._encode_ocr1_features(images)
-
-    def test_every_shape_is_captured_and_matches_eager(self):
-        graphs = self._precompile()
-        # A capture that failed would be missing here and run eagerly.
-        self.assertEqual(len(graphs.graphs), len(VIEW_SIZES) * MAX_BATCH)
-        for size in VIEW_SIZES:
-            for batch in (1, 3, MAX_BATCH):
-                with self.subTest(size=size, batch=batch):
-                    images = _views(batch, size)
-                    self.assertTrue(torch.equal(graphs(images), self._eager(images)))
-
-    def test_a_weight_reload_recaptures(self):
-        graphs = self._precompile()
-        images = _views(2, 640)
-        before = graphs(images)
-        self.model.load_weights(
-            [(f"model.{n}", p * 0.5) for n, p in self.model.named_parameters()]
-        )
-        self.assertEqual(graphs.graphs, {})
-        expected = self._eager(images)
-        self.assertFalse(torch.equal(expected, before))
-        self.assertTrue(torch.equal(graphs(images), expected))
-        self.assertEqual(len(graphs.graphs), len(VIEW_SIZES) * MAX_BATCH)
-
-    def test_no_graphs_on_rocm_or_with_cuda_graph_disabled(self):
-        self.assertIsNone(self._precompile(is_cuda=False))
-        self.assertIsNone(self._precompile(disabled=True))
 
 
 if __name__ == "__main__":

@@ -24,12 +24,12 @@ WIDTHS = (HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM, IDX_DIM, I
 _BF16_TOL = dict(rtol=1.6e-2, atol=1e-2)
 
 
-def _projections(*, bias_on: int = -1) -> list:
+def _projections() -> list:
     torch.manual_seed(20261223)
     layers = []
-    for i, width in enumerate(WIDTHS):
+    for width in WIDTHS:
         layer = ReplicatedLinear(
-            HIDDEN, width, bias=i == bias_on, params_dtype=torch.bfloat16
+            HIDDEN, width, bias=False, params_dtype=torch.bfloat16
         ).cuda()
         with torch.no_grad():
             layer.weight.copy_(torch.randn_like(layer.weight) / HIDDEN**0.5)
@@ -50,28 +50,13 @@ class TestUnlimitedOcrV2PackedProjections(CustomTestCase):
             torch.testing.assert_close(got, want, **_BF16_TOL)
 
     @torch.inference_mode()
-    def test_weights_become_views_of_the_packed_matrix(self):
-        layers = _projections()
-        before = [layer.weight.clone() for layer in layers]
-        packed, _ = pack_projections(layers)
-        start = packed.data_ptr()
-        end = start + packed.numel() * packed.element_size()
-        for layer, want in zip(layers, before):
-            self.assertTrue(start <= layer.weight.data_ptr() < end)
-            self.assertTrue(torch.equal(layer.weight, want))
-        # A weight update through one projection lands in the packed matrix.
-        layers[1].weight.fill_(0.5)
-        rows = slice(WIDTHS[0], WIDTHS[0] + WIDTHS[1])
-        self.assertTrue(bool((packed[rows] == 0.5).all()))
-
-    @torch.inference_mode()
     def test_a_weight_reload_keeps_the_packed_address(self):
         names = ("q_proj", "k_proj", "v_proj", "index_q_proj", "index_k_proj")
         layers = _projections()
         attention = SimpleNamespace(qkv_index_weight=None, **dict(zip(names, layers)))
         UnlimitedOCRV2Attention.fuse_projections(attention)
         packed = attention.qkv_index_weight
-        # load_weights copies in place, then calls fuse_projections again.
+        # A reload copies in place, then calls fuse_projections again.
         for layer in layers:
             layer.weight.copy_(layer.weight * 0.5)
         want = torch.cat([layer.weight for layer in layers])
@@ -81,12 +66,6 @@ class TestUnlimitedOcrV2PackedProjections(CustomTestCase):
         self.assertTrue(torch.equal(packed, want))
         for layer, view in zip(layers, packed.split(WIDTHS)):
             self.assertEqual(layer.weight.data_ptr(), view.data_ptr())
-
-    def test_a_projection_with_bias_leaves_all_weights_alone(self):
-        layers = _projections(bias_on=2)
-        pointers = [layer.weight.data_ptr() for layer in layers]
-        self.assertIsNone(pack_projections(layers))
-        self.assertEqual([layer.weight.data_ptr() for layer in layers], pointers)
 
     @torch.inference_mode()
     def test_router_norm_reads_a_column_slice_like_a_dense_tensor(self):

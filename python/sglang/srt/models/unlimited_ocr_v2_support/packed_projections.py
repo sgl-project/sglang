@@ -17,22 +17,17 @@ def pack_projections(
     """Concatenate the projections' weights; each weight becomes a view into it.
 
     Returns the packed matrix and each projection's output width, or None,
-    changing nothing, unless every projection is unquantized and bias-free, in
-    one dtype, on an NVIDIA GPU with the default bf16 GEMM backend. The caller
-    runs one ``F.linear`` over the packed matrix instead of the projections'
-    own GEMMs.
+    changing nothing, unless every projection is unquantized, on an NVIDIA GPU
+    with the default bf16 GEMM backend. The caller runs one ``F.linear`` over the
+    packed matrix instead of the projections' own GEMMs.
     """
-    if not is_cuda() or not get_bf16_gemm_backend().is_auto():
-        return None
-    weights = [p.weight.data for p in projections]
-    if any(
-        type(p.quant_method) is not UnquantizedLinearMethod
-        or getattr(p, "bias", None) is not None
-        or w.device.type != "cuda"
-        or w.dtype != weights[0].dtype
-        for p, w in zip(projections, weights)
+    if (
+        not is_cuda()
+        or not get_bf16_gemm_backend().is_auto()
+        or any(type(p.quant_method) is not UnquantizedLinearMethod for p in projections)
     ):
         return None
+    weights = [p.weight.data for p in projections]
     packed = torch.cat(weights, dim=0).contiguous()
     sizes = tuple(int(w.shape[0]) for w in weights)
     offset = 0

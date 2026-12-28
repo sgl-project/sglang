@@ -571,7 +571,7 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         clear_sam_rel_pos_cache()
         if self._vision_graphs is not None:
             # They read the tables dropped above.
-            self._vision_graphs.reset()
+            self._vision_graphs.graphs = {}
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
         shadowed = 0
@@ -597,12 +597,22 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             shadowed,
         )
         self.post_load_weights()
+        if self._vision_graphs is not None:
+            self._vision_graphs.capture()
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        # A direct update writes the parameters without load_weights.
+        clear_sam_rel_pos_cache()
+        if self._vision_graphs is not None:
+            self._vision_graphs.capture()
+
+    def post_load_weights(self):
+        """Pack the attention projections on GPU, the MoE experts on CPU-AMX."""
+        # Loaders that skip load_weights (dummy) call this too, so the projections
+        # are packed before any decode graph captures their addresses.
         for module in self.modules():
             if isinstance(module, UnlimitedOCRV2Attention):
                 module.fuse_projections()
-
-    def post_load_weights(self):
-        """CPU-AMX repacking for the MoE experts; no-op on GPU."""
         from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
         if not (is_cpu() and cpu_has_amx_support()):
