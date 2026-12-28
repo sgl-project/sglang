@@ -81,7 +81,16 @@ static allreduce_workspace* map_workspace(const char* name, bool create) {
   if (fd == -1 && !create && errno == ENOENT) {
     return nullptr;
   }
-  TORCH_CHECK(fd != -1, "shm_open failed for ", name, ": ", std::strerror(errno));
+  if (fd == -1) {
+    const int error = errno;
+    TORCH_CHECK(
+        false,
+        "shm_open failed for /dev/shm/",
+        name,
+        ": ",
+        std::strerror(error),
+        create && error == EEXIST ? ". Remove this file only after confirming no active job uses it." : "");
+  }
   auto close_fd = c10::make_scope_exit([fd] { close(fd); });
 
   auto unlink_on_error = c10::make_scope_exit([=] {
@@ -124,9 +133,24 @@ static std::chrono::steady_clock::time_point shm_init_deadline() {
          std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
 }
 
-static void wait_for_peer(std::chrono::steady_clock::time_point deadline, int peer, const char* group) {
+static void wait_for_peer(
+    std::chrono::steady_clock::time_point deadline,
+    int peer,
+    const char* group,
+    allreduce_workspace* leader,
+    int size) {
+  const bool expired = std::chrono::steady_clock::now() >= deadline;
+  if (leader != nullptr) {
+    auto* count = &leader->ready_count;
+    int ready = __atomic_load_n(count, __ATOMIC_ACQUIRE);
+    TORCH_CHECK(ready >= 0, "Peer aborted initialization of SHM group ", group);
+    // A peer can announce readiness while this rank is still opening workspaces.
+    while (expired && ready >= 0 && ready < size) {
+      if (__atomic_compare_exchange_n(count, &ready, -1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+  }
   TORCH_CHECK(
-      std::chrono::steady_clock::now() < deadline,
+      !expired,
       "Timed out waiting for rank ",
       peer,
       " of SHM group ",
@@ -319,7 +343,7 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
       while (true) {
         ctx->workspace[i].reset(map_workspace(shm_name, /*create=*/false));
         if (ctx->workspace[i] != nullptr) break;
-        wait_for_peer(deadline, i, shm_name_prefix);
+        wait_for_peer(deadline, i, shm_name_prefix, ctx->workspace[0].get(), size);
       }
     }
 
