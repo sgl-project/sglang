@@ -29,7 +29,6 @@ from typing_extensions import override
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter import (
-    draft_commit_writer,
     store_flashmla_kv,
     swa_store_norm_rope,
     swa_store_quantized,
@@ -1084,9 +1083,10 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
         Every head_dim value is quantized (no bf16 RoPE tail, unlike the V4
         ``_write_arch35_packed_kv``), so RoPE must already be applied by the
-        caller. Both A5 sides share the vendored fused writer: window/``ori_kv``
-        is the 528-byte MXFP8+UE8M0 cast+store path (``swa_store_quantized``),
-        compressed/``cmp_kv`` is the vendored FlashMLA store kernel (288 B).
+        caller. Both A5 sides share the public ``sgl_kernel_npu.operators.mem_cache``
+        writers: window/``ori_kv`` is the 528-byte MXFP8+UE8M0 cast+store path
+        (``swa_store_quantized``), compressed/``cmp_kv`` is the 288-byte
+        FP4+E4M3 store kernel (``store_flashmla_kv``).
         """
         cache_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         if cache.shape[-1] != cache_dim:
@@ -1183,7 +1183,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
     ) -> None:
-        """Norm + RoPE + 528-byte store in one vendored fused kernel."""
+        """Norm + RoPE + 528-byte store through the public fused kernel."""
         rows = int(kv.shape[0])
         if rows == 0:
             return
@@ -1310,7 +1310,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             return False
         if packed_rope_tables is not None and len(packed_rope_tables) != len(kvs):
             return False
-        position_dtype = "int32" if positions.dtype == torch.int32 else "int64"
         slots = swa_loc.to(torch.int32).contiguous()
         # Mirror the per-layer writer: dead rows park on the ring sink and
         # zero their KV so the sink holds the same cleared row on every commit.
@@ -1328,20 +1327,14 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             if table is None:
                 table = Dsv4NpuRoPE.for_freqs(freqs_cis).ensure_half_split()
             cache = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
-            writer = draft_commit_writer(
-                eps, table.shape[1], cache.shape[1], position_dtype
-            )
-            writer(
+            swa_store_norm_rope(
                 torch.where(dead[:, None], kv.new_zeros(()), kv),
                 weight,
+                eps,
                 positions,
                 table,
-                None,
-                None,
-                None,
-                None,
-                cache.view(torch.uint8)[:, :, 0, :],
                 slots,
+                cache,
             )
         return True
 
@@ -1349,9 +1342,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         """(kv_cache view, block_size) for the fused compress tail.
 
         The arch35 ``V41_CMP_FP4`` compressed pool only: the tail fuses its
-        quantize+store with the norm and RoPE in one vendored kernel, so it
-        takes the raw ``(pages, block, 288)`` uint8 view and the physical page
-        size instead of going through ``set_compress_buffer``. Every other
+        quantize+store with the norm and RoPE in one public fused kernel, so it
+        takes the raw ``(pages, block, 1, 288)`` uint8 view and the physical
+        page size instead of going through ``set_compress_buffer``. Every other
         layout (A3 bf16, missing pool) declines with None.
         """
         item = self.layer_mapping[layer_id]
@@ -1363,7 +1356,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         ):
             return None
         buf = pool.kv_buffer[item.compress_layer_id]
-        return buf[:, :, 0, :], buf.shape[1]
+        return buf.view(torch.uint8), buf.shape[1]
 
     def set_compress_buffer(
         self,

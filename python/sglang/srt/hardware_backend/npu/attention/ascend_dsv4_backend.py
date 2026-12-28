@@ -1536,13 +1536,13 @@ class LowRatioCompressAscendBackendMixin:
         return latent
 
     def _dsv41_fused_compress_tail(self, layer, kv, forward_batch, ratio):
-        """Norm + RoPE + FP4 c-pool store in one vendored fused kernel.
+        """Norm + RoPE + FP4 c-pool store in one fused TileLang kernel.
 
         Replaces the decode/verify tail trio (RMSNorm, compressed-index RoPE
-        and the separate c-pool store) with
-        ``fused_norm_rope_cast_store_kvcache_tl``. Returns the pre-RoPE latent
-        like the tail it replaces, or None on any gate miss so the unfused
-        tail keeps running.
+        and the separate c-pool store) with the public
+        ``fused_norm_rope_cast_store_kvcache`` operator. Returns the pre-RoPE
+        latent like the tail it replaces, or None on any gate miss so the
+        unfused tail keeps running.
         """
         if self._dsv41_fused_tail_broken or not is_npu_arch35():
             return None
@@ -1568,20 +1568,21 @@ class LowRatioCompressAscendBackendMixin:
         if store_args is None:
             return None
         try:
+            from sgl_kernel_npu.operators.utils.tilelang_utils import (
+                tilelang_arch35_api_ready,
+            )
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter import (
                 fused_compress_tail,
             )
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-
-            # The vendored kernel module is what actually pulls tilelang; import
-            # it here so the latch below covers the real failure point instead
-            # of deferring it inside fused_compress_tail's lazy factory.
-            from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.asc.fused_transform import (  # noqa: F401
-                fused_norm_rope_cast_store_kvcache_tl,
-            )
         except Exception:
-            # tilelang / tile_kernels unavailable on this build: permanent
+            # tilelang / sgl_kernel_npu unavailable on this build: permanent
             # fallback to the unfused tail.
+            self._dsv41_fused_tail_broken = True
+            return None
+        if not tilelang_arch35_api_ready():
+            # The public fused op would fall back to its torch_native reference,
+            # which is slower than the unfused tail; keep the old fallback.
             self._dsv41_fused_tail_broken = True
             return None
         fm = self.forward_metadata
@@ -1665,7 +1666,7 @@ class LowRatioCompressAscendBackendMixin:
     ) -> None:
         """Rewrite QLI's compressed logical indices into physical pool slots.
 
-        The vendored convert kernel maps each logical compressed token through
+        The public convert kernel maps each logical compressed token through
         the ratio page table (one ``page_size // ratio``-row page per full
         page), turning the trailing -1 pad into -1 physical holes. Rows keep
         request-major order: decode maps the ``[bs, 1, k]`` view straight onto
@@ -1674,10 +1675,6 @@ class LowRatioCompressAscendBackendMixin:
         prefix comes from ``dsv41_cmp_topk_length_c{ratio}``, refreshed by the
         metadata pass before the layers run.
         """
-        from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.flash_mla_utils import (
-            convert_kv_index,
-        )
-
         fm = self.forward_metadata
         lengths = getattr(fm, f"dsv41_cmp_topk_length_c{ratio}", None)
         page_table = getattr(fm, f"c{ratio}_page_table", None)
@@ -1699,23 +1696,27 @@ class LowRatioCompressAscendBackendMixin:
         elif m > t:
             lengths = lengths[:t]
         lengths = lengths.reshape(t, 1).to(torch.int32).contiguous()
-        width = topk.shape[-1]
+        page_table = page_table.to(torch.int32).contiguous()
+        work = topk
+        if work.dtype != torch.int32 or not work.is_contiguous():
+            work = work.to(torch.int32).contiguous()
+        width = work.shape[-1]
         if t == bs:
-            idx = topk.view(bs, 1, width)
+            idx = work.view(bs, 1, width)
             tables = page_table
         elif (
             t % bs == 0
             and forward_batch.forward_mode.is_target_verify()
             and self._dspark_ragged_verify_layout(forward_batch) is None
         ):
-            idx = topk.view(bs, t // bs, width)
+            idx = work.view(bs, t // bs, width)
             tables = page_table
             lengths = lengths.view(bs, t // bs)
         else:
             cu_q = fm.actual_seq_lengths_q_pa
             req_rows = torch.bucketize(
-                torch.arange(t, device=topk.device),
-                cu_q[1:].to(device=topk.device, dtype=torch.int64),
+                torch.arange(t, device=work.device),
+                cu_q[1:].to(device=work.device, dtype=torch.int64),
                 right=True,
             )
             # Capped verify padding can leave rows past cu_q[-1]; their
@@ -1723,8 +1724,12 @@ class LowRatioCompressAscendBackendMixin:
             tables = page_table.index_select(
                 0, req_rows.clamp_max(page_table.shape[0] - 1)
             ).contiguous()
-            idx = topk.view(t, 1, width)
-        convert_kv_index(idx, int(self.page_size) // ratio, lengths, tables)
+            idx = work.view(t, 1, width)
+        npu_attention_ops.convert_kv_index(
+            idx, int(self.page_size) // ratio, lengths, tables
+        )
+        if work is not topk:
+            topk.copy_(work)
 
     def _dsv41_index_k_store(self, layer, latent) -> None:
         """Project, norm, RoPE and quantize the index K into the split index
@@ -2836,9 +2841,6 @@ class LowRatioCompressAscendBackendMixin:
             dsv41_flashmla_sparse_prefill,
             segments_from_sorted,
         )
-        from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.load_paged_kv_cache import (
-            load_paged_kv_cache,
-        )
 
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
@@ -2888,7 +2890,7 @@ class LowRatioCompressAscendBackendMixin:
                     segments = segments_from_sorted(
                         unique, int(cmp_cache.shape[1])
                     )
-                    load_paged_kv_cache(
+                    npu_cache_ops.load_paged_kv_cache(
                         cmp_cache,
                         segments,
                         cmp_size,
@@ -2922,7 +2924,7 @@ class LowRatioCompressAscendBackendMixin:
             ),
             dim=1,
         ).to(torch.int32).contiguous()
-        load_paged_kv_cache(
+        npu_cache_ops.load_paged_kv_cache(
             win_cache, win_segments, win_size, out=kv[:win_size].view(win_size, -1)
         )
         if cmp_size:

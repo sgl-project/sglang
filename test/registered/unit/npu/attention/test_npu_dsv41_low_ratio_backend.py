@@ -2209,13 +2209,11 @@ class TestCompressedRowIdentity(CustomTestCase):
             seen["block_size"] = block_size
             seen["tables"] = tables.clone()
 
-        module_name = (
-            "sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops."
-            "flash_mla_utils"
-        )
-        stub = ModuleType(module_name)
-        stub.convert_kv_index = fake_convert_kv_index
-        with patch.dict(sys.modules, {module_name: stub}):
+        with patch.object(
+            dsv4_backend.npu_attention_ops,
+            "convert_kv_index",
+            fake_convert_kv_index,
+        ):
             backend._dsv41_physicalize_cmp_indices(topk, 2, batch)
         self.assertEqual(seen["shape"], (8, 1, 4))
         self.assertEqual(seen["block_size"], 2)

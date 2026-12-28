@@ -11,12 +11,12 @@ The A5 attention body calls FlashMLA's quantized sparse kernels directly:
 
 The scheduler metadata follows DeepInfer's production contract: a default
 ``FlashMLASchedMeta`` (both fields None) per config key, so FlashMLA plans
-its own tile schedule. ``flash_mla`` / ``tilelang`` / ``tile_kernels`` are
-hard dependencies of this module; imports stay lazy so other paths never
-pay for them.
+its own tile schedule. ``flash_mla`` is a hard dependency of the decode and
+prefill helpers; the fused KV writers call the public
+``sgl_kernel_npu.operators.mem_cache`` operators. Imports stay lazy so other
+paths never pay for them.
 """
 
-from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -229,65 +229,90 @@ def dedup_slots(
 # the window (SWA) pool and 288-byte FP4+E4M3 rows for the compressed pool.
 # The FlashMLA attention kernels consume those bytes directly. All fused
 # write helpers live in this boundary module so the memory pool only deals
-# with pool state and slot resolution.
+# with pool state and slot resolution; the actual kernels are the public
+# ``sgl_kernel_npu.operators.mem_cache`` operators.
 # ---------------------------------------------------------------------------
+
+def _cache_u8_4d(cache: torch.Tensor) -> torch.Tensor:
+    """4-D uint8 ``(pages, block, 1, row_bytes)`` view over a pool/window buffer.
+
+    Accepts the paged pool view ``(pages, block, 1, row_bytes)`` (typed or
+    uint8), its ``(pages, block, row_bytes)`` slice, or a flat
+    ``(rows, row_bytes)`` window-buffer view. A flat view is exposed as one
+    virtual block with ``block_size == rows``; its unused block stride is
+    rounded up to 32 bytes so the fused TileLang writer's stride checks pass
+    for any row count.
+    """
+    cache_u8 = cache.view(torch.uint8)
+    if cache_u8.ndim == 4:
+        if cache_u8.shape[2] != 1:
+            cache_u8 = cache_u8[:, :, :1, :]
+        pages, block, _, row_bytes = cache_u8.shape
+        if cache_u8.stride(3) != 1 or cache_u8.stride(1) != row_bytes:
+            raise ValueError(
+                "KV cache token rows must be contiguous, got "
+                f"shape={tuple(cache_u8.shape)}, strides={tuple(cache_u8.stride())}"
+            )
+        block_stride = cache_u8.stride(0)
+        if pages == 1 and block_stride % 32 != 0:
+            block_stride = (block_stride + 31) // 32 * 32
+        if block_stride != cache_u8.stride(0):
+            return cache_u8.as_strided(
+                (pages, block, 1, row_bytes),
+                (block_stride, row_bytes, row_bytes, 1),
+            )
+        return cache_u8
+    if cache_u8.ndim == 3:
+        pages, block, row_bytes = cache_u8.shape
+        if cache_u8.stride(2) != 1 or cache_u8.stride(1) != row_bytes:
+            raise ValueError(
+                "KV cache token rows must be contiguous, got "
+                f"shape={tuple(cache_u8.shape)}, strides={tuple(cache_u8.stride())}"
+            )
+        block_stride = cache_u8.stride(0)
+        if pages == 1 and block_stride % 32 != 0:
+            block_stride = (block_stride + 31) // 32 * 32
+        return cache_u8.as_strided(
+            (pages, block, 1, row_bytes),
+            (block_stride, row_bytes, row_bytes, 1),
+        )
+    if cache_u8.ndim == 2:
+        rows, row_bytes = cache_u8.shape
+        if cache_u8.stride(1) != 1 or cache_u8.stride(0) != row_bytes:
+            raise ValueError(
+                "flat KV cache rows must be contiguous, got "
+                f"shape={tuple(cache_u8.shape)}, strides={tuple(cache_u8.stride())}"
+            )
+        block_stride = (rows * row_bytes + 31) // 32 * 32
+        return cache_u8.as_strided(
+            (1, rows, 1, row_bytes),
+            (block_stride, row_bytes, row_bytes, 1),
+        )
+    raise ValueError(
+        "KV cache must be 2-D, 3-D, or 4-D, got "
+        f"shape={tuple(cache_u8.shape)}"
+    )
+
+
+def _slots_i32(slots: torch.Tensor) -> torch.Tensor:
+    return slots.reshape(-1).to(torch.int32).contiguous()
+
 
 def store_flashmla_kv(
     values: torch.Tensor, cache: torch.Tensor, slots: torch.Tensor
 ) -> None:
     """Quantize bf16 rows [n, 512] into the 288-byte FP4+E4M3 pool rows.
 
-    ``cache`` is the PA_ND pool buffer ``(pages, page_size, 1, 288)`` uint8;
-    ``slots`` are flat token positions with -1 skipped. A 2D workspace is
-    viewed as one virtual block so flattened slot addressing keeps working.
+    ``cache`` is the PA_ND pool buffer ``(pages, page_size, 1, 288)`` (typed or
+    uint8) or a flat ``(rows, 288)`` window buffer; ``slots`` are flat token
+    positions with -1 skipped.
     """
-    from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.store_kv_cache import (
-        store_kv_cache,
-    )
+    from sgl_kernel_npu.operators.mem_cache import store_kv_cache
 
-    if cache.ndim == 2:
-        cache = cache.view(1, cache.shape[0], 1, cache.shape[-1])
-    store_kv_cache(values, cache, slots.to(torch.int32).contiguous())
-
-
-@lru_cache(maxsize=None)
-def _compress_tail_transform(
-    head_dim: int,
-    rotary_dim: int,
-    eps: float,
-    block_size: int,
-    positions_dtype: str,
-):
-    from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.asc.fused_transform import (
-        fused_norm_rope_cast_store_kvcache_tl,
-    )
-    from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.cache_common import (
-        V41_FP4_FORMAT,
-    )
-
-    # The compressed pool's 288-byte FP4 row: e2m1 payload, one e4m3 scale per
-    # group of 16.
-    return fused_norm_rope_cast_store_kvcache_tl(
-        1,
-        head_dim,
-        do_norm=True,
-        norm_eps=eps,
-        do_rope=True,
-        rotary_dim=rotary_dim,
-        rope_offset=head_dim - rotary_dim,
-        positions_dtype=positions_dtype,
-        is_neox=False,
-        conjugate=False,
-        cast_fmt="e2m1",
-        num_per_channels=16,
-        round_sf=False,
-        sf_format="e4m3",
-        return_bf16=True,
-        bf16_stage="norm",
-        return_quant=False,
-        cache_layout=V41_FP4_FORMAT,
-        block_size=block_size,
-        round_rope_coefficients=True,
+    store_kv_cache(
+        values.to(torch.bfloat16).contiguous(),
+        _cache_u8_4d(cache),
+        _slots_i32(slots),
     )
 
 
@@ -300,114 +325,52 @@ def fused_compress_tail(
     slots: torch.Tensor,
     cache: torch.Tensor,
 ) -> torch.Tensor:
-    """Norm + RoPE + FP4 quantize + c-pool store in one vendored kernel.
+    """Norm + RoPE + FP4 quantize + c-pool store through the public fused op.
 
-    ``cache`` is the compressed pool's ``(pages, block, 288)`` uint8 view with
-    ``block`` = the pool's physical page rows; ``slots`` are int32 flat token
-    positions with -1 skipped, matching ``store_flashmla_kv``. ``cossin`` is
-    the rope helper's ``[max_pos, rope_dim]`` fp32 half-split table. Returns
-    the post-norm pre-RoPE bf16 latent for the index step.
+    ``cache`` is the compressed pool's paged buffer or flat window buffer;
+    ``slots`` are int32 flat token positions with -1 skipped, matching
+    ``store_flashmla_kv``. ``cossin`` is the rope helper's
+    ``[max_pos, rope_dim]`` fp32 half-split table. Returns the post-norm
+    pre-RoPE bf16 latent for the index step.
     """
-    transform = _compress_tail_transform(
-        values.shape[-1],
-        cossin.shape[1],
-        eps,
-        cache.shape[1],
-        "int32" if positions.dtype == torch.int32 else "int64",
+    from sgl_kernel_npu.operators.mem_cache import (
+        CastArgs,
+        KVCacheOutArgs,
+        NormArgs,
+        RopeArgs,
+        fused_norm_rope_cast_store_kvcache,
     )
+
+    values = values.to(torch.bfloat16).contiguous()
     latent = torch.empty_like(values)
-    transform(
-        x=values,
-        weight=weight,
-        positions=positions,
-        cossin=cossin,
-        sin=None,
-        out_bf16=latent,
-        out_quant=None,
-        out_sf=None,
-        kv_cache=cache,
-        slot_mapping=slots.to(torch.int32).contiguous(),
+    head_dim = int(values.shape[-1])
+    rotary_dim = int(cossin.shape[1])
+    fused_norm_rope_cast_store_kvcache(
+        values,
+        NormArgs(weight=weight, eps=float(eps)),
+        RopeArgs(
+            positions=positions,
+            cos_sin_cache=cossin,
+            rotary_dim=rotary_dim,
+            is_neox=False,
+            offset=head_dim - rotary_dim,
+            conjugate=False,
+            round_coefficients=True,
+        ),
+        CastArgs(
+            fmt="e2m1",
+            num_per_channels=16,
+            round_sf=False,
+            sf_format="e4m3",
+        ),
+        KVCacheOutArgs(
+            kv_cache=_cache_u8_4d(cache),
+            slot_mapping=_slots_i32(slots),
+            out=latent,
+            out_stage="norm",
+        ),
     )
     return latent
-
-
-@lru_cache(maxsize=None)
-def _v41_swa_store_transform(
-    head_dim: int,
-    rotary_dim: int,
-    eps: float,
-    block_size: int,
-    positions_dtype: str,
-    do_norm: bool,
-    do_rope: bool,
-):
-    """Fused 528-byte window-row writer (MXFP8 + UE8M0, interleaved row).
-
-    ``do_norm`` / ``do_rope`` select whether RMSNorm and RoPE run inside the
-    kernel (raw kv + weight + positions + cossin) or whether the input is
-    already normalized and roped bf16 (cast + store only).
-    """
-    from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.asc.fused_transform import (
-        fused_norm_rope_cast_store_kvcache_tl,
-    )
-    from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.cache_common import (
-        V41_FORMAT,
-    )
-
-    return fused_norm_rope_cast_store_kvcache_tl(
-        1,
-        head_dim,
-        do_norm=do_norm,
-        norm_eps=eps,
-        do_rope=do_rope,
-        rotary_dim=rotary_dim,
-        rope_offset=head_dim - rotary_dim,
-        positions_dtype=positions_dtype,
-        is_neox=False,
-        conjugate=False,
-        cast_fmt=V41_FORMAT.quantized_dtype,
-        num_per_channels=V41_FORMAT.elements_per_sf,
-        round_sf=True,
-        sf_format=V41_FORMAT.sf_format,
-        return_bf16=False,
-        bf16_stage="transform",
-        return_quant=False,
-        cache_layout=V41_FORMAT,
-        block_size=block_size,
-        # The legacy NPU RoPE rounds its FP32 coefficients to BF16 first.
-        round_rope_coefficients=True,
-        native_mx_ceil=True,
-    )
-
-
-@lru_cache(maxsize=None)
-def draft_commit_writer(
-    eps: float, rope_dim: int, block_size: int, positions_dtype: str
-):
-    """Fused norm + RoPE + 528-byte cast + store writer for draft commit."""
-    return _v41_swa_store_transform(
-        512, rope_dim, eps, block_size, positions_dtype, True, True
-    )
-
-
-def _dummy_positions(rows: int, device: torch.device) -> torch.Tensor:
-    # Only used when do_rope=False; the kernel never reads positions then.
-    return torch.zeros(rows, dtype=torch.int32, device=device)
-
-
-def _cache_u8_view(cache: torch.Tensor) -> torch.Tensor:
-    """3-D uint8 ``(pages, block, row_bytes)`` view over a pool/window buffer.
-
-    Accepts the paged pool view ``(pages, block, 1, row_bytes)``, its
-    ``(pages, block, row_bytes)`` slice, or a flat ``(rows, row_bytes)``
-    window-buffer view (treated as one row per block).
-    """
-    if cache.ndim == 4:
-        return cache.view(torch.uint8)[:, :, 0, :]
-    cache_u8 = cache.view(torch.uint8)
-    if cache_u8.ndim == 2:
-        return cache_u8.view(cache_u8.shape[0], 1, cache_u8.shape[1])
-    return cache_u8
 
 
 def swa_store_norm_rope(
@@ -421,33 +384,47 @@ def swa_store_norm_rope(
 ) -> None:
     """Norm + RoPE + 528-byte store for one SWA row per slot.
 
-    ``cache`` is the pool's paged 528-byte view or a flat window-buffer view;
+    ``cache`` is the pool's paged 528-byte buffer or a flat window-buffer view;
     ``slots`` are flat token slots with -1 skipped.
     """
     rows = int(kv.shape[0])
     if rows == 0:
         return
-    cache_u8 = _cache_u8_view(cache)
-    writer = _v41_swa_store_transform(
-        int(kv.shape[-1]),
-        cossin.shape[1],
-        float(eps),
-        int(cache_u8.shape[1]),
-        "int32" if positions.dtype == torch.int32 else "int64",
-        True,
-        True,
+    from sgl_kernel_npu.operators.mem_cache import (
+        CastArgs,
+        KVCacheOutArgs,
+        NormArgs,
+        RopeArgs,
+        fused_norm_rope_cast_store_kvcache,
     )
-    writer(
+
+    kv = kv.to(torch.bfloat16).contiguous()
+    head_dim = int(kv.shape[-1])
+    rotary_dim = int(cossin.shape[1])
+    fused_norm_rope_cast_store_kvcache(
         kv,
-        weight,
-        positions,
-        cossin,
-        None,
-        None,
-        None,
-        None,
-        cache_u8,
-        slots.to(torch.int32).contiguous(),
+        NormArgs(weight=weight, eps=float(eps)),
+        RopeArgs(
+            positions=positions,
+            cos_sin_cache=cossin,
+            rotary_dim=rotary_dim,
+            is_neox=False,
+            offset=head_dim - rotary_dim,
+            conjugate=False,
+            round_coefficients=True,
+        ),
+        CastArgs(
+            fmt="e4m3",
+            num_per_channels=32,
+            round_sf=True,
+            sf_format="ue8m0",
+            native_mx_ceil=True,
+        ),
+        KVCacheOutArgs(
+            kv_cache=_cache_u8_4d(cache),
+            slot_mapping=_slots_i32(slots),
+            out_stage="transform",
+        ),
     )
 
 
@@ -460,25 +437,25 @@ def swa_store_quantized(
     rows = int(kv.shape[0])
     if rows == 0:
         return
-    cache_u8 = _cache_u8_view(cache)
-    writer = _v41_swa_store_transform(
-        int(kv.shape[-1]),
-        64,
-        1.0,
-        int(cache_u8.shape[1]),
-        "int32",
-        False,
-        False,
+    from sgl_kernel_npu.operators.mem_cache import (
+        CastArgs,
+        KVCacheOutArgs,
+        fused_norm_rope_cast_store_kvcache,
     )
-    writer(
-        kv.to(torch.bfloat16).contiguous(),
-        None,
-        _dummy_positions(rows, kv.device),
-        None,
-        None,
-        None,
-        None,
-        None,
-        cache_u8,
-        slots.to(torch.int32).contiguous(),
+
+    kv = kv.to(torch.bfloat16).contiguous()
+    fused_norm_rope_cast_store_kvcache(
+        kv,
+        cast_args=CastArgs(
+            fmt="e4m3",
+            num_per_channels=32,
+            round_sf=True,
+            sf_format="ue8m0",
+            native_mx_ceil=True,
+        ),
+        out_args=KVCacheOutArgs(
+            kv_cache=_cache_u8_4d(cache),
+            slot_mapping=_slots_i32(slots),
+            out_stage="transform",
+        ),
     )
