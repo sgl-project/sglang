@@ -169,19 +169,6 @@ fn valid_documents(documents: &Value) -> bool {
     }
 }
 
-/// Whether `value` holds a negative zero: serde_json reads JSON `-0` as `-0.0`,
-/// where the engine's orjson reads the integer `0`.
-pub(super) fn has_negative_zero(value: &Value) -> bool {
-    match value {
-        Value::Number(number) => number
-            .as_f64()
-            .is_some_and(|f| f == 0.0 && f.is_sign_negative()),
-        Value::Array(items) => items.iter().any(has_negative_zero),
-        Value::Object(fields) => fields.values().any(has_negative_zero),
-        _ => false,
-    }
-}
-
 /// Decline when normalized `messages` or `tools` contain `-0` or an `f64`
 /// outside `i64::MIN..=u64::MAX` (`serde_json` coerces >64-bit JSON integers to
 /// floats, while Python keeps exact `int`). Run after message normalization and
@@ -323,7 +310,7 @@ impl OAIChatLikeRequest for TemplateRequest {
 mod tests {
     use serde_json::Value;
 
-    use super::{has_negative_zero, has_negative_zero_or_huge_int_float};
+    use super::has_negative_zero_or_huge_int_float;
 
     #[test]
     fn huge_int_float_guard_catches_out_of_64bit_range_without_rejecting_normal_floats() {
@@ -355,7 +342,6 @@ mod tests {
                 !has_negative_zero_or_huge_int_float(&value),
                 "expected accept for {accepted}"
             );
-            assert!(!has_negative_zero(&value));
         }
     }
 }
