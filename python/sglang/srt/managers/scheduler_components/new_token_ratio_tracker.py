@@ -28,7 +28,10 @@ class NewTokenRatioTracker:
             init * envs.SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR.get(),
             1.0,
         )
-        decay = (init - min_ratio) / envs.SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS.get()
+        decay_steps = envs.SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS.get()
+        if decay_steps <= 0:
+            raise ValueError("SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS must be positive")
+        decay = (init - min_ratio) / decay_steps
         return cls(init=init, min=min_ratio, decay=decay, current=init)
 
     def decay_step(self) -> None:
