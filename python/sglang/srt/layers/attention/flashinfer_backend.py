@@ -479,7 +479,11 @@ class FlashInferAttnBackend(AttentionBackend):
         )
         self.prefill_split_tile_size = None
         self.decode_split_tile_size = None
-        self.disable_cuda_graph_kv_split = False
+        # FA2 uses a minimum KV chunk of 128 tokens. If every replay fits
+        # in one chunk, the graph can skip the split-KV merge.
+        self.disable_cuda_graph_kv_split = (
+            self.decode_use_tensor_cores and self.max_kv_len <= 128
+        )
         if self.enable_deterministic:
             self.decode_use_tensor_cores = True
             self.prefill_split_tile_size = (
