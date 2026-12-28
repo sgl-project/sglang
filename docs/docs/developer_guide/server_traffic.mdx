@@ -264,7 +264,11 @@ Each entry is `KEY:VALUE` in milliseconds, with `KEY` one of `ttft`, `tpot`, `e2
 - SLO attainment (%): good requests over all requests sent, so failed requests count as misses
 - One attainment line per listed SLO, which shows which SLO is the binding one
 
-Sweeping `--request-rate` and reading goodput gives the highest rate the deployment sustains within its SLOs: throughput keeps rising or flattens under overload, goodput peaks and then falls.
+When you sweep `--request-rate` or `--max-concurrency`, `request_goodput` divides the number of good requests by the full run's `duration` in seconds. This includes ramp-up and drain even when you also request a `steady_state` report.
+
+Use the same timing boundaries across runs. For example, in two runs of 48 requests each, 35 good requests in 1.164 s beat 38 in 1.277 s (30.1 vs. 29.8 req/s). Adding 250 ms to both durations reverses the ranking (24.8 vs. 24.9 req/s) without changing either run's SLO attainment.
+
+If you require at least 75% of requests to meet all SLOs, filter the JSONL rows by `slo_attainment >= 0.75` before ranking them by `request_goodput`. Only the run with 38 good requests qualifies.
 
 ### Steady state
 
