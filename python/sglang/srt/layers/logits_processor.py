@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 from torch import nn
@@ -383,6 +384,38 @@ class LogitsProcessorOutput:
             ready.record()
         self.customized_info = owned
 
+    @property
+    def vocab_slice(self) -> Optional[VocabSlice]:
+        layout = self.next_token_logits_layout
+        return layout.vocab if layout is not None and layout.kind == "vocab" else None
+
+    def trim_to_batch(self, rows: int, *, is_dllm: bool) -> "LogitsProcessorOutput":
+        """Return a replay view while retaining all peer rows needed for VP exchange."""
+        next_logits = None if is_dllm else self.next_token_logits
+        layout = self.next_token_logits_layout
+        if next_logits is not None and (layout is None or layout.local_rows is None):
+            next_logits = next_logits[:rows]
+        return dataclasses.replace(
+            self,
+            next_token_logits=next_logits,
+            full_logits=(
+                self.full_logits[:rows]
+                if is_dllm and self.full_logits is not None
+                else None
+            ),
+            next_token_logits_layout=(
+                layout.for_replay(rows) if layout is not None else None
+            ),
+            hidden_states=(
+                self.hidden_states[:rows] if self.hidden_states is not None else None
+            ),
+            last_hidden_states=(
+                self.last_hidden_states[:rows]
+                if self.last_hidden_states is not None
+                else None
+            ),
+        )
+
     def gather_vocab_shard(self) -> torch.Tensor:
         """Replace a vocabulary shard of `next_token_logits` with the full FP32
         logits, gathered over its layout's group; returns `next_token_logits`."""
@@ -595,6 +628,10 @@ class LogitsMetadata:
         )
 
 
+# Rows of rank-major staging a deferred gather into a caller's buffer holds at a time.
+_DEFERRED_GATHER_CHUNK_ROWS = 512
+
+
 def gathered_shards_to_float32(
     logits: torch.Tensor,
     out: Optional[torch.Tensor] = None,
@@ -647,6 +684,9 @@ def lm_head_vp_max_rows_for_group(
 
 
 class LogitsProcessor(nn.Module):
+    # Installed by an eligible greedy draft before graph capture.
+    _draft_vocab_layout: Optional[LogitsLayout] = None
+
     # Override point: a subclass serving input candidate selectors names its
     # InputLogprobProcessor subclass here.
     input_logprob_processor_cls = InputLogprobProcessor
@@ -725,6 +765,7 @@ class LogitsProcessor(nn.Module):
         # its verify consumer understands ``next_token_logits_layout``.
         # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
         # full-vocabulary gather even when the runtime master switch is on.
+        self.vp_sharded_verify = False
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
         self.final_logit_softcapping = getattr(
@@ -786,6 +827,10 @@ class LogitsProcessor(nn.Module):
         """
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
+
+    def enable_vp_sharded_verify(self) -> None:
+        """Opt in a verify consumer that handles LM-head VP vocab-shard outputs."""
+        self.vp_sharded_verify = self._lm_head_vp_group is not None
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
@@ -968,6 +1013,15 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            vp_output = self._maybe_forward_lm_head_vp_verify(
+                pruned_states=pruned_states,
+                lm_head=lm_head,
+                logits_metadata=logits_metadata,
+                hidden_states_to_store=hidden_states_to_store,
+                last_hidden_states_to_store=last_hidden_states_to_store,
+            )
+            if vp_output is not None:
+                return vp_output
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
@@ -1002,6 +1056,11 @@ class LogitsProcessor(nn.Module):
                 if beam_normalizer is None
                 and logits_metadata.forward_mode.is_target_verify()
                 and self.is_deferred_shard(sampled_logits)
+                else msgspec.structs.replace(
+                    self._draft_vocab_layout, local_rows=pruned_states.shape[0]
+                )
+                if beam_normalizer is None
+                and self._keeps_draft_vocab_shard(logits_metadata)
                 else None
             )
 
@@ -1046,6 +1105,65 @@ class LogitsProcessor(nn.Module):
             and lm_head.tp_group is self._lm_head_vp_group
         )
 
+    def _maybe_forward_lm_head_vp_verify(
+        self,
+        *,
+        pruned_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+        hidden_states_to_store: Optional[torch.Tensor],
+        last_hidden_states_to_store: Optional[torch.Tensor],
+    ) -> Optional[LogitsProcessorOutput]:
+        if not (
+            self.vp_sharded_verify
+            and self._is_lm_head_vp(lm_head)
+            and logits_metadata.forward_mode.is_target_verify()
+            and self.final_logit_softcapping is None
+            and self.valid_vocab_limit == self.vocab_size
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
+            return None
+        if self._lm_head_vp_spans_replicas:
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_is_capture_mode,
+            )
+
+            if not get_is_capture_mode():
+                return None
+            from sglang.srt.layers.dp_attention import require_mlp_tp_gather
+
+            if not require_mlp_tp_gather():
+                return None
+            lm_input = hidden_all_gather(
+                self._lm_head_vp_group,
+                pruned_states,
+                slot_rows=self._lm_head_vp_slot_rows,
+            )
+        else:
+            lm_input = pruned_states
+
+        shard_logits = self._get_shard_logits(lm_input, lm_head, logits_metadata)
+        indices = lm_head.shard_indices
+        return LogitsProcessorOutput(
+            next_token_logits=shard_logits,
+            next_token_logits_layout=LogitsLayout(
+                kind="vocab",
+                group="lm_head_vp",
+                vocab=VocabSlice(
+                    start=indices.org_vocab_start_index,
+                    valid=indices.num_org_elements,
+                    vocab_size=self.vocab_size,
+                ),
+                local_rows=(
+                    pruned_states.shape[0] if self._lm_head_vp_spans_replicas else None
+                ),
+                valid_vocab_size=self.valid_vocab_size,
+            ),
+            hidden_states=hidden_states_to_store,
+            last_hidden_states=last_hidden_states_to_store,
+            mm_input_embeds=logits_metadata.mm_input_embeds,
+        )
+
     def _verify_vocab_shard(
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
     ):
@@ -1068,6 +1186,51 @@ class LogitsProcessor(nn.Module):
             valid=valid,
             vocab_size=self.vocab_size,
         )
+
+    def draft_vocab_layout(
+        self, lm_head: VocabParallelEmbedding
+    ) -> Optional[LogitsLayout]:
+        """The ``vocab`` layout a draft's DP-gathered rows take on this rank's
+        lm_head shard, or None when its logits need the stock gather."""
+        if not (
+            isinstance(lm_head, VocabParallelEmbedding)
+            and self.do_tensor_parallel_all_gather_dp_attn
+            and getattr(self._get_logits, "__func__", None)
+            is LogitsProcessor._get_logits
+            and not self._is_lm_head_vp(lm_head)
+            and lm_head.tp_size == get_parallel().tp_size
+            and lm_head.shard_indices.num_added_elements_padded == 0
+            and self.final_logit_softcapping is None
+            # distributed_argmax carries the token index in float32
+            and self.vocab_size < 2**24
+        ):
+            return None
+        # Columns as the stock gather lays them out before cropping to the vocabulary.
+        width = lm_head.num_embeddings_per_partition
+        start = lm_head.shard_indices.padded_org_vocab_start_index
+        limit = (
+            self.vocab_size if self.valid_vocab_size is None else self.valid_vocab_size
+        )
+        return LogitsLayout(
+            kind="vocab",
+            group="tp",
+            vocab=VocabSlice(
+                start=start,
+                valid=max(0, min(width, limit - start)),
+                vocab_size=self.vocab_size,
+            ),
+            valid_vocab_size=self.valid_vocab_size,
+        )
+
+    def _keeps_draft_vocab_shard(self, logits_metadata: LogitsMetadata) -> bool:
+        if self._draft_vocab_layout is None:
+            return False
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        mode = logits_metadata.forward_mode
+        return get_is_capture_mode() and (mode.is_decode() or mode.is_draft_extend_v2())
 
     def _get_shard_logits(
         self,
@@ -1605,6 +1768,9 @@ class LogitsProcessor(nn.Module):
 
         apply_logit_scale(logits, self.logit_scale)
 
+        if self._keeps_draft_vocab_shard(logits_metadata):
+            return logits
+
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
@@ -1741,9 +1907,19 @@ class LogitsProcessor(nn.Module):
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
 
-    def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
+    def finish_deferred_gather(
+        self, logits: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """The TP all-gather a deferred target verify left to the caller. ``out`` (FP32 [rows, vocab]) is
+        where the whole-vocab logits go when it fits: storage the caller already holds, such as the graph's
+        logits buffer, which a deferred verify leaves unwritten. The one-shot gather allocates a rows x vocab
+        tensor plus a rank-major staging of the same size, neither of which the KV pool sizing counts."""
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
+        if out is not None and self._fits_gather_out(logits, out):
+            return self._mask_invalid_vocab_columns(
+                self._gather_shards_into(logits, out)
+            )
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).
         return self._mask_invalid_vocab_columns(
@@ -1751,12 +1927,48 @@ class LogitsProcessor(nn.Module):
         )
 
     def materialize_deferred_logits(
-        self, logits_output: LogitsProcessorOutput
+        self,
+        logits_output: LogitsProcessorOutput,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         assert logits_output.next_token_logits is not None
-        full = self.finish_deferred_gather(logits_output.next_token_logits)
+        full = self.finish_deferred_gather(logits_output.next_token_logits, out)
         logits_output.replace_next_token_logits(full)
         return full
+
+    def _fits_gather_out(self, logits: torch.Tensor, out: torch.Tensor) -> bool:
+        width = min(
+            self.vocab_size, get_parallel().tp_group.world_size * logits.shape[-1]
+        )
+        return (
+            out.dtype == torch.float32
+            and out.device == logits.device
+            and out.dim() == 2
+            and out.stride(-1) == 1
+            and tuple(out.shape) == (logits.shape[0], width)
+        )
+
+    def _gather_shards_into(
+        self, logits: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        """All-gather the vocab shards ``logits`` [rows, shard_width] into ``out`` [rows, vocab], a chunk of
+        rows at a time through one rank-major staging, so the staging is chunk-sized, not rows x vocab."""
+        group = get_parallel().tp_group
+        rows, shard_width = logits.shape
+        chunk = max(1, min(rows, _DEFERRED_GATHER_CHUNK_ROWS))
+        staging = torch.empty(
+            group.world_size * chunk * shard_width,
+            dtype=logits.dtype,
+            device=logits.device,
+        )
+        for start in range(0, rows, chunk):
+            part = logits[start : start + chunk]
+            gathered = staging[: group.world_size * part.numel()].view(
+                group.world_size, *part.shape
+            )
+            group.all_gather_into_tensor(gathered.view(-1, shard_width), part)
+            gathered_softcap_logits(gathered, None, out[start : start + part.shape[0]])
+        return out
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
