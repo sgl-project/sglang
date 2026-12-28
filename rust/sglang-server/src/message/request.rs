@@ -598,6 +598,7 @@ pub fn into_requests(
                 rid,
                 text,
                 chat_prompt: None,
+                chat_prompt_ids: None,
                 input_ids,
                 sampling_params,
                 // The decoded request no longer shows which keys the client sent;
@@ -798,6 +799,10 @@ impl RenderedChat {
         tokenizer.encode_chat(&segments, &self.continuation)
     }
 
+    pub fn text(&self) -> String {
+        self.prompt.as_str().to_owned() + &self.continuation
+    }
+
     #[cfg(test)]
     pub fn into_text(self) -> String {
         self.prompt.into_text() + &self.continuation
@@ -829,6 +834,9 @@ pub struct GenerateRequest {
     pub text: Option<String>,
     /// A rendered chat prompt the Tokenizer stage encodes in place of `text`.
     pub chat_prompt: Option<Box<RenderedChat>>,
+    /// Set when a dump keeps the request: where the Tokenizer stage leaves the
+    /// ids it encoded `chat_prompt` to.
+    pub chat_prompt_ids: Option<PromptTokenIdsSlot>,
     /// Client-supplied token ids, or filled by the Tokenizer stage.
     pub input_ids: Option<TokenIds>,
     /// Sampling params (defaults when the client sent none, as in Python);
@@ -1619,6 +1627,32 @@ mod tests {
             serde_json::from_str::<api_v1::GenerateRequest>(body).unwrap(),
             policy,
         )
+    }
+
+    #[test]
+    fn stop_token_ids_only_forwarded_through_into_requests() {
+        let (mut parsed, _) = requests(
+            r#"{"text":"hi","sampling_params":{"stop_token_ids":[99],"stop_token_ids_only":true}}"#,
+        )
+        .unwrap();
+        assert!(parsed[0].sampling_params.stop_token_ids_only);
+        assert_eq!(
+            parsed[0].sampling_params.stop_token_ids.as_deref(),
+            Some(&[99][..])
+        );
+        parsed[0].sampling_params.normalize(false, 1024).unwrap();
+        for bad in [
+            r#"{"text":"hi","sampling_params":{"stop_token_ids_only":true}}"#,
+            r#"{"text":"hi","sampling_params":{"stop_token_ids":[99],"stop_token_ids_only":true,"ignore_eos":true}}"#,
+        ] {
+            let (mut reqs, _) = requests(bad).unwrap();
+            let err = reqs[0]
+                .sampling_params
+                .normalize(false, 1024)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("stop_token_ids_only"), "{err}");
+        }
     }
 
     #[test]

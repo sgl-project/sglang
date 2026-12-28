@@ -337,7 +337,7 @@ there's no need to add `--quantization` argument when starting the engine. The q
 downloaded Hugging Face or msModelSlim config. For example, DeepSeek V3/R1 models are already in FP8, so do not add redundant parameters.**
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4 \
     --port 30000 --host 0.0.0.0
 ```
@@ -345,7 +345,7 @@ python3 -m sglang.launch_server \
 Take note, if your model is **per-channel quantized (INT8 or FP8) with per-token dynamic quantization activation**, you can opt to include `--quantization w8a8_int8` or `--quantization w8a8_fp8` to invoke the corresponding CUTLASS int8_kernel or fp8_kernel in sgl-kernel. This action will ignore the Hugging Face config's quantization settings. For instance, with `neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8-dynamic`, if you execute with `--quantization w8a8_fp8`, the system will use the `W8A8Fp8Config` from SGLang to invoke the sgl-kernel, rather than the `CompressedTensorsConfig` for vLLM kernels.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8-dynamic \
     --quantization w8a8_fp8 \
     --port 30000 --host 0.0.0.0
@@ -586,7 +586,7 @@ tokenizer.save_pretrained(SAVE_DIR)
 Then, you can directly use the quantized model with `SGLang`, by using the following command:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $PWD/Meta-Llama-3-8B-Instruct-FP8-Dynamic \
     --port 30000 --host 0.0.0.0
 ```
@@ -618,7 +618,7 @@ If a model is already quantized (e.g., from Hugging Face), you can load it direc
 * **FP8 Models:**
     Use `--quantization modelopt_fp8`.
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path nvidia/Llama-3.1-8B-Instruct-FP8 \
         --quantization modelopt_fp8 \
         --port 30000
@@ -627,7 +627,7 @@ If a model is already quantized (e.g., from Hugging Face), you can load it direc
 * **FP4 Models:**
     Use `--quantization modelopt_fp4`.
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path nvidia/Llama-3.3-70B-Instruct-NVFP4 \
         --quantization modelopt_fp4 \
         --port 30000
@@ -730,7 +730,7 @@ After quantization and export, you can deploy the model with SGLang:
 
 ```bash Command
 # Deploy the exported quantized model
-python -m sglang.launch_server \
+sglang serve \
     --model-path ./quantized_tinyllama_fp8 \
     --quantization modelopt \
     --port 30000 --host 0.0.0.0
@@ -863,7 +863,7 @@ MindStudio-ModelSlim (msModelSlim) is a model offline quantization compression t
 
 - **Usage Example**
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
     --model-path $PWD/Qwen3-32B-w8a8 \
     --port 30000 --host 0.0.0.0
     ```
@@ -893,13 +893,22 @@ For more detailed examples of quantization of models, as well as information abo
 To enable online quantization, you can simply specify `--quantization` in the command line. For example, you can launch the server with the following command to enable `FP8` quantization for model `meta-llama/Meta-Llama-3.1-8B-Instruct`:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --quantization fp8 \
     --port 30000 --host 0.0.0.0
 ```
 
 Our team is working on supporting more online quantization methods. SGLang will soon support methods including but not limited to `["awq", "gptq", "marlin", "gptq_marlin", "awq_marlin", "bitsandbytes", "gguf"]`.
+
+### VLM vision encoder FP8 quantization
+
+When `--quantization fp8` is used with a BF16/FP16 VLM checkpoint, SGLang also applies online FP8 quantization to supported vision encoders (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6, GLM-4V / GLM-4.5V / GLM-5 / GLM-OCR, MiniMax-M3-VL, Hunyuan-V4-VL, Kimi-K2.5, and MiMo-V2):
+
+- **Quantized vs. unquantized layers:** Parallel linear layers (`QKVParallelLinear`, `ColumnParallelLinear`, `RowParallelLinear`, and `ReplicatedLinear`) wired into the vision encoder's attention, MLP, and patch-merger blocks run in FP8 (`W8A8` with per-channel weights and dynamic per-token activations on native-FP8 GPUs, or `W8A16` weight-only via Marlin on GPUs without native FP8 compute such as SM80/A100). Patch-embedding convolutions, positional embeddings, normalization layers, and model-specific unquantized submodules (such as Kimi-K2.5's TP=1 `MLP2` / `mm_projector` and Hunyuan-V4-VL's patch-merger) stay in source precision.
+- **Tensor-parallel & backend alignment guard:** Under online FP8, vision linear shards whose local `K` or `N` dimension is not a multiple of 16 (or does not satisfy channelwise Marlin's `(K % 128 == 0 and N % 64 == 0)` or `(K % 64 == 0 and N % 128 == 0)` tile constraints when Marlin is selected) automatically remain in source precision instead of falling onto slow or unsupported kernels (for example, `intermediate_size = 4304` sharded across `tp >= 2` or repacked for Marlin). On native-FP8 GPUs, all eligible vision linear layers run in FP8 at `tp = 1` or when `--mm-enable-dp-encoder` is enabled.
+- **Pre-quantized FP8 checkpoints:** `Qwen3-VL`, `Qwen3.5`, `Qwen3.6`, `MiniMax-M3-VL`, `Hunyuan-V4-VL`, `Kimi-K2.5`, and `MiMo-V2` preserve source vision precision on serialized FP8 checkpoints. Vision encoders that forward serialized FP8 (`Qwen2-VL`, `Qwen2.5-VL`, and `GLM-4V` / `GLM-5` / `GLM-OCR`) honor checkpoint `ignored_layers`, `modules_to_not_convert`, and `ignore` entries (including wildcard `.*` suffixes and Hugging Face `attn.qkv` to `attn.qkv_proj` name mapping).
+- **Keeping the vision encoder in BF16/FP16:** Set `SGLANG_FP8_IGNORED_LAYERS=visual` (or `SGLANG_FP8_IGNORED_LAYERS=vision_tower` for models that mount their vision encoder under `vision_tower`) to keep the vision encoder in source precision under `--quantization fp8`.
 
 ### `nvfp4_online` online quantization method
 
@@ -917,7 +926,7 @@ Only `--moe-runner-backend flashinfer_trtllm` and `--moe-runner-backend flashinf
 FlashInfer TRTLLM MoE backends disable shared-expert fusion, so online quantization applies to routed MoE experts while shared experts stay in the checkpoint precision. Both online modes honor `SGLANG_FP4_IGNORED_LAYERS`; for FP8 source checkpoints, listed experts remain FP8 instead of being converted to NVFP4.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
     --tp-size 2 \
     --ep-size 2 \

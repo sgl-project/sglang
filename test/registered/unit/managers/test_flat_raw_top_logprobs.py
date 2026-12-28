@@ -457,7 +457,8 @@ class TestSchedulerFlatAssembly(CustomTestCase):
             if chunk_idx in spans:
                 val = [torch.tensor(val, dtype=torch.float32)]
                 idx = [torch.tensor(idx, dtype=torch.int32)]
-            output = SimpleNamespace(
+            output = LogitsProcessorOutput(
+                next_token_logits=None,
                 input_token_logprobs=tuple(token_logprobs[pt : pt + size]),
                 input_top_logprobs_val=[val],
                 input_top_logprobs_idx=[idx],
@@ -527,7 +528,8 @@ class TestSchedulerFlatAssembly(CustomTestCase):
         for flat in (False, True):
             req = self._make_req(flat=flat, num_tokens=3)
             req.logprob.input_candidate_selector = object()
-            output = SimpleNamespace(
+            output = LogitsProcessorOutput(
+                next_token_logits=None,
                 input_token_logprobs=(-0.5, -0.25, -0.125),
                 input_top_logprobs_val=[[torch.tensor(_SCHED_VAL_ROWS[:3])]],
                 input_top_logprobs_idx=[
@@ -539,6 +541,35 @@ class TestSchedulerFlatAssembly(CustomTestCase):
                 _make_logprob_processor().add_input_logprob_return_values(
                     0, req, output, 0, 3, last_prefill_chunk=True
                 )
+
+    def test_auxiliary_prompt_columns_follow_prefill_chunks_and_retraction(self):
+        for flat in (False, True):
+            req = self._make_req(flat=flat)
+            req.logprob.input_candidate_selector = object()
+            proc = _make_logprob_processor()
+
+            def process(start, end, finished):
+                logits = LogitsProcessorOutput(
+                    next_token_logits=None,
+                    input_token_logprobs=tuple(
+                        row[0] for row in _SCHED_VAL_ROWS[start:end]
+                    ),
+                    input_top_logprobs_val=[_SCHED_VAL_ROWS[start:end]],
+                    input_top_logprobs_idx=[_SCHED_IDX_ROWS[start:end]],
+                    input_logprob_columns=[{"test_ids": [torch.arange(start, end)]}],
+                )
+                proc.add_input_logprob_return_values(
+                    0, req, logits, 0, end - start, last_prefill_chunk=finished
+                )
+
+            process(0, 3, False)
+            req.reset_for_retract()
+            process(0, 2, False)
+            process(2, 5, True)
+            np.testing.assert_array_equal(
+                req.logprob.input_logprob_columns["test_ids"], np.arange(4)
+            )
+            self.assertIsNone(req.logprob.input_top_logprobs_weights)
 
     def test_chunked_matches_one_shot(self):
         """Chunked prefills give the one-shot rows' arrays, whether the chunks
@@ -668,6 +699,48 @@ class TestMetaInfoFromSchedulerArrays(CustomTestCase):
 
 
 class TestTokenizerManagerLogprobs(CustomTestCase):
+    def test_selector_columns_preserve_existing_and_optional_metadata(self):
+        state = _make_state(return_logprob=True, top_logprobs_num=2)
+        values = np.array([17], dtype=np.int32)
+        columns = dict.fromkeys(
+            (
+                "id",
+                "hidden_states",
+                "output_top_logprobs_shape",
+                "input_top_logprobs",
+                "input_top_logprobs_shape",
+                "input_token_ids_logprobs",
+                "input_extension_status",
+                "input_candidate_rank",
+            ),
+            values,
+        )
+        batch = _make_batch_token_id_output(input_logprob_columns=[columns, None])
+        manager = _TokenizerManagerStub()
+        first = {"id": "request", "input_extension_status": "existing"}
+        manager.convert_logprob_style(first, state, 2, None, False, batch, 0, False)
+        self.assertEqual(first["input_extension_status"], "existing")
+        TokenizerManager._accumulate_request_meta_info(
+            first, state, "input_extension_status", ["first"]
+        )
+
+        # Prompt columns arrive at prefill, and customized_info is output-side.
+        batch.input_logprob_columns = None
+        terminal = {"id": "request"}
+        manager.convert_logprob_style(terminal, state, 2, None, False, batch, 0, True)
+        self.assertNotIn("input_extension_status", terminal)
+        for meta in (first, terminal):
+            self.assertEqual(meta["input_candidate_rank"], [-1, 17])
+            self.assertEqual(meta["id"], "request")
+            self.assertEqual(meta["input_top_logprobs"], [])
+            for absent in (
+                "hidden_states",
+                "input_top_logprobs_shape",
+                "output_top_logprobs_shape",
+                "input_token_ids_logprobs",
+            ):
+                self.assertNotIn(absent, meta)
+
     def test_output_logprobs_without_input_logprobs(self):
         state = _make_state(return_logprob=True, top_logprobs_num=0)
         recv_obj = SimpleNamespace(
@@ -698,6 +771,7 @@ class TestTokenizerManagerLogprobs(CustomTestCase):
             input_top_logprobs_val=None,
             input_top_logprobs_val_flat=None,
             input_top_logprobs_weights=None,
+            input_logprob_columns=None,
             output_top_logprobs_val=None,
             input_token_ids_logprobs_val=None,
             output_token_ids_logprobs_val=None,
@@ -764,6 +838,14 @@ class TestBatchOutputTransport(CustomTestCase):
             input_top_logprobs_idx_flat=[None, idx_arr],
             input_top_logprobs_flat_null_prefix=[None, null_prefix],
             input_top_logprobs_weights=[None, -val_arr],
+            input_logprob_columns=[
+                None,
+                {
+                    "mass": val_arr[:, 0],
+                    "ids": idx_arr.astype(np.int64),
+                    "logprobs": val_arr,
+                },
+            ],
         )
 
     def _check_roundtrip(self, decoded, original):
@@ -771,6 +853,11 @@ class TestBatchOutputTransport(CustomTestCase):
         self.assertIsNone(decoded.input_top_logprobs_idx_flat[0])
         self.assertIsNone(decoded.input_top_logprobs_flat_null_prefix[0])
         self.assertIsNone(decoded.input_top_logprobs_weights[0])
+        self.assertIsNone(decoded.input_logprob_columns[0])
+        for key, column in original.input_logprob_columns[1].items():
+            actual = decoded.input_logprob_columns[1][key]
+            self.assertEqual(actual.dtype, column.dtype)
+            np.testing.assert_array_equal(actual, column)
         for got, sent in (
             (
                 decoded.input_top_logprobs_val_flat[1],
