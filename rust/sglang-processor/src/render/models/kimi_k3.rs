@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use super::pydantic_dump::{
     continues_final_message, engine_message, tool_arguments, validate_tool_call_names,
 };
-use super::template_context::prints_unlike_python;
+use super::template_context::{prints_unlike_python, request_chat_template_error};
 use crate::chat_protocol::{is_media_part_type, pydantic_bool};
 use crate::py::py_truthy;
 use crate::reasoning::{normalized_request_effort, requested_thinking};
@@ -53,6 +53,9 @@ pub(crate) fn render(
         messages.pop();
     }
 
+    if let Some(message) = request_chat_template_error(request, Some(defaults)) {
+        return Err(RenderError::Failed(message.into()));
+    }
     // The template kwargs: the request's, with `reasoning_effort` moved to the
     // request effort, then what `reasoning` implies and the server's defaults.
     let mut kwargs = request["chat_template_kwargs"]
@@ -207,6 +210,12 @@ pub(crate) fn render(
 /// `dynamo-renderer`'s `KimiK3Formatter` so remaining formatter errors represent
 /// unsupported-shape declines rather than fragile substring matches.
 fn validate_kimi_messages(messages: &[Value]) -> Result<(), RenderError> {
+    fn call_name(call: &Value) -> Option<&str> {
+        call.get("function")
+            .unwrap_or(call)
+            .get("name")
+            .and_then(Value::as_str)
+    }
     let mut previous_tool_calls: Option<&Value> = None;
     let mut tool_index: usize = 0;
     for message in messages {
@@ -219,12 +228,23 @@ fn validate_kimi_messages(messages: &[Value]) -> Result<(), RenderError> {
             }
             "tool" => {
                 tool_index += 1;
-                let fallback_name = previous_tool_calls
-                    .and_then(Value::as_array)
-                    .and_then(|calls| calls.get(tool_index - 1))
-                    .map(|call| call.get("function").unwrap_or(call))
-                    .and_then(|function| function.get("name"))
-                    .and_then(Value::as_str);
+                let by_call_id = message
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| {
+                        previous_tool_calls?
+                            .as_array()?
+                            .iter()
+                            .find(|call| call.get("id").and_then(Value::as_str) == Some(id))
+                            .and_then(call_name)
+                    });
+                let fallback_name = by_call_id.or_else(|| {
+                    previous_tool_calls
+                        .and_then(Value::as_array)
+                        .and_then(|calls| calls.get(tool_index - 1))
+                        .and_then(call_name)
+                });
                 let has_name = message
                     .get("tool")
                     .or_else(|| message.get("name"))
@@ -289,18 +309,20 @@ pub(in crate::render) fn validate_request(request: &Value) -> Result<(), String>
         .flatten()
         .enumerate()
     {
-        let Some(tools) = message["tools"]
-            .as_array()
-            .filter(|tools| !tools.is_empty())
-        else {
+        if !py_truthy(&message["tools"]) {
             continue;
-        };
+        }
         let role = message["role"].as_str().unwrap_or_default();
         if !(role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")) {
             return Err(format!(
                 "messages[{index}]: only a system or developer message can declare tools"
             ));
         }
+        let Some(tools) = message["tools"].as_array() else {
+            return Err(format!(
+                "messages[{index}]: invalid function tool declaration"
+            ));
+        };
         if py_truthy(&message["content"]) {
             return Err(format!(
                 "messages[{index}]: a message that declares tools must have no content"
