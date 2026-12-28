@@ -179,6 +179,18 @@ class TestCPUGraph(CustomTestCase):
     def test_cpu_prefill_backend_defaults_to_disabled(self):
         self.assertEqual(default_prefill_backend(), Backend.DISABLED)
 
+    def test_prefill_compile_without_padding_is_cpu_only(self):
+        options = dict(
+            model_path="dummy",
+            served_model_name="dummy",
+            chunked_prefill_size=-1,
+            disable_cuda_graph_padding=True,
+            enable_torch_compile=True,
+        )
+        ServerArgs(device="cpu", **options).check_server_args()
+        with self.assertRaisesRegex(AssertionError, "disable-cuda-graph-padding"):
+            ServerArgs(device="cuda", **options).check_server_args()
+
     def test_cpu_graph_boundary_patch_is_reentrant_and_restores(self):
         import msgspec.structs
 
@@ -797,7 +809,11 @@ class TestCPUGraph(CustomTestCase):
         runner.is_generation = False
         runner.model_runner = SimpleNamespace(spec_algorithm=None)
         runner.prefill_max_bs = 52
-        runner.prefill_max_seq_len = 512
+        runner.capture_num_tokens = [13311]
+        runner.prefill_warmup_bs_values = (2, 4)
+        runner._prefill_graph_model = torch.nn.Identity()
+        runner._prefill_uses_eager_logits_tail = False
+        runner.enable_dynamic_graph = False
         warmed_batch_sizes = set()
 
         def verify_warmup(compiled_fn, batch, **kwargs):
@@ -817,14 +833,56 @@ class TestCPUGraph(CustomTestCase):
             patch.object(cpu_graph_runner_module, "get_parallel"),
             patch.object(runner, "_run_prefill_once", side_effect=verify_warmup),
         ):
-            runner._warmup_prefill_callable(
-                object(),
-                num_tokens=13311,
-                mark_token_axis_dynamic=False,
-                warmup_bs_values=[2, 4],
-            )
+            for replay_limit in (None, 512):
+                with self.subTest(replay_limit=replay_limit):
+                    warmed_batch_sizes.clear()
+                    runner.prefill_max_seq_len = replay_limit
+                    runner.capture_prefill()
+                    self.assertIn(13311, runner.prefill_graphs)
+                    self.assertNotIn(13311, runner.prefill_graphs_bs1)
+                    self.assertEqual(warmed_batch_sizes, {26, 28})
 
-        self.assertEqual(warmed_batch_sizes, {26, 28})
+    def test_dynamic_prefill_warmup_for_small_buckets(self):
+        runner = _make_cpu_graph_runner()
+        runner.device = torch.device("cpu")
+        runner.model_runner = SimpleNamespace(spec_algorithm=None)
+        runner.prefill_warmup_bs_values = (2, 4)
+        runner._prefill_graph_model = torch.nn.Identity()
+        runner._prefill_uses_eager_logits_tail = False
+        with (
+            patch.object(
+                cpu_graph_runner_module,
+                "enable_num_token_non_padded",
+                return_value=False,
+            ),
+            patch.object(cpu_graph_runner_module, "get_parallel"),
+            patch.object(runner, "_run_prefill_once") as run_prefill_once,
+        ):
+            for bucket, capacity, expected in (
+                (1, 1, set()),
+                (1, 2, {2}),
+                (1, 3, {2, 3}),
+                (2, 3, {2, 3}),
+                (3, 3, {2, 3}),
+            ):
+                with self.subTest(bucket=bucket, capacity=capacity):
+                    runner.prefill_max_num_tokens = bucket
+                    runner.dynamic_prefill_max_tokens = capacity
+                    runner.prefill_dynamic_batch_template = None
+                    run_prefill_once.reset_mock()
+                    graph = runner._compile_prefill_dynamic_fallback()
+                    self.assertEqual(graph is not None, bool(expected))
+                    self.assertEqual(
+                        runner.prefill_dynamic_batch_template is not None,
+                        bool(expected),
+                    )
+                    self.assertEqual(
+                        {
+                            call.args[1].extend_num_tokens
+                            for call in run_prefill_once.call_args_list
+                        },
+                        expected,
+                    )
 
     def test_prefill_graph_sequence_limit_includes_cached_prefix(self):
         runner = _make_cpu_graph_runner()
@@ -971,6 +1029,7 @@ class TestCPUGraph(CustomTestCase):
         runner = _make_cpu_graph_runner()
         runner.prefill_dynamic_graph_bs1 = object()
         runner.prefill_graphs_bs1 = {128: object()}
+        # 350 tokens pad to 390, which has no batch-one graph.
         forward_batch = _make_cpu_prefill_forward_batch(num_tokens=350, batch_size=1)
         self.assertTrue(runner._can_run_prefill_graph(forward_batch))
 
