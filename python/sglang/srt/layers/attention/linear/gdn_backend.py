@@ -1594,6 +1594,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _try_fused_hip_prefill(self, layer, mixed_qkv, a, b):
+        # Eager and captured prefill need the same Q/K reduction order for
+        # bitwise replay. Graph buckets never run target verification.
+        if not _use_fused_prefill_prepare(
+            layer,
+            self.kernel_dispatcher.extend_kernel,
+            own_prefill_gates=(
+                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
+            ),
+            strided_target_verify_qkv=(
+                self.prefill_graph_metadata is None
+                and self._use_strided_target_verify_qkv
+            ),
+        ):
+            return None
+        return fused_gdn_prefill_prepare(
+            mixed_qkv,
+            layer.A_log,
+            a,
+            b,
+            layer.dt_bias,
+            layer.num_k_heads,
+            layer.num_v_heads,
+            layer.head_k_dim,
+            layer.head_v_dim,
+        )
+
     def _forward_extend_in_graph(
         self,
         *,
@@ -1633,8 +1660,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-        g, beta = self._prefill_gates(layer, a, b)
+        prepared = (
+            self._try_fused_hip_prefill(layer, mixed_qkv, a, b) if is_hip() else None
+        )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
+        else:
+            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
         h_track = None
@@ -1657,6 +1690,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
+            use_qk_l2norm_in_kernel=prepared is None,
             track_state=h_track,
             needs_track_state=meta.track and h_track is None,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
@@ -1702,26 +1736,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        use_fused_prepare = is_hip() and _use_fused_prefill_prepare(
-            layer,
-            self.kernel_dispatcher.extend_kernel,
-            own_prefill_gates=(
-                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
-            ),
-            strided_target_verify_qkv=self._use_strided_target_verify_qkv,
+        prepared = (
+            self._try_fused_hip_prefill(layer, mixed_qkv, a, b) if is_hip() else None
         )
-        if use_fused_prepare:
-            query, key, value, g, beta = fused_gdn_prefill_prepare(
-                mixed_qkv,
-                layer.A_log,
-                a,
-                b,
-                layer.dt_bias,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_k_dim,
-                layer.head_v_dim,
-            )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
         else:
             query, key, value = self._split_eager_qkv(layer, mixed_qkv)
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
@@ -1760,7 +1779,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             output=kwargs.get("linear_attn_output"),
-            use_qk_l2norm_in_kernel=not use_fused_prepare,
+            use_qk_l2norm_in_kernel=prepared is None,
             prefill_metadata=self.kernel_prefill_metadata,
             layer_id=layer.layer_id,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
