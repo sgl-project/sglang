@@ -586,7 +586,6 @@ def _kv_caches(kind: str, num_slots: int, slots: torch.Tensor, k, v):
 @pytest.mark.parametrize(
     "kind,pair_min_tokens,out_quant,patches",
     [
-        ("fp8", 1 << 30, "", {}),
         ("fp8", 1, "", {}),
         # only the pair kernel hands the o_proj its fp8 O; NVFP4 heads return bf16
         ("fp8", 1, "fp8", {}),
@@ -598,7 +597,6 @@ def _kv_caches(kind: str, num_slots: int, slots: torch.Tensor, k, v):
         ("nvfp4", 1, "", {"_MAX_SCRATCH_PAGES": 45 * gluon_prefill.PAGES_PER_BLOCK}),
     ],
     ids=[
-        "fp8-decode",
         "fp8-pair",
         "fp8-pair-fp8out",
         "fp8-pair-copied",
@@ -661,6 +659,28 @@ def test_gluon_prefill_several_kv_heads_equal_one_head_runs(
         assert torch.equal(out[:, q_heads], ref.view(out.dtype)), f"KV head {head}"
         if scale is not None or ref_scale is not None:
             assert torch.equal(scale[:, q_heads], ref_scale), f"KV head {head}"
+
+
+@pytest.mark.skipif(
+    gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
+)
+def test_short_multi_head_fp8_prefill_stays_on_triton():
+    """Issuing one Gluon decode kernel per KV head costs more than the whole Triton
+    kernel on a short forward, so only the pair kernel's lengths leave Triton. One KV
+    head, and NVFP4, which has no Triton path, always take Gluon."""
+    long = gluon_prefill_pair_gfx950.PAIR_MIN_TOKENS_FP8
+    slots = torch.arange(BLOCK, device=DEVICE)
+    k = torch.zeros(BLOCK, KV_HEADS, 128, dtype=torch.bfloat16, device=DEVICE)
+    q = torch.zeros(
+        long, KV_HEADS * NUM_Q_HEADS, 128, dtype=torch.bfloat16, device=DEVICE
+    )
+    fp8, _ = _kv_caches("fp8", BLOCK, slots, k, k)
+    nvfp4, _ = _kv_caches("nvfp4", BLOCK, slots, k, k)
+
+    assert gluon_prefill.gluon_prefill_pays_off(q, fp8)
+    assert not gluon_prefill.gluon_prefill_pays_off(q[:-1], fp8)
+    assert gluon_prefill.gluon_prefill_pays_off(q[:1], nvfp4)
+    assert gluon_prefill.gluon_prefill_pays_off(q[:1, :NUM_Q_HEADS], fp8[:, :1])
 
 
 def test_gluon_prefill_meta_does_not_wait_for_queued_work():

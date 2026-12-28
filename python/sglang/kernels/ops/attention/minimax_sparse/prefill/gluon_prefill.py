@@ -497,6 +497,22 @@ def _pair_prefill_module(
     )
 
 
+def gluon_prefill_pays_off(
+    q: torch.Tensor, k_cache: Union[torch.Tensor, Nvfp4Cache]
+) -> bool:
+    """Whether Gluon beats the Triton sparse prefill on a forward it can serve.
+
+    Off the pair kernel each KV head launches its own gather and decode kernel. With
+    several heads, issuing those costs more CPU time than Triton's one kernel takes on
+    the short forwards that land there. NVFP4 has no Triton path.
+    """
+    num_kv_heads = _num_kv_heads(k_cache)
+    if num_kv_heads == 1 or isinstance(k_cache, Nvfp4Cache):
+        return True
+    group = q.shape[1] // num_kv_heads
+    return _pair_prefill_module(q[:, :group], k_cache) is not None
+
+
 @torch.no_grad()
 def _gluon_sparse_prefill_group(
     q: torch.Tensor,

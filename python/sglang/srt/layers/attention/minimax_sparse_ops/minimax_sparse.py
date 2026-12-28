@@ -295,10 +295,11 @@ def minimax_sparse_prefill(
         from sglang.kernels.ops.attention.minimax_sparse.prefill.gluon_prefill import (
             GluonPrefillUnavailableError,
             can_use_gluon_prefill,
+            gluon_prefill_pays_off,
             gluon_sparse_prefill,
         )
 
-        if can_use_gluon_prefill(
+        gluon_usable = can_use_gluon_prefill(
             q,
             k_cache,
             v_cache,
@@ -308,7 +309,8 @@ def minimax_sparse_prefill(
             q_scale,
             k_scale,
             v_scale,
-        ):
+        )
+        if gluon_usable and gluon_prefill_pays_off(q, k_cache):
             try:
                 o = gluon_sparse_prefill(
                     q=q,
@@ -332,7 +334,7 @@ def minimax_sparse_prefill(
                 if isinstance(k_cache, Nvfp4Cache):
                     raise
                 _warn_gluon_fallback(str(err))
-        elif not isinstance(k_cache, Nvfp4Cache):
+        elif not gluon_usable and not isinstance(k_cache, Nvfp4Cache):
             _warn_gluon_fallback("unsupported batch/cache layout or dtype")
     if o is None and isinstance(k_cache, Nvfp4Cache):
         raise NotImplementedError(
