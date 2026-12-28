@@ -290,6 +290,13 @@ class BaseFormatDetector(ABC):
             # This happens when we've already sent the tool name and now need to stream arguments incrementally
             else:
                 cur_arguments = current_tool_call.get("arguments")
+                if cur_arguments is None and is_current_complete:
+                    # Zero-argument calls may omit "arguments" (or send
+                    # null); parse_base_json normalizes those to {}. Without
+                    # this, the completion cleanup below never runs and the
+                    # detector wedges on this call, dropping later calls.
+                    cur_arguments = {}
+                    current_tool_call["arguments"] = cur_arguments
                 res = StreamingParseResult()
 
                 if cur_arguments is not None:
