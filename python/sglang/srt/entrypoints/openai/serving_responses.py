@@ -135,6 +135,7 @@ from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.multimodal.inline_video import inline_mp4_part
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
@@ -2375,7 +2376,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         return template_tools
 
     @staticmethod
-    def _normalize_response_content_part_for_chat(content_part: Any) -> Any:
+    def _normalize_response_content_part_for_chat(
+        content_part: Any, role: Optional[str] = None
+    ) -> Any:
         # Default detail=\"auto\" and lift flat min/max_dynamic_patch onto
         # image_url so the image preprocessor sees them.
         if hasattr(content_part, "model_dump"):
@@ -2386,6 +2389,14 @@ class OpenAIServingResponses(OpenAIServingChat):
         part_type = content_part.get("type")
         if part_type in ("input_text", "output_text"):
             return {"type": "text", "text": content_part.get("text", "")}
+
+        if part_type == "input_video":
+            if role != "user":
+                raise _MediaInputValidationError("input_video requires role=user")
+            try:
+                return inline_mp4_part(content_part.get("video_url"))
+            except ValueError as e:
+                raise _MediaInputValidationError(str(e)) from e
 
         if part_type == "input_image":
             image_url = content_part.get("image_url")
@@ -2582,7 +2593,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             for k, v in {
                 **message,
                 "content": [
-                    cls._normalize_response_content_part_for_chat(part)
+                    cls._normalize_response_content_part_for_chat(
+                        part, message.get("role")
+                    )
                     for part in content
                 ],
             }.items()
@@ -4049,14 +4062,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 status="failed",
                 usage=None,
             )
-            failed.error = {
-                "code": (
-                    e.error_type
-                    if isinstance(e, ToolCallParseError)
-                    else "server_error"
-                ),
-                "message": str(e),
-            }
+            if isinstance(e, ToolCallParseError):
+                code = e.error_type
+            elif isinstance(e, ValueError) and str(e).startswith(
+                "An exception occurred while loading VIDEO data at index "
+            ):
+                code = "invalid_request_error"
+            else:
+                code = "server_error"
+            failed.error = {"code": code, "message": str(e)}
             await self._store_claimed_response(request, failed, stream_owner)
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)
