@@ -938,7 +938,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         rows = torch.where(cache_indices >= 0, scratch_rows.to(torch.int64), 0)
         slots = cache_indices.to(torch.int64)
         intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
-        self.accept_count[rows] = 0
+        # Scalar advanced-index assignment blocks the host; fill on device instead.
+        self.accept_count.index_fill_(0, rows, 0)
 
     def supports_prefill_graph_extend(self) -> bool:
         kernel = self.kernel_dispatcher.extend_kernel

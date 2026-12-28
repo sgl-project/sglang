@@ -1565,7 +1565,7 @@ class MambaPool:
                 ]
             self._copy_temporal_slots(src_indices=src_indices, dst_indices=dst_indices)
         if self.replayssm_write_pos is not None:
-            self.replayssm_write_pos[dst_indices] = 0
+            self.replayssm_write_pos.index_fill_(0, dst_indices.to(torch.int64), 0)
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
 

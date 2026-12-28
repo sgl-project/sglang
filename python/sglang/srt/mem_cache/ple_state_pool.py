@@ -127,7 +127,10 @@ class ShortConvPool:
 
     def reset_slots(self, indices: torch.Tensor) -> None:
         if self.conv_state is not None and indices.numel() > 0:
-            self.conv_state[:, indices] = 0
+            # Scalar advanced-index assignment blocks the host; keep the fill on device.
+            self.conv_state.index_fill_(
+                1, indices.to(device=self.conv_state.device, dtype=torch.int64), 0
+            )
 
     def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
         if self.conv_state is not None:
@@ -260,7 +263,11 @@ class NGramPool:
 
     def reset_slots(self, indices: torch.Tensor) -> None:
         if self.context is not None and indices.numel() > 0:
-            self.context[indices.to(dtype=torch.long)] = self.eos_token_id
+            self.context.index_fill_(
+                0,
+                indices.to(device=self.context.device, dtype=torch.long),
+                self.eos_token_id,
+            )
 
     def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
         if self.context is not None:
