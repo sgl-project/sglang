@@ -92,6 +92,9 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_prefill_registry,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
+    checked_mla_gather,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     NgramEmbeddingInfo,
@@ -1463,6 +1466,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         *,
         captured_n: int,
         prefix_lens_cpu: list[int],
+        gather=None,
     ) -> None:
         """Refresh shared metadata/KV indices and zero rounded-up chunks."""
         assert self._prefill_static_buffers is not None
@@ -1491,6 +1495,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         req_pool_indices = self._prefill_static_buffers["req_pool_indices"][:bs]
         buffers.kv_indices[:captured_n].zero_()
         for chunk_idx in range(real_n):
+            if gather is not None:
+                gather(
+                    req_pool_indices,
+                    buffers.starts[chunk_idx],
+                    buffers.seq_lens[chunk_idx],
+                    buffers.cu_seq_lens[chunk_idx],
+                    buffers.kv_indices[chunk_idx],
+                )
+                continue
             create_chunked_prefix_cache_kv_indices[(bs,)](
                 req_to_token,
                 req_pool_indices,
@@ -1511,8 +1524,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             int(length) for length in forward_batch.extend_prefix_lens_cpu[:raw_bs]
         ] + [0] * (self._capture_req_slots - raw_bs)
 
+        # Only replay has live rows. Capture fills these buffers with synthetic IDs.
+        gather = None
+        if getattr(self.model_runner, "canary_manager", None) is not None:
+            gather = checked_mla_gather(
+                self.model_runner.attn_backend, ForwardMode.EXTEND
+            )
         self._populate_chunked_prefix_buffers(
             captured_n=capture_batch.num_prefix_chunks,
+            gather=gather,
             prefix_lens_cpu=prefix_lens_cpu,
         )
         # Kept in sync for backend diagnostics; replay kernels read the stable

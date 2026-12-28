@@ -44,6 +44,7 @@ enum class FailReason : int64_t {
   kWritePositionMismatch = 1LL << 4,
   kVerifyTokenMismatch = 1LL << 5,
   kWriteRowUnbound = 1LL << 6,
+  kVerifyPageMismatch = 1LL << 8,
 };
 
 constexpr FailReason operator|(FailReason a, FailReason b) {

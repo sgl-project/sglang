@@ -30,7 +30,7 @@ from sglang.srt.kv_canary.single_forward_manager.manager import (
     SingleForwardManager,
     _PreOpsMaybeInsideGraphOutput,
 )
-from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.state import CanaryDeviceState, ViolationLog
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
 from sglang.srt.managers.auxiliary_output import append_auxiliary_output
@@ -378,6 +378,10 @@ class CanaryManager:
                 accept_lens=accept_lens,
             ),
         )
+
+    @property
+    def violation_log(self) -> ViolationLog:
+        return self._device_state.violation_log
 
     def mark_init_finished(self) -> None:
         for single_forward_manager in self._single_forward_managers:
