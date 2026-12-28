@@ -188,7 +188,6 @@ from sglang.srt.model_loader.deepseek_v4_names import (
 )
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
-    RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
     resolve_expert_param_name,
 )
@@ -6121,7 +6120,7 @@ class DeepseekV4ForCausalLM(
                                 if key not in cache_compressor_weight:
                                     cache_compressor_weight[key] = (
                                         is_kv,
-                                        _clone_if_runai_streamed_tensor(loaded_weight),
+                                        loaded_weight,
                                     )
                                 else:
                                     assert key in cache_compressor_weight
@@ -6173,9 +6172,7 @@ class DeepseekV4ForCausalLM(
                                 assert shard_key not in bucket, (
                                     f"duplicate shard {shard_key} for {param_name}"
                                 )
-                                bucket[shard_key] = _clone_if_runai_streamed_tensor(
-                                    loaded_weight
-                                )
+                                bucket[shard_key] = loaded_weight
                                 if len(bucket) == 2:
                                     fused_weight = _fuse_deepseek_v4_wqkv_a_pair(
                                         param_name, bucket
@@ -6329,12 +6326,6 @@ def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return result.to(torch.bfloat16)
 
 
-def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    if getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False):
-        return tensor.clone().detach()
-    return tensor
-
-
 def _dequant_fp8_wo_a_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
     *,
@@ -6357,7 +6348,7 @@ def _dequant_fp8_wo_a_streaming(
             weight = tensor
             scale_entry = pending_scales.pop(prefix, None)
             if scale_entry is None:
-                pending_weights[prefix] = _clone_if_runai_streamed_tensor(tensor)
+                pending_weights[prefix] = tensor
                 continue
             scale_suffix, scale = scale_entry
         elif suffix == "scale" or (mxfp_checkpoint and suffix == "weight_scale"):
@@ -6365,10 +6356,7 @@ def _dequant_fp8_wo_a_streaming(
             scale_suffix, scale = suffix, tensor
             weight = pending_weights.pop(prefix, None)
             if weight is None:
-                pending_scales[prefix] = (
-                    suffix,
-                    _clone_if_runai_streamed_tensor(tensor),
-                )
+                pending_scales[prefix] = (suffix, tensor)
                 continue
         else:
             yield name, tensor

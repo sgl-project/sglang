@@ -96,8 +96,6 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-RUNAI_STREAMER_TENSOR_ATTR = "_sglang_runai_streamer_tensor"
-
 
 # Matches routed-expert weight keys in both HF-style layouts
 # (``...mlp.experts.<N>.{gate,up,down}_proj.weight``) and DeepSeek V4
@@ -2128,6 +2126,7 @@ def runai_safetensors_weights_iterator(
             hf_weights_files,
             device=device,
             is_distributed=is_distributed,
+            owned=True,
         )
         total_tensors = sum(
             len(tensors_meta)
@@ -2143,11 +2142,7 @@ def runai_safetensors_weights_iterator(
             mininterval=2,
         )
 
-        for name, tensor in tensor_iter:
-            setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
-            # Views and detach() share storage but do not inherit tensor attributes.
-            setattr(tensor.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
-            yield name, tensor
+        yield from tensor_iter
 
 
 def set_runai_streamer_env(load_config: LoadConfig):

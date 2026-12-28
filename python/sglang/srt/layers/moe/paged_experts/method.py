@@ -819,8 +819,8 @@ _LOAD_FORMATS = tuple(
     )
 )
 # Of those, the ones whose expert tensors are views of the mapped safetensors files (with
-# mmap): their loads can wait without holding memory. Other loaders' tensors may be copies,
-# GPU tensors or buffers reused for the next tensor (the RunAI streamer's).
+# mmap): their loads can wait without holding memory. Other loaders' tensors may be copies
+# or GPU tensors that hold memory while queued.
 _MAPPED_LOAD_FORMATS = tuple(
     f.value for f in (LoadFormat.AUTO, LoadFormat.SAFETENSORS, LoadFormat.MISTRAL)
 )

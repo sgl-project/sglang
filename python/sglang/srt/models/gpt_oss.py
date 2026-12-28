@@ -75,10 +75,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.model_loader.weight_utils import (
-    RUNAI_STREAMER_TENSOR_ATTR,
-    default_weight_loader,
-)
+from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -947,11 +944,6 @@ class GptOssForCausalLM(nn.Module):
         normal_weights = []
 
         def experts(weights):
-            # The RunAI streamer reuses one staging buffer across tensors, so a
-            # tensor read after later ones arrive can be read back as garbage.
-            # Expert weights are copied into their parameter as they are
-            # yielded; the rest are held until afterwards and need their own
-            # memory.
             for name, weight in weights:
                 if (
                     ".experts" in name
@@ -960,7 +952,11 @@ class GptOssForCausalLM(nn.Module):
                 ):
                     yield name, weight
                 else:
-                    normal_weights.append((name, _own_if_runai_streamed(weight)))
+                    # Held until all experts finish streaming; move GPU tensors
+                    # to host so retained weights do not add to peak VRAM.
+                    if weight.device.type != "cpu":
+                        weight = weight.detach().to("cpu")
+                    normal_weights.append((name, weight))
 
         mxfp4_loaded_params = self._load_mxfp4_experts_weights(experts(weights))
         self._load_normal_weights(
@@ -1392,18 +1388,6 @@ class GptOssForCausalLM(nn.Module):
 
     def get_attention_sliding_window_size(self):
         return get_attention_sliding_window_size(self.config)
-
-
-def _own_if_runai_streamed(tensor: torch.Tensor) -> torch.Tensor:
-    """Take a copy the streamer cannot overwrite.
-
-    The copy lands on the host: distributed streaming yields device tensors,
-    and these are held until the whole checkpoint has streamed, so cloning
-    them in place would add their own GiB to peak GPU usage.
-    """
-    if getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False):
-        return tensor.detach().to("cpu", copy=True)
-    return tensor
 
 
 def _canonicalize_weights(config, weights_in: Iterable[Tuple[str, torch.Tensor]]):
