@@ -54,7 +54,7 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
 
 ${UV_PIP_INSTALL} pybind11 decorator attrs evalscope 
 
-${PIP_INSTALL} apache-tvm-ffi==0.1.12 cannbot-dsl==0.8.5 tilelang==0.1.15
+${PIP_INSTALL} cannbot-dsl==0.8.5
 
 ${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
 ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
@@ -85,7 +85,7 @@ ${PIP_INSTALL} "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14
 ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}" \
     --index-url https://pypi.org/simple/
 ${PIP_INSTALL} triton-ascend==3.6.0.post3
-
+${PIP_INSTALL} apache-tvm-ffi==0.1.12 tilelang==0.1.15
 case "$(uname -m)" in
     aarch64) DEVICE_ARCH=aarch64; TARGETARCH=arm64 ;;
     x86_64)  DEVICE_ARCH=x86_64;  TARGETARCH=amd64 ;;
