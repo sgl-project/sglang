@@ -117,6 +117,15 @@ jobs:
       - name: Install sgl-nvidia-mega
         run: python3 -m pip install --no-deps -e ./sgl-nvidia-mega
 
+      # ERNIE 5.5's megakernel runs HALOps kernels. Only prebuilt wheels exist, so
+      # take the version and index the image installs (docker/Dockerfile).
+      - name: Install HALOps
+        run: |
+          version=$(sed -n 's/^ARG HALOPS_VERSION=//p' docker/Dockerfile)
+          index=$(sed -n 's/^ARG HALOPS_INDEX_URL=//p' docker/Dockerfile)
+          [ -n "$version" ] && [ -n "$index" ] || { echo "no HALOps pin in docker/Dockerfile"; exit 1; }
+          python3 -m pip install --no-deps --only-binary=:all: --no-index -f "$index" "halops==$version"
+
       - name: Run end-to-end tests
         timeout-minutes: 180
         working-directory: sgl-nvidia-mega
@@ -139,6 +148,6 @@ jobs:
           path: ${{ runner.temp }}/megakernel-e2e-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ignore
 
-      - name: Uninstall sgl-nvidia-mega
+      - name: Uninstall sgl-nvidia-mega and HALOps
         if: always()
-        run: python3 -m pip uninstall -y sgl-nvidia-mega
+        run: python3 -m pip uninstall -y sgl-nvidia-mega halops
