@@ -247,8 +247,8 @@ def _may_send_last_chunk_early(req: Req) -> bool:
     """The part of early-send eligibility every PP stage and rank sees alike: what
     the request asks for and how its sender takes indices."""
     # No pending_bootstrap check: held frees are applied only on the inflight
-    # Success/Failed path, which a parked request skips. That relies on optimistic
-    # prefill being off for pp_size > 1, the only setting this loop runs in.
+    # Success/Failed path, which a parked request skips. Only optimistic prefill
+    # parks one, and _pp_pd_early_send_enabled is off with the policies that use it.
     return (
         not req.return_logprob
         and not req.return_sampling_mask
@@ -2623,14 +2623,14 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler,
         req: Req,
         end_idx: int,
-        first_output_id: Optional[int] = None,
+        first_token_queued: bool = False,
         send_aux: bool = True,
     ) -> None:
         """Send the request's KV from start_send_idx up to end_idx to decode. A
         send ending before the input does stops at the protected prefix and a
         page boundary; the last send, ending at the input's end, carries all KV
-        not yet sent, with its metadata and state. An early send supplies the
-        first token or leaves aux to the last PP stage with send_aux=False."""
+        not yet sent, with its metadata and state. An early send has the GPU write
+        the first token or leaves aux to the last PP stage with send_aux=False."""
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
@@ -2691,10 +2691,9 @@ class SchedulerDisaggregationPrefillMixin:
                     disaggregation_mode=self.disaggregation_mode,
                     transfer_backend=self.transfer_backend,
                 ):
-                    if first_output_id is not None:
-                        self.disagg_metadata_buffers.set_buf(req, first_output_id)
-                    else:
-                        self.disagg_metadata_buffers.set_buf(req)
+                    self.disagg_metadata_buffers.set_buf(
+                        req, first_token_queued=first_token_queued
+                    )
             except CustomizedInfoError as exc:
                 # customized_info may be unserializable or exceed the transfer buffer.
                 req.customized_info = None

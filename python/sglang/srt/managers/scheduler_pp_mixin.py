@@ -471,8 +471,8 @@ class SchedulerPPMixin:
     ) -> None:
         """Send the last KV chunk of each request batch finishes when this stage's
         forward of it ends, not when its result returns pp_size - 1 micro-batches
-        later. A non-last stage sends now, fenced on the forward, without aux; the
-        last stage sends with the first token once its D2H lands."""
+        later. Every stage sends now, fenced on the forward: a non-last one without
+        aux, the last one with the first token its forward writes into the aux."""
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
@@ -493,7 +493,7 @@ class SchedulerPPMixin:
                 if sender.kv_mgr.decode_pulls_last_pp_stage(
                     sender.bootstrap_room, last_stage_layers
                 ):
-                    self._pp_pd_send_last_chunk_early(req, launch_event, None)
+                    self._pp_pd_send_last_chunk_early(req, launch_event, False)
             return
         logits_output = result.logits_output
         # Auxiliary output can add customized_info only when the result is
@@ -512,40 +512,16 @@ class SchedulerPPMixin:
         ):
             return
         with self.forward_stream_ctx:
-            first_tokens = async_d2h(result.next_token_ids)
-            ready = self.device_module.Event()
-            ready.record(self.device_module.current_stream())
-        self.disagg_prefill_early_send_pending.append(
-            (batch.forward_iter, ready, first_tokens, reqs)
-        )
-
-    def _pp_pd_flush_early_sends(
-        self: Scheduler, block_upto_forward_iter: Optional[int] = None
-    ) -> None:
-        """Last stage: send the queued last chunks whose first-token D2H landed;
-        wait for those launched at or before block_upto_forward_iter."""
-        pending = self.disagg_prefill_early_send_pending
-        while pending:
-            forward_iter, ready, first_tokens, reqs = pending[0]
-            if (
-                block_upto_forward_iter is not None
-                and forward_iter <= block_upto_forward_iter
-            ):
-                ready.synchronize()
-            elif not ready.query():
-                return
-            pending.popleft()
-            # The host saw this forward end, so its rows need no stream order; the
-            # schedule stream already holds later forwards' work.
-            with self.copy_stream_ctx:
-                for i, req in reqs:
-                    # Aborted since launch: its result retires it instead.
-                    if not is_aborted(req):
-                        self._pp_pd_send_last_chunk_early(
-                            req, None, int(first_tokens[i])
-                        )
-            # Processing the result may rewrite the rows these copies read.
-            self.schedule_stream.wait_stream(self.copy_stream)
+            # An aborted request's write may land in a row already handed on. Rows are
+            # assigned before launch, so the next owner's token is written after it.
+            for i, req in reqs:
+                self.disagg_metadata_buffers.set_first_token(
+                    req, result.next_token_ids[i : i + 1]
+                )
+            token_event = self.device_module.Event()
+            token_event.record(self.device_module.current_stream())
+        for _, req in reqs:
+            self._pp_pd_send_last_chunk_early(req, token_event, True)
 
     def _pp_pd_prefetch_result_sends(self: Scheduler, batch: ScheduleBatch) -> None:
         """Copy the indices of the last sends that this micro-batch's result makes
@@ -567,16 +543,15 @@ class SchedulerPPMixin:
         self.schedule_stream.wait_stream(self.copy_stream)
 
     def _pp_pd_send_last_chunk_early(
-        self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
+        self: Scheduler, req: Req, wait_event, send_aux: bool
     ) -> None:
-        if wait_event is not None:
-            # Consumed by the first transfer chunk; the worker waits before reading.
-            req.disagg_kv_sender._next_send_wait_event = wait_event
+        # Consumed by the first transfer chunk; the worker waits before reading.
+        req.disagg_kv_sender._next_send_wait_event = wait_event
         self._send_kv(
             req,
             end_idx=len(req.origin_input_ids),
-            first_output_id=first_output_id,
-            send_aux=first_output_id is not None,
+            first_token_queued=send_aux,
+            send_aux=send_aux,
         )
         self.disagg_prefill_early_sent_rids.add(req.rid)
         stats = self.disagg_prefill_early_send_stats
@@ -725,7 +700,6 @@ class SchedulerPPMixin:
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()
-            self.disagg_prefill_early_send_pending = deque()
             self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
             self.disagg_prefill_deferred_frees = {}
             logger.info(
@@ -809,8 +783,6 @@ class SchedulerPPMixin:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event
                         )
-                if early_send:
-                    self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -821,10 +793,6 @@ class SchedulerPPMixin:
 
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
-                    if early_send:
-                        # Its early sends must be made first; the queue is in
-                        # launch order, so later forwards stay queued on the GPU.
-                        self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
                     self._pp_pd_prefetch_result_sends(self.mbs[next_mb_id])
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],

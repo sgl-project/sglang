@@ -233,7 +233,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         scheduler.disagg_metadata_buffers = Mock(
             spec=MetadataBuffers,
             on_device=True,
-            set_buf=lambda *_: order.append("row"),
+            set_buf=lambda *_, **__: order.append("row"),
             set_kv_checksum=lambda *_: order.append("checksum"),
         )
         scheduler.kv_checksum_computer = Mock(compute=Mock(return_value=1))

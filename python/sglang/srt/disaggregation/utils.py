@@ -895,7 +895,13 @@ class MetadataBuffers:
         ):
             # We transfer the metadata of first output token to decode
             # The minimal size for RDMA is 64Bytes, so we pad it to > 64Bytes
-            self.output_ids = torch.zeros((size, 16), dtype=torch.int32, device=device)
+            # Pinned: a GPU copy into it must not hold the host (set_first_token).
+            self.output_ids = torch.zeros(
+                (size, 16),
+                dtype=torch.int32,
+                device=device,
+                pin_memory=device == "cpu" and torch.cuda.is_available(),
+            )
             self.cached_tokens = torch.zeros(
                 (size, 16), dtype=torch.int32, device=device
             )
@@ -1106,13 +1112,16 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
-        # first_output_id: the sampled first token, for a send made before the
-        # request's result appends it to output_ids.
+    def set_first_token(self, req: Req, token: torch.Tensor) -> None:
+        """Queue the GPU's copy of a token its forward has yet to sample, on the
+        current stream, for a send made before the request's result."""
+        self.output_ids[req.metadata_buffer_index, :1].copy_(token, non_blocking=True)
+
+    def set_buf(self, req: Req, first_token_queued: bool = False):
+        # first_token_queued: set_first_token writes that slot.
         self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = (
-            req.output_ids[0] if first_output_id is None else first_output_id
-        )
+        if not first_token_queued:
+            self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.

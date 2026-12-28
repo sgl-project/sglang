@@ -269,7 +269,7 @@ def test_send_without_aux_still_carries_the_requests_mamba_slot(host_indices):
         patch.object(scheduler.disagg_metadata_buffers, "set_buf") as set_buf,
         patch("sglang.srt.disaggregation.prefill.async_d2h", wraps=async_d2h) as d2h,
     ):
-        scheduler._send_kv(req, 1, first_output_id=None, send_aux=False)
+        scheduler._send_kv(req, 1, send_aux=False)
 
     set_buf.assert_not_called()
     (_, state_indices), kwargs = req.disagg_kv_sender.send.call_args
