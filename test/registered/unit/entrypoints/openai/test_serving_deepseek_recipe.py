@@ -1023,7 +1023,10 @@ class TestNativeToolLoading(CustomTestCase):
         response = respond(mixed, input="hi", **web)
         self.assertEqual(
             [
-                (item.type, getattr(item, "arguments", item.status))
+                (
+                    item.type,
+                    item.arguments if item.type == "function_call" else item.status,
+                )
                 for item in response.output
             ],
             [("function_call", '{"city": "Paris"}'), ("web_search_call", "failed")],
