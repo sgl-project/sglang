@@ -540,17 +540,23 @@ class SchedulerPPMixin:
                 if not is_aborted(req):
                     self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
 
-    def _pp_pd_copy_ended_send_indices(self: Scheduler, reqs: List[Req]) -> None:
+    def _pp_pd_copy_ended_send_indices(
+        self: Scheduler, reqs: List[Req], chunked_req: Optional[Req] = None
+    ) -> None:
         """With the copy engine, copy the indices that the last sends of these requests
         take beside the forward stream, which already holds later forwards. The host saw
-        these requests' forwards end, so their rows are written."""
+        these requests' forwards end, so their rows are written; only ``chunked_req``
+        may have its last chunk in flight."""
+        if self.pp_copy_engine is None:
+            return
         reqs = [
             req
             for req in reqs
-            if req.rid not in self.disagg_prefill_early_sent_rids
+            if req is not chunked_req
+            and req.rid not in self.disagg_prefill_early_sent_rids
             and not is_aborted(req)
         ]
-        if self.pp_copy_engine is None or not reqs:
+        if not reqs:
             return
         with self.copy_stream_ctx:
             _prefetch_last_send_indices(self, reqs, rows_final=True)
@@ -810,12 +816,7 @@ class SchedulerPPMixin:
                         # launch order, so later forwards stay queued on the GPU.
                         self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
                     self._pp_pd_copy_ended_send_indices(
-                        [
-                            req
-                            for req in self.mbs[next_mb_id].reqs
-                            # Its last chunk may be in flight.
-                            if req is not self.mbs[next_mb_id].chunked_req
-                        ]
+                        self.mbs[next_mb_id].reqs, self.mbs[next_mb_id].chunked_req
                     )
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
