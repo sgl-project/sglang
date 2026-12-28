@@ -433,8 +433,19 @@ You are welcome to enable various models based on your business requirements.
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>jet-ai/Jet-Nemotron-2B</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Jet-Nemotron</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Unverified</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
+    </tr>
   </tbody>
 </table>
+
+Jet-Nemotron-2B was validated on Ascend A3 with BF16 and tensor parallel size 1.
+Use `--attention-backend ascend`, `--linear-attn-backend triton`,
+and `--cuda-graph-backend-prefill disabled`.
+Set `--cuda-graph-backend-decode` to `disabled` for eager inference or `full` for NPU decode graphs.
 
 ## Multimodal Language Models
 

@@ -33,6 +33,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2MLP, Qwen2Model
+from sglang.srt.runtime_context import get_platform
 
 
 class DynamicShortConvolutionKernelGenerator(nn.Module):
@@ -260,9 +261,19 @@ class JetBlock(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        assert isinstance(get_attn_backend(), HybridLinearAttnBackend)
-        assert isinstance(get_attn_backend().linear_attn_backend, MambaAttnBackendBase)
-        linear_attn_backend = get_attn_backend().linear_attn_backend
+        attn_backend = get_attn_backend()
+        assert isinstance(attn_backend, HybridLinearAttnBackend)
+        linear_attn_backend = attn_backend.linear_attn_backend
+        assert isinstance(linear_attn_backend, MambaAttnBackendBase)
+
+        if get_platform().is_npu:
+            from sglang.srt.hardware_backend.npu.attention.ascend_jet_block_backend import (
+                AscendJetBlockAttnBackend,
+            )
+
+            if isinstance(linear_attn_backend, AscendJetBlockAttnBackend):
+                return self._forward_npu(attn_backend, hidden_states, forward_batch)
+
         forward_metadata = linear_attn_backend.forward_metadata
         layer_cache = linear_attn_backend.state_layer_cache(self.layer_id)
 
@@ -332,6 +343,38 @@ class JetBlock(nn.Module):
         o, _ = self.o_proj(o)
 
         return o
+
+    @property
+    def num_v_heads(self) -> int:
+        return self.num_heads
+
+    def _forward_npu(
+        self,
+        attn_backend: HybridLinearAttnBackend,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        qkvabz, _ = self.qkvabz_proj(hidden_states)
+        mixed_qkv, a, b, z = qkvabz.split(
+            (
+                2 * self.total_k_dim + self.total_v_dim,
+                self.num_heads,
+                self.num_heads,
+                self.total_v_dim,
+            ),
+            dim=-1,
+        )
+        output = attn_backend.forward(
+            layer=self,
+            forward_batch=forward_batch,
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            hidden_states=hidden_states,
+            z=z,
+        )
+        output, _ = self.o_proj(output.flatten(1))
+        return output
 
 
 class JetNemotronAttention(nn.Module):

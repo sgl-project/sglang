@@ -135,7 +135,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         architectures = runner.model_runner.model_config.hf_config.architectures or []
         use_v2 = any(
             arch
-            in ("MiMoV2ForCausalLM", "MiMoV2FlashForCausalLM", "Step3p5ForCausalLM")
+            in (
+                "MiMoV2ForCausalLM",
+                "MiMoV2FlashForCausalLM",
+                "Step3p5ForCausalLM",
+                "JetNemotronForCausalLM",
+            )
             for arch in architectures
         ) or (
             envs.SGLANG_NPU_USE_FIAS_V2_BSND.get()
