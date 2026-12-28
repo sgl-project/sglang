@@ -22,12 +22,19 @@ def _park_storage_worker(self, *args, **kwargs) -> None:
 
 
 def _ensure_handoff_prefetch_buffer(controller) -> None:
-    # The real IO worker normally creates prefetch_buffer; initialize it here
-    # because the simulator parks background storage workers.
-    if hasattr(controller, "prefetch_hit_queue") and not hasattr(
-        controller, "prefetch_buffer"
+    # Older SGLang releases created prefetch_buffer inside the parked IO worker;
+    # initialize it whenever prefetch_hit_queue is active and prefetch_buffer is unset.
+    if (
+        getattr(controller, "prefetch_hit_queue", None) is not None
+        and getattr(controller, "prefetch_buffer", None) is None
     ):
         controller.prefetch_buffer = Queue()
+
+
+def _reset_sim_prefetch_state(controller) -> None:
+    controller.sim_prefetch_buffer = Queue()
+    controller.chunked_prefetch_operation = None
+    controller.sim_last_prefetch_wall_ts = None
 
 
 def _wrap_storage_hit_query(original_fn):
@@ -106,6 +113,8 @@ class C_HiCacheController(BaseHook):
         original_storage_hit_query = target._storage_hit_query
         original_init = target.__init__
         original_reset = getattr(target, "reset", None)
+        original_stop_storage_threads = getattr(target, "_stop_storage_threads", None)
+        original_start_storage_threads = getattr(target, "_start_storage_threads", None)
         original_append_host_mem_release = target.append_host_mem_release
         original_start_loading = getattr(target, "start_loading", None)
         original_generate_storage_config = getattr(
@@ -116,17 +125,24 @@ class C_HiCacheController(BaseHook):
         )
 
         def wrapped_init(self, *args, **kwargs):
-            self.sim_prefetch_buffer = Queue()
-            self.sim_last_prefetch_wall_ts = None
+            _reset_sim_prefetch_state(self)
             result = original_init(self, *args, **kwargs)
             _ensure_handoff_prefetch_buffer(self)
             return result
 
         def wrapped_reset(self, *args, **kwargs):
             result = original_reset(self, *args, **kwargs)
-            self.sim_prefetch_buffer = Queue()
-            self.chunked_prefetch_operation = None
-            self.sim_last_prefetch_wall_ts = None
+            _reset_sim_prefetch_state(self)
+            return result
+
+        def wrapped_stop_storage_threads(self, *args, **kwargs):
+            result = original_stop_storage_threads(self, *args, **kwargs)
+            _reset_sim_prefetch_state(self)
+            return result
+
+        def wrapped_start_storage_threads(self, *args, **kwargs):
+            result = original_start_storage_threads(self, *args, **kwargs)
+            _ensure_handoff_prefetch_buffer(self)
             return result
 
         def wrapped_append_host_mem_release(self, host_indices, *args, **kwargs):
@@ -401,6 +417,10 @@ class C_HiCacheController(BaseHook):
         target.__init__ = wrapped_init
         if original_reset is not None:
             target.reset = wrapped_reset
+        if original_stop_storage_threads is not None:
+            target._stop_storage_threads = wrapped_stop_storage_threads
+        if original_start_storage_threads is not None:
+            target._start_storage_threads = wrapped_start_storage_threads
         for method_name in _STORAGE_WORKER_METHODS:
             setattr(target, method_name, _park_storage_worker)
         target.handle_backup_operation = handle_backup_operation

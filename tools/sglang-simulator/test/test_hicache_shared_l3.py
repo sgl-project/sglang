@@ -254,6 +254,31 @@ def test_legacy_plaintext_key_file_migrates_cleanly(
     finally:
         store.close()
 
+    # Migrating a legacy plain-text seed file through a deployment-scoped engine
+    # (folded TP + sidecar pool) must hit under that engine's HiCacheStorageConfig.
+    scoped_seed = tmp_path / "scoped_legacy_seed.txt"
+    scoped_seed.write_text("seed_p0\nseed_p0.swa\n", encoding="utf-8")
+    tp2_folded = _make_storage_config(tp_rank=0, tp_size=2)
+    tp2_folded._sim_folded_configs = (
+        _make_storage_config(tp_rank=0, tp_size=2),
+        _make_storage_config(tp_rank=1, tp_size=2),
+    )
+    scoped_store = MockHiCacheStorage(tp2_folded, storage_path=str(scoped_seed))
+    try:
+        res = scoped_store.batch_exists_v2(
+            ["seed_p0", "seed_p1"],
+            [
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    keys=["seed_p0"],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            ],
+        )
+        assert res.kv_hit_pages == 1
+    finally:
+        scoped_store.close()
+
 
 def test_backend_factory_supports_registered_backends_and_rejects_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -604,6 +629,7 @@ def test_controller_folded_cp_handoff_queue_chunked_alignment_and_reset(
             self.prefetch_threshold = 32
             self.prefetch_queue = Queue()
             self.prefetch_hit_queue = Queue()
+            self.prefetch_buffer = None
             self.backup_queue = Queue()
             self.ack_backup_queue = Queue()
             self.prefetch_hits_sync_groups = []

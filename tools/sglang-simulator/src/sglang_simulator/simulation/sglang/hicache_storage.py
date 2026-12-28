@@ -31,6 +31,7 @@ _SQLITE_HEADER = b"SQLite format 3\x00"
 _SQLITE_PARAM_CHUNK = 500
 _DUMMY_META_TENSOR = torch.empty(0, dtype=torch.uint8, device="meta")
 _DEFAULT_KV_POOLS = (None, "__default__", PoolName.KV)
+_SIDECAR_POOL_TAGS = frozenset(p.value for p in PoolName if p != PoolName.KV)
 
 HiCacheStorageConfig._sim_folded_configs = None
 
@@ -291,10 +292,25 @@ class MockHiCacheStorage(HiCacheStorage):
                     os.unlink(sidecar)
             os.replace(tmp_path, self.storage_file_path)
         except BaseException:
-            for candidate in (tmp_path, f"{tmp_path}-journal"):
+            for ext in ("", "-journal", "-wal", "-shm"):
+                candidate = f"{tmp_path}{ext}"
                 if os.path.exists(candidate):
                     os.unlink(candidate)
             raise
+
+    def _expand_legacy_seed_keys(self, raw_keys: Sequence[str]) -> list[str]:
+        if not self._configs:
+            return list(raw_keys)
+        supports_sidecars = all(cfg.unified_suffixes is None for cfg in self._configs)
+        expanded = list(raw_keys)
+        for item in raw_keys:
+            head, dot, tail = item.rpartition(".")
+            if dot and tail in _SIDECAR_POOL_TAGS:
+                if supports_sidecars:
+                    expanded.extend(self._resolve_keys(head, tail))
+            else:
+                expanded.extend(self._resolve_keys(item))
+        return list(dict.fromkeys(expanded))
 
     def _ensure_db_initialized(self) -> None:
         lock_path = f"{self.storage_file_path}.lock"
@@ -311,8 +327,12 @@ class MockHiCacheStorage(HiCacheStorage):
                         with open(
                             self.storage_file_path, encoding="utf-8", errors="ignore"
                         ) as f:
-                            legacy_keys = list(
-                                dict.fromkeys(s for line in f if (s := line.strip()))
+                            legacy_keys = self._expand_legacy_seed_keys(
+                                list(
+                                    dict.fromkeys(
+                                        s for line in f if (s := line.strip())
+                                    )
+                                )
                             )
                         self._stage_legacy_sqlite_db(legacy_keys)
 
