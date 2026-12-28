@@ -74,7 +74,7 @@ struct allreduce_workspace {
   int ready_count;
 };
 
-// Returns nullptr while a peer workspace is missing or undersized; the caller retries.
+// Returns nullptr while a peer workspace is not yet published; the caller retries.
 static allreduce_workspace* map_workspace(const char* name, bool create) {
   constexpr size_t nbytes = sizeof(allreduce_workspace);
   const int fd = shm_open(name, create ? O_CREAT | O_EXCL | O_RDWR : O_RDWR, S_IRUSR | S_IWUSR);
@@ -107,7 +107,18 @@ static allreduce_workspace* map_workspace(const char* name, bool create) {
     struct stat status;
     TORCH_CHECK(fstat(fd, &status) == 0, "fstat failed for /dev/shm/", name, ": ", std::strerror(errno));
     if (status.st_size < static_cast<off_t>(nbytes)) {
-      return nullptr;
+      // A workspace is published by link(2) only once fully sized, so a
+      // final name that is too small is stale, not a peer mid-creation.
+      TORCH_CHECK(
+          false,
+          "SHM workspace /dev/shm/",
+          name,
+          " is ",
+          status.st_size,
+          " bytes but at least ",
+          nbytes,
+          " are required; a stale or undersized file is blocking this group. "
+          "Remove it after confirming no active job uses it.");
     }
   }
 
@@ -115,6 +126,33 @@ static allreduce_workspace* map_workspace(const char* name, bool create) {
   TORCH_CHECK(bytes != MAP_FAILED, "mmap failed for /dev/shm/", name, ": ", std::strerror(errno));
   unlink_on_error.release();
   return static_cast<allreduce_workspace*>(bytes);
+}
+
+// Publish a fully initialized workspace under its final name. link(2) is
+// atomic and fails with EEXIST, so peers either see a complete file or no
+// file at all — never a partially created one — and a concurrent initializer
+// of the same name still loses loudly.
+static void publish_workspace(const char* tmp_name, const char* final_name) {
+  char tmp_path[NAME_BUF_SIZE + 16];
+  char final_path[NAME_BUF_SIZE + 16];
+  snprintf(tmp_path, sizeof(tmp_path), "/dev/shm/%s", tmp_name);
+  snprintf(final_path, sizeof(final_path), "/dev/shm/%s", final_name);
+  if (link(tmp_path, final_path) != 0) {
+    const int error = errno;
+    // Don't leave the unpublished buffer behind.
+    shm_unlink(tmp_name);
+    TORCH_CHECK(
+        false,
+        "link ",
+        tmp_path,
+        " to ",
+        final_path,
+        " failed: ",
+        std::strerror(error),
+        error == EEXIST ? ". Remove this file only after confirming no active job uses it."
+                        : "");
+  }
+  shm_unlink(tmp_name);
 }
 
 // Default must match SGLANG_CPU_SHM_INIT_TIMEOUT_S in python/sglang/srt/environ.py.
@@ -323,8 +361,17 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
       group_name);
   snprintf(local_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, rank);
   const auto deadline = shm_init_deadline();
-  ctx->workspace[rank].reset(map_workspace(local_name, /*create=*/true));
-  auto unlink_local = c10::make_scope_exit([&] { shm_unlink(local_name); });
+  // Create under a private name and publish with link(2) once fully
+  // initialized, so a peer never sees a partially created workspace.
+  char tmp_name[NAME_BUF_SIZE];
+  snprintf(tmp_name, NAME_BUF_SIZE, "%.900s_%d.init", shm_name_prefix, rank);
+  ctx->workspace[rank].reset(map_workspace(tmp_name, /*create=*/true));
+  // The final name is only ours to unlink once publication succeeds; before
+  // that it may belong to a stale file the init must not delete.
+  bool published = false;
+  auto unlink_local = c10::make_scope_exit([&] {
+    if (published) shm_unlink(local_name);
+  });
   auto* workspace_buf = ctx->workspace[rank].get();
   workspace_buf->states[STATE_GROUP_SYMMETRIC_ALLREDUCE] =
       coll_alt2_allreduce_naive__copy_in_done;                            // symmetric_naive_all_reduce
@@ -334,6 +381,9 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
       coll_alt2_allgather_naive__copy_in_done;                                              // all_gather_into_tensor
   workspace_buf->states[STATE_GROUP_REDUCE_SCATTER] = coll_begin;                           // reduce_scatter
   workspace_buf->states[STATE_GROUP_ALL_TO_ALL] = coll_alt2_allgather_naive__copy_in_done;  // all_to_all
+
+  publish_workspace(tmp_name, local_name);
+  published = true;
 
   // map shm of all ranks
   for (int i = 0; i < size; i++) {
