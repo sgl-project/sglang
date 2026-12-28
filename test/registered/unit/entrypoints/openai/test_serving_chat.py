@@ -2600,6 +2600,33 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.chat._process_messages(request, is_multimodal=False)
 
+    def test_dsv32_default_thinking_sets_the_grammar_gate(self):
+        """The dsv32 encoder opens the prompt's thinking block from the same
+        resolved setting as dsv4/dsv41 (thinking kwarg, then the server
+        default), so the scheduler's grammar gate must follow it too."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.tm.server_args.reasoning_parser = "deepseek-v3"
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        chat.chat_encoding_spec = "dsv32"
+        for kwargs, expected in ((None, True), ({"thinking": False}, False)):
+            with (
+                self.subTest(kwargs=kwargs),
+                envs.SGLANG_DEFAULT_THINKING.override(True),
+            ):
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "hi"}],
+                    chat_template_kwargs=kwargs,
+                )
+                processed = chat._process_messages(request, is_multimodal=False)
+                rendered = self.tm.tokenizer.encode.call_args.args[0]
+                self.assertTrue(
+                    rendered.endswith("<think>" if expected else "</think>"),
+                    rendered[-80:],
+                )
+                self.assertEqual(processed.require_reasoning, expected)
+
     def test_history_tool_call_arguments_must_be_a_json_object(self):
         """History tool call arguments must parse to a JSON object, for Jinja
         templates and the DeepSeek encoders alike; an object-shaped OpenAI JSON

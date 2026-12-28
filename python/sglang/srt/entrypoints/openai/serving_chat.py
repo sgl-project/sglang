@@ -157,6 +157,7 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.parser.conversation import generate_chat_conv
+from sglang.srt.parser.deepseek_recipe_renderer import TASKS_AFTER_HEADER
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
     uses_hunyuan_reasoning_effort,
@@ -5426,8 +5427,10 @@ class OpenAIServingChat(OpenAIServingBase):
         request.chat_template_kwargs = chat_template_kwargs
 
     def _thinking_requested(self, request: ChatCompletionRequest) -> bool:
-        return (request.chat_template_kwargs or {}).get(
-            "thinking", envs.SGLANG_DEFAULT_THINKING.get()
+        return bool(
+            (request.chat_template_kwargs or {}).get(
+                "thinking", envs.SGLANG_DEFAULT_THINKING.get()
+            )
         )
 
     def _prompt_ends_with(self, prompt_ids: str | list[int], token: str) -> bool:
@@ -5450,6 +5453,16 @@ class OpenAIServingChat(OpenAIServingBase):
             return False
 
         if self.chat_encoding_spec in ("dsv4", "dsv41"):
+            # Mirrors DeepSeekRecipe.parse_start: a task outside
+            # TASKS_AFTER_HEADER replaces the think header, so the output is
+            # answer-only whatever the resolved thinking setting.
+            return self._thinking_requested(request) and (
+                request.task is None or request.task in TASKS_AFTER_HEADER
+            )
+
+        if self.chat_encoding_spec == "dsv32":
+            # The dsv32 encoder opens the prompt's thinking block from the
+            # same resolved setting (_apply_jinja_template), like dsv4/dsv41.
             return self._thinking_requested(request)
 
         if (
