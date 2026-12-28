@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use super::pydantic_dump::{
     continues_final_message, engine_message, tool_arguments, validate_tool_call_names,
 };
-use super::template_context::prints_unlike_python;
+use super::template_context::{prints_unlike_python, request_chat_template_error};
 use crate::chat_protocol::{is_media_part_type, pydantic_bool};
 use crate::py::py_truthy;
 use crate::reasoning::{normalized_request_effort, requested_thinking};
@@ -35,6 +35,7 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
     input: ChatInput,
 ) -> Result<PreparedChat, RenderError> {
+    validate_request(request).map_err(RenderError::Failed)?;
     let continuing = continues_final_message(request)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
@@ -53,6 +54,9 @@ pub(crate) fn render(
         messages.pop();
     }
 
+    if let Some(message) = request_chat_template_error(request, Some(defaults)) {
+        return Err(RenderError::Failed(message.into()));
+    }
     // The template kwargs: the request's, with `reasoning_effort` moved to the
     // request effort, then what `reasoning` implies and the server's defaults.
     let mut kwargs = request["chat_template_kwargs"]
@@ -207,36 +211,70 @@ pub(crate) fn render(
 /// `dynamo-renderer`'s `KimiK3Formatter` so remaining formatter errors represent
 /// unsupported-shape declines rather than fragile substring matches.
 fn validate_kimi_messages(messages: &[Value]) -> Result<(), RenderError> {
-    let mut previous_tool_calls: Option<&Value> = None;
+    fn call_name(call: &Value) -> Option<&str> {
+        call.get("function")
+            .unwrap_or(call)
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+    }
+    let mut previous_tool_calls: Option<&[Value]> = None;
     let mut tool_index: usize = 0;
-    for message in messages {
-        let role = message["role"].as_str().unwrap_or_default();
+    let mut i = 0;
+    while i < messages.len() {
+        let role = messages[i]["role"].as_str().unwrap_or_default();
         match role {
-            "user" | "system" | "developer" => {}
+            "user" | "system" => {
+                i += 1;
+            }
             "assistant" => {
-                previous_tool_calls = message.get("tool_calls");
+                previous_tool_calls = messages[i]
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice);
                 tool_index = 0;
+                i += 1;
             }
             "tool" => {
-                tool_index += 1;
-                let fallback_name = previous_tool_calls
-                    .and_then(Value::as_array)
-                    .and_then(|calls| calls.get(tool_index - 1))
-                    .map(|call| call.get("function").unwrap_or(call))
-                    .and_then(|function| function.get("name"))
-                    .and_then(Value::as_str);
-                let has_name = message
-                    .get("tool")
-                    .or_else(|| message.get("name"))
-                    .and_then(Value::as_str)
-                    .or(fallback_name)
-                    .is_some();
-                if !has_name {
-                    return Err(RenderError::Failed(
-                        "Kimi K3 tool messages need a tool/name or a preceding assistant tool call"
-                            .into(),
-                    ));
+                let run_end = messages[i..]
+                    .iter()
+                    .position(|m| m["role"].as_str() != Some("tool"))
+                    .map_or(messages.len(), |offset| i + offset);
+                let run = &messages[i..run_end];
+                let all_match_id = previous_tool_calls.is_some_and(|calls| {
+                    run.iter().all(|message| {
+                        message
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| {
+                                calls.iter().any(|call| {
+                                    call.get("id").and_then(Value::as_str) == Some(id)
+                                        && call_name(call).is_some()
+                                })
+                            })
+                    })
+                });
+                if all_match_id {
+                    tool_index += run.len();
+                } else {
+                    for message in run {
+                        tool_index += 1;
+                        let positional = previous_tool_calls
+                            .and_then(|calls| calls.get(tool_index - 1))
+                            .and_then(call_name);
+                        let explicit = message
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty());
+                        if explicit.or(positional).is_none() {
+                            return Err(RenderError::Failed(
+                                "Kimi K3 tool messages need a tool/name or a preceding assistant tool call"
+                                    .into(),
+                            ));
+                        }
+                    }
                 }
+                i = run_end;
             }
             unsupported => {
                 return Err(RenderError::Failed(format!(
@@ -289,18 +327,20 @@ pub(in crate::render) fn validate_request(request: &Value) -> Result<(), String>
         .flatten()
         .enumerate()
     {
-        let Some(tools) = message["tools"]
-            .as_array()
-            .filter(|tools| !tools.is_empty())
-        else {
+        if !py_truthy(&message["tools"]) {
             continue;
-        };
+        }
         let role = message["role"].as_str().unwrap_or_default();
         if !(role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")) {
             return Err(format!(
                 "messages[{index}]: only a system or developer message can declare tools"
             ));
         }
+        let Some(tools) = message["tools"].as_array() else {
+            return Err(format!(
+                "messages[{index}]: invalid function tool declaration"
+            ));
+        };
         if py_truthy(&message["content"]) {
             return Err(format!(
                 "messages[{index}]: a message that declares tools must have no content"

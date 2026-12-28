@@ -112,7 +112,7 @@ ChatFormatter::supports_openai_lowering() -> bool
 ChatFormatter::encode_chat_request(&Value, &default_kwargs, &dyn TextTokenizer) -> Result<Vec<i32>, TemplateError>
 ChatFormatter::encode_chat_request_with(&Value, &default_kwargs, &dyn TextTokenizer, ChatPrepareOptions) -> Result<Vec<i32>, TemplateError>
 TemplateArgs::new(&Value, &default_kwargs) -> TemplateArgs
-ValidatedChat::{new, with_tools, body, prepare}
+ValidatedChat::{with_tools, body, prepare}
 ValidatedTokenizeChat::{new, body, prepare, prepare_compat}
 PreparedChat::{new, into_text, encode(&dyn TextTokenizer)}
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
@@ -160,7 +160,7 @@ Selection precedence mirrors Python's `TemplateManager` and
    tokenizer validate the same recipe tokens); `"deepseekv32"` selects Dynamo's
    native DeepSeek-V3.2 compat formatter (`ChatFormatter::HuggingFace { mode: HuggingFaceMode::EncodingSpec, .. }`,
    declining `render_request`); `"kimi_k3"` selects `ChatFormatter::KimiK3`, or downgrades
-   to `ChatFormatter::HuggingFace { mode: HuggingFaceMode::CompatJinja, .. }` (declining `render_request` while
+   to `ChatFormatter::HuggingFace { mode: HuggingFaceMode::EncodingSpec, .. }` (declining `render_request` while
    preserving content-format, tool-flattening, and response-template-parser flags) on a
    non-Kimi checkpoint that ships its own HF Jinja template.
 4. Otherwise `config.json` identity (`DeepseekV41`, `DeepseekV4`, `KimiK3`,
