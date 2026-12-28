@@ -183,11 +183,6 @@ class NpuDwdpManager:
                 full = torch.cat(shards, dim=0)
                 if mx_scale:
                     full = full.transpose(1, 2)
-                if (
-                    name in ("w13_weight_bias", "w2_weight_bias")
-                    and experts.w13_weight.dtype == torch.float16
-                ):
-                    full = full.to(torch.float16)
                 experts.replace_expert_tensor(name, full)
 
     def _prefetch_layer(self, position: int) -> None:
