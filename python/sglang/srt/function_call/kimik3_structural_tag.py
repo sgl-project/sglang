@@ -433,9 +433,7 @@ def _tool_arguments_format(
             # Under forced tool calls (tool_choice=required/named), mirror the
             # auto-call contract: a non-strict tool with declared required fields
             # must emit at least one argument rather than `{}`.
-            return SequenceFormat(
-                elements=[arg_format, StarFormat(content=arg_format)]
-            )
+            return SequenceFormat(elements=[arg_format, StarFormat(content=arg_format)])
         return StarFormat(content=arg_format)
     if parameters is None:
         # Server-side strict levels mark tools without parameters strict too;
