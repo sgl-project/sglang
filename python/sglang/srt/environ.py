@@ -1554,8 +1554,6 @@ class Envs:
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)
-    # Use the graph-safe Triton-Ascend kernel for masked speculative KV commits.
-    SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE = EnvBool(False)
     # Quantize x to int8 in the dispatch operator (vendor alias consumed by the
     # Ascend DeepEP library; the MTP draft-build scopes override it to False).
     DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False)
@@ -2207,8 +2205,6 @@ class Envs:
     SGLANG_UOCR_DOC_PREFETCH_MAX_MB = EnvInt(1024)
     # Pinned memory cap for prefetched crops in MiB. Zero stages all crops inline.
     SGLANG_UOCR_CROP_PREFETCH_MAX_MB = EnvInt(1024)
-    # SHM materialization cap in MiB. Zero keeps all requests on the scheduler thread.
-    SGLANG_UOCR_ASYNC_SHM_MAX_MB = EnvInt(4096)
 
     # ===================================================================
     # Multimodal CUDA IPC transport
@@ -2568,6 +2564,10 @@ class Envs:
     # Use length-dependent splits for global verify attention on gfx950; the split
     # buffers are sized by the context length.
     SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV = EnvBool(False)
+    # Pipeline depth for long split programs of the above (0 = off), and the
+    # minimum far-key tiles a program needs to use it.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES = EnvInt(0)
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN = EnvInt(64)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
@@ -3027,6 +3027,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_MINIMAX_NPU_PREFILL_FIA",
             "SGLANG_ML4_DSPARK_STATIC_RUNTIME",
             "SGLANG_NPU_MOE_SITU_MXFP8_FUSED",
+            "SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE",
             "SGLANG_OPT_DFLASH_AUX_OVERLAP",
             "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
             "SGLANG_OPT_DFLASH_COMMIT_METADATA",
@@ -3113,7 +3114,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         note="Set SGLANG_LOGPROB_CHUNK_SIZE=0 for a single pass."
     ),
     "SGLANG_ENABLE_UOCR_ASYNC_SHM_MATERIALIZATION": _DeprecatedEnv(
-        note="Set SGLANG_UOCR_ASYNC_SHM_MAX_MB=0 to materialize inline."
+        note="Async SHM materialization was removed; SHM features are always materialized inline."
     ),
     "SGLANG_ENABLE_UOCR_CROP_PREFETCH": _DeprecatedEnv(
         note="Set SGLANG_UOCR_CROP_PREFETCH_MAX_MB=0 to stage crops inline."
@@ -3145,6 +3146,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT": _DeprecatedEnv(
         note="A unified-memory page move waits for its transfers' own timeouts; "
         "it has no deadline of its own."
+    ),
+    "SGLANG_UOCR_ASYNC_SHM_MAX_MB": _DeprecatedEnv(
+        note="Async SHM materialization was removed; SHM features are always materialized inline."
     ),
 }
 
