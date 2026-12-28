@@ -67,7 +67,10 @@ sending readiness, which waits until decode has registered the request, to the
 arrival of decode's destination indices, and uses the 90th percentile of recent
 handshakes, excluding the first with each decode rank and, under pipeline
 parallelism, those whose decode registration reached stage 0 after its final
-prefill result. A
+prefill result. The measured handshake includes decode's wait for free KV on
+purpose: decode admits only requests that have signaled, so signaling earlier can
+shorten that wait. When decode is short of KV, requests therefore signal earlier
+and hold decode KV longer, up to the timing of `prefill_start`. A
 request whose whole prefill is shorter than the handshake, or that arrives
 before any measurement, signals before its first forward. Under pipeline
 parallelism, stage 0 paces readiness and every stage still signals once its

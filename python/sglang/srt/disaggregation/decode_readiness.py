@@ -16,7 +16,10 @@ message to the arrival of decode's destination indices, both timestamped by the
 transport rather than observed by a scheduler poll, so a request that signaled
 early still yields its true handshake. Readiness that waits for decode to
 register the request is sent on registration; signaling earlier cannot shorten
-that wait, so H leaves it out. t and L are window medians, so the first
+that wait, so H leaves it out. H does include decode's wait for free KV: decode
+admits only requests that signaled, so signaling earlier can shorten that wait.
+When decode is short of KV, H grows and requests signal earlier, at the earliest
+at their first scheduling round. t and L are window medians, so the first
 requests after startup, which also pay compilation, do not steer later ones.
 Until all three have samples, a request signals at its first scheduling round.
 """
