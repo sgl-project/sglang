@@ -231,6 +231,8 @@ def test_legacy_plaintext_key_file_migrates_cleanly(
         assert store.get("legacy_k0") is not None and store.get("legacy_k2") is None
         dst = torch.zeros(4)
         assert store.batch_get(["legacy_k0", "legacy_k2"], [dst, dst]) == [dst, None]
+        empty_loc_res = store.batch_get(["legacy_k0", "legacy_k2"], [])
+        assert empty_loc_res[0] is not None and empty_loc_res[1] is None
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             assert pool.submit(store.exists, "legacy_k0").result()
@@ -598,11 +600,18 @@ def test_controller_folded_cp_handoff_queue_chunked_alignment_and_reset(
 
         def __init__(self):
             self.enable_storage = True
+            self.backup_skip = True
             self.prefetch_threshold = 32
             self.prefetch_queue = Queue()
             self.prefetch_hit_queue = Queue()
+            self.backup_queue = Queue()
+            self.ack_backup_queue = Queue()
             self.prefetch_hits_sync_groups = []
             self.mem_pool_host = SimpleNamespace(size_per_token=100)
+            self._backed_up = 0
+
+        def _page_backup_or_log(self, op):
+            self._backed_up += 1
 
         def reset(self):
             self.prefetch_queue.queue.clear()
@@ -704,7 +713,39 @@ def test_controller_folded_cp_handoff_queue_chunked_alignment_and_reset(
     queued = ctrl.prefetch_hit_queue.get_nowait()
     assert queued is miss_op and queued.storage_hit_count == 16
 
-    # 3. Mid-chunk progress keeps completed_tokens page-aligned across ticks,
+    # 3. Base StorageOperation/PrefetchOperation without pool_transfers work
+    # cleanly on backup_skip=True and prefetch completion, and residual remain_dur
+    # carries over to the next queued operation in the unified transfer loop.
+    base_backup_op = SimpleNamespace(id=1)
+    ctrl.backup_queue.put(base_backup_op)
+    ctrl.handle_backup_operation()
+    assert ctrl.ack_backup_queue.get_nowait() is base_backup_op
+    assert ctrl._backed_up == 0
+
+    def _make_base_op(rid, num_tokens):
+        op = SimpleNamespace(
+            request_id=rid,
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(num_tokens),
+            hash_value=[f"h{i}" for i in range(num_tokens // 16)],
+        )
+        op.mark_terminate = lambda: setattr(op, "_terminated_flag", True)
+        return op
+
+    carry_a = _make_base_op("r_carry_a", 16)
+    carry_b = _make_base_op("r_carry_b", 16)
+    ctrl.prefetch_buffer.put(carry_a)
+    ctrl.prefetch_buffer.put(carry_b)
+    # 25.6-token budget completes carry_a (16 tokens) and starts carry_b (9.6 -> 0 aligned).
+    ctrl.handle_prefetch_operation()
+    assert carry_a.completed_tokens == 16 and carry_a._terminated_flag
+    assert not carry_b._terminated_flag and ctrl.chunked_prefetch_operation is not None
+    ctrl.handle_prefetch_operation()
+    assert carry_b.completed_tokens == 16 and carry_b._terminated_flag
+    assert ctrl.chunked_prefetch_operation is None
+
+    # 4. Mid-chunk progress keeps completed_tokens page-aligned across ticks,
     # completes accurately on the second tick, releases untransferred KV + sidecars
     # on early termination, and reset() clears simulator buffers.
     def _make_op(rid, num_tokens, *, pools=None):

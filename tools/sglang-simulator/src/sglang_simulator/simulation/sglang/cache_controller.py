@@ -41,14 +41,13 @@ def _wrap_storage_hit_query(original_fn):
 
 
 def _complete_sidecar_prefetch(controller, operation) -> None:
-    if not operation.pool_transfers:
+    pool_transfers = getattr(operation, "pool_transfers", None)
+    if not pool_transfers:
         return
     from sglang.srt.mem_cache.hicache_storage import PoolName, count_pool_hits
 
     kv_completed_pages = int(operation.completed_tokens) // controller.page_size
-    transfers_nonkv = [
-        t for t in operation.pool_transfers if t.indices_from_pool != PoolName.KV
-    ]
+    transfers_nonkv = [t for t in pool_transfers if t.indices_from_pool != PoolName.KV]
     if transfers_nonkv and kv_completed_pages == len(operation.hash_value):
         sidecar_hashes = operation.sidecar_hash_values or operation.hash_value
         sidecar_hit_pages = (
@@ -145,7 +144,9 @@ class C_HiCacheController(BaseHook):
                     if operation is None:
                         return
 
-                    if not self.backup_skip or operation.pool_transfers:
+                    if not self.backup_skip or getattr(
+                        operation, "pool_transfers", None
+                    ):
                         self._page_backup_or_log(operation)
                     self.ack_backup_queue.put(operation)
 
@@ -153,17 +154,13 @@ class C_HiCacheController(BaseHook):
                     return
 
         def _has_inflight_prefetch(self) -> bool:
+            hit_queue = getattr(self, "prefetch_hit_queue", None)
+            prefetch_buf = getattr(self, "prefetch_buffer", None)
             return (
                 not self.prefetch_queue.empty()
                 or self.chunked_prefetch_operation is not None
-                or (
-                    self.prefetch_hit_queue is not None
-                    and not self.prefetch_hit_queue.empty()
-                )
-                or (
-                    self.prefetch_buffer is not None
-                    and not self.prefetch_buffer.empty()
-                )
+                or (hit_queue is not None and not hit_queue.empty())
+                or (prefetch_buf is not None and not prefetch_buf.empty())
                 or not self.sim_prefetch_buffer.empty()
             )
 
@@ -257,10 +254,36 @@ class C_HiCacheController(BaseHook):
                 except Empty:
                     break
 
-            # handle operation which not yet fully prefetched
-            chunked_prefetch_operation = self.chunked_prefetch_operation
-            if chunked_prefetch_operation is not None and remain_dur > 0:
-                operation = chunked_prefetch_operation["operation"]
+            # Feed operations whose host pages were allocated by the scheduler
+            # into the virtual-time transfer loop.
+            prefetch_buf = getattr(self, "prefetch_buffer", None)
+            if prefetch_buf is not None:
+                while not prefetch_buf.empty():
+                    try:
+                        operation = prefetch_buf.get(block=False)
+                        if operation is not None:
+                            self.sim_prefetch_buffer.put(operation)
+                    except Empty:
+                        break
+
+            # Advance in-flight chunked and queued prefetch transfers against remain_dur.
+            while remain_dur > 0:
+                if self.chunked_prefetch_operation is not None:
+                    operation = self.chunked_prefetch_operation["operation"]
+                    storage_hit_count = self.chunked_prefetch_operation[
+                        "storage_hit_count"
+                    ]
+                    progress_tokens = self.chunked_prefetch_operation["progress_tokens"]
+                else:
+                    try:
+                        operation = self.sim_prefetch_buffer.get(block=False)
+                    except Empty:
+                        break
+                    if operation is None:
+                        break
+                    storage_hit_count = len(operation.host_indices)
+                    progress_tokens = 0.0
+
                 if operation._terminated_flag:
                     self.chunked_prefetch_operation = None
                     _release_untransferred_prefetch(
@@ -270,96 +293,36 @@ class C_HiCacheController(BaseHook):
                         // self.page_size
                         * self.page_size,
                     )
+                    continue
+
+                delta_tokens, prefetch_dur = C_HiCacheController.calc_prefetch_pages(
+                    storage_hit_count - progress_tokens,
+                    self.mem_pool_host.size_per_token,
+                    remain_dur,
+                    disk_read_bw,
+                )
+                if progress_tokens + delta_tokens < storage_hit_count:
+                    progress_tokens += delta_tokens
+                    operation.completed_tokens = (
+                        int(progress_tokens) // self.page_size * self.page_size
+                    )
+                    self.chunked_prefetch_operation = {
+                        "operation": operation,
+                        "storage_hit_count": storage_hit_count,
+                        "progress_tokens": progress_tokens,
+                    }
+                    remain_dur = 0
                 else:
-                    storage_hit_count = chunked_prefetch_operation["storage_hit_count"]
-                    progress_tokens = chunked_prefetch_operation["progress_tokens"]
-                    delta_tokens, prefetch_dur = (
-                        C_HiCacheController.calc_prefetch_pages(
-                            (storage_hit_count - progress_tokens),
-                            self.mem_pool_host.size_per_token,
-                            remain_dur,
-                            disk_read_bw,
-                        )
+                    operation.completed_tokens = int(
+                        storage_hit_count // self.page_size * self.page_size
                     )
-                    if progress_tokens + delta_tokens < storage_hit_count:
-                        progress_tokens += delta_tokens
-                        chunked_prefetch_operation["progress_tokens"] = progress_tokens
-                        operation.completed_tokens = (
-                            int(progress_tokens) // self.page_size * self.page_size
-                        )
-                        remain_dur = 0
-                    else:
-                        operation.completed_tokens = int(
-                            storage_hit_count // self.page_size * self.page_size
-                        )
-                        _complete_sidecar_prefetch(self, operation)
-                        operation.mark_terminate()
-                        remain_dur -= prefetch_dur
-                        self.chunked_prefetch_operation = None
-                        # Release host memory after current operation is finished
-                        self.append_host_mem_release(
-                            operation.host_indices[operation.completed_tokens :]
-                        )
-
-            # Feed operations whose host pages were allocated by the scheduler
-            # into the virtual-time transfer loop.
-            if self.prefetch_buffer is not None:
-                while not self.prefetch_buffer.empty():
-                    try:
-                        operation = self.prefetch_buffer.get(block=False)
-                        if operation is not None:
-                            self.sim_prefetch_buffer.put(operation)
-                    except Empty:
-                        break
-
-            # handle operation in sim_prefetch_buffer
-            while remain_dur > 0:
-                try:
-                    operation = self.sim_prefetch_buffer.get(block=False)
-                    if operation is None:
-                        break
-
-                    # Ignore terminated operation
-                    if operation._terminated_flag:
-                        _release_untransferred_prefetch(
-                            self,
-                            operation,
-                            int(operation.completed_tokens)
-                            // self.page_size
-                            * self.page_size,
-                        )
-                        continue
-
-                    storage_hit_count = len(operation.host_indices)
-                    completed_tokens, prefetch_dur = (
-                        C_HiCacheController.calc_prefetch_pages(
-                            storage_hit_count,
-                            self.mem_pool_host.size_per_token,
-                            remain_dur,
-                            disk_read_bw,
-                        )
+                    _complete_sidecar_prefetch(self, operation)
+                    operation.mark_terminate()
+                    self.chunked_prefetch_operation = None
+                    self.append_host_mem_release(
+                        operation.host_indices[operation.completed_tokens :]
                     )
-                    if completed_tokens < storage_hit_count:
-                        # Continue to prefetch data next time.
-                        operation.completed_tokens = (
-                            int(completed_tokens) // self.page_size * self.page_size
-                        )
-                        self.chunked_prefetch_operation = {
-                            "operation": operation,
-                            "storage_hit_count": storage_hit_count,
-                            "progress_tokens": completed_tokens,
-                        }
-                        remain_dur = 0
-                    else:
-                        operation.completed_tokens = int(
-                            storage_hit_count // self.page_size * self.page_size
-                        )
-                        _complete_sidecar_prefetch(self, operation)
-                        operation.mark_terminate()
-                        remain_dur -= prefetch_dur
-
-                except Empty:
-                    break
+                    remain_dur -= prefetch_dur
 
             if blocking_mode and not _has_inflight_prefetch(self):
                 self.sim_last_prefetch_wall_ts = None
@@ -486,7 +449,6 @@ class C_HybridCacheController(BaseHook):
             _ensure_handoff_prefetch_buffer(self)
             return result
 
-        target.sim_last_prefetch_wall_ts = None
         target.__init__ = wrapped_init
         target._storage_hit_query = _wrap_storage_hit_query(target._storage_hit_query)
         for method_name in _STORAGE_WORKER_METHODS:

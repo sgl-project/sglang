@@ -385,7 +385,7 @@ class MockHiCacheStorage(HiCacheStorage):
         target_sizes: Optional[Any] = None,
     ) -> List[torch.Tensor | None]:
         hits = self._lookup_hits(keys)
-        if target_locations is None:
+        if not target_locations:
             return [_DUMMY_META_TENSOR if hit else None for hit in hits]
         return [loc if hit else None for loc, hit in zip(target_locations, hits)]
 
