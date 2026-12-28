@@ -246,8 +246,12 @@ class Scheduler(
             ShutdownReq: self._handle_shutdown,
             ReleaseRealtimeSessionReq: self._handle_release_realtime_session,
             GetDisaggStatsReq: self._handle_get_disagg_stats,
-            UpdateWeightFromDiskReqInput: self._handle_update_weights_from_disk,
-            UpdateWeightFromTensorReqInput: self._handle_update_weights_from_tensor,
+            UpdateWeightFromDiskReqInput: self._answer_for_replica(
+                self._handle_update_weights_from_disk
+            ),
+            UpdateWeightFromTensorReqInput: self._answer_for_replica(
+                self._handle_update_weights_from_tensor
+            ),
             UpdateWeightFromTensorCheckerReqInput: (
                 self._handle_update_weights_from_tensor_checker
             ),
@@ -255,8 +259,12 @@ class Scheduler(
             InitWeightsUpdateGroupReqInput: self._handle_init_weights_update_group,
             UpdateWeightsFromDistributedReqInput: self._handle_update_weights_from_distributed,
             DestroyWeightsUpdateGroupReqInput: self._handle_destroy_weights_update_group,
-            ReleaseMemoryOccupationReqInput: self._handle_release_memory_occupation,
-            ResumeMemoryOccupationReqInput: self._handle_resume_memory_occupation,
+            ReleaseMemoryOccupationReqInput: self._answer_for_replica(
+                self._handle_release_memory_occupation
+            ),
+            ResumeMemoryOccupationReqInput: self._answer_for_replica(
+                self._handle_resume_memory_occupation
+            ),
         }
 
         # FIFO queue entries: (identity, request, enqueue_ts_s)
