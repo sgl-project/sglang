@@ -55,7 +55,7 @@ def _feature_problems(cfg: Any) -> List[str]:
         (cfg.enable_two_batch_overlap, "--enable-two-batch-overlap"),
         (cfg.enable_single_batch_overlap, "--enable-single-batch-overlap"),
         (cfg.enable_amd_monokernel, "--enable-amd-monokernel"),
-        (cfg.enable_nvidia_megakernel, "--enable-nvidia-megakernel"),
+        (cfg.enable_megakernel, "--enable-megakernel"),
         (cfg.enable_hierarchical_cache, "--enable-hierarchical-cache"),
         (cfg.enable_lmcache, "--enable-lmcache"),
         (cfg.enable_flexkv, "--enable-flexkv"),

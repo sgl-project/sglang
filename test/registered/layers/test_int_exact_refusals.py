@@ -5,6 +5,7 @@ exact form raise instead of running their batch-dependent default kernel."""
 import unittest
 from types import SimpleNamespace
 
+from sglang.srt.arg_groups.arg_utils import field_names
 from sglang.srt.arg_groups.int_exact_hook import _int_exact_problems
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.int_exact import request_problem
@@ -32,7 +33,7 @@ def _cfg(**overrides):
         enable_two_batch_overlap=False,
         enable_single_batch_overlap=False,
         enable_amd_monokernel=False,
-        enable_nvidia_megakernel=False,
+        enable_megakernel=False,
         enable_hierarchical_cache=False,
         enable_lmcache=False,
         enable_flexkv=False,
@@ -93,7 +94,7 @@ class TestIntExactStartupCheck(CustomTestCase):
             "two-batch-overlap": (_cfg(enable_two_batch_overlap=True), _model()),
             "single-batch-overlap": (_cfg(enable_single_batch_overlap=True), _model()),
             "monokernel": (_cfg(enable_amd_monokernel=True), _model()),
-            "megakernel": (_cfg(enable_nvidia_megakernel=True), _model()),
+            "megakernel": (_cfg(enable_megakernel=True), _model()),
             "hierarchical-cache": (_cfg(enable_hierarchical_cache=True), _model()),
             "lmcache": (_cfg(enable_lmcache=True), _model()),
             "flexkv": (_cfg(enable_flexkv=True), _model()),
@@ -110,6 +111,13 @@ class TestIntExactStartupCheck(CustomTestCase):
                 problems = _int_exact_problems(cfg, model)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn(needle, problems[0])
+
+    def test_every_setting_read_is_a_server_argument(self):
+        # The startup check reads ServerArgs fields directly; a renamed or removed field
+        # must fail here, not at the first int_exact launch.
+        from sglang.srt.server_args import ServerArgs
+
+        self.assertEqual(set(vars(_cfg())) - field_names(ServerArgs), set())
 
     def test_aiter_is_refused(self):
         with envs.SGLANG_USE_AITER.override(True):
