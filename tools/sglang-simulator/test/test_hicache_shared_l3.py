@@ -189,9 +189,27 @@ def test_cross_process_live_visibility_and_clear(tmp_path: Path):
         parent_store.close()
 
 
-def test_legacy_plaintext_key_file_migrates_cleanly(tmp_path: Path):
+def test_legacy_plaintext_key_file_migrates_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sqlite3
+
+    import sglang_simulator.simulation.sglang.hicache_storage as storage_mod
+
     keys_path = tmp_path / "hicache_storage_keys.txt"
-    keys_path.write_text("legacy_k0\nlegacy_k1\n\n", encoding="utf-8")
+    seed_content = "legacy_k0\nlegacy_k1\n\n"
+    keys_path.write_text(seed_content, encoding="utf-8")
+
+    def _fail_import(_conn):
+        raise sqlite3.OperationalError("simulated staging import failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(storage_mod, "_write_tx", _fail_import)
+        with pytest.raises(sqlite3.OperationalError, match="simulated staging"):
+            MockHiCacheStorage(storage_path=str(keys_path))
+
+    assert keys_path.read_text(encoding="utf-8") == seed_content
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
 
     store = MockHiCacheStorage(storage_path=str(keys_path))
     try:

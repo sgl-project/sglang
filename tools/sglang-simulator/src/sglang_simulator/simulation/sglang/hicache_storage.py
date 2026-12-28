@@ -3,6 +3,8 @@ from __future__ import annotations
 import fcntl
 import os
 import sqlite3
+import stat
+import tempfile
 import threading
 from contextlib import contextmanager
 from typing import Any, Iterable, Iterator, List, Optional, Sequence
@@ -201,12 +203,46 @@ class MockHiCacheStorage(HiCacheStorage):
         )
         return conn
 
+    def _stage_legacy_sqlite_db(self, legacy_keys: Sequence[str]) -> None:
+        parent_dir = os.path.dirname(self.storage_file_path) or "."
+        mode = stat.S_IMODE(os.stat(self.storage_file_path).st_mode)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{os.path.basename(self.storage_file_path)}.",
+            suffix=".tmp",
+            dir=parent_dir,
+        )
+        os.close(fd)
+        try:
+            conn = sqlite3.connect(tmp_path, timeout=30.0, isolation_level=None)
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS hicache_entries (storage_key TEXT PRIMARY KEY)"
+                )
+                if legacy_keys:
+                    with _write_tx(conn):
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO hicache_entries (storage_key) VALUES (?)",
+                            ((k,) for k in legacy_keys),
+                        )
+            finally:
+                conn.close()
+            os.chmod(tmp_path, mode)
+            for ext in ("-wal", "-shm"):
+                sidecar = f"{self.storage_file_path}{ext}"
+                if os.path.exists(sidecar):
+                    os.unlink(sidecar)
+            os.replace(tmp_path, self.storage_file_path)
+        except BaseException:
+            for candidate in (tmp_path, f"{tmp_path}-journal"):
+                if os.path.exists(candidate):
+                    os.unlink(candidate)
+            raise
+
     def _ensure_db_initialized(self) -> None:
         lock_path = f"{self.storage_file_path}.lock"
         with open(lock_path, "a+", encoding="utf-8") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                legacy_keys: list[str] = []
                 if (
                     os.path.exists(self.storage_file_path)
                     and os.path.getsize(self.storage_file_path) > 0
@@ -220,18 +256,9 @@ class MockHiCacheStorage(HiCacheStorage):
                             legacy_keys = list(
                                 dict.fromkeys(s for line in f if (s := line.strip()))
                             )
-                        os.unlink(self.storage_file_path)
+                        self._stage_legacy_sqlite_db(legacy_keys)
 
-                conn = self._open_configured_connection()
-                try:
-                    if legacy_keys:
-                        with _write_tx(conn):
-                            conn.executemany(
-                                "INSERT OR IGNORE INTO hicache_entries (storage_key) VALUES (?)",
-                                [(k,) for k in legacy_keys],
-                            )
-                finally:
-                    conn.close()
+                self._open_configured_connection().close()
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
