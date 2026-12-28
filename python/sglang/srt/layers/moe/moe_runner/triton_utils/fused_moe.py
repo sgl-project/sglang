@@ -41,6 +41,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_musa,
     is_xpu,
 )
@@ -64,6 +65,7 @@ _is_cpu = is_cpu()
 _use_aiter = use_aiter()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
+_is_mlu = is_mlu()
 
 
 if _is_cuda:
@@ -99,7 +101,7 @@ elif _is_musa:
 
 # Try to import vllm_ops for non-CUDA/HIP/XPU platforms
 _has_vllm_ops = False
-if not _is_cuda and not _is_hip and not _is_xpu:
+if not _is_cuda and not _is_hip and not _is_xpu and not _is_mlu:
     try:
         from vllm import _custom_ops as vllm_ops
 
@@ -461,7 +463,7 @@ def swiglu_no_interleaved_with_alpha_and_limit(x, gemm1_alpha, gemm1_limit):
 
 @functools.lru_cache()
 def _moe_support_tma():
-    return support_tensor_descriptor()
+    return not _is_mlu and support_tensor_descriptor()
 
 
 def tuned_moe_configs_use_tma(w2: torch.Tensor) -> bool:
@@ -965,6 +967,10 @@ def _fused_moe_kernel_sequence(
             )
         elif _is_musa:
             intermediate_cache2 = _silu_and_mul_musa(intermediate_cache1.view(-1, N))
+        elif _is_mlu:
+            gate, up = intermediate_cache1.chunk(2, dim=-1)
+            torch.mul(F.silu(gate), up, out=intermediate_cache2)
+            del gate, up, gemm1_out
         else:
             if _has_vllm_ops:
                 vllm_ops.silu_and_mul(
@@ -1030,12 +1036,6 @@ def _fused_moe_kernel_sequence(
 
     del intermediate_cache1
 
-    intermediate_cache3 = torch.empty(
-        (num_tokens, topk, w2.shape[1]),
-        device=hidden_states.device,
-        dtype=hidden_states.dtype,
-    )
-
     # LoRA hooks force the second kernel to write to intermediate_cache3 so
     # hooks.after_down can inspect/modify it before reduction. Non-unit routed
     # scaling also needs the intermediate because the reduction applies it.
@@ -1043,6 +1043,15 @@ def _fused_moe_kernel_sequence(
         not no_combine
         and (topk != 1 or hooks or routed_scaling_factor not in (None, 1.0))
     )
+    if _is_mlu and not no_combine and not _use_intermediate:
+        # GEMM2 writes directly to the output. Combine only needs its top-1 shape.
+        intermediate_cache3 = out_hidden_states.unsqueeze(1)
+    else:
+        intermediate_cache3 = torch.empty(
+            (num_tokens, topk, w2.shape[1]),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
 
     out_slice = None
     if use_fused_moe_sum_all_reduce:
@@ -1213,6 +1222,16 @@ def moe_combine_topk(
                 out_hidden_states,
                 routed_scaling_factor,
             )
+    elif (
+        _is_mlu and topk == 1 and routed_scaling_factor == 1.0 and not _use_intermediate
+    ):
+        pass  # GEMM2 wrote directly into out_hidden_states.
+    elif (
+        _is_mlu
+        and routed_scaling_factor == 1.0
+        and intermediate_cache3.dtype == torch.bfloat16
+    ):
+        torch.sum(intermediate_cache3, dim=1, out=out_hidden_states)
     else:
         if _has_vllm_ops:
             vllm_ops.moe_sum(

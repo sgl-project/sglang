@@ -221,7 +221,8 @@ class ExecFeatures(msgspec.Struct):
         Optional[bool],
         Arg(
             help="Enable DeepSeek-V4.1 decoder SWA bounded replay. Defaults on "
-            "for supported configurations. Not numerically equivalent to full "
+            "for supported configurations. On Ascend A2, opt in on the eager "
+            "prefill server with CANN 9.2. Not numerically equivalent to full "
             "prefill; requests for prompt logprobs compute every prompt row. Use "
             "--no-enable-decoder-swa-bounded-replay to retain full prefill, e.g. "
             "for RL rollouts whose logprobs must match the trainer.",
@@ -714,7 +715,7 @@ class ExecMamba(msgspec.Struct):
     linear_attn_verify_backend: A[
         Optional[str],
         Arg(
-            help="Override the kernel backend for linear attention speculative target-verify. If not set, follows the decode backend (flashinfer decode -> flashinfer verify, otherwise triton). KDA supports triton, nv_cutedsl, and flashinfer verify backends. aiter (ROCm, GDN only) runs linear-chain verify on aiter's FlyDSL kernels.",
+            help="Override the kernel backend for linear attention speculative target-verify. If not set, follows the decode backend (flashinfer decode -> flashinfer verify, except KDA with --enable-linear-replayssm-spec which falls back to triton; otherwise triton). KDA supports triton, nv_cutedsl, and flashinfer verify backends (flashinfer verify is unsupported with --enable-linear-replayssm-spec). aiter (ROCm, GDN only) runs linear-chain verify on aiter's FlyDSL kernels.",
             choices=LINEAR_ATTN_KERNEL_BACKEND_CHOICES + ["nv_cutedsl", "aiter"],
         ),
     ] = None
@@ -1024,6 +1025,7 @@ class ExecMoe(msgspec.Struct):
             "pplx",
             "flashinfer_megamoe",
             "mscclpp",
+            "mlu",
         ]
         | None,
         Arg(
@@ -1044,6 +1046,7 @@ class ExecMoe(msgspec.Struct):
                 "ascend_ops",
                 "flashinfer_megamoe",
                 "mscclpp",
+                "mlu",
             ],
             resolvable=True,
             fallback="none",
@@ -1375,7 +1378,7 @@ class ExecOffload(msgspec.Struct):
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
             "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
-            "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
+            "auto|all_reduce|reduce_scatter|all_to_all|peer_read|all_gather; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
             "'group_store'. NPU host offload also accepts 'pool' with "
             "'store_url', 'world_size', 'contribute' (boolean), and optional "
