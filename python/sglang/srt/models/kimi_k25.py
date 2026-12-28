@@ -28,11 +28,13 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+from sglang.srt.layers.quantization.vision import resolve_vision_quant_config
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -49,6 +51,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
+    should_skip_vision_tower,
 )
 from sglang.srt.utils import is_cuda, is_npu, is_sail
 
@@ -638,6 +641,7 @@ def _fused_moe_text_config(hf_config):
 
 class KimiK25ForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    vision_weight_prefixes = ("vision_tower.", "mm_projector.")
 
     # Support nvidia/Kimi-K2.5-NVFP4 naming: language_model.layers.*.
     # Ref: HF config.json for nvidia/Kimi-K2.5-NVFP4
@@ -675,17 +679,23 @@ class KimiK25ForConditionalGeneration(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
-        # Create vision tower
-        self.vision_tower = MoonViT3dPretrainedModel(
-            config.vision_config,
-            use_data_parallel=self.use_data_parallel,
-            quant_config=(
-                quant_config if isinstance(quant_config, ModelSlimConfig) else None
-            ),
-            prefix="vision_tower",
-        )
-        # Create mm projector
-        self.mm_projector = K2VLMultiModalProjector(config.vision_config)
+        if should_skip_vision_tower(config):
+            self.vision_tower = None
+            self.mm_projector = None
+        else:
+            # Create vision tower
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                preserved_types=(ModelSlimConfig,),
+            )
+            self.vision_tower = MoonViT3dPretrainedModel(
+                config.vision_config,
+                use_data_parallel=self.use_data_parallel,
+                quant_config=vision_quant_config,
+                prefix="vision_tower",
+            )
+            # Create mm projector
+            self.mm_projector = K2VLMultiModalProjector(config.vision_config)
 
         self.language_model = None
         if not config.encoder_only:
@@ -705,7 +715,11 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
         # Ensure that the dtype of the vision_tower and mm_projector matches that of the language_model.
         # This solves the dtype mismatch issue when using device_map="auto" and torch_dtype.
-        if self.language_model is not None and hasattr(self.language_model, "dtype"):
+        if (
+            self.vision_tower is not None
+            and self.language_model is not None
+            and hasattr(self.language_model, "dtype")
+        ):
             target_dtype = self.language_model.dtype
             self.vision_tower = self.vision_tower.to(dtype=target_dtype)
             self.mm_projector = self.mm_projector.to(dtype=target_dtype)
@@ -724,6 +738,7 @@ class KimiK25ForConditionalGeneration(nn.Module):
         super().__setattr__(name, value)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.vision_tower, type(self).__name__)
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
@@ -869,13 +884,13 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
         vision_params = (
             None
-            if self.config.language_only
+            if self.config.language_only or self.vision_tower is None
             else dict(self.named_parameters(remove_duplicate=False))
         )
 
         def stream_language_weights():
             for name, loaded_weight in weights:
-                if "vision_tower" in name or "mm_projector" in name:
+                if name.startswith(self.vision_weight_prefixes):
                     if vision_params is None:
                         continue
                     vname = (
