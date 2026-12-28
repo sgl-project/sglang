@@ -67,9 +67,10 @@ Refer to the [official SGLang installation guide](../../../docs/get-started/inst
 
 Use the selector below to generate the deployment command for your variant and hardware.
 
-import { MiMoV25Deployment } from '/src/snippets/autoregressive/mimo-v25-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/XiaomiMiMo/mimo-v25.jsx";
 
-<MiMoV25Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 

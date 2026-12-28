@@ -185,11 +185,11 @@ sgl-eval run mmmu_pro \\
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       router: {
@@ -211,7 +211,7 @@ sgl-eval run mmmu_pro \\
         { id: "file",      label: "File" },
         { id: "mooncake",  label: "Mooncake" },
         { id: "hf3fs",     label: "HF3FS" },
-        { id: "nixl",      label: "NiXL" },
+        { id: "nixl",      label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },

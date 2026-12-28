@@ -197,6 +197,9 @@ impl CoreOutput {
             extras.in_lp_idx = delta_extras.in_lp_idx.clone();
             extras.in_lp_txt = delta_extras.in_lp_txt.clone();
         }
+        if delta_extras.in_prompt_columns.is_some() {
+            extras.in_prompt_columns = delta_extras.in_prompt_columns.clone();
+        }
         // The values, ids and weights are slices of the frame: cloning them
         // copies no elements.
         if !delta_extras.in_top_lens.is_empty() {
@@ -563,8 +566,8 @@ fn hidden_state_rows(values: &[f32], lengths: &[u32]) -> Vec<api::HiddenStateRow
 fn finish_reason(reason: &FinishReason) -> api::FinishReason {
     use api::finish_reason::Kind;
     let kind = match reason {
-        FinishReason::Known(FinishKind::Stop { matched }) => Kind::Stop(api::FinishStop {
-            matched: matched.as_ref().map(matched_value),
+        FinishReason::Known(FinishKind::Stop(stop)) => Kind::Stop(api::FinishStop {
+            matched: stop.matched.as_ref().map(matched_value),
         }),
         FinishReason::Known(FinishKind::Length {
             length,
@@ -575,11 +578,18 @@ fn finish_reason(reason: &FinishReason) -> api::FinishReason {
                 position: stop.position,
             }),
         }),
-        FinishReason::Known(FinishKind::Abort(abort)) => Kind::Abort(Box::new(api::FinishAbort {
-            message: abort.message.clone(),
-            status_code: abort.status_code.map(u32::from),
-            err_type: abort.err_type.clone(),
-        })),
+        FinishReason::Known(FinishKind::Abort(abort)) if abort.extra.is_empty() => {
+            Kind::Abort(Box::new(api::FinishAbort {
+                message: abort.message.clone(),
+                status_code: abort.status_code.map(u32::from),
+                err_type: abort.err_type.clone(),
+            }))
+        }
+        // The schema's abort has no other keys: written as the scheduler sent
+        // it, less the `error_frame` a stream ends on.
+        FinishReason::Known(FinishKind::Abort(_)) => {
+            Kind::Unknown(serde_json::to_string(reason).unwrap_or_default())
+        }
         // The passthrough arm keeps the raw map as JSON text, the proto's own
         // encoding for a `type` this build does not know.
         FinishReason::Unknown(fields) => {
@@ -932,6 +942,49 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&text).unwrap(),
             serde_json::json!({"type": "novel", "detail": 3})
+        );
+    }
+
+    /// An abort maps to the schema's abort only without other keys, which
+    /// `FinishAbort` cannot carry; with them it is the passthrough arm's JSON
+    /// text, other keys kept and `error_frame` left out.
+    #[test]
+    fn abort_with_other_keys_passes_through_as_json_text() {
+        let abort = serde_json::json!({
+            "type": "abort",
+            "message": "backend lost",
+            "status_code": null,
+            "err_type": "media",
+        });
+        let mut with_frame = abort.clone();
+        with_frame["error_frame"] = serde_json::json!({"message": "unsanitized"});
+        let reason: FinishReason = serde_json::from_value(with_frame).unwrap();
+        assert_eq!(
+            finish_reason(&reason).kind,
+            Some(api::finish_reason::Kind::Abort(Box::new(
+                api::FinishAbort {
+                    message: Some("backend lost".into()),
+                    status_code: None,
+                    err_type: Some("media".into()),
+                }
+            )))
+        );
+
+        let mut with_keys = abort.clone();
+        with_keys["origin"] = "backend-1".into();
+        with_keys["error_frame"] = serde_json::json!({"message": "unsanitized"});
+        let reason: FinishReason = serde_json::from_value(with_keys).unwrap();
+        let api::FinishReason {
+            kind: Some(api::finish_reason::Kind::Unknown(text)),
+        } = finish_reason(&reason)
+        else {
+            panic!("an abort with other keys takes the passthrough arm");
+        };
+        let mut expected = abort;
+        expected["origin"] = "backend-1".into();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            expected
         );
     }
 }

@@ -75,20 +75,19 @@ sglang serve \
     </tr>
     <tr>
       <td><code>SGLANG_PROFILE_WITH_STACK</code></td>
-      <td>Record Python call stack (True / False)</td>
+      <td>Record Python call stack (<code>true</code> or <code>1</code> enables; any other value disables)</td>
       <td><code>True</code></td>
     </tr>
     <tr>
       <td><code>SGLANG_PROFILE_RECORD_SHAPES</code></td>
-      <td>Record operator input shapes (True / False)</td>
+      <td>Record operator input shapes (<code>true</code> or <code>1</code> enables; any other value disables)</td>
       <td><code>True</code></td>
     </tr>
   </tbody>
 </table>
 
-<Note>
-Priority order: **API parameter > Environment variable > Default value**.
-</Note>
+See [Full Parameter Reference](#3-full-parameter-reference) for how these environment variables combine with
+`/start_profile` request fields.
 
 ### 2. Collection Methods
 
@@ -121,7 +120,7 @@ produce identical results — choose the most convenient one.
       <td>Set <code>num_steps</code>, auto-stops and generates output</td>
     </tr>
     <tr>
-      <td>C: server_traffic --profile</td>
+      <td>C: server_traffic <code>{"--profile"}</code></td>
       <td>No</td>
       <td>No</td>
       <td>Benchmark + profiling in one command</td>
@@ -194,7 +193,7 @@ curl http://127.0.0.1:30000/generate \
   -d '{"text": "Hello", "sampling_params": {"max_new_tokens": 32}}'
 ```
 
-#### Method C: server_traffic --profile
+#### Method C: `server_traffic --profile`
 
 Use SGLang's built-in `server_traffic` with the `--profile` flag.
 **Automatically handles `/start_profile` and `/stop_profile`** — no manual API
@@ -252,33 +251,38 @@ On Ascend NPU, SGLang's compatibility helper applies the profiler replacements t
     <tr><th>Parameter</th><th>Description</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>--profile</code></td><td>Enable auto profiling start/stop</td></tr>
-    <tr><td><code>--admin-api-key</code></td><td>The server's admin API key, required by <code>--profile</code> (default: <code>SGLANG_ADMIN_API_KEY</code>)</td></tr>
-    <tr><td><code>--profile-steps N</code></td><td>Auto-stop after N steps (skips /stop_profile)</td></tr>
-    <tr><td><code>--profile-output-dir</code></td><td>Trace output directory</td></tr>
+    <tr><td><code>{"--profile"}</code></td><td>Enable auto profiling start/stop</td></tr>
+    <tr><td><code>{"--admin-api-key"}</code></td><td>The server's admin API key, required by <code>{"--profile"}</code> (default: <code>SGLANG_ADMIN_API_KEY</code>)</td></tr>
+    <tr><td><code>{"--profile-steps N"}</code></td><td>Auto-stop after N steps (skips /stop_profile)</td></tr>
+    <tr><td><code>{"--profile-output-dir"}</code></td><td>Trace output directory</td></tr>
   </tbody>
 </table>
 
 #### Method D: sglang.profiler CLI
 
-Use the `sglang.profiler` CLI module, which automatically sends
-`/start_profile` and waits for completion. **Start `sglang.profiler` first,
-then send inference requests** (otherwise there are no steps to capture and the
-profiler will wait indefinitely).
+Use `sglang.profiler` to send `/start_profile`; the CLI exits once the server
+accepts the request. The server profiles asynchronously for the requested number
+of steps and then parses the trace, logging `Profiling starts.` and
+`Profiling done.`.
+
+**Start the CLI before sending inference requests.** Steps executed before the
+server starts profiling are not captured. On the TP=1 setup used in this guide,
+an idle session stays open until you call `/stop_profile`, and a second profile
+started while one is active fails with HTTP 500; the server logs
+`Profiling is already in progress. Call /stop_profile first.` With DP attention,
+idle batches can still advance the step count and stop the session automatically.
 
 ```bash Command
-# Terminal 1: Start sglang.profiler first (sends /start_profile, then waits for completion)
+# Terminal 1: Send /start_profile (the CLI exits after the request is accepted)
 python3 -m sglang.profiler \
   --url http://127.0.0.1:30000 \
   --output-dir ./my_profiles \
-  --num-steps 3 \
-  --cpu --gpu &
+  --num-steps 3
 ```
 
 ```bash Command
-# Terminal 2: Wait for "Waiting for N steps" output from Terminal 1, then send requests.
-# The profiler starts recording once /start_profile is received by the server.
-# Requests sent before the server receives /start_profile will not be captured.
+# Terminal 2: Wait for the CLI to exit, then send requests.
+# Requests sent before the server receives /start_profile are not captured.
 curl http://127.0.0.1:30000/generate \
   -H "Content-Type: application/json" \
   -d '{"text": "Hello", "sampling_params": {"max_new_tokens": 32}}'
@@ -302,14 +306,6 @@ python3 -m sglang.benchmark.server_traffic \
   --profile-output-dir ./my_profiles
 ```
 
-<Note>
-`sglang.profiler` is essentially a CLI wrapper around the `/start_profile` API.
-Advanced options like `--profile-by-stage` are also supported. On Ascend NPU,
-trace flushing is asynchronous and may take a while — the CLI may occasionally
-block waiting for flush. If it times out, use Method B (API auto-stop) or
-Method C (server_traffic --profile) instead.
-</Note>
-
 **`sglang.profiler` CLI parameters:**
 
 <table>
@@ -317,21 +313,22 @@ Method C (server_traffic --profile) instead.
     <tr><th>Parameter</th><th>Description</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>--url</code></td><td>SGLang server address</td></tr>
-    <tr><td><code>--admin-api-key</code></td><td>The server's admin API key, required by <code>/start_profile</code> (default: <code>SGLANG_ADMIN_API_KEY</code>)</td></tr>
+    <tr><td><code>{"--url"}</code></td><td>SGLang server address</td></tr>
+    <tr><td><code>{"--admin-api-key"}</code></td><td>The server's admin API key, required by <code>/start_profile</code> (default: <code>SGLANG_ADMIN_API_KEY</code>)</td></tr>
     <tr>
-      <td><code>--output-dir</code></td>
-      <td>Output directory (defaults to <code>SGLANG_TORCH_PROFILER_DIR</code>)</td>
+      <td><code>{"--output-dir"}</code></td>
+      <td>A timestamp subdirectory is created under this directory; defaults to <code>SGLANG_TORCH_PROFILER_DIR</code>, falling back to <code>/tmp</code></td>
     </tr>
-    <tr><td><code>--num-steps</code></td><td>Number of steps to profile</td></tr>
+    <tr><td><code>{"--num-steps"}</code></td><td>Number of steps to profile</td></tr>
     <tr>
-      <td><code>--profile-by-stage</code></td>
+      <td><code>{"--profile-by-stage"}</code></td>
       <td>Profile prefill / decode stages separately</td>
     </tr>
-    <tr><td><code>--profile-prefix</code></td><td>Trace filename prefix</td></tr>
+    <tr><td><code>{"--profile-prefix"}</code></td><td>Trace filename prefix</td></tr>
+    <tr><td><code>{"--merge-profiles"}</code></td><td>Merge profiles from all ranks into a single trace file (not supported for <code>{"*_ascend_pt"}</code> traces on Ascend NPU: the merger only discovers <code>{"*.trace.json.gz"}</code> rank files; view each node's <code>trace_view.json</code> instead; see <a href="#5-viewing-results">Viewing Results</a>)</td></tr>
     <tr>
-      <td><code>--cpu</code> / <code>--gpu</code> / <code>--mem</code> / <code>--rpd</code></td>
-      <td>Activity types to collect</td>
+      <td><code>{"--cpu"}</code> / <code>{"--gpu"}</code> / <code>{"--mem"}</code> / <code>{"--rpd"}</code></td>
+      <td>Activity types to collect (<code>{"--cpu"}</code> and <code>{"--gpu"}</code> are enabled by default)</td>
     </tr>
   </tbody>
 </table>
@@ -340,6 +337,17 @@ Method C (server_traffic --profile) instead.
 
 All methods ultimately send a `/start_profile` request to the server. The full
 set of supported parameters:
+
+<Note>
+The table lists `/start_profile` request body fields. `output_dir` falls back in
+this order: request `output_dir` > `SGLANG_TORCH_PROFILER_DIR` > `/tmp`.
+
+`with_stack` and `record_shapes` are enabled by default. Set either the request
+field or its environment variable (`SGLANG_PROFILE_WITH_STACK` /
+`SGLANG_PROFILE_RECORD_SHAPES`) to `false` to disable it. When set, an environment
+variable must be `true` or `1` (case-insensitive) to keep the option enabled; any
+other value disables it.
+</Note>
 
 <table>
   <thead>
@@ -370,7 +378,7 @@ set of supported parameters:
       <td>
         Step index to start profiling (inclusive), for skipping warmup
       </td>
-      <td>0</td>
+      <td>None</td>
     </tr>
     <tr>
       <td><code>activities</code></td>
@@ -378,7 +386,7 @@ set of supported parameters:
         Activity types: CPU, GPU, MEM, RPD. On Ascend NPU, only CPU and GPU are supported.
         MEM depends on CUDA memory APIs and will be silently ignored. RPD requires ROCm and will cause an error.
       </td>
-      <td><code>["CPU", "GPU"]</code></td>
+      <td><code>{"[\"CPU\", \"GPU\"]"}</code></td>
     </tr>
     <tr>
       <td><code>profile_by_stage</code></td>
@@ -409,10 +417,25 @@ set of supported parameters:
     <tr>
       <td><code>profile_stages</code></td>
       <td>
-        Stages to profile, e.g., <code>["prefill", "decode"]</code>.
+        Stages to profile, e.g., <code>{"[\"prefill\", \"decode\"]"}</code>.
         Requires <code>profile_by_stage</code>
       </td>
       <td>None</td>
+    </tr>
+    <tr>
+      <td><code>profile_id</code></td>
+      <td>Identifier attached to the profiling session; defaults to a timestamp</td>
+      <td><code>timestamp</code> (server-generated)</td>
+    </tr>
+    <tr>
+      <td><code>merge_profiles</code></td>
+      <td>Merge profiles from all ranks into a single trace (not supported for <code>{"*_ascend_pt"}</code> traces on Ascend NPU: the merger only discovers <code>{"*.trace.json.gz"}</code> rank files; view each node's <code>trace_view.json</code> instead; see <a href="#5-viewing-results">Viewing Results</a>)</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>detailed_annotations</code></td>
+      <td>Add iteration-level annotations (KV / request aggregates) for roofline-style analysis</td>
+      <td><code>false</code></td>
     </tr>
   </tbody>
 </table>
@@ -445,16 +468,21 @@ them via:
 [2026-05-19 13:23:32] Profiling done. Traces are saved to: /tmp/1779196995.6948605
 ```
 
-- **CLI output**: `sglang.profiler` outputs `Dump profiling traces to <path>`
+- **CLI output**: `sglang.profiler` prints `Dump profiling traces to <path>`
+  and `Waiting for N steps and the trace to be flushed.... (profile_by_stage=...)`
+  before sending `/start_profile`. These lines do not mean the CLI is waiting:
+  it exits after the server accepts the request, and actual progress is reported
+  in the server log.
 
 ```text
 Dump profiling traces to /tmp/1779243331.3219
-Waiting for 10 steps and the trace to be flushed.... (profile_by_stage=False)
+Waiting for 3 steps and the trace to be flushed.... (profile_by_stage=False)
 ```
 
 The directory structure is
 `<output_dir>/<hostname>_<pid>_<timestamp>_ascend_pt/`. When using Method C
-(`server_traffic --profile`), a timestamp subdirectory is added:
+(`server_traffic --profile`) or Method D (`sglang.profiler`), a timestamp
+subdirectory is added:
 `<output_dir>/<timestamp>/<hostname>_<pid>_<timestamp>_ascend_pt/`. Always check the server log for the exact path:
 `Profiling done. Traces are saved to: <path>`.
 
@@ -496,7 +524,7 @@ files — **no need to manually call `analyse()`**:
 <Note>
 In a multi-node deployment, each node generates its own trace files.
 To merge them into a single unified trace, set `"merge_profiles": true` in the `/start_profile` request.
-However, on Ascend NPU, the merge feature does **not** fully support the `*_ascend_pt` format — merged results may be incomplete or incorrect.
+However, on Ascend NPU, the merge feature does **not** support the `*_ascend_pt` format: the merger only discovers `*.trace.json.gz` rank files.
 It is recommended to view `trace_view.json` on each node individually instead.
 For more details, see [Benchmark and Profiling](/docs/developer_guide/benchmark_and_profiling#profiler-trace-merger-for-distributed-traces).
 </Note>
@@ -541,8 +569,8 @@ If the original data is still needed, back it up before running `analyse()`.
   capture specifically, use `--enable-profile-cuda-graph` — traces are saved to
   `SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/`.
 - **Multi-node deployment**: In multi-node environments, performance data is
-  distributed across nodes. On Ascend NPU, the `merge_profiles` feature has
-  limited support — check `*_ascend_pt/ASCEND_PROFILER_OUTPUT/trace_view.json`
+  distributed across nodes. On Ascend NPU, the `merge_profiles` feature does not
+  support `*_ascend_pt` traces — check `*_ascend_pt/ASCEND_PROFILER_OUTPUT/trace_view.json`
   on each node individually. In PD disaggregation mode, prefill and decode
   workers must be profiled separately — see
   [Profile In PD Disaggregation Mode](/docs/developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode).
