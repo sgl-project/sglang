@@ -66,10 +66,14 @@ class _FakeListener:
         metrics_delay=0.0,
         serves_metrics=False,
         stream_barrier=None,
+        drop_finish_indices=(),
+        emit_done=True,
     ):
         self.first_chunk_delay = first_chunk_delay
         self.chunk_delay = chunk_delay
         self.status = status
+        self.drop_finish_indices = frozenset(drop_finish_indices)
+        self.emit_done = emit_done
         self.server_info = {}
         self.requests = []
         self.completed_streams = 0
@@ -128,7 +132,12 @@ class _FakeListener:
                         for index, n in enumerate(lengths):
                             if step > n:
                                 continue
-                            finish = {"type": "length"} if step == n else None
+                            finish = (
+                                {"type": "length"}
+                                if step == n
+                                and index not in listener.drop_finish_indices
+                                else None
+                            )
                             chunk = {
                                 "index": index,
                                 "meta_info": {
@@ -144,7 +153,8 @@ class _FakeListener:
                         self.wfile.write(b": " + b"x" * 508 + b"\n\n")
                         self.wfile.flush()
                         time.sleep(listener.chunk_delay)
-                    self.wfile.write(b"data: [DONE]\n\n")
+                    if listener.emit_done:
+                        self.wfile.write(b"data: [DONE]\n\n")
                     listener.completed_streams += 1
                     count(body)
                 except (BrokenPipeError, ConnectionResetError):
@@ -344,6 +354,28 @@ class TestDpListenerSplit(CustomTestCase):
             self._run(rank0)
         # The failure stopped rank 0's stream instead of waiting for its end.
         self.assertEqual(rank0.completed_streams, 0)
+
+    def test_started_request_without_finish_reason_fails(self):
+        """A stream that ends before a started row emits finish_reason must fail."""
+        for emit_done in (False, True):
+            with self.subTest(emit_done=emit_done):
+                base = self._listener(
+                    serves_metrics=True,
+                    drop_finish_indices=(1,),
+                    emit_done=emit_done,
+                )
+                base.server_info = _server_info([])
+                with self.assertRaisesRegex(RuntimeError, r"\[1\]"):
+                    self._run(base)
+
+    def test_complete_stream_without_done_marker_succeeds(self):
+        """Omitting data: [DONE] must succeed when every row emits finish_reason."""
+        base = self._listener(serves_metrics=True, emit_done=False)
+        base.server_info = _server_info([])
+
+        (result,) = self._run(base)
+
+        self.assertEqual(result.total_output_tokens, 15)
 
 
 class TestConnectWithBaseUrl(CustomTestCase):
