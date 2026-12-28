@@ -52,13 +52,13 @@ Use `server_traffic` by default.
   python3 -m sglang.benchmark.server_traffic --backend sglang --num-prompts 10 --request-rate inf
   ```
 
-**`server_batch`** sends one batch as one HTTP request to a running server. The server never reaches a steady state, so the metrics are biased.
+**`server_batch`** launches a server or connects to an existing one with `--base-url`. It sends the batch in one HTTP request on a shared endpoint. When the server advertises separate data-parallel listeners, it assigns prompts round-robin and sends a request to each listener with work. A single wave includes the time to fill and drain the batch.
 
   ```bash Command
   python3 -m sglang.benchmark.server_batch --base-url http://127.0.0.1:30000 --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch-size 32 --input-len 256 --output-len 32
   ```
 
-  - Pass `--enable-multi-batch` and set `--batch-size` to a multiple of the server's `--max-running-requests` to stabilize throughput measurements. Surplus requests are queued by the scheduler and promoted batch-by-batch, amortizing per-request prefill and first-step transients into steady-state decode. Under this flag, only `overall_throughput` is authoritative; `input_throughput`, `output_throughput`, `last_ttft`, and ITL include cross-batch queueing in their denominators and should be treated as informational.
+  - To exercise `--enable-multi-batch`, choose `--batch-size` strictly above the effective running limit across ranks. For example, with two ranks that each allow four running requests, a batch of eight fits in one wave and a batch of sixteen can fill two. The scheduler admits queued requests as slots free up. Compare `overall_throughput` across runs. The other rates, last TTFT, and ITL can reflect queueing between waves.
   - Pass `--disable-ignore-eos` with real prompts, where decoding past EOS would push the output toward gibberish. Requests then stop early, so whole-run `output_throughput`/ITL include the decaying-batch tail; the report adds steady-state columns over the window where every request is still decoding (last request's first token to first request's finish). Replay recorded traffic with `--dataset-name sharegpt` or `--dataset-name custom --dataset-path <conversations.jsonl>`; recorded completion lengths are ignored and `--output-len` caps `max_new_tokens`. For OpenAI-format traces with per-request parameters, use `server_traffic`.
   - Pass `--lora-name <name>` to route every prompt through a pre-loaded LoRA adapter. Requires the server to be launched with `--enable-lora --lora-paths <name>=<path>`.
 
