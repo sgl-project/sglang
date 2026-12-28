@@ -586,12 +586,22 @@ class TestSnapshotLoader(CustomTestCase):
         reader.published = {
             k: torch.arange(m.nbytes, dtype=torch.uint8) for k, m in metadata.items()
         }
+        from sglang.srt.weight_cache.local_daemon import LocalDaemonSource
+
         peer = _MemorySource((manifest, reader))
         store = _MemoryStore()
+        config = _load_config(
+            weight_cache_mode="client",
+            weight_cache_socket="/nonexistent/sglang_weight_cache.sock",
+        )
+        local = LocalDaemonSource(config)
         loader = snapshot_loader.SnapshotLoader(
-            _load_config(), sources=[peer, store], publisher=store
+            config, sources=[local, peer, store], publisher=store
         )
         with (
+            mock.patch.object(
+                snapshot_loader, "path_checkpoint_id", return_value="rev1"
+            ),
             self._owner_parts(),
             _topology(),
             mock.patch.object(load_diff, "install", install),
@@ -743,27 +753,24 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(store.get_committed_version(group_tag="group"), "old")
         self.assertEqual(list(store.staged), [("rank", "old")])
 
-    def test_preselected_snapshot_peer_miss_closes_reader_without_fallback(self):
+    def test_ranks_must_agree_on_the_source_protocol_before_fetch(self):
         reader = _MemoryTransport()
-        loader = snapshot_loader.SnapshotLoader(
-            _load_config(),
-            sources=[_MemorySource((_manifest(), reader))],
-            selection=snapshot_loader.SnapshotSelection(_spec(), "v1"),
-        )
+        loader = _loader(_load_config(), found=(_manifest(), reader))
         sync = _sync_failing_at(
-            peer_payload=msgspec.msgpack.encode(LookupStatus(found=False)),
-            peer_payload_at=1,
+            peer_payload=msgspec.msgpack.encode(
+                LookupStatus(found=True, agreement_key=b"other-protocol")
+            ),
+            peer_payload_at=2,
         )
         with (
             self._owner_parts(sync_ranks=sync),
             _topology(),
-            mock.patch.object(loader, "_load_raw") as raw,
-            self.assertRaisesRegex(RuntimeError, "selected snapshot is no longer"),
+            mock.patch.object(validator, "check_format"),
+            self.assertRaisesRegex(RuntimeError, "disagree on the source protocol"),
         ):
             loader.load_model(model_config=_model_config(), device_config=_CPU)
         self.assertTrue(reader.closed)
         self.assertEqual(reader.fetches, 0)
-        raw.assert_not_called()
 
     def test_peer_rank_miss_releases_hit_before_store_lookup(self):
         reader, disk = _MemoryTransport(), _MemoryTransport()

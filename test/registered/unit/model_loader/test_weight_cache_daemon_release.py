@@ -179,19 +179,17 @@ class TestDaemonEntryPoint(CustomTestCase):
             def __init__(self, **kwargs):
                 self.server_args = kwargs["server_args"]
                 self.pp_rank, self.tp_rank = 0, rank
-                self.transport_backend = SimpleNamespace(name="torch_ipc")
+                self.gpu_id = kwargs["gpu_id"]
+                self.publisher = SimpleNamespace(
+                    backend_name="torch_ipc", publish=lambda **kwargs: step("export")
+                )
 
             def _load_weights(self):
                 step("load")
                 spec = SimpleNamespace(
-                    quant_method="",
-                    expert_placement="",
                     digest=lambda include_rank: str(rank) if include_rank else "common",
                 )
                 return spec, 0, None
-
-            def _export_weights(self, *args):
-                step("export")
 
             def release_nccl_communicators(self):
                 step("release")
@@ -225,7 +223,7 @@ class TestDaemonEntryPoint(CustomTestCase):
             mock.patch.object(
                 daemon,
                 "WeightCacheDaemon",
-                return_value=FakeDaemon(server_args=server_args),
+                return_value=FakeDaemon(server_args=server_args, gpu_id=2),
             ) as factory,
             mock.patch.object(daemon.dist, "is_initialized", return_value=True),
             mock.patch.object(daemon.dist, "get_world_size", return_value=world_size),

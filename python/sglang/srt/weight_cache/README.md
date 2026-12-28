@@ -30,8 +30,9 @@ the same backend.
 1. The leader calls `get_committed_version()` on the current source. Each
    rank calls `lookup()` for its shard at that exact version. The manifest
    and reader transport in `SnapshotLookupResult` stay local to the rank.
-   Ranks verify the version and exchange `LookupStatus(found=...)` before
-   any rank builds the model or fetches weights.
+   Ranks verify the version and compare the `agreement_key` of every hit
+   before construction or transfer. Put group-wide protocol requirements in
+   the key. Device UUIDs, addresses and handles stay local.
 2. A clean miss on any rank releases all partial hits. The rejected source's
    `validate_fallback()` can veto the next source or raw checkpoint load.
    `max_pending_wait` budgets retries on `Pending` separately for each marker
@@ -331,7 +332,30 @@ the same server args and fetches over a real socket; it fails when the two
 specs differ. Add a case there when you add a config step under rule 1, and a
 case that changes the new input under rule 2 and expects a different spec.
 
-## Local VMM snapshots
+## Local daemon loading
+
+For `IPC_CACHE`, the engine creates
+`SnapshotLoader(load_config, sources=(LocalDaemonSource(load_config),))`.
+The loader owns source order, rank agreement, checkpoint fallback and
+validation. A future peer, ModelExpress or storage adapter can join the same
+list. Only the selected source supplies a reader transport. A publisher can
+remain available for write-back even when a different source wins.
+
+Each rank has its own local daemon. The source's optional `probe()` checks
+the socket and protocol when the loader reaches this source. The first
+version vote also compares presence, format, backend and publication across
+ranks. In client mode, unanimous absence allows the next source, or the
+original checkpoint loader if the list is exhausted. An absent daemon alone
+requires no checkpoint fingerprint. Required-daemon absence, partial hits,
+configuration mismatches and failures after selection stop the load.
+
+[`create_daemon_publisher()`](daemon_publisher.py) selects a
+`LocalDaemonPublisher` for eligible VMM snapshots. For other configurations,
+`NamedTensorPublisher` owns the existing named-tensor transport and
+`NamedTensorReader` binds those tensors to the model. These publications
+lack a load-diff and attestation and cannot be written back as snapshots.
+
+### Local VMM snapshots
 
 With `--weight-cache-transport vmm_fd`, the daemon uses the snapshot path for
 unquantized CUDA BF16 `Qwen3ForCausalLM` with tensor parallelism and an eligible
