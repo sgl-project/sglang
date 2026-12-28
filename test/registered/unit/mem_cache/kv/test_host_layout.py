@@ -85,6 +85,7 @@ class TestHostLayouts(CustomTestCase):
                                 return_value=SimpleNamespace(
                                     hicache_ratio=1.0,
                                     hicache_size=0,
+                                    hicache_io_backend="kernel",
                                     hicache_mem_layout=layout,
                                 ),
                             ),

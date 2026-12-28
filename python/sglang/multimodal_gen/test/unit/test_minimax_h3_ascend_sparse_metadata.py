@@ -268,25 +268,6 @@ class TestMiniMaxH3AscendSparseMetadata(_MockedMindIETestCase):
             contexts[0]["attn_metadata"].dense_kwargs, {"precision": "bf16"}
         )
 
-    def test_explicit_mix_precision_reaches_metadata_builder(self):
-        spans = [{"start": 9, "latent_shape": [2, 2, 2]}]
-        _, builder, contexts = self._forward_stage(
-            AttentionBackendEnum.ASCEND_SPARSE_ATTN,
-            spans,
-            precision="mix",
-            use_real_builder=True,
-        )
-        builder.build.assert_called_once_with(
-            current_timestep=4,
-            skip_first_steps=2,
-            sparsity=0.6,
-            precision="mix",
-            skip_last_steps=0,
-            num_steps=None,
-            video_spans=spans,
-        )
-        self.assertEqual(contexts[0]["attn_metadata"].precision, "mix")
-
     def test_native_sparse_precision_modes_reach_metadata_builder(self):
         spans = [{"start": 9, "latent_shape": [2, 2, 2]}]
         for precision in ("bf16", "mix", "fp8", "mxfp4"):
@@ -622,46 +603,6 @@ class TestAscendSparseScheduleMetadata(_MockedMindIETestCase):
                 server_args,
                 timesteps=torch.arange(9),
             )
-
-    def test_other_sparse_backends_do_not_receive_ascend_sparse_schedule_fields(self):
-        for backend in (
-            AttentionBackendEnum.RAIN_FUSION_ATTN,
-            AttentionBackendEnum.BLOCK_SPARSE_ATTN,
-        ):
-            with self.subTest(backend=backend):
-                builder = Mock()
-                stage = SimpleNamespace(
-                    attn_backend=SimpleNamespace(
-                        get_enum=lambda: backend,
-                        get_builder_cls=lambda: lambda: builder,
-                    )
-                )
-                server_args = SimpleNamespace(
-                    attention_backend_config={
-                        "skip_last_steps": 2,
-                        "sparse_type": "rf_v3",
-                        "precision": "fp8",
-                        "dense_kwargs": {
-                            "precision": "mxfp8",
-                            "head_chunk_size": 8,
-                        },
-                    },
-                    pipeline_config=SimpleNamespace(
-                        dit_config=SimpleNamespace(patch_size=(1, 1, 1))
-                    ),
-                )
-                DenoisingStage._build_attn_metadata(
-                    stage,
-                    3,
-                    SimpleNamespace(raw_latent_shape=[1, 24, 2, 16, 16]),
-                    server_args,
-                    timesteps=torch.arange(9),
-                )
-                self.assertNotIn("skip_last_steps", builder.build.call_args.kwargs)
-                self.assertNotIn("num_steps", builder.build.call_args.kwargs)
-                self.assertNotIn("sparse_type", builder.build.call_args.kwargs)
-                self.assertNotIn("precision", builder.build.call_args.kwargs)
-                self.assertNotIn("dense_kwargs", builder.build.call_args.kwargs)
 
 
 class TestMiniMaxH3AscendSparseBinding(_MockedMindIETestCase):

@@ -1,6 +1,6 @@
 ---
 name: mechanical-refactor-verify
-description: Make mechanical refactoring (file splits, function moves, module extractions, renames) machine-checkable instead of eyeballed. Reproduce a relocation commit byte-for-byte from faithful primitives, and split an extraction into a verifiable prepare + move + postpare. Use when doing or reviewing such changes.
+description: Machine-verify mechanical refactors (splits, moves, extractions, renames) via prepare/move/postpare.
 user_invocable: true
 argument: "split <base>..<tip> | construct <base>..<tip> [--match REGEX] [--out DIR] | verify --base <base> --branch <branch> --proof <folder> [--jobs N] [--skip-passed]"
 ---

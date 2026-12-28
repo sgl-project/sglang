@@ -207,6 +207,24 @@ class TRTLLMMLADecodeMetadata:
     global_seq_lens_k: Optional[torch.Tensor] = None
 
 
+class MlaPrefillGraphBreakLayer:
+    """Marks a decoder layer that runs its MLA attention as one eager break of the
+    breakable prefill graph when ``mla_runs_as_prefill_graph_break`` is set on its
+    TRTLLMMLABackend, so the layer never reads the FlashInfer fallback."""
+
+
+def mla_runs_as_prefill_graph_break(
+    backend_cls: type, disable_chunked_prefix_cache: bool, model: torch.nn.Module
+) -> bool:
+    # Exact type: the CuteDSL subclasses build Q/K with a fused RoPE that takes
+    # 1-D positions only, so their MLA stays captured.
+    return (
+        backend_cls is TRTLLMMLABackend
+        and not disable_chunked_prefix_cache
+        and any(isinstance(m, MlaPrefillGraphBreakLayer) for m in model.modules())
+    )
+
+
 class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     """TRTLLM MLA attention kernel from flashinfer."""
 
@@ -314,6 +332,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self.forward_decode_metadata: Union[TRTLLMMLADecodeMetadata, None] = None
 
         self.disable_chunked_prefix_cache = get_schedule().disable_chunked_prefix_cache
+        # Fixed before any forward, so a Foundry LOAD that runs none agrees with it.
+        self.mla_runs_as_prefill_graph_break = mla_runs_as_prefill_graph_break(
+            type(self), self.disable_chunked_prefix_cache, model_runner.model
+        )
 
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         # (id(forward_batch), layer_id, indices, counts); a new forward restarts lower.
@@ -661,17 +683,12 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
     def _apply_cuda_graph_metadata(
         self,
-        plan: IterationIds,
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
         forward_mode: ForwardMode,
     ):
-        """Shared decode / target-verify / draft-extend capture+replay body.
-
-        Public entry: :py:meth:`init_forward_metadata_out_graph` (which routes
-        the non-decode-family modes to the FlashInferMLA parent).
-        """
+        """Graph-recorded decode / target-verify / draft-extend metadata refresh."""
         metadata = self.decode_cuda_graph_metadata[
             self._graph_metadata_key(bs, forward_mode)
         ]
@@ -705,28 +722,26 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             # buffer (once per step, replacing the per-layer conversion).
             metadata.seq_lens_k.copy_(seq_lens[:bs])
 
-        # Update block indices for new sequences.
+        # A translated page table is copied from the host plan before replay.
         if self.runner_ids.is_translating:
-            # The plan's table reaches a verify's draft tail.
-            self.runner_ids.copy_page_table(plan, out=metadata.block_kv_indices[:bs])
-        else:
-            create_flashmla_kv_indices_triton[
-                (
-                    bs,
-                    get_num_kv_index_blocks_flashmla(
-                        metadata.block_kv_indices.shape[1], self.page_size
-                    ),
-                )
-            ](
-                self.req_to_token,
-                req_pool_indices[:bs],
-                seq_lens,
-                None,
-                metadata.block_kv_indices,
-                self.req_to_token.stride(0),
-                metadata.block_kv_indices.shape[1],
-                PAGED_SIZE=self.page_size,
+            return
+        create_flashmla_kv_indices_triton[
+            (
+                bs,
+                get_num_kv_index_blocks_flashmla(
+                    metadata.block_kv_indices.shape[1], self.page_size
+                ),
             )
+        ](
+            self.req_to_token,
+            req_pool_indices[:bs],
+            seq_lens,
+            None,
+            metadata.block_kv_indices,
+            self.req_to_token.stride(0),
+            metadata.block_kv_indices.shape[1],
+            PAGED_SIZE=self.page_size,
+        )
 
     def _apply_dcp_cuda_graph_metadata(
         self,
@@ -813,21 +828,29 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self._init_cuda_graph_metadata(
                 bs, forward_mode, forward_batch.seq_lens.device
             )
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                forward_mode=forward_mode,
+        if self.runner_ids.is_translating and not get_parallel().dcp_enabled:
+            # The plan's table reaches a verify's draft tail.
+            metadata = self.decode_cuda_graph_metadata[
+                self._graph_metadata_key(bs, forward_mode)
+            ]
+            self.runner_ids.copy_page_table(
+                forward_batch.iteration_ids, out=metadata.block_kv_indices[:bs]
             )
-        else:
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                forward_mode=forward_mode,
-            )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        forward_mode = forward_batch.forward_mode
+        if (
+            not forward_mode.is_decode_or_idle()
+            and not forward_mode.is_target_verify()
+            and not forward_mode.is_draft_extend_v2()
+        ):
+            return super().init_forward_metadata_in_graph(forward_batch)
+        self._apply_cuda_graph_metadata(
+            bs=forward_batch.batch_size,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            forward_mode=forward_mode,
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize the metadata for a forward pass."""
@@ -852,6 +875,9 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 (self.disable_chunked_prefix_cache and has_prefix)
                 or is_in_tc_piecewise_cuda_graph()
                 or is_in_breakable_cuda_graph()
+            ) and not (
+                # Skips a host-synchronizing plan that no layer reads.
+                self.mla_runs_as_prefill_graph_break and is_in_breakable_cuda_graph()
             )
             if fallback_to_flashinfer_impl:
                 super().init_forward_metadata(forward_batch)

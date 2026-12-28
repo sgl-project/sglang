@@ -10,13 +10,14 @@ from json.decoder import WHITESPACE
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 from urllib.parse import unquote
 
-import orjson
 import partial_json_parser
 from jsonschema import Draft202012Validator
 from partial_json_parser.core.options import Allow
+from pydantic import BaseModel
 from referencing import Registry
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
+from sglang.srt.utils.json_response import loads_json
 
 logger = logging.getLogger(__name__)
 
@@ -472,7 +473,7 @@ def _partial_json_loads(input_str: str, flags: Allow) -> Tuple[Any, int]:
 
 def _is_complete_json(input_str: str) -> bool:
     try:
-        orjson.loads(input_str)
+        loads_json(input_str)
         return True
     except JSONDecodeError:
         return False
@@ -811,13 +812,16 @@ def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) ->
                 if key in node:
                     visit(node[key])
             return
-        if not hasattr(node, "__dict__"):
+        if not isinstance(node, BaseModel):
             return
-        excludes = getattr(node, "excludes", None)
+        # Read fields from __dict__: hasattr on an absent pydantic field raises
+        # and catches an AttributeError, which made this walk slow.
+        fields = node.__dict__
+        excludes = fields.get("excludes")
         if isinstance(excludes, list):
             node.excludes = [s for s in excludes if s not in tokens]
         for key in ("format", "content", "tags", "elements"):
-            if hasattr(node, key):
-                visit(getattr(node, key))
+            if key in fields:
+                visit(fields[key])
 
     visit(structural_tag)

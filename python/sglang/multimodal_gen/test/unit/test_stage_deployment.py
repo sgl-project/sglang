@@ -9,6 +9,7 @@ import sys
 import threading
 from graphlib import CycleError
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -16,13 +17,16 @@ import zmq
 import zmq.asyncio
 
 import sglang.multimodal_gen.runtime.disaggregation.deployment.launch as deployment_launch
-import sglang.multimodal_gen.runtime.launch_server as launch_module
+import sglang.multimodal_gen.runtime.entrypoints.launch_server as launch_module
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.wan import WanT2V_1_3B_SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.deployment import client, transport
 from sglang.multimodal_gen.runtime.disaggregation.deployment.coordinator import (
     DeploymentServer,
 )
 from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
     capture_request,
+    load_reply,
     pack_fields,
     restore_request,
     unpack_fields,
@@ -42,6 +46,12 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.worker import (
 from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
     SlotHandle,
     TransferTensorBuffer,
+)
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    request_pickle_globals,
+)
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
+    FlowUniPCMultistepScheduler,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
     SyncExecutor,
@@ -105,6 +115,9 @@ def test_stage_launch_uses_real_server_args_capacity(monkeypatch, argv, expected
         lambda *args, **kwargs: SimpleNamespace(
             pipeline_cls=SimpleNamespace(stage_specs=specs())
         ),
+    )
+    monkeypatch.setattr(
+        deployment_launch, "resolve_sampling_params_cls", lambda _: SamplingParams
     )
     monkeypatch.setattr(launch_module, "configure_logger", lambda _: None)
     monkeypatch.setattr(launch_module, "launch_http_server_only", lambda _: None)
@@ -731,6 +744,109 @@ def test_receive_waits_for_copy_before_freeing_slot(monkeypatch, cancel):
         assert len(freed) == 1
 
     asyncio.run(asyncio.wait_for(run(), 5))
+
+
+class _UnknownMetadata:
+    pass
+
+
+@pytest.mark.parametrize("coordinator", [True, False])
+def test_stage_router_rejects_unknown_types_and_keeps_serving(coordinator):
+    async def run():
+        socket = AsyncMock()
+        allowed = request_pickle_globals(WanT2V_1_3B_SamplingParams)
+
+        async def decode(message):
+            return await transport.decode_request(
+                socket,
+                [b"peer", b"", pickle.dumps(message)],
+                allowed,
+                coordinator=coordinator,
+            )
+
+        assert await decode({"method": "ping", "extra": _UnknownMetadata()}) is None
+        assert await decode([]) is None
+        assert await decode({"method": "ping"}) == {"method": "ping"}
+        assert socket.send_multipart.await_count == 2
+        req = Req(sampling_params=WanT2V_1_3B_SamplingParams(), request_id="stage")
+        if coordinator:
+            assert (await decode([req]))[0].request_id == "stage"
+        else:
+            assert await decode(req) is None
+            message = await decode({"method": "execute", "request": req})
+            assert message["request"].request_id == "stage"
+
+    asyncio.run(run())
+
+
+def test_stage_rpc_rejects_unregistered_reply_and_closes_socket():
+    socket = Mock()
+    socket.send = AsyncMock()
+    socket.recv = AsyncMock(return_value=pickle.dumps({"values": _UnknownMetadata()}))
+    context = SimpleNamespace(socket=lambda _: socket)
+    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
+        asyncio.run(rpc(context, "tcp://127.0.0.1:1234", {"method": "ping"}, 5))
+    socket.close.assert_called_once()
+
+
+def test_nested_stage_context_has_separate_contract():
+    req = Req(sampling_params=WanT2V_1_3B_SamplingParams(), request_id="context")
+    req.scheduler = FlowUniPCMultistepScheduler(shift=2.0)
+    req.extra["_deployment_result"] = OutputBatch(output=[torch.ones(2)])
+    context = capture_request(req)
+    restored = Req(prompt="receiver")
+    restore_request(restored, context, "cpu", WanT2V_1_3B_SamplingParams)
+    assert restored.scheduler.config.shift == 2.0
+    torch.testing.assert_close(restored.scheduler.sigmas, req.scheduler.sigmas)
+    result = restored.extra["_deployment_result"]
+    torch.testing.assert_close(
+        load_reply(pickle.dumps(result)).output[0], torch.ones(2)
+    )
+    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
+        load_reply(pickle.dumps(req.scheduler))
+
+    req.extra["unregistered"] = _UnknownMetadata()
+    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
+        restore_request(
+            restored, capture_request(req), "cpu", WanT2V_1_3B_SamplingParams
+        )
+    assert "unregistered" not in restored.extra
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "[::]", "*", "[::ffff:0.0.0.0]"])
+def test_stage_router_never_binds_wildcard(host):
+    socket = Mock()
+    with pytest.raises(ValueError, match="concrete address"):
+        transport.bind_router(Mock(), socket, f"tcp://{host}:1234")
+    socket.bind.assert_not_called()
+
+
+def test_coordinator_continues_after_rejecting_message():
+    async def run():
+        context = zmq.asyncio.Context()
+        holder = context.socket(zmq.REP)
+        port = holder.bind_to_random_port("tcp://127.0.0.1")
+        holder.close()
+        endpoint = f"tcp://127.0.0.1:{port}"
+        coordinator = DeploymentServer(SimpleNamespace(roles={}))
+        task = asyncio.create_task(coordinator.serve(endpoint))
+        try:
+            with pytest.raises(RuntimeError, match="Invalid stage request"):
+                await rpc(
+                    context,
+                    endpoint,
+                    {"method": "ping", "extra": _UnknownMetadata()},
+                    3,
+                )
+            assert await rpc(context, endpoint, {"method": "ping"}, 3) == {
+                "status": "ok"
+            }
+        finally:
+            coordinator.stopped.set()
+            await task
+            context.destroy(linger=0)
+
+    asyncio.run(run())
 
 
 if __name__ == "__main__":

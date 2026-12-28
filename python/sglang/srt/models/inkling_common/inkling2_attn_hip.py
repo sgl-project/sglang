@@ -73,8 +73,8 @@ def forward(
 
 def apply_wo_ud(layer, x):
     """wo_ud on aiter's Triton BF16 GEMM (gfx95) where SGLang's aiter linear path routes
-    decode shapes to it, else the layer's own GEMM; at TP8 (K 768) the two are bitwise
-    equal up to 64 rows."""
+    decode shapes to it, else the layer's own GEMM; at TP8 (K 768), up to 64 rows, the two
+    differ only in the order of their fp32 sums."""
     if (
         _aiter_a16w16 is not None
         and not is_batch_invariant_mode_enabled()
@@ -86,9 +86,8 @@ def apply_wo_ud(layer, x):
 
 
 def fused_kv_write_buffers(layer, forward_batch, dtype):
-    """The backend's (k_buffer, v_buffer, loc) for layer (through a hybrid backend's
-    full-attention backend) when its rows are of dtype, else None."""
-    backend = get_attn_backend()
-    backend = getattr(backend, "full_attn_backend", backend)
+    """The (k_buffer, v_buffer, loc) for layer of the backend serving this forward,
+    when its rows are of dtype, else None."""
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
     buffers = backend.get_fused_kv_write_buffers(layer, forward_batch)
     return buffers if buffers is not None and buffers[0].dtype == dtype else None
