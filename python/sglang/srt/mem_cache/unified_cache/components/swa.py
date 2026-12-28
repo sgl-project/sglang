@@ -993,23 +993,40 @@ class SWAComponent(TreeComponent):
         insert_params.swa_branching_seqlen = branching_seqlen
         return effective_cache_len
 
-    def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
+    def _free_out_of_window_slots(
+        self,
+        req: Req,
+        pre_len: int,
+        *,
+        retain_from: Optional[int] = None,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
+    ) -> None:
+        floor = self.cache.swa_retain_floor(req, window=self.sliding_window_size)
+        if retain_from is not None:
+            floor = retain_from if floor is None else min(floor, retain_from)
         self.cache.kv_storage().advance(
             req,
             pre_len,
             window=self.sliding_window_size,
-            retain_floor=self.cache.swa_retain_floor(
-                req, window=self.sliding_window_size
-            ),
+            retain_floor=floor,
             window_sub_pool=self.window_sub_pool,
             reprefill_tail_tokens=self.cache.window_reprefill_tail_tokens(req),
             shares_prefixes=True,
+            retain_ranges=retain_ranges,
         )
 
     def free_out_of_window_slots(
-        self, req: Req, pre_len: int, insert_params: InsertParams
+        self,
+        req: Req,
+        pre_len: int,
+        insert_params: InsertParams,
+        *,
+        retain_from: Optional[int] = None,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
-        self._free_out_of_window_slots(req, pre_len)
+        self._free_out_of_window_slots(
+            req, pre_len, retain_from=retain_from, retain_ranges=retain_ranges
+        )
         insert_params.set_evicted_seqlen(
             self.component_type, req.kv.get_evicted_seqlen(self.window_sub_pool)
         )
@@ -1024,7 +1041,9 @@ class SWAComponent(TreeComponent):
         if insert_result is not None and insert_result.swa_branch_inserted:
             req.swa_branching_seqlen = None
 
-        # Free unused SWA slots after inserting the branch.
+        # Free unused SWA slots after inserting the branch, but not the window
+        # of an interior resume point above the branch that the same checkpoint
+        # (or the unpublished advance that follows) still inserts or keeps.
         if (
             not is_finished
             and insert_result is not None
@@ -1032,6 +1051,7 @@ class SWAComponent(TreeComponent):
             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
         ):
             forward_key_len = len(req.get_fill_ids()) - int(self.tree_core.is_eagle)
+            forward_key_len = self.cache.swa_branch_free_frontier(forward_key_len)
             self._free_out_of_window_slots(req, forward_key_len - 1)
 
     # ---- HiCache Hooks ----

@@ -202,11 +202,11 @@ test("all diffusion recipes have searchable capabilities, including action polic
 test("capabilities preserve model roles and overlapping document tasks", () => {
   const { models } = buildIndex();
   const page = (name) => models.find((m) => m.title === name);
-  for (const name of ["Pi0.5", "LingBot-VLA-2.0"]) assert.ok(page(name).capabilities.includes("vla"));
-  assert.deepEqual(page("LingBot World").capabilities, ["i2v", "world-model"]);
+  for (const name of ["Pi0.5", "LingBot-VLA 2.0"]) assert.ok(page(name).capabilities.includes("vla"));
+  assert.deepEqual(page("LingBot-World 1.0").capabilities, ["i2v", "world-model"]);
   assert.deepEqual(page("FLUX 3 Action").capabilities, ["wam"]);
   assert.ok(page("Kandinsky6 SR").capabilities.includes("upscaling"));
-  assert.ok(!page("LingBot World").capabilities.includes("upscaling"));
+  assert.ok(!page("LingBot-World 1.0").capabilities.includes("upscaling"));
   assert.deepEqual(page("PaddleOCR-VL").capabilities, ["vlm", "mllm", "text-recognition", "document-parsing"]);
   assert.deepEqual(page("ModernBERT-base").use_cases, ["embeddings"]);
   assert.deepEqual(page("Jina-reranker-m0").use_cases, ["reranking"]);

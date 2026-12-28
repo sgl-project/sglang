@@ -38,11 +38,6 @@ def _jit_mla_fused_prep_module() -> Module:
     return mod
 
 
-def prepare_mla_fused_prep() -> None:
-    if current_arch().is_sm_at_least(10):
-        _jit_mla_fused_prep_module()
-
-
 def fused_mla_qka_rmsnorm(
     q_in: torch.Tensor,
     k_in: torch.Tensor,
