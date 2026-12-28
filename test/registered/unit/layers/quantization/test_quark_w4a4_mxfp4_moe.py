@@ -123,6 +123,9 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     """The gate/up-interleaved preshuffle is only for layers AITER's
     fused_moe(deterministic=True) then runs; every other layer keeps the layout
     its backend and the default AITER path read."""
+    # Loaded before the aiter stubs below: with SGLANG_USE_AITER=1 it imports
+    # AITER's fused_moe (through top-k), which needs the real modules they replace.
+    import sglang.srt.layers.moe.token_dispatcher  # noqa: F401
     import sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe as mod
 
     case = {**_PRESHUFFLE_BASE, **change}
