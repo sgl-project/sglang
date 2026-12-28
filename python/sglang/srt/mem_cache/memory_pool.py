@@ -6369,6 +6369,9 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
                     for _ in range(self.layer_num)
                 ]
 
+    def get_kv_size_bytes(self):
+        return super().get_kv_size_bytes() + get_tensor_size_bytes(self.kv_scale_buffer)
+
     def _clear_buffers(self):
         del self.kv_buffer
         del self.kv_scale_buffer
