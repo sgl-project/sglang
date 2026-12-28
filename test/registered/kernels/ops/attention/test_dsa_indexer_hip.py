@@ -459,6 +459,43 @@ class TestFp4IndexKHip(CustomTestCase):
             self.assertEqual(set(row), expected_set)
 
 
+class TestFp8PrefillLogitsHip(CustomTestCase):
+    def test_a_partial_row_block_of_a_later_request_keeps_its_scores(self):
+        """Every row's logits are those of the same rows in whole blocks, bit for bit,
+        whether or not the last block's missing rows are filled in."""
+        if not dsa_indexer_hip._is_gfx95:
+            self.skipTest("gfx950 only")
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        whole, start, keys = 24, 40000, 41000
+        fp8 = torch.float8_e4m3fn
+        q = torch.randn(whole, HEADS, HEAD_DIM, generator=gen, device="cuda").to(fp8)
+        kv = torch.randn(keys, HEAD_DIM, generator=gen, device="cuda").to(fp8)
+        scale = torch.rand(keys, generator=gen, device="cuda")
+        weights = torch.randn(whole, HEADS, generator=gen, device="cuda")
+        ks = torch.full((whole,), start, dtype=torch.int32, device="cuda")
+        ke = keys - whole + 1 + torch.arange(whole, dtype=torch.int32, device="cuda")
+        indexer = SimpleNamespace(fp4_index_k=False)
+
+        def logits(rows):
+            return dsa_indexer_hip.ragged_mqa_logits(
+                indexer,
+                q[:rows],
+                weights[:rows],
+                (kv, scale),
+                ks[:rows],
+                ke[:rows],
+                ks_cpu=ks[:rows].cpu(),
+            )
+
+        ref = logits(whole)
+        col = torch.arange(keys, device="cuda")
+        for rows in (21, 22, 23):
+            out = logits(rows)
+            self.assertEqual(out.shape, (rows, keys))
+            window = (col >= ks[:rows, None]) & (col < ke[:rows, None])
+            self.assertTrue(torch.equal(out[window], ref[:rows][window]), rows)
+
+
 class TestDsaDecodeFusionsGfx950(CustomTestCase):
     """Parity and edge-case contracts for gfx950 DSA decode kernels."""
 

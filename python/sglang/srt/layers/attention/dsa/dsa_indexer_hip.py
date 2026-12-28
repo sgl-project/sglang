@@ -851,6 +851,28 @@ def _prefill_mqa_logits_fn():
     return fp8_mqa_logits
 
 
+# Rows of a FlyDSL fp8_mqa_logits block where the keys outnumber the rows 2:1
+_FLYDSL_BLOCK_ROWS = 4
+# MI355X: below this first key, padding costs more than the scan it avoids
+_PAD_TAIL_MIN_START = 32768
+
+
+def _tail_block_scans_dead_keys(*, rows: int, n_kv: int, last_start: int) -> bool:
+    """FlyDSL gives the missing rows of a partial last block the window [0, 0), so the
+    block scans every key ahead of its real rows' windows."""
+    return (
+        _is_gfx95
+        and rows % _FLYDSL_BLOCK_ROWS != 0
+        and n_kv > 2 * (rows + _FLYDSL_BLOCK_ROWS)
+        and last_start >= _PAD_TAIL_MIN_START
+    )
+
+
+def _pad_rows(t: torch.Tensor, *, multiple: int) -> torch.Tensor:
+    pad = -t.shape[0] % multiple
+    return torch.cat([t, t[-1:].expand(pad, *t.shape[1:])])
+
+
 def ragged_mqa_logits(
     indexer,
     q: torch.Tensor,
@@ -872,8 +894,16 @@ def ragged_mqa_logits(
             q, weights, indexer.softmax_scale, kv_fp8, ks, ke, plans, ks_cpu=ks_cpu
         )
     kv, scale = kv_fp8
+    rows = q.shape[0]
+    if ks_cpu is not None and _tail_block_scans_dead_keys(
+        rows=rows, n_kv=kv.shape[0], last_start=int(ks_cpu[-1])
+    ):
+        q, weights, ks, ke = (
+            _pad_rows(t, multiple=_FLYDSL_BLOCK_ROWS) for t in (q, weights, ks, ke)
+        )
     # clean_logits=False: the top-k transform masks invalid positions via ks/ke
-    return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
+    logits = _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
+    return logits[:rows]
 
 
 # Prefill extends whose rows see this many keys on average take the filter top-k,

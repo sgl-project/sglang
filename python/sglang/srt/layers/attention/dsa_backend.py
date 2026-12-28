@@ -511,7 +511,8 @@ class DSAMetadata:
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-    # k_start on the host for the FP4 indexer; None otherwise or under the prefill CP split.
+    # k_start on the host for the FP4 indexer or on gfx950;
+    # None otherwise or under the prefill CP split.
     indexer_k_start_cpu: Optional[torch.Tensor] = None
     # Pool-managed index reads take logical page IDs and translate them once.
     # Raw attention/indexer kernels instead use the scratch-addressed tables.
@@ -874,7 +875,7 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
-    # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
+    # gfx950 prefill logits read a host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
     _trtllm_prefill_shard_q: bool = False
@@ -2283,7 +2284,8 @@ class DeepseekSparseAttnBackend(
         # ke = [8, 9, 10, 13, 14]
         ks_list = []
         # The prefill CP split shards only the device ks
-        ks_cpu_list = [] if self.dsa_fp4_index_k and bs_idx is None else None
+        host_ks = self.dsa_fp4_index_k or _IS_GFX95
+        ks_cpu_list = [] if host_ks and bs_idx is None else None
         ke_list = []
         token_to_batch_idx = []
 

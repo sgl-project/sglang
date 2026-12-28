@@ -135,7 +135,8 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
         fp8_backend = SimpleNamespace(
             device="cpu", speculative_num_draft_tokens=0, dsa_fp4_index_k=False
         )
-        self.assertIsNone(cal(fp8_backend, batch)[2])
+        with patch.object(module, "_IS_GFX95", False):
+            self.assertIsNone(cal(fp8_backend, batch)[2])
         backend = SimpleNamespace(
             device="cpu", speculative_num_draft_tokens=0, dsa_fp4_index_k=True
         )
