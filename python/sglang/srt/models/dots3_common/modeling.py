@@ -2513,11 +2513,15 @@ class DotsNoteOmniForConditionalGeneration(nn.Module):
             for name, weight in weights:
                 if name.startswith("vision_encoder."):
                     if load_towers:
-                        vision_state[name.removeprefix("vision_encoder.")] = weight
+                        vision_state[name.removeprefix("vision_encoder.")] = (
+                            clone_if_runai_streamed_tensor(weight)
+                        )
                     continue
                 if name.startswith("audio_encoder."):
                     if load_towers:
-                        audio_state[name.removeprefix("audio_encoder.")] = weight
+                        audio_state[name.removeprefix("audio_encoder.")] = (
+                            clone_if_runai_streamed_tensor(weight)
+                        )
                     continue
                 yield name, weight
 

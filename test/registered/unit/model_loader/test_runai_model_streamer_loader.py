@@ -24,6 +24,7 @@ from sglang.srt.models.deepseek_v4 import (
 )
 from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
 from sglang.srt.models.dots3_common import nextn as dots3_nextn
+from sglang.srt.models.dots3_common.modeling import DotsNoteOmniForConditionalGeneration
 from sglang.srt.models.dots3_common.nextn import Dots3NoteForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
@@ -390,7 +391,8 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
 
         def busy_executor():
             executor = thread_pool(max_workers=1)
-            executor.submit(drained.wait)
+            # A loader that raises never drains the stream.
+            executor.submit(drained.wait, 10)
             return executor
 
         with patch.object(concurrent.futures, "ThreadPoolExecutor", busy_executor):
@@ -454,6 +456,40 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         self.assertTrue(model._mtp_loaded_embed)
         for name, weight in expected.items():
             torch.testing.assert_close(params[targets[name]].data, weight, msg=name)
+
+    def test_dots3_towers_preserve_reused_runai_storage(self):
+        """The towers load after the language model has drained the stream."""
+        expected = {
+            "vision_encoder.a.weight": torch.tensor([1.0, 2.0]),
+            "audio_encoder.a.weight": torch.tensor([3.0, 4.0]),
+            "model.layers.0.a.weight": torch.tensor([5.0, 6.0]),
+        }
+        received = {}
+
+        def tower(prefix):
+            return SimpleNamespace(
+                load_converted_state=lambda state: received.update(
+                    (prefix + name, weight) for name, weight in state.items()
+                )
+            )
+
+        model = SimpleNamespace(
+            thinker=SimpleNamespace(
+                visual=tower("vision_encoder."),
+                audio_tower=tower("audio_encoder."),
+                language_model=SimpleNamespace(load_weights=list),
+            )
+        )
+        self._load_reused_runai_storage(
+            lambda weights: DotsNoteOmniForConditionalGeneration.load_weights(
+                model, weights
+            ),
+            expected,
+        )
+        del expected["model.layers.0.a.weight"]
+        self.assertEqual(received.keys(), expected.keys())
+        for name, weight in expected.items():
+            torch.testing.assert_close(received[name], weight, msg=name)
 
     def test_longcat_nextn_preserves_reused_runai_storage(self):
         expected = {
