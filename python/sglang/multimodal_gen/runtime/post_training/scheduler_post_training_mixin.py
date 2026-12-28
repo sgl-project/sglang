@@ -59,16 +59,8 @@ class SchedulerPostTrainingMixin:
         )
 
     def _handle_update_weights_from_tensor(self, reqs: List[Any]) -> OutputBatch:
-        req = reqs[0]
-        success, message = self.worker.update_weights_from_tensor(req)
-        if self.server_args.tp_size > 1:
-            import torch
-
-            torch.distributed.barrier(group=self.worker.tp_cpu_group)
-        return OutputBatch(
-            output={"success": success, "message": message},
-            error=None if success else message,
-        )
+        # Each rank loads its own payload, and only rank 0 answers the client.
+        return self._run_on_all_ranks(self.worker.update_weights_from_tensor, reqs[0])
 
     def _handle_update_weights_from_tensor_checker(
         self, reqs: List[Any]
