@@ -148,7 +148,12 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     # NPU and OOT platforms own their DSA DCP attention path; these split backends are CUDA/ROCm.
     overrides = {}
     if not platform.is_npu and not is_out_of_tree_platform():
-        backend = "triton" if platform.is_hip else "trtllm"
+        if platform.is_hip:
+            backend = "triton"
+        elif platform.is_xpu:
+            backend = "intel_xpu"
+        else:
+            backend = "trtllm"
         overrides.update(
             {
                 name: backend
