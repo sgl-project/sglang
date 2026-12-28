@@ -21,12 +21,14 @@ from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor, EagerEx
 from sglang.srt.layers.moe.paged_experts.expert_cache import ExpertCache, fill_store
 from sglang.srt.layers.moe.paged_experts.formats import (
     ExpertFormat,
+    Fp8OnlineFormat,
     expert_params,
     format_for,
     supported_formats,
 )
 from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency, LRUPolicy
 from sglang.srt.layers.moe.paged_experts.runners import (
+    SGL_KERNEL_XPU,
     contract_for,
     runner_config,
     runner_of,
@@ -197,6 +199,13 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self.contract = None
         self._create_runner(layer)
         self.contract = contract_for(self.runner, self.base_method)
+        if (
+            isinstance(self.format, Fp8OnlineFormat)
+            and self.contract is not SGL_KERNEL_XPU
+        ):
+            raise RuntimeError(
+                "Paged experts: online FP8 requires the native XPU MoE runner"
+            )
         self.contract.check_layer(layer, self.format)
         self.contract.validate(get_exec())
         if not self.auto_size:  # auto K rounds the K it sizes
@@ -640,6 +649,19 @@ def pooled_empty(nbytes: int, device: torch.device):
 def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
     expert_format = format_for(layer, base_method)
     check_paged_experts_compat(layer=layer, expert_format=expert_format)
+    if isinstance(expert_format, Fp8OnlineFormat):
+        from sgl_kernel.utils import is_xe2_arch
+
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        if not is_xe2_arch():
+            raise RuntimeError(
+                "Paged experts: online FP8 requires the native FP8 MoE kernel on "
+                "Intel Xe2 (Battlemage)"
+            )
+        # Paging stages checkpoint rows, and the native contract quantizes
+        # complete experts during the bounded post-load repack.
+        base_method = Fp8MoEMethod(base_method.quant_config)
     num_experts = layer.num_local_experts
     requested = _requested_num_resident()  # None: auto
     num_resident = min(
