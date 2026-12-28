@@ -967,6 +967,8 @@ class Envs:
     SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS = EnvBool(False)
     # Trust the driver's P2P report instead of probing each peer in a subprocess.
     SGLANG_SKIP_P2P_CHECK = EnvBool(False)
+    # Seconds the GPU P2P access probe may run before startup fails instead of hanging.
+    SGLANG_P2P_CHECK_TIMEOUT = EnvFloat(300.0)
     # Launch on node_rank >= 1 blocks until its schedulers exit; False returns
     # instead, for an Engine used as a Python API.
     SGLANG_BLOCK_NONZERO_RANK_CHILDREN = EnvBool(True)

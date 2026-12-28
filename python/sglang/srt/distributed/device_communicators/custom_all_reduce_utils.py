@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from functools import wraps
 from hashlib import sha256
 from itertools import product
@@ -60,6 +61,9 @@ if _is_hip:
         )
     except ImportError as e:
         logger.warning("Failed to import amdsmi with %r", e)
+
+# Seconds to wait for a probe worker to exit after SIGTERM / SIGKILL.
+_P2P_WORKER_STOP_GRACE_S = 5.0
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -152,6 +156,25 @@ def consumer(
         lib.cudaDeviceReset()
 
 
+def _p2p_check_timeout() -> float:
+    """Seconds the P2P probe (and each of its workers) may run before failing."""
+    return sglang_envs.SGLANG_P2P_CHECK_TIMEOUT.get()
+
+
+def _stop_p2p_workers(procs) -> None:
+    """Best-effort stop of probe workers: SIGTERM, then SIGKILL, never blocking forever."""
+    for proc in procs:
+        if proc.is_alive():
+            proc.terminate()
+    for proc in procs:
+        proc.join(timeout=_P2P_WORKER_STOP_GRACE_S)
+    for proc in procs:
+        if proc.is_alive():
+            proc.kill()
+    for proc in procs:
+        proc.join(timeout=_P2P_WORKER_STOP_GRACE_S)
+
+
 def can_actually_p2p(
     batch_src: Sequence[int],
     batch_tgt: Sequence[int],
@@ -217,8 +240,20 @@ def can_actually_p2p(
     )
     p_src.start()
     p_tgt.start()
-    p_src.join()
-    p_tgt.join()
+    # A peer copy wedged in the driver never returns, so bound the wait.
+    timeout = _p2p_check_timeout()
+    deadline = time.monotonic() + timeout
+    for proc in (p_src, p_tgt):
+        proc.join(timeout=max(0.0, deadline - time.monotonic()))
+    hung = [proc for proc in (p_src, p_tgt) if proc.is_alive()]
+    if hung:
+        _stop_p2p_workers((p_src, p_tgt))
+        raise RuntimeError(
+            f"GPU P2P access check timed out after {timeout}s: probe worker(s) "
+            f"{[proc.pid for proc in hung]} did not finish. A GPU may be in a bad "
+            "state. Set SGLANG_SKIP_P2P_CHECK=1 to skip this check and trust the "
+            "driver's P2P report, or raise SGLANG_P2P_CHECK_TIMEOUT."
+        )
     assert p_src.exitcode == 0 and p_tgt.exitcode == 0
     result: List[bool] = []
     for src, tgt in zip(batch_src, batch_tgt):
@@ -321,9 +356,23 @@ def gpu_p2p_access_check(src: int, tgt: int) -> bool:
         # because the subprocess might produce logging output
         with tempfile.NamedTemporaryFile() as output_file:
             input_bytes = pickle.dumps((batch_src, batch_tgt, output_file.name))
-            returned = subprocess.run(
-                [sys.executable, __file__], input=input_bytes, capture_output=True
-            )
+            timeout = _p2p_check_timeout()
+            try:
+                returned = subprocess.run(
+                    [sys.executable, __file__],
+                    input=input_bytes,
+                    capture_output=True,
+                    # Leave room for the probe to stop its own workers on timeout.
+                    timeout=timeout + 2 * _P2P_WORKER_STOP_GRACE_S,
+                )
+            except subprocess.TimeoutExpired as e:
+                raise RuntimeError(
+                    f"GPU P2P access check timed out after {e.timeout}s while batch "
+                    f"testing peer-to-peer access from {batch_src} to {batch_tgt}. "
+                    "A GPU may be in a bad state. Set SGLANG_SKIP_P2P_CHECK=1 to "
+                    "skip this check and trust the driver's P2P report, or raise "
+                    "SGLANG_P2P_CHECK_TIMEOUT."
+                ) from e
             # check if the subprocess is successful
             try:
                 returned.check_returncode()
