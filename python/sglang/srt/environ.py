@@ -1693,7 +1693,7 @@ class Envs:
     # Time FlashInfer autotune tactics on a dedicated stream. Resetting a profiling
     # graph frees its capture stream's cuBLAS workspaces, which graphs already
     # captured on the forward stream may still point at.
-    SGLANG_FLASHINFER_AUTOTUNE_SIDE_STREAM = EnvBool(False)
+    SGLANG_OPT_FLASHINFER_AUTOTUNE_SIDE_STREAM = EnvBool(False)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.

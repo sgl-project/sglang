@@ -600,7 +600,7 @@ def install_flashinfer_profile_side_stream() -> bool:
     tactics and served graphs are unchanged.
     """
     global _profile_side_stream_installed
-    if not envs.SGLANG_FLASHINFER_AUTOTUNE_SIDE_STREAM.get():
+    if not envs.SGLANG_OPT_FLASHINFER_AUTOTUNE_SIDE_STREAM.get():
         return False
     if _profile_side_stream_installed:
         return True
