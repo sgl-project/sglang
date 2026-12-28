@@ -4,7 +4,7 @@ The EAGLE topk-1 spec step refreshes the DSA attention metadata of three stages 
 steps (one backend per step), the target verify and the draft extend. The stock replay path does it in about 12-25
 graph nodes per stage (the fused KPool metadata kernel, precompute and page-table copies, DeepGEMM paged-MQA schedules
 and their copies, pooled tables, the KPool write plan, the 2D context lengths). With
-``SGLANG_DSA_STAGE_METADATA_KERNEL=1`` one kernel per stage writes all of them
+``SGLANG_OPT_DSA_STAGE_METADATA_KERNEL=1`` one kernel per stage writes all of them
 (``kernels/jit/csrc/speculative/dsa_stage_metadata.cuh``).
 
 Exactness: integer formulas follow the stock kernels (C division where the stock op is Triton, floor where it is
@@ -773,7 +773,7 @@ def _guard(fn, mode_of, *args):
 
 
 def enabled() -> bool:
-    return envs.SGLANG_DSA_STAGE_METADATA_KERNEL.get()
+    return envs.SGLANG_OPT_DSA_STAGE_METADATA_KERNEL.get()
 
 
 def stage_meta_decode_multi(multi, forward_batch) -> bool:
