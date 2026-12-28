@@ -995,14 +995,29 @@ class C_SchedulerHook(BaseHook):
         def override_profile(self, req, *args, **kwargs):
             runner = self.tp_worker.model_runner
             predictor = runner.simulation_predictor
-            is_start_profile = req.req_type.name == "START_PROFILE"
+            # SGLangBenchmarkRunner invokes start_profile() to both start and
+            # flush a pass, whereas HTTP serving pairs START_PROFILE/STOP_PROFILE.
+            is_starting = (
+                req.req_type.name == "START_PROFILE"
+                and not C_SchedulerHook.REQ_DISPATCHER.profile_active
+            )
+            if (
+                not is_starting
+                and hasattr(self, "_process_hicache_events")
+                and getattr(getattr(self, "pp_group", None), "world_size", 1) == 1
+            ):
+                # ingest_requests() runs before get_next_batch_to_run(); drain
+                # final-batch D2H -> L3 writes and ACKs (up to 3 ticks for
+                # buffer_only mode) in lockstep across TP/CP ranks before reset.
+                for _ in range(3):
+                    self._process_hicache_events(should_retry_storage_prefetch=False)
             stats: list[RequestStats] = []
             output_dir = Envs.output_dir()
             error = None
 
             if is_pp_rank_zero():
                 for item in request_stats_manager.get_all_req_stats():
-                    if item.rid is not None and item.input_length > 0:
+                    if item.rid and item.input_length > 0 and item.created_time >= 0:
                         stats.append(item)
 
                 iterations = C_SchedulerHook.ITERATION_STATS
@@ -1063,7 +1078,7 @@ class C_SchedulerHook(BaseHook):
             C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS = None
             C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST = 0
             C_SchedulerHook.REQ_DISPATCHER.reset()
-            C_SchedulerHook.REQ_DISPATCHER.profile_active = is_start_profile
+            C_SchedulerHook.REQ_DISPATCHER.profile_active = is_starting
             if predictor is not None:
                 predictor.reset_metrics()
 

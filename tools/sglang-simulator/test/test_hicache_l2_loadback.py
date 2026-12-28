@@ -690,6 +690,53 @@ def test_profile_metrics_use_visible_l2_load_latency(
     )
     assert legacy["avg_iter_latency_ms"] == pytest.approx(27.0)
 
+    if (layers, fwd_s) == (28, 0.020):
+        # SGLangBenchmarkRunner calls start_profile() at both pass start and pass end:
+        # the closing call must drain the 3-tick D2H -> L3 backup + ACK pipeline
+        # (unless multi-stage PP relays ProfileReq across stages), exclude
+        # undispatched RequestStats placeholders (created_time < 0), and clear profile_active.
+        backup_stage = [0]
+        l3_committed = []
+
+        def _step_hicache_pipeline(should_retry_storage_prefetch=True):
+            assert should_retry_storage_prefetch is False
+            backup_stage[0] += 1
+            if backup_stage[0] == 3:
+                l3_committed.append("final_batch_page")
+
+        sched._process_hicache_events = _step_hicache_pipeline
+        start_req = SimpleNamespace(req_type=SimpleNamespace(name="START_PROFILE"))
+        handler = sched._request_dispatcher._mapping[ProfileReq]
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is True
+        assert l3_committed == []
+
+        request_stats_manager.get_req_stats("__storage_hit_query__")
+        real = request_stats_manager.get_req_stats("r1")
+        real.rid = "r1"
+        real.input_length = 64
+        real.output_length = 1
+        real.created_time = 2.0
+        real.queue_start = 2.0
+        real.queue_end = 2.0
+        real.last_event_time = 2.01
+        real.gen_token_latencies = [0.01]
+
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is False
+        assert l3_committed == ["final_batch_page"]
+        exported = [
+            json.loads(line)
+            for line in (tmp_path / "request.jsonl").read_text().splitlines()
+        ]
+        assert [row["rid"] for row in exported] == ["r1"]
+        assert exported[0]["created_time"] == pytest.approx(0.0)
+
+        backup_stage[0] = 0
+        sched.pp_group = SimpleNamespace(world_size=2)
+        assert handler(ProfileReq()).success
+        assert backup_stage[0] == 0
+
 
 @pytest.mark.parametrize(
     ("io_backend", "expected_visible_load"),
