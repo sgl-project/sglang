@@ -985,7 +985,7 @@ def _lingbot_vla_sum_topk4_add_shared_res_norm_kernel(
     p2 = tl.load(partial_ptr + b + 2 * K + cols, mask=mask, other=0.0)
     p3 = tl.load(partial_ptr + b + 3 * K + cols, mask=mask, other=0.0)
     out_ty = out_ptr.dtype.element_ty
-    val = ((p0 + p1) + (p2 + p3)).to(out_ty).to(tl.float32)
+    val = (((p0 + p1) + p2) + p3).to(out_ty).to(tl.float32)
     if HAS_SHARED:
         sh = tl.load(shared_ptr + row64 * K + cols, mask=mask, other=0.0).to(tl.float32)
         val = (val + sh).to(out_ty).to(tl.float32)
