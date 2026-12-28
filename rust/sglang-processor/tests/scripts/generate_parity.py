@@ -90,6 +90,7 @@ def serving_chat(
     tokenizer_manager = SimpleNamespace(
         tokenizer=tokenizer,
         processor=None,
+        mm_processor=None,
         server_args=server_args,
         served_model_name=server_args.served_model_name,
         model_path=path,
