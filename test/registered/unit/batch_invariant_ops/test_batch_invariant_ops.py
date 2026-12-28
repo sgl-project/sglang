@@ -495,7 +495,7 @@ class TestBatchInvariantOps(CustomTestCase):
             # A misaligned input must not introduce a packing or bias kernel.
             for stride in (80, 82):
                 a = torch.randn(8, stride, dtype=torch.bfloat16)[:, :K]
-                names = _cuda_kernel_names(
+                names = cuda_kernel_names(
                     lambda a=a: torch.nn.functional.linear(a, weight, bias_strided)
                 )
                 self.assertEqual(len(names), 1, names)
