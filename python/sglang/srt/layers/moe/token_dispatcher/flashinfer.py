@@ -73,8 +73,8 @@ class _WorkspaceNamespace(enum.IntEnum):
     SP_PREFILL = 2
 
 
-# Above this token count per EP rank, the round-trip BF16/FP16 <-> FP32 cast
-# outweighs FlashInfer's zero-fence sentinel speedup on 4xB300 NVLink.
+# On 4xB300 NVLink, the BF16 round trip saved time at 128 tokens per rank
+# but regressed at 256 with top-k 8.
 _SENTINEL_CAST_MAX_TOKENS = 128
 
 
@@ -190,11 +190,11 @@ class FlashinferDispatcher(BaseDispatcher):
             )
             else self.num_experts
         )
-        # TODO: Can other moe runners use payload_in_workspace too?
-        self.payload_in_workspace = (
-            self.runner_backend is not None
-            and self.runner_backend.is_flashinfer_cutlass()
+        is_cutlass = (
+            runner_backend is not None and runner_backend.is_flashinfer_cutlass()
         )
+        # TODO: Can other moe runners use payload_in_workspace too?
+        self.payload_in_workspace = is_cutlass
         self.dispatch_type = get_flashinfer_a2a_dispatch_type()
         if moe_runner_config is None:
             from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -206,6 +206,10 @@ class FlashinferDispatcher(BaseDispatcher):
                 hidden_size=hidden_size,
                 top_k=router_topk,
             )
+        # CUTLASS consumes FP32 weights directly unless it prescales the input.
+        self._keep_fp32_topk_weights = (
+            is_cutlass and not moe_runner_config.apply_router_weight_on_input
+        )
         self.prefill_dispatcher = StandardDispatcher(moe_runner_config)
 
         # FlashInfer sizes the workspace from the maximum dispatched tokens per
@@ -490,13 +494,7 @@ class FlashinferDispatcher(BaseDispatcher):
             f"x.shape[0]={x.shape[0]}: A2A recv buffer would overflow."
         )
 
-        # The recv buffer has shape [ep_size * runtime_max_tokens_per_rank, ...],
-        # so any rank below max leaves padding slots; FlashInfer sanitizes their
-        # expert ids to MoEEpCommParams.invalid_expert_id so that downstream MoE
-        # compute skips them.
-        # FlashInfer's zero-fence sentinel fast path requires 4-byte
-        # topk_weights and BF16 unquantized payloads; cast small/decode batches
-        # to FP32 and restore orig_weights_dtype on return.
+        # FlashInfer's sentinel path requires four-byte routing weights.
         if (
             orig_weights_dtype in (torch.bfloat16, torch.float16)
             and x.dtype == torch.bfloat16
@@ -505,6 +503,10 @@ class FlashinferDispatcher(BaseDispatcher):
         ):
             topk_weights = topk_weights.to(torch.float32)
 
+        # The recv buffer has shape [ep_size * runtime_max_tokens_per_rank, ...],
+        # so any rank below max leaves padding slots; FlashInfer sanitizes their
+        # expert ids to MoEEpCommParams.invalid_expert_id so that downstream MoE
+        # compute skips them.
         self._start_a2a(sp_prefill=is_sp_prefill)
         try:
             received = self.active_moe_a2a.dispatch(
@@ -529,7 +531,11 @@ class FlashinferDispatcher(BaseDispatcher):
             if self.payload_in_workspace:
                 moe_output = self.active_moe_a2a.get_combine_input_buffer(output_dtype)
             recv_weights = received.topk_weights
-            if recv_weights is not None and recv_weights.dtype != orig_weights_dtype:
+            if (
+                not self._keep_fp32_topk_weights
+                and recv_weights is not None
+                and recv_weights.dtype != orig_weights_dtype
+            ):
                 recv_weights = recv_weights.to(orig_weights_dtype)
             return FlashinferDispatchOutput(
                 x,
