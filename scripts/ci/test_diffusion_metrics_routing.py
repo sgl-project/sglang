@@ -854,37 +854,6 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
         # 1-GPU server + 1-GPU unit + 2-GPU server.
         self.assertEqual(checked_steps, 3)
 
-    def test_early_failure_observers_are_independent_per_boundary(self):
-        pr_test = _workflow("pr-test.yml")
-        jobs = pr_test["jobs"]
-        expected = {
-            "cancel-on-base-a-failure": ["wait-for-base-a"],
-            "cancel-on-base-a-cpu-failure": ["base-a-test-cpu"],
-            "cancel-on-base-b-failure": ["wait-for-base-b"],
-            "cancel-on-diffusion-cpu-failure": ["diffusion-test-cpu"],
-        }
-        actual_observers = {
-            name: job for name, job in jobs.items() if name.startswith("cancel-on-")
-        }
-        self.assertEqual(set(actual_observers), set(expected))
-        finish_needs = set(jobs["pr-test-finish"]["needs"])
-        for name, expected_needs in expected.items():
-            job = actual_observers[name]
-            with self.subTest(observer=name):
-                self.assertEqual(job["needs"], expected_needs)
-                self.assertIn(
-                    f"needs.{expected_needs[0]}.result == 'failure'", job["if"]
-                )
-                self.assertNotIn("base-b-test", job["needs"])
-                self.assertNotIn(name, finish_needs)
-                self.assertEqual(job["permissions"]["actions"], "write")
-                checkout = next(
-                    s for s in job["steps"] if s.get("uses") == "actions/checkout@v4"
-                )
-                self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
-                self.assertNotIn("allow-unsafe-pr-checkout", checkout["with"])
-        self.assertEqual(pr_test["permissions"]["actions"], "read")
-
     def test_diffusion_h100_max_parallel_honors_max_concurrency_and_schedule(self):
         check = _workflow("_pr-test-check-changes.yml")
         self.assertIn("max_concurrency", _call_outputs(check))

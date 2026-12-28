@@ -636,29 +636,26 @@ jobs:
       job_timeout_minutes: '240'
     # No secret inheritance: read-only shared weights, released kernel wheels.
 
-  # Evict queued GPU jobs (especially 1-gpu-h100) as soon as an early stage fails,
-  # instead of letting them occupy the queue for hours only to fail-fast on pickup.
-  # Each boundary has its own single-dependency observer so one failure never waits
-  # on unrelated jobs or full producer matrices. Runs only trusted base-branch code
-  # (never checks out PR code), so job-level actions: write stays isolated from every
-  # job that executes PR code.
-  cancel-on-base-a-failure:
-    needs: [wait-for-base-a]
+  # Cancels queued GPU jobs on real test-step or lint failure (not setup/infra);
+  # omitted from pr-test-finish.needs so finish never waits on it.
+  cancel-watchdog:
+    needs: [check-changes, call-gate]
     if: >-
-      always() &&
       !cancelled() &&
+      needs.check-changes.result == 'success' &&
       github.event_name == 'pull_request_target' &&
       !inputs.run_all_tests &&
       !inputs.test_parallel_dispatch &&
       !inputs.skip_pr_test_health_check &&
-      needs.wait-for-base-a.result == 'failure'
+      needs.call-gate.result == 'success' &&
+      needs.call-gate.outputs.opted-in != 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: &early-cancel-permissions
+    timeout-minutes: 350
+    permissions:
       actions: write
       contents: read
       pull-requests: read
-    steps: &early-cancel-steps
+    steps:
       - name: Check out trusted CI scripts
         uses: actions/checkout@v4
         with:
@@ -666,62 +663,15 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
 
-      - name: Cancel remaining queued jobs on early failure
+      - name: Watch run and cancel on test failure
         uses: actions/github-script@v8
         with:
           retries: 3
           script: |
-            const { cancelOnEarlyFailure } = require(
-              `${process.env.GITHUB_WORKSPACE}/.github/scripts/cancel-pr-test-on-early-failure.cjs`
+            const { watchAndCancelOnTestFailure } = require(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/cancel-pr-test-watchdog.cjs`
             );
-            await cancelOnEarlyFailure({ github, context, core });
-
-  # Pure VLM/processor/docs PRs skip wait-for-base-a while running base-a-test-cpu
-  # alongside queued H100 VLM jobs; watch base-a-test-cpu independently for those.
-  cancel-on-base-a-cpu-failure:
-    needs: [base-a-test-cpu]
-    if: >-
-      always() &&
-      !cancelled() &&
-      github.event_name == 'pull_request_target' &&
-      !inputs.run_all_tests &&
-      !inputs.test_parallel_dispatch &&
-      !inputs.skip_pr_test_health_check &&
-      needs.base-a-test-cpu.result == 'failure'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: *early-cancel-permissions
-    steps: *early-cancel-steps
-
-  cancel-on-base-b-failure:
-    needs: [wait-for-base-b]
-    if: >-
-      always() &&
-      !cancelled() &&
-      github.event_name == 'pull_request_target' &&
-      !inputs.run_all_tests &&
-      !inputs.test_parallel_dispatch &&
-      !inputs.skip_pr_test_health_check &&
-      needs.wait-for-base-b.result == 'failure'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: *early-cancel-permissions
-    steps: *early-cancel-steps
-
-  cancel-on-diffusion-cpu-failure:
-    needs: [diffusion-test-cpu]
-    if: >-
-      always() &&
-      !cancelled() &&
-      github.event_name == 'pull_request_target' &&
-      !inputs.run_all_tests &&
-      !inputs.test_parallel_dispatch &&
-      !inputs.skip_pr_test_health_check &&
-      needs.diffusion-test-cpu.result == 'failure'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: *early-cancel-permissions
-    steps: *early-cancel-steps
+            await watchAndCancelOnTestFailure({ github, context, core });
 
   # List every required build and test job: `skipped` passes here, so an omission
   # hides that job's failure. The optional NVIDIA pilot deliberately reports its

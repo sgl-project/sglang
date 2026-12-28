@@ -479,14 +479,9 @@ test('.ci-prefetch health cascades are filtered while .ci-prefetch maintenance f
   assert.match(maint.failures[0], /diffusion-1-gpu-h100/);
 });
 
-test('early-failure cancel observer meta jobs are never treated as root causes', async () => {
+test('cancel-watchdog meta job is never treated as a root cause', async () => {
   const result = await check({
-    failedJobNames: [
-      'cancel-on-base-a-failure',
-      'cancel-on-base-a-cpu-failure',
-      'cancel-on-base-b-failure',
-      'cancel-on-diffusion-cpu-failure',
-    ],
+    failedJobNames: ['cancel-watchdog'],
   });
   assert.deepEqual(result.failures, []);
 });
