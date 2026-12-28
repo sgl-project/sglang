@@ -393,6 +393,84 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
         self.assertEqual(closes[0]["value"], "hi")
         self.assertEqual(message, {"role": "assistant", "x": "hi"})
 
+    def test_overlapping_literals_match_whole_parse_at_every_split(self):
+        """When one literal is a prefix of another, the alternation reports the
+        shorter complete literal while the longer one is only partly buffered.
+        If the chunk boundary falls inside the longer literal, that shorter match
+        ends before the buffer edge, but it must still be held while the buffered
+        text can grow into the longer literal (regression for #57614)."""
+        template_spec = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": "<|assistant|>",
+            "fields": {
+                "x": {"open": ["BEGIN", "BEGINXYZ"], "close": ["END", "ENDXYZ"], "content": "text"},
+                "body": {"content": "text"},
+            },
+        }
+        cases = [
+            "BEGINXYZhelloENDXYZtail",  # longer open and longer close
+            "BEGINhelloENDtail",  # shorter open and shorter close
+            "BEGINXYQhelloENDXYZtail",  # open diverges from the longer literal
+            "BEGINXYZhelloENDXQtail",  # close diverges from the longer literal
+            "BEGINXYZ",  # stream ends inside/at the longer open
+            "BEGINXYZhelloENDXYZ",  # stream ends at the longer close
+            "BEGIN",  # stream ends at the shorter open
+            "BEGINhelloEND",  # stream ends at the shorter close
+        ]
+        for text in cases:
+            whole = parse_response(text, template_spec, prefix="")
+            chunkings = [[text[:i], text[i:]] for i in range(1, len(text))]
+            chunkings.append(list(text))
+            chunkings += [[text[:i], text[i:j], text[j:]] for i in range(1, len(text)) for j in range(i + 1, len(text))]
+            for chunks in chunkings:
+                parser = ResponseParser(template_spec, prefix="")
+                for chunk in chunks:
+                    parser.feed(chunk)
+                message, _ = parser.finalize()
+                with self.subTest(text=text, chunks=chunks):
+                    self.assertEqual(message, whole)
+
+    def test_overlapping_literal_commits_shorter_once_text_diverges(self):
+        """Holding a shorter literal must not stall: as soon as the next byte
+        rules out every longer literal, the shorter one commits without waiting
+        for end of stream."""
+        template_spec = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": "<|assistant|>",
+            "fields": {
+                "x": {"open": ["BEGIN", "BEGINXYZ"], "close": ["END", "ENDXYZ"], "content": "text"},
+                "body": {"content": "text"},
+            },
+        }
+        parser = ResponseParser(template_spec, prefix="")
+        events = parser.feed("BEGINXYZhelloEN")
+        events += parser.feed("DX")
+        # "ENDX" is still a prefix of "ENDXYZ": keep holding.
+        self.assertEqual([e for e in events if e["type"] == "region_close"], [])
+        events += parser.feed("Q")
+        closes = [e for e in events if e["type"] == "region_close" and e["field"] == "x"]
+        self.assertEqual(len(closes), 1)
+        self.assertEqual(closes[0]["value"], "hello")
+        message, _ = parser.finalize()
+        self.assertEqual(message, {"role": "assistant", "x": "hello", "body": "XQ"})
+
+    def test_non_overlapping_literal_list_commits_before_end_of_stream(self):
+        """Literals that no other literal extends keep committing immediately."""
+        template_spec = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": "<|assistant|>",
+            "fields": {
+                "x": {"open": ["<a>", "<bb>"], "close": ["</a>", "</bb>"], "content": "text"},
+                "body": {"content": "text"},
+            },
+        }
+        parser = ResponseParser(template_spec, prefix="")
+        events = parser.feed("<bb>hi</a>")
+        closes = [e for e in events if e["type"] == "region_close" and e["field"] == "x"]
+        self.assertEqual(len(closes), 1)
+        message, _ = parser.finalize()
+        self.assertEqual(message, {"role": "assistant", "x": "hi"})
+
 
     def test_field_without_close_runs_to_end_of_stream(self):
         """A field with no `close`/`close_pattern` stays open until end-of-stream, capturing
