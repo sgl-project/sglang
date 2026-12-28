@@ -986,6 +986,62 @@ class TestNativeToolLoading(CustomTestCase):
         )
         self.assertEqual(json.loads(arguments), {"city": "Paris"})
 
+    def test_serial_tool_calls_leave_web_calls_to_the_budget(self):
+        """WebToolBudget refuses and reports the extra web calls, so the parser must
+        keep them; the client still gets at most one call."""
+        from unittest.mock import AsyncMock, Mock
+
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        searches = _dsml_calls(
+            _invoke("web_search", query="a"), _invoke("web_search", query="b")
+        )
+        refused = "The server did not run this web tool call."
+
+        respond, engine, serving = self._responses()
+        search = AsyncMock(return_value={"results": []})
+        serving.web_search_backend = Mock(search=search)
+        web = {"tools": [{"type": "web_search"}], "parallel_tool_calls": False}
+        engine.outputs = [searches]
+        response = respond("Done.", input="hi", **web)
+        self.assertEqual(
+            [(item.type, item.status) for item in response.output],
+            [
+                ("web_search_call", "completed"),
+                ("web_search_call", "failed"),
+                ("message", "completed"),
+            ],
+        )
+        self.assertIn(refused, engine.prompts[-1])
+
+        mixed = _dsml_calls(
+            _invoke("get_weather", city="Paris"),
+            _invoke("web_search", query="a"),
+            _invoke("get_weather", city="Rome"),
+        )
+        web["tools"].append(WEATHER_TOOL)
+        response = respond(mixed, input="hi", **web)
+        self.assertEqual(
+            [
+                (item.type, getattr(item, "arguments", item.status))
+                for item in response.output
+            ],
+            [("function_call", '{"city": "Paris"}'), ("web_search_call", "failed")],
+        )
+
+        engine.outputs = [searches, "Done."]
+        serving.tokenizer_manager.request_logger = Mock(log_requests=False)
+        request = ChatCompletionRequest(
+            model="dummy",
+            messages=[{"role": "user", "content": "hi"}],
+            web_search_options={},
+            parallel_tool_calls=False,
+        )
+        response = asyncio.run(serving.handle_request(request, None))
+        self.assertEqual(response.choices[0].message.content, "Done.")
+        self.assertIn(refused, engine.prompts[-1])
+        self.assertEqual([call.args[0] for call in search.await_args_list], ["a", "a"])
+
     def test_native_responses_applies_template_effort_before_rendering(self):
         respond, engine, _ = self._responses()
         respond(

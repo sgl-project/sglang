@@ -4394,10 +4394,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         update: dict[str, Any] = {"tools": user_tools + _builtin_response_tools(config)}
         if continuation or not allow_builtins:
             update["tool_choice"] = "auto"
-        return (
-            request.model_copy(update=update),
-            None if allow_builtins else _builtin_tool_names(config),
-        )
+        builtin_names = _builtin_tool_names(config)
+        turn_request = request.model_copy(update=update)
+        turn_request._web_tool_names = frozenset(builtin_names)
+        return turn_request, None if allow_builtins else builtin_names
 
     async def _web_tool_turns(
         self,

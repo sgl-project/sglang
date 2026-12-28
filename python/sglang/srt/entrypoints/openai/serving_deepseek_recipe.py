@@ -438,6 +438,13 @@ class DeepSeekRecipeChatEncodingAdapter:
             stream_reasoning=request.stream_reasoning,
             stop=_stop_strings(request.stop),
             parallel_tool_calls=request.parallel_tool_calls is not False,
+            web_tool_names=(
+                frozenset(
+                    tool.function.name for tool in request._web_tools.builtin_tools
+                )
+                if request._web_tools is not None
+                else frozenset()
+            ),
             callable_names=(
                 _native_callable_names(request.tools or [], request.tool_choice)
                 if request._drops_unlisted_tool_calls
@@ -463,6 +470,7 @@ class DeepSeekRecipeChatEncodingAdapter:
             separate_reasoning=separate_reasoning,
             stop=_stop_strings(request.stop),
             parallel_tool_calls=request.parallel_tool_calls is not False,
+            web_tool_names=request._web_tool_names,
             callable_names=(
                 _native_callable_names(
                     request._tool_state.chat_tools, request.tool_choice

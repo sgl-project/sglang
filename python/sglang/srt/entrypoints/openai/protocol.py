@@ -2227,6 +2227,8 @@ class ResponsesRequest(PDRoutingFields):
     _answer_or_tools_constrained: bool = PrivateAttr(default=False)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
     _inline_reasoning_open: bool = PrivateAttr(default=False)
+    # The built-in web tools a turn of the server's web tool loop can call.
+    _web_tool_names: frozenset[str] = PrivateAttr(default=frozenset())
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False

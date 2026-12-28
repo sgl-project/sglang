@@ -82,6 +82,7 @@ class DeepSeekRecipeOutputParser:
         stop: Sequence[str] = (),
         callable_names: Optional[frozenset[str]] = None,
         parallel_tool_calls: bool = True,
+        web_tool_names: frozenset[str] = frozenset(),
     ):
         recipe = load_deepseek_recipe()
         options = recipe.ParsingOptions(
@@ -111,7 +112,10 @@ class DeepSeekRecipeOutputParser:
         self._pending_ids: list[int] = []
         self._callable_names = callable_names
         self._parallel_tool_calls = parallel_tool_calls
-        self._first_reported_call: Optional[int] = None
+        # The server runs these calls itself; its WebToolBudget applies
+        # parallel_tool_calls=False to them and reports the refused ones.
+        self._web_tool_names = web_tool_names
+        self._has_client_call = False
         # recipe's index of each call so far, mapped to the index it is reported
         # at; None for a dropped call.
         self._call_indices: dict[int, Optional[int]] = {}
@@ -240,35 +244,31 @@ class DeepSeekRecipeOutputParser:
     def _reported_call(
         self, call: RecipeToolCallDelta
     ) -> Optional[RecipeToolCallDelta]:
-        """Filter calls by name and by the request's parallel-call policy."""
-        if self._callable_names is not None:
-            call = self._named_call(call)
-            if call is None:
-                return None
-        if not self._parallel_tool_calls:
-            if self._first_reported_call is None:
-                self._first_reported_call = call.index
-            if self._first_reported_call != call.index:
-                return None
-        return call
-
-    def _named_call(self, call: RecipeToolCallDelta) -> Optional[RecipeToolCallDelta]:
-        """Drop unlisted names and report the remaining calls at contiguous indices."""
-        assert self._callable_names is not None
+        """`call` at the index it is reported at; None when it belongs to a call
+        outside `callable_names` or past the one call the client may get."""
+        if self._callable_names is None and self._parallel_tool_calls:
+            return call
         if call.name is not None:
             index = None
-            if call.name in self._callable_names:
+            if self._keeps_call(call.name):
                 index = sum(kept is not None for kept in self._call_indices.values())
-            # No callable name is `tool_choice: none`, which drops calls by design.
-            elif self._callable_names:
-                logger.warning(
-                    "Model attempted to call undefined function: %s", call.name
-                )
             self._call_indices[call.index] = index
         index = self._call_indices[call.index]
         if index is None:
             return None
         return msgspec.structs.replace(call, index=index)
+
+    def _keeps_call(self, name: str) -> bool:
+        if self._callable_names is not None and name not in self._callable_names:
+            # No callable name is `tool_choice: none`, which drops calls by design.
+            if self._callable_names:
+                logger.warning("Model attempted to call undefined function: %s", name)
+            return False
+        if self._parallel_tool_calls or name in self._web_tool_names:
+            return True
+        is_first = not self._has_client_call
+        self._has_client_call = True
+        return is_first
 
     def _deltas(self, chunks: list[Any]) -> RecipeOutputDelta:
         delta = RecipeOutputDelta()
