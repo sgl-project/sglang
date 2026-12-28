@@ -868,22 +868,31 @@ class TestMegaMoEFastPrepare(CustomTestCase):
 
 
 class TestMegaMoEShared(CustomTestCase):
+    @staticmethod
+    def _shared_mxfp8():
+        def projection(n, k):
+            weight = (torch.arange(n * k) % 17).reshape(n, k).to(torch.float8_e4m3fn)
+            scale = torch.arange(n * k // 32, dtype=torch.uint8).reshape(n, k // 64, 2)
+            proj = torch.nn.Module()
+            proj.weight = torch.nn.Parameter(weight.T, requires_grad=False)
+            proj.weight_scale_inv = torch.nn.Parameter(
+                scale.transpose(0, 1), requires_grad=False
+            )
+            proj.bias = None
+            return proj
+
+        config = SimpleNamespace(hidden_size=192, intermediate_size_per_partition=64)
+        shared = torch.nn.Module()
+        shared.gate_up_proj = projection(128, 192)
+        shared.down_proj = projection(192, 64)
+        return shared, config
+
     def test_shared_mxfp8_layout_and_reload(self):
         from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
             shared_expert_args,
         )
 
-        def projection(n, k):
-            weight = (torch.arange(n * k) % 17).reshape(n, k).to(torch.float8_e4m3fn)
-            scale = torch.arange(n * k // 32, dtype=torch.uint8).reshape(n, k // 64, 2)
-            return SimpleNamespace(
-                weight=weight.T, weight_scale_inv=scale.transpose(0, 1), bias=None
-            )
-
-        config = SimpleNamespace(hidden_size=192, intermediate_size_per_partition=64)
-        shared = SimpleNamespace(
-            gate_up_proj=projection(128, 192), down_proj=projection(192, 64)
-        )
+        shared, config = self._shared_mxfp8()
         args = shared_expert_args(shared, config, torch.clone)
         self.assertIs(args, shared_expert_args(shared, config, torch.clone))
         for i, proj in enumerate((shared.gate_up_proj, shared.down_proj), 1):
@@ -896,12 +905,45 @@ class TestMegaMoEShared(CustomTestCase):
                 sf[0].view(torch.uint8).transpose(0, 1), proj.weight_scale_inv
             )
 
-        shared.down_proj.weight = torch.zeros_like(shared.down_proj.weight)
+        shared.down_proj.weight = torch.nn.Parameter(
+            torch.zeros_like(shared.down_proj.weight), requires_grad=False
+        )
         new = shared_expert_args(shared, config, torch.clone)
         self.assertFalse(new["shared_l2_weights"][0].float().any())
-        shared.gate_up_proj.weight_scale_inv = torch.ones(3, 128, 2)
+        shared.gate_up_proj.weight_scale_inv = torch.nn.Parameter(
+            torch.ones(3, 128, 2), requires_grad=False
+        )
         with self.assertRaisesRegex(ValueError, "MXFP8 projection 1"):
             shared_expert_args(shared, config, torch.clone)
+
+    def test_shared_mxfp8_direct_update_preserves_buffers(self):
+        from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
+            shared_expert_args,
+        )
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
+
+        shared, config = self._shared_mxfp8()
+        with torch.inference_mode():
+            args = shared_expert_args(shared, config, torch.clone)
+        pointers = {key: value[0].data_ptr() for key, value in args.items()}
+        updates = [
+            (name, torch.full(param.shape, i, dtype=torch.float32).to(param.dtype))
+            for i, (name, param) in enumerate(shared.named_parameters(), 1)
+        ]
+        _model_load_weights_direct(shared, updates)
+
+        self.assertIs(args, shared_expert_args(shared, config, torch.clone))
+        for key, ptr in pointers.items():
+            self.assertEqual(args[key][0].data_ptr(), ptr)
+        for i, proj in enumerate((shared.gate_up_proj, shared.down_proj), 1):
+            w = args[f"shared_l{i}_weights"][0]
+            sf = args[f"shared_l{i}_weights_sf"][0]
+            torch.testing.assert_close(w[0].float().T, proj.weight.float())
+            torch.testing.assert_close(
+                sf[0].view(torch.uint8).transpose(0, 1), proj.weight_scale_inv
+            )
 
     def test_shared_empty_rank_and_padding(self):
         from sglang.srt.hardware_backend.npu.moe import mega_moe as mega

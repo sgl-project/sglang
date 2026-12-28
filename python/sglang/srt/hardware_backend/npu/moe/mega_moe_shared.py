@@ -1,9 +1,20 @@
 """Ascend 950 MegaMoE inputs for a replicated MXFP8 shared MLP."""
 
+from functools import partial
+
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_forward
+
+
+@torch.inference_mode()
+def _refresh_shared_weights(weights, args, format_cast):
+    # Direct updates mutate Parameters in place. Scales are views, but NZ
+    # weights can be separate allocations referenced by captured graphs.
+    for i, weight in enumerate(weights, 1):
+        packed = args[f"shared_l{i}_weights"][0]
+        packed.copy_(format_cast(weight.T.unsqueeze(0)))
 
 
 def shared_expert_args(shared, config, format_cast):
@@ -51,6 +62,9 @@ def shared_expert_args(shared, config, format_cast):
         args[f"shared_l{i}_weights"] = [format_cast(w)]
         args[f"shared_l{i}_weights_sf"] = [sf.view(torch.float8_e8m0fnu)]
     shared._mega_moe_cache = (sources, args)
+    shared._refresh_after_direct_weight_update = partial(
+        _refresh_shared_weights, (gate_up.weight, down.weight), args, format_cast
+    )
     return args
 
 
