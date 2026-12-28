@@ -125,6 +125,40 @@ class TestPolicyOrder(_ServerArgsTestCase):
                             priorities, sorted(priorities, reverse=not low_first)
                         )
 
+    def test_latency_tiers_rank_equal_work_only_when_enabled(self):
+        """With one tier fixed, the other orders equal work. FCFS ignores both."""
+        tiers = ("slow", "normal", "fast", "ultra_fast")
+        fcfs = _make_planner("fcfs")
+        planner = _make_planner("latency-tiers")
+        for axis, other in itertools.permutations(("ttft_tier", "tpot_tier")):
+            for fixed in tiers:
+                with self.subTest(axis=axis, fixed=fixed):
+                    queue = []
+                    for tier in tiers:
+                        hints = {axis: tier, other: fixed}
+                        params = SamplingParams(custom_params=hints)
+                        queue.append(_make_req(tier, "", [1], params))
+                    self.assertEqual(fcfs.calc_priority(list(queue)), queue)
+                    self.assertEqual(planner.calc_priority(list(queue)), queue[::-1])
+
+    def test_latency_tiers_normal_fallback_preserves_fifo(self):
+        """Missing and invalid tiers tie normal without masking a valid sibling."""
+        normal = {"ttft_tier": "normal", "tpot_tier": "normal"}
+        hints = [
+            normal,
+            None,
+            {"ttft_tier": "unknown", "tpot_tier": []},
+            {"ttft_tier": [], "tpot_tier": "unknown"},
+            normal,
+            {"ttft_tier": "unknown", "tpot_tier": "fast"},
+        ]
+        queue = [
+            _make_req(str(i), "", [1], SamplingParams(custom_params=params))
+            for i, params in enumerate(hints)
+        ]
+        order = _make_planner("latency-tiers").calc_priority(list(queue))
+        self.assertEqual(order, [queue[-1], *queue[:-1]])
+
     def test_latency_tiers_do_not_refill_a_group_after_a_cancellation(self):
         """Refilling the group on every pass lets arrivals bypass an older request indefinitely."""
         planner = _make_planner("latency-tiers")
