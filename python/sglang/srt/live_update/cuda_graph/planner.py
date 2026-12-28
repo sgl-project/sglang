@@ -3,7 +3,6 @@
 from functools import singledispatch
 
 from sglang.srt.live_update.cuda_graph.spec import (
-    ORDER,
     GraphAction,
     GraphPlan,
     GraphUpdateRefused,
@@ -11,6 +10,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelSwap,
     OpSwap,
     communication_error,
+    is_random,
 )
 from sglang.srt.live_update.plan import Level
 from sglang.srt.live_update.recorder import Stage
@@ -29,15 +29,15 @@ def _(change: KernelSwap, inventory):
     launches = inventory.kernel_launches.get(name, ())
     if not launches:
         return GraphAction.KEEP
+    if is_random(change.new.name):
+        raise GraphUpdateRefused("shadow replay cannot advance torch RNG offsets")
     for func, launch in launches:
         if func != change.old.func or (
             change.verified_launches is not None
             and launch not in change.verified_launches
         ):
             raise GraphUpdateRefused(f"{name}: uncovered specialization")
-    if inventory.pdl_in_edges.get(name) and not change.pdl_safe:
-        return GraphAction.REINSTANTIATE
-    return GraphAction.PATCH
+    return GraphAction.REINSTANTIATE
 
 
 @vote.register
@@ -71,7 +71,6 @@ def plan_graph_update(*, plan, inventory, swaps=None, verified_unused_modules=()
         if inventory.unpatchable:
             raise GraphUpdateRefused("; ".join(inventory.unpatchable))
         kernels, ops = {}, {}
-        votes = [GraphAction.KEEP]
         covered, modules = set(), set(verified_unused_modules)
         for change in swaps or ():
             if reason := communication_error(change):
@@ -88,7 +87,6 @@ def plan_graph_update(*, plan, inventory, swaps=None, verified_unused_modules=()
                 raise GraphUpdateRefused("overlapping graph edits")
             target[key] = change
             covered.update(change.covered_functions)
-            votes.append(action)
         if kernels and ops:
             raise GraphUpdateRefused(
                 "mixed kernel and operator edits require separate coverage"
@@ -97,7 +95,7 @@ def plan_graph_update(*, plan, inventory, swaps=None, verified_unused_modules=()
             if Stage.GRAPHS in fn.stages and fn.function not in covered:
                 raise GraphUpdateRefused(f"{fn.function} ran during graph capture")
         return GraphPlan(
-            action=max(votes, key=ORDER.index),
+            action=GraphAction.REINSTANTIATE if kernels or ops else GraphAction.KEEP,
             swaps=tuple(kernels.values()),
             op_swaps=tuple(ops.values()),
             source_modules=tuple(sorted(modules)),

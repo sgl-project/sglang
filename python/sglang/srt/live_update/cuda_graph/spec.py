@@ -13,15 +13,12 @@ class GraphAction(str, enum.Enum):
 
     # No captured graph launches the changed code; the graphs are left alone.
     KEEP = "keep"
-    # Same topology: edit the template copies and push each into its executable (cuGraphExecUpdate).
-    PATCH = "patch"
-    # Nodes or edges change: edit a copy of each template, instantiate it, and install the new executable.
+    # Even same-topology in-place updates can slow replay, including after undo.
+    # Instantiate each edited template and retain the old executable for rollback.
     REINSTANTIATE = "reinstantiate"
     # Release every graph and capture again through Stage.GRAPHS (stages.rebuild).
     RECAPTURE = "recapture"
 
-
-ORDER = tuple(GraphAction)
 
 # A shadow executable skips torch's per-replay RNG offset update.
 RANDOM_KERNEL_MARKERS = (
@@ -157,8 +154,6 @@ class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):
 
     templates: tuple[int, ...] = ()
     kernel_launches: dict[str, tuple[tuple[int, Launch], ...]] = {}
-    # Kernel name -> programmatic (PDL) in-edges of those nodes.
-    pdl_in_edges: dict[str, int] = {}
     # Recorded op id -> sites across all registered graphs, for the ops asked about.
     op_sites: dict[str, int] = {}
     # A failed call is missing from op_sites even when other calls were recorded.
@@ -183,7 +178,7 @@ class GraphPlan(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class GraphUpdateRefused(Exception):
-    """The update cannot be applied to the graphs in place; the commit takes RECAPTURE instead."""
+    """The update cannot safely reuse the captured graphs."""
 
 
 class GraphRollbackError(RuntimeError):

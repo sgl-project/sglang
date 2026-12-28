@@ -1,7 +1,7 @@
 """Low-level CUDA driver operations on graph templates and executables.
 
-Edits to a CUgraph template do not change the live CUgraphExec. Push a compatible
-template with cuGraphExecUpdate or instantiate a replacement executable.
+Edits to a CUgraph template do not change the live CUgraphExec. Instantiate a
+replacement executable to publish the edits.
 """
 
 from __future__ import annotations
@@ -157,40 +157,12 @@ def copy_node_attributes(dst, src) -> None:
     )
 
 
-class _UpdateResultInfo(ctypes.Structure):
-    _fields_ = [
-        ("result", ctypes.c_int),
-        ("errorNode", ctypes.c_void_p),
-        ("errorFromNode", ctypes.c_void_p),
-    ]
-
-
 @functools.lru_cache(maxsize=None)
 def _libcuda():
     lib = ctypes.CDLL("libcuda.so.1")
-    lib.cuGraphExecUpdate_v2.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.POINTER(_UpdateResultInfo),
-    ]
-    lib.cuGraphExecUpdate_v2.restype = ctypes.c_int
     lib.cuGraphLaunch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.cuGraphLaunch.restype = ctypes.c_int
     return lib
-
-
-def exec_update(graph_exec: int, template) -> tuple[bool, str]:
-    """Push ``template`` into ``graph_exec``. On failure the executable is unchanged; the result names the reason."""
-    info = _UpdateResultInfo(result=-1)
-    err = _libcuda().cuGraphExecUpdate_v2(
-        int(graph_exec), int(template), ctypes.byref(info)
-    )
-    name = (
-        cu.CUgraphExecUpdateResult(info.result).name
-        if info.result >= 0
-        else f"result {info.result}"
-    )
-    return err == _SUCCESS and info.result == 0, name
 
 
 def instantiate(template) -> int:

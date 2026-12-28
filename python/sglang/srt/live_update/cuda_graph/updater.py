@@ -23,17 +23,12 @@ class _Previous:
     entry: GraphEntry
     template: object
     sites: list
-    # None: an in-place update. Zero: torch's own executable is now shadowed.
-    executable: int | None = None
+    executable: int  # zero denotes torch's own executable
 
     def release(self):
         if self.executable:
             driver.destroy_exec(self.executable)
-        elif (
-            self.executable == 0
-            and self.entry.installed
-            and self.entry.graph() is not None
-        ):
+        elif self.entry.installed and self.entry.graph() is not None:
             # Torch still owns this executable. Track its modules until reset/GC.
             self.entry.dormant = self.template
             return
@@ -53,26 +48,23 @@ class GraphReceipt:
 
 
 def _inventory(entries):
-    launches, pdl, sites, errors = defaultdict(list), Counter(), Counter(), {}
+    launches, sites, errors = defaultdict(list), Counter(), {}
     for entry in entries:
         errors.update(entry.record_errors)
         sites.update(s.op for s in entry.sites)
-        incoming = {
-            int(t)
-            for _, t, d in driver.edges(entry.template)
-            if driver.is_programmatic(d)
-        }
         for k in driver.kernel_nodes(entry.template):
             launches[k.name].append((k.func, k.launch))
-            if int(k.node) in incoming:
-                pdl[k.name] += 1
     return GraphInventory(
         templates=tuple(e.generation for e in entries),
         kernel_launches={k: tuple(v) for k, v in launches.items()},
-        pdl_in_edges=dict(pdl),
         op_sites=dict(sites),
         op_errors=errors,
     )
+
+
+def _check_replay(kernels):
+    if any(is_random(k.name) for k in kernels):
+        raise GraphUpdateRefused("shadow replay cannot advance torch RNG offsets")
 
 
 def _targets(entry, gp):
@@ -81,7 +73,8 @@ def _targets(entry, gp):
     ops = {s.op: s for s in gp.op_swaps}
     recorded = {int(n): ops[s.op] for s in entry.sites if s.op in ops for n in s.nodes}
     touched = bool(recorded)
-    for k in driver.kernel_nodes(entry.template):
+    kernels = driver.kernel_nodes(entry.template)
+    for k in kernels:
         change = functions.get(k.func) or recorded.get(int(k.node))
         if change is not None:
             touched = True
@@ -95,6 +88,10 @@ def _targets(entry, gp):
                 not change or module not in change.source_modules
             ):
                 raise GraphUpdateRefused(f"uncovered source kernel: {k.name}")
+    if touched:
+        # Vote for recapture before any rank publishes, even if the RNG node
+        # is outside the edited region. Untouched graphs keep torch replay.
+        _check_replay(kernels)
     return touched
 
 
@@ -131,9 +128,9 @@ class CudaGraphUpdater:
         for change in (*gp.swaps, *gp.op_swaps):
             if reason := communication_error(change):
                 raise GraphUpdateRefused(reason)
-            if gp.action is GraphAction.KEEP or vote(change, inventory) not in (
-                gp.action,
-                GraphAction.PATCH,
+            if (
+                gp.action is GraphAction.KEEP
+                or vote(change, inventory) is not gp.action
             ):
                 raise GraphUpdateRefused("graph plan changed")
         return [e for e in entries if _targets(e, gp)]
@@ -179,23 +176,18 @@ class CudaGraphUpdater:
             raise
 
     def _publish(self, entry, clone, sites, receipt):
-        previous = _Previous(entry, entry.template, entry.sites)
-        if (
-            receipt.action is not GraphAction.PATCH
-            or not driver.exec_update(entry.exec(), clone)[0]
-        ):
-            if any(is_random(k.name) for k in driver.kernel_nodes(clone)):
-                raise GraphUpdateRefused(
-                    "shadow replay cannot advance torch RNG offsets"
-                )
-            executable = driver.instantiate(clone)
-            try:
-                previous.executable = self.registry.install(entry, executable)
-            except Exception:
-                driver.destroy_exec(executable)
-                raise
-            receipt.installed += 1
-        receipt._previous.append(previous)
+        # An operator relaunch can introduce new RNG kernels.
+        _check_replay(driver.kernel_nodes(clone))
+        executable = driver.instantiate(clone)
+        try:
+            previous = self.registry.install(entry, executable)
+        except Exception:
+            driver.destroy_exec(executable)
+            raise
+        receipt._previous.append(
+            _Previous(entry, entry.template, entry.sites, previous)
+        )
+        receipt.installed += 1
         receipt.graphs += 1
         entry.replace_template(clone, sites)
 
@@ -210,15 +202,12 @@ class CudaGraphUpdater:
                 if entry.graph() is None or entry not in live:
                     old.release()
                     continue
-                if old.executable is None:
-                    ok, why = driver.exec_update(entry.exec(), old.template)
-                    if not ok:
-                        raise GraphRollbackError(why)
-                else:
-                    current = self.registry.uninstall(entry)
-                    if old.executable:
-                        self.registry.install(entry, old.executable)
-                    driver.destroy_exec(current)
+                current = (
+                    self.registry.install(entry, old.executable)
+                    if old.executable
+                    else self.registry.uninstall(entry)
+                )
+                driver.destroy_exec(current)
                 driver.destroy_graph(entry.template)
                 entry.replace_template(old.template, old.sites)
             except Exception as exc:

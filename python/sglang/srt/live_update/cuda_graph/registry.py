@@ -29,6 +29,7 @@ class GraphEntry:
     graph: weakref.ref  # the torch.cuda.CUDAGraph a runner backend replays
     template: object
     tag: str
+    device: int  # capture device, which can differ from the replay caller's
     generation: int = field(default_factory=_GENERATIONS.__next__, init=False)
     installed: int = 0  # zero means torch's executable
     # A template copy of torch's own executable while ``installed`` stands in for it. The executable stays alive
@@ -45,11 +46,9 @@ class GraphEntry:
         self.template, self.sites = template, sites
         self.generation = next(_GENERATIONS)
 
-    def exec(self) -> int:
-        """The executable a replay of this graph launches."""
-        return self.installed or int(
-            type(self.graph()).raw_cuda_graph_exec(self.graph())
-        )
+
+def _stream_handle(device):
+    return torch.cuda.current_stream(device).cuda_stream
 
 
 class GraphRegistry:
@@ -63,7 +62,7 @@ class GraphRegistry:
         self._errors = {}
 
     def arm(self) -> None:
-        """Start copying templates; graphs captured before this have no copy and cannot be patched."""
+        """Start copying templates; graphs captured before this cannot be edited."""
         if self._hook is None:
             self._hook = torch.cuda.graphs.register_graph_capture_end_hook(
                 self._on_capture_end
@@ -147,7 +146,10 @@ class GraphRegistry:
         template = driver.clone(raw)
         try:
             entry = GraphEntry(
-                weakref.ref(g), template, self._tags[-1] if self._tags else "other"
+                weakref.ref(g),
+                template,
+                self._tags[-1] if self._tags else "other",
+                torch.cuda.current_device(),
             )
             entry.record_errors = self._errors.pop(handle, {})
             pending = self._pending.pop(handle, ())
@@ -217,9 +219,18 @@ class GraphRegistry:
         previous, entry.installed = entry.installed, graph_exec
         if "replay" not in g.__dict__:
             # The closures hold the entry, which holds the graph weakly: no reference cycle through the graph.
+            device = entry.device
+            # Avoid building a Python Stream on each replay. The stream itself is
+            # thread-local and may change between launches, so never cache it.
+            raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", _stream_handle)
 
             def replay():
-                driver.launch(entry.installed, torch.cuda.current_stream().cuda_stream)
+                if torch.cuda.current_device() == device:
+                    driver.launch(entry.installed, raw_stream(device))
+                else:
+                    # In particular, stream 0 is relative to the current device.
+                    with torch.cuda.device(device):
+                        driver.launch(entry.installed, raw_stream(device))
 
             g.replay = replay
             g.raw_cuda_graph_exec = lambda: entry.installed
