@@ -46,7 +46,7 @@ export MODEL_PATH=/data/MAGI-2
 </Tab>
 </Tabs>
 
-Start with a 2-second 720p clip in BF16 with Cache-DiT off. Then [choose a profile](#three-starting-configurations) for longer clips.
+For one H200 or RTX PRO 6000 Blackwell, see the [single-GPU recipe](#single-gpu-bf16-with-flashattention). For multiple GPUs, start with a 2-second 720p clip in BF16 with Cache-DiT off. Then [choose a profile](#three-starting-configurations) for longer clips.
 
 <Deployment config={config} />
 
@@ -120,7 +120,39 @@ Use a single node with one Ulysses rank per GPU. Set `--num-gpus` and `--ulysses
 - **Hopper** needs a Triton build with Hopper Gluon support for FP8 experts. On four H200s, layers stream from host memory. Run once with caching off, then enable W8-S5 for Balanced or Fast.
 - **AMD gfx950** uses AITER. Keep all 40 DiT layers resident with either quantized profile. On four MI355Xs, use `--num-gpus 4 --ulysses-degree 4` and check memory on your inputs. The [eight-GPU timings](#text-to-video-with-audio) apply only to MI355X with eight ranks.
 - **B200 and MI350X** have launch commands but no measured results on this page. Check memory and speed on your own inputs.
-- **RTX PRO 6000** has no verified MAGI-2 Base recipe here.
+
+### Single-GPU BF16 with FlashAttention
+
+To run MAGI-2 on a single **H200 or RTX PRO 6000 Blackwell**, offload both Qwen and the DiT layer by layer. Keep **0 of 40 DiT layers** resident and prefetch **one layer** at a time. Budget about **1 TiB of host RAM**. On Hopper, SGLang automatically packs BF16 expert weights losslessly.
+
+The planned INT4 checkpoint targets **less than 300 GB of host RAM** for single-GPU inference.
+
+Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Start with one denoising step to check memory, then set `--num-inference-steps 16` for a full generation.
+
+```bash Single-GPU memory check (720p, 5 seconds)
+export MODEL_PATH=/data/MAGI-2
+export CUDA_VISIBLE_DEVICES=0
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export SGLANG_MAGI2_LOAD_THREADS=8
+export SGLANG_CACHE_DIT_ENABLED=0
+unset SGLANG_MAGI2_BASE_TIER
+
+sglang generate \
+  --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 \
+  --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload \
+      text_encoder=layerwise-offload dit=layerwise-offload \
+  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
+  --quality lossless --enable-cache-dit false \
+  --seed 42 --guidance-scale 1 --num-inference-steps 1 \
+  --width 1280 --height 720 --num-frames 126 --fps 25 \
+  --save-output \
+  --prompt "An architect draws a precise line on paper."
+```
+
+On one H200, the Python pipeline used **54.47 GiB** for 2 seconds (50 frames, 16 steps including decoding) and **65.46 GiB** for the first 6 steps of a 5-second clip (126 frames, before decoding). We sampled peaks with NVML under a 90 GiB PyTorch allocator limit.
 
 ### Three starting configurations
 
@@ -361,7 +393,9 @@ Use the request from the picker, or run this example against one of the FP8 serv
 )
 ```
 
-Check for both video and audio streams. Set `target.duration_seconds` to `10` for the longer test. To change the input, edit the JSON in the same POST request.
+Check for both video and audio streams. Set `target.duration_seconds` to `10` or `30` for longer clips. Check [GPU memory and layer placement](#fit-longer-clips) before running 30 seconds.
+
+The picker's **First frame + references** example combines both inputs. For I2VA alone, remove `reference_groups` and the `ref_N` mentions in the prompt. For Ref2VA alone, remove `input_reference`.
 
 - **Text (T2VA):** Keep `guidance_scale` at `1` and omit `negative_prompt`. Default sampling is 16 Euler steps with synchronized 44.1 kHz stereo audio.
 - **First frame (I2VA):** Set `input_reference` (or `--image-path` in `sglang generate`) to a server-readable image. MAGI-2 center-crops it and holds the first video latent clean at every step.
