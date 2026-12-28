@@ -3505,9 +3505,9 @@ class SchedulerDisaggregationDecodeMixin:
         if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
-        if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
+        if self.spec_algorithm.is_ngram() and self.spec_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
-            self.draft_worker.insert_prompt_tails(batch)
+            self.spec_worker.insert_prompt_tails(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
