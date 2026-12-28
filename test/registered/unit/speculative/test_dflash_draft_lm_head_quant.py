@@ -682,7 +682,7 @@ def test_cuda_draft_lm_head_numerical_accuracy(mode, num_org):
     cache = quant.prepare_dflash_draft_lm_head(head, mode, num_org=num_org)
     assert isinstance(cache, quant.DFlashDraftLmHeadCache)
     assert torch.equal(head.weight, weight)
-    assert _unsupported_derived_weight_cache_error(head) is not None
+    assert _unsupported_derived_weight_cache_error(head) is None
 
     out = quant.project_dflash_draft_lm_head(hidden, cache, num_org=num_org)
     assert out is not None
