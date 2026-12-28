@@ -791,7 +791,14 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return
         if group.device_history:
             # Device-history groups are fixed-length and never end on stop tokens.
-            group.final_results = group.finalize_packed()
+            group.final_results = group.finalize_packed(
+                ranked=(
+                    self.trie_constraint is not None
+                    and group.gr_paged_kv is not None
+                    and group.num_committed > 1
+                    and group.num_committed == group.max_new_tokens
+                ),
+            )
             leader.finish_outside_step(FINISH_LENGTH(length=group.num_committed))
         else:
             group.final_results = group.finalize()

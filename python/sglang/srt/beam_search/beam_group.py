@@ -349,7 +349,7 @@ class BeamGroup:
         """Length-normalized score: cum_logprob / num_tokens ** length_penalty."""
         return cum_logprob / (num_tokens**self.length_penalty)
 
-    def finalize_packed(self) -> Optional[PackedBeamOutput]:
+    def finalize_packed(self, *, ranked: bool = False) -> Optional[PackedBeamOutput]:
         """Materialize top num_return device-history sequences as flat bytes."""
         assert self.state == BeamGroupState.FINISHED and self.device_history
         assert self._device_final_tokens is not None
@@ -362,15 +362,15 @@ class BeamGroup:
         if k <= 0:
             return None
         denom = float(self.num_committed**self.length_penalty)
+        # A sorted final top-k permits slicing before both D2H transfers.
+        device_scores = self._device_final_cum_logprobs
+        if ranked:
+            device_scores = device_scores[:k]
         scores = (
-            np.ascontiguousarray(
-                self._device_final_cum_logprobs.cpu().numpy(), dtype=PACKED_SCORE_DTYPE
-            )
+            np.ascontiguousarray(device_scores.cpu().numpy(), dtype=PACKED_SCORE_DTYPE)
             / denom
         )
-        # Check if scores are out of descending order: the O(n) guard handles unsorted
-        # FinalSelect inputs (direct callers or a future sorted=False top-k).
-        if total > 1 and bool(np.any(scores[:-1] < scores[1:])):
+        if not ranked and total > 1 and bool(np.any(scores[:-1] < scores[1:])):
             order = np.argsort(-scores, kind="stable")[:k]
             toks = self._device_final_tokens.to(dtype=torch.int32).cpu().numpy()[order]
             scores = scores[order]
