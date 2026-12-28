@@ -889,16 +889,35 @@ class TestDecodeProjection(unittest.TestCase):
         self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
         self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
 
+    def test_branching_shared_paths_release_each_node_at_its_last_user(self):
+        a, b, c, d, e = (
+            ("a", 100),
+            ("b", 40),
+            ("c", 7),
+            ("d", 11),
+            ("e", 30),
+        )
+        requests = [
+            DecodingRequest(1, 0, (a, b, c)),
+            DecodingRequest(5, 0, (a, b, d)),
+            DecodingRequest(5, 0, (a, e)),
+        ]
+        self.assertEqual(
+            DecodeProjection(requests, paged_input=0, reserve_tokens=1).peak_tokens(),
+            6,
+        )
+
     def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
         rng = random.Random(1)
-        nodes = (("a", 100), ("b", 40), ("c", 7))
+        a, b, c, d = ("a", 100), ("b", 40), ("c", 7), ("d", 11)
+        paths = ((), (a,), (a, b), (a, b, c), (a, b, d))
         bound_admits = 0
         for _ in range(2000):
             requests = [
                 DecodingRequest(
                     rng.choice((4, 50, 400)) - rng.randint(0, 60),
                     rng.randint(0, 300),
-                    tuple(rng.sample(nodes, rng.randint(0, 3))),
+                    rng.choice(paths),
                 )
                 for _ in range(rng.randint(0, 8))
             ]

@@ -935,20 +935,21 @@ class PrefillAdder:
         """Only input prefixes are shared: the tree prefix is the lock's path;
         the rest of the prompt and the output are the request's own."""
         shares_prefixes = self.tree_cache.supports_prefix_sharing()
-        paths = (
-            self.tree_cache.path_token_lens([r.last_node for r in reqs])
-            if shares_prefixes
-            else [()] * len(reqs)
-        )
+        if shares_prefixes:
+            # A match can split a path between candidates, so share only this snapshot.
+            nodes = list(dict.fromkeys(r.last_node for r in reqs))
+            paths = self.tree_cache.path_token_lens(nodes)
+            prefixes = {
+                node: (path, sum(tokens for _, tokens in path))
+                for node, path in zip(nodes, paths, strict=True)
+            }
         requests = []
-        for r, path in zip(reqs, paths, strict=True):
-            # With sharing, the tree owns [0, cache_protected_len); a prefix the
-            # lock path does not show (a session's) is held by its owner.
-            tree_tokens = (
-                max(sum(tokens for _, tokens in path), r.kv.cache_protected_len)
-                if shares_prefixes
-                else 0
-            )
+        for r in reqs:
+            path, tree_tokens = (), 0
+            if shares_prefixes:
+                path, tree_tokens = prefixes[r.last_node]
+                # A session can protect more tokens than its visible lock path.
+                tree_tokens = max(tree_tokens, r.kv.cache_protected_len)
             requests.append(
                 DecodingRequest(
                     tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
