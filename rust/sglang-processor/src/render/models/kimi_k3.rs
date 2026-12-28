@@ -11,9 +11,9 @@ use super::pydantic_dump::{
 };
 use super::schema_types::normalize_json_schema_types;
 use super::template_context::prints_unlike_python;
-use crate::chat_protocol::pydantic_bool;
+use crate::chat_protocol::{is_media_part_type, pydantic_bool};
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
@@ -83,9 +83,10 @@ pub(crate) fn render(
             .as_str()
             .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
     };
+    let request_effort = normalized_request_effort(request)?;
     let effort = kwargs_effort
         .as_ref()
-        .or_else(|| requested_effort(request))
+        .or(request_effort.as_ref())
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
     // The tokenizer's default is `max`.
     let thinking_effort = match kwargs.get("thinking_effort") {
@@ -212,12 +213,10 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
     validate_tool_call_names(&message)?;
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-            )
-        }) {
+        if parts
+            .iter()
+            .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
+        {
             return Err(RenderError::Declined("Kimi K3 media".into()));
         }
         parts.retain(|part| part["type"] == "text");

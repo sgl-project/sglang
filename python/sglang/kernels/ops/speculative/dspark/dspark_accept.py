@@ -354,7 +354,6 @@ def accept_sampling_from_probs(
     )
     sampling_fn = chain_speculative_sampling_triton
     if block_verification:
-        # Startup validation rejects NPU, whose sampler has no block mode.
         sampling_fn = partial(sampling_fn, block_verification=True)
     sampling_fn(
         predicts=predicts,
