@@ -66,17 +66,13 @@ class TestEagleResolverDraftConfig(unittest.TestCase):
         self.assertTrue(factory.call_args.kwargs["is_draft_model"])
         return config
 
-    def test_path_less_nextn_fuses_without_resizing_the_private_pool(self):
-        """A path-less MTP head sizes its fused draft KV from the draft-mode
-        config (the only one that names its NEXTN layers), while the private
-        draft pool keeps reading the target config, so its token budget is
-        unchanged."""
+    def test_path_less_nextn_sizes_both_pools_from_the_draft(self):
         target = _config(num_nextn_predict_layers=None)
-        draft = _config(num_nextn_predict_layers=1)
+        draft = _config(num_nextn_predict_layers=2)
         config = self._resolve_with(draft_path=None, target=target, draft=draft)
         self.assertIs(config.draft_model_config, draft)
-        self.assertEqual(config.draft_kv_num_layers, 1)
-        self.assertIsNone(config.eagle_draft_num_layers)
+        self.assertEqual(config.draft_kv_num_layers, 2)
+        self.assertEqual(config.eagle_draft_num_layers, 2)
 
     def test_draft_path_sizes_both_from_the_draft_checkpoint(self):
         target = _config(num_nextn_predict_layers=None)
