@@ -17,6 +17,7 @@ limitations under the License.
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from functools import partial
 from queue import Empty, Queue
@@ -374,6 +375,55 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     )
 
 
+class HostMemReleaseQueue:
+    """FIFO of index chunks. TP/PP agree on pages, independent of chunk boundaries."""
+
+    def __init__(self, page_size: int):
+        self._page_size = page_size
+        self._chunks: deque[tuple[torch.Tensor, int]] = deque()
+        self._pages = 0
+        self._head_offset = 0  # Pages already drained from the first chunk.
+        self._lock = threading.Lock()
+
+    def qsize(self) -> int:
+        with self._lock:
+            return self._pages
+
+    def put(self, indices: torch.Tensor) -> None:
+        if indices.numel() == 0:
+            return
+        # Like split(page_size), count a short final page per submission.
+        pages = (len(indices) + self._page_size - 1) // self._page_size
+        with self._lock:
+            self._chunks.append((indices, pages))
+            self._pages += pages
+
+    def drain(self, pages: Optional[int]) -> list[torch.Tensor]:
+        """Take the agreed prefix, or all pending pages on local detach."""
+        chunks = []
+        with self._lock:
+            if pages is None:
+                pages = self._pages
+            # Only the scheduler drains. Producers can only increase the count
+            # since the rank minimum was taken.
+            if not 0 <= pages <= self._pages:
+                raise ValueError(f"Cannot drain {pages} of {self._pages} release pages")
+            self._pages -= pages
+            while pages:
+                indices, count = self._chunks[0]
+                start = self._head_offset
+                if start + pages < count:
+                    self._head_offset += pages
+                    end = self._head_offset * self._page_size
+                    chunks.append(indices[start * self._page_size : end])
+                    break
+                self._chunks.popleft()
+                self._head_offset = 0
+                chunks.append(indices[start * self._page_size :] if start else indices)
+                pages -= count - start
+        return chunks
+
+
 class HiCacheController:
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
@@ -450,7 +500,7 @@ class HiCacheController:
         self.prefetch_hit_queue: Optional[Queue[StorageOperation]] = None
         self.ack_prefetch_queue = Queue[PrefetchAck]()
         self.ack_backup_queue: Optional[Queue[StorageOperation]] = None
-        self.host_mem_release_queue: Optional[Queue[torch.Tensor]] = None
+        self.host_mem_release_queue: Optional[HostMemReleaseQueue] = None
 
         self.device = self.mem_pool_device.device
         self.transfer_layer_id_max = self.mem_pool_device.layer_num
@@ -560,8 +610,11 @@ class HiCacheController:
         self.prefetch_hit_queue = Queue()
         self.ack_prefetch_queue = Queue()
         self.ack_backup_queue = Queue()
-        self.host_mem_release_queue = Queue()
+        self._init_host_mem_release_queues()
         self._start_storage_worker_threads()
+
+    def _init_host_mem_release_queues(self) -> None:
+        self.host_mem_release_queue = HostMemReleaseQueue(self.mem_pool_host.page_size)
 
     def _start_storage_worker_threads(self) -> None:
         """Create and start the four storage workers; their queues must exist.
@@ -1156,7 +1209,7 @@ class HiCacheController:
             self.prefetch_hit_queue.queue.clear()
             self.ack_prefetch_queue.queue.clear()
             self.ack_backup_queue.queue.clear()
-            self.host_mem_release_queue.queue.clear()
+            self._init_host_mem_release_queues()
             self.prefetch_tokens_occupied = 0
 
         self.storage_stop_event.clear()
@@ -1413,11 +1466,7 @@ class HiCacheController:
         return operation.completed_tokens, operation.hash_value
 
     def append_host_mem_release(self, host_indices: torch.Tensor):
-        if host_indices.numel() == 0:
-            return
-        pages = host_indices.split(self.mem_pool_host.page_size)
-        for page in pages:
-            self.host_mem_release_queue.put(page)
+        self.host_mem_release_queue.put(host_indices)
 
     def _page_get_zero_copy(
         self, operation, hash_values, host_indices, extra_info=None

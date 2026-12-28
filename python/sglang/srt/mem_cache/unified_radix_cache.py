@@ -5339,41 +5339,19 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return len(acked)
 
-        def _drain_release():
-            host_indices_list = []
-            released_tokens = 0
-            for host_indices in _drain_queue(cc.host_mem_release_queue, n_release):
-                host_indices_list.append(host_indices)
-                released_tokens += len(host_indices)
-            if host_indices_list:
-                cc.mem_pool_host.free(torch.cat(host_indices_list, dim=0))
-            return len(host_indices_list), released_tokens
-
-        def _drain_extra_release():
-            drained: dict[PoolName, tuple[int, int]] = {}
-            if not extra_release_counts:
-                return drained
-            for pool_name, limit in extra_release_counts.items():
-                release_queue = cc.extra_host_mem_release_queues.get(pool_name)
-                if release_queue is None:
-                    continue
-                host_indices_list = []
-                released_tokens = 0
-                for host_indices in _drain_queue(release_queue, limit):
-                    host_indices_list.append(host_indices)
-                    released_tokens += len(host_indices)
-                if host_indices_list:
-                    cc.mem_pool_host.free(
-                        torch.cat(host_indices_list, dim=0), pool=pool_name
-                    )
-                drained[pool_name] = (len(host_indices_list), released_tokens)
-            return drained
-
         _drain_and_alloc_storage_hit()
         _drain_ack_prefetch()
         _drain_backup()
-        _drain_release()
-        _drain_extra_release()
+        if n_release != 0:
+            chunks = cc.host_mem_release_queue.drain(n_release)
+            if chunks:
+                cc.mem_pool_host.free(torch.cat(chunks))
+        for pool_name, limit in (extra_release_counts or {}).items():
+            release_queue = cc.extra_host_mem_release_queues.get(pool_name)
+            if release_queue is not None and limit != 0:
+                chunks = release_queue.drain(limit)
+                if chunks:
+                    cc.mem_pool_host.free(torch.cat(chunks), pool=pool_name)
 
     def _all_reduce_storage_drain(self, data: torch.Tensor) -> None:
         """MIN-reduce a per-drain tensor over the ranks whose storage drain

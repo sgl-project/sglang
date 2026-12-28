@@ -20,6 +20,7 @@ from sglang.srt.managers.cache_controller import (
     HiCacheController as BaseHiCacheController,
 )
 from sglang.srt.managers.cache_controller import (
+    HostMemReleaseQueue,
     LayerDoneCounter,
     PrefetchAck,
 )
@@ -422,7 +423,7 @@ class HybridCacheController(BaseHiCacheController):
                 if entry is not mem_pool_host.anchor_entry
                 and not isinstance(entry.device_pool, PageInterleaveKVPoolMixin)
             )
-        self.extra_host_mem_release_queues: dict[PoolName, Queue[torch.Tensor]] = {}
+        self.extra_host_mem_release_queues: dict[PoolName, HostMemReleaseQueue] = {}
         self.pp_prefetch_command_group = None
         self.pp_prefetch_command_thread = None
         self.pp_prefetch_command_queue: Queue[Optional[PPPrefetchTicket]] = Queue()
@@ -472,7 +473,6 @@ class HybridCacheController(BaseHiCacheController):
 
     def _start_storage_threads(self):
         super()._start_storage_threads()
-        self._init_extra_host_mem_release_queues()
         if self.pp_prefetch_command_group is not None:
             self.pp_prefetch_command_queue = Queue()
             self.pp_prefetch_command_thread = threading.Thread(
@@ -612,7 +612,9 @@ class HybridCacheController(BaseHiCacheController):
             check_dcp_l3_extra_pool(entry, self.storage_host_pool)
         self.mem_pool_host.add_entry(entry)
         if not entry.is_primary_index_anchor:
-            self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
+            self.extra_host_mem_release_queues.setdefault(
+                entry.name, HostMemReleaseQueue(entry.host_pool.page_size)
+            )
         if storage_attached:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
 
@@ -692,22 +694,17 @@ class HybridCacheController(BaseHiCacheController):
         self.storage_backend.clear()
         return True
 
-    def _init_extra_host_mem_release_queues(self) -> None:
+    def _init_host_mem_release_queues(self) -> None:
+        super()._init_host_mem_release_queues()
         self.extra_host_mem_release_queues = {}
         entries = getattr(self.mem_pool_host, "entries", None) or []
         anchor_entry = getattr(self.mem_pool_host, "anchor_entry", None)
         for entry in entries:
             if entry is anchor_entry or entry.is_primary_index_anchor:
                 continue
-            self.extra_host_mem_release_queues[entry.name] = Queue()
-
-    def _append_host_mem_release_pages(
-        self, release_queue: Queue, host_indices: torch.Tensor, page_size: int
-    ) -> None:
-        if host_indices.numel() == 0:
-            return
-        for page in host_indices.split(page_size):
-            release_queue.put(page)
+            self.extra_host_mem_release_queues[entry.name] = HostMemReleaseQueue(
+                entry.host_pool.page_size
+            )
 
     def append_host_mem_release(
         self,
@@ -715,11 +712,7 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]] = None,
     ):
         if host_indices is not None:
-            self._append_host_mem_release_pages(
-                self.host_mem_release_queue,
-                host_indices,
-                self.mem_pool_host.page_size,
-            )
+            self.host_mem_release_queue.put(host_indices)
         for transfer in extra_pools or []:
             if transfer.host_indices is None or transfer.host_indices.numel() == 0:
                 continue
@@ -733,9 +726,7 @@ class HybridCacheController(BaseHiCacheController):
             release_queue = self.extra_host_mem_release_queues.get(transfer.name)
             if release_queue is None:
                 continue
-            self._append_host_mem_release_pages(
-                release_queue, transfer.host_indices, entry.host_pool.page_size
-            )
+            release_queue.put(transfer.host_indices)
 
     def reset(self):
         self._stop_pp_prefetch_thread()
@@ -751,11 +742,6 @@ class HybridCacheController(BaseHiCacheController):
                 daemon=True,
             )
             self.pp_prefetch_command_thread.start()
-        if self.enable_storage:
-            self.host_mem_release_queue.queue.clear()
-            for release_queue in self.extra_host_mem_release_queues.values():
-                release_queue.queue.clear()
-            self.prefetch_tokens_occupied = 0
 
     def allocate_host_transfers(
         self,
