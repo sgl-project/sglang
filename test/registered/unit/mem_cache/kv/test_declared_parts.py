@@ -413,7 +413,7 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
         from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-            MultiLayerEagleWorkerV2,
+            compute_draft_window_reaches,
         )
 
         for draft_window in (8, 32):
@@ -442,11 +442,7 @@ class TestDeclaredParts(CustomTestCase):
                         )
                         for depth in range(2)
                     ]
-                    worker = object.__new__(MultiLayerEagleWorkerV2)
-                    worker._draft_worker = SimpleNamespace(
-                        draft_runner_list=runners, draft_extend_num_front_tokens=front
-                    )
-                    reaches = worker.draft_window_reaches
+                    reaches = compute_draft_window_reaches(runners, front)
                     self.assertEqual(reaches, {"draft_swa": draft_window + front})
                     storage.bind_window_retention(16, reaches)
                     cache = _radix_cache(storage)
@@ -573,7 +569,7 @@ class TestDeclaredParts(CustomTestCase):
                 KVCacheConfigurator, "_unified_pre_alloc_rows", return_value=0
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.get_req_to_token_row_width",
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator.get_req_to_token_row_width",
                 side_effect=lambda context_len: context_len,
             ),
             patch.object(

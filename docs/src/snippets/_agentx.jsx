@@ -329,6 +329,8 @@ export const AgentX = ({ data: input }) => {
   };
   const noteText = (S) => ({
     "rename-mamba-strategy": <>Flags are mirrored from the submission image: <code style={S.code}>--mamba-scheduler-strategy</code> is the older spelling of <code style={S.code}>--mamba-radix-cache-strategy</code> (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/28151">#28151</a>). Current SGLang accepts only the new name.</>,
+    "rename-megakernel": <>Flags are mirrored from the submission image: <code style={S.code}>--enable-nvidia-megakernel</code> is renamed <code style={S.code}>--enable-megakernel</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/53202">#53202</a>), which accept only the new name.</>,
+    "rename-custom-mem-pool": <>Environment variables are mirrored from the submission image: <code style={S.code}>SGLANG_MOONCAKE_CUSTOM_MEM_POOL</code> is renamed <code style={S.code}>SGLANG_CUSTOM_MEM_POOL</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/38024">#38024</a>), which still accept the old name as deprecated.</>,
     "hicache-size": <><code style={S.code}>--hicache-size</code> is host DRAM per rank in GB, sized to SemiAnalysis's nodes. Scale it to your host memory.</>,
     efa: <><code style={S.code}>MOONCAKE_PROTOCOL=efa</code> reflects SemiAnalysis's AWS-EFA B300 cluster. Use <code style={S.code}>rdma</code> on InfiniBand.</>,
     "nixl-libfabric": <><code style={S.code}>SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC</code> reflects SemiAnalysis's AWS-EFA B300 cluster. On InfiniBand, leave it unset to use NIXL's default UCX backend.</>,
@@ -344,6 +346,8 @@ export const AgentX = ({ data: input }) => {
     const text = JSON.stringify(blocks);
     return [
       names.has("--mamba-scheduler-strategy") && "rename-mamba-strategy",
+      names.has("--enable-nvidia-megakernel") && "rename-megakernel",
+      env.SGLANG_MOONCAKE_CUSTOM_MEM_POOL !== undefined && "rename-custom-mem-pool",
       names.has("--hicache-size") && "hicache-size",
       env.MOONCAKE_PROTOCOL === "efa" && "efa",
       env.SGLANG_DISAGGREGATION_NIXL_BACKEND === "LIBFABRIC" && "nixl-libfabric",
@@ -661,7 +665,7 @@ export const AgentX = ({ data: input }) => {
   const ctrlBorder = isDark ? "#3f3f3f" : "#d4d4d4";
   const muted = isDark ? "#a1a1a1" : "#6b6b6b";
   const ink = isDark ? "#ededed" : "#171717";
-  const mono = "'Menlo', 'Monaco', 'Courier New', monospace";
+  const mono = "var(--sg-mono)";
   const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
   const renderAgentxIcon = (kind) => {
     const props = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 1.3 : 1.15, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
@@ -684,7 +688,7 @@ export const AgentX = ({ data: input }) => {
       display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "5px 10px",
       border: `1px solid ${ctrlBorder}`, borderRadius: "6px", cursor: "default",
       fontSize: "12px", fontWeight: 500, background: isDark ? "#181818" : "#fafafa", color: ink,
-      textAlign: "left", lineHeight: 1,
+      textAlign: "left", lineHeight: 1.25,
     } : {
       display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: "2px",
       minHeight: "28px", padding: "5px 10px", boxSizing: "border-box", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",

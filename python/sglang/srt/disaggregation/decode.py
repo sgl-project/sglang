@@ -2504,6 +2504,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    _on_disagg_decode_commit = None
 
     def __init__(
         self,
@@ -2531,6 +2532,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             get_disagg().disaggregation_decode_host_receive_threshold < 1
         )
         self.tree_cache = tree_cache
+        kvcache = tree_cache.token_to_kv_pool_allocator.get_kvcache()
+        full_pool = getattr(kvcache, "full_kv_pool", kvcache)
+        ring = getattr(full_pool, "_indexpool_ring", None)
+        self._on_disagg_decode_commit = getattr(ring, "on_disagg_decode_commit", None)
         self.spec_algorithm = scheduler.spec_algorithm
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
@@ -2634,7 +2639,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             else 0
         )
 
-        if _is_fake_transfer(decode_req.req):
+        is_fake = _is_fake_transfer(decode_req.req)
+        if is_fake:
             pass
         elif actual_room == 0:
             # Should never happen: _poll_with_metadata_gate already confirmed
@@ -2675,6 +2681,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
+        if self._on_disagg_decode_commit is not None:
+            self._on_disagg_decode_commit(
+                slot=decode_req.req.kv.req_pool_idx,
+                seq_len=pre_alloc_fill_len(decode_req.req),
+                is_fake_transfer=is_fake,
+            )
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
@@ -2683,7 +2695,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if resumes_output:
             assert len(decode_req.req.output_ids) > 0, decode_req.req.rid
         else:
-            if _is_fake_transfer(decode_req.req):
+            if is_fake:
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
                 )
@@ -3505,9 +3517,9 @@ class SchedulerDisaggregationDecodeMixin:
         if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
-        if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
+        if self.spec_algorithm.is_ngram() and self.spec_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
-            self.draft_worker.insert_prompt_tails(batch)
+            self.spec_worker.insert_prompt_tails(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
@@ -3661,6 +3673,15 @@ class SchedulerDisaggregationDecodeMixin:
             if num_not_used_batch <= 0:
                 return None
 
+        admit_cap = self.disagg_decode_admit_cap
+        if admit_cap is not None:
+            admit_cap.front_resumed(self.waiting_queue)
+            num_not_used_batch = admit_cap.allowance(
+                waiting_queue=self.waiting_queue,
+                running_reqs=running_batch.reqs,
+                free_slots=num_not_used_batch,
+            )
+
         # pop req from waiting queue
         can_run_list: List[Req] = []
 
@@ -3689,6 +3710,8 @@ class SchedulerDisaggregationDecodeMixin:
                 if req.kv.kv_committed_len is not None:
                     req.extend_end = req.kv.kv_committed_len
 
+        if admit_cap is not None:
+            admit_cap.on_admitted(can_run_list)
         if len(can_run_list) == 0:
             return None
         # They run from here on; one the checksum or the prebuilt result ends

@@ -10,12 +10,11 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    decline_reserved_kwargs, join_text_parts, prepare_model_jinja_args, prints_unlike_python,
-    render_model_jinja, template_tools,
+    decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
+    template_tools,
 };
+use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
-
-const MEDIA_PARTS: &[&str] = &["image_url", "video_url", "audio_url", "input_audio"];
 
 /// What the template raises on a developer turn, which Dynamo would fold into
 /// the system turn.
@@ -48,20 +47,19 @@ pub(crate) fn takes_content_parts(template: &str) -> bool {
 pub(crate) fn render(
     formatter: &PromptFormatter,
     content_parts: bool,
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
-    let tools = template_tools(&request, true)?;
-    // Read before `messages` is taken out of the request.
-    let continuing = continues_final_message(&request)?;
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    let args = prepare_model_jinja_args(request, defaults, Default::default(), false)?;
+    let tools = template_tools(request)?;
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
     let mut messages = messages
-        .into_iter()
+        .iter()
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
+    let continuing = continues_final_message(request)?;
     let prefix = split_continuation(&mut messages, continuing);
     // The template raises on a later system turn, which Dynamo would demote to a user turn.
     if messages.iter().skip(1).any(|m| m["role"] == "system") {
@@ -71,20 +69,7 @@ pub(crate) fn render(
         return Err(DEVELOPER_ERROR.into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    if messages.iter().any(trims_unlike_python) {
-        return Err(RenderError::Declined(
-            "text Python's trim strips unlike minijinja's".into(),
-        ));
-    }
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(prints_unlike_python)
-    {
-        return Err(RenderError::Declined(
-            "numbers serde_json prints unlike Python".into(),
-        ));
-    }
+    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
     let prompt = render_model_jinja(formatter, None, messages, tools, args)?;
     Ok((prompt, prefix))
 }
@@ -92,8 +77,8 @@ pub(crate) fn render(
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, tool calls dumped, and content as
 /// `process_content_for_template_format` and `normalize_tool_content` leave it.
-fn template_message(message: Value, content_parts: bool) -> Result<Value, RenderError> {
-    let mut message = engine_message(message);
+fn template_message(message: &Value, content_parts: bool) -> Result<Value, RenderError> {
+    let mut message = engine_message(message)?;
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
@@ -104,9 +89,15 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
     };
     if parts
         .iter()
-        .any(|part| MEDIA_PARTS.contains(&part["type"].as_str().unwrap_or_default()))
+        .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
     {
         return Err(RenderError::Declined("Qwen3.8 media".into()));
+    }
+    if parts
+        .iter()
+        .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+    {
+        return Err(RenderError::Declined("thinking content parts".into()));
     }
     // Strings keep only text parts, parts lists also tool references; strings and a
     // tool result's text parts join with spaces.
@@ -131,17 +122,6 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
         kept.into()
     };
     Ok(message)
-}
-
-/// Whether the template's `trim` of the message's text differs: Python's also strips
-/// the ASCII separators U+001C..U+001F, which minijinja's keeps.
-fn trims_unlike_python(message: &Value) -> bool {
-    let separator = |c: char| ('\u{1c}'..='\u{1f}').contains(&c);
-    ["content", "reasoning_content"]
-        .iter()
-        .filter_map(|key| message[*key].as_str())
-        .map(str::trim)
-        .any(|text| text.starts_with(separator) || text.ends_with(separator))
 }
 
 #[cfg(test)]
@@ -206,7 +186,7 @@ mod tests {
         });
         assert!(matches!(
             formatter.render_request(body.clone(), &HashMap::new()),
-            Err(TemplateError::NeedsRenderFallback { .. })
+            Err(TemplateError::NeedsRenderFallback { ref message }) if message == "Qwen3.8 media"
         ));
         let request = serde_json::from_value(body.clone()).unwrap();
         let args = TemplateArgs::new(&body, &HashMap::new());
