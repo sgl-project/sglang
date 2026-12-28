@@ -11,6 +11,10 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    max_capturable_prefill_graph_tokens,
+)
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     attn_tp_size_of,
@@ -105,6 +109,7 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
             model_arch,
             has_state_cache=mambaish_config(model_config) is not None,
             sm90_mxfp4=sm90_mxfp4,
+            context_length=model_config.context_len,
         )
 
 
@@ -367,12 +372,69 @@ def _ernie_moe_decode_rows_per_rank(
     return rows
 
 
-def _prefill_graph_max_tokens(cfg) -> int:
+def _post_capture_decode_graph_max_bs(
+    server_args: ServerArgs | None,
+    cfg,
+    *,
+    post_capture_kv_active: bool | None = None,
+) -> int | None:
+    """Mirror KVCacheConfigurator._post_capture_decode_graph_max_bs for
+    non-unified post-capture KV sizing."""
+    if (
+        cfg.enable_unified_memory
+        or cfg.disaggregation_mode == "prefill"
+        or not get_platform().is_cuda
+    ):
+        return None
+    cg_config = cfg.cuda_graph_config
+    if (
+        cg_config is None
+        or cg_config.decode is None
+        or cg_config.decode.backend == Backend.DISABLED
+        or not cg_config.decode.max_bs
+    ):
+        return None
+    if post_capture_kv_active is None:
+        if server_args is None:
+            return None
+        decision = getattr(server_args, "_auto_kv_sizing_decision", None)
+        if decision is None:
+            if (
+                getattr(server_args, "_model_config", None) is None
+                or getattr(server_args, "_raw_input", None) is None
+                or cg_config.prefill is None
+            ):
+                return None
+            from sglang.srt.arg_groups.auto_kv_sizing import decide_auto_kv_sizing
+
+            decision = decide_auto_kv_sizing(server_args)
+        post_capture_kv_active = decision.active
+    if not post_capture_kv_active:
+        return None
+    return int(cg_config.decode.max_bs)
+
+
+def _prefill_graph_max_tokens(
+    cfg,
+    *,
+    request_cap: int | None = None,
+    context_length: int | None = None,
+) -> int:
     """Largest token bucket the prefill CUDA graph runner will capture."""
     graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config is not None else None
-    if graph is None or graph.backend == "disabled":
+    if graph is None or graph.backend == Backend.DISABLED:
         return 0
-    return max(graph.bs) if graph.bs else (graph.max_bs or 0)
+    pool_size = (
+        max(1, request_cap // cfg.attn_dp_size) if request_cap is not None else None
+    )
+    if context_length is None:
+        context_length = cfg.context_length
+    return max_capturable_prefill_graph_tokens(
+        graph,
+        request_pool_size=pool_size,
+        context_length=context_length,
+        chunked_prefill_size=cfg.chunked_prefill_size,
+    )
 
 
 def _sparse_ffn_shards_over_attn_tp(cfg) -> bool:
@@ -413,6 +475,8 @@ def validate_mega_moe_token_budget(
     *,
     has_state_cache: bool,
     sm90_mxfp4: bool = False,
+    context_length: int | None = None,
+    post_capture_kv_active: bool | None = None,
 ) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -423,18 +487,38 @@ def validate_mega_moe_token_budget(
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
+    auto_pool_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
+    if cfg.max_running_requests is None:
+        post_capture_max_bs = _post_capture_decode_graph_max_bs(
+            server_args, cfg, post_capture_kv_active=post_capture_kv_active
+        )
+        if post_capture_max_bs is not None:
+            auto_pool_cap = min(auto_pool_cap, post_capture_max_bs * cfg.attn_dp_size)
+    pool_request_cap = _effective_request_cap(
+        cfg,
+        cfg.max_running_requests
+        if cfg.max_running_requests is not None
+        else auto_pool_cap,
+        has_state_cache=has_state_cache,
+    )
     if cfg.disaggregation_mode != "prefill" and not _decode_bypasses_mega_moe(
         cfg, model_label
     ):
         # DeepseekV4ForCausalLM can fall back to non-mega MoE on eager decode
-        # unless its experts are repacked (e.g. SM90 MXFP4); every other
-        # no-fallback model runs eager decode through MegaMoE too.
-        eager_no_fallback = sm90_mxfp4 or model_label != "DeepseekV4ForCausalLM"
-        request_cap = cfg.max_running_requests
-        if eager_no_fallback and request_cap is None:
-            request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
-        request_cap = _effective_request_cap(
-            cfg, request_cap, has_state_cache=has_state_cache
+        # unless its experts are repacked (SM90 MXFP4 or SM100 localization);
+        # every other no-fallback model runs eager decode through MegaMoE too.
+        localized = (
+            get_platform().is_sm100 and envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE.get()
+        )
+        eager_no_fallback = (
+            sm90_mxfp4 or localized or model_label != "DeepseekV4ForCausalLM"
+        )
+        request_cap = (
+            pool_request_cap
+            if eager_no_fallback
+            else _effective_request_cap(
+                cfg, cfg.max_running_requests, has_state_cache=has_state_cache
+            )
         )
         tokens_per_request = _max_decode_tokens_per_request(server_args, cfg)
         decode_tokens = mega_moe_decode_tokens_per_rank(
@@ -468,10 +552,14 @@ def validate_mega_moe_token_budget(
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
+    prefill_graph_tokens = _prefill_graph_max_tokens(
+        cfg,
+        request_cap=pool_request_cap,
+        context_length=context_length,
+    )
     if cfg.disaggregation_mode == "decode":
         # Decode nodes ignore --chunked-prefill-size, but an explicitly enabled
         # prefill CUDA graph still captures EXTEND buckets through MegaMoE.
-        prefill_graph_tokens = _prefill_graph_max_tokens(cfg)
         if prefill_graph_tokens > 0:
             if cfg.enable_prefill_cp:
                 prefill_graph_rows = ceil_div(prefill_graph_tokens, cfg.attn_cp_size)
@@ -520,7 +608,7 @@ def validate_mega_moe_token_budget(
         prefill_tokens = max(
             prefill_tokens,
             cfg.max_prefill_tokens or 0,
-            _prefill_graph_max_tokens(cfg),
+            prefill_graph_tokens,
         )
         # Kimi repacks its experts at load and has no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
@@ -554,7 +642,7 @@ def validate_mega_moe_token_budget(
         if cfg.attn_cp_size == 1 and token_alignment > 1:
             local_chunked_prefill_size = max(
                 local_chunked_prefill_size,
-                _prefill_graph_max_tokens(cfg),
+                prefill_graph_tokens,
             )
             if model_label == ERNIE5_5_MOE_ARCH and not _gathered_buffer_required_of(
                 cfg

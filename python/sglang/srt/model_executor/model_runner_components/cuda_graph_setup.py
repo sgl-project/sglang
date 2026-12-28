@@ -25,6 +25,8 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
     check_cuda_graph_backend,
+    filter_prefill_capture_bs,
+    max_prefill_capture_requests,
 )
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
@@ -691,25 +693,25 @@ def capture_prefill_graph(
         )
         return result(eager_runner)
     context_length = model_runner.model_config.context_len
+    chunked_prefill_size = get_schedule().chunked_prefill_size
+    max_capture_requests = max_prefill_capture_requests(
+        prefill_config,
+        model_runner.req_to_token_pool.size,
+        chunked_prefill_size=chunked_prefill_size,
+    )
+    assert max_capture_requests is not None
     if prefill_backend == Backend.FULL:
-        max_capture_requests = prefill_config.full_prefill_max_req
-        if max_capture_requests is None:
-            max_capture_requests = max(get_schedule().chunked_prefill_size // 512, 1)
-        max_capture_requests = min(
-            max_capture_requests, model_runner.req_to_token_pool.size
-        )
         # Resolve Full's fixed request-axis shape once, just like bs below.
         prefill_config.full_prefill_max_req = max_capture_requests
-    else:
-        max_capture_requests = model_runner.req_to_token_pool.size
     # The capture dummy batch has at most max_capture_requests rows, and
     # each row can contain at most context_length tokens. Their product is
     # therefore the largest aggregate-token bucket capture can represent.
     max_capture_tokens = max_capture_requests * context_length
-    capture_num_tokens = sorted(
-        num_tokens
-        for num_tokens in prefill_config.bs
-        if num_tokens <= max_capture_tokens
+    capture_num_tokens = filter_prefill_capture_bs(
+        prefill_config,
+        request_pool_size=model_runner.req_to_token_pool.size,
+        context_length=context_length,
+        chunked_prefill_size=chunked_prefill_size,
     )
     # Resolve the context- and request-capacity-bounded buckets once before
     # constructing the runner so every backend consumes the same config.

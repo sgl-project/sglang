@@ -411,6 +411,7 @@ def _update_gather_batch(
         # Fresh counts have not yet been adjusted by the coordination plan.
         batch.dp_spec_prefill_coordination_applied = False
         batch.dp_spec_prefill_coordination_prefills = None
+        batch.all_dp_spec_prefill_coordination_prefills = None
         info = mlp_sync_info.tp0_info_cpu
         batch.dp_spec_prefill_coordination_metadata = (
             mlp_sync_info.global_num_tokens,

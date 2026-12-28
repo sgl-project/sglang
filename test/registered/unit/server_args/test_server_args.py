@@ -1649,6 +1649,187 @@ class TestPrepareServerArgs(CustomTestCase):
                             has_state_cache=arch == "KimiK31ForConditionalGeneration",
                         )
 
+    def test_megamoe_localized_deepseek_v4_eager_decode_bound(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        localize = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE
+        args = ServerArgs(
+            model_path="dummy",
+            moe_a2a_backend="megamoe",
+            tp_size=8,
+            attn_dp_size=2,
+            ep_size=8,
+            disaggregation_mode="decode",
+            max_running_requests=2048,
+        )
+        declare_resolution(
+            args,
+            "test_localized_dsv4",
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(backend=Backend.FULL, max_bs=512)
+            ),
+        )
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
+            # Without localization, DeepSeek V4 falls back on eager decode
+            # past the 512-request graph (512 / 4 = 128 rows/rank).
+            with localize.override(False), cap.override(128):
+                validate_mega_moe_token_budget(
+                    args, "DeepseekV4ForCausalLM", has_state_cache=False
+                )
+            # With SM100 localization, eager decode has no fallback and needs
+            # 1024 / 4 = 256 rows/rank for a full 1024-request worker.
+            with localize.override(True):
+                with (
+                    cap.override(128),
+                    self.assertRaisesRegex(
+                        ValueError, "largest decode / verify rows on one rank = 256"
+                    ),
+                ):
+                    validate_mega_moe_token_budget(
+                        args, "DeepseekV4ForCausalLM", has_state_cache=False
+                    )
+                with cap.override(256):
+                    validate_mega_moe_token_budget(
+                        args, "DeepseekV4ForCausalLM", has_state_cache=False
+                    )
+        # SM90 does not localize experts even when the env var is set.
+        with (
+            override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_hip=False),
+            localize.override(True),
+            cap.override(128),
+        ):
+            validate_mega_moe_token_budget(
+                args, "DeepseekV4ForCausalLM", has_state_cache=False
+            )
+
+    def test_megamoe_post_capture_kv_sizing_clamps_automatic_request_pool(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.configs.model_config import AttentionArch
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        auto_kv = envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            moe_a2a_backend="megamoe",
+            tp_size=4,
+            attn_dp_size=2,
+            ep_size=4,
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Qwen3NextForCausalLM"]),
+            attention_arch=AttentionArch.MHA,
+            context_len=32768,
+            is_hybrid_swa=False,
+        )
+        args._raw_input = {"mem_fraction_static": None}
+        declare_resolution(
+            args,
+            "test_post_capture_auto_pool",
+            chunked_prefill_size=512,
+            max_prefill_tokens=512,
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(backend=Backend.FULL, max_bs=512),
+                prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[512]),
+            ),
+        )
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
+            # With non-unified post-capture KV sizing active on Blackwell,
+            # resolve_max_num_reqs clamps each worker to decode max_bs=512
+            # (256 rows/rank), so cap=512 (and cap=256) must be accepted.
+            with cap.override(512):
+                validate_mega_moe_token_budget(
+                    args, "Qwen3NextForCausalLM", has_state_cache=True
+                )
+            with cap.override(256):
+                validate_mega_moe_token_budget(
+                    args, "Qwen3NextForCausalLM", has_state_cache=True
+                )
+            with (
+                cap.override(255),
+                self.assertRaisesRegex(
+                    ValueError, "largest decode / verify rows on one rank = 256"
+                ),
+            ):
+                validate_mega_moe_token_budget(
+                    args, "Qwen3NextForCausalLM", has_state_cache=True
+                )
+            # When post-capture KV sizing is disabled, the automatic pool falls
+            # back to 4096 requests/worker (2048 rows/rank).
+            with (
+                auto_kv.override(False),
+                cap.override(512),
+                self.assertRaisesRegex(
+                    ValueError,
+                    r"largest decode / verify rows on one rank = 2048.*automatic",
+                ),
+            ):
+                validate_mega_moe_token_budget(
+                    args, "Qwen3NextForCausalLM", has_state_cache=True
+                )
+
+    def test_megamoe_decode_worker_excludes_uncapturable_prefill_graph_buckets(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=2,
+                disaggregation_mode="decode",
+                max_running_requests=8,
+                context_length=1024,
+            )
+            declare_resolution(
+                args,
+                "test_filtered_prefill_buckets",
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=4),
+                    prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[1024, 8192]),
+                ),
+            )
+            # 4 requests/worker * context_length 1024 = 4096 drops the 8192
+            # bucket; the surviving 1024 bucket needs 512 rows/rank.
+            with cap.override(512):
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
+            with (
+                cap.override(511),
+                self.assertRaisesRegex(
+                    ValueError, "largest prefill graph rows on one rank = 512"
+                ),
+            ):
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
+            # If every configured bucket exceeds 4096, capture disables prefill
+            # graphs so only the decode bound (ceil_div(4, 2) = 2) applies.
+            declare_resolution(
+                args,
+                "test_all_prefill_buckets_dropped",
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=4),
+                    prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[8192]),
+                ),
+            )
+            with cap.override(2):
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
+
     def test_megamoe_token_budget_gate_by_arch_and_nvfp4(self):
         from sglang.srt.arg_groups.mega_moe_hook import mega_moe_needs_token_budget
 

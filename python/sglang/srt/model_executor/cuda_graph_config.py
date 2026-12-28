@@ -234,6 +234,79 @@ def cuda_graph_fully_disabled() -> bool:
     ) and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
 
 
+def max_prefill_capture_requests(
+    prefill_cfg: PhaseConfig,
+    request_pool_size: Optional[int],
+    *,
+    chunked_prefill_size: Optional[int] = None,
+) -> Optional[int]:
+    """Request-row limit used when filtering prefill CUDA graph capture buckets."""
+    if prefill_cfg.backend == Backend.FULL:
+        full_max_req = prefill_cfg.full_prefill_max_req
+        if full_max_req is None and chunked_prefill_size is not None:
+            full_max_req = max(chunked_prefill_size // 512, 1)
+        if full_max_req is None:
+            return request_pool_size
+        if request_pool_size is None:
+            return full_max_req
+        return min(full_max_req, request_pool_size)
+    return request_pool_size
+
+
+def filter_prefill_capture_bs(
+    prefill_cfg: Optional[PhaseConfig],
+    *,
+    request_pool_size: Optional[int] = None,
+    context_length: Optional[int] = None,
+    chunked_prefill_size: Optional[int] = None,
+) -> List[int]:
+    """Return sorted prefill graph buckets surviving the pool x context limit."""
+    if prefill_cfg is None or prefill_cfg.backend == Backend.DISABLED:
+        return []
+    if prefill_cfg.bs is None:
+        return []
+    max_requests = max_prefill_capture_requests(
+        prefill_cfg,
+        request_pool_size,
+        chunked_prefill_size=chunked_prefill_size,
+    )
+    if max_requests is not None and context_length is not None and context_length > 0:
+        max_capture_tokens = max(1, max_requests) * context_length
+        return sorted(n for n in prefill_cfg.bs if n <= max_capture_tokens)
+    return sorted(prefill_cfg.bs)
+
+
+def max_capturable_prefill_graph_tokens(
+    prefill_cfg: Optional[PhaseConfig],
+    *,
+    request_pool_size: Optional[int] = None,
+    context_length: Optional[int] = None,
+    chunked_prefill_size: Optional[int] = None,
+) -> int:
+    """Largest prefill graph token bucket surviving capture's pool x context filter."""
+    if prefill_cfg is None or prefill_cfg.backend == Backend.DISABLED:
+        return 0
+    if prefill_cfg.bs is not None:
+        return max(
+            filter_prefill_capture_bs(
+                prefill_cfg,
+                request_pool_size=request_pool_size,
+                context_length=context_length,
+                chunked_prefill_size=chunked_prefill_size,
+            ),
+            default=0,
+        )
+    max_bs = prefill_cfg.max_bs or 0
+    max_requests = max_prefill_capture_requests(
+        prefill_cfg,
+        request_pool_size,
+        chunked_prefill_size=chunked_prefill_size,
+    )
+    if max_requests is not None and context_length is not None and context_length > 0:
+        return min(max_bs, max(1, max_requests) * context_length)
+    return max_bs
+
+
 def parse_cuda_graph_backend_arg(raw: str) -> str:
     """Reject the retired backend before argparse checks supported choices."""
     if raw == "tc_piecewise":

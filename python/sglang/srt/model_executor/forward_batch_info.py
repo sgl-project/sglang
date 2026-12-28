@@ -630,6 +630,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     is_extend_in_batch: bool = False
     dp_spec_prefill_coordination_applied: bool = False
     dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
+    all_dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
     can_run_decode_cuda_graph: bool = False
     # Draft-only companion to the generic DP decode graph vote.
     can_run_dp_draft_cuda_graph: bool = False
@@ -1055,6 +1056,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
 
         all_dp_global_num_tokens = None
+        all_dp_prefill_mask = None
         if len(global_num_tokens) == 1:
             from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
@@ -1073,11 +1075,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ]
                 else:
                     all_dp_global_num_tokens = batch.all_dp_global_num_tokens
+                if batch.dp_spec_prefill_coordination_applied:
+                    all_dp_prefill_mask = getattr(
+                        batch, "all_dp_spec_prefill_coordination_prefills", None
+                    )
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
         self.all_dp_global_num_tokens_cpu = all_dp_global_num_tokens
+        self.all_dp_spec_prefill_coordination_prefills = all_dp_prefill_mask
         self.global_num_tokens_gpu = None
         self.global_num_tokens_for_logprob_gpu = None
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
@@ -2076,11 +2083,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self, model_runner, attn_tp_size, sync_group_size
         )
         prefill_mask = (
-            self.dp_spec_prefill_coordination_prefills
+            (
+                self.all_dp_spec_prefill_coordination_prefills
+                if singleton_all_dp
+                else self.dp_spec_prefill_coordination_prefills
+            )
             if self.dp_spec_prefill_coordination_applied
             else None
         )
-        all_dp_alignment = dspark_block_alignment or attn_tp_size
         for i in range(len(all_dp_tokens)):
             # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
             # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
@@ -2088,21 +2098,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 attn_tp_size
                 if dspark_block_alignment is None
                 or (
-                    not singleton_all_dp
-                    and prefill_mask is not None
-                    and len(prefill_mask) == sync_group_size
+                    prefill_mask is not None
+                    and len(prefill_mask) == len(all_dp_tokens)
                     and prefill_mask[i]
                 )
-                else all_dp_alignment
+                else dspark_block_alignment
             )
             all_dp_tokens[i] = ceil_align(all_dp_tokens[i], slot_alignment)
         if singleton_all_dp:
-            local_alignment = (
-                attn_tp_size
-                if prefill_mask is not None and prefill_mask[0]
-                else all_dp_alignment
-            )
-            global_num_tokens = [ceil_align(global_num_tokens[0], local_alignment)]
+            global_num_tokens = [all_dp_tokens[dp_slot_in(all_dp_tokens)]]
         else:
             global_num_tokens = all_dp_tokens
 

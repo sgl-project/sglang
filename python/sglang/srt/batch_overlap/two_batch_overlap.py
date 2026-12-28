@@ -843,6 +843,7 @@ class TboForwardBatchPreparer:
                 # published the gather sizes before it was split.
                 global_num_tokens_padded_cpu=None,
                 all_dp_global_num_tokens_cpu=None,
+                all_dp_spec_prefill_coordination_prefills=None,
                 dp_max_num_tokens_cpu=None,
                 global_late_layer_num_tokens_cpu=None,
                 global_late_layer_tail_graph_compatible=False,
