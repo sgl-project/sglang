@@ -60,6 +60,8 @@ import msgspec
 import torch
 from torch import nn
 
+from sglang.srt.weight_cache.walk import ATOM, ATOM_TYPES, COMMON_HANDLERS, ModelWalker
+
 logger = logging.getLogger(__name__)
 
 FORMAT_VERSION = 2
@@ -79,7 +81,6 @@ MAX_BYTES_VALUE = 1 << 20
 _MAX_ITEMS = 10_000
 _INT64_MAX = (1 << 63) - 1
 
-_ATOMS = (type(None), bool, int, float, str, bytes)
 _OPAQUE = (
     type,
     types.ModuleType,
@@ -196,19 +197,6 @@ def vars_of(obj: Any) -> dict:
     raise TypeError(f"{type(obj).__name__} has no plain __dict__")
 
 
-def process_local_fields(kind: type) -> frozenset:
-    """The attribute names ``kind`` or a base class declares in a class-level
-    ``_process_local_fields``: tensors valid in one process only, such as
-    scratch a kernel writes on every call. A snapshot carries their dtype and
-    shape, never their bytes, and a reader makes its own, zeroed."""
-    names: Set[str] = set()
-    for klass in _TYPE_MRO.__get__(kind):
-        declared = _TYPE_DICT.__get__(klass).get("_process_local_fields")
-        if type(declared) in (frozenset, set, tuple):
-            names.update(name for name in declared if type(name) is str)
-    return frozenset(names)
-
-
 def _plain_fields(obj: Any) -> Optional[dict]:
     try:
         return vars_of(obj)
@@ -300,7 +288,7 @@ class ReaderGlobals:
     def is_global(self, value: Any) -> bool:
         kind = type(value)
         if (
-            issubclass(kind, _ATOMS + (tuple, frozenset, torch.Tensor))
+            issubclass(kind, ATOM_TYPES + (tuple, frozenset, torch.Tensor))
             or id(value) in self.module_ids
             # A shared mutable set remains protected even when it holds only atoms.
             or (kind is not set and is_data_leaf(value))
@@ -311,23 +299,24 @@ class ReaderGlobals:
 
 def is_data_leaf(value: Any) -> bool:
     kind = type(value)
-    if kind in _ATOMS or kind in (torch.dtype, torch.device, torch.Size):
+    if kind in ATOM_TYPES or kind in (torch.dtype, torch.device, torch.Size):
         return True
     if issubclass(kind, enum.Enum):
         return True
     if kind in (set, frozenset):
-        return all(type(item) in _ATOMS for item in value)
+        return all(type(item) in ATOM_TYPES for item in value)
     return False
 
 
 def leaf_key(value: Any) -> Any:
     """What a data leaf is compared by: its type and value, floats by their
     IEEE bytes (NaN equals NaN, -0.0 is not 0.0)."""
-    if type(value) is float:
+    cls = type(value)
+    if cls is float:
         return (float, struct.pack("<d", value))
-    if type(value) in (set, frozenset):
-        return (type(value), frozenset(value))
-    return (type(value), value)
+    if cls is set or cls is frozenset:
+        return (cls, frozenset(value))
+    return (cls, value)
 
 
 def _identity(value: Any) -> tuple:
@@ -437,40 +426,34 @@ def _named_modules(model: nn.Module) -> Dict[str, nn.Module]:
 
 def walk_model(model: nn.Module, *, module_level: ModuleLevel) -> Walk:
     walk = Walk(modules=_named_modules(model))
-    walker = _ExportWalker(walk=walk, module_level=module_level)
-    # Register every parameter and buffer before following attributes so a
-    # tied tensor always has a registration as its canonical home.
+    visitor = ExportVisitor(walk=walk, module_level=module_level)
+    walker = ModelWalker(visitor)
+    # Registrations own tensor homes even when an attribute reaches a tensor first.
     for name, module in walk.modules.items():
         if id(module) not in walk.module_names:
             walk.module_names[id(module)] = name
-            walker.register(name, module)
-    # Tensor attributes may introduce additional homes during this loop.
+            visitor.register(name, module, walker.local_fields(type(module), (name,)))
     for path in list(walk.homes.values()):
-        walker.children(path, vars_of(walk.tensors[path]).items(), "a", 0)
+        walker.fields(walk.tensors[path], path, 0)
     for name, module in walk.unique_modules():
-        attrs = ((k, v) for k, v in vars_of(module).items() if k not in MODULE_FIELDS)
-        walker.children((name,), attrs, "a", -1, walker.local_fields(type(module)))
+        walker.fields(module, (name,), -1)
     return walk
 
 
-class _ExportWalker:
+class ExportVisitor:
+    handlers = COMMON_HANDLERS
+    strict_fields = False
+    revisit_containers = True
+
     def __init__(self, walk: Walk, module_level: ModuleLevel):
         self.walk = walk
         self.module_level = module_level
-        self.on_path = set()
         self.global_states = {}
-        self.declared = {}
         self.nodes = 0
 
-    def local_fields(self, cls):
-        if cls not in self.declared:
-            self.declared[cls] = process_local_fields(cls)
-        return self.declared[cls]
-
-    def register(self, name, module):
+    def register(self, name, module, local):
         walk = self.walk
         registry = []
-        local = self.local_fields(type(module))
         for kind, store in (("p", module._parameters), ("b", module._buffers)):
             for key, tensor in store.items():
                 persistent = key not in module._non_persistent_buffers_set
@@ -487,34 +470,25 @@ class _ExportWalker:
                 walk.homes.setdefault(id(tensor), path)
         walk.registries.append((name, registry))
 
-    def children(self, path, items, step, depth, local=frozenset()):
-        for key, item in items:
-            child = path + ((step, key),)
-            if key in local and issubclass(type(item), torch.Tensor):
-                self.walk.values[child] = ("l",)
-                self.walk.local[child] = item
-            else:
-                self.visit(child, item, depth + 1)
-
-    def visit(self, path, value, depth):
+    def enter(self, value, path, depth, handler, scratch):
         walk = self.walk
+        kind = type(value)
+        if scratch and issubclass(kind, torch.Tensor):
+            walk.values[path] = ("l",)
+            walk.local[path] = value
+            return None
         self.nodes += 1
         if self.nodes > MAX_NODES:
             if self.nodes == MAX_NODES + 1:
                 walk.problems.append(f"{path_str(path)}: more than {MAX_NODES} values")
-            return
+            return None
         walk.objects[path] = value
-        kind = type(value)
         if kind is set and value in self.module_level:
             self._global(path, value)
-        elif is_data_leaf(value):
+        elif handler is ATOM or is_data_leaf(value):
             walk.values[path] = ("v", leaf_key(value))
         elif issubclass(kind, torch.Tensor):
-            walk.values[path] = ("t",)
-            walk.tensors[path] = value
-            if id(value) not in walk.homes:
-                walk.homes[id(value)] = path
-                self.children(path, vars_of(value).items(), "a", depth)
+            return ModelWalker.tensor
         elif issubclass(kind, nn.Module) and id(value) in walk.module_names:
             walk.values[path] = ("m", walk.module_names[id(value)])
         elif depth >= MAX_DEPTH:
@@ -522,14 +496,75 @@ class _ExportWalker:
         elif issubclass(kind, _OPAQUE):
             walk.values[path] = ("x", kind, id(value))
         elif (
-            not issubclass(kind, _ATOMS + (tuple, frozenset))
+            not issubclass(kind, ATOM_TYPES + (tuple, frozenset))
             and value in self.module_level
         ):
             self._global(path, value)
-        elif issubclass(kind, (tuple, list, dict)):
-            self._container(path, value, depth)
+        elif _stateful_tuple(kind):
+            walk.problems.append(
+                f"{path_str(path)}: a {kind.__module__}.{kind.__qualname__} with __dict__"
+            )
+        elif handler is not None:
+            return handler
+        elif issubclass(kind, (list, tuple)):
+            return ModelWalker.sequence
+        elif issubclass(kind, dict):
+            return ModelWalker.mapping
         else:
-            self._object(path, value, depth)
+            return ModelWalker.fields
+        return None
+
+    def tensor(self, obj, path):
+        walk = self.walk
+        walk.values[path] = ("t",)
+        walk.tensors[path] = obj
+        if id(obj) in walk.homes:
+            return False
+        walk.homes[id(obj)] = path
+        return True
+
+    def fields(self, obj, path, fields):
+        module = len(path) == 1
+        if module or issubclass(type(obj), torch.Tensor):
+            fields = vars_of(obj)
+        else:
+            key = id(obj)
+            if key in self.walk.first_paths:
+                self.walk.values[path] = ("r", self.walk.first_paths[key])
+                return
+            fields = _plain_fields(obj)
+            if fields is None:
+                self.walk.values[path] = ("x", type(obj), key)
+                return
+            self.walk.first_paths[key] = path
+            self.walk.values[path] = ("o", type(obj), key)
+        for name, value in fields.items():
+            if module and name in MODULE_FIELDS:
+                continue
+            yield path + (("a", name),), name, value
+
+    def cycle(self, obj, path):
+        self.walk.values[path] = ("y", type(obj), id(obj))
+
+    def begin_sequence(self, obj, path):
+        self.walk.values[path] = ("c", type(obj), id(obj), _len(obj))
+        # Export follows physical indices even if a subclass overrides iteration.
+        if issubclass(type(obj), list):
+            return list.__iter__(obj)
+        return tuple.__iter__(obj)
+
+    def item_path(self, path, i):
+        return path + (("i", i),)
+
+    def begin_mapping(self, obj, path, items):
+        shape = tuple(k for k, _ in items)
+        if issubclass(type(obj), defaultdict):
+            shape = (shape, obj.default_factory)
+        self.walk.values[path] = ("c", type(obj), id(obj), shape)
+        return items
+
+    def mapping_path(self, walker, path, i, key, depth):
+        return path + (("k", key),)
 
     def _global(self, path, value):
         key = id(value)
@@ -537,44 +572,6 @@ class _ExportWalker:
             self.global_states[key] = _global_state(value)
         self.walk.values[path] = ("g", type(value), key, self.global_states[key])
         self.walk.boundaries.append(path)
-
-    def _object(self, path, value, depth):
-        key = id(value)
-        if key in self.walk.first_paths:
-            self.walk.values[path] = ("r", self.walk.first_paths[key])
-            return
-        kind = type(value)
-        fields = _plain_fields(value)
-        if fields is None:
-            self.walk.values[path] = ("x", kind, key)
-            return
-        self.walk.first_paths[key] = path
-        self.walk.values[path] = ("o", kind, key)
-        self.children(path, fields.items(), "a", depth, self.local_fields(kind))
-
-    def _container(self, path, value, depth):
-        kind = type(value)
-        if _stateful_tuple(kind):
-            self.walk.problems.append(
-                f"{path_str(path)}: a {kind.__module__}.{kind.__qualname__} with __dict__"
-            )
-            return
-        # Record all paths to shared containers; only stop at a cycle.
-        key = id(value)
-        if key in self.on_path:
-            self.walk.values[path] = ("y", kind, key)
-            return
-        items = items_of(value)
-        mapping = issubclass(kind, dict)
-        shape = tuple(k for k, _ in items) if mapping else len(items)
-        if issubclass(kind, defaultdict):
-            shape = (shape, value.default_factory)
-        self.walk.values[path] = ("c", kind, key, shape)
-        self.on_path.add(key)
-        try:
-            self.children(path, items, "k" if mapping else "i", depth)
-        finally:
-            self.on_path.remove(key)
 
 
 # ---------------------------------------------------------------------------
@@ -883,7 +880,7 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
                 pass
             raise Unencodable(f"a member of {kind.__qualname__}, not found by its name")
         if kind in (set, frozenset):
-            if not all(type(item) in _ATOMS for item in v):
+            if not all(type(item) in ATOM_TYPES for item in v):
                 raise Unencodable(f"a {kind.__name__} of objects")
             for item in v:
                 if type(item) is int:
@@ -1370,7 +1367,7 @@ def _valid_encoding(e: Any, n_tensors: int, depth: int) -> bool:
     if tag == "enum":
         return all(type(a) is str for a in args)
     if tag in ("set", "fset"):
-        return type(args[0]) is list and all(type(v) in _ATOMS for v in args[0])
+        return type(args[0]) is list and all(type(v) in ATOM_TYPES for v in args[0])
     if tag == "tensor":
         return _is_int(args[0]) and args[0] < n_tensors
     if tag == "module":

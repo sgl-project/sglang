@@ -5,6 +5,7 @@ import sys
 import tempfile
 import types
 import unittest
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from unittest import mock
@@ -73,6 +74,33 @@ def _export(model, constructed):
 
 
 class TestValidatorRoundtrip(CustomTestCase):
+    def test_shared_container_has_two_replay_paths_and_one_identity(self):
+        owner = nn.Module()
+        owner.left = owner.right = [torch.ones(2)]
+        storages, manifest = _export(owner, load_diff.record_construction(owner))
+
+        reader = nn.Module()
+        reader.left = [torch.empty(2, device="meta")]
+        reader.right = [torch.empty(2, device="meta")]
+        load_diff.install(
+            skeleton=reader, manifest=manifest, storages=storages, spec=SPEC
+        )
+        self.assertIs(reader.left[0], reader.right[0])
+
+        # Both tensors were installed, but the constructor split their container.
+        def validate():
+            validator.validate(
+                model=reader,
+                storages=storages,
+                attestation=manifest.attestation,
+                spec=SPEC,
+            )
+
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            validate()
+        reader.right = reader.left
+        validate()
+
     def test_self_consistent_replay_can_disagree_with_owner(self):
         def build():
             m = nn.Module()
@@ -389,6 +417,17 @@ class TestFinalState(CustomTestCase):
         reader.table = OrderedDict()
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(owner, reader)
+
+    def test_proxy_does_not_inherit_a_previous_targets_handler(self):
+        """A config proxy must not let a tensor proxy bypass storage validation."""
+        from transformers import PretrainedConfig
+
+        config, weight = PretrainedConfig(), torch.ones(1)
+        model = nn.Module()
+        model.config = weakref.proxy(config)
+        model.weight = weakref.proxy(weight)
+        with self.assertRaisesRegex(validator.ValidationError, r"model\.weight"):
+            validator.attest(model=model, spec=SPEC)
 
     def test_ordered_dict_cannot_hide_attributes(self):
         m = nn.Module()

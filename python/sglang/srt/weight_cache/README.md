@@ -67,9 +67,10 @@ export transport consumes and repacks its storages.
 
 ## Core Load-Diff Pipeline (Part D1)
 
-The owner walks the model before and after checkpoint loading to build a
-replay plan. The reader follows this plan directly. Only the independent
-validator walks the reader's entire object graph and hashes weight bytes.
+The owner builds a replay plan from the changes between construction and
+checkpoint loading. After post-processing, it also observes the raw model
+before export. The reader replays the plan and then validates the installed
+model against that observation. Only the validator hashes weight bytes.
 
 ```text
 Owner (raw load)                                  Reader (snapshot hit)
@@ -100,7 +101,22 @@ Owner (raw load)                                  Reader (snapshot hit)
 ### Where to read the code
 
 Start with the four entry points in [`load_diff/`](load_diff/__init__.py).
-[format.py](load_diff/format.py) defines the owner walk and the shared manifest format.
+[`walk.py`](walk.py) contains `ModelWalker` and the common and model-specific
+handlers. Each pass creates a fresh walker and one visitor.
+
+- [`ExportVisitor`](load_diff/format.py) gives registered tensors their
+  canonical paths first. It revisits shared containers so that replay can
+  bind every path to each tensor. It stops at cycles and module-level objects.
+- [`ValidationVisitor`](validator.py) fingerprints the live graph in field
+  order. It records a reference on every repeat, so two paths to one list
+  are distinguishable from two lists containing the same tensor. It never
+  consumes the exporter's paths, IDs or change list.
+
+The visitors share traversal code, so a bug in child enumeration could affect
+both. Roundtrip tests also check the tensor bindings and alias relationships
+directly.
+
+### Snapshot construction and replay
 
 - **Owner.** [`construction.py`](load_diff/construction.py) records the baseline.
   [`exporter.py`](load_diff/exporter.py) builds the storage and tensor tables and
@@ -171,7 +187,7 @@ The Python fingerprint assumes trusted, identical code in both processes.
 It preserves instance field order because a forward pass can iterate
 `vars(self)`. Supported helpers include enums, ranges, named tuples,
 `msgspec.Struct` records, partial functions, dictionary-backed dataclasses
-and the explicit helper types in `validator.py`. Function references include
+and the explicit helper types in `walk.py`. Function references include
 their identity in that build, defaults and captured state. Validation never
 calls a model function to discover its value.
 
@@ -180,20 +196,22 @@ are compared in sorted key order. Checkpoint paths and the top-level serving
 limit (`context_len`) stay local to the reader. Derived fields on model layers
 still participate in validation, including the order of ordinary mappings.
 
-`_Walk.visit` compares immutable values by content before tracking references.
-It collects distinct tensors in graph order. A later tensor can contain an
-earlier view, so the layout pass resolves storage ranges after the walk.
-The walker batches MessagePack records without changing their byte order
-and caches class declarations only for that walk. Empty hook dictionaries
-reuse the encoded records for an empty `OrderedDict` after reference tracking,
-so sharing a hook table remains observable.
-The dispatcher starts with common `_HANDLERS` and looks up a lazy handler
-factory in `_MODEL_HANDLERS` by `LoadSpec.model_class`. Register an exact
-class with `_fields` when all its state lives in `vars(obj)`. Otherwise give
-it a dedicated handler and call `visit` on its children to preserve aliases
-and cycles. Modules, dataclasses, HF configs and `msgspec.Struct` records
-have generic handlers. Unknown types raise `ValidationError` with the field
-path.
+The validation visitor compares immutable values by content and collects
+distinct tensors in graph order. A later tensor can contain an earlier view,
+so the layout pass resolves storage ranges after the walk. The visitor batches
+MessagePack records without changing their byte order and tracks references
+before reusing the encoding of empty hook dictionaries.
+
+### Adding handlers
+
+Keep handlers in [`walk.py`](walk.py). Both visitors use `COMMON_HANDLERS`.
+Validation also uses `_STATE_HANDLERS` and a lazy factory selected from
+`_MODEL_HANDLERS` by `LoadSpec.model_class`. Map an exact helper class to
+`ModelWalker.fields` if `vars(obj)` fully describes it. For runtime objects,
+write a handler that emits their logical state and calls `walk.visit` for
+children. A validation handler alone cannot make a value replayable.
+Export only follows paths it can reconstruct and keeps callable objects
+opaque. Unknown validation types raise `ValidationError` with the field path.
 
 Transformers can set `_is_hf_initialized` on modules during ordinary
 construction and leave it absent on meta. The exporter replays the owner's

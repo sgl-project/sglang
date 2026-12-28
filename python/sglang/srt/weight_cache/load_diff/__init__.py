@@ -4,7 +4,7 @@
 The owner calls record_construction before loading weights, then export.
 The reader calls check_install before fetching storage, then install.
 SnapshotLoader validates the installed model before it can be used or republished.
-The manifest format and generic model walk live in load_diff.format.
+load_diff.format defines the manifest and export visitor for the shared model walker.
 """
 
 from __future__ import annotations
