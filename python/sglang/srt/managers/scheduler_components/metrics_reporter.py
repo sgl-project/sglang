@@ -21,6 +21,10 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.engine_breakdown import (
+    BREAKDOWN_CATEGORIES,
+    EngineBreakdownClock,
+)
 from sglang.srt.observability.forward_pass_metrics import (
     ScheduledRequestMetrics,
     WelfordAccumulator,
@@ -47,6 +51,7 @@ from sglang.srt.runtime_context import (
     logs_expert_balancedness_to_server_log,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils import is_cuda
 from sglang.srt.utils.device_timer import DeviceTimer
 from sglang.srt.utils.scheduler_status_logger import SchedulerStatusLogger
 
@@ -322,6 +327,8 @@ class SchedulerMetricsReporter:
         )
         self.forward_pass_device_timer: Optional[DeviceTimer] = None
         self._forward_occupancy_log_window: Optional[_ForwardOccupancyLogWindow] = None
+        # Engine wall time by breakdown category, on the one rank that reports it.
+        self.engine_breakdown: Optional[EngineBreakdownClock] = None
 
         if ENABLE_METRICS_DEVICE_TIMER:
             self._device_timer_window_batch_count = 0
@@ -338,9 +345,21 @@ class SchedulerMetricsReporter:
                 if self.enable_metrics:
                     self.metrics_collector.increment_forward_execution_seconds(**kwargs)
 
+            reports_breakdown = self._reports_engine_breakdown()
             self.forward_pass_device_timer = DeviceTimer(
                 reporter=_wrap_execution_reporter,
+                interval_listener=(
+                    self._place_breakdown_forward if reports_breakdown else None
+                ),
             )
+            if reports_breakdown:
+                self.engine_breakdown = EngineBreakdownClock(
+                    time.monotonic_ns(), is_idle=True
+                )
+                for category in BREAKDOWN_CATEGORIES:
+                    self.metrics_collector.increment_engine_breakdown_seconds(
+                        category, 0.0
+                    )
         self.scheduler_stage_metrics = SchedulerStageMetricsRecorder(
             enabled=self.enable_metrics,
             query_forward_active=(
@@ -1371,6 +1390,38 @@ class SchedulerMetricsReporter:
             self.forward_pass_device_timer._report()
             self._forward_occupancy_log_window.reset(now_wall_ns)
         self.scheduler_stage_metrics.start(now_wall_ns)
+        if self.engine_breakdown is not None:
+            self.engine_breakdown.restart(now_wall_ns, True)
+
+    def _reports_engine_breakdown(self) -> bool:
+        """Whether this rank reports the engine breakdown: attention TP and CP rank 0 of each attention-DP shard of a non-PP CUDA engine whose loop drives it."""
+        parallel = get_parallel()
+        return (
+            self.enable_metrics
+            and self.scheduler.device == "cuda"
+            and is_cuda()
+            and self.scheduler.reports_engine_breakdown()
+            and parallel.attn_tp_rank == 0
+            and parallel.attn_cp_rank == 0
+            and parallel.pp_size == 1
+        )
+
+    def _place_breakdown_forward(self, interval, elapsed_s: float) -> None:
+        """Place a reported forward on the engine breakdown clock."""
+        # A record time from before a monotonic clock reset is no later than now.
+        record_ns = min(interval.record_ns, time.monotonic_ns())
+        self.engine_breakdown.place_forward(record_ns, round(elapsed_s * 1e9))
+
+    def _publish_engine_breakdown(self, now_ns: int) -> None:
+        """Publish the engine breakdown settled since the last publication."""
+        timer = self.forward_pass_device_timer
+        timer._report()
+        settled = self.engine_breakdown.drain(now_ns, timer.oldest_pending_record_ns())
+        for category, elapsed_ns in settled.items():
+            if elapsed_ns > 0:
+                self.metrics_collector.increment_engine_breakdown_seconds(
+                    category, elapsed_ns / 1e9
+                )
 
     def record_scheduler_active(self, event_ns: int) -> None:
         """End CPU-side idle at event_ns (monotonic nanoseconds)."""
@@ -1402,6 +1453,8 @@ class SchedulerMetricsReporter:
             if ENABLE_METRICS_DEVICE_TIMER:
                 self._forward_occupancy_log_window.reset(now_wall_ns)
             self.scheduler_stage_metrics.start(now_wall_ns)
+            if self.engine_breakdown is not None:
+                self.engine_breakdown.restart(now_wall_ns, is_idle)
             return
 
         # CRIU restore can move monotonic time below the saved baseline.
@@ -1414,6 +1467,8 @@ class SchedulerMetricsReporter:
                 self._forward_occupancy_log_window.reset(now_wall_ns)
                 # perf_counter() reads the same clock, so restart its window too.
                 self._device_timer_window_batch_count = 0
+            if self.engine_breakdown is not None:
+                self.engine_breakdown.restart(now_wall_ns, accounting.is_idle)
             if not self.enable_metrics:
                 accounting.reset(now_wall_ns, 0, is_idle)
 
@@ -1424,6 +1479,8 @@ class SchedulerMetricsReporter:
             # window across polls so the next request includes its idle gap.
             self.forward_pass_device_timer._report()
             self._forward_occupancy_log_window.reset(event_ns)
+        if self.engine_breakdown is not None:
+            self.engine_breakdown.set_idle(is_idle, event_ns)
 
         idle_ns_before = accounting.accumulate_idle_ns
         accounting.sample(event_ns, is_idle)
@@ -1457,6 +1514,9 @@ class SchedulerMetricsReporter:
             self.metrics_collector.increment_scheduler_stage_seconds(
                 stage=stage, seconds=elapsed_wall_ns / 1e9, forward_overlap=overlap
             )
+        if self.engine_breakdown is not None:
+            # Time after an active event stays open for a mark back-dated to it.
+            self._publish_engine_breakdown(now_wall_ns if is_idle else event_ns)
         accounting.reset(now_wall_ns, now_process_cpu_ns, is_idle)
 
     def _reset_device_timer_window(self):

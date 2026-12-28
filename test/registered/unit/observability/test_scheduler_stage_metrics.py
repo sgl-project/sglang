@@ -1,6 +1,13 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from sglang.srt.observability.engine_breakdown import (
+    BREAKDOWN_CATEGORIES,
+    BREAKDOWN_OTHER,
+    BREAKDOWN_RESUME,
+    BREAKDOWN_WRAPUP,
+    EngineBreakdownClock,
+)
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_FULL,
     FORWARD_OVERLAP_NONE,
@@ -157,6 +164,151 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
                 {"category": "decode", "t": 0.003},
             ],
         )
+
+
+def _breakdown(**seconds):
+    """Settled breakdown by category, zero for the categories not given."""
+    return {category: seconds.get(category, 0) for category in BREAKDOWN_CATEGORIES}
+
+
+class TestEngineBreakdownClock(CustomTestCase):
+    def test_forward_takes_the_host_time_it_covers(self):
+        clock = EngineBreakdownClock(now_ns=0, is_idle=False)
+        clock.mark(BREAKDOWN_RESUME, 0)
+        clock.mark(BREAKDOWN_OTHER, 30)
+        clock.place_forward(record_ns=35, duration_ns=50)
+        clock.mark(BREAKDOWN_WRAPUP, 100)
+
+        settled = clock.drain(now_ns=120, pending_record_ns=None)
+
+        self.assertEqual(
+            settled,
+            _breakdown(
+                resume_from_idle=30, other=20, forward=50, wrapup_before_idle=20
+            ),
+        )
+
+    def test_idle_follows_the_latch_and_resumes_the_marked_category(self):
+        clock = EngineBreakdownClock(now_ns=0, is_idle=True)
+        clock.mark(BREAKDOWN_RESUME, 5)
+        clock.set_idle(False, 20)
+        clock.mark(BREAKDOWN_WRAPUP, 30)
+        clock.set_idle(True, 40)
+
+        settled = clock.drain(now_ns=60, pending_record_ns=None)
+
+        self.assertEqual(
+            settled, _breakdown(idle=40, resume_from_idle=10, wrapup_before_idle=10)
+        )
+
+    def test_a_late_mark_takes_effect_from_the_last_change(self):
+        clock = EngineBreakdownClock(now_ns=0, is_idle=False)
+        clock.mark(BREAKDOWN_OTHER, 30)
+        clock.mark(BREAKDOWN_RESUME, 20)
+        self.assertEqual(
+            clock.drain(now_ns=50, pending_record_ns=None),
+            _breakdown(wrapup_before_idle=30, resume_from_idle=20),
+        )
+        # Settled time keeps its category.
+        clock.mark(BREAKDOWN_OTHER, 40)
+        self.assertEqual(
+            clock.drain(now_ns=60, pending_record_ns=None), _breakdown(other=10)
+        )
+
+    def test_settling_waits_for_unplaced_forwards(self):
+        clock = EngineBreakdownClock(now_ns=0, is_idle=False)
+        clock.mark(BREAKDOWN_OTHER, 0)
+        # A forward recorded at 20 may still cover anything after it.
+        self.assertEqual(
+            clock.drain(now_ns=50, pending_record_ns=20), _breakdown(other=20)
+        )
+        clock.place_forward(record_ns=20, duration_ns=40)
+        self.assertEqual(
+            clock.drain(now_ns=80, pending_record_ns=None),
+            _breakdown(other=20, forward=40),
+        )
+
+    def test_forwards_start_at_their_record_or_after_the_previous_forward(self):
+        clock = EngineBreakdownClock(now_ns=0, is_idle=False)
+        clock.mark(BREAKDOWN_OTHER, 0)
+        # Placed at [10, 30), [30, 50) and [60, 70).
+        clock.place_forward(record_ns=10, duration_ns=20)
+        clock.place_forward(record_ns=15, duration_ns=20)
+        clock.place_forward(record_ns=60, duration_ns=10)
+        clock.mark(BREAKDOWN_WRAPUP, 40)
+
+        settled = clock.drain(now_ns=80, pending_record_ns=None)
+
+        self.assertEqual(
+            settled, _breakdown(forward=50, other=10, wrapup_before_idle=20)
+        )
+
+    def test_a_restart_keeps_the_marked_category(self):
+        clock = EngineBreakdownClock(now_ns=100, is_idle=False)
+        clock.mark(BREAKDOWN_RESUME, 110)
+        # A restore moved the monotonic clock back to 5.
+        clock.restart(5, is_idle=False)
+
+        settled = clock.drain(now_ns=10, pending_record_ns=None)
+
+        self.assertEqual(settled, _breakdown(resume_from_idle=5))
+
+    def test_drain_keeps_only_unsettled_state(self):
+        clock = EngineBreakdownClock(0, is_idle=False)
+        for at_ns in range(10, 100, 10):
+            clock.mark(BREAKDOWN_RESUME if at_ns % 20 else BREAKDOWN_WRAPUP, at_ns)
+        clock.place_forward(20, 30)
+        clock.drain(95, None)
+        # Only the segment open at the settle point remains.
+        self.assertEqual(len(clock._segments), 1)
+        self.assertEqual(len(clock._forwards), 0)
+
+
+class TestDeviceTimerHostTimes(CustomTestCase):
+    def test_intervals_carry_their_record_time(self):
+        events = []
+        # Recording an event takes host time.
+        now = [100]
+
+        class _Event:
+            def __init__(self, enable_timing=False):
+                self.done = False
+                events.append(self)
+
+            def record(self, stream=None):
+                now[0] += 50
+
+            def query(self):
+                return self.done
+
+            def elapsed_time(self, end):
+                return 2.0
+
+        reported = []
+        timer = DeviceTimer(
+            interval_listener=lambda interval, elapsed: reported.append(
+                (interval.record_ns, elapsed)
+            )
+        )
+        device = Mock(Event=_Event)
+        with (
+            patch(
+                "sglang.srt.utils.device_timer.torch.get_device_module",
+                return_value=device,
+            ),
+            patch(
+                "sglang.srt.utils.device_timer.time.monotonic_ns",
+                side_effect=lambda: now[0],
+            ),
+        ):
+            with timer.wrap(metadata={}):
+                pass
+            self.assertEqual(timer.oldest_pending_record_ns(), 100)
+            events[1].done = True
+            timer._report()
+
+        self.assertEqual(reported, [(100, 0.002)])
+        self.assertIsNone(timer.oldest_pending_record_ns())
 
 
 if __name__ == "__main__":
