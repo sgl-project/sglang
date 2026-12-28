@@ -103,6 +103,13 @@ class MRotaryEmbedding(RotaryEmbedding):
                 )
 
         self.register_buffer("axis_map", self._build_axis_map(), persistent=False)
+        if self.axis_map is not None:
+            self.register_buffer("_row_axes", self.axis_map.repeat(2), persistent=False)
+            self.register_buffer(
+                "_row_lanes",
+                torch.arange(self.rotary_dim, device=self.axis_map.device),
+                persistent=False,
+            )
         if self._force_native:
             self._forward_method = self.forward_native
 
@@ -132,6 +139,27 @@ class MRotaryEmbedding(RotaryEmbedding):
         else:
             axes = [axis for axis, size in enumerate(section) for _ in range(size)]
         return torch.tensor(axes, dtype=torch.long, device=self.cos_sin_cache.device)
+
+    def cos_sin_rows(self, positions: torch.Tensor) -> torch.Tensor:
+        return self.cos_sin_cache[
+            positions[self._row_axes].t(), self._row_lanes
+        ].float()
+
+    def cos_sin_rows_and_indices(
+        self, positions: torch.Tensor, cacheable: bool = True
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        key = None
+        if cacheable and not positions.is_inference():
+            capturing = positions.is_cuda and torch.cuda.is_current_stream_capturing()
+            key = (id(self), positions._version, capturing)
+            cached = getattr(positions, "_dsa_indexer_rope_rows", None)
+            if cached is not None and cached[0] == key:
+                return cached[1], cached[2]
+        rows = self.cos_sin_rows(positions)
+        pos_indices = torch.arange(positions.shape[-1], device=positions.device)
+        if key is not None:
+            positions._dsa_indexer_rope_rows = (key, rows, pos_indices)
+        return rows, pos_indices
 
     @property
     def _legacy_axis_map(self) -> Optional[torch.Tensor]:
@@ -685,3 +713,22 @@ class Ernie4_5_VLRotaryEmbedding(MRotaryEmbedding):
                 return query, key
             return self.forward_native(positions, query, key)
         return self.forward_cuda(positions, query, key)
+
+
+def resolve_fused_rope_args(
+    rotary_emb: Optional[torch.nn.Module],
+    positions: torch.Tensor,
+    *,
+    skip_rope: bool = False,
+    cacheable: bool = True,
+) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+    if skip_rope:
+        return None, positions
+    if positions.ndim == 1:
+        return rotary_emb.cos_sin_cache, positions
+    if hasattr(rotary_emb, "cos_sin_rows_and_indices"):
+        return rotary_emb.cos_sin_rows_and_indices(positions, cacheable=cacheable)
+    return (
+        rotary_emb.cos_sin_rows(positions),
+        torch.arange(positions.shape[-1], device=positions.device),
+    )
