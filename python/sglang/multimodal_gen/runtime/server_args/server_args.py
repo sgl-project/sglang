@@ -42,7 +42,7 @@ from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
 from sglang.multimodal_gen.runtime.loader.weights.source import (
     is_explicit_weight_file_reference,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
     LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
@@ -3880,6 +3880,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 and alias_suffix is not None
                 and key_part.startswith("--")
                 and key_part.endswith(alias_suffix)
+                # The retired sampling flag must not become a component path.
+                and key_part != "--moba-config-path"
             ):
                 component = key_part[2 : -len(alias_suffix)].replace("-", "_")
 

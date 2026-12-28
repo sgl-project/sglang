@@ -892,7 +892,7 @@ SGLANG_USE_ROCM700A=0 \
 TORCH_BLAS_PREFER_HIPBLASLT=1 \
 SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton \
 AITER_BF16_FP8_MOE_BOUND=0 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -934,7 +934,7 @@ SGLANG_SHARED_EXPERT_TP1=1 \
 SGLANG_DP_SHARED_EXPERT_LOCAL=1 \
 SGLANG_DP_USE_GATHERV=1 \
 SGLANG_DP_USE_REDUCE_SCATTER=1 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -988,7 +988,7 @@ SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD=1 \
 SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE=7 \
 SGLANG_DP_USE_REDUCE_SCATTER=0 \
 GPU_MAX_HW_QUEUES=5 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -1047,7 +1047,7 @@ docker run \
     --network host --ipc=host --shm-size 32g \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261019 \
-    python3 -m sglang.launch_server <role args below>
+    sglang serve <role args below>
 ```
 
 Use this image for the **MI355X Pro / Pro Official FP4 multi-node** workers and router, including the additional concurrency points below. The Deployment and Playground Docker outputs select it for all three PD roles. It supports the documented `SGLANG_DSV4_DENSE_MXSCALE` setting. `--network host` replaces the single-node `-p` mapping because the two roles run on different hosts.
@@ -1100,7 +1100,7 @@ MORI_SHMEM_HEAP_SIZE=8G \
 SGLANG_DSV4_UNIFIED_KV_FP8=1 \
 SGLANG_DP_USE_REDUCE_SCATTER=0 \
 UMBP_STANDALONE_ADDRESS=unix:///tmp/umbp/standalone.grpc.sock \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --host 0.0.0.0 --port 6100 \
@@ -1152,7 +1152,7 @@ SGLANG_SHARED_EXPERT_TP1=1 \
 SGLANG_DP_SHARED_EXPERT_LOCAL=1 \
 SGLANG_DP_USE_GATHERV=1 \
 MORI_MAX_DISPATCH_TOKENS_DECODE=256 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --host 0.0.0.0 --port 6100 \
