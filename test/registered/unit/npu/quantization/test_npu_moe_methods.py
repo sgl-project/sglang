@@ -244,6 +244,28 @@ class TestDispatcherQuantConfig(CustomTestCase):
             moe_mod.ascend_dispatch.get_dispatch_dtype(layer).value, "bf16"
         )
 
+    def test_arch35_with_null_dispatcher_falls_back_cleanly(self):
+        method = _make_method()
+        layer = self._make_layer()
+        layer.dispatcher = None
+
+        self._process(method, layer, arch35=True)
+
+        self.assertEqual(
+            moe_mod.ascend_dispatch.get_dispatch_dtype(layer).value, "bf16"
+        )
+
+    def test_arch35_with_incomplete_dispatcher_falls_back_cleanly(self):
+        method = _make_method()
+        layer = self._make_layer()
+        layer.dispatcher = SimpleNamespace()
+
+        self._process(method, layer, arch35=True)
+
+        self.assertEqual(
+            moe_mod.ascend_dispatch.get_dispatch_dtype(layer).value, "bf16"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

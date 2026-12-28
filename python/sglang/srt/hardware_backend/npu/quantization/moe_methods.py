@@ -112,7 +112,7 @@ def fused_moe_npu(
     moe_runner_config,
 ):
     logger.warning_once(
-        f"The fused_moe_npu method deprecated and will be removed in future releases"
+        "The fused_moe_npu method deprecated and will be removed in future releases"
     )
     topk_weights, topk_ids, _ = topk_output
     original_dtype = x.dtype
@@ -1477,10 +1477,13 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
             # is intranode-only, preserving multi-node prefill), low
             # latency gets MXFP8 directly (saves one activation requant).
             # Other paths keep the base per-mode dtype selection below.
+            is_deepep = get_moe_a2a_backend().is_deepep()
+            dispatcher = getattr(layer, "dispatcher", None)
             if (
-                get_moe_a2a_backend().is_deepep()
+                is_deepep
                 and is_npu_arch35()
-                and hasattr(layer, "dispatcher")
+                and dispatcher is not None
+                and hasattr(dispatcher, "set_quant_config")
             ):
                 # Keep the layer attribute in sync with the config's normal
                 # mode (BF16, matching the base DeepEP selection) for any
@@ -1493,9 +1496,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
                 # The online/ModelSlim loading path retains BF16 DeepEP
                 # dispatch; checkpoint-specific adapters may select MXFP8
                 # per mode instead.
-                dispatcher_dtype = (
-                    "bf16" if get_moe_a2a_backend().is_deepep() else "mxfp8"
-                )
+                dispatcher_dtype = "bf16" if is_deepep else "mxfp8"
                 self._set_moe_dispatch_dtype(layer, dispatcher_dtype)
 
     def apply_fused_gmm1_swiglu(
