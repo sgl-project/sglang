@@ -6,9 +6,10 @@ specializations on scratch data, declare communication, and keep active builds
 alive. KernelSwap preserves argument bytes. OpSwap requires a recorded local
 launcher with explicit writes to existing buffers and no hidden side effects.
 
-Wrap step.decide in rank.agree_graph_plans. A RECAPTURE vote returns control
-to the stage manager. Otherwise wrap step.rebuild in rank.agree_apply_results;
-never perform collective forwards in a local apply or verification callback.
+Call step.run(plan=plan, swaps=swaps, gather=gather) on every participating rank.
+Use rank.control_gather for scheduler RPCs or bind rank.gather to the adapter group.
+Return RECAPTURE plans to the stage manager; other actions return a rollback receipt.
+Never perform collective forwards in a local apply or verification callback.
 Undo newest first. Retire displaced generations before releasing independently
 owned builds, supplying a kernel handle from each module in the library.
 """

@@ -1,6 +1,6 @@
 """Local graph lifecycle: adapter coverage, planning, rollback history and build release.
 
-The caller coordinates peers via rank.py. Only RECAPTURE releases the old graphs
+GraphStep.run coordinates peers via rank.py. Only RECAPTURE releases the old graphs
 and reruns Stage.GRAPHS; that path is owned by stages.rebuild, not GraphStep.
 """
 
@@ -10,7 +10,7 @@ import collections
 from typing import Callable, Optional, Sequence, TypeVar
 
 import torch
-from sglang.srt.live_update.cuda_graph import driver
+from sglang.srt.live_update.cuda_graph import driver, rank
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphPlan,
@@ -27,7 +27,7 @@ T = TypeVar("T")
 
 
 class GraphStep:
-    """Own the local plan and rollback history. No method initiates a rank vote."""
+    """Own the local plan and rollback history. Only run() initiates rank votes."""
 
     def __init__(self, updater: Optional[CudaGraphUpdater] = None):
         self.updater = updater if updater is not None else CudaGraphUpdater()
@@ -40,6 +40,39 @@ class GraphStep:
     def receipts(self) -> tuple[GraphReceipt, ...]:
         """Read-only view of unretired receipts on this step."""
         return tuple(self._receipts)
+
+    def run(
+        self,
+        *,
+        plan: Plan,
+        gather: Callable,
+        swaps=None,
+        verified_unused_modules=(),
+        op_impls=None,
+        verify=None,
+        scheduler=None,
+        previous_builds=(),
+    ) -> GraphPlan | GraphReceipt:
+        """Return a RECAPTURE plan without applying, or a receipt after all ranks succeed."""
+
+        def decide():
+            return self.decide(
+                plan=plan, swaps=swaps, verified_unused_modules=verified_unused_modules
+            )
+
+        decision = rank.agree_graph_plans(self, decide, gather=gather)
+        if decision.release_graphs:
+            return decision
+
+        def apply():
+            return self.rebuild(
+                scheduler=scheduler,
+                previous_builds=previous_builds,
+                op_impls=op_impls,
+                verify=verify,
+            )
+
+        return rank.agree_apply_results(self, apply, gather=gather)
 
     def decide(self, **kwargs):
         if self.rollback_error:
