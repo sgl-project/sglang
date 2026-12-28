@@ -283,6 +283,9 @@ End-to-end PP workflow (collect on GPU → train per-stage ML predictor → simu
    single `database_path` (or `aisimulate`) splits latency proportionally across
    stages via native `get_pp_indices` / `SGLANG_PP_LAYER_PARTITION` or explicit
    `stage_weights`.
+   For replay with separate stage tables, `replay_fallback_rate` is the sum of
+   stage misses divided by all stage lookups. A step with one hit and one miss
+   across two stages contributes a rate of 0.5 for that step.
 3. **Run PP simulation on a single CPU host** — even when simulating a
    multi-node GPU PP deployment (e.g. 2 nodes × 8 GPUs with
    `--pp-size 2 --tp-size 8`), omit `--nnodes` on the CPU simulator and supply

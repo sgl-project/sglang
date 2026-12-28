@@ -241,9 +241,11 @@ class ReplayTimePredictor(InferTimePredictor):
         return super().predict_stage_time(batch, pp_rank=pp_rank, pp_size=pp_size)
 
     def get_stage_metrics(self, pp_rank: int) -> dict:
-        if self._stage_predictors is not None and 0 <= pp_rank < len(
-            self._stage_predictors
-        ):
+        if self._stage_predictors is not None:
+            if not 0 <= pp_rank < len(self._stage_predictors):
+                raise ValueError(
+                    f"Invalid pp_rank={pp_rank} for {len(self._stage_predictors)} stage tables"
+                )
             return self._stage_predictors[pp_rank].get_metrics()
         return self.get_metrics()
 
