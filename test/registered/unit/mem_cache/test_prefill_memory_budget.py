@@ -13,6 +13,7 @@ import torch
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.ring_swa import RingRegionAllocator
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -30,6 +31,7 @@ from sglang.srt.mem_cache.kv.advance import retire_window_rows
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
+    PrefillWrite,
     WindowRetirement,
 )
 from sglang.srt.mem_cache.kv.decl import WindowLifetime
@@ -41,6 +43,9 @@ from sglang.srt.mem_cache.prefill_budget import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.unlimited_ocr_support.ring_swa_budget import (
+    UocrRingSWAPrefillBudget,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -60,6 +65,11 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 # admission; the scheduler's window retirement is priced in
 # test_request_demand.py.
 RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -263,9 +273,9 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             self.assertTrue(budget.window_offsets)
             self.assertEqual(set(budget.window_offsets.values()), {held})
             self.assertEqual(budget.current_offset, 0)
-            budget.reserve(12, 4)
+            budget.reserve(budget.price(PrefillWrite(12, 4)))
         expected = create_prefill_budget(self.allocator, self.cache)
-        expected.reserve(12, 4)
+        expected.reserve(expected.price(PrefillWrite(12, 4)))
         self.assertEqual(budget.total_offset, expected.total_offset)
         self.assertEqual(budget.window_offsets, expected.window_offsets)
 
@@ -274,7 +284,7 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
         combined reservation overruns the shared bytes, and pricing allocates
         nothing."""
         self.assertTrue(self.budget.check_prefill(**self.request)[0])
-        self.budget.reserve(12, 4, chunk_limit=16)
+        self.budget.reserve(self.budget.price(PrefillWrite(12, 4, chunk_limit=16)))
         # Each side separately has room, but their combined reservation does not.
         self.assertGreater(
             self.allocator.full_attn_allocator.available_size()
@@ -305,7 +315,7 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             for decode_tokens in (0, 4)
         ]
         for budget in budgets:
-            budget.reserve(12, 4, chunk_limit=16)
+            budget.reserve(budget.price(PrefillWrite(12, 4, chunk_limit=16)))
         without, mixed = budgets
         self.assertGreater(mixed.total_offset, without.total_offset)
         self.assertGreater(mixed.current_offset, without.current_offset)
@@ -488,24 +498,19 @@ def _random_passes(allocator, cache, rng, *, passes=12, steps=8):
                 chunk_align=rng.choice((None, 8)),
                 **shape,
             )
-            shaped = admitted and budget.can_allocate_prefill(
-                paged_input=-(-extend // 4) * 4 + 4 + extra,
-                window_host_hit_lengths=r["hits"],
-                admitted_chunk_limit=limit,
-                cached_tokens=r["cached"],
-                **shape,
-            )
-            trace.append(("admit", admitted, limit, shaped))
-            if shaped:
-                budget.reserve(
-                    extend,
-                    max_new,
+            cost = budget.price(
+                PrefillWrite(
                     extra_tokens=extra,
-                    state_slots=r["state_slots"],
-                    chunk_limit=r["chunk_limit"],
+                    window_host_hit_lengths=r["hits"],
                     admitted_chunk_limit=limit,
                     cached_tokens=r["cached"],
+                    **shape,
                 )
+            )
+            shaped = admitted and budget.can_allocate_prefill(cost)
+            trace.append(("admit", admitted, limit, shaped))
+            if shaped:
+                budget.reserve(cost)
             elif r["chunk_limit"] is not None:
                 trace.append(
                     ("chunk", budget.fit_chunk(_NO_ROW_REQ, chunk_align=8, **shape))
@@ -1126,9 +1131,13 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator._swa_req_ring = True
         allocator._swa_ring_cost = 32
         budget = create_prefill_budget(allocator, _cache())
-        budget.reserve(12, 4, chunk_limit=16)
+        budget.reserve(budget.price(PrefillWrite(12, 4, chunk_limit=16)))
         remaining = budget.remaining_window_tokens
-        budget.reserve(12, 4, chunk_limit=16, is_chunked_continuation=True)
+        budget.reserve(
+            budget.price(
+                PrefillWrite(12, 4, chunk_limit=16, is_chunked_continuation=True)
+            )
+        )
         self.assertEqual(budget.remaining_window_tokens, remaining)
         admitted, _ = budget.check_prefill(
             extend_input_len=4,
@@ -1156,12 +1165,16 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
                     allocator._swa_ring_cost = 32
                     budget = create_prefill_budget(allocator, _cache())
                     budget.reserve(
-                        8,
-                        0,
-                        chunk_limit=16,
-                        unfinished_input_len=40,
-                        deferred_max_new_tokens=2,
-                        commit_unfinished=commit,
+                        budget.price(
+                            PrefillWrite(
+                                8,
+                                0,
+                                chunk_limit=16,
+                                unfinished_input_len=40,
+                                deferred_max_new_tokens=2,
+                                commit_unfinished=commit,
+                            )
+                        )
                     )
                     offsets.append(
                         (budget.total_offset, budget.swa_offset, budget.current_offset)
@@ -1170,6 +1183,84 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
                 self.assertEqual(total_on > total_off, charges_total)
                 self.assertEqual(swa_on > swa_off, charges_window)
                 self.assertEqual(cur_on, cur_off)
+
+
+class _RingPrefillAllocator(PureSWATokenToKVPoolAllocator):
+    def __init__(self, regions):
+        self.page_size = regions.page_size
+        self._size_full = 0
+        self._size_swa = regions.total_pages * regions.page_size
+        self._uocr_ring_regions = regions
+        self.state = None
+        # Ring allocations bypass the paged allocator, so its free list stays
+        # full. Admission must read the ring regions instead of this stale view.
+        self.swa_attn_allocator = SimpleNamespace(
+            available_size=lambda: regions.total_pages * regions.page_size,
+            clear=lambda: None,
+        )
+
+
+class TestUocrRingPrefillBudget(unittest.TestCase):
+    @staticmethod
+    def _allocator(regions):
+        return _RingPrefillAllocator(regions)
+
+    def test_budget_sees_ring_regions_and_pending_region_cost(self):
+        regions = RingRegionAllocator(page_size=4, window=2, total_pages=8)
+        allocator = self._allocator(regions)
+        budget = create_prefill_budget(allocator, _cache())
+        self.assertIsInstance(budget, UocrRingSWAPrefillBudget)
+        self.assertEqual(allocator.swa_available_size(), 7 * 4)
+        self.assertEqual(budget.remaining_window_tokens, 7 * 4)
+
+        admitted, _ = budget.check_prefill(
+            extend_input_len=18,
+            total_tokens=18,
+            max_new_tokens=0,
+            input_tokens=18,
+            chunk_limit=64,
+        )
+        self.assertTrue(admitted)
+        budget.reserve(budget.price(PrefillWrite(18, 0, chunk_limit=64)))
+        # 18-token prompt + 2-token window = 5 pages, charged once in full.
+        self.assertEqual(budget.swa_offset, 5 * 4)
+
+        admitted, _ = budget.check_prefill(
+            extend_input_len=18,
+            total_tokens=18,
+            max_new_tokens=0,
+            input_tokens=18,
+            chunk_limit=64,
+        )
+        self.assertFalse(admitted)
+
+        # A continuation already owns its region.
+        budget.reserve(
+            budget.price(
+                PrefillWrite(8, 0, chunk_limit=64, is_chunked_continuation=True)
+            )
+        )
+        self.assertEqual(budget.swa_offset, 5 * 4)
+
+    def test_budget_rejects_fragmented_ring_region(self):
+        regions = RingRegionAllocator(page_size=4, window=2, total_pages=8)
+        # Three one-page live regions; free the middle one. Five pages are free
+        # in total, but the largest contiguous run is four pages.
+        self.assertIsNotNone(regions.alloc(2))
+        middle = regions.alloc(2)
+        self.assertIsNotNone(regions.alloc(2))
+        regions.free_run(middle)
+        allocator = self._allocator(regions)
+        self.assertEqual(allocator.swa_available_size(), 5 * 4)
+        budget = create_prefill_budget(allocator, _cache())
+        admitted, _ = budget.check_prefill(
+            extend_input_len=18,
+            total_tokens=18,
+            max_new_tokens=0,
+            input_tokens=18,
+            chunk_limit=64,
+        )
+        self.assertFalse(admitted)
 
 
 class TestFixedPoolStateSlotBudget(CustomTestCase):
@@ -1236,7 +1327,9 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         request = dict(
             extend_input_len=8, total_tokens=16, max_new_tokens=4, input_tokens=8
         )
-        shape = dict(paged_input=8, extend_input_len=8, max_new_tokens=4)
+        shape = dict(
+            extra_tokens=-budget.page_size, extend_input_len=8, max_new_tokens=4
+        )
         for state_slots, fits in ((2, True), (3, False)):
             with self.subTest(state_slots=state_slots):
                 self.assertEqual(budget.state_slots_fit(state_slots), fits)
@@ -1246,12 +1339,16 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
                 self.assertEqual(admitted, fits)
                 self.assertEqual(
                     budget.can_allocate_prefill(
-                        chunk_limit=16, state_slots=state_slots, **shape
+                        budget.price(
+                            PrefillWrite(
+                                chunk_limit=16, state_slots=state_slots, **shape
+                            )
+                        )
                     ),
                     fits,
                 )
 
-        budget.reserve(8, 4, state_slots=2)
+        budget.reserve(budget.price(PrefillWrite(8, 4, state_slots=2)))
         self.assertFalse(budget.admits_more())
 
     def test_prepare_state_slots_evicts_before_admitting_and_rejects_when_pinned(self):
@@ -1266,7 +1363,7 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         budget = PrefillBudget(allocator, cache)
         self.assertTrue(budget.prepare_state_slots(1))
 
-        budget.reserve(8, 4, state_slots=1)
+        budget.reserve(budget.price(PrefillWrite(8, 4, state_slots=1)))
         cache.evict_for_alloc = lambda demand: None
         self.assertFalse(budget.prepare_state_slots(1))
 

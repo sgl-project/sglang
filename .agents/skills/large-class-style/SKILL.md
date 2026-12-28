@@ -1,6 +1,6 @@
 ---
 name: large-class-style
-description: 'Code style for SGLang large classes `Scheduler`, `TokenizerManager`, and `ModelRunner`: frozen-code conventions and `__init__` orchestration style. Use when modifying any of these three classes or reviewing changes to them.'
+description: Style for large classes Scheduler, TokenizerManager, ModelRunner (frozen files, __init__).
 ---
 
 # Code Style for Scheduler / TokenizerManager / ModelRunner

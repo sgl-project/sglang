@@ -158,9 +158,17 @@ class WeightTransport(ABC):
 
     @abstractmethod
     def fetch(
-        self, *, manifest: SnapshotManifest, device: torch.device
-    ) -> Dict[str, torch.Tensor]:
+        self,
+        *,
+        manifest: SnapshotManifest,
+        device: torch.device,
+        storage: VmmWeightStorage,
+    ) -> dict[str, torch.Tensor]:
         """Reader: every storage of ``manifest`` as uint8 bytes, all or nothing.
+
+        The caller supplies fresh ``storage`` and keeps it alive for the lifetime
+        of any mapped tensors. The caller closes it on fetch failure or when
+        the result has no mappings. Transport cleanup leaves mappings intact.
 
         Returns once the bytes are visible on the current stream; raises otherwise,
         leaving no mapped tensors exposed and the transport safe to close. Maps a
@@ -180,7 +188,7 @@ class WeightTransport(ABC):
 
     @abstractmethod
     def close(self) -> None:
-        """Withdraw what publish or fetch set up. Idempotent."""
+        """Release exports and session resources owned by the transport. Idempotent."""
 
     @property
     @abstractmethod
