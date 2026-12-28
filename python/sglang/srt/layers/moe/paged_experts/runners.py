@@ -95,6 +95,9 @@ class RunnerContract:
         """Rebuild what the runner keeps per local expert outside the paged tensors, for
         ``num_slots`` slots: the layer had another K when its weights were processed."""
 
+    def prepare_store(self, layer, store) -> None:
+        """Finish any backend-specific slot layout before transfers bind to the tables."""
+
     def round_slots(self, num_slots: int, num_experts: int, minimum: int) -> int:
         """The slot count to build for ``num_slots`` of ``num_experts`` (at least
         ``minimum``): the nearest the runner serves, ``num_slots`` for one that serves any."""
@@ -262,6 +265,16 @@ class SglKernelXpuContract(RunnerContract):
     exact too. The post-load step runs K experts at a time (MXFP4 promotes the biases)."""
 
     repacks = True
+
+    def prepare_store(self, layer, store) -> None:
+        if layer.w13_weight.dtype != torch.float8_e4m3fn:
+            return
+        from sgl_kernel import prepare_moe_weights
+
+        prepare_moe_weights(layer.w13_weight, layer.w2_weight)
+        for name in ("w13_weight", "w2_weight"):
+            if not getattr(layer, name).is_contiguous():
+                store.use_transposed_rows(name)
 
     def runner_config(self, moe_runner_config, num_slots: int):
         # Combining, with the K slots as all its experts: the FP8 method calls the kernel only
