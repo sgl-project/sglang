@@ -523,6 +523,12 @@ class UnifiedTreeCoreInterface(ABC):
         """Evictable token count for one component (0 if the component is absent)."""
         ...
 
+    def count_locked_slots(
+        self, component_type: ComponentType, slots_by_key: dict[str, int]
+    ) -> int:
+        """Count distinct supplied slots already excluded by device locks."""
+        return 0
+
     def component_protected_size(self, component_type: ComponentType) -> int:
         """Protected token count for one component (0 if absent)."""
         raise NotImplementedError("This tree core does not expose per-component sizes")

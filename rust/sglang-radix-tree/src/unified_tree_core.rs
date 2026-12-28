@@ -6670,6 +6670,35 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .map_or(0, |_| self.evictable_size_(component_type))
     }
 
+    /// Count physical slots already protected by a device lock, once per slot.
+    pub fn count_locked_slots(
+        &self,
+        component: ComponentType,
+        slots_by_key: &HashMap<String, usize>,
+    ) -> usize {
+        let mut locked_slots = HashSet::new();
+        let mut stack = vec![self.arena.root()];
+        while let Some(id) = stack.pop() {
+            let node = self.arena.node(id);
+            stack.extend(node.children.values().copied());
+            if node.device_lock_ref(component) == 0 || !node.has_device_value(component) {
+                continue;
+            }
+            let Some(keys) = &node.hash_value else {
+                continue;
+            };
+            // A checkpoint covers just the last page of its node.
+            let page_count = if component == MAMBA { 1 } else { keys.len() };
+            locked_slots.extend(
+                keys.iter()
+                    .rev()
+                    .take(page_count)
+                    .filter_map(|key| slots_by_key.get(key).copied()),
+            );
+        }
+        locked_slots.len()
+    }
+
     /// Protected token count for one component (0 if the component is absent).
     pub fn component_protected_size(&self, component_type: ComponentType) -> usize {
         self.try_component_by_type_(component_type)

@@ -228,6 +228,7 @@ def _cache_for_wrapper(**kwargs):
         "metrics_collector": None,
         "token_to_kv_pool_allocator": None,
         "prefetch_rejected_tokens_by_reqid": {},
+        "_all_reduce_attn_groups": lambda tensor, op: None,
     }
     defaults.update(kwargs)
     # The stand-in's window slots, as a tree with these slots reports them.
@@ -1194,7 +1195,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         cache.insert(
             InsertParams(key=RadixKey(array("q", [11, 12])), value=allocator.alloc(2))
         )
-        held = allocator.alloc(26)
+        held_tokens = allocator.alloc(26)
         # The only resident page is still being read by a peer.
         backend.pinned_slots = lambda pool: int(pool == PoolName.KV)
         self._enqueue(cache, req)
@@ -1202,7 +1203,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert cache.evictable_size() == 2
         assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
         assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 0
-        allocator.free(held)
+        allocator.free(held_tokens)
         self._assert_balanced(cache, allocator)
 
     def test_non_capacity_failures_do_not_request_retry(self):
@@ -1227,8 +1228,13 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 0
                 self._assert_balanced(cache, allocator)
 
-    def test_prefetch_evicts_past_peer_pinned_mamba(self):
-        """An evicted peer-pinned checkpoint delays reuse until the next victim."""
+    def test_prefetch_with_peer_pinned_checkpoint(self):
+        """A pinned victim can delay reuse. A locked pin must not reduce capacity twice."""
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                self._check_pinned_checkpoint(locked=locked)
+
+    def _check_pinned_checkpoint(self, *, locked):
         from sglang.srt.mem_cache.storage.supernode.peer import SlotGuard
 
         cache, backend, req, allocator = self._fixture(mamba=True)
@@ -1239,50 +1245,84 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             slots, PoolName.MAMBA, drain_methods=("available_size", "_do_alloc")
         )
         backend.pinned_slots = lambda pool: guard.resident_pinned_slots_by_pool[pool]
-        for token in (11, 12):
-            state = slots.alloc(1)
-            cache.insert(
+        backend.pinned_slots_by_key = guard.pinned_slots_by_key
+
+        def insert_checkpoint(token):
+            return cache.insert(
                 InsertParams(
                     key=RadixKey(array("q", [token])),
                     value=allocator.alloc(1),
-                    mamba_value=state,
+                    mamba_value=slots.alloc(1),
                 )
-            )
-            if token == 11:
-                first = state.item()
-        held = slots.alloc(slots.available_size())
-        guard.publish([(PoolName.MAMBA, "first", first, (PoolName.MAMBA, first))])
-        guard.pin("reader", 10.0, {PoolName.MAMBA: ["first"]})
+            ).last_device_node
+
+        first_node = insert_checkpoint(11)
+        insert_checkpoint(12)
+        page_hash = cache.tree_core.get_last_hash_value(first_node)
+        checkpoint = node_device_value(cache, first_node, ComponentType.MAMBA).item()
+        pinned_slot = (PoolName.MAMBA, checkpoint)
+        guard.publish([(PoolName.MAMBA, page_hash, checkpoint, pinned_slot)])
+        guard.pin("reader", 10.0, {PoolName.MAMBA: [page_hash]})
+        held_states = slots.alloc(slots.available_size())
+        if locked:
+            lock = cache.inc_lock_ref(first_node).to_dec_params()
+            # Leave one KV token and one checkpoint to reclaim from the second node.
+            held_tokens = allocator.alloc(25)
+            kv_slot = node_device_value(cache, first_node, ComponentType.FULL).item()
+            guard.publish([(PoolName.KV, page_hash, kv_slot, (PoolName.KV, kv_slot))])
+            guard.pin("kv-reader", 10.0, {PoolName.KV: [page_hash]})
+
         self._enqueue(cache, req)
-        assert (PoolName.MAMBA, first) in guard.deferred_releases
         assert len(backend.prefetch_futures) == 1
+        assert (pinned_slot in guard.deferred_releases) == (not locked)
         guard.unpin("reader", 10.0)
-        slots.free(held)
+        if locked:
+            guard.unpin("kv-reader", 10.0)
+            cache.dec_lock_ref(first_node, lock)
+            allocator.free(held_tokens)
+        slots.free(held_states)
         self._assert_balanced(cache, allocator)
 
-    def test_prefetch_capacity_across_ranks(self):
-        """The tightest rank sets the eviction target and can veto the whole load."""
+    def _check_layer_wise_allocation_failure(self, rank):
+        cache, backend, req, allocator = self._fixture(
+            mamba=True, load_mode="layer_wise"
+        )
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        slots = allocator.state_slots
+        if rank == 1:
+            held_states = slots.alloc(slots.available_size())
+        cache.linker.hit_markers[req.rid] = ExternalCacheHitMarker(["page"], 0)
+        assert cache.linker.load_back(req) == (0, req.last_node)
+        assert not backend.queued_loads
+        assert not cache.linker.inflight_load_rids
+        if rank == 1:
+            slots.free(held_states)
+        self._assert_balanced(cache, allocator)
 
-        def run(rank, path):
+    def test_linker_capacity_across_ranks(self):
+        """One rank can veto a layer-wise load or set the prefetch eviction target."""
+
+        def run_rank(rank, store_path):
             torch.distributed.init_process_group(
                 "gloo",
-                init_method=f"file://{path}",
+                init_method=f"file://{store_path}",
                 rank=rank,
                 world_size=2,
                 timeout=timedelta(seconds=15),
             )
             try:
+                self._check_layer_wise_allocation_failure(rank)
                 cache, backend, req, allocator = self._fixture(swa=True)
                 cache.attn_tp_group = torch.distributed.group.WORLD
                 # An unavailable window on rank 1 vetoes submission on rank 0.
-                if rank:
+                if rank == 1:
                     window = allocator.swa_attn_allocator
-                    held = window.alloc(window.available_size())
+                    held_window = window.alloc(window.available_size())
                 self._enqueue(cache, req)
                 assert not backend.prefetch_futures
                 assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
-                if rank:
-                    window.free(held)
+                if rank == 1:
+                    window.free(held_window)
 
                 # Both ranks cache two tokens. Only rank 1 needs eviction.
                 backend.restorable = [1]
@@ -1290,13 +1330,13 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 backend.prefetch_futures.pop().set_result(True)
                 cache.linker.check_prefetch_events()
                 backend.restorable = [1, 2, 3]
-                if rank:
-                    held = allocator.full_attn_allocator.alloc(28)
+                if rank == 1:
+                    held_kv = allocator.full_attn_allocator.alloc(28)
                 self._enqueue(cache, req)
                 assert cache.evictable_size() == 2
                 assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
-                if rank:
-                    allocator.full_attn_allocator.free(held[:2])
+                if rank == 1:
+                    allocator.full_attn_allocator.free(held_kv[:2])
                 self._enqueue(cache, req)
                 assert cache.evictable_size() == 0
                 assert len(backend.prefetch_futures) == 1
@@ -1304,8 +1344,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self.doCleanups()
                 torch.distributed.destroy_process_group()
 
-        with TemporaryDirectory() as tmp:
-            fork_ranks(run, args=(f"{tmp}/store",), nprocs=2)
+        with TemporaryDirectory() as directory:
+            fork_ranks(run_rank, args=(f"{directory}/store",), nprocs=2)
 
     def test_partial_rejection_publishes_once_while_draining(self):
         cache, backend, req, allocator = self._fixture()
@@ -1324,7 +1364,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert cache.pop_prefetch_rejected_tokens(handle) == 6
         cache.linker.release_request(handle)
         backend.prefetch_futures[-1].set_result(True)
-        cache._all_reduce_attn_groups = lambda t, op: None
+        cache._all_reduce_attn_groups = lambda tensor, op: None
         cache.linker.check_prefetch_events()
         assert cache.pop_prefetch_rejected_tokens(handle) == 0
         self._assert_balanced(cache, allocator)

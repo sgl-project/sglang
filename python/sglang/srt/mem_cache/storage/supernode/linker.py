@@ -156,6 +156,9 @@ class SupernodeLinker(UnifiedCacheLinker):
     def pinned_slots(self, pool: PoolName) -> int:
         return self.peer_tier.pinned_slots(pool) if self.peer_tier is not None else 0
 
+    def pinned_slots_by_key(self, pool: PoolName) -> dict[str, int]:
+        return self.peer_tier.guard.pinned_slots_by_key(pool) if self.peer_tier else {}
+
     def submit_lookup(
         self,
         rid: str,
