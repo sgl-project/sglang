@@ -65,7 +65,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
-from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
@@ -4446,20 +4446,7 @@ class SchedulerDisaggregationDecodeMixin:
         # pop req from waiting queue
         can_run_list: List[Req] = []
 
-        # H50: bounded admission hold. Every TP rank sees the same waiting queue
-        # and running batch here once per scheduler step, so the per-request
-        # step counter agrees across ranks.
-        hold_steps = envs.SGLANG_DISAGG_DECODE_ADMIT_HOLD_STEPS.get()
-        holding = hold_steps > 0 and curr_batch_size > 0
-
         for req in self.waiting_queue:
-            if holding and not (
-                req.bootstrap_host == FAKE_BOOTSTRAP_HOST or is_health_check_req(req)
-            ):
-                held = getattr(req, "_h50_held_steps", 0)
-                if held < hold_steps:
-                    req._h50_held_steps = held + 1
-                    continue
             # we can only add at least `num_not_used_batch` new batch to the running queue;
             # a request restored from host memory waits until its copy has finished
             if len(can_run_list) < num_not_used_batch and (
@@ -4485,8 +4472,6 @@ class SchedulerDisaggregationDecodeMixin:
                 if req.kv.kv_committed_len is not None:
                     req.extend_end = req.kv.kv_committed_len
 
-        if hold_steps > 0 and can_run_list:
-            self._h50_log_admissions(can_run_list, hold_steps, curr_batch_size)
         if len(can_run_list) == 0:
             return None
         # They run from here on; one the checksum or the prebuilt result ends
@@ -4511,28 +4496,6 @@ class SchedulerDisaggregationDecodeMixin:
         # Replays the prefill node's output token into the penalty history.
         self.sampling_params_pool.admit(new_batch.reqs)
         return new_batch
-
-    def _h50_log_admissions(
-        self: Scheduler, reqs: List[Req], hold_steps: int, running: int
-    ) -> None:
-        stats = getattr(self, "_h50_hold_stats", None)
-        if stats is None:
-            stats = self._h50_hold_stats = [0, 0, 0, 0]  # admitted, held, expired, steps
-        for req in reqs:
-            held = getattr(req, "_h50_held_steps", 0)
-            stats[0] += 1
-            if held:
-                stats[1] += 1
-                stats[3] += held
-                if held >= hold_steps:
-                    stats[2] += 1
-        if stats[0] % 100 < len(reqs):
-            logger.info(
-                "H50 admit hold: admitted=%d held=%d expired=%d mean_held_steps=%.1f "
-                "(limit %d, running at this admission %d)",
-                stats[0], stats[1], stats[2], stats[3] / max(stats[1], 1),
-                hold_steps, running,
-            )
 
     def _start_host_restores(self: Scheduler) -> None:
         """Start the host-to-device copy of every waiting request received into
