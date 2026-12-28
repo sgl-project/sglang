@@ -544,6 +544,35 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(StopAsyncIteration):
                     await anext(stream)
 
+    async def test_streaming_abort_restores_http_status_after_msgpack(self):
+        """A streaming error abort must recover HTTPStatus after msgpack IPC."""
+        from http import HTTPStatus
+
+        from sglang.srt.entrypoints.openai.kimi_k3_wire import KimiK3WireResponse
+        from sglang.srt.managers.req_types import FINISH_ABORT
+
+        self.tm.disaggregation_mode = DisaggregationMode.DECODE
+        stream = self.tm._wait_one_response(self.state.obj)
+        batch = _make_batch_str_output(
+            self.state.obj.rid,
+            FINISH_ABORT(
+                "decode KV budget", status_code=HTTPStatus.BAD_REQUEST
+            ).to_json(),
+        )
+        batch = io_struct.msgpack_decode(io_struct.msgpack_encode(batch))
+        self.assertIs(type(batch.finished_reasons[0]["status_code"]), int)
+        await self.tm._handle_batch_output(batch)
+        reason = (await anext(stream))["meta_info"]["finish_reason"]
+        self.assertIs(reason["status_code"], HTTPStatus.BAD_REQUEST)
+        wire = KimiK3WireResponse(created=0, tokenizer=None)
+        with self.assertRaises(HTTPException) as ctx:
+            wire.check_abort(reason, stream_started=False)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.detail, "decode KV budget")
+        wire.check_abort(reason, stream_started=True)
+        with self.assertRaises(StopAsyncIteration):
+            await anext(stream)
+
     async def test_non_stream_abort_with_gateway_error_is_raised(self):
         """A non-stream abort carrying a gateway status such as 502 must become an HTTP error, not an empty 200."""
         state = _make_req_state("gateway_abort")

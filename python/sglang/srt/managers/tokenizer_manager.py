@@ -3831,6 +3831,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise fastapi.HTTPException(
                 status_code=status_code, detail=finish_reason["message"]
             )
+        # msgpack turns HTTPStatus (400/500/503) into a plain int across IPC.
+        # Restore the enum before streaming consumers distinguish it from a graceful abort.
+        if not isinstance(status_code, HTTPStatus):
+            try:
+                finish_reason["status_code"] = HTTPStatus(status_code)
+            except ValueError:
+                pass
         return out
 
     def _release_lora_once(self, state: ReqState) -> Optional[asyncio.Task]:
