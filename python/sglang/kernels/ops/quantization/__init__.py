@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -42,6 +42,13 @@ for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
         module="moe_fp8_packet",
     )
 del _name
+
+register_op(
+    "quantization.fp8_linear_prepack_cpu",
+    KernelBackend.AOT,
+    frozenset({CapabilityRequirement.CPU}),
+    target="sglang.kernels.ops.quantization:fp8_linear_prepack_cpu",
+)
 
 
 def sgl_per_token_quant_fp8(
@@ -84,9 +91,19 @@ def sgl_per_token_group_quant_8bit(
     )
 
 
+def fp8_linear_prepack_cpu(weight, scales, block_size, weight_only=False):
+    import sgl_kernel  # noqa: F401
+    import torch
+
+    return torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+        weight, scales, block_size, weight_only
+    )
+
+
 __all__ = [
     "sgl_per_token_quant_fp8",
     "sgl_per_token_group_quant_8bit",
+    "fp8_linear_prepack_cpu",
 ]
 
 
@@ -148,14 +165,8 @@ register_op(
 )
 
 
-# Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
-# Triton attention backends dispatch to by shape; registered for inventory.
-for _mod, _fn in (
-    # per-row MXFP4 (E8M0 per 32) activation quant, runtime M
-    ("mxfp4_quant_rows", "mxfp4_quant_rows"),
-):
-    register_op(f"quantization.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module=_mod)
-del _mod, _fn
+# Muse Spark per-row MXFP4 activation quantization on gfx950.
+register_op("quantization.mxfp4_quant_rows", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op(
     "quantization.inkling2_mxfp8_weight_scales_sm120",
     KernelBackend.TORCH,

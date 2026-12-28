@@ -280,7 +280,7 @@ city96's files keep BFL tensor names; SGLang splits the fused `qkv` and `linear1
 
 ### 5.1 Speedup Benchmark
 
-#### 5.1.1 Generate a image
+#### 5.1.1 Generate an image
 
 Test Environment:
 

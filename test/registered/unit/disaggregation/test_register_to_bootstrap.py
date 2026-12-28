@@ -153,6 +153,9 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr._register_topology_row = CommonKVManager._register_topology_row.__get__(
             mgr, CommonKVManager
         )
+        mgr._bootstrap_request_with_retry = (
+            CommonKVManager._bootstrap_request_with_retry.__get__(mgr, CommonKVManager)
+        )  # a spec mock would swallow the call
         mgr._registered_attn_tp_cp = CommonKVManager._registered_attn_tp_cp.__get__(
             mgr, CommonKVManager
         )
