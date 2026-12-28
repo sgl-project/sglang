@@ -187,6 +187,34 @@ def test_clover_moe_block_and_shared_expert_fusion_hooks(monkeypatch):
     assert model.enable_shared_expert_fusion is True
 
 
+@pytest.mark.parametrize("quantizes", [False, True])
+def test_clover_output_gate_quantizes_only_for_the_smallm_gemm(monkeypatch, quantizes):
+    from sglang.srt.models import clover_moe, qwen3_5
+
+    monkeypatch.setattr(qwen3_5, "_fp8_tuple_input", lambda *_: True)
+    monkeypatch.setattr(qwen3_5, "_smallm_fp8_gemm_takes", lambda *_: quantizes)
+    calls = []
+
+    def gated(attn_output, gate, **kwargs):
+        calls.append(kwargs)
+        return attn_output * gate.sigmoid()
+
+    monkeypatch.setattr(clover_moe, "fused_sigmoid_mul", gated)
+    x = torch.ones(2, 4, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        _prepare_qkv_gate=lambda **_: (x, x, x, torch.zeros_like(x)),
+        attn=lambda q, k, v, batch: x,
+        attn_output_gate=True,
+        o_proj=lambda y: (y, None),
+    )
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(is_dllm_extend=lambda: False))
+
+    out = clover_moe.CloverAttentionDecoderLayer.self_attention(layer, None, x, batch)
+
+    assert calls == [{"quant": True} if quantizes else {"inplace": True}]
+    torch.testing.assert_close(out, x / 2)
+
+
 if __name__ == "__main__":
     import sys
 
