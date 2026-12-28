@@ -306,6 +306,52 @@ and so does a package from a release that predates this module; check with
 `python -c "import sgl_kernel_npu.norm.gemma_rmsnorm"`.
 </Note>
 
+#### MindIE-SD for diffusion
+
+Install [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) 3.3.4 if you want to use the optimized attention kernels for diffusion models. This is required
+if you use Laser Attention, `ascend_sparse_attn`, or quantized FlashAttention
+in SGLang Diffusion. In addition, MindIE-SD optimized kernels are used for MiniMax-H3 and MiniMax-Image.
+You can skip this step for native BF16 FlashAttention. Sparse and quantized attention require CANN >= 9.2.0.
+
+Install the [prebuilt wheel](https://pypi.org/project/mindiesd/3.3.4/#files):
+
+```bash Command
+python3 -m pip install "mindiesd==3.3.4"
+```
+
+<Accordion title="Build MindIE-SD from source">
+  If no wheel matches your environment, build from the pinned source revision
+  with the CANN development toolkit. Run the commands in a writable directory.
+
+  The example targets Ascend 950. For Ascend 910 series devices, replace
+  `ascend950` with `ascend910`, `ascend910b`, or `ascend910_93` to match your chip.
+
+  ```bash Command
+  # Adjust the path to your CANN installation.
+  source /usr/local/Ascend/ascend-toolkit/set_env.sh
+  git clone --branch dev --single-branch https://gitcode.com/Ascend/MindIE-SD.git
+  cd MindIE-SD
+  git checkout 27f62c0e9a0b8bfbc35fe667e509609f9c10bdfe
+  python3 -m pip install "setuptools>=65.5,<80" build wheel packaging "cmake<4.1"
+
+  MINDIE_SD_VERSION_OVERRIDE=3.3.4 ASCEND_COMPUTE_UNIT=ascend950 \
+    python3 -m build --wheel --no-isolation
+  python3 -m pip install --no-deps dist/mindiesd-3.3.4-*.whl
+  ```
+
+  `MINDIE_SD_VERSION_OVERRIDE` labels the local wheel as `3.3.4`. Its source
+  revision can differ from the PyPI release.
+</Accordion>
+
+Verify that the attention APIs import in the environment you use to run SGLang.
+
+```bash Command
+python3 -c "from mindiesd import attention_forward, quant_attention, sparse_attention"
+```
+
+For runtime configuration and examples, see
+[Ascend attention backends](/docs/sglang-diffusion/attention_backends#ascend-quantized-attention-with-mindie-sd).
+
 #### DeepEP-compatible Library
 
 We provide a DeepEP-compatible Library as a drop-in replacement of deepseek-ai's DeepEP library. Check
@@ -489,7 +535,7 @@ alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-siz
 # The container runs with the '--rm' flag, so it will be automatically removed after the command finishes (including Ctrl+C)
 drun --env "HF_TOKEN=<secret>" \
     <image_name> \
-    python3 -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
+    sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
 ```
 
   </Tab>
@@ -516,7 +562,7 @@ alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-siz
 # The container runs with the '--rm' flag, so it will be automatically removed after the command finishes (including Ctrl+C)
 drun --env "HF_TOKEN=<secret>" \
     <image_name> \
-    python3 -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
+    sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
 ```
 
   </Tab>
@@ -603,7 +649,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 ```bash Command
 # Enabling CPU Affinity
 export SGLANG_SET_CPU_AFFINITY=1
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --attention-backend ascend \
   --host 127.0.0.1 \
@@ -618,7 +664,7 @@ python3 -m sglang.launch_server \
 export SGLANG_SET_CPU_AFFINITY=1
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 export ASCEND_USE_FIA=1
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --attention-backend ascend \
   --host 127.0.0.1 \
@@ -654,7 +700,7 @@ export SGLANG_SET_CPU_AFFINITY=1
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend ascend \
@@ -682,7 +728,7 @@ export ASCEND_MF_TRANSFER_PROTOCOL="device_urma"
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend ascend \
@@ -711,7 +757,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend ascend \
@@ -736,7 +782,7 @@ export ASCEND_MF_TRANSFER_PROTOCOL="device_urma"
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend ascend \
@@ -785,7 +831,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
   <Tab title="A3 Series">
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \
@@ -805,7 +851,7 @@ python3 -m sglang.launch_server \
 ```bash Command
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 export ASCEND_USE_FIA=1
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \

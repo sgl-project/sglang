@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import itertools
 import logging
 import time
 from array import array
@@ -151,6 +152,7 @@ from sglang.srt.managers.mm_utils import (
     require_vision_tower,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -230,13 +232,16 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     PACKED_PATCHES_KEY,
     image_token_types,
     materialize_image_gpu,
+    num_image_tokens,
     unpack_patches,
 )
+from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
     get_lora,
+    get_mm,
     get_parallel,
     get_platform,
     should_skip_vision_tower,
@@ -339,11 +344,8 @@ DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
 ]
 
 
-def _is_fused_mhc_post_pre_enabled_xpu() -> bool:
-    if _is_xpu:
-        return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
-
-    return False
+def _use_fused_mhc_post_pre() -> bool:
+    return is_cross_layer_mhc_fusion_enabled() or _is_xpu
 
 
 # FlashInfer's mhc_pre_big_fuse only accepts these split-K counts.
@@ -418,6 +420,8 @@ _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+# Store the verify kv from the strided qkv_a slice. TODO: try gfx950/gfx942.
+_VERIFY_KV_STRIDED = _is_gfx1250_supported
 
 
 if _use_aiter:
@@ -1223,9 +1227,19 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        # The tables (freqs_cis, and the flashmla_mega cos/sin cache built from
+        # the same kwargs) are indexed by token position with no clamp. Decode
+        # runs ahead of the committed length -- speculative verify places draft
+        # tokens at seq_len .. seq_len + num_draft_tokens - 1 -- so a request
+        # that reaches context_len == max_position_embeddings reads rows past a
+        # table of exactly max_position_embeddings rows (illegal memory access
+        # in the fused norm/rope kernel). Size the tables like the req_to_token
+        # row, which already covers the decode-ahead. The frequencies depend on
+        # original_seq_len, not seqlen, so rows below max_position_embeddings
+        # are unchanged.
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=get_req_to_token_row_width(config.max_position_embeddings),
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
@@ -2137,6 +2151,24 @@ class MQALayer(MqaAttentionBase):
             current_stream.wait_stream(stream_sources)
         return q
 
+    def _can_use_npu_multi_stream(
+        self, num_rows: int, forward_batch: ForwardBatch, attn_backend
+    ) -> bool:
+        if self.alt_streams is None or not envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+            return False
+        mode = forward_batch.forward_mode
+        if not self.is_dsv41:
+            return (
+                num_rows <= self._multi_stream_bs_limit
+                and not mode.is_extend_or_draft_extend_or_mixed()
+            )
+        return (
+            self.compress_ratio in (1, 2)
+            and mode.is_target_verify()
+            and not is_cp_active(forward_batch)
+            and not _low_ratio_sources_break(attn_backend, forward_batch)
+        )
+
     def _forward_prepare_multi_stream_npu(
         self,
         x: torch.Tensor,
@@ -2146,16 +2178,17 @@ class MQALayer(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
         x_quant=None,
     ) -> torch.Tensor:
-        # NPU multi-stream: KV on stream_kv, Q on stream_q, overlapped with
-        # indexer/compressor on current. rope is split; the kv-only call passes
-        # kv.unsqueeze(1) as q_rope so the op sees [T,1,1,head_dim] like the
-        # fused path.
+        # V4.1 source layers fork from x before the Q projection. They keep
+        # Q on current and use the auxiliary stream for compression and indexing.
         assert self.alt_streams is not None
+        low_ratio_sources = self.compress_ratio in (1, 2) and (
+            self.compressor is not None or self.indexer is not None
+        )
         current_stream = torch.npu.current_stream()
         stream_kv = self.alt_streams[0]
-        stream_q = self.alt_streams[1]
+        stream_aux = self.alt_streams[1]
         stream_kv.wait_stream(current_stream)
-        stream_q.wait_stream(current_stream)
+        stream_aux.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
         qkv_a: Optional[torch.Tensor] = None
@@ -2195,12 +2228,24 @@ class MQALayer(MqaAttentionBase):
                 forward_batch=forward_batch,
             )
 
-        # Q block on stream_q (needs only q_lora).
-        with torch.npu.stream(stream_q):
-            stream_q.wait_event(q_lora_ready)
+        if low_ratio_sources:
+            with torch.npu.stream(stream_aux):
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    q_lora_ready=q_lora_ready,
+                )
+
+        with nullcontext() if low_ratio_sources else torch.npu.stream(stream_aux):
+            if not low_ratio_sources:
+                stream_aux.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            if self.q_head_norm:
+                q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -2213,17 +2258,18 @@ class MQALayer(MqaAttentionBase):
             )
             if q_out is not None:
                 q_out.copy_(q)
-            q.record_stream(stream_q)
+            if not low_ratio_sources:
+                q.record_stream(stream_aux)
 
-        # Indexer + compressor: serial on current.
-        if self.indexer is not None:
+        # V4's independent indexer and compressor stay on current.
+        if not low_ratio_sources and self.indexer is not None:
             self.indexer(
                 x=x,
                 q_lora=q_lora,
                 forward_batch=forward_batch,
                 attn_backend=attn_backend,
             )
-        if self.compressor is not None:
+        if not low_ratio_sources and self.compressor is not None:
             attn_backend.forward_core_compressor(
                 x,
                 forward_batch,
@@ -2231,9 +2277,8 @@ class MQALayer(MqaAttentionBase):
                 self.compressor,
             )
 
-        # Join stream_kv + stream_q before downstream attention.
         current_stream.wait_stream(stream_kv)
-        current_stream.wait_stream(stream_q)
+        current_stream.wait_stream(stream_aux)
         del qkv_a
         return q
 
@@ -2391,10 +2436,7 @@ class MQALayer(MqaAttentionBase):
         # a verify batch carrying several draft tokens per request is a shape it
         # already handles. Only the cache store differs between decode and
         # verify, and under fp8 that store takes the packed pair instead of bf16.
-        fuse_verify = (
-            envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get()
-            and forward_batch.forward_mode.is_target_verify()
-        )
+        fuse_verify = forward_batch.forward_mode.is_target_verify()
         # fp8 verify stores like decode: the kernel writes each token's ring row
         # (swa_loc) before attention, so no packed pair, kv copy or backend
         # scatter. Keyed off the caller's buffers the same way fuse_prefill is.
@@ -2468,16 +2510,15 @@ class MQALayer(MqaAttentionBase):
                 # store run unchanged; we fuse just the norm+RoPE. swa_loc is not
                 # computed -- it only addresses the kernel store this path drops.
                 #
-                # kv is a strided slice of qkv_a and the ring store requires a
-                # contiguous buffer, so materialise it before the kernel norms
-                # it in place. The unfused path pays the same copy inside
-                # _compute_kv_bf16.
+                # kv stays the strided slice of qkv_a when the ring store takes
+                # the row stride: the kernel norms it in place.
                 #
                 # Under fp8, verify takes the decode arm below instead: the ring
                 # rows are per token (swa_loc is built for verify too) and are
                 # written before attention either way, so the kernel stores them
                 # itself, off the strided kv.
-                kv = kv.contiguous()
+                if not _VERIFY_KV_STRIDED:
+                    kv = kv.contiguous()
                 swa_cache, swa_loc = None, None
                 swa_page_size, bf16_store = 1, True
             elif unified and fuse_prefill:
@@ -2846,13 +2887,7 @@ class MQALayer(MqaAttentionBase):
             and self.compress_ratio not in (1, 2)
         ) or (
             _is_npu
-            and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
-            and self.alt_streams is not None
-            and x.shape[0] <= self._multi_stream_bs_limit
-            and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
-            # V4.1 runs the compressor + indexer as one ordered call, which the
-            # NPU multi-stream split does not model.
-            and not self.is_dsv41
+            and self._can_use_npu_multi_stream(x.shape[0], forward_batch, attn_backend)
         )
 
         low_ratio_multi_stream = (
@@ -2912,16 +2947,6 @@ class MQALayer(MqaAttentionBase):
             and not forward_batch.forward_mode.is_decode_or_idle()
             and not forward_batch.forward_mode.is_target_verify()
         )
-        if unified_fp8_verify and not envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get():
-            # The packed pair is produced by the fused norm+RoPE store; with that
-            # off the unfused arm hands the backend bf16 kv and the ring scatter
-            # dies on a dtype assert that says nothing about MTP.
-            raise NotImplementedError(
-                "fp8 two-pool unified_kv needs the fused verify store for "
-                "speculative decoding: set "
-                "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY=1, or run with "
-                "SGLANG_DSV4_UNIFIED_KV_FP8=0."
-            )
 
         tp_slice, q_padded, q_out, q_rope = slice(None), None, None, None
         k_nope, k_rope = None, None
@@ -3490,9 +3515,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         ) = make_hc_mixing_params(hc_mult, config.hidden_size)
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
-        self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
-        )
+        self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
         # The fused post+pre boundary bakes in the same-sublayer pre-mix.
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
         if self.hc_pre_from_prev_sublayer:
@@ -3629,10 +3652,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         self._hc_ffn_bf16_parts = split_bf16_hc_weight(
                             self.hc_ffn_fn.data
                         )
-                        if (
-                            get_platform().device_sm == 103
-                            and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
-                        ):
+                        if get_platform().device_sm == 103:
                             from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
                                 pack_hc_weight_sm103,
                             )
@@ -4234,10 +4254,7 @@ class DeepseekV4Model(nn.Module):
         )
 
         if not _is_cuda:
-            self.use_fused_mhc_post_pre = (
-                is_cross_layer_mhc_fusion_enabled()
-                or _is_fused_mhc_post_pre_enabled_xpu()
-            )
+            self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
 
         self.dspark_layers_to_capture: Optional[List[int]] = None
 
@@ -4472,7 +4489,7 @@ class DeepseekV4Model(nn.Module):
             late_dp_counts = late_layer_dp_counts(
                 forward_batch,
                 (
-                    tail.token_indices.shape[0]
+                    tail.token_indices.shape[0] + (tail.pad_rows if _is_npu else 0)
                     if tail is not None
                     else hidden_states.shape[0]
                 ),
@@ -4636,6 +4653,10 @@ class DeepseekV4Model(nn.Module):
                 return residual, pre, None
             if late_dp_counts is not None and i == self.late_layer_start:
                 saved_dp = enter_late_layer_dp(forward_batch, late_dp_counts)
+                if _is_npu and forward_batch.global_num_token_non_padded is not None:
+                    forward_batch.set_local_num_token_non_padded(
+                        sharded=forward_batch.attn_tp_sequence_sharded
+                    )
                 if self.moe_a2a_backend.is_none():
                     # Full-prefill IDs are not indexed by this rank's tail rows.
                     input_ids_global = (
@@ -4950,8 +4971,12 @@ class DeepseekV4Model(nn.Module):
             if (
                 local_positions is not None
                 and positions.shape[0] == local_positions.shape[0]
+                and getattr(self.config, "model_type", None) != "deepseek_v41"
             ):
                 forward_batch.positions = positions
+            # V4.1's Engram hashes the full prompt and its compressor restores
+            # global request metadata. Keep the batch positions global; attention
+            # receives the CP-local positions explicitly from the runner.
 
         # Reset Compressor's per-step freqs_cis cache from any previous step.
         for _attr in ("freqs_cis_c4", "freqs_cis_c128"):
@@ -5232,6 +5257,9 @@ class DeepseekV4ForCausalLM(
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+        self.use_data_parallel = (
+            self.vision is not None and get_mm().mm_enable_dp_encoder
+        )
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5348,7 +5376,46 @@ class DeepseekV4ForCausalLM(
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
         require_vision_tower(self.vision, type(self).__name__)
+        # Attention TP ranks see the same items, so all of them enter the all-gather.
+        if (
+            self.use_data_parallel
+            and len(items) > 1
+            and get_parallel().attn_tp_size > 1
+        ):
+            return self._get_image_feature_dp(items)
+        return self._encode_spans(items)
 
+    def _get_image_feature_dp(self, items):
+        parallel = get_parallel()
+        r = self.config.vision_downsample_ratio
+        grids = [(int(item.n_vit_h), int(item.n_vit_w)) for item in items]
+        lengths = [
+            num_image_tokens((h + r - 1) // r, (w + r - 1) // r) for h, w in grids
+        ]
+        order, counts, _ = get_dp_encoder_lb_assignment(
+            sizes=[h * w for h, w in grids], num_gpus=parallel.attn_tp_size
+        )
+        bounds = [0, *itertools.accumulate(counts)]
+        shards = [order[a:b] for a, b in itertools.pairwise(bounds)]
+        capacity = max(sum(lengths[i] for i in shard) for shard in shards)
+        local = self.image_start.new_empty((capacity, self.config.hidden_size))
+        row = 0
+        for span in self._encode_spans(
+            [items[i] for i in shards[parallel.attn_tp_rank]]
+        ):
+            local[row : row + len(span)] = span
+            row += len(span)
+        gathered = parallel.attn_tp_group.all_gather(local, dim=0)
+        # The embedding cache clones what it keeps, so views are enough here.
+        spans = [None] * len(items)
+        for owner, shard in enumerate(shards):
+            row = owner * capacity
+            for i in shard:
+                spans[i] = gathered[row : row + lengths[i]]
+                row += lengths[i]
+        return spans
+
+    def _encode_spans(self, items):
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
         for item in items:
