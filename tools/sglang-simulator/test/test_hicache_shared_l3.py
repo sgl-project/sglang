@@ -9,6 +9,7 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -18,11 +19,13 @@ from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
 from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang.cache_controller import (
+    C_HiCacheController,
     _complete_sidecar_prefetch,
 )
 from sglang_simulator.simulation.sglang.hicache_storage import (
     C_StorageBackendFactory,
     MockHiCacheStorage,
+    _write_tx,
 )
 from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_runtime_hooks,
@@ -227,6 +230,19 @@ def test_legacy_plaintext_key_file_migrates_cleanly(
             assert pool.submit(store.exists, "legacy_k0").result()
             store.close()
             assert pool.submit(store.exists, "legacy_k0").result()
+
+        # BaseException (e.g. asyncio.CancelledError) must roll back BEGIN IMMEDIATE
+        # so the cached thread connection never stays locked in a transaction.
+        conn = store._conn()
+        with pytest.raises(BaseException, match="cancelled"):
+            with _write_tx(conn):
+                conn.execute(
+                    "INSERT INTO hicache_entries (storage_key) VALUES (?)",
+                    ("rolled_back_key",),
+                )
+                raise BaseException("cancelled")
+        assert not conn.in_transaction
+        assert not store.exists("rolled_back_key")
     finally:
         store.close()
 
@@ -409,6 +425,66 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
             backend_name="mooncake",
         )
 
+    with pytest.raises(ValueError, match="without DCP"):
+        MockHiCacheStorage(
+            storage_config=_make_storage_config(
+                tp_rank=0,
+                tp_size=4,
+                is_mla_model=True,
+                dcp_size=2,
+                dcp_rank=0,
+                logical_page_size=16,
+                unified_suffixes=["s0"],
+                unified_chunk_spans=[(0, 64)],
+            ),
+            storage_path=str(tmp_path / "invalid_dcp_unified.db"),
+            backend_name="file",
+        )
+
+    # Verify Mamba sidecar v1/v2 key parity (".mamba") and Mooncake MHA draft
+    # TP-sharding on an MLA target (PoolName enum lookup in Python 3.11+).
+    from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+
+    fake_mha_draft = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
+    mla_r0 = _make_storage_config(tp_rank=0, tp_size=2, is_mla_model=True)
+    mla_r1 = _make_storage_config(tp_rank=1, tp_size=2, is_mla_model=True)
+    mc_r0 = MockHiCacheStorage(
+        mla_r0, storage_path=str(tmp_path / "mla_sidecar.db"), backend_name="mooncake"
+    )
+    mc_r1 = MockHiCacheStorage(
+        mla_r1, storage_path=str(tmp_path / "mla_sidecar.db"), backend_name="mooncake"
+    )
+    file_r0 = MockHiCacheStorage(
+        mla_r0, storage_path=str(tmp_path / "mla_file.db"), backend_name="file"
+    )
+    file_r1 = MockHiCacheStorage(
+        mla_r1, storage_path=str(tmp_path / "mla_file.db"), backend_name="file"
+    )
+    try:
+        for s in (mc_r0, mc_r1, file_r0, file_r1):
+            s.register_mem_host_pool_v2(fake_mha_draft, PoolName.DRAFT)
+
+        # Mamba state is always TP-sharded across both v1 ("k.mamba") and v2 (PoolName.MAMBA).
+        mc_r0.batch_set_v2([PoolTransfer(name=PoolName.MAMBA, keys=["m0"])])
+        assert mc_r0.exists("m0.mamba") and not mc_r1.exists("m0.mamba")
+
+        # Mooncake shards MHA draft sidecars per TP rank, whereas file replicates them on MLA.
+        mc_r0.batch_set_v2([PoolTransfer(name=PoolName.DRAFT, keys=["d0"])])
+        assert mc_r0.batch_get_v2([PoolTransfer(name=PoolName.DRAFT, keys=["d0"])])[
+            PoolName.DRAFT
+        ] == [True]
+        assert mc_r1.batch_get_v2([PoolTransfer(name=PoolName.DRAFT, keys=["d0"])])[
+            PoolName.DRAFT
+        ] == [False]
+
+        file_r0.batch_set_v2([PoolTransfer(name=PoolName.DRAFT, keys=["d0"])])
+        assert file_r1.batch_get_v2([PoolTransfer(name=PoolName.DRAFT, keys=["d0"])])[
+            PoolName.DRAFT
+        ] == [True]
+    finally:
+        for s in (mc_r0, mc_r1, file_r0, file_r1):
+            s.close()
+
 
 def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
     storage_path = str(tmp_path / "scoping.db")
@@ -454,6 +530,244 @@ def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
     finally:
         for s in stores:
             s.close()
+
+    # Mooncake tp_lcm_size head-splitting shares between folded TP=2 (split_factor=2)
+    # and TP=4, while isolating tenants with distinct extra_backend_tag.
+    lcm_path = str(tmp_path / "mooncake_lcm.db")
+    tp2_lcm_lanes = tuple(
+        HiCacheStorageConfig(
+            tp_rank=r,
+            tp_size=2,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=False,
+            model_name="qwen3-8b-bf16",
+            tp_lcm_size=4,
+            should_split_heads=True,
+            extra_config={"extra_backend_tag": "tenant_a"},
+        )
+        for r in range(2)
+    )
+    tp2_lcm_folded = tp2_lcm_lanes[0]
+    tp2_lcm_folded._sim_folded_configs = tp2_lcm_lanes
+    tp4_lanes = tuple(
+        HiCacheStorageConfig(
+            tp_rank=r,
+            tp_size=4,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=False,
+            model_name="qwen3-8b-bf16",
+            extra_config={"extra_backend_tag": "tenant_a"},
+        )
+        for r in range(4)
+    )
+    tp4_folded = tp4_lanes[0]
+    tp4_folded._sim_folded_configs = tp4_lanes
+    other_tenant = HiCacheStorageConfig(
+        tp_rank=0,
+        tp_size=4,
+        pp_rank=0,
+        pp_size=1,
+        attn_cp_rank=0,
+        attn_cp_size=1,
+        is_mla_model=False,
+        enable_storage_metrics=False,
+        is_page_first_layout=False,
+        model_name="qwen3-8b-bf16",
+        extra_config={"extra_backend_tag": "tenant_b"},
+    )
+    mc_tp2 = MockHiCacheStorage(
+        tp2_lcm_folded, storage_path=lcm_path, backend_name="mooncake"
+    )
+    mc_tp4 = MockHiCacheStorage(
+        tp4_folded, storage_path=lcm_path, backend_name="mooncake"
+    )
+    mc_other = MockHiCacheStorage(
+        other_tenant, storage_path=lcm_path, backend_name="mooncake"
+    )
+    try:
+        assert mc_tp2.set("lcm_page")
+        assert mc_tp4.exists("lcm_page")
+        assert not mc_other.exists("lcm_page")
+    finally:
+        mc_tp2.close()
+        mc_tp4.close()
+        mc_other.close()
+
+
+def test_controller_folded_cp_handoff_queue_chunked_alignment_and_reset(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from sglang.srt.runtime_context import get_parallel
+
+    released = []
+
+    class _StubController:
+        page_size = 16
+
+        def __init__(self):
+            self.enable_storage = True
+            self.prefetch_threshold = 32
+            self.prefetch_queue = Queue()
+            self.prefetch_hit_queue = Queue()
+            self.prefetch_hits_sync_groups = []
+            self.mem_pool_host = SimpleNamespace(size_per_token=100)
+
+        def reset(self):
+            self.prefetch_queue.queue.clear()
+            self.prefetch_hit_queue.queue.clear()
+
+        def terminate_prefetch(self, op):
+            op._terminated_flag = True
+            return op.completed_tokens, op.hash_value
+
+        def _storage_hit_query(self, op):
+            return ["h0", "h1", "h2", "h3"], op._hit_tokens
+
+        def append_host_mem_release(self, host_indices=None, extra_pools=None):
+            released.append((host_indices, extra_pools))
+
+        def get_attn_cp_rank_and_size(self):
+            return 0, 1
+
+        def _generate_storage_config(
+            self, model_name=None, storage_backend_extra_config=None, **kwargs
+        ):
+            cp_rank, cp_size = self.get_attn_cp_rank_and_size()
+            p = get_parallel()
+            return SimpleNamespace(
+                tp_rank=p.tp_rank,
+                tp_size=p.tp_size,
+                attn_cp_rank=cp_rank,
+                attn_cp_size=cp_size,
+                _sim_folded_configs=None,
+            )
+
+    C_HiCacheController.hook(_StubController)
+    ctrl = _StubController()
+
+    # 1. Standalone fallback when ConfigManager.get_scheduler_config() is None,
+    # followed by folded CP=2 x TP=4 lane enumeration returning real CP ranks/sizes.
+    monkeypatch.setattr(
+        ConfigManager, "get_scheduler_config", classmethod(lambda cls: None)
+    )
+    assert ctrl.get_attn_cp_rank_and_size() == (0, 1)
+    assert ctrl._generate_storage_config().attn_cp_size == 1
+
+    topology = SimpleNamespace(
+        tp_size=4,
+        ep_size=1,
+        attn_dp_size=1,
+        attn_cp_size=2,
+        dcp_size=1,
+        enable_cp_tp_group_sharing=False,
+        ep_join_rank_offset=0,
+    )
+    monkeypatch.setattr(
+        ConfigManager,
+        "get_scheduler_config",
+        classmethod(
+            lambda cls: SimpleNamespace(
+                server_info=SimpleNamespace(_simulator_parallel=topology)
+            )
+        ),
+    )
+    groups = {
+        f"{name}_group": SimpleNamespace(world_size=1, ranks=[0])
+        for name in ("tp", "attn_tp", "attn_cp", "moe_ep", "moe_tp")
+    }
+    with get_parallel().override(
+        pp_size=1,
+        pp_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        attn_dp_size=1,
+        attn_dp_rank=0,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        **groups,
+    ):
+        folded_cfg = ctrl._generate_storage_config()
+    assert [
+        (c.tp_rank, c.attn_cp_rank, c.attn_cp_size)
+        for c in folded_cfg._sim_folded_configs
+    ] == [(0, 0, 2), (1, 0, 2), (2, 1, 2), (3, 1, 2)]
+
+    # 2. Below-threshold hits on UnifiedRadixCache still flow into prefetch_hit_queue.
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    monkeypatch.setattr(C_HiCacheController, "DISK_READ_BANDWIDTH_BYTES", 2560.0)
+    from sglang_simulator.simulation.manager import StateManager
+
+    monkeypatch.setattr(StateManager, "get_current_inference_dur", lambda: 1.0)
+    miss_op = SimpleNamespace(
+        request_id="r_miss",
+        _terminated_flag=False,
+        _hit_tokens=16,
+        hash_value=[],
+        storage_hit_count=0,
+    )
+    ctrl.prefetch_queue.put(miss_op)
+    ctrl.handle_prefetch_operation()
+    queued = ctrl.prefetch_hit_queue.get_nowait()
+    assert queued is miss_op and queued.storage_hit_count == 16
+
+    # 3. Mid-chunk progress keeps completed_tokens page-aligned across ticks,
+    # completes accurately on the second tick, releases untransferred KV + sidecars
+    # on early termination, and reset() clears simulator buffers.
+    def _make_op(rid, num_tokens, *, pools=None):
+        op = SimpleNamespace(
+            request_id=rid,
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(num_tokens),
+            hash_value=[f"h{i}" for i in range(num_tokens // 16)],
+            pool_transfers=pools,
+            pool_transfers_done=pools is None,
+        )
+        op.mark_terminate = lambda: setattr(op, "_terminated_flag", True)
+        return op
+
+    two_tick_op = _make_op("r_2tick", 48)
+    ctrl.prefetch_buffer.put(two_tick_op)
+    ctrl.handle_prefetch_operation()
+    # Tick 1: 2560 B/s * 1.0 s / 100 B/tok = 25.6 tokens -> page-aligned to 16.
+    assert two_tick_op.completed_tokens == 16 and not two_tick_op._terminated_flag
+    ctrl.handle_prefetch_operation()
+    assert two_tick_op.completed_tokens == 48 and two_tick_op._terminated_flag
+    assert ctrl.chunked_prefetch_operation is None
+
+    released.clear()
+    sidecar = [PoolTransfer(name=PoolName.SWA, host_indices=torch.arange(16))]
+    chunk_op = _make_op("r_chunk", 64, pools=sidecar)
+    ctrl.prefetch_buffer.put(chunk_op)
+    ctrl.handle_prefetch_operation()
+    assert chunk_op.completed_tokens == 16
+    assert ctrl.chunked_prefetch_operation is not None
+
+    chunk_op.mark_terminate()
+    ctrl.handle_prefetch_operation()
+    assert ctrl.chunked_prefetch_operation is None
+    assert len(released) == 1
+    assert released[0][0].tolist() == list(range(16, 64))
+    assert released[0][1] is sidecar
+
+    ctrl.sim_prefetch_buffer.put(chunk_op)
+    ctrl.sim_last_prefetch_wall_ts = 123.0
+    ctrl.reset()
+    assert ctrl.sim_prefetch_buffer.empty()
+    assert ctrl.chunked_prefetch_operation is None
+    assert ctrl.sim_last_prefetch_wall_ts is None
 
 
 def test_unified_key_scheme_shares_across_heterogeneous_folded_tp(tmp_path: Path):

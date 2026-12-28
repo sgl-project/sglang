@@ -67,6 +67,20 @@ def _complete_sidecar_prefetch(controller, operation) -> None:
     operation.pool_transfers_done = True
 
 
+def _release_untransferred_prefetch(controller, operation, start_token: int) -> None:
+    extra_pools = (
+        getattr(operation, "pool_transfers", None)
+        if not getattr(operation, "pool_transfers_done", True)
+        else None
+    )
+    if extra_pools:
+        controller.append_host_mem_release(
+            operation.host_indices[start_token:], extra_pools
+        )
+    else:
+        controller.append_host_mem_release(operation.host_indices[start_token:])
+
+
 class C_HiCacheController(BaseHook):
     HOOK_CLASS_NAME = "HiCacheController"
     HOOK_MODULE_NAME = "sglang.srt.managers.cache_controller"
@@ -92,10 +106,14 @@ class C_HiCacheController(BaseHook):
         original_terminate_prefetch = target.terminate_prefetch
         original_storage_hit_query = target._storage_hit_query
         original_init = target.__init__
+        original_reset = getattr(target, "reset", None)
         original_append_host_mem_release = target.append_host_mem_release
         original_start_loading = getattr(target, "start_loading", None)
         original_generate_storage_config = getattr(
             target, "_generate_storage_config", None
+        )
+        original_get_attn_cp_rank_and_size = getattr(
+            target, "get_attn_cp_rank_and_size", None
         )
 
         def wrapped_init(self, *args, **kwargs):
@@ -103,6 +121,13 @@ class C_HiCacheController(BaseHook):
             self.sim_last_prefetch_wall_ts = None
             result = original_init(self, *args, **kwargs)
             _ensure_handoff_prefetch_buffer(self)
+            return result
+
+        def wrapped_reset(self, *args, **kwargs):
+            result = original_reset(self, *args, **kwargs)
+            self.sim_prefetch_buffer = Queue()
+            self.chunked_prefetch_operation = None
+            self.sim_last_prefetch_wall_ts = None
             return result
 
         def wrapped_append_host_mem_release(self, host_indices, *args, **kwargs):
@@ -176,6 +201,24 @@ class C_HiCacheController(BaseHook):
                     if operation is None:
                         break
 
+                    if getattr(self, "prefetch_hit_queue", None) is not None:
+                        if operation._terminated_flag:
+                            hash_value, storage_hit_count = [], 0
+                        else:
+                            hash_value, storage_hit_count = self._storage_hit_query(
+                                operation
+                            )
+                        if getattr(self, "prefetch_hits_sync_groups", None):
+                            storage_hit_count = self._sync_prefetch_hit_query(
+                                operation, storage_hit_count
+                            )
+                        operation.hash_value = hash_value[
+                            : (storage_hit_count // self.page_size)
+                        ]
+                        operation.storage_hit_count = storage_hit_count
+                        self.prefetch_hit_queue.put(operation)
+                        continue
+
                     # Ignore terminated operation
                     if operation._terminated_flag:
                         if hasattr(self, "prefetch_revoke_queue"):
@@ -200,12 +243,6 @@ class C_HiCacheController(BaseHook):
                         operation.hash_value = hash_value[
                             : (storage_hit_count // self.page_size)
                         ]
-                        if hasattr(self, "prefetch_hit_queue"):
-                            # Allocate only the storage-hit range on the scheduler.
-                            operation.storage_hit_count = storage_hit_count
-                            self.prefetch_hit_queue.put(operation)
-                            continue
-
                         storage_hit_count = (
                             storage_hit_count // self.page_size * self.page_size
                         )
@@ -226,34 +263,42 @@ class C_HiCacheController(BaseHook):
                 operation = chunked_prefetch_operation["operation"]
                 if operation._terminated_flag:
                     self.chunked_prefetch_operation = None
-                    self.append_host_mem_release(
-                        operation.host_indices[int(operation.completed_tokens) :]
+                    _release_untransferred_prefetch(
+                        self,
+                        operation,
+                        int(operation.completed_tokens)
+                        // self.page_size
+                        * self.page_size,
                     )
                 else:
                     storage_hit_count = chunked_prefetch_operation["storage_hit_count"]
-                    completed_tokens, prefetch_dur = (
+                    progress_tokens = chunked_prefetch_operation["progress_tokens"]
+                    delta_tokens, prefetch_dur = (
                         C_HiCacheController.calc_prefetch_pages(
-                            (storage_hit_count - operation.completed_tokens),
+                            (storage_hit_count - progress_tokens),
                             self.mem_pool_host.size_per_token,
                             remain_dur,
                             disk_read_bw,
                         )
                     )
-                    if (
-                        completed_tokens
-                        < storage_hit_count - operation.completed_tokens
-                    ):
-                        operation.completed_tokens += completed_tokens
+                    if progress_tokens + delta_tokens < storage_hit_count:
+                        progress_tokens += delta_tokens
+                        chunked_prefetch_operation["progress_tokens"] = progress_tokens
+                        operation.completed_tokens = (
+                            int(progress_tokens) // self.page_size * self.page_size
+                        )
                         remain_dur = 0
                     else:
-                        operation.completed_tokens = int(storage_hit_count)
+                        operation.completed_tokens = int(
+                            storage_hit_count // self.page_size * self.page_size
+                        )
                         _complete_sidecar_prefetch(self, operation)
                         operation.mark_terminate()
                         remain_dur -= prefetch_dur
                         self.chunked_prefetch_operation = None
                         # Release host memory after current operation is finished
                         self.append_host_mem_release(
-                            operation.host_indices[storage_hit_count:]
+                            operation.host_indices[operation.completed_tokens :]
                         )
 
             # Feed operations whose host pages were allocated by the scheduler
@@ -276,8 +321,12 @@ class C_HiCacheController(BaseHook):
 
                     # Ignore terminated operation
                     if operation._terminated_flag:
-                        self.append_host_mem_release(
-                            operation.host_indices[int(operation.completed_tokens) :]
+                        _release_untransferred_prefetch(
+                            self,
+                            operation,
+                            int(operation.completed_tokens)
+                            // self.page_size
+                            * self.page_size,
                         )
                         continue
 
@@ -292,10 +341,13 @@ class C_HiCacheController(BaseHook):
                     )
                     if completed_tokens < storage_hit_count:
                         # Continue to prefetch data next time.
-                        operation.completed_tokens = completed_tokens
+                        operation.completed_tokens = (
+                            int(completed_tokens) // self.page_size * self.page_size
+                        )
                         self.chunked_prefetch_operation = {
                             "operation": operation,
                             "storage_hit_count": storage_hit_count,
+                            "progress_tokens": completed_tokens,
                         }
                         remain_dur = 0
                     else:
@@ -341,13 +393,28 @@ class C_HiCacheController(BaseHook):
 
         wrapped_storage_hit_query = _wrap_storage_hit_query(original_storage_hit_query)
 
+        def wrapped_get_attn_cp_rank_and_size(self) -> tuple[int, int]:
+            sched_cfg = ConfigManager.get_scheduler_config()
+            server_args = None if sched_cfg is None else sched_cfg.server_info
+            if getattr(server_args, "_simulator_parallel", None) is not None:
+                from sglang.srt.runtime_context import get_parallel
+
+                parallel = get_parallel()
+                return int(parallel.attn_cp_rank), int(parallel.attn_cp_size)
+            return original_get_attn_cp_rank_and_size(self)
+
         def wrapped_generate_storage_config(
             self,
             model_name=None,
             storage_backend_extra_config=None,
             **kwargs,
         ):
-            server_args = ConfigManager.get_scheduler_config().server_info
+            sched_cfg = ConfigManager.get_scheduler_config()
+            server_args = None if sched_cfg is None else sched_cfg.server_info
+            if server_args is None:
+                return original_generate_storage_config(
+                    self, model_name, storage_backend_extra_config, **kwargs
+                )
             lane_configs = []
             for layout_ctx in iter_folded_parallel_layouts(server_args):
                 extra_copy = (
@@ -369,6 +436,8 @@ class C_HiCacheController(BaseHook):
         target.sim_last_prefetch_wall_ts = None
         target.chunked_prefetch_operation = None
         target.__init__ = wrapped_init
+        if original_reset is not None:
+            target.reset = wrapped_reset
         for method_name in _STORAGE_WORKER_METHODS:
             setattr(target, method_name, _park_storage_worker)
         target.handle_backup_operation = handle_backup_operation
@@ -380,6 +449,8 @@ class C_HiCacheController(BaseHook):
         target.storage_hit_query = wrapped_storage_hit_query
         if hasattr(target, "_storage_hit_query"):
             target._storage_hit_query = wrapped_storage_hit_query
+        if original_get_attn_cp_rank_and_size is not None:
+            target.get_attn_cp_rank_and_size = wrapped_get_attn_cp_rank_and_size
         if original_generate_storage_config is not None:
             target._generate_storage_config = wrapped_generate_storage_config
         if original_start_loading is not None:

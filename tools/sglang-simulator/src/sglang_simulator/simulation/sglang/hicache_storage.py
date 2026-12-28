@@ -7,6 +7,7 @@ import stat
 import tempfile
 import threading
 from contextlib import contextmanager
+from enum import Enum
 from typing import Any, Iterable, Iterator, List, Optional, Sequence
 
 import torch
@@ -35,7 +36,10 @@ HiCacheStorageConfig._sim_folded_configs = None
 
 
 def _pool_storage_key(key: str, pool_name: Optional[str] = None) -> str:
-    return key if pool_name in _DEFAULT_KV_POOLS else f"{key}.{pool_name}"
+    if pool_name in _DEFAULT_KV_POOLS:
+        return key
+    tag = pool_name.value if isinstance(pool_name, Enum) else pool_name
+    return f"{key}.{tag}"
 
 
 def _iter_chunks(items: Sequence[str]) -> Iterator[Sequence[str]]:
@@ -49,8 +53,9 @@ def _write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
         conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
 
 
@@ -59,16 +64,23 @@ def _resolve_lane_keys(
     key: str,
     pool_name: Optional[str],
     force_tp: bool,
+    *,
+    backend_name: Optional[str] = None,
 ) -> tuple[str, ...]:
+    extra_tag = (cfg.extra_config or {}).get("extra_backend_tag")
+    prefix = f"{extra_tag}_" if extra_tag is not None else ""
     if cfg.unified_pool_plans is not None:
         target = PoolName.KV if pool_name in _DEFAULT_KV_POOLS else pool_name
-        return tuple(f"{key}_{s}" for s in cfg.unified_pool_plans[target].suffixes)
+        plan = cfg.unified_pool_plans.get(target)
+        if plan is None:
+            raise ValueError(f"Missing unified storage plan for pool {target}.")
+        return tuple(f"{prefix}{key}_{s}" for s in plan.suffixes)
     if cfg.unified_suffixes is not None:
         if pool_name not in _DEFAULT_KV_POOLS:
             raise NotImplementedError(
                 "Unified storage key scheme does not support sidecar pools."
             )
-        return tuple(f"{key}_{s}" for s in cfg.unified_suffixes)
+        return tuple(f"{prefix}{key}_{s}" for s in cfg.unified_suffixes)
 
     model = "-".join(cfg.model_name.split("/")) if cfg.model_name else ""
     shard = (f"_{cfg.pp_size}_{cfg.pp_rank}" if cfg.pp_size > 1 else "") + (
@@ -80,14 +92,24 @@ def _resolve_lane_keys(
         else ""
     )
     base = _pool_storage_key(key, pool_name)
-    use_tp = (
-        force_tp
-        or not cfg.is_rank_replicated
-        or pool_name == PoolName.MAMBA
-        or base.endswith(f".{PoolName.MAMBA.value}")
-    )
+    is_mamba = base.endswith(f".{PoolName.MAMBA.value}")
+    use_tp = force_tp or not cfg.is_rank_replicated or is_mamba
+    if (
+        use_tp
+        and backend_name == "mooncake"
+        and cfg.should_split_heads
+        and cfg.tp_lcm_size
+        and pool_name in _DEFAULT_KV_POOLS
+        and not is_mamba
+    ):
+        split_factor = cfg.tp_lcm_size // cfg.tp_size
+        base_rank = cfg.tp_rank * split_factor
+        return tuple(
+            f"{prefix}{base}_{model}_{base_rank + i}_{cfg.tp_lcm_size}{shard}{dcp}"
+            for i in range(split_factor)
+        )
     tp_part = f"_{cfg.tp_rank}_{cfg.tp_size}" if use_tp else ""
-    return (f"{base}_{model}{tp_part}{shard}{dcp}",)
+    return (f"{prefix}{base}_{model}{tp_part}{shard}{dcp}",)
 
 
 class C_StorageBackendFactory(BaseHook):
@@ -146,15 +168,6 @@ class MockHiCacheStorage(HiCacheStorage):
         storage_path: Optional[str] = None,
         backend_name: Optional[str] = None,
     ):
-        if (
-            backend_name == "mooncake"
-            and storage_config is not None
-            and storage_config.unified_pool_plans is not None
-        ):
-            raise NotImplementedError(
-                "Unified storage for DSA and DeepSeek V4/V4.1 native pools "
-                "requires the file backend."
-            )
         self.storage_config = storage_config
         self.backend_name = backend_name
         self.mem_pool_host = mem_pool_host
@@ -164,6 +177,19 @@ class MockHiCacheStorage(HiCacheStorage):
             if storage_config is None
             else (storage_config._sim_folded_configs or (storage_config,))
         )
+        if any(
+            cfg.dcp_size != 1
+            and (cfg.unified_suffixes is not None or cfg.unified_pool_plans is not None)
+            for cfg in self._configs
+        ):
+            raise ValueError("Unified storage requires full pages without DCP.")
+        if backend_name == "mooncake" and any(
+            cfg.unified_pool_plans is not None for cfg in self._configs
+        ):
+            raise NotImplementedError(
+                "Unified storage for DSA and DeepSeek V4/V4.1 native pools "
+                "requires the file backend."
+            )
 
         self.storage_file_path = os.path.abspath(
             storage_path or Envs.hicache_storage_keys_path()
@@ -197,10 +223,10 @@ class MockHiCacheStorage(HiCacheStorage):
             PoolName.DRAFT_SWA,
         ):
             return False
-        pool = self.registered_pools.get(str(pool_name))
+        pool = self.registered_pools.get(pool_name)
         if pool is None:
             return False
-        from sglang.srt.mem_cache.memory_pool_host import MHATokenToKVPoolHost
+        from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 
         return isinstance(pool, MHATokenToKVPoolHost)
 
@@ -214,7 +240,9 @@ class MockHiCacheStorage(HiCacheStorage):
             dict.fromkeys(
                 stem
                 for cfg in self._configs
-                for stem in _resolve_lane_keys(cfg, key, pool_name, force_tp)
+                for stem in _resolve_lane_keys(
+                    cfg, key, pool_name, force_tp, backend_name=self.backend_name
+                )
             )
         )
 
