@@ -186,13 +186,16 @@ def main() -> None:
                 _time_graph_us(op, inp, args.graph_calls, replays=20),
             )
         errors = _max_abs_error_vs_fp32(comm, full, rows, rank)
-        # Timings are this rank's CUDA events and errors its own shard; the
-        # printed row reports the slowest rank, so reduce the scalars with
-        # MAX before constructing it (the threshold checks above are
-        # per-rank).
+        # Each printed timing or error column is the MAX over ranks of that
+        # scalar alone, so a row can mix ranks; the ratio column is the MAX
+        # of each rank's own grouped / single graph ratio, so it is a ratio
+        # one rank actually measured.
+        grouped_graph = timings["reduce_scatter_grouped"][1]
+        single_graph = timings["reduce_scatter_single"][1]
         scalars = torch.tensor(
             [value for name in OPS for value in timings[name]]
-            + list(errors.values()),
+            + list(errors.values())
+            + [grouped_graph / single_graph],
             dtype=torch.float64,
         )
         dist.all_reduce(scalars, op=dist.ReduceOp.MAX)
@@ -202,18 +205,16 @@ def main() -> None:
         }
         error_names = ("reduce_scatter_grouped", "reduce_scatter_single")
         errors = {
-            name: float(scalars[2 * len(OPS) + i])
-            for i, name in enumerate(error_names)
+            name: float(scalars[2 * len(OPS) + i]) for i, name in enumerate(error_names)
         }
+        ratio = float(scalars[-1])
         payload_kib = world * rows * args.hidden * 2 / 1024
-        grouped_graph = timings["reduce_scatter_grouped"][1]
-        single_graph = timings["reduce_scatter_single"][1]
         results.append(
             [
                 str(rows),
                 f"{payload_kib:.0f}",
                 *(f"{timings[n][0]:.1f} / {timings[n][1]:.1f}" for n in OPS),
-                f"{grouped_graph / single_graph:.2f}x",
+                f"{ratio:.2f}x",
                 f"{errors['reduce_scatter_grouped']:.3g} / "
                 f"{errors['reduce_scatter_single']:.3g}",
             ]
@@ -223,10 +224,10 @@ def main() -> None:
         header = [
             "rows/rank",
             "buffer KiB",
-            "AllGather us (eager / graph)",
-            "RS grouped ncclReduce us",
-            "RS single ncclReduceScatter us",
-            "grouped / single (graph)",
+            "AllGather us (eager / graph, max across ranks)",
+            "RS grouped ncclReduce us (max across ranks)",
+            "RS single ncclReduceScatter us (max across ranks)",
+            "grouped / single (graph, max of per-rank ratios)",
             "max abs err vs fp32 (grouped / single)",
         ]
         print(f"world={world} hidden={args.hidden} dtype=bf16")
