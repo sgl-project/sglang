@@ -3,7 +3,7 @@
 Consecutive queries share most of their top-k blocks, so one single-warp program walks the
 union of both queries' blocks and loads each K/V tile once for both; each query's 16 heads
 are their own 16-row MFMA tile, which skips the blocks that query did not select. K/V come
-from the bf16 SHUFFLE scratch that ``gluon_prefill`` gathers (64-token pages, x = 8; an fp8
+from the bf16 or fp16 SHUFFLE scratch that ``gluon_prefill`` gathers (64-token pages, x = 8; an fp8
 pool is widened and an NVFP4 pool dequantized there, both exactly):
 
 - K page [D // 8, 64, 8]: elem(d, t) at (d // 8) * 512 + t * 8 + d % 8
@@ -130,7 +130,7 @@ def _query_step(
     alpha = gl.exp2(m_i - m_new)
     l_i = l_i * alpha + gl.sum(p, axis=1)
     acc = acc * alpha[:, None]
-    acc = mfma(gl.convert_layout(p.to(gl.bfloat16), dot_a), v, acc)
+    acc = mfma(gl.convert_layout(p.to(v.dtype), dot_a), v, acc)
     return m_new, l_i, acc
 
 
@@ -173,8 +173,8 @@ def _store_query_out(
 @gluon.jit
 def _sparse_prefill_pair_kernel(
     q_ptr,  # [total_q, H, D] bf16
-    k_scr_ptr,  # bf16 SHUFFLE K pages
-    v_scr_ptr,  # bf16 SHUFFLE V pages
+    k_scr_ptr,  # bf16 or fp16 SHUFFLE K pages
+    v_scr_ptr,  # bf16 or fp16 SHUFFLE V pages
     topk_ptr,  # [total_q, topk] int32 block ids, -1 = empty
     o_ptr,  # [total_q, H, D] bf16; only its dtype is read with OUT_QUANT
     q8_ptr,  # [total_q, H * D] fp8, with OUT_QUANT
@@ -256,6 +256,9 @@ def _sparse_prefill_pair_kernel(
     q_off = (qh * stride_q_h)[:, None] + qd[None, :]
     q_a = buffer_load(ptr=q_ptr, offsets=q_off + q0 * stride_q_n)
     q_b = buffer_load(ptr=q_ptr, offsets=q_off + q1 * stride_q_n)
+    if k_scr_ptr.dtype.element_ty == gl.float16:
+        q_a = q_a.to(gl.float16)
+        q_b = q_b.to(gl.float16)
     kd = gl.arange(0, D, layout=gl.SliceLayout(1, dot_b))
     kt = gl.arange(0, SUB, layout=gl.SliceLayout(0, dot_b))
     k_off = (kd // X)[:, None] * (PAGE * X) + kt[None, :] * X + (kd % X)[:, None]
@@ -367,8 +370,8 @@ def can_use_pair_prefill(q: torch.Tensor, fp8_pool: bool) -> bool:
 
 def pair_sparse_prefill(
     q: torch.Tensor,  # [total_q, 16, 128] bf16
-    k_scratch: torch.Tensor,  # bf16 SHUFFLE K pages from gluon_prefill
-    v_scratch: torch.Tensor,  # bf16 SHUFFLE V pages
+    k_scratch: torch.Tensor,  # bf16 or fp16 SHUFFLE K pages from gluon_prefill
+    v_scratch: torch.Tensor,  # bf16 or fp16 SHUFFLE V pages
     topk_idx: torch.Tensor,  # [1, total_q, topk] int32
     req_id: torch.Tensor,  # [total_q] int32
     abs_pos: torch.Tensor,  # [total_q] int32

@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+"""TP4 MXFP8 projections and fused residual updates for the MiniMax draft."""
+
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+
+import torch
+
+from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
+from sglang.srt.environ import envs
+from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.models.minimax_common.amd import m31_projection
+from sglang.srt.runtime_context import get_forward, get_parallel
+
+logger = logging.getLogger(__name__)
+QKV = (2304, 6144)
+KV = (1280, 6144)
+
+
+def _stacked_kv(projections):
+    # Copy the K and V rows before the loader shuffles each QKV matrix.
+    for proj in projections:
+        m31_projection._check(proj, QKV)
+
+    def rows(name):
+        return torch.cat([getattr(proj, name).detach()[2048:] for proj in projections])
+
+    proj = SimpleNamespace(
+        weight=rows("weight"),
+        weight_scale_inv=rows("weight_scale_inv"),
+        orig_dtype=torch.bfloat16,
+        bias=None,
+    )
+    method = m31_projection.MXFP8Projection(KV)
+    method.process_weights_after_loading(proj)
+    return {"method": method, "projection": proj, "widths": [256] * 5}
+
+
+def prepare(model):
+    """Install draft projections before the loader processes checkpoint weights."""
+    if len(model.layers) != 5 or any(
+        layer.self_attn.q_size != 2048
+        or layer.self_attn.kv_size != 128
+        or layer.self_attn.head_dim != 128
+        or layer.decoder_layer.is_layer_sparse
+        or not layer.decoder_layer.mlp.fuse_swiglu_oai_mxfp8
+        for layer in model.layers
+    ):
+        return
+    projections = [layer.self_attn.qkv_proj for layer in model.layers]
+    if not all(
+        getattr(p.quant_method, "use_mxfp8", False)
+        or isinstance(p.quant_method, m31_projection.MXFP8Projection)
+        for p in projections
+    ):
+        return
+    if envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
+        model._mxfp8_ctx_kv_cache = _stacked_kv(projections)
+    for layer in model.layers:
+        attn = layer.self_attn
+        mlp = layer.decoder_layer.mlp
+        m31_projection._install(attn.qkv_proj, QKV)
+        m31_projection._install(attn.o_proj, m31_projection.O)
+        m31_projection.install_dense(mlp)
+        attn.qkv_proj._m31_accepts_prequant = True
+        mlp.gate_up_proj._m31_accepts_prequant = True
+        mlp.down_proj._m31_accepts_prequant = True
+    model._m31_draft_ready = True
+
+
+def _can_fuse(model, device):
+    layers = [layer.decoder_layer for layer in model.layers]
+    norms = [model.norm]
+    for layer in layers:
+        norms.extend((layer.input_layernorm, layer.post_attention_layernorm))
+    return all(
+        isinstance(norm, GemmaRMSNorm)
+        and norm.weight.shape == (6144,)
+        and norm.weight.dtype == torch.bfloat16
+        and norm.weight.device == device
+        and norm.weight.is_contiguous()
+        for norm in norms
+    ) and all(
+        not layer.self_attn.o_proj.reduce_results
+        and not layer.mlp.down_proj.reduce_results
+        for layer in layers
+    )
+
+
+def install_fused_runtime(model):
+    from sglang.srt.models import m31_context_live
+    from sglang.srt.models.minimax_common.amd import m31_post_norm
+
+    if not getattr(model, "_m31_draft_ready", False):
+        return
+    if hasattr(model, "_m31_draft_runtime"):
+        return
+    m31_context_live.prepare_op(model)
+    parallel = get_parallel()
+    tp = parallel.tp_group
+    device = model.norm.weight.device
+    if not m31_post_norm._supported(parallel):
+        logger.info("MiniMax draft using separate residual updates for this TP layout")
+        return
+    first = model.layers[0].decoder_layer
+    norm = first.input_layernorm
+    runtime = mono.optional(
+        "draft_block",
+        tp.cpu_group,
+        norm.weight,
+        norm.variance_epsilon,
+        first.mlp.gate_up_proj.quant_method.linear,
+        eligible=_can_fuse(model, device),
+    )
+    if runtime is None:
+        return
+    tp.on_destroy(runtime.close)
+    runtime.warm_up()
+    model._m31_draft_runtime = runtime
+    model._m31_post_norm_capture = runtime.capture
+    logger.info("Enabled MiniMax TP4 draft projection and fused residual updates")
+
+
+def warmup_vocab_gather_norm(model):
+    # The target owns this peer gather. The draft borrows it with its own norm.
+    vg = getattr(model.embed_tokens, "_m31_vocab_gather", None)
+    if vg is not None and hasattr(model, "_m31_draft_runtime"):
+        weight = model.layers[0].decoder_layer.input_layernorm.weight
+        vg.warm_up_norm(weight)
+
+
+def forward_fused(model, input_ids, positions, forward_batch, input_embeds):
+    runtime = getattr(model, "_m31_draft_runtime", None)
+    if runtime is None or torch.compiler.is_compiling() or is_in_breakable_cuda_graph():
+        return None
+    # The fused path starts with a collective embedding gather. For embeddings
+    # supplied by the caller, take the ordinary model path before any writes.
+    vg = getattr(model.embed_tokens, "_m31_vocab_gather", None)
+    if input_embeds is not None or vg is None or get_forward().sp_active:
+        return None
+    rows = input_ids.numel()
+    if not 1 <= rows <= 2048:
+        return None
+    qkv = model.layers[0].self_attn.qkv_proj.quant_method.linear
+    norm = model.layers[0].decoder_layer.input_layernorm
+    q, scales, residual = vg.normalized(
+        input_ids.reshape(-1).contiguous(), norm.weight, norm.variance_epsilon, qkv
+    )
+
+    for i, wrapper in enumerate(model.layers):
+        layer = wrapper.decoder_layer
+        partial = layer.self_attn(
+            positions=positions,
+            hidden_states=(q, scales, rows),
+            forward_batch=forward_batch,
+        )
+        norm = layer.post_attention_layernorm
+        mlp = layer.mlp
+        gate = mlp.gate_up_proj.quant_method.linear
+        q, scales, residual = runtime(
+            partial, residual, norm.weight, norm.variance_epsilon, gate
+        )
+        partial = runtime.down_partial(
+            gate,
+            mlp.down_proj.quant_method.linear,
+            q,
+            scales,
+            rows,
+            mlp.swiglu_alpha,
+            mlp.swiglu_limit,
+        )
+        if i + 1 == len(model.layers):
+            hidden, _ = runtime(
+                partial, residual, model.norm.weight, model.norm.variance_epsilon
+            )
+            return hidden
+        norm = model.layers[i + 1].decoder_layer.input_layernorm
+        q, scales, residual = runtime(
+            partial, residual, norm.weight, norm.variance_epsilon, qkv
+        )

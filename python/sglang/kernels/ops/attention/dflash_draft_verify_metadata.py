@@ -1,5 +1,8 @@
 """One-launch TARGET_VERIFY metadata fill for the DFlash draft (Triton backend).
 
+Pass kv_indices=None for a window-only draft. The query, full-length and mask
+prefix sums are still required even when all layers read the window.
+
 Outputs:
   qo_indptr[0..bs]         = b * L
   kv_indptr[0..bs]         = cumsum(seq_lens)
@@ -63,11 +66,12 @@ def _draft_verify_meta_kernel(
             tl.store(w_indptr_ptr + b + 1, (w_start + wl_b).to(tl.int32))
             tl.store(w_offsets_ptr + b, off_b.to(tl.int32))
     row = tl.load(rpi_ptr + b).to(tl.int64) * stride_r2t
-    for start in range(c * BLOCK, seq_b, NCHUNK * BLOCK):
-        i = start + tl.arange(0, BLOCK)
-        m = i < seq_b
-        tok = tl.load(r2t_ptr + row + i, mask=m, other=0)
-        tl.store(kv_indices_ptr + kv_start + i, tok.to(tl.int64), mask=m)
+    if kv_indices_ptr is not None:
+        for start in range(c * BLOCK, seq_b, NCHUNK * BLOCK):
+            i = start + tl.arange(0, BLOCK)
+            m = i < seq_b
+            tok = tl.load(r2t_ptr + row + i, mask=m, other=0)
+            tl.store(kv_indices_ptr + kv_start + i, tok.to(tl.int64), mask=m)
     if HAS_WINDOW:
         for start in range(c * BLOCK, wl_b, NCHUNK * BLOCK):
             i = start + tl.arange(0, BLOCK)
@@ -93,6 +97,8 @@ def fill_draft_verify_metadata(
     window_kv_offsets=None,
 ):
     has_window = window_size is not None and window_size > 0
+    if kv_indices is None and not has_window:
+        raise ValueError("Window-only verification requires a positive window size")
     BLOCK_BS = max(16, triton.next_power_of_2(bs))
     NCHUNK = 4
     dummy = kv_indptr

@@ -117,6 +117,18 @@ if _use_aiter_lm_head:
     from aiter.tuned_gemm import tgemm
 
 
+def minimax_gfx950_lm_head(
+    hidden: torch.Tensor, lm_head: nn.Module, out: Optional[torch.Tensor] = None
+) -> Optional[torch.Tensor]:
+    """Use the shared MiniMax BF16 tile only at measured decode widths."""
+    head = getattr(lm_head, "_m31_head", None)
+    if head is None or head.blocker(hidden) is not None:
+        return None
+    if out is not None and head.blocker(hidden, out=out) is not None:
+        out = None
+    return head(hidden, out=out)
+
+
 def _aiter_lm_head_ok(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
         _use_aiter_lm_head
@@ -645,9 +657,10 @@ def gathered_shards_to_float32(
     if out is None:
         out = torch.empty((rows, width), dtype=torch.float32, device=logits.device)
     else:
-        assert tuple(out.shape) == (rows, width), (
-            f"out shape {tuple(out.shape)} != ({rows}, {width})"
-        )
+        assert tuple(out.shape) == (
+            rows,
+            width,
+        ), f"out shape {tuple(out.shape)} != ({rows}, {width})"
         assert out.dtype == torch.float32, f"out dtype {out.dtype} != float32"
     if rows == 0:
         return out
@@ -692,6 +705,7 @@ class LogitsProcessor(nn.Module):
     input_logprob_processor_cls = InputLogprobProcessor
     # deferred_argmax via row_gather (Muse Spark, Hopper)
     use_row_gather = False
+    _m31_owner = None
 
     def __init__(
         self,
@@ -1744,6 +1758,14 @@ class LogitsProcessor(nn.Module):
             and not self.final_logit_softcapping
             and not self.do_tensor_parallel_all_gather
         )
+        if (
+            self._m31_owner is not None
+            and embedding_bias is None
+            and logits_metadata.forward_mode.is_target_verify()
+        ):
+            published = self._m31_owner.publish(hidden_states, lm_head)
+            if published is not None:
+                return published
         logits = None
         if (
             self.verify_lm_head is not None
@@ -1905,7 +1927,9 @@ class LogitsProcessor(nn.Module):
         )
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
-        return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
+        return (
+            self.defer_verify_gather or self._m31_owner is not None
+        ) and logits.shape[-1] < self.vocab_size
 
     def finish_deferred_gather(
         self, logits: torch.Tensor, out: Optional[torch.Tensor] = None
@@ -2140,6 +2164,15 @@ class LogitsProcessor(nn.Module):
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
+            elif (
+                is_hip()
+                and embedding_bias is None
+                and (
+                    packed_logits := minimax_gfx950_lm_head(hidden_states, lm_head, out)
+                )
+                is not None
+            ):
+                logits = packed_logits
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:

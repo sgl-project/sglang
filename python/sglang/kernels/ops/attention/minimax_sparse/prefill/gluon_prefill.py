@@ -511,6 +511,8 @@ def _gluon_sparse_prefill_group(
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
     out_quant: str = "",
+    tp4_workspace=None,
+    fp16_dot: bool = False,
 ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """``gluon_sparse_prefill`` over one request group, its whole context in the scratch.
 
@@ -532,11 +534,14 @@ def _gluon_sparse_prefill_group(
         f"seq_lens {tuple(seq_lens.shape)}, seq_lens_cpu {seq_lens_cpu.numel()}"
     )
 
-    req_id, abs_pos, page_start, page_req, page_pos, total_pages = (
-        _build_gluon_prefill_meta(
+    meta = tp4_workspace.meta if tp4_workspace is not None else None
+    if meta is None:
+        meta = _build_gluon_prefill_meta(
             cu_seqlens, prefix_lens, seq_lens, seq_lens_cpu, total_q
         )
-    )
+        if tp4_workspace is not None:
+            tp4_workspace.meta = meta
+    req_id, abs_pos, page_start, page_req, page_pos, total_pages = meta
     if total_pages > _MAX_SCRATCH_PAGES:
         raise GluonPrefillUnavailableError(
             f"gluon prefill context span too large for scratch: {total_pages} pages "
@@ -551,9 +556,37 @@ def _gluon_sparse_prefill_group(
         key_scale = _kv_scale_tensor(k_scale, q.device)
         value_scale = _kv_scale_tensor(v_scale, q.device)
 
-    # The pair kernel reads bf16 scratch; the decode kernel widens an fp8 one per tile.
+    # Pair mode reads 16-bit scratch. Decode can widen an FP8 pool per tile.
     pair = _pair_prefill_module(q, k_cache)
     scratch_dtype = q.dtype if pair is not None or nvfp4 else k_cache.dtype
+    if fp16_dot:
+        scratch_dtype = torch.float16
+        if (
+            tp4_workspace is not None
+            and pair is not None
+            and not out_quant
+            and 1024 <= total_q <= 32768
+            and block_size_k == 128
+            and sm_scale == 128**-0.5
+            and _unit_or_none(k_scale)
+            and _unit_or_none(v_scale)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from .m31_batch_packed import try_prefill
+
+            packed = try_prefill(
+                q,
+                k_cache,
+                v_cache,
+                topk_idx,
+                req_to_token,
+                req_pool_indices,
+                seq_lens,
+                tp4_workspace,
+                sm_scale,
+            )
+            if packed is not None:
+                return packed
     # Gather the current layer's prefix and current chunk into SHUFFLE 5D views.
     k_cache, v_cache = _gather_context_to_shuffle(
         k_cache,
@@ -586,6 +619,8 @@ def _gluon_sparse_prefill_group(
         topk_idx, req_id, abs_pos, page_start, block_size_k
     )
 
+    if fp16_dot:
+        q = q.to(torch.float16)
     out = torch.empty_like(q)
     num_seqs = total_q
     ctx_part = 256
@@ -618,7 +653,7 @@ def _gluon_sparse_prefill_group(
         sliding_window=0,
         ps=True,
     )
-    return out
+    return out.to(torch.bfloat16) if fp16_dot else out
 
 
 def gluon_sparse_prefill(
@@ -638,6 +673,7 @@ def gluon_sparse_prefill(
     v_scale: Optional[float] = None,
     out_quant: str = "",
     q_lens_cpu: Optional[list[int]] = None,
+    tp4_workspace=None,
 ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """Run Gluon sparse prefill via the SHUFFLE scratch.
 
@@ -655,6 +691,12 @@ def gluon_sparse_prefill(
         sm_scale=sm_scale,
         k_scale=k_scale,
         v_scale=v_scale,
+        fp16_dot=(
+            tp4_workspace is not None
+            and isinstance(k_cache, Nvfp4Cache)
+            and q.dtype == torch.bfloat16
+            and q.shape[1:] == (16, 128)
+        ),
     )
     pages = _scratch_pages_per_req(seq_lens_cpu)
     # Only NVFP4 splits an oversized batch: it has no Triton fallback.
@@ -672,6 +714,7 @@ def gluon_sparse_prefill(
             prefix_lens=prefix_lens,
             seq_lens_cpu=seq_lens_cpu,
             out_quant=out_quant,
+            tp4_workspace=tp4_workspace,
         )
     out = torch.empty_like(q)
     start = row = 0

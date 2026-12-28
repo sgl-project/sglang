@@ -63,6 +63,7 @@ def _verify_window_combine_stage2(
     BLOCK_SPLITS: tl.constexpr,
     KV_GROUP_NUM: tl.constexpr,
     HAS_KV_HEADS: tl.constexpr,
+    LIVE_FP8: tl.constexpr = False,
 ):
     """_verify_mla_combine_stage2 for a windowed, non-causal draft block, ROWS rows per program.
 
@@ -141,12 +142,19 @@ def _verify_window_combine_stage2(
             mask=mask_l[:, None] & mask_dv[None, :],
             other=0.0,
         ).to(tl.float32)
+        if LIVE_FP8:
+            # Match a unit-scale cache round trip without storing the temporary rows.
+            ke = tl.clamp(ke, -448.0, 448.0).to(tl.float8e4nv).to(tl.float32)
+            ve = tl.clamp(ve, -448.0, 448.0).to(tl.float8e4nv).to(tl.float32)
         qk = tl.sum(q[:, None, :] * ke[None, :, :], 2) * sm_scale
         vis = mask_l[None, :] & mask_r[:, None]
         qk = tl.where(vis, qk, float("-inf"))
         m_d = tl.max(qk, 1)
         pd = tl.exp(qk - m_d[:, None])
         denom_d = tl.sum(pd, 1)
+        if LIVE_FP8:
+            # The online softmax denominator uses FP32 probabilities.
+            pd = pd.to(tl.bfloat16).to(tl.float32)
         o_draft = tl.sum(pd[:, :, None] * ve[None, :, :], 1) / denom_d[:, None]
         lse_draft = m_d + tl.log(denom_d)
 
@@ -226,6 +234,75 @@ class WindowedVerifyMLA(VerifyMLA):
             BLOCK_SPLITS=MAX_N_SPLITS,
             KV_GROUP_NUM=self.kv_group_num,
             HAS_KV_HEADS=self.has_kv_heads,
+            LIVE_FP8=self.fp8_draft,
             num_warps=4,
             num_stages=1,
+        )
+
+
+class FP8DraftWindowedVerifyMLA(WindowedVerifyMLA):
+    """Noncausal GQA16 DSpark blocks using the same E4M3 precision as the prefix."""
+
+    fp8_draft = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from sglang.kernels.plugin_kernels.amd.minimax_m31 import draft_prefix
+
+        self.op = draft_prefix()
+
+    def __call__(
+        self,
+        q_extend,
+        k_extend,
+        v_extend,
+        k_buffer,
+        v_buffer,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        sm_scale,
+        o_out=None,
+        k_scale=1.0,
+        v_scale=1.0,
+        is_causal=True,
+        sliding_window_size=-1,
+    ):
+        if self.op is not None and not is_causal and o_out is not None:
+            if self.op(
+                q_extend=q_extend,
+                k_extend=k_extend,
+                v_extend=v_extend,
+                k_buffer=k_buffer,
+                v_buffer=v_buffer,
+                qo_indptr=qo_indptr,
+                kv_indptr=kv_indptr,
+                kv_indices=kv_indices,
+                sm_scale=sm_scale,
+                o_out=o_out,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                sliding_window_size=sliding_window_size,
+                l_ext=self.l_ext,
+                l_pad=self.l_pad,
+                att_out=self.att_out,
+                att_lse=self.att_lse,
+                max_splits=MAX_N_SPLITS,
+            ):
+                return o_out
+        return super().__call__(
+            q_extend,
+            k_extend,
+            v_extend,
+            k_buffer,
+            v_buffer,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            sm_scale,
+            o_out=o_out,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            is_causal=is_causal,
+            sliding_window_size=sliding_window_size,
         )

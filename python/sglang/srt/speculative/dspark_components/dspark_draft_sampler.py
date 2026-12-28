@@ -51,6 +51,7 @@ class DsparkDraftSampler:
 
     verify_ids = None
     vp_size: int = 1
+    _m31_owner = None
 
     def __init__(
         self,
@@ -261,6 +262,10 @@ class DsparkDraftSampler:
                 gamma=self.gamma,
             )
         anchor = input_ids.view(bs, self.query_token_num)[:, 0]
+        if self._m31_owner is not None and self._m31_owner.walk.propose(
+            self, model_hidden, anchor
+        ):
+            return
         draft_tokens, confidence_features = self._draft_strategy.run(
             model_hidden=model_hidden,
             sample_hidden=sample_hidden,
