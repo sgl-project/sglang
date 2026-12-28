@@ -15,8 +15,12 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptMixedPrecisionConfig,
+    ModelOptNvFp4EmbeddingMethod,
 )
-from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLM
 from sglang.srt.runtime_context import SpawnRanks, reset_context
@@ -360,6 +364,32 @@ class TestModelOptNvfp4(CustomTestCase):
                         lm_head.pre_quant_scale, scale
                     )
                     torch.testing.assert_close(lm_head.pre_quant_scale, scale)
+
+    def test_mixed_precision_vocab_parallel_embedding_w4a16_nvfp4(self):
+        config = ModelOptMixedPrecisionConfig(
+            quantized_layers={
+                "model.language_model.embed_tokens": {"quant_algo": "W4A16_NVFP4"},
+                "model.nvfp4_embed_tokens": {"quant_algo": "NVFP4"},
+            },
+            exclude_modules=["model.excluded_embed"],
+        )
+
+        # Create a lightweight VocabParallelEmbedding instance without requiring
+        # distributed process groups.
+        embed = object.__new__(VocabParallelEmbedding)
+
+        w4a16_method = config.get_quant_method(
+            embed, "model.language_model.embed_tokens"
+        )
+        self.assertIsInstance(w4a16_method, ModelOptNvFp4EmbeddingMethod)
+        self.assertIs(w4a16_method.quant_config, config.nvfp4a16_config)
+
+        nvfp4_method = config.get_quant_method(embed, "model.nvfp4_embed_tokens")
+        self.assertIsInstance(nvfp4_method, ModelOptNvFp4EmbeddingMethod)
+        self.assertIs(nvfp4_method.quant_config, config.nvfp4_config)
+
+        self.assertIsNone(config.get_quant_method(embed, "model.excluded_embed"))
+        self.assertIsNone(config.get_quant_method(embed, "model.unlisted_embed"))
 
 
 if __name__ == "__main__":
