@@ -2,7 +2,7 @@
 
 The table only changes which tiles triton_kernels picks, so the existing W4A16
 tests (8 experts, hidden 512) never reach it. These tests pin the lookup for the
-two MiniMax-M3.1-Flash shapes, check which constraints each GEMM call sees, check
+MiniMax-M3.1-Flash shapes, check which constraints each GEMM call sees, check
 that a caller's own triton_kernels flags or constraints take precedence, and on
 gfx942 compare tuned and default outputs across the 512 / 513 token cutoff, where
 the tile size changes.
@@ -43,10 +43,11 @@ if is_hip():
     )
 
 NUM_EXPERTS, HIDDEN, TOP_K = 128, 6144, 4
-TP2_INTERMEDIATE, TP4_INTERMEDIATE = 1536, 768
+TP2_INTERMEDIATE, TP4_INTERMEDIATE, TP8_INTERMEDIATE = 1536, 768, 384
 SHAPES = {
     "tp2": (NUM_EXPERTS, HIDDEN, TP2_INTERMEDIATE),
     "tp4": (NUM_EXPERTS, HIDDEN, TP4_INTERMEDIATE),
+    "tp8": (NUM_EXPERTS, HIDDEN, TP8_INTERMEDIATE),
 }
 GEMMS = ("w13", "w2")
 
@@ -81,6 +82,7 @@ EMPTY_ENTRIES = (
     ("tp4", "w2", 1),
     ("tp4", "w2", 8),
     ("tp4", "w2", 32),
+    ("tp8", "w13", 2048),
 )
 
 _needs_hip_triton_kernels = unittest.skipUnless(
@@ -179,7 +181,7 @@ def _apply_with_stub(scheme, hidden, intermediate, num_tokens, fail_on=None):
 
 @_needs_hip_triton_kernels
 class TestGfx942TileTableLookup(unittest.TestCase):
-    def test_every_bucket_of_both_shapes_and_gemms(self):
+    def test_every_bucket_of_every_shape_and_gemm(self):
         for shape in SHAPES:
             table = _gfx942_table(shape)
             self.assertIs(table, _GFX942_W4A16_OPT_FLAGS[SHAPES[shape]])
@@ -232,8 +234,8 @@ class TestGfx942TileTableLookup(unittest.TestCase):
             ):
                 self.assertIsNone(_w4a16_opt_flags_table(*SHAPES["tp2"]))
         with mock.patch.object(quark_w4a4_mxfp4_moe, "_arch", "gfx942"):
-            # The existing W4A16 fixture, its EP shard, and MiniMax-M3.1 at TP8.
-            for shape in ((8, 512, 256), (4, 512, 256), (128, 6144, 384)):
+            # The existing W4A16 fixture, its EP shard, and MiniMax-M3.1 at TP1.
+            for shape in ((8, 512, 256), (4, 512, 256), (128, 6144, 3072)):
                 with self.subTest(shape=shape):
                     self.assertIsNone(_w4a16_opt_flags_table(*shape))
         self.assertEqual(_w4a16_opt_flags(None, "w13", 32), {})
