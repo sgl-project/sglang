@@ -10,7 +10,23 @@ Choose the smallest test that answers the question. Under `direct` you can sched
 - Quantization, attention or MoE: exercise the actual installed operator at representative shapes, checking layout, scales, packing, activation and dispatch. Reuse compatible operators before implementing new ones.
 - Loader, distributed execution, memory or end-to-end behavior: go directly to the required load, collective or [minimal service](#minimal-service). Do not wait for unrelated CPU suites.
 
-For a demonstrated numerical or state defect use [precision debugging](precision-debugging.md). Token drift alone is not a defect. Save the reproducer first. Capture the first failing operation, stderr and producer exit (`pipefail` for pipelines). Distinguish harness failures from runtime defects. Check relevant KB and source evidence, make the smallest fix, rebuild as needed and rerun the failing case. Record the patch, SHA256, regression and rollback. Keep unexplained failures open. Verify the integrated text path when authorized; a CPU pass or smoke request alone is not G1–G4 acceptance.
+Verify the integrated text path when authorized. A CPU pass or smoke request alone cannot establish full acceptance.
+
+## Failure triage
+
+Save the smallest reproducer, first failing operation, stderr and producer exit (`pipefail` for pipelines). Separate harness errors from runtime defects. Check [KB evidence](model-contract.md#knowledge-lookup) and the pinned source.
+
+| Symptom | First checks | Evidence |
+| --- | --- | --- |
+| CANN/RTS error | First failing operation, installed version and error signature | Rank logs, CANN diagnostics and KBs |
+| Hang or HCCL timeout | Last collective per rank, device health and process group | Rank logs, `docker top`, `npu-smi info` |
+| Load failure or missing keys | Exact unresolved projection and shard | [G1](gates.md#g1-loader--config), collector evidence and loader source |
+| Low [G2](gates.md#g2-gpqa-diamond-accuracy) or proven numerical or state defect | Verify the harness and final answers, then [localize the defect](precision-debugging.md). Token drift alone is insufficient. | Native report, reviews, fixed history and targeted replay |
+| Graph capture failure | Unsupported operations, buckets and stream joins | Eager control, capture and replay logs |
+| OOM | Per-device HBM, KV pool and workspace | `npu-smi info` and allocation logs |
+| Server not ready | Startup errors, PID, [listener and ownership](#device-ownership) | `docker top` and health endpoint |
+
+Test the hypothesis, make the smallest fix, rebuild if needed and rerun the failing case and affected gates. Append the diagnosis, patch, SHA256, regression and rollback to the trial evidence. Preserve previous attempts and keep unexplained failures open.
 
 ## Device ownership
 
@@ -40,6 +56,6 @@ Resolve absolute paths before `cd`. Record PID, group, port, argv, startup log a
 
 ## S3 acceptance and baseline
 
-Reuse an uninstrumented S2 service only when its owner, serving revision, patch, weights, topology and flags match. Recheck health and effective configuration. If restarting, drain only the owned service and follow [device ownership](#device-ownership). Reuse matching [G1](gates.md#g1-loader--config), [G3](gates.md#g3-state-graph-speculation) and [G4](gates.md#g4-serving-end-to-end) evidence. Fill missing checks before timing. Send failures to the owner for [triage](gates.md#failure-triage-matrix).
+Reuse an uninstrumented S2 service only when its owner, serving revision, patch, weights, topology and flags match. Recheck health and effective configuration. If restarting, drain only the owned service and follow [device ownership](#device-ownership). Reuse matching [G1](gates.md#g1-loader--config), [G3](gates.md#g3-state-graph-speculation) and [G4](gates.md#g4-serving-end-to-end) evidence. Fill missing checks before timing. Send failures to the owner for [triage](#failure-triage).
 
 Run the [AISBench cases](../assets/README.md#aisbench) under the [measurement rules](gates.md#tuning-checks-s3s5). Preserve both reports. Keep the verified owner for [baseline diagnosis](performance-tuning.md#s35-baseline-diagnosis) if in scope, otherwise drain or complete an explicit handoff.

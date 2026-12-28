@@ -47,16 +47,15 @@ class WorkflowTest(unittest.TestCase):
     def test_stage_order_matches_assignments_and_checkpoint(self):
         root = SCRIPTS.parent
         guide = (root / "SKILL.md").read_text(encoding="utf-8").splitlines()
-        gates = (root / "references/gates.md").read_text(encoding="utf-8").splitlines()
+        templates = (root / "references/state-templates.md").read_text(encoding="utf-8")
         flow = next(line for line in guide if line.startswith("`E0 "))
         stages = [part.split()[0] for part in flow.strip("`").split(" → ")]
         assignments = [
             line.split()[1] for line in guide if line.startswith(("### E0 ", "### S"))
         ]
-        checkpoint = next(line for line in gates if line.startswith("- stage: "))
         self.assertEqual(stages, ["E0", "S1", "S2", "S3", "S3.5", "S4", "S5", "S6"])
         self.assertEqual(assignments, stages)
-        self.assertEqual(checkpoint.split()[2].split("|"), [*stages, "blocked"])
+        self.assertIn("`" + "|".join([*stages, "blocked"]) + "`", templates)
 
     def test_service_copy_uses_model_and_topology_edits(self):
         baseline = self.argv(SERVE)

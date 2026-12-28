@@ -73,6 +73,18 @@ class ContractTest(unittest.TestCase):
         )
         self.contract.write_text("# Model contract\nReviewer note\n")
 
+    def test_collector_accepts_initial_state_template(self):
+        self.initialize_run()
+        self.shard("model.safetensors", ["head.weight"])
+        templates = S1.parents[1] / "references/state-templates.md"
+        state = templates.read_text(encoding="utf-8").split("## `STATE.md`", 1)[1]
+        self.state.write_text(state.split("```markdown\n", 1)[1].split("```", 1)[0])
+        self.collect(0, "--run", self.root)
+        saved = self.state.read_text()
+        self.assertIn("current_trial: scan-01", saved)
+        self.assertIn("G2=pending", saved)
+        self.assertIn("in_flight: unsubmitted", saved)
+
     def test_checkpoint_written_before_review_and_resume_idempotent(self):
         self.initialize_run()
         self.shard("model.safetensors", ["head.weight"])

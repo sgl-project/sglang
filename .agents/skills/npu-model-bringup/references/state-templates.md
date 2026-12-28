@@ -1,0 +1,113 @@
+# Run record templates
+
+Open only the section for the file being created. On resume, use the existing run records. Never replace live evidence with example values. E0 seeds the context, PM owns shared records after handoff, and trial owners write their own metadata.
+
+## `STATE.md`
+
+PM initializes this after E0 handoff. Use one line per field. The initial values below are ready for the S1 collector. Record any authorized scope changes in `waivers`.
+
+Allowed stages are `E0|S1|S2|S3|S3.5|S4|S5|S6|blocked`. Status is `in_progress`, `waiting_user`, `blocked` or `done`. Before E0 handoff use the coordinator binding. After submission record job ID, PID and receipt in `in_flight`, or `unknown` until reconciled. Record terminal and cleanup evidence before clearing it.
+
+```markdown
+# Bring-up state
+- run_id: <run_id>
+- stage: S1
+- status: in_progress
+- updated_at: <ISO8601>
+- model: <full model name>
+- target: <alias> / container <container> / weight <path>
+- npu_access_mode: <direct|static-only>
+- stop_after: <stage or ->
+- gates: G1=pending, G2=pending, G3=pending, G4=pending
+- current_trial: -
+- workers: <role, worker ID or inline reason, assigned files, evidence path, status>
+- in_flight: unsubmitted
+- last_evidence: <confirmed or falsified fact, path:line or hash>
+- phase_pairs: P=<baseline, candidate>; D=<baseline, candidate>; <deferred dependency + next probe>
+- open_diagnoses: <feature, phase, BOTTLENECKS.md entry, owner and next check, or none>
+- next_action: <one concrete next step>
+- blockers: <list with evidence paths>
+- waivers: <none | user-confirmed scope changes>
+```
+
+## `CONTEXT.md`
+
+The [environment worker](environment.md#handoff) links the original coordinator receipt. Leave later-stage fields pending until verified.
+
+```markdown
+# Shared anchors
+- e0_receipt: <coordinator path to E0_RESULT.json> sha256=<digest>
+- machine: <IP> (hostname=<hostname>, host_tz=<tz>, container_tz=<tz>)
+- container: <name> image_id=<digest> image_labels=<...> mounts=<...>
+- repo: <path> commit=<sha> dirty=<yes/no> dirty_diff_sha=<...>
+- KB_ROOT: <coordinator-local knowledge root>
+- knowledge_repo: <coordinator path and verified revision for cannbot-knowledge>
+- sglang_kb_repo: <coordinator path and verified revision for sglang-kb>
+- ops_transformer_repo: <path> ref=<CANN-matched branch or master> commit=<sha>
+- aisbench_benchmark: <path> commit=<sha> cli_verified=<yes/no>
+- aisbench_auto_tools_prefix: <path> commit=<sha> config_sha256=<sha> cli_verified=<yes/no>
+- operator_catalog: OPERATOR_CATALOG.md sha256=<...>; missing ops=<n>; kernel_orders=<n>
+- knowledge_log: KNOWLEDGE_LOG.md sha256=<...>; queries=<n>; knowledge_gaps=<n>
+- runtime: container_python=<ver> host_python=<ver> torch_npu=<ver> CANN=<ver> sglang=<ver>
+- import_paths: sglang=<path> sgl_kernel_npu=<path> checkout_drift=<none or evidence>
+- weights: <verified path, size and source revision or manifest if available>
+- npu_devices: host=<N> visible=<M> authorized=<logical IDs> probe=<IDs and rank mapping> full_topology=<all authorized IDs unless explicitly limited>
+- host_inventory: <SSH verification, health, busy IDs, evidence>
+- npu_access_mode: <direct | static-only>
+- scripts: <path> sha256=<...>
+- accuracy: <E0 runtime, EvalScope CLI/version, GPQA-Diamond directory/revision/SHA256, 198 samples>
+- kb_refs: [id@rev, ...] (conditions matched: apply|reference)
+- run_dir: <container-local work_root>/<run_id>
+- host_mounts: <only user-authorized mounts, e.g. weights ro>
+```
+
+## `ENDSTATE.md`
+
+PM records the agreed [measurement contract](gates.md#tuning-checks-s3s5) and [G2 settings](gates.md#g2-gpqa-diamond-accuracy) in S1. Fill in actual workload digests and serving settings before each comparison.
+
+```markdown
+# Locked end-state contract
+- workload: <agreed P and D workload, concurrency policy and frozen input digests>
+- slo: <strict phase-specific latency targets and throughput objectives from the measurement contract>
+- topology_candidate: tp=<...> dp=<...> ep=<...> pp=<...> quant=<...>
+- concurrency: <initial, fixed or sweep, requests per comparison group>
+- g2: <E0 EvalScope version and dataset digest, locked G2 settings and threshold>
+- generation: <served ID, template, locked generation settings, budget check and smoke evidence>
+```
+
+## `BOTTLENECKS.md`
+
+PM starts this at [S3.5](performance-tuning.md#s35-baseline-diagnosis). Keep P and D evidence separate.
+
+```markdown
+# Profiling evidence for <baseline or feature> in <P or D>
+- Comparison: <S3 reference or control, candidate if tested, unprofiled results, workload, actual shapes and coupled changes>
+- Traces: <paths for each measured arm, rank, stream, time range, active calls and fallback counts>
+- Critical path: <kernels, callers, dtypes, exposed time per unit of work, overlap, unexplained gaps and any measured change>
+- Diagnosis: <cause and test, or evidence gap, owner and next check>
+- Decision: <scope of finding, configuration retained, rollback and retest evidence>
+- Candidate ranking: <expected gain, risk, cost>
+```
+
+## trial `meta.json`
+
+Keep the exit code null until the producer exits. Record its actual status and only the outputs that exist.
+
+```json
+{
+  "run_id": "<run_id>",
+  "trial_id": "<trial-id>",
+  "machine_ip": "<ip>",
+  "role": "mix|prefill|decode",
+  "timezone": "<tz>",
+  "container": "<name>",
+  "image_id": "<image id>",
+  "source_commit": "<sha>",
+  "script_path": "<repo-relative path>",
+  "script_sha256": "<sha256>",
+  "params": {},
+  "workload_digest": "<digest>",
+  "exit_code": null,
+  "outputs": ["serve/startup.log", "profiles/", "results/"]
+}
+```

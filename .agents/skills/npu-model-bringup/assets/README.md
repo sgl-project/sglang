@@ -22,7 +22,7 @@ Optional settings in `e0.json` include the following fields.
 
 Use `--phase local|host|container|repos|benchmark|kb|accuracy` only to isolate a step. The bootstrap checks prerequisites for remote phases. A check can use scratch files. The full receipt is `E0_RESULT.json` and targeted checks use `E0_RESULT.<phase>.json`. Exit 1 indicates a failed step. Configuration errors exit 2 without writing a new receipt. The [PM handoff](../SKILL.md#e0-environment) verifies saved evidence locally and cannot establish current device availability.
 
-E0 prepares a private `work_root/aisbench/` with a `bin/ais_bench` launcher using the image Python and private dependencies under `lib/`. It checks GSM8K and streaming imports and the model-level stream setting. Preserve changed files and follow [E0 recovery](../references/e0-recovery.md) on conflicts.
+E0 prepares a private `work_root/aisbench/` with a `bin/ais_bench` launcher using the image Python and private dependencies under `lib/`. It checks GSM8K and streaming imports and the model-level stream setting. Preserve changed files and follow [E0 recovery](../references/environment.md#recovery) on conflicts.
 
 ## Accuracy
 

@@ -1,49 +1,11 @@
-# Gates, Evidence, and State Templates
-
-Read only the section needed for the current decision. For E0 failures see [E0 recovery](e0-recovery.md).
-
-## E0 environment evidence (before S1)
-
-Link the full `E0_RESULT.json` and its SHA256 in `CONTEXT.md` instead of copying its payload. A plan or partial run is not a pass. Record the following in the receipt or supplement missing fields in `CONTEXT.md`:
-
-- MindIE-Agent version/shim path and `mindie doctor --json` outcome (plus remediation if any, e.g. privacy `local-only` reset)
-- current client integration and doctor result. A CLI fallback for KB queries still requires a healthy integration.
-- `evidence.accuracy`: selected runtime and container ID if applicable, EvalScope version and executable, GPQA-Diamond revision, directory, data digest and offline sample count (198)
-- target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), native `npu-smi` health and occupancy, physical card count and matching logical device nodes
-- container ID, image ID, verified mounts and read-only model directory. E0 requires the full host logical device mapping. Restrict later jobs to the authorized IDs even if more are visible.
-- container Python, `torch_npu`, CANN, runtime device count, repository pins, AISBench verification, coordinator KBs and any import drift. Verify live port availability and occupation at launch.
-- any user-authorized change to scope or acceptance criteria, recorded by PM in `STATE.md`
-
-For a failed E0 step, preserve the original error, exit and evidence and follow [recovery](e0-recovery.md). Reserve a blocked run for a genuine unresolved dependency. Before the target run exists, keep this record on the coordinator.
-
-## S1 contract evidence (before adaptation)
-
-Link the collector summary, `KNOWLEDGE_LOG.md` and the [S1 handoff](model-contract.md#hand-off-decisions-not-raw-files) in the run checkpoint. Check that S2 has actionable gaps, source evidence, operator constraints and an explicit GPQA generation plan. Do not duplicate the scan or mark G1/G2 passed from metadata.
-
-## Tuning checks (S3–S5)
-
-Use the [official AISBench examples](../assets/README.md#aisbench) with GSM8K, C32/N64 and request rate 0 by default. Freeze the JSONL and ordered prompt hashes. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k_details.jsonl`, timing data, server counter deltas, warmup and compile audit. Exclude profiled, compiling, incomplete, timed-out or mismatched runs. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
-
-| Phase | Default workload | Eligibility | Maximize |
-| --- | --- | --- | --- |
-| P | ~16K input, 1 output, low prefix reuse | TTFT p95 < 6,000 ms | Input tokens/s |
-| D | ~16K input, 1,024 outputs, high reuse after native prefix warmup | TPOT p95 < 20 ms | Output tokens/s |
-
-- Target 16K input and preserve the same ordered requests across comparisons. Small template or tokenizer differences need no trimming or reruns.
-- Judge the workload as a whole. Small shared prefixes in P and short page-aligned tails in D are valid. Report actual lengths, cached tokens and hit rates from request details or server counters. Investigate material deviations such as cold D. Never patch, restart or rerun just to reach 0% or 100% reuse.
-- If timing is flagged invalid, check the resolved model-level stream setting and raw event times. Keep suspect latency diagnostic; never silence the warning or promote an invalid run.
-- Compute TTFT as `first_token_time - start_time` and TPOT as `(last_token_time - first_token_time) / (output_tokens - 1)` for outputs longer than one token. Convert to ms and take the linearly interpolated p95 over all successful formal requests before rounding. Equality misses the strict target. Use physical packages for per-card throughput.
-- Compare like phases with the same workload, precision, input digest, device set and concurrency. For topology trials change only the parallel split and its required dependencies. Establish a fresh control at the chosen split before claiming any subsequent feature gain. A concurrency sweep locates operating points, not a feature speedup.
-- Check actual execution and regressions in G1, G3 and G4. Defer G2 to S6. Joint eligibility requires both phases on the same configuration and concurrency apart from phase flags. Report non-dominated points when throughput trades off; never add P and D rates or promote incomplete pairs.
-- For each [tuning experiment from S3.5 onward](performance-tuning.md), record the hypothesis, applicability, effective path, patch/config SHA, P and D results or gaps, quality, rollback, decision and next action. A rejected flag alone is not an adaptation attempt. Separate tool errors from experiment failures.
-- For a tie or regression, link the [paired profiles and diagnosis](performance-tuning.md#diagnose-a-tie-or-regression) in `BOTTLENECKS.md`. PM checks both traces and the unprofiled results before accepting a workload-specific no-gain conclusion. If evidence is missing, keep the measured delta and record the open question, owner and next check. A failed or invalid run has no performance verdict.
+# Correctness and performance gates
 
 ## Evidence rules
 
 - Every conclusion in `reports/gates.md` must point to a concrete artifact: path, script, command, exit code, and SHA256 (where applicable).
 - Store raw evidence under `trials/<trial-id>/`; never overwrite an earlier attempt. Re-runs create a new trial id.
-- In S1 initialize `ENDSTATE.md` using the [measurement contract](#tuning-checks-s3s5) and [G2 defaults](#g2-gpqa-diamond-accuracy). Fill actual workload digests and serving settings before each comparison. Only explicit prospective user changes may alter criteria.
-- Check the actual command exit status, logs, gate results and cleanup. SSH disconnects and detached launches do not prove completion. Reconcile container ID, process group, device occupancy and port before retrying. Never stop another job.
+- Use the locked `ENDSTATE.md` criteria. Only explicit prospective user changes may alter them.
+- Check the producer exit, logs, gate result and cleanup. A detached launch or SSH disconnect leaves completion unverified.
 - Cite the workload digest and actual lengths, concurrency, reuse and sampling with any rate or ratio.
 
 ## G1 Loader / Config
@@ -102,123 +64,20 @@ Check the HTTP result, `choices[0].finish_reason` and `choices[0].message.conten
 
 Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, request and private response, metrics before/after snapshots, trial `meta.json`.
 
-## Failure triage matrix
+## Tuning checks (S3–S5)
 
-| Symptom | First checks | Tools |
-| --- | --- | --- |
-| CANN/RTS error | First failing operation, installed version and error signature | Rank logs, CANN diagnostics and KBs |
-| Hang / HCCL timeout | Last collective per rank, device health, process group | Rank logs, `docker top`, `npu-smi info` |
-| Model load / missing keys | Exact unresolved projection and shard | G1, collector evidence, loader source |
-| Low GPQA accuracy or proven numerical defect | Verify the harness and final answers, then [localize the defect](precision-debugging.md) if needed | Native report and reviews, fixed history, targeted replay |
-| Graph capture failure | Unsupported op, graph buckets, stream joins | Eager control, capture and replay logs |
-| OOM | Per-device HBM, KV pool and workspace | `npu-smi info`, allocation logs |
-| Server not ready | Startup errors, PID, [listener and ownership](adaptation.md#device-ownership) | `docker top`, health endpoint |
+Use the [official AISBench examples](../assets/README.md#aisbench) with GSM8K, C32/N64 and request rate 0 by default. Freeze the JSONL and ordered prompt hashes. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k_details.jsonl`, timing data, server counter deltas, warmup and compile audit. Exclude profiled, compiling, incomplete, timed-out or mismatched runs. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
 
-Always append the triage record (hypothesis → fix → rerun gate) to the trial evidence; do not overwrite previous attempts.
+| Phase | Default workload | Eligibility | Maximize |
+| --- | --- | --- | --- |
+| P | ~16K input, 1 output, low prefix reuse | TTFT p95 < 6,000 ms | Input tokens/s |
+| D | ~16K input, 1,024 outputs, high reuse after native prefix warmup | TPOT p95 < 20 ms | Output tokens/s |
 
-## S3.5 handoff
-
-Before S4 or on resume, PM verifies the [baseline diagnosis](performance-tuning.md#s35-baseline-diagnosis) in `BOTTLENECKS.md`. Link each S3 formal result to its P or D trace and measured critical path. Include the S2 patch audit, any fixes and unprofiled retests, and the exact verified control for S4. Record unexplained intervals with an owner and next test. If a capture fails or misses the workload, repair and retry the affected window. Preserve a genuine blocker as a gap and continue independent work. Never mark missing evidence as a completed diagnosis.
-
-## Progress checks
-
-For a repeated investigation, check live trial, PID, port and job state. If running or uncertain, reconcile it and wait; never duplicate or abandon a submission. Otherwise check for a new patch/test or disconfirming evidence. If none, redirect the worker to the next runnable test instead of another scan. If it recurs, end that idle worker and assign a replacement using the checkpoint and failed probe; PM chooses the needed history. Keep unresolved work queued with its own next test. Do not promote, relax a gate or declare a global blocker because one investigation stalled.
-
-## State file templates
-
-### `STATE.md`
-
-```markdown
-# Bring-up state
-- run_id: <run_id>
-- stage: E0|S1|S2|S3|S3.5|S4|S5|S6|blocked
-- status: in_progress|waiting_user|blocked|done
-- updated_at: <ISO8601>
-- model: <full model name>
-- target: <alias> / container <container> / weight <path>
-- npu_access_mode: <direct|static-only>
-- stop_after: <stage or ->
-- gates: G1=pending, G2=pending, G3=pending, G4=pending
-- current_trial: <trial-id or ->
-- workers: <role, worker ID or inline reason, assigned files, evidence path, status>
-- in_flight: <unsubmitted | unknown | job ID/PID + receipt | terminal + cleanup evidence>
-- last_evidence: <confirmed or falsified fact, path:line or hash>
-- phase_pairs: P=<baseline, candidate>; D=<baseline, candidate>; <deferred dependency + next probe>
-- open_diagnoses: <feature, phase, BOTTLENECKS.md entry, owner and next check, or none>
-- next_action: <one concrete next step>
-- blockers: <list with evidence paths>
-- waivers: <none | user-confirmed scope changes>
-```
-
-### `CONTEXT.md`
-
-```markdown
-# Shared anchors
-- machine: <IP> (hostname=<hostname>, host_tz=<tz>, container_tz=<tz>)
-- container: <name> image_id=<digest> image_labels=<...> mounts=<...>
-- repo: <path> commit=<sha> dirty=<yes/no> dirty_diff_sha=<...>
-- KB_ROOT: <coordinator-local knowledge root>
-- knowledge_repo: <coordinator path and verified revision for cannbot-knowledge>
-- sglang_kb_repo: <coordinator path and verified revision for sglang-kb>
-- ops_transformer_repo: <path> ref=<CANN-matched branch or master> commit=<sha>
-- aisbench_benchmark: <path> commit=<sha> cli_verified=<yes/no>
-- aisbench_auto_tools_prefix: <path> commit=<sha> config_sha256=<sha> cli_verified=<yes/no>
-- operator_catalog: OPERATOR_CATALOG.md sha256=<...>; missing ops=<n>; kernel_orders=<n>
-- knowledge_log: KNOWLEDGE_LOG.md sha256=<...>; queries=<n>; knowledge_gaps=<n>
-- runtime: container_python=<ver> host_python=<ver> torch_npu=<ver> CANN=<ver> sglang=<ver>
-- import_paths: sglang=<path> sgl_kernel_npu=<path> checkout_drift=<none or evidence>
-- weights: <verified path, size and source revision or manifest if available>
-- npu_devices: host=<N> visible=<M> authorized=<logical IDs> probe=<IDs and rank mapping> full_topology=<all authorized IDs unless explicitly limited>
-- host_inventory: <SSH verification, health, busy IDs, evidence>
-- npu_access_mode: <direct | static-only>
-- scripts: <path> sha256=<...>
-- accuracy: <E0 runtime, EvalScope CLI/version, GPQA-Diamond directory/revision/SHA256, 198 samples>
-- kb_refs: [id@rev, ...] (conditions matched: apply|reference)
-- run_dir: <container-local work_root>/<run_id>
-- host_mounts: <only user-authorized mounts, e.g. weights ro>
-```
-
-### `ENDSTATE.md`
-
-```markdown
-# Locked end-state contract
-- workload: <agreed P and D workload, concurrency policy and frozen input digests>
-- slo: <strict phase-specific latency targets and throughput objectives from the measurement contract>
-- topology_candidate: tp=<...> dp=<...> ep=<...> pp=<...> quant=<...>
-- concurrency: <initial, fixed or sweep, requests per comparison group>
-- g2: <E0 EvalScope version and dataset digest, locked G2 settings and threshold>
-- generation: <served ID, template, locked generation settings, budget check and smoke evidence>
-```
-
-### `BOTTLENECKS.md`
-
-```markdown
-# Profiling evidence for <baseline or feature> in <P or D>
-- Comparison: <S3 reference or control, candidate if tested, unprofiled results, workload, actual shapes and coupled changes>
-- Traces: <paths for each measured arm, rank, stream, time range, active calls and fallback counts>
-- Critical path: <kernels, callers, dtypes, exposed time per unit of work, overlap, unexplained gaps and any measured change>
-- Diagnosis: <cause and test, or evidence gap, owner and next check>
-- Decision: <scope of finding, configuration retained, rollback and retest evidence>
-- Candidate ranking: <expected gain, risk, cost>
-```
-
-### trial `meta.json`
-
-```json
-{
-  "run_id": "<run_id>",
-  "trial_id": "<trial-id>",
-  "machine_ip": "<ip>",
-  "role": "mix|prefill|decode",
-  "timezone": "<tz>",
-  "container": "<name>",
-  "image_id": "<image id>",
-  "source_commit": "<sha>",
-  "script_path": "<repo-relative path>",
-  "script_sha256": "<sha256>",
-  "params": {},
-  "workload_digest": "<digest>",
-  "exit_code": 0,
-  "outputs": ["serve/startup.log", "profiles/", "results/"]
-}
-```
+- Target 16K input and preserve the same ordered requests across comparisons. Small template or tokenizer differences need no trimming or reruns.
+- Judge the workload as a whole. Small shared prefixes in P and short page-aligned tails in D are valid. Report actual lengths, cached tokens and hit rates from request details or server counters. Investigate material deviations such as cold D. Never patch, restart or rerun just to reach 0% or 100% reuse.
+- If timing is flagged invalid, check the resolved model-level stream setting and raw event times. Keep suspect latency diagnostic; never silence the warning or promote an invalid run.
+- Compute TTFT as `first_token_time - start_time` and TPOT as `(last_token_time - first_token_time) / (output_tokens - 1)` for outputs longer than one token. Convert to ms and take the linearly interpolated p95 over all successful formal requests before rounding. Equality misses the strict target. Use physical packages for per-card throughput.
+- Compare like phases with the same workload, precision, input digest, device set and concurrency. For topology trials change only the parallel split and its required dependencies. Establish a fresh control at the chosen split before claiming any subsequent feature gain. A concurrency sweep locates operating points, not a feature speedup.
+- Check actual execution and regressions in G1, G3 and G4. Defer G2 to S6. Joint eligibility requires both phases on the same configuration and concurrency apart from phase flags. Report non-dominated points when throughput trades off; never add P and D rates or promote incomplete pairs.
+- For each [tuning experiment from S3.5 onward](performance-tuning.md), record the hypothesis, applicability, effective path, patch/config SHA, P and D results or gaps, quality, rollback, decision and next action. A rejected flag alone is not an adaptation attempt. Separate tool errors from experiment failures.
+- For a tie or regression, link the [paired profiles and diagnosis](performance-tuning.md#diagnose-a-tie-or-regression) in `BOTTLENECKS.md`. PM checks both traces and the unprofiled results before accepting a workload-specific no-gain conclusion. If evidence is missing, keep the measured delta and record the open question, owner and next check. A failed or invalid run has no performance verdict.
