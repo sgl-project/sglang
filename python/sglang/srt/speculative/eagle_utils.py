@@ -1478,8 +1478,19 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
 
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
-    cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+    if (
+        envs.SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS.get()
+        and torch.device(batch.device).type == "cuda"
+    ):
+        # One launch carrying both lists as kernel arguments, no copy engine.
+        from sglang.kernels.ops.memory.small_copy import host_ints_to_device
+
+        cur_kv_lens_device, nxt_kv_lens_device = host_ints_to_device(
+            (allocated_lens, target_lens), torch.int32, batch.device
+        )
+    else:
+        cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+        nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
     tree_cache = batch.tree_cache
     req_to_token_pool = batch.req_to_token_pool
     req_pool_indices = batch.req_pool_indices

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_pin_memory_available
 
 if TYPE_CHECKING:
@@ -72,6 +73,13 @@ def resolve_track_slots(
 ) -> torch.Tensor:
     """Translate saved positions before an overlapping step can reuse a slot."""
     mapping = pool.req_index_to_mamba_ping_pong_track_buffer_mapping
+    if envs.SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS.get() and mapping.is_cuda:
+        # The positions as kernel arguments and the gather in one launch.
+        from sglang.kernels.ops.memory.small_copy import gather_at_host_positions
+
+        gathered = gather_at_host_positions(mapping, req_pool_indices, positions)
+        if gathered is not None:
+            return gathered
     device_positions = upload_track_metadata(
         positions, dtype=torch.int64, device=mapping.device
     )

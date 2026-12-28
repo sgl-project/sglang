@@ -174,3 +174,64 @@ def write_host_ints(dsts, values):
     # 1, so one compiled kernel serves all values of a given shape.
     encoded = tuple(tuple(16 * int(v) + 3 for v in row) for row in values)
     _write_host_ints_kernel[(1,)](tuple(dsts), encoded, num_warps=1)
+
+
+def host_ints_to_device(values_lists, dtype: torch.dtype, device) -> list:
+    """``[torch.tensor(v, dtype=dtype).to(device) for v in values_lists]`` in one launch.
+
+    Empty lists give empty tensors and no write.
+    """
+    outs = [torch.empty(len(v), dtype=dtype, device=device) for v in values_lists]
+    nonempty = [(o, v) for o, v in zip(outs, values_lists) if len(v)]
+    if nonempty:
+        write_host_ints(
+            tuple(o for o, _ in nonempty),
+            tuple(tuple(int(x) for x in v) for _, v in nonempty),
+        )
+    return outs
+
+
+@triton.jit
+def _gather_at_host_positions_kernel(
+    mapping, stride0, stride1, row_indices, out, encoded_pos
+):
+    for i in tl.static_range(len(encoded_pos)):
+        pos = encoded_pos[i] >> 4
+        row = tl.load(row_indices + i).to(tl.int64)
+        # mapping[row, clamp(pos, 0)], masked to 0 where pos < 0.
+        v = tl.load(mapping + row * stride0 + tl.maximum(pos, 0).to(tl.int64) * stride1)
+        v = tl.where(pos >= 0, v, tl.zeros_like(v))
+        tl.store(out + i, v)
+
+
+def gather_at_host_positions(mapping, row_indices, positions):
+    """``torch.where(pos >= 0, mapping[row_indices, pos.clamp(min=0)], 0)`` for a host
+    list ``positions``, in one launch with the positions as kernel arguments.
+
+    Returns None when the shapes do not fit (the caller keeps its own path).
+    """
+    n = len(positions)
+    if (
+        n == 0
+        or n > 64
+        or mapping.dim() != 2
+        or not mapping.is_cuda
+        or mapping.dtype not in (torch.int32, torch.int64)
+        or row_indices.dim() != 1
+        or row_indices.shape[0] != n
+        or not row_indices.is_cuda
+    ):
+        return None
+    out = torch.empty(n, dtype=mapping.dtype, device=mapping.device)
+    # Same encoding as write_host_ints: one compiled kernel per n.
+    encoded = tuple(16 * int(p) + 3 for p in positions)
+    _gather_at_host_positions_kernel[(1,)](
+        mapping,
+        mapping.stride(0),
+        mapping.stride(1),
+        row_indices,
+        out,
+        encoded,
+        num_warps=1,
+    )
+    return out

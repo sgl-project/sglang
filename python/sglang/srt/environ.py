@@ -1586,6 +1586,12 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # Speculative decode prelude: small host int lists (draft KV lengths, state
+    # track positions) travel as kernel arguments instead of H2D copies.
+    SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS = EnvBool(False)
+    # DSA multi-step draft backend: refresh the replay metadata of draft steps
+    # 2..K-1 from step 1 in two fused launches instead of per-tensor copies.
+    SGLANG_OPT_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY = EnvBool(False)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
