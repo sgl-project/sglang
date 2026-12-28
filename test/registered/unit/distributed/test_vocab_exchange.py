@@ -1,6 +1,7 @@
+import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -40,65 +41,44 @@ class _FakeGroup:
         )
 
 
-def _pair_stand_in(logits, softcap, valid_width, col_offset):
+def _row_argmax(logits, softcap, valid, start):
     """softcap_row_argmax on finite logits, without its CUDA kernel."""
-    value, index = logits[:, :valid_width].float().max(dim=-1)
-    return torch.stack([value, (index + col_offset).float()], dim=-1)
-
-
-class _GatherGroup:
-    def __init__(self, rank: int, peers: list[torch.Tensor]):
-        self.world_size = self.size = len(peers)
-        self.rank_in_group = rank
-        self._peers = peers
-
-    def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
-        torch.testing.assert_close(tensor, self._peers[self.rank_in_group])
-        return torch.cat(self._peers, dim=dim)
+    value, index = logits[:, :valid].max(dim=-1)
+    return torch.stack([value, (index + start).float()], dim=-1)
 
 
 class TestDistributedArgmax(CustomTestCase):
     def test_each_rank_gets_the_top1_of_its_own_rows(self):
-        world, rows, width, vocab = 4, 3, 8, 30
-        # Every rank projected the same gathered rows (rank-major blocks of 3).
-        gathered = torch.randn(world * rows, world * width)
+        # 4 ranks with 3 rows and 8 columns each; the last shard has 6 valid ones.
+        gathered = torch.randn(12, 32)
+        want = gathered[:, :30].argmax(dim=-1, keepdim=True)
         slices = [
-            VocabSlice(
-                start=p * width,
-                valid=max(0, min(width, vocab - p * width)),
-                vocab_size=vocab,
-            )
-            for p in range(world)
+            VocabSlice(start=start, valid=min(8, 30 - start), vocab_size=30)
+            for start in range(0, 32, 8)
         ]
-        with patch.object(vocab_exchange, "softcap_row_argmax", _pair_stand_in):
-            pairs = [
-                _pair_stand_in(
-                    gathered[:, p * width : (p + 1) * width], None, s.valid, s.start
+        shards = gathered.split(8, dim=1)
+        pairs = [_row_argmax(x, None, s.valid, s.start) for x, s in zip(shards, slices)]
+        # Whole blocks, blocks padded by one row, and rows every rank shares.
+        for rank, local_rows in itertools.product(range(4), (3, 2, None)):
+            layout = LogitsLayout(
+                kind="vocab", group="tp", vocab=slices[rank], local_rows=local_rows
+            )
+            group = Mock(world_size=4, rank_in_group=rank)
+            group.all_gather.return_value = torch.cat(pairs)
+            with (
+                self.subTest(rank=rank, local_rows=local_rows),
+                patch.object(vocab_exchange, "softcap_row_argmax", _row_argmax),
+            ):
+                got = distributed_argmax(shards[rank], layout, group=group)
+                torch.testing.assert_close(
+                    group.all_gather.call_args.args[0], pairs[rank]
                 )
-                for p, s in enumerate(slices)
-            ]
-            want = gathered[:, :vocab].argmax(dim=-1, keepdim=True)
-            # Whole blocks, blocks padded by one row, and rows every rank shares.
-            for local_rows in (rows, rows - 1, None):
-                for rank, vocab_slice in enumerate(slices):
-                    layout = LogitsLayout(
-                        kind="vocab",
-                        group="tp",
-                        vocab=vocab_slice,
-                        local_rows=local_rows,
-                    )
-                    with self.subTest(local_rows=local_rows, rank=rank):
-                        got = distributed_argmax(
-                            gathered[:, rank * width : (rank + 1) * width],
-                            layout,
-                            group=_GatherGroup(rank, pairs),
-                        )
-                        expected = (
-                            want
-                            if local_rows is None
-                            else want[rank * rows : rank * rows + local_rows]
-                        )
-                        self.assertEqual(got.tolist(), expected.tolist())
+                own = (
+                    slice(None)
+                    if local_rows is None
+                    else slice(rank * 3, rank * 3 + local_rows)
+                )
+                self.assertEqual(got.tolist(), want[own].tolist())
 
 
 class TestRowAllToAll(CustomTestCase):
