@@ -147,6 +147,22 @@ class Magi2SamplingParams(SamplingParams):
         req.num_frames = MAGI2_NUM_FRAMES
 
     @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return frozenset(
+            {
+                "audio_guidance_scale",
+                "generate_audio",
+                "preview_height",
+                "preview_width",
+                "refiner_audio_guidance_scale",
+                "refiner_guidance_scale",
+                "refiner_num_inference_steps",
+                "skimmed_guidance_scale",
+                "use_skimmed_guidance",
+            }
+        )
+
+    @classmethod
     def lower_video_request_kwargs(
         cls,
         request: Any,

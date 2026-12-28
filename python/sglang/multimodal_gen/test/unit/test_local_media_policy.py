@@ -25,7 +25,10 @@ from sglang.multimodal_gen.configs.sample.cosmos3_multiview import (
     Cosmos3MultiviewSamplingParams,
     validate_multiview_request,
 )
+from sglang.multimodal_gen.configs.sample.joy_echo import JoyEchoSamplingParams
+from sglang.multimodal_gen.configs.sample.magi2 import Magi2SamplingParams
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.sample.vidu_s3 import ViduS3SamplingParams
 from sglang.multimodal_gen.configs.sample.wan import Wan2_2_S2V_14B_SamplingParam
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
@@ -728,6 +731,96 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
             ):
                 bad_field = client.post("/v1/videos", **bad_request)
                 self.assertEqual(bad_field.status_code, 400, bad_field.text)
+
+    async def test_video_endpoint_forwards_declared_subclass_fields_and_rejects_unknown(
+        self,
+    ):
+        """Video requests must accept and forward declared subclass fields while rejecting undeclared ones."""
+
+        def build_joy_echo(**kwargs):
+            return JoyEchoSamplingParams(
+                prompt=kwargs.get("prompt", "test"),
+                enable_memory_bank=kwargs.get("enable_memory_bank", True),
+                reset_memory_bank=kwargs.get("reset_memory_bank", True),
+            )
+
+        with self._video_client(
+            sampling_params_cls=JoyEchoSamplingParams, build_params=build_joy_echo
+        ) as (client, handoff):
+            for request_kwargs in (
+                {
+                    "json": {
+                        "prompt": "test",
+                        "enable_memory_bank": False,
+                        "reset_memory_bank": False,
+                    }
+                },
+                {
+                    "files": {
+                        "prompt": (None, "test"),
+                        "enable_memory_bank": (None, "false"),
+                        "reset_memory_bank": (None, "false"),
+                    }
+                },
+            ):
+                resp = client.post("/v1/videos", **request_kwargs)
+                self.assertEqual(resp.status_code, 200, resp.text)
+                sp = handoff.call_args.args[1].sampling_params
+                self.assertIs(sp.enable_memory_bank, False)
+                self.assertIs(sp.reset_memory_bank, False)
+                await handoff.call_args.kwargs["resources"].aclose()
+
+            typo = client.post(
+                "/v1/videos", json={"prompt": "test", "enable_memory_banks": False}
+            )
+            self.assertEqual(typo.status_code, 400, typo.text)
+            self.assertIn("enable_memory_banks", typo.text)
+
+            bad_type = client.post(
+                "/v1/videos", json={"prompt": "test", "enable_memory_bank": "nope"}
+            )
+            self.assertEqual(bad_type.status_code, 400, bad_type.text)
+
+        def build_magi2(**kwargs):
+            return Magi2SamplingParams(
+                prompt=kwargs.get("prompt", "test"),
+                refiner_num_inference_steps=kwargs.get(
+                    "refiner_num_inference_steps", 5
+                ),
+            )
+
+        with self._video_client(
+            sampling_params_cls=Magi2SamplingParams, build_params=build_magi2
+        ) as (client, handoff):
+            resp = client.post(
+                "/v1/videos",
+                json={"prompt": "test", "refiner_num_inference_steps": 1},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(
+                handoff.call_args.args[1].sampling_params.refiner_num_inference_steps, 1
+            )
+            await handoff.call_args.kwargs["resources"].aclose()
+
+            wrong_model = client.post(
+                "/v1/videos", json={"prompt": "test", "enable_memory_bank": False}
+            )
+            self.assertEqual(wrong_model.status_code, 400, wrong_model.text)
+            self.assertIn("enable_memory_bank", wrong_model.text)
+
+        with self._video_client(
+            sampling_params_cls=SamplingParams,
+            build_params=lambda **kw: SamplingParams(prompt=kw.get("prompt", "test")),
+        ) as (client, _):
+            for field_name, value in (
+                ("enable_memory_bank", False),
+                ("use_diffusion_decoder", True),
+            ):
+                rejected = client.post(
+                    "/v1/videos", json={"prompt": "test", field_name: value}
+                )
+                self.assertEqual(rejected.status_code, 400, rejected.text)
+                self.assertIn(field_name, rejected.text)
 
     def test_health_router_openapi_has_no_duplicate_operation_ids(self):
         app = FastAPI()
