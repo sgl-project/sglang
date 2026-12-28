@@ -6,6 +6,7 @@ import torch
 from sglang.kernels.ops.memory.allocator import (
     alloc_decode_kernel,
     alloc_extend_kernel,
+    append_in_page,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -16,6 +17,20 @@ register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd"
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA or HIP")
 class TestPagedAllocator(CustomTestCase):
+    def test_in_page_append_preserves_other_slots(self):
+        for bs in (1, 127, 128, 129, 513):
+            table = torch.full((bs + 1, 70), -1, dtype=torch.int32, device="cuda")
+            rows = torch.arange(2 * bs, 0, -1, device="cuda")[1::2] // 2 + 1
+            lengths = torch.arange(2 * bs, device="cuda", dtype=torch.int32)[::2]
+            lengths.remainder_(63).add_(1)
+            slots = (rows * 3 * 64 + lengths).int()
+            table[rows, lengths - 1] = slots - 1
+            expected = table.clone()
+            expected[rows, lengths] = slots
+            out = append_in_page(table, rows, lengths)
+            torch.testing.assert_close(out, slots.long())
+            torch.testing.assert_close(table, expected)
+
     def test_masked_batch_scan_matches_reference(self):
         # Include batches below, at, and above the shared scan-width boundary.
         for batch_size, page_size, dtype, offset in itertools.product(

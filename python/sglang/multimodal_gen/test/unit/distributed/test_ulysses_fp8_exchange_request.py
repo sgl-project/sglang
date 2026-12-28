@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.runtime.layers.attention.ulysses_fp8_exchange import (
+from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchange import (
     request_wants_fp8_exchange,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (

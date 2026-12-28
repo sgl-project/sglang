@@ -17,6 +17,38 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
+class PackedQKVModule(torch.nn.Module):
+    def __init__(
+        self, num_k_heads: int, num_v_heads: int, head_k_dim: int, head_v_dim: int
+    ):
+        super().__init__()
+        self.num_k_heads = num_k_heads
+        self.num_v_heads = num_v_heads
+        self.head_k_dim = head_k_dim
+        self.head_v_dim = head_v_dim
+
+    @property
+    def mixed_qkv_dim(self) -> int:
+        return (
+            2 * self.num_k_heads * self.head_k_dim + self.num_v_heads * self.head_v_dim
+        )
+
+    def split_qkv(self, mixed_qkv: torch.Tensor):
+        q, k, v = torch.split(
+            mixed_qkv,
+            [
+                self.num_k_heads * self.head_k_dim,
+                self.num_k_heads * self.head_k_dim,
+                self.num_v_heads * self.head_v_dim,
+            ],
+            dim=-1,
+        )
+        q = q.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
+        k = k.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
+        v = v.view(1, mixed_qkv.shape[0], self.num_v_heads, self.head_v_dim)
+        return q, k, v
+
+
 class LinearAttentionCase:
     backend: str
     forward_mode: ForwardMode

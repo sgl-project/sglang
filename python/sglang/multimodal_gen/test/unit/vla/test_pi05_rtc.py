@@ -8,7 +8,7 @@ import torch
 
 from sglang.multimodal_gen.runtime.models.vlas import pi05_policy
 from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import Pi05PolicyModel
-from sglang.multimodal_gen.runtime.vla.pi05_rtc import (
+from sglang.multimodal_gen.runtime.vla.pi05.rtc import (
     Pi05RTCGuidance,
     rtc_guidance_weight,
     rtc_guided_velocity,

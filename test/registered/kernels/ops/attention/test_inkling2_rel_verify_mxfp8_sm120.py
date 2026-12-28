@@ -407,6 +407,14 @@ def _run_forced_splits(
     return (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref)
 
 
+def _run_partials_pair(q, kc, vc, pt, seq, bias, ks, vs):
+    args = (q, kc, vc, pt, seq, bias, SCALE)
+    kwargs = dict(window_size_left=None, k_scale=ks, v_scale=vs)
+    cuda = verify_sm120.rel_verify_mxfp8_partials_sm120(*args, **kwargs)
+    reference = decode_partials(*args, **kwargs)
+    return cuda, reference
+
+
 def test_seqlen_boundaries_parity():
     for idx, seqlen in enumerate(SEQLEN_BOUNDARIES):
         pt_cols = max(9, (seqlen + MXFP8_PAGE - 1) // MXFP8_PAGE + 1)
@@ -417,29 +425,8 @@ def test_seqlen_boundaries_parity():
         assert verify_sm120.can_use_rel_verify_mxfp8_sm120(
             q, kc, vc, pt, seq, bias, window_size_left=None, k_scale=ks, v_scale=vs
         )
-        o_cuda, m_cuda, l_cuda = verify_sm120.rel_verify_mxfp8_partials_sm120(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            window_size_left=None,
-            k_scale=ks,
-            v_scale=vs,
-        )
-        o_ref, m_ref, l_ref = decode_partials(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            window_size_left=None,
-            k_scale=ks,
-            v_scale=vs,
+        (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref) = _run_partials_pair(
+            q, kc, vc, pt, seq, bias, ks, vs
         )
         _assert_partials_and_combine_close(
             o_cuda, m_cuda, l_cuda, o_ref, m_ref, l_ref, gate, sinks
@@ -464,29 +451,8 @@ def test_batch_1_to_8_heterogeneous_parity(batch):
         assert verify_sm120.can_use_rel_verify_mxfp8_sm120(
             q, kc, vc, pt, seq, bias, window_size_left=None, k_scale=ks, v_scale=vs
         )
-        o_cuda, m_cuda, l_cuda = verify_sm120.rel_verify_mxfp8_partials_sm120(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            window_size_left=None,
-            k_scale=ks,
-            v_scale=vs,
-        )
-        o_ref, m_ref, l_ref = decode_partials(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            window_size_left=None,
-            k_scale=ks,
-            v_scale=vs,
+        (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref) = _run_partials_pair(
+            q, kc, vc, pt, seq, bias, ks, vs
         )
         _assert_partials_and_combine_close(
             o_cuda, m_cuda, l_cuda, o_ref, m_ref, l_ref, gate, sinks
@@ -512,11 +478,8 @@ def test_fp64_reference_parity():
     q, kc, vc, pt, seq, bias, ks, vs, _, _ = _make_inputs(
         [33, 200], pt_cols=8, seed=1234
     )
-    o_cuda, m_cuda, l_cuda = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        q, kc, vc, pt, seq, bias, SCALE, window_size_left=None, k_scale=ks, v_scale=vs
-    )
-    o_ref, m_ref, l_ref = decode_partials(
-        q, kc, vc, pt, seq, bias, SCALE, window_size_left=None, k_scale=ks, v_scale=vs
+    (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref) = _run_partials_pair(
+        q, kc, vc, pt, seq, bias, ks, vs
     )
     fp64_ref = _fp64_paged_attention_ref(q, kc, vc, ks, vs, pt, seq, bias, SCALE)
     cuda_comb = _combine_partials_fp64(o_cuda, m_cuda, l_cuda)
@@ -531,11 +494,8 @@ def test_nan_propagation_and_out_of_split_immunity():
         [8], pt_cols=8, seed=2001, bias_1023_spike=False
     )
     bias[0, 0, 0] = float("nan")
-    o_cuda, m_cuda, l_cuda = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        q, kc, vc, pt, seq, bias, SCALE, window_size_left=None, k_scale=ks, v_scale=vs
-    )
-    o_ref, m_ref, l_ref = decode_partials(
-        q, kc, vc, pt, seq, bias, SCALE, window_size_left=None, k_scale=ks, v_scale=vs
+    (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref) = _run_partials_pair(
+        q, kc, vc, pt, seq, bias, ks, vs
     )
     assert m_cuda[0, 0, 0, 0].item() == float("-inf")
     assert torch.isnan(l_cuda[0, 0, 0, 0])
@@ -548,29 +508,8 @@ def test_nan_propagation_and_out_of_split_immunity():
         [64], pt_cols=8, seed=2002, bias_1023_spike=False
     )
     q2[0, 0, :] = float("nan")
-    o_c2, m_c2, l_c2 = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        q2,
-        kc2,
-        vc2,
-        pt2,
-        seq2,
-        bias2,
-        SCALE,
-        window_size_left=None,
-        k_scale=ks2,
-        v_scale=vs2,
-    )
-    o_r2, m_r2, l_r2 = decode_partials(
-        q2,
-        kc2,
-        vc2,
-        pt2,
-        seq2,
-        bias2,
-        SCALE,
-        window_size_left=None,
-        k_scale=ks2,
-        v_scale=vs2,
+    (o_c2, m_c2, l_c2), (o_r2, m_r2, l_r2) = _run_partials_pair(
+        q2, kc2, vc2, pt2, seq2, bias2, ks2, vs2
     )
     assert torch.isnan(l_c2[0, 0, 0, 0])
     assert torch.equal(torch.isnan(l_c2), torch.isnan(l_r2))
@@ -581,24 +520,10 @@ def test_nan_propagation_and_out_of_split_immunity():
     clean = _make_inputs([40, 140], pt_cols=12, seed=2003, poison_unused=False)
     poisoned = _make_inputs([40, 140], pt_cols=12, seed=2003, poison_unused=True)
     o_cl, m_cl, l_cl = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        clean[0],
-        clean[1],
-        clean[2],
-        clean[3],
-        clean[4],
-        clean[5],
-        SCALE,
-        window_size_left=None,
-        k_scale=clean[6],
-        v_scale=clean[7],
+        *clean[:6], SCALE, window_size_left=None, k_scale=clean[6], v_scale=clean[7]
     )
     o_po, m_po, l_po = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        poisoned[0],
-        poisoned[1],
-        poisoned[2],
-        poisoned[3],
-        poisoned[4],
-        poisoned[5],
+        *poisoned[:6],
         SCALE,
         window_size_left=None,
         k_scale=poisoned[6],
@@ -657,11 +582,8 @@ def test_bf16_max_bias_and_bulk_fma_witnesses():
         [64], pt_cols=8, seed=3001, bias_1023_spike=False
     )
     bias[:, :, :64] = torch.finfo(torch.bfloat16).max
-    o_cuda, m_cuda, l_cuda = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        q, kc, vc, pt, seq, bias, SCALE, window_size_left=None, k_scale=ks, v_scale=vs
-    )
-    o_ref, m_ref, l_ref = decode_partials(
-        q, kc, vc, pt, seq, bias, SCALE, window_size_left=None, k_scale=ks, v_scale=vs
+    (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref) = _run_partials_pair(
+        q, kc, vc, pt, seq, bias, ks, vs
     )
     _assert_partials_and_combine_close(
         o_cuda, m_cuda, l_cuda, o_ref, m_ref, l_ref, gate, sinks
@@ -713,11 +635,8 @@ def test_ue8m0_scale_edges():
     seq = torch.tensor([8], dtype=torch.int32, device="cuda")
     bias = torch.zeros((QLEN, HEADS, REL_EXTENT), dtype=torch.bfloat16, device="cuda")
 
-    o_cuda, m_cuda, l_cuda = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        q, kc, vc, pt, seq, bias, SCALE, window_size_left=None, k_scale=ks, v_scale=vs
-    )
-    o_ref, m_ref, l_ref = decode_partials(
-        q, kc, vc, pt, seq, bias, SCALE, window_size_left=None, k_scale=ks, v_scale=vs
+    (o_cuda, m_cuda, l_cuda), (o_ref, m_ref, l_ref) = _run_partials_pair(
+        q, kc, vc, pt, seq, bias, ks, vs
     )
     fp64_ref = _fp64_paged_attention_ref(q, kc, vc, ks, vs, pt, seq, bias, SCALE)
     assert m_cuda[0, 0, 0, 0].item() > 0.1
@@ -748,29 +667,8 @@ def test_ue8m0_scale_edges():
     q2[:, :, 64:96] = -0.125
     q2[:, :, 96:128] = float(2.0**-126)
     seq2 = torch.tensor([128], dtype=torch.int32, device="cuda")
-    o_c2, m_c2, l_c2 = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        q2,
-        kc2,
-        vc2,
-        pt,
-        seq2,
-        bias,
-        SCALE,
-        window_size_left=None,
-        k_scale=ks2,
-        v_scale=vs2,
-    )
-    o_r2, m_r2, l_r2 = decode_partials(
-        q2,
-        kc2,
-        vc2,
-        pt,
-        seq2,
-        bias,
-        SCALE,
-        window_size_left=None,
-        k_scale=ks2,
-        v_scale=vs2,
+    (o_c2, m_c2, l_c2), (o_r2, m_r2, l_r2) = _run_partials_pair(
+        q2, kc2, vc2, pt, seq2, bias, ks2, vs2
     )
     fp64_ref2 = _fp64_paged_attention_ref(q2, kc2, vc2, ks2, vs2, pt, seq2, bias, SCALE)
     torch.testing.assert_close(
@@ -781,29 +679,8 @@ def test_ue8m0_scale_edges():
 
     # e=255 (UE8M0 NaN) propagates NaN identically to decode_partials.
     ks2[1, :, 0, 0, 0] = 255
-    o_c3, m_c3, l_c3 = verify_sm120.rel_verify_mxfp8_partials_sm120(
-        q2,
-        kc2,
-        vc2,
-        pt,
-        seq2,
-        bias,
-        SCALE,
-        window_size_left=None,
-        k_scale=ks2,
-        v_scale=vs2,
-    )
-    o_r3, m_r3, l_r3 = decode_partials(
-        q2,
-        kc2,
-        vc2,
-        pt,
-        seq2,
-        bias,
-        SCALE,
-        window_size_left=None,
-        k_scale=ks2,
-        v_scale=vs2,
+    (o_c3, m_c3, l_c3), (o_r3, m_r3, l_r3) = _run_partials_pair(
+        q2, kc2, vc2, pt, seq2, bias, ks2, vs2
     )
     assert torch.isnan(l_r3[0]).all()
     assert torch.isnan(o_r3[0]).all()
@@ -1113,30 +990,9 @@ def test_cuda_graph_capture_and_mutated_replay():
         [16 * MXFP8_PAGE, 16 * MXFP8_PAGE], pt_cols=16, seed=6001
     )
     seq.copy_(torch.tensor([1200, 33], dtype=torch.int32, device="cuda"))
-    # Warm up JIT and Triton before graph capture.
-    combine_gate_sink(
-        *rel_bias_partials(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            None,
-            window_size_left=None,
-            verify=True,
-            k_scale=ks,
-            v_scale=vs,
-        ),
-        gate=gate,
-        sinks=sinks,
-    )
-    torch.cuda.synchronize()
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        partials = rel_bias_partials(
+    def run_partials():
+        return rel_bias_partials(
             q,
             kc,
             vc,
@@ -1150,6 +1006,14 @@ def test_cuda_graph_capture_and_mutated_replay():
             k_scale=ks,
             v_scale=vs,
         )
+
+    # Warm up JIT and Triton before graph capture.
+    combine_gate_sink(*run_partials(), gate=gate, sinks=sinks)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        partials = run_partials()
         out_graph = combine_gate_sink(*partials, gate=gate, sinks=sinks)
 
     total_valid_pages = 32
@@ -1214,20 +1078,7 @@ def test_cuda_graph_capture_and_mutated_replay():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        o_s, m_s, l_s = rel_bias_partials(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            None,
-            window_size_left=None,
-            verify=True,
-            k_scale=ks,
-            v_scale=vs,
-        )
+        o_s, m_s, l_s = run_partials()
         y_s = combine_gate_sink(o_s, m_s, l_s, gate=gate, sinks=sinks)
     torch.cuda.current_stream().wait_stream(stream)
     _assert_partials_and_combine_close(o_s, m_s, l_s, o_ref, m_ref, l_ref, gate, sinks)
@@ -1313,36 +1164,39 @@ def test_pdl_delayed_producer_sync():
     fn = verify_sm120._module().rel_verify_full_mxfp8
     scratch = torch.empty((1,), dtype=torch.int64, device="cuda")
 
+    def launch(delay):
+        _delayed_pdl_producer[(1,)](
+            seq_live,
+            q_live,
+            kc_ref_u8,
+            kc_live_u8,
+            vc_ref_u8,
+            vc_live_u8,
+            scratch,
+            q_live.numel(),
+            n_kv,
+            64,
+            delay,
+            launch_pdl=True,
+        )
+        fn(
+            q_live,
+            kc_live,
+            vc_live,
+            k_words,
+            v_words,
+            pt,
+            seq_live,
+            bias,
+            o_out,
+            m_out,
+            l_out,
+            float(SCALE),
+            splits,
+        )
+
     # Warm up both kernels before timing-sensitive overlap.
-    _delayed_pdl_producer[(1,)](
-        seq_live,
-        q_live,
-        kc_ref_u8,
-        kc_live_u8,
-        vc_ref_u8,
-        vc_live_u8,
-        scratch,
-        q_live.numel(),
-        n_kv,
-        64,
-        16,
-        launch_pdl=True,
-    )
-    fn(
-        q_live,
-        kc_live,
-        vc_live,
-        k_words,
-        v_words,
-        pt,
-        seq_live,
-        bias,
-        o_out,
-        m_out,
-        l_out,
-        float(SCALE),
-        splits,
-    )
+    launch(16)
     torch.cuda.synchronize()
 
     seq_live.zero_()
@@ -1354,35 +1208,7 @@ def test_pdl_delayed_producer_sync():
     l_out.fill_(float("nan"))
     torch.cuda.synchronize()
 
-    _delayed_pdl_producer[(1,)](
-        seq_live,
-        q_live,
-        kc_ref_u8,
-        kc_live_u8,
-        vc_ref_u8,
-        vc_live_u8,
-        scratch,
-        q_live.numel(),
-        n_kv,
-        64,
-        250_000,
-        launch_pdl=True,
-    )
-    fn(
-        q_live,
-        kc_live,
-        vc_live,
-        k_words,
-        v_words,
-        pt,
-        seq_live,
-        bias,
-        o_out,
-        m_out,
-        l_out,
-        float(SCALE),
-        splits,
-    )
+    launch(250_000)
     _assert_partials_and_combine_close(
         o_out, m_out, l_out, o_exp, m_exp, l_exp, gate, sinks
     )
