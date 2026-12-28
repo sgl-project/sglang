@@ -401,6 +401,7 @@ class StagingBuffer:
         custom_mem_pool=None,
     ):
         self.size_bytes = size_bytes
+        self.nixl_poisoned = False
         if isinstance(device, str):
             device = torch.device(device)
 
