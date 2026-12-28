@@ -5,7 +5,6 @@ interleaved RoPE, and the MHA/MLA/DSA prepare and core forward paths using
 stubbed NPU/kernel boundaries.
 """
 
-import os
 import unittest
 from functools import partial
 from itertools import product
@@ -836,28 +835,34 @@ class TestForwardDsaPrepare(CustomTestCase):
     def _alt_patches(self, order=None):
         # CPU runners: torch.npu may be absent or stream-less; swap in a
         # stub namespace so the overlap branch is drivable end to end.
+        active_stream = [None]
+
         class _NullStreamCtx:
             def __init__(self, s):
                 self.s = s
+                self.previous = None
 
             def __enter__(self):
+                self.previous = active_stream[0]
+                active_stream[0] = self.s
                 return self.s
 
             def __exit__(self, *exc):
+                active_stream[0] = self.previous
                 return False
 
         def _wait_event(*args, **kwargs):
             if order is not None:
                 order.append("main.wait_event")
 
-        # A single fixed main stream, so tests can assert which event it
-        # waited on (the alt-stream overlap event vs the serial q_event).
+        # Track the logical stream selected by torch.npu.stream().
         main_stream = SimpleNamespace(wait_event=MagicMock(side_effect=_wait_event))
+        active_stream[0] = main_stream
         stub = SimpleNamespace(
             stream=_NullStreamCtx,
             # forward_dsa_prepare_npu syncs via _main_stream.wait_event(...)
             # around the alt-stream overlap.
-            current_stream=lambda: main_stream,
+            current_stream=lambda: active_stream[0],
         )
         return (
             # create=True: CPU-only torch builds have no torch.npu attribute
@@ -885,18 +890,118 @@ class TestForwardDsaPrepare(CustomTestCase):
     def test_alt_stream_nope_overlap_runs_indexer_concurrently(self):
         m = _module()
         order = []
+
+        indexer_streams = []
+
+        def _run_indexer(*args, **kwargs):
+            indexer_streams.append(torch.npu.current_stream())
+            return order.append("indexer") or "topk"
+
         m.indexer = MagicMock(
-            side_effect=lambda *a, **kw: order.append("indexer") or "topk",
+            side_effect=_run_indexer,
             rotary_emb=None,
         )
         stream = self._alt_stream(order)
         gather = MagicMock()
+        project_streams = []
+        norm_streams = []
+        matmul_streams = []
+        original_project_q = mod._project_q
+
+        def _project_q(*args, **kwargs):
+            project_streams.append(torch.npu.current_stream())
+            return original_project_q(*args, **kwargs)
+
+        def _kv_a_layernorm(x):
+            norm_streams.append(torch.npu.current_stream())
+            return x
+
+        def _batch_matmul_transpose(q, w, **kwargs):
+            matmul_streams.append(torch.npu.current_stream())
+            return torch.einsum("thd,hdv->thv", q, w)
+
+        m.kv_a_layernorm = MagicMock(side_effect=_kv_a_layernorm)
 
         npu_patch, record_patch, main_stream = self._alt_patches(order)
         with (
             # override(), not patch.dict: with frozen env reads the
             # os.environ patch is invisible to envs...get(); override()
             # drops the frozen cache so the gate sees the new value.
+            mod.envs.SGLANG_NPU_USE_MULTI_STREAM.override(True),
+            patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
+            patch.object(mod, "dsa_use_prefill_cp", return_value=False),
+            patch.object(mod, "is_npu_arch35", return_value=True),
+            patch.object(mod, "_project_q", side_effect=_project_q),
+            npu_patch,
+            record_patch,
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=1),
+            ),
+            patch.object(mod, "get_mla_dcp_backend", return_value=_dcp_backend()),
+            patch.object(mod.dcp_comm, "all_gather_q_for_mla_decode", gather),
+            patch.object(
+                mod,
+                "batch_matmul_transpose",
+                side_effect=_batch_matmul_transpose,
+            ),
+            patch.object(
+                mod,
+                "maybe_capture_indexer_topk",
+                side_effect=lambda layer_id, topk: topk,
+            ),
+        ):
+            m.alt_stream = stream
+            result = mod.forward_dsa_prepare_npu(
+                m,
+                positions=torch.arange(_TOKENS),
+                hidden_states=_zeros(_TOKENS, 8),
+                forward_batch=self._decode_batch(),
+                zero_allocator="zero",
+                input_on_attn_tp_slices=False,
+                prev_topk_indices=None,
+            )
+
+        # The projections were queued on the alt stream first, the indexer
+        # then ran on the main stream *before* the main stream waited on the
+        # alt-stream event — that interleaving is the overlap this branch
+        # exists for, and it also rules out a silent fallback to the serial
+        # path (which waits before running the indexer).
+        self.assertEqual(
+            order,
+            ["alt.wait_stream", "alt.record_event", "indexer", "main.wait_event"],
+        )
+        m.indexer.assert_called_once()
+        self.assertEqual(indexer_streams, [main_stream])
+        self.assertEqual(project_streams, [stream])
+        self.assertEqual(matmul_streams, [stream])
+        self.assertEqual(norm_streams, [stream])
+        stream.wait_stream.assert_called_once_with(main_stream)
+        # The main stream must wait on exactly the event recorded on the alt
+        # stream around the overlapped projections.
+        main_stream.wait_event.assert_called_once_with(stream.event)
+        q_pe, k_pe, q_nope_out, k_nope, topk_indices = result[:5]
+        self.assertEqual(tuple(q_pe.shape), (_TOKENS, _HEADS, _ROPE))
+        self.assertEqual(tuple(k_pe.shape), (_TOKENS, 1, _ROPE))
+        self.assertEqual(tuple(q_nope_out.shape), (_TOKENS, _HEADS, _KV_LORA))
+        self.assertEqual(tuple(k_nope.shape), (_TOKENS, 1, _KV_LORA))
+        self.assertEqual(topk_indices, "topk")
+
+    def test_alt_stream_nope_overlap_falls_back_for_rope_indexer(self):
+        """An indexer with RoPE must keep the serial stream ordering."""
+        m = _module()
+        order = []
+        m.indexer = MagicMock(
+            side_effect=lambda *a, **kw: order.append("indexer") or "topk",
+            rotary_emb=object(),
+        )
+        stream = self._alt_stream(order)
+        gather = MagicMock()
+
+        npu_patch, record_patch, main_stream = self._alt_patches(order)
+        with (
             mod.envs.SGLANG_NPU_USE_MULTI_STREAM.override(True),
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
@@ -933,26 +1038,13 @@ class TestForwardDsaPrepare(CustomTestCase):
                 prev_topk_indices=None,
             )
 
-        # The projections were queued on the alt stream first, the indexer
-        # then ran on the main stream *before* the main stream waited on the
-        # alt-stream event — that interleaving is the overlap this branch
-        # exists for, and it also rules out a silent fallback to the serial
-        # path (which waits before running the indexer).
         self.assertEqual(
             order,
-            ["alt.wait_stream", "alt.record_event", "indexer", "main.wait_event"],
+            ["alt.wait_stream", "alt.record_event", "main.wait_event", "indexer"],
         )
         m.indexer.assert_called_once()
-        stream.wait_stream.assert_called_once_with(main_stream)
-        # The main stream must wait on exactly the event recorded on the alt
-        # stream around the overlapped projections.
         main_stream.wait_event.assert_called_once_with(stream.event)
-        q_pe, k_pe, q_nope_out, k_nope, topk_indices = result[:5]
-        self.assertEqual(tuple(q_pe.shape), (_TOKENS, _HEADS, _ROPE))
-        self.assertEqual(tuple(k_pe.shape), (_TOKENS, 1, _ROPE))
-        self.assertEqual(tuple(q_nope_out.shape), (_TOKENS, _HEADS, _KV_LORA))
-        self.assertEqual(tuple(k_nope.shape), (_TOKENS, 1, _KV_LORA))
-        self.assertEqual(topk_indices, "topk")
+        self.assertEqual(result[4], "topk")
 
     def test_alt_stream_nope_overlap_respects_replicate(self):
         """The overlap branch must follow _dcp_q_mode, not hardcode q_b_proj.
@@ -973,14 +1065,18 @@ class TestForwardDsaPrepare(CustomTestCase):
 
         m = _module(
             dcp_size=2,
-            fused_qkv_a_proj_with_mqa=lambda h: (torch.cat([x, _zeros(_TOKENS, _KV_LORA + _ROPE)], dim=1), None),
+            fused_qkv_a_proj_with_mqa=lambda h: (
+                torch.cat([x, _zeros(_TOKENS, _KV_LORA + _ROPE)], dim=1),
+                None,
+            ),
         )
         order = []
         m.indexer = MagicMock(
             # A real int tensor: the partial path feeds it straight into
             # dcp_layout.remap_dcp_sparse_indices, which needs tensor ops.
-            side_effect=lambda *a, **kw: order.append("indexer")
-            or torch.arange(_TOKENS, dtype=torch.int64),
+            side_effect=lambda *a, **kw: (
+                order.append("indexer") or torch.arange(_TOKENS, dtype=torch.int64)
+            ),
             rotary_emb=None,
         )
         m.is_dcp_q_replicate_phase = partial(MLA.is_dcp_q_replicate_phase, m)
@@ -1060,13 +1156,9 @@ class TestForwardDsaPrepare(CustomTestCase):
         # slice is 2 * kc, so mixing in m.w_kc (plain kc) or broadcasting
         # instead of the per-rank einsum produces a visible mismatch.
         q_pe, k_pe, q_nope_out, k_nope, _ = result[:5]
-        q_ref = torch.nn.functional.linear(x, weight).view(
-            -1, _HEADS * 2, _HEAD_DIM
-        )
+        q_ref = torch.nn.functional.linear(x, weight).view(-1, _HEADS * 2, _HEAD_DIM)
         q_nope_ref, q_pe_ref = q_ref.split([_NOPE, _ROPE], dim=-1)
-        expected_q_nope_out = torch.einsum(
-            "thd,hdv->thv", q_nope_ref, m.w_kc_qrep
-        )
+        expected_q_nope_out = torch.einsum("thd,hdv->thv", q_nope_ref, m.w_kc_qrep)
         torch.testing.assert_close(q_nope_out, expected_q_nope_out)
         torch.testing.assert_close(q_pe, q_pe_ref)
         # latent_cache is all zeros here, so k_nope must be too.
