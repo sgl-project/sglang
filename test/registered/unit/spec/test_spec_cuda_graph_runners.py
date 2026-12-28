@@ -17,7 +17,6 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     AdaptiveController,
     SpecRuntimeState,
 )
-from sglang.srt.speculative.base_spec_worker import EagleDraftWorkerBase
 from sglang.srt.speculative.clover_worker import CloverWorker
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
@@ -42,13 +41,15 @@ from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
 
 def _bare(cls, **attrs):
     """A stand-in for a ``cls`` worker, whose constructor loads models: the
-    attributes its cuda_graph_runners() reads, with that method and the class's
+    attributes its cuda_graph_runners() reads, with that method and any
     draft_worker property evaluated on them. The spec makes a read of any other
     instance attribute fail."""
     worker = MagicMock(spec=cls, **attrs)
     draft_worker = inspect.getattr_static(cls, "draft_worker", None)
     if isinstance(draft_worker, property):
         worker.draft_worker = draft_worker.fget(worker)
+    if hasattr(cls, "draft_model_runners"):
+        worker.draft_model_runners = MethodType(cls.draft_model_runners, worker)
     worker.cuda_graph_runners = MethodType(cls.cuda_graph_runners, worker)
     return worker
 
@@ -59,8 +60,8 @@ def _model_runner(prefill=None, decode=None):
     )
 
 
-def _tp_worker(*model_runners):
-    return _bare(TpModelWorker, model_runner_list=list(model_runners))
+def _tp_worker(model_runner):
+    return _bare(TpModelWorker, model_runner=model_runner)
 
 
 def _eagle_draft(cls):
@@ -68,7 +69,7 @@ def _eagle_draft(cls):
     # decode and draft-extend graphs on the draft worker itself.
     return _bare(
         cls,
-        draft_worker=_tp_worker(_model_runner(prefill="draft prefill")),
+        draft_runner=_model_runner(prefill="draft prefill"),
         cuda_graph_runner="draft decode",
         cuda_graph_runner_for_draft_extend="draft extend",
     )
@@ -96,10 +97,9 @@ CASES = {
     "frozen_kv_mtp": (
         FrozenKVMTPWorkerV2,
         lambda: {
-            # This draft worker is its own TpModelWorker.
             "_draft_worker": _bare(
                 FrozenKVMTPDraftWorker,
-                model_runner_list=[_model_runner(prefill="draft prefill")],
+                draft_runner=_model_runner(prefill="draft prefill"),
                 cuda_graph_runner="draft decode",
                 cuda_graph_runner_for_draft_extend=None,
             ),
@@ -112,10 +112,10 @@ CASES = {
         lambda: {
             "_draft_worker": _bare(
                 MultiLayerEagleDraftWorker,
-                draft_worker=_tp_worker(
+                draft_runner_list=[
                     _model_runner(prefill="step 0 prefill"),
                     _model_runner(prefill="step 1 prefill"),
-                ),
+                ],
                 cuda_graph_runner=None,
                 # A composite: the per-step runners hold the graphs.
                 cuda_graph_runner_for_draft_extend=SimpleNamespace(
@@ -128,7 +128,8 @@ CASES = {
     "dflash": (
         DFlashWorkerV2,
         lambda: {
-            "_draft_worker": _tp_worker(_model_runner(decode="draft decode")),
+            "_hosts_draft": True,
+            "draft_model_runner": _model_runner(decode="draft decode"),
             "_aux_graph_runner": "draft aux",
         },
         ["draft decode", "draft aux"],
@@ -136,7 +137,8 @@ CASES = {
     "dmtp": (
         DMTPWorkerV2,
         lambda: {
-            "_draft_worker": _tp_worker(_model_runner(decode="draft decode")),
+            "_hosts_draft": True,
+            "draft_model_runner": _model_runner(decode="draft decode"),
             "_aux_graph_runner": "draft aux",
             "_mtp": _eagle_draft(EagleDraftWorker),
         },
@@ -144,20 +146,23 @@ CASES = {
     ),
     "clover": (
         CloverWorker,
-        lambda: {"_draft_worker": None, "draft_graph": "clover draft"},
+        lambda: {"draft_graph": "clover draft"},
         ["clover draft"],
     ),
     "dspark_last_pp_stage": (
         DSparkWorkerV2,
-        lambda: {"_draft_worker": _tp_worker(_model_runner(decode="draft decode"))},
+        lambda: {
+            "_hosts_draft": True,
+            "draft_model_runner": _model_runner(decode="draft decode"),
+        },
         ["draft decode"],
     ),
     "dspark_non_last_pp_stage": (
         DSparkWorkerV2,
-        lambda: {"_draft_worker": None},
+        lambda: {"_hosts_draft": False},
         [],
     ),
-    "dfly": (DFlyWorkerV2, lambda: {"_draft_worker": None}, []),
+    "dfly": (DFlyWorkerV2, lambda: {}, []),
     "ngram": (NGRAMWorker, lambda: {}, []),
     "uno": (
         UnoWorkerV2,
@@ -196,43 +201,54 @@ class TestSpecCudaGraphRunners(CustomTestCase):
             )
 
         controller = AdaptiveController(worker=None, policy=None)
-        controller.register(state(1))
+        active = state(1)
+        controller.register(active)
         controller.register(state(3))
+        target = _tp_worker(_model_runner(decode=active.target_graph_runner))
         draft = _bare(
             EagleDraftWorker,
-            draft_worker=_tp_worker(_model_runner(prefill="draft prefill")),
-            cuda_graph_runner="draft decode 1",
-            cuda_graph_runner_for_draft_extend="draft extend 1",
+            draft_runner=_model_runner(prefill="draft prefill"),
+            cuda_graph_runner=active.cuda_graph_runner,
+            cuda_graph_runner_for_draft_extend=active.cuda_graph_runner_for_draft_extend,
         )
         worker = _bare(
-            EAGLEWorkerV2, _draft_worker=draft, adaptive_controller=controller
+            EAGLEWorkerV2,
+            _target_worker=target,
+            _draft_worker=draft,
+            adaptive_controller=controller,
         )
 
-        # The active state's runners repeat; release_graph_runners frees each once.
+        # Target owns the active verify runner; draft excludes it so usage sums stay disjoint.
+        self.assertEqual(set(_captured(target)), {"verify 1"})
         self.assertEqual(
             set(_captured(worker)),
             {
                 "draft prefill",
                 "draft decode 1",
-                "verify 1",
                 "draft extend 1",
                 "draft decode 3",
                 "verify 3",
                 "draft extend 3",
             },
         )
+        self.assertTrue(set(_captured(target)).isdisjoint(_captured(worker)))
 
     def test_a_draft_worker_that_captured_nothing_lists_nothing(self):
         """The runner fields default to None, so a draft worker whose capture
         never set them does not fail shutdown."""
-        self.assertIsNone(EagleDraftWorkerBase.cuda_graph_runner)
-        self.assertIsNone(EagleDraftWorkerBase.cuda_graph_runner_for_draft_extend)
+        for cls in (
+            EagleDraftWorker,
+            MultiLayerEagleDraftWorker,
+            FrozenKVMTPDraftWorker,
+        ):
+            self.assertIsNone(cls.cuda_graph_runner)
+            self.assertIsNone(cls.cuda_graph_runner_for_draft_extend)
         draft = _bare(
             EagleDraftWorker,
-            draft_worker=_tp_worker(_model_runner()),
-            cuda_graph_runner=EagleDraftWorkerBase.cuda_graph_runner,
+            draft_runner=_model_runner(),
+            cuda_graph_runner=EagleDraftWorker.cuda_graph_runner,
             cuda_graph_runner_for_draft_extend=(
-                EagleDraftWorkerBase.cuda_graph_runner_for_draft_extend
+                EagleDraftWorker.cuda_graph_runner_for_draft_extend
             ),
         )
         worker = _bare(EAGLEWorkerV2, _draft_worker=draft, adaptive_controller=None)
