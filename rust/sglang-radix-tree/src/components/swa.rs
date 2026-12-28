@@ -29,6 +29,7 @@ pub struct SwaComponent {
     sliding_window_size: usize,
     /// Per-request rings are rebuilt by the request and do not gate tree reuse.
     swa_req_ring: bool,
+    preserve_full_ids: bool,
 }
 
 impl SwaComponent {
@@ -51,7 +52,14 @@ impl SwaComponent {
         SwaComponent {
             sliding_window_size,
             swa_req_ring: params.swa_req_ring,
+            preserve_full_ids: false,
         }
+    }
+
+    /// Keep the node's FULL IDs during unlocked window recovery.
+    pub fn preserving_full_ids(mut self) -> Self {
+        self.preserve_full_ids = true;
+        self
     }
 
     /// Cap a fresh in-window SWA leaf at one page-aligned window so locking it pins
@@ -455,7 +463,6 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         total_prefix_len: usize,
         value_slice: Tensor,
         params: &InsertParams<'_, K>,
-        preserve_full_ids: bool,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) -> usize {
@@ -483,7 +490,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         if swa_evicted_seqlen <= total_prefix_len {
             // Branch 1: entire value_slice is within SWA window — recover
             result.record_adopted_range(SWA, total_prefix_len, total_prefix_len + prefix_len);
-            if node.device_lock_ref(FULL) > 0 || preserve_full_ids {
+            if node.device_lock_ref(FULL) > 0 || self.preserve_full_ids {
                 cache_actions.push(Box::new(RecoverSwaWithLockedFull {
                     node_id: node.id,
                     kept_full: node.device_value(FULL).shallow_clone(),
@@ -508,7 +515,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             let start_idx = swa_evicted_seqlen - total_prefix_len;
             result.record_adopted_range(SWA, swa_evicted_seqlen, total_prefix_len + prefix_len);
             let node_ext_id = node.id;
-            let preserve_full = node.device_lock_ref(FULL) > 0 || preserve_full_ids;
+            let preserve_full = node.device_lock_ref(FULL) > 0 || self.preserve_full_ids;
             let full_len = node.device_value_len(FULL);
             let old_full =
                 node.device_value(FULL)

@@ -4,7 +4,10 @@ import gc
 
 import torch
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+    clear_flashinfer_cute_dsl_cache,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
@@ -183,6 +186,8 @@ class MemoryOccupationController:
         self._move_modules(list(restore_map.keys()), "cpu")
         # gather indices that packed vision attention caches per layout
         release_packed_segment_indices()
+        # per-device FlashInfer cute-dsl workspaces and planned wrappers
+        clear_flashinfer_cute_dsl_cache()
         self._clear_torch_device_cache()
         return restore_map
 

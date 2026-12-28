@@ -15,7 +15,7 @@ When using the diffusers backend, `--attention-backend` is passed through to dif
 `set_attention_backend` (e.g., `flash`, `_flash_3_hub`, `sage`, `xformers`, `native`).
 
 - **CUDA**: prefers FlashAttention (FA3/FA4) when supported; otherwise falls back to PyTorch SDPA. On SM100/SM103 (B200/B300), dense non-causal fp16/bf16 native attention prefers cuDNN SDPA and falls back to FA4 if cuDNN has no compatible kernel.
-- **ROCm**: on Instinct (CDNA, gfx9) GPUs, defaults to `aiter` when `--attention-backend` is not set; on Radeon (RDNA) GPUs, use `torch_sdpa`. `aiter_sage`, `aiter_quant` and `torch_sdpa` can be selected explicitly. FlashAttention dispatches through FA3, which is CUDA-only, so `fa` falls back to PyTorch SDPA on ROCm.
+- **ROCm**: on Instinct (CDNA, gfx9) GPUs, defaults to `aiter` when `--attention-backend` is not set; on Radeon (RDNA) GPUs, use `torch_sdpa`. `aiter_sage`, `aiter_quant`, `hybrid_window_attn_h3` (VDN-H3) and `torch_sdpa` can be selected explicitly. FlashAttention dispatches through FA3, which is CUDA-only, so `fa` falls back to PyTorch SDPA on ROCm.
 - **Intel XPU**: uses XPU Flash Attention backend (fp16/bf16, head sizes 64/96/128/192/256); otherwise falls back to PyTorch SDPA.
 - **MUSA**: uses FlashAttention when available; also supports Sage Attention when installed; otherwise falls back to PyTorch SDPA.
 - **MPS**: always uses PyTorch SDPA.
@@ -50,7 +50,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`fa` / `fa3` / `fa4`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`FA`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>FlashAttention. <code>fa3/fa4</code> are normalized to <code>fa</code> during argument parsing (<code>ServerArgs.__post_init__</code>). On Ascend NPU, <code>fa</code> selects Ascend FA and supports <a href="#ascend-quantized-attention-with-mindie-sd">quantized attention through MindIE-SD</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>FlashAttention. <code>fa3/fa4</code> are normalized to <code>fa</code> during argument parsing (<code>ServerArgs.__post_init__</code>). On Ascend NPU, <code>fa</code> selects <a href="#dense-attention-options">Ascend FA</a> and supports <a href="#ascend-quantized-attention-with-mindie-sd">quantized attention through MindIE-SD</a>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`fa2`</td>
@@ -65,7 +65,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`torch_cudnn_sdpa` / `cudnn_sdpa`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`TORCH_CUDNN_SDPA`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>PyTorch SDPA forced to the cuDNN kernel. CUDA-only. The short name <code>cudnn_sdpa</code> is accepted only in <code>--component-attention-backends</code>, where it is normalized to <code>torch_cudnn_sdpa</code>; <code>--attention-backend</code> requires <code>torch_cudnn_sdpa</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>PyTorch SDPA forced to the cuDNN kernel. CUDA-only. The short name <code>cudnn_sdpa</code> is accepted only in <code>{"--component-attention-backends"}</code>, where it is normalized to <code>torch_cudnn_sdpa</code>; <code>{"--attention-backend"}</code> requires <code>torch_cudnn_sdpa</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`dynamic_cudnn_sdpa`</td>
@@ -75,12 +75,12 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`sliding_tile_attn`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`SLIDING_TILE_ATTN`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Sliding Tile Attention (STA). Requires <code>st_attn</code>. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Sliding Tile Attention (STA). Requires <code>st_attn</code>. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`sage_attn`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`SAGE_ATTN`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>sageattention</code>. On Hopper (SM90), PyPI <code>sageattention==2.2.0</code> is unsupported because it lacks the upstream SM90 binding fix. Install <code>pip install --force-reinstall git+https://github.com/thu-ml/SageAttention.git@d9704247a5139ab4c03bf7fc6b35cc0e2cbb5ea4 --no-build-isolation</code>. Upstream SageAttention CUDA extensions target SM80/SM86/SM89/SM90/SM120; see upstream <code>setup.py</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>sageattention</code>. On Hopper (SM90), PyPI <code>sageattention==2.2.0</code> is unsupported because it lacks the upstream SM90 binding fix. Install <code>{"pip install --force-reinstall git+https://github.com/thu-ml/SageAttention.git@d9704247a5139ab4c03bf7fc6b35cc0e2cbb5ea4 --no-build-isolation"}</code>. Upstream SageAttention CUDA extensions target SM80/SM86/SM89/SM90/SM120; see upstream <code>setup.py</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`sage_attn_3`</td>
@@ -90,17 +90,17 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`sparge_attn`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`SPARGE_ATTN`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Training-free sparse SageAttention2. CUDA SM80/86/87/89/90, FP16/BF16, head dim 64/128, and square self-attention with sequence length at least 128. Other attention shapes use dense SDPA. Install <code>pip install git+https://github.com/thu-ml/SpargeAttn.git --no-build-isolation</code>; configure retained block ratio with <code>topk</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Training-free sparse SageAttention2. CUDA SM80/86/87/89/90, FP16/BF16, head dim 64/128, and square self-attention with sequence length at least 128. Other attention shapes use dense SDPA. Install <code>{"pip install git+https://github.com/thu-ml/SpargeAttn.git --no-build-isolation"}</code>; configure retained block ratio with <code>topk</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`sol_attn`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`SOL_ATTN`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires the upstream <code>sol-attn</code> package. Install with <code>pip install git+https://github.com/NVlabs/Sana.git@sol-engine#subdirectory=techniques/sparse_backends</code>. BF16, head dim 128. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires the upstream <code>sol-attn</code> package. Install with <code>pip install git+https://github.com/NVlabs/Sana.git@sol-engine#subdirectory=techniques/sparse_backends</code>. BF16, head dim 128. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`video_sparse_attn`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`VIDEO_SPARSE_ATTN`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>vsa</code>. Configure <code>sparsity</code> via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>vsa</code>. Configure <code>sparsity</code> via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`subblock_sparse_attn`</td>
@@ -110,22 +110,22 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`cube_sparse_attn`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`CUBE_SPARSE_ATTN`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>MiniMax-H3 cube sparse attention: TopK sparsity over H3's 3D visual streams, built on PyTorch FlexAttention. CUDA-only. Requires <code>local_cube_size</code> and <code>topk_ratio_list</code> in <code>--attention-backend-config</code>. See the <a href="/cookbook/diffusion/MiniMax/MiniMax-H3">MiniMax-H3 recipe</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>MiniMax-H3 cube sparse attention: TopK sparsity over H3's 3D visual streams, built on PyTorch FlexAttention. CUDA-only. Requires <code>local_cube_size</code> and <code>topk_ratio_list</code> in <code>{"--attention-backend-config"}</code>. See the <a href="/cookbook/diffusion/MiniMax/MiniMax-H3">MiniMax-H3 recipe</a>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`video_sparse_attn_h3`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`VIDEO_SPARSE_ATTN_H3`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Video Sparse Attention for MiniMax-H3 / FastH3 (VSA-H3). In-tree kernels, no external package: FastVideo's native tcgen05 block-sparse forward on SM100 / SM103, the Triton tile-64 kernel on SM80 / SM90. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Video Sparse Attention for MiniMax-H3 / FastH3 (VSA-H3). In-tree kernels, no external package: FastVideo's native tcgen05 block-sparse forward on SM100 / SM103, the Triton tile-64 kernel on SM80 / SM90. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`hybrid_window_attn_h3`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`HYBRID_WINDOW_ATTN_H3`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>VDN-H3 hybrid attention: chunk-aligned window softmax (exact, gated) plus the Video Delta linear branch over the window complement. The window runs as a union of FlashAttention varlen calls (FA4 on SM100 / SM103 / SM120, FA3 on SM90; on SM80 / SM86 / SM89 the same FA3 build runs its Sm80 mainloop at FA2-class speed). Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>VDN-H3 hybrid attention: chunk-aligned window softmax (exact, gated) plus the Video Delta linear branch over the window complement. The window runs as a union of FlashAttention varlen calls (FA4 on SM100 / SM103 / SM120, FA3 on SM90; on SM80 / SM86 / SM89 the same FA3 build runs its Sm80 mainloop at FA2-class speed). On ROCm the window runs on AITER fmha v3 varlen. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`vmoba_attn`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`VMOBA_ATTN`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>flash-attn</code> &gt;= 2.7.1. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>flash-attn</code> &gt;= 2.7.1. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`aiter`</td>
@@ -140,12 +140,12 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>aiter_quant</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}><code>AITER_QUANT</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Quantized AITER MHA v4 family. Requires <code>SGLANG_USE_AITER=1</code> and an <code>aiter</code> that ships <code>aiter.ops.mha_v4</code>. gfx950 (gfx942 supports <code>i8fp8</code> / <code>fp8</code> only). head_dim 128, non-causal. Pick the quant format with <code>--attention-backend-config format=&lt;name&gt;</code>: <code>bf16fp8</code>, <code>i8fp8</code>, <code>fp8</code>, <code>mxfp8</code>, <code>mxfp6</code>, <code>mxfp4</code> (default <code>fp8</code>); see <a href="#supported-configuration-parameters">Configuration</a> for what each one does.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Quantized AITER MHA v4 family. Requires <code>SGLANG_USE_AITER=1</code> and an <code>aiter</code> that ships <code>aiter.ops.mha_v4</code>. gfx950 (gfx942 supports <code>i8fp8</code> / <code>fp8</code> only). head_dim 128, non-causal. Pick the quant format with <code>{"--attention-backend-config format=<name>"}</code>: <code>bf16fp8</code>, <code>i8fp8</code>, <code>fp8</code>, <code>mxfp8</code>, <code>mxfp6</code>, <code>mxfp4</code> (default <code>fp8</code>); see <a href="#supported-configuration-parameters">Configuration</a> for what each one does.</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>sla_attn</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}><code>SLA_ATTN</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Sparse Linear Attention. Requires <code>SpargeAttn</code>. Install with <code>pip install git+https://github.com/thu-ml/SpargeAttn.git --no-build-isolation</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Sparse Linear Attention. Requires <code>SpargeAttn</code>. Install with <code>{"pip install git+https://github.com/thu-ml/SpargeAttn.git --no-build-isolation"}</code>.</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>sage_sla_attn</code></td>
@@ -160,19 +160,9 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>laser_attn</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}><code>LASER_ATTN</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>attentions</code> which can be installed with <code>sgl_kernel_npu</code>; available only for NPU.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Available only for NPU Ascend 910 series. Requires <code>MindIE-SD</code></td>
     </tr>
 <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>block_sparse_attn</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}><code>BLOCK_SPARSE_ATTN</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>attentions</code> which can be installed with <code>sgl_kernel_npu</code>; available only for NPU.</td>
-    </tr>
-<tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>rain_fusion_attn</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}><code>RAIN_FUSION_ATTN</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>attentions</code> which can be installed with <code>sgl_kernel_npu</code>; available only for NPU.</td>
-    </tr>
-    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>ascend_sparse_attn</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}><code>ASCEND_SPARSE_ATTN</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>NPU-only <code>MindIE-SD</code> sparse attention with public Laser and Ascend FA dense backends. Requires compatible <code>MindIE-SD</code> and CANN operators.</td>
@@ -255,10 +245,10 @@ by the model for correctness.
 
 Some backends require additional configuration. You can pass these parameters via `--attention-backend-config`. This argument accepts:
 - A path to a JSON or YAML configuration file.
-- A JSON string (e.g., `'&#123;"sparsity": 0.5&#125;'`).
+- A JSON string (e.g., `'{"sparsity": 0.5}'`).
 - Key-value pairs (e.g., `"sparsity=0.5,enable_x=true"`).
 
-The key-value form splits on commas, so list values (for example Sol-Attn `dense_layers=0,1` or VSA-H3 `vsa_dense_layers`) must use the JSON or file form, e.g. `'&#123;"dense_layers": "0,1"&#125;'` for Sol-Attn or `'&#123;"vsa_dense_layers": [0, 1]&#125;'` for VSA-H3 (a JSON list, not a string). Sol-Attn also accepts ranges such as `dense_layers=0-1`.
+The key-value form splits on commas, so list values (for example Sol-Attn `dense_layers=0,1` or VSA-H3 `vsa_dense_layers`) must use the JSON or file form, e.g. `'{"dense_layers": "0,1"}'` for Sol-Attn or `'{"vsa_dense_layers": [0, 1]}'` for VSA-H3 (a JSON list, not a string). Sol-Attn also accepts ranges such as `dense_layers=0-1`.
 
 ### Supported Configuration Parameters
 
@@ -460,10 +450,14 @@ Hybrid window attention constraints:
 - Ulysses sequence parallelism is supported (QK-norm + RoPE run after the
   all-to-all on the head shard); `--ring-degree` greater than 1,
   `torch.compile`, and breakable CUDA graph execution are rejected.
+- On ROCm the window softmax runs on AITER fmha v3 varlen
+  (`aiter.flash_attn_varlen_func`), and the full-cover dense leg and the text
+  encoder's dense attention run on the `aiter` backend. AITER is required.
+  Validated on MI355X (gfx950).
 
 **V-MoBA (`vmoba_attn`)**
 
-These keys are read from the nested `moba_config` object, for example `--attention-backend-config '&#123;"moba_config": &#123;"temporal_chunk_size": 2&#125;&#125;'`. Keys placed at the top level are ignored.
+These keys are read from the nested `moba_config` object, for example `--attention-backend-config '{"moba_config": {"temporal_chunk_size": 2}}'`. Keys placed at the top level are ignored.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -568,50 +562,32 @@ These keys are read from the nested `moba_config` object, for example `--attenti
   </tbody>
 </table>
 
-**Block Sparse Attention (`block_sparse_attn`)**
+<a id="dense-attention-options" />
 
-<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
-  <colgroup>
-    <col style={{width: "20%"}} />
-    <col style={{width: "16%"}} />
-    <col style={{width: "46%"}} />
-    <col style={{width: "18%"}} />
-  </colgroup>
-  <thead>
-    <tr style={{borderBottom: "2px solid #d55816"}}>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Parameter</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Type</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Description</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Default</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`skip_first_steps`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`int`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Number of steps to use laser attention before switching to sparse attention.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`10`</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`sparsity`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`float`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}> The sparsity coefficient must be in the range (0, 1).</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`0.2`</td>
-    </tr>
-  </tbody>
-</table>
+**Ascend FlashAttention (`fa`)**
+
+Parameters for flash attention `fa` on Ascend (ascend_fa).
+Pass these options directly in `--attention-backend-config` for `--attention-backend` `fa`,
+or under `dense_kwargs` for the dense steps of `ascend_sparse_attn` on Ascend 950.
+Ascend 910 supports native BF16 attention. Ascend 950 additionally
+supports quantized attention with MindIE-SD.
+
+| Parameter | Description | Default |
+| --- | --- | --- |
+| `precision` | `bf16` uses native FA. `fp8`, `mxfp8`, and `mxfp4` use MindIE-SD. | Native FA |
+| `fp8_fa_mode` | FP8 only. Use `HIGH_PRECISION` or `C8V16_TILING512` (head dimension 128). | `HIGH_PRECISION` |
+| `head_chunk_size` | MHA heads per call. Set to `0` to disable chunking. GQA always runs without chunking. | `4` |
+| `qk_rotation` | Enable online Q/K rotation. Leave this unset for checkpoints with offline rotation. | `true` unless the checkpoint provides rotation matrices |
 
 **Ascend sparse attention (`ascend_sparse_attn`)**
 
-On Linux with Ascend NPUs, install the [NPU software stack](/docs/sglang-diffusion/installation#ascend-npu)
-and a compatible [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD/tree/3.2.0) build exposing
-`sparse_attention` and the native operators for your selected sparse mode.
-Backend loading reports a missing MindIE-SD dependency before model execution.
+This backend uses MindIE-SD to accelerate diffusion inference by skipping
+attention blocks with low estimated importance.
+For details on the supported sparse attention algorithms (`rf_v2`, `rf_v3`,
+and `ada_bsa`), see the [MindIE-SD sparse attention documentation](https://gitcode.com/Ascend/MindIE-SD/blob/dev/docs/en/features/sparse.md).
 
-Sparse steps use MindIE-SD. Dense steps use the public Laser attention backend
-on A2/A3 and Ascend FA backend on A5. Components with causal attention, grouped
-query attention, or head sizes unsupported by Laser use Ascend FA. Sparse and
-dense precision default to BF16.
+See [Ascend quantized attention](#ascend-quantized-attention-with-mindie-sd)
+for setup and examples.
 
 | Parameter | Description | Default |
 | --- | --- | --- |
@@ -621,38 +597,18 @@ dense precision default to BF16.
 | `block_size` | Positive sparse Q block size. The builder resolves the default before execution; the native operator validates supported geometry. | `256` for RFv3 `fp8`/`mxfp4`; otherwise `128` |
 | `skip_first_steps` | Number of initial denoising steps that use dense attention. Non-negative integer. | `10` |
 | `skip_last_steps` | Number of final denoising steps that use dense attention. Non-negative integer. Pipelines supply `num_steps` from the actual timestep or sigma schedule. | `0` |
-| `dense_kwargs` | Dense backend configuration. A2/A3 Laser accepts only `{"precision":"bf16"}`. A5 Ascend FA accepts the public options below. | `{"precision":"bf16"}` |
+| `dense_kwargs` | Controls dense steps independently of sparse `precision`. On Ascend 910 Laser attention with `{"precision":"bf16"}` is available. On Ascend 950, use the [Ascend FlashAttention options](#dense-attention-options). | `{"precision":"bf16"}` |
 | `keep_sink` | Preserve attention-sink blocks in `ada_bsa` mask selection. Boolean. | `true` |
 | `keep_recent` | Preserve recent-token blocks in `ada_bsa` mask selection. Boolean. | `true` |
 | `cdf_threshold` | Cumulative attention-probability threshold for `ada_bsa` block selection, in `[0, 1]`. | `1.0` |
 | `mxfp4_dst_type_max` | Non-negative maximum-value override for MXFP4 quantization. Zero selects the vendor's automatic choice. | `0.0` |
 | `mxfp4_scale_alg` | Non-negative MXFP4 scale-algorithm identifier. JSON `null` keeps the vendor default. | `null` |
 
-For RFv3, FP8 and MXFP4 use a default KV block size of 256 in MindIE-SD. Its
+
+For `rf_v3`, FP8 and MXFP4 use a default KV block size of 256. Its
 video-span route requires matching Q/KV blocks, so this adapter defaults
-`block_size` to 256 for those modes. The public sparse API does not forward a
-separate KV block-size override. On A5, MindIE-SD remaps `rf_v2` to `rf_v3` and
-rejects `ada_bsa`.
-
-The Ascend FA dense route requires the public metadata API from
-[PR #46029](https://github.com/sgl-project/sglang/pull/46029), including for
-default BF16 execution. It passes `dense_kwargs` through that metadata class
-and requires compatible native operators for the selected precision. Layer
-layout and softmax scale remain owned by the attention layer.
-
-| Dense option | Accepted values and effect | Default |
-| --- | --- | --- |
-| `precision` | `bf16`, `fp8`, `mxfp8`, or `mxfp4`. | `bf16` |
-| `fp8_fa_mode` | FP8-only mode string, such as `HIGH_PRECISION` or `C8V16_TILING512`, or JSON `null` for vendor normalization. | `HIGH_PRECISION` |
-| `head_chunk_size` | Non-negative head chunk size passed to Ascend FA. Zero disables head chunking. | `4` |
-| `qk_rotation` | Boolean controlling online Q/K rotation for quantized dense attention. Omit it to retain Ascend FA's checkpoint-aware default. | Ascend FA default |
-
-Keep causal components on a backend that preserves their masks. MiniMax-H3
-keeps its token refiner on dense FA and defaults its text encoder to SDPA unless
-you explicitly override it. Video spans retain their original packed token
-positions and are rebased within each independent document. With H3's explicit
-trailing-padding contract, attention skips the physical alignment tail and
-returns zeros for those rows, including with Ulysses sequence parallelism.
+`block_size` to 256 for those modes. On Ascend 950, MindIE-SD remaps `rf_v2` to `rf_v3` and
+rejects `ada_bsa`. FP8 and MXFP4 are supported only with CANN >= 9.2.0;
 
 **Sol-Attn (`sol_attn`)**
 
@@ -835,12 +791,14 @@ AITER quant constraints:
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "22%"}} />
+    <col style={{width: "18%"}} />
     <col style={{width: "7%"}} />
     <col style={{width: "7%"}} />
     <col style={{width: "7%"}} />
     <col style={{width: "7%"}} />
-    <col style={{width: "50%"}} />
+    <col style={{width: "7%"}} />
+    <col style={{width: "7%"}} />
+    <col style={{width: "40%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -859,10 +817,10 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`fa`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA requires SM80+ and fp16/bf16. XPU uses its own flash attention backend. FlashAttention is only used when the required runtime is installed; otherwise it falls back to <code>torch_sdpa</code>. On ROCm, <code>fa</code> resolves to <code>torch_sdpa</code>. Native Ascend FA requires no additional attention package. Selecting FP8, MXFP8, or MXFP4 through <code>precision</code> requires MindIE-SD.</td>
     </tr>
     <tr>
@@ -871,8 +829,8 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Yes</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Most compatible option across platforms.</td>
     </tr>
     <tr>
@@ -881,9 +839,9 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>st_attn</code>. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>st_attn</code>. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`sage_attn`</td>
@@ -891,8 +849,8 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Optional dependency on CUDA and MUSA. On Hopper, also falls back to FlashAttention when the installed package lacks the SM90 binding fix.</td>
     </tr>
     <tr>
@@ -901,8 +859,8 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only (optional dependency).</td>
     </tr>
     <tr>
@@ -911,8 +869,8 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA SM80/86/87/89/90 only. Requires <code>SpargeAttn</code>; head dim 64/128 and square self-attention with sequence length at least 128.</td>
     </tr>
     <tr>
@@ -921,9 +879,9 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>sol-attn</code>. Install with <code>pip install git+https://github.com/NVlabs/Sana.git@sol-engine#subdirectory=techniques/sparse_backends</code>. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>sol-attn</code>. Install with <code>pip install git+https://github.com/NVlabs/Sana.git@sol-engine#subdirectory=techniques/sparse_backends</code>. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`video_sparse_attn`</td>
@@ -931,9 +889,9 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>vsa</code>. Configure <code>sparsity</code> via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>vsa</code>. Configure <code>sparsity</code> via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`video_sparse_attn_h3`</td>
@@ -941,9 +899,9 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only (SM80 / SM90 / SM100 / SM103). In-tree kernels (native tcgen05 forward on Blackwell, Triton on Ampere and Hopper), no external dependency. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only (SM80 / SM90 / SM100 / SM103). In-tree kernels (native tcgen05 forward on Blackwell, Triton on Ampere and Hopper), no external dependency. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>sla_attn</code></td>
@@ -951,8 +909,8 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>SpargeAttn</code>.</td>
     </tr>
     <tr>
@@ -961,8 +919,8 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>SpargeAttn</code>.</td>
     </tr>
     <tr>
@@ -971,39 +929,39 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>flash-attn</code> &gt;= 2.7.1. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>flash-attn</code> &gt;= 2.7.1. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>aiter</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Requires <code>aiter</code>.</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>aiter_sage</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Requires <code>aiter</code>.</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>aiter_quant</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Requires <code>SGLANG_USE_AITER=1</code> and an <code>aiter</code> that ships <code>aiter.ops.mha_v4</code>; gfx950 (gfx942 supports <code>i8fp8</code> / <code>fp8</code> only). Select the quant format via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Requires <code>SGLANG_USE_AITER=1</code> and an <code>aiter</code> that ships <code>aiter.ops.mha_v4</code>; gfx950 (gfx942 supports <code>i8fp8</code> / <code>fp8</code> only). Select the quant format via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`sparse_video_gen_2_attn`</td>
@@ -1011,58 +969,38 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only. Requires <code>svg</code>.</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>laser_attn</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>NPU-only. Requires <code>attentions</code> from <code>sgl_kernel_npu</code>. Uses SDPA if seqlen less than 2048.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>NPU Ascend 910 only. Requires <code>MindIE-SD</code>, non-causal attention, and zero dropout. Uses fused attention when Q and K lengths differ or the sequence has fewer than 2048 tokens.</td>
     </tr>
 <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>block_sparse_attn</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>NPU-only. Requires <code>attentions</code> from <code>sgl_kernel_npu</code>. Configuration via <code>--attention-backend-config</code>.</td>
-    </tr>
-<tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>rain_fusion_attn</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>NPU-only. Requires <code>attentions</code> from <code>sgl_kernel_npu</code> Configuration via <code>--attention-backend-config</code>.</td>
-    </tr>
-    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>ascend_sparse_attn</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>NPU-only. Requires MindIE-SD sparse operators and compatible CANN kernels; dense steps reuse Ascend FA. Mode support depends on your installed SDK and device.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>NPU-only. Requires MindIE-SD sparse operators and compatible CANN kernels; dense steps use Laser on Ascend 910 and Ascend FA otherwise. Precision is available only on Ascend 950.</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>fp8_fa_sm120</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA SM120/SM121; falls back to <code>torch_cudnn_sdpa</code> on other devices and for unsupported calls.</td>
     </tr>
 </tbody>
@@ -1274,159 +1212,51 @@ Both `sage_attn` and `sol_attn` are approximate. The default DiT backend remains
 
 ### Ascend quantized attention with MindIE-SD
 
-On Ascend NPU, `fa` can use the public `mindiesd.quant_attention` API for
-FP8, MXFP8, and MXFP4 attention. This integration targets MiniMax-H3;
-Wan/FLUX support is out of scope. Omitting `precision` preserves the existing
-native Ascend FA behavior, including its opt-in MXFP8 path. Set `precision=bf16`
-to explicitly select native floating-point attention. Neither requires MindIE-SD.
+Choose the backend by how you want to run the denoising steps. On Ascend 950
+both backends support quantization independently of model weights.
 
-When FA is an internal dense fallback for another selected backend, that
-backend's `precision` does not enable quantized FA.
-The denoising stage passes configuration through `AscendFAMetadata`; the FA
-constructor does not read global server arguments. Quantization applies to DiT
-self-attention. H3 refiners and cross-attention do not inherit its quantized path.
+Before using quantized FlashAttention or sparse attention,
+[install MindIE-SD](/docs/hardware-platforms/ascend-npus/getting-started/installation#mindie-sd-for-diffusion).
 
-#### Install the optional SDK
+#### Using Ascend FA
 
-Use Linux with an Ascend 950 (A5), the CANN toolkit/operator packages, and a
-matching Torch/TorchNPU installation. Activate the Python environment that runs
-SGLang before building: the SDK's native extension uses that environment's Torch
-ABI. Keep the Torch/TorchNPU versions required by your SGLang checkout; the SDK's
-root `requirements.txt` pins Torch/TorchNPU 2.9 and must not replace them.
-
-Install the official [3.2.0 wheel](https://pypi.org/project/mindiesd/3.2.0/#files)
-if its Python, architecture, glibc, and Torch ABI match your environment.
+For MXFP8 DiT self-attention, add these arguments to `sglang generate`.
+Cross-attention and MiniMax-H3 refiners keep their native precision.
 
 ```bash
-python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.2.0"
+--attention-backend fa --attention-backend-config '{"precision":"mxfp8"}'
 ```
 
-`--no-deps` preserves the installed Torch/TorchNPU versions.
+For native FA, omit `precision` or set it to `bf16`. Native FA works without MindIE-SD.
+See [Ascend FlashAttention options](#dense-attention-options) for all parameters.
 
-If no compatible wheel is available, build the `3.2.0` release in a user-owned directory.
-The example sets `ASCEND_COMPUTE_UNIT=ascend950` for quantized FA on Ascend 950.
-For sparse attention on a supported 910-series device, set `ASCEND_COMPUTE_UNIT`
-to the target chip or leave it unset to use the SDK defaults for your CANN version.
+#### Using Ascend Sparse Attention
 
-```bash
-# Adjust this path to your CANN installation.
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-git clone --branch 3.2.0 --depth 1 https://gitcode.com/Ascend/MindIE-SD.git
-cd MindIE-SD
-# Release commit: 65bd01133998ab018052fdb6f55dea5a873e584f
-python3 -m pip install "setuptools>=65.5" build wheel "cmake<4.1"
-
-# 3.2.0 makes build/vendors read-only before the following AICPU copy.
-# Restore owner write permission between those two build steps.
-python3 - <<'PY'
-from pathlib import Path
-
-path = Path("build/build_ops.sh")
-source = path.read_text(encoding="utf-8")
-marker = "    sync_aicpu_ops_to_transformer_vendor\n"
-assert source.count(marker) == 1
-source = source.replace(
-    marker,
-    '    chmod u+w "${current_script_dir}/vendors"\n' + marker,
-    1,
-)
-path.write_text(source, encoding="utf-8")
-PY
-
-MINDIE_SD_VERSION_OVERRIDE=3.2.0 ASCEND_COMPUTE_UNIT=ascend950 \
-  python3 -m build --wheel --no-isolation
-python3 -m pip install --no-deps dist/mindiesd-3.2.0-*.whl
-```
-
-The release still defaults its package version to `3.1.0`, so the build command
-sets the release version explicitly. The permission workaround addresses the non-root `customize_transformer`
-directory creation failure in the release's
-[build script](https://gitcode.com/Ascend/MindIE-SD/blob/3.2.0/build/build_ops.sh).
-It does not require root or disable operator builds. You also need the CANN
-development toolchain; see the pinned
-[installation guide](https://gitcode.com/Ascend/MindIE-SD/blob/3.2.0/docs/en/installation.md)
-and [build guide](https://gitcode.com/Ascend/MindIE-SD/blob/3.2.0/docs/en/developer_guide/build_guide.md).
-
-| Environment | Validation status |
-| --- | --- |
-| Ascend 950, Torch/TorchNPU 2.10.0, CANN 9.2.0-beta.2, custom SDK `3.1.0+fb774c4.c8v16` | H3 generation/performance runs for FP8, MXFP8, and MXFP4; not model-quality parity. |
-| Ascend 910 / 910B / 910_93 | These A5 quantized attention paths are not supported; use native FA. |
-
-On the target NPU host, activate the CANN environment and check the public API:
-
-```bash
-python3 -c 'from mindiesd import quant_attention; assert callable(quant_attention)'
-```
-
-This import check does not verify native execution. Missing SDKs, incompatible
-libraries, and operator failures raise errors rather than falling back to native FA.
-
-#### Configure attention
-
-| Parameter | Type | Description | Default |
-| --- | --- | --- | --- |
-| `precision` | `str` | `bf16` selects native floating-point FA; `fp8`, `mxfp8`, or `mxfp4` selects MindIE-SD. | Unset (existing native selection) |
-| `fp8_fa_mode` | `str` | FP8 only; `HIGH_PRECISION` or `C8V16_TILING512` (head dimension 128). | `HIGH_PRECISION` |
-| `head_chunk_size` | `int` | MHA heads per SD call. Use `0` to disable chunking, or another positive integer. | `4` |
-| `qk_rotation` | `bool` | Apply online Q/K rotation before quantization. Not used by the native BF16 path. | `true`, or `false` when the checkpoint already includes offline Q/K rotation |
-
-`C8V16_TILING512` is an alternative FP8 compute/tiling mode for head dimension
-128. It changes the V block layout and the fused kernel's internal precision
-setting; Q/K/V still pass through SDK quantization. Compare its latency and
-numerical quality with `HIGH_PRECISION` on your workload before choosing it.
-See the [SDK implementation](https://gitcode.com/Ascend/MindIE-SD/blob/3.2.0/mindiesd/layers/flash_attn/fused_infer_attention_score.py).
-
-For example, run MiniMax-H3 on two NPUs with FP8 C8V16 and the default chunk size:
+For a video pipeline on Ascend 950, of the 50 steps, the
+first 10 and last 2 use dense MXFP8 FA. The middle 18 steps use
+FP8 Rain Fusion v3 and discard 70% of attention blocks.
 
 ```bash
 sglang generate \
-  --model-path /models/MiniMax-H3 \
-  --model-variant fl2va \
-  --performance-mode manual \
-  --num-gpus 2 --tp-size 2 \
-  --vae-config.use-parallel-tiling false \
-  --attention-backend fa \
-  --attention-backend-config '{"precision":"fp8","fp8_fa_mode":"C8V16_TILING512"}' \
-  --prompt "A cat walking on a sunny beach, gentle waves." \
-  --save-output
+  --model-path <MODEL_PATH_OR_ID> \
+  --prompt "..." \
+  --num-inference-steps 50 \
+  --attention-backend ascend_sparse_attn \
+  --attention-backend-config '{
+    "sparse_type": "rf_v3",
+    "precision": "fp8",
+    "sparsity": 0.7,
+    "skip_first_steps": 10,
+    "skip_last_steps": 2,
+    "dense_kwargs": {"precision": "mxfp8"}
+  }'
 ```
 
-For MXFP8 or MXFP4, use `'{"precision":"mxfp8"}'` or
-`'{"precision":"mxfp4"}'`. Use `'{"precision":"bf16"}'` for a native
-floating-point attention baseline, even when native MXFP8 is enabled in the
-environment. The text encoder keeps its normal backend selection. Attention
-precision is independent of linear-weight quantization. Add `--quantization mxfp8`
-only if online MXFP8 linear weights are also wanted.
+To quantize only the sparse steps, omit [`dense_kwargs`](#dense-attention-options).
+To quantize only the dense steps, keep `dense_kwargs` and set the top-level `precision` to `bf16`.
 
-The SD path uses `attention_backend_config`; it does not need the native
-`SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION` or
-`SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE` variables. Head chunking applies to
-dense and packed MHA, including a smaller final chunk. GQA is delegated to the
-SDK without head chunking. Packed sequences remain isolated and H3 trailing
-padding is zeroed. Ordinary Ulysses is supported; causal attention, nonzero dropout,
-Ring attention, and softmax LSE are unsupported.
-
-Online rotation follows native Ascend FA's deterministic rotation and is applied
-once by the SDK, before quantization. Checkpoints with offline Q/K rotation
-default to no online rotation; explicitly enabling both is rejected.
-
-<Warning>
-  MindIE-SD 3.2.0 pads MXFP4 sequence lengths to multiples of 512. The padded
-  K/V positions participate in softmax. SGLang preserves this SDK behavior;
-  validate numerical quality with the sequence lengths used by your workload.
-</Warning>
-
-#### Validate the installation
-
-Run from an installed SGLang checkout in the target Linux environment:
-
-```bash
-# CPU adapter tests with a mocked SDK.
-pytest python/sglang/multimodal_gen/test/unit/test_ascend_fa.py
-```
-
-These tests check adapter behavior without executing NPU kernels. They do not
-establish model-quality parity; inspect generated outputs for your workload.
+Quantized FA supports Ulysses and requires non-causal attention with zero dropout.
+Ring attention and softmax LSE output are unsupported.
 
 ### Using Sliding Tile Attention (STA)
 
@@ -1447,30 +1277,6 @@ sglang generate \
   --attention-backend sliding_tile_attn \
   --attention-backend-config "mask_strategy_file_path=/abs/path/to/mask_strategy.json,STA_mode=STA_INFERENCE"
 ```
-
-### Using Ascend Sparse Attention
-
-Use a Linux Ascend environment with the prerequisites above. Set `MODEL_PATH`
-to a supported pipeline's local directory or Hugging Face repository ID. This
-example uses one NPU with Ulysses degree 1, BF16 sparse attention, and the shared
-BF16 FA executor for the first 10 and final 2 steps:
-
-```bash
-MODEL_PATH="/path/to/pipeline"
-sglang generate \
-  --model-path "${MODEL_PATH}" \
-  --num-gpus 1 \
-  --ulysses-degree 1 \
-  --attention-backend ascend_sparse_attn \
-  --attention-backend-config '{"sparse_type":"rf_v3","precision":"bf16","sparsity":0.6,"skip_first_steps":10,"skip_last_steps":2,"dense_kwargs":{"precision":"bf16"}}' \
-  --prompt "A sailboat crossing a calm lake at sunrise"
-```
-
-For supported A5 operators, use `"precision":"mix"` for EagleQBSA sparse steps.
-To select FP8 dense attention independently, set
-`"dense_kwargs":{"precision":"fp8","fp8_fa_mode":"HIGH_PRECISION"}`. For
-MXFP4 dense attention, use `"dense_kwargs":{"precision":"mxfp4"}` and any
-supported MXFP4-specific options; omit FP8-specific options.
 
 ### Notes for ROCm / MPS
 

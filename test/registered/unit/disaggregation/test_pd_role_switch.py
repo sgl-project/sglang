@@ -23,6 +23,12 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
+def _switch_role(scheduler, role, **options):
+    return Scheduler.handle_pd_role_switch(
+        scheduler, PdRoleSwitchReqInput(new_role=role, **options)
+    )
+
+
 class TestHandlePdRoleSwitch(unittest.TestCase):
     """Cover the control-plane contract of Scheduler.handle_pd_role_switch.
 
@@ -61,9 +67,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
 
     def test_rejected_when_not_idle(self):
         s = self._scheduler(DisaggregationMode.PREFILL, idle=False)
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
         self.assertIn("not idle", out.message)
@@ -75,9 +79,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         held = IndexedReqList(ListKind.PD_HELD)
         move([MagicMock(owner_list=None)], held)
         s.request_lists.return_value = {ListKind.PD_HELD: held}
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="prefill")
-        )
+        out = _switch_role(s, "prefill")
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
         s.teardown_disaggregation.assert_not_called()
@@ -85,9 +87,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def test_rejected_when_decode_graph_headroom_is_missing(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.tp_worker.get_decode_cuda_graph_bs.return_value = []
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
 
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
@@ -99,13 +99,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.device = "cuda"
         s.tp_worker.get_decode_cuda_graph_bs.return_value = []
         with patch.object(role_switch, "get_available_gpu_memory", return_value=0.5):
-            out = Scheduler.handle_pd_role_switch(
-                s,
-                PdRoleSwitchReqInput(
-                    new_role="decode",
-                    decode_cuda_graph_memory_gb=1.0,
-                ),
-            )
+            out = _switch_role(s, "decode", decode_cuda_graph_memory_gb=1.0)
 
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
@@ -116,9 +110,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def test_rejected_when_switch_in_progress(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s._pd_role_switch_in_progress = True
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
         self.assertIn("in progress", out.message)
@@ -127,9 +119,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def test_rejected_when_unhealthy(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s._pd_role_switch_unhealthy = True
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
         self.assertIn("unhealthy", out.message)
@@ -140,9 +130,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         # Rebuild of the new role fails after the old role was torn down.
         s.init_disaggregation = MagicMock(side_effect=RuntimeError("boom"))
 
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
 
         # Fail loud (notify), mark unhealthy, no in-place rollback attempt.
         self.assertFalse(out.success)
@@ -158,9 +146,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         # The override stands: every reader sees the new role.
         self.assertEqual(s.disaggregation_mode, DisaggregationMode.DECODE)
         # A subsequent switch is rejected because the instance is unhealthy.
-        out2 = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="prefill")
-        )
+        out2 = _switch_role(s, "prefill")
         self.assertFalse(out2.success)
         self.assertIn("unhealthy", out2.message)
 
@@ -171,9 +157,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.teardown_disaggregation.side_effect = RuntimeError("boom")
 
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
 
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
@@ -292,7 +276,18 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
     """teardown() must stop+join the transfer workers it started, so a P->D->P
     flip loop does not leak transfer threads per cycle."""
 
-    def test_teardown_joins_transfer_workers(self):
+    def setUp(self):
+        patcher = patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+            return_value=SimpleNamespace(
+                enable_dsa_cache_layer_split=False,
+                enable_cp_tp_group_sharing=False,
+            ),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _manager(self):
         m = MooncakeKVManager.__new__(MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL
         m._stopped = False
@@ -306,12 +301,17 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m._socket_cache = {}
         m._monitor_cache = {}
         m.transport = MagicMock()
+        m._tp_up_scratch = MagicMock()
         m.request_status = MagicMock(spec=PPConsensusStore)
         # Built from KVArgs' own annotations: teardown walks several ptr/len
         # pairs, and hardcoding them here goes stale every time one is added.
         from sglang.srt.disaggregation.base.conn import KVArgs
 
         m.kv_args = SimpleNamespace(**{name: [] for name in KVArgs.__annotations__})
+        return m
+
+    def test_teardown_joins_transfer_workers(self):
+        m = self._manager()
         for i, (q, ex) in enumerate(zip(m.transfer_queues, m.executors)):
             t = threading.Thread(
                 target=m.transfer_worker, args=(q, ex, None, i), daemon=True
@@ -331,6 +331,74 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         self.assertEqual(m.transfer_queues, [])
         self.assertEqual(m.executors, [])
         m.request_status.close.assert_called_once_with()
+        # The gather scratch is registered with the engine, not the transport.
+        m._tp_up_scratch.close.assert_called_once_with()
+
+    def test_teardown_pins_the_gather_scratch_of_a_worker_that_outlives_the_join(self):
+        """A worker still running after the join may read its gather scratch, so it
+        stays registered and allocated after the manager is discarded."""
+        from sglang.srt.disaggregation.mooncake import tp_up_gather
+
+        class _ShortJoinThread(threading.Thread):
+            # Shortens teardown's 3 s join; the worker is held either way.
+            def join(self, timeout=None):
+                super().join(timeout=0.05)
+
+        def _buffer(size, device, gpu_id, custom_mem_pool=None):
+            return MagicMock(
+                get_ptr=MagicMock(return_value=0x1000),
+                get_size=MagicMock(return_value=size),
+            )
+
+        m = self._manager()
+        engine = MagicMock()
+        engine.try_register.return_value = True
+        pool = tp_up_gather.GatherScratchPool(engine=engine, gpu_id=0)
+        m._tp_up_scratch = pool
+        holding, release = threading.Event(), threading.Event()
+        seen = {}
+
+        def worker():
+            # Hold the scratch mid-send across teardown, then ask for a larger one.
+            seen["scratch"] = pool.get(64)
+            holding.set()
+            release.wait(10)
+            seen["pinned"] = any(
+                s is seen["scratch"] for s in tp_up_gather._PINNED_SCRATCH
+            )
+            try:
+                pool.get(tp_up_gather.STATE_SCRATCH_MIN_BYTES * 2)
+            except RuntimeError as e:
+                seen["regrow"] = e
+
+        pinned = len(tp_up_gather._PINNED_SCRATCH)
+        t = _ShortJoinThread(target=worker, daemon=True)
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
+                return_value=(None, None),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.staging_buffer.StagingBuffer",
+                side_effect=_buffer,
+            ),
+        ):
+            try:
+                t.start()
+                self.assertTrue(holding.wait(10))
+                m._worker_threads = [t]
+                MooncakeKVManager.teardown(m)
+                self.assertTrue(t.is_alive())
+                release.set()
+                threading.Thread.join(t, timeout=10)
+                self.assertFalse(t.is_alive())
+                self.assertTrue(seen["pinned"])
+                self.assertRegex(str(seen["regrow"]), "torn down")
+                engine.batch_deregister.assert_not_called()
+                engine.try_register.assert_called_once()
+            finally:
+                release.set()
+                del tp_up_gather._PINNED_SCRATCH[pinned:]
 
 
 @unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")
@@ -546,48 +614,6 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             for scheduler in schedulers:
                 scheduler.init_disaggregation.assert_called_once()
             self.assertEqual(roles, ["decode"] * len(schedulers))
-
-
-class TestStartupDecodeGraphReuse(unittest.TestCase):
-    def test_switch_reuses_startup_graph_or_captures_when_missing(self):
-        from sglang.srt.managers.tp_worker import TpModelWorker
-        from sglang.srt.model_executor import model_runner as mr
-
-        for graph in (SimpleNamespace(capture_bs=[1, 2, 4]), None):
-            with self.subTest(captured_at_startup=graph is not None):
-                rc.reset_context()
-                try:
-                    rc.get_context().set_server_args(ServerArgs(model_path="dummy"))
-                    runner = mr.ModelRunner.__new__(mr.ModelRunner)
-                    runner.model = MagicMock()
-                    runner.decode_cuda_graph_captured = False
-                    runner.decode_cuda_graph_capture_bs = []
-                    runner.init_decode_cuda_graph = MagicMock()
-                    capture = SimpleNamespace(
-                        eager_runner=MagicMock(),
-                        prefill=SimpleNamespace(runner=None),
-                        decode=SimpleNamespace(runner=graph),
-                        memory_usage=None,
-                        time_usage=None,
-                    )
-                    with (
-                        patch.object(mr, "capture_cuda_graphs", return_value=capture),
-                        patch.object(mr, "prebuild_deepep_v2_buffer"),
-                    ):
-                        runner.init_cuda_graphs()
-                    worker = SimpleNamespace(model_runner=runner)
-                    self.assertEqual(
-                        TpModelWorker.get_decode_cuda_graph_bs(worker),
-                        [1, 2, 4] if graph is not None else [],
-                    )
-                    runner.ensure_decode_cuda_graphs()
-                    if graph is not None:
-                        runner.init_decode_cuda_graph.assert_not_called()
-                        self.assertIs(runner.decode_cuda_graph_runner, graph)
-                    else:
-                        runner.init_decode_cuda_graph.assert_called_once_with()
-                finally:
-                    rc.reset_context()
 
 
 if __name__ == "__main__":

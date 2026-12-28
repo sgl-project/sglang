@@ -2,7 +2,7 @@ import logging
 from abc import ABC
 from contextlib import contextmanager
 
-from sglang.srt.utils.device import is_xpu
+from sglang.srt.utils.device import get_device_module, is_xpu
 
 try:
     import torch_memory_saver
@@ -119,6 +119,9 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
         return _memory_saver.disable()
 
     def pause(self, tag: str):
+        if self.enabled:
+            # Device-wide: the work may sit on a stream this thread does not own.
+            get_device_module().synchronize()
         return _memory_saver.pause(tag=tag)
 
     def resume(self, tag: str):

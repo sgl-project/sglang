@@ -69,20 +69,7 @@ def _interleave_w13_rows(w13: torch.Tensor) -> torch.Tensor:
     return w13[:, idx].contiguous()
 
 
-@pytest.mark.parametrize(
-    "num_tokens,hidden,inter,num_experts,topk",
-    [
-        (1, 256, 128, 8, 2),  # bs=1 decode, the shape this path exists for
-        (13, 512, 256, 16, 4),  # ragged token count, forces the BLOCK_M tail
-    ],
-)
-def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, topk):
-    """The fused epilogue reproduces the standalone activation path exactly.
-
-    This is the production contract: flipping the flag must not move a single
-    bit of the MoE output. It exercises claims 1 and 2 together through the
-    real `fused_experts` entry point rather than a hand-rolled harness.
-    """
+def _moe_case(num_tokens, hidden, inter, num_experts, topk, *, w13_divisor):
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
     from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_experts
     from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -90,7 +77,10 @@ def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, t
     torch.manual_seed(0)
     dtype = torch.bfloat16
     x = torch.randn(num_tokens, hidden, dtype=dtype, device="cuda")
-    w13 = torch.randn(num_experts, 2 * inter, hidden, dtype=dtype, device="cuda") / 16
+    w13 = (
+        torch.randn(num_experts, 2 * inter, hidden, dtype=dtype, device="cuda")
+        / w13_divisor
+    )
     w2 = torch.randn(num_experts, hidden, inter, dtype=dtype, device="cuda") / 16
 
     router_logits = torch.randn(num_tokens, num_experts, dtype=dtype, device="cuda")
@@ -98,7 +88,7 @@ def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, t
     topk_weights = torch.softmax(topk_weights, dim=-1)
     topk_ids = topk_ids.to(torch.int32)
 
-    def _run(w1, fuse):
+    def run(w1, fuse, **activation_params):
         topk_output = StandardTopKOutput(
             topk_weights=topk_weights.clone(),
             topk_ids=topk_ids.clone(),
@@ -112,6 +102,7 @@ def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, t
             params_dtype=dtype,
             activation="silu",
             inplace=False,
+            **activation_params,
         )
         return fused_experts(
             x.clone(),
@@ -122,11 +113,35 @@ def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, t
             fuse_swiglu_interleaved=fuse,
         )
 
-    ref = _run(w13, False)
-    got = _run(_interleave_w13_rows(w13), True)
+    return w13, run
 
+
+def _assert_bitwise_equal(got, ref):
     mismatch = (got.view(torch.int16) != ref.view(torch.int16)).sum().item()
     assert mismatch == 0, f"{mismatch}/{ref.numel()} output elements differ"
+
+
+_MOE_SHAPES = pytest.mark.parametrize(
+    "num_tokens,hidden,inter,num_experts,topk",
+    [
+        (1, 256, 128, 8, 2),  # bs=1 decode, the shape this path exists for
+        (13, 512, 256, 16, 4),  # ragged token count, forces the BLOCK_M tail
+    ],
+)
+
+
+@_MOE_SHAPES
+def test_fused_matches_unfused_bitwise(num_tokens, hidden, inter, num_experts, topk):
+    """The fused epilogue reproduces the standalone activation path exactly.
+
+    This is the production contract: flipping the flag must not move a single
+    bit of the MoE output. It exercises claims 1 and 2 together through the
+    real `fused_experts` entry point rather than a hand-rolled harness.
+    """
+    w13, run = _moe_case(num_tokens, hidden, inter, num_experts, topk, w13_divisor=16)
+    ref = run(w13, False)
+    got = run(_interleave_w13_rows(w13), True)
+    _assert_bitwise_equal(got, ref)
 
 
 def test_epilogue_matches_silu_and_mul_bitwise():
@@ -208,13 +223,7 @@ _SWIGLU7_ALPHA = 1.702
 _SWIGLU7_LIMIT = 7.0
 
 
-@pytest.mark.parametrize(
-    "num_tokens,hidden,inter,num_experts,topk",
-    [
-        (1, 256, 128, 8, 2),
-        (13, 512, 256, 16, 4),
-    ],
-)
+@_MOE_SHAPES
 def test_fused_swiglu_alpha_matches_unfused_bitwise(
     num_tokens, hidden, inter, num_experts, topk
 ):
@@ -222,49 +231,13 @@ def test_fused_swiglu_alpha_matches_unfused_bitwise(
     reference `swiglu_gpt_oss_sigmoid_alpha` also reads `[..., ::2]` /
     `[..., 1::2]`; only the flag differs.
     """
-    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_experts
-    from sglang.srt.layers.moe.topk import StandardTopKOutput
-
-    torch.manual_seed(0)
-    dtype = torch.bfloat16
-    x = torch.randn(num_tokens, hidden, dtype=dtype, device="cuda")
-    # Wider than the tests above: the clamps are half of what this branch does,
-    # and at /16 the pre-activation never reaches +-7.
-    w13 = torch.randn(num_experts, 2 * inter, hidden, dtype=dtype, device="cuda") / 4
-    w2 = torch.randn(num_experts, hidden, inter, dtype=dtype, device="cuda") / 16
-
-    router_logits = torch.randn(num_tokens, num_experts, dtype=dtype, device="cuda")
-    topk_weights, topk_ids = torch.topk(router_logits.float(), topk, dim=-1)
-    topk_weights = torch.softmax(topk_weights, dim=-1)
-    topk_ids = topk_ids.to(torch.int32)
-
+    # At /16 the pre-activation never reaches the +/-7 clamps.
+    w13, run = _moe_case(num_tokens, hidden, inter, num_experts, topk, w13_divisor=4)
     w13_interleaved = _interleave_w13_rows(w13)
 
     def _run(fuse, limit):
-        topk_output = StandardTopKOutput(
-            topk_weights=topk_weights.clone(),
-            topk_ids=topk_ids.clone(),
-            router_logits=router_logits,
-        )
-        config = MoeRunnerConfig(
-            num_experts=num_experts,
-            top_k=topk,
-            hidden_size=hidden,
-            intermediate_size_per_partition=inter,
-            params_dtype=dtype,
-            activation="silu",
-            inplace=False,
-            gemm1_alpha=_SWIGLU7_ALPHA,
-            gemm1_clamp_limit=limit,
-        )
-        return fused_experts(
-            x.clone(),
-            w13_interleaved,
-            w2,
-            topk_output,
-            config,
-            fuse_swiglu_interleaved=fuse,
+        return run(
+            w13_interleaved, fuse, gemm1_alpha=_SWIGLU7_ALPHA, gemm1_clamp_limit=limit
         )
 
     ref = _run(False, _SWIGLU7_LIMIT)
@@ -278,8 +251,7 @@ def test_fused_swiglu_alpha_matches_unfused_bitwise(
         "clamp never engaged; raise the weight scale"
     )
 
-    mismatch = (got.view(torch.int16) != ref.view(torch.int16)).sum().item()
-    assert mismatch == 0, f"{mismatch}/{ref.numel()} output elements differ"
+    _assert_bitwise_equal(got, ref)
 
 
 if __name__ == "__main__":

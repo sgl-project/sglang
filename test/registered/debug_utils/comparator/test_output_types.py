@@ -67,6 +67,20 @@ def _render_rich(renderable: object) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _non_tensor_record(
+    name, baseline, target, *, kind, equal, **kwargs
+) -> ComparisonNonTensorRecord:
+    return ComparisonNonTensorRecord(
+        name=name,
+        baseline_value=baseline,
+        target_value=target,
+        baseline_type=kind,
+        target_type=kind,
+        values_equal=equal,
+        **kwargs,
+    )
+
+
 def test_split_logs_mixed_list() -> None:
     """_split_logs correctly partitions a mixed list of ErrorLog and InfoLog."""
     errors, infos = _split_logs(
@@ -262,24 +276,14 @@ class TestComparisonSkipRecord:
 
 class TestComparisonNonTensorRecord:
     def test_format_body_equal(self) -> None:
-        record: ComparisonNonTensorRecord = ComparisonNonTensorRecord(
-            name="config.lr",
-            baseline_value="0.001",
-            target_value="0.001",
-            baseline_type="float",
-            target_type="float",
-            values_equal=True,
+        record: ComparisonNonTensorRecord = _non_tensor_record(
+            "config.lr", "0.001", "0.001", kind="float", equal=True
         )
         assert record._format_body() == "NonTensor: config.lr = 0.001 (float) [equal]"
 
     def test_format_body_not_equal(self) -> None:
-        record: ComparisonNonTensorRecord = ComparisonNonTensorRecord(
-            name="config.lr",
-            baseline_value="0.001",
-            target_value="0.01",
-            baseline_type="float",
-            target_type="float",
-            values_equal=False,
+        record: ComparisonNonTensorRecord = _non_tensor_record(
+            "config.lr", "0.001", "0.01", kind="float", equal=False
         )
         assert record._format_body() == (
             "NonTensor: config.lr\n"
@@ -288,24 +292,14 @@ class TestComparisonNonTensorRecord:
         )
 
     def test_format_rich_body_equal(self) -> None:
-        record: ComparisonNonTensorRecord = ComparisonNonTensorRecord(
-            name="config.lr",
-            baseline_value="0.001",
-            target_value="0.001",
-            baseline_type="float",
-            target_type="float",
-            values_equal=True,
+        record: ComparisonNonTensorRecord = _non_tensor_record(
+            "config.lr", "0.001", "0.001", kind="float", equal=True
         )
         assert record._format_rich_body() == ("═ config.lr = 0.001 (float) [green]✓[/]")
 
     def test_format_rich_body_not_equal(self) -> None:
-        record: ComparisonNonTensorRecord = ComparisonNonTensorRecord(
-            name="config.lr",
-            baseline_value="0.001",
-            target_value="0.01",
-            baseline_type="float",
-            target_type="float",
-            values_equal=False,
+        record: ComparisonNonTensorRecord = _non_tensor_record(
+            "config.lr", "0.001", "0.01", kind="float", equal=False
         )
         assert record._format_rich_body() == (
             "═ [bold red]config.lr[/]\n"
@@ -314,33 +308,22 @@ class TestComparisonNonTensorRecord:
         )
 
     def test_with_step(self) -> None:
-        record: ComparisonNonTensorRecord = ComparisonNonTensorRecord(
-            name="bias",
-            baseline_value="True",
-            target_value="True",
-            baseline_type="bool",
-            target_type="bool",
-            values_equal=True,
+        record: ComparisonNonTensorRecord = _non_tensor_record(
+            "bias",
+            "True",
+            "True",
+            kind="bool",
+            equal=True,
             location=RecordLocation(step=5),
         )
         assert "(step=5)" in record._format_body()
 
     def test_category(self) -> None:
-        passed: ComparisonNonTensorRecord = ComparisonNonTensorRecord(
-            name="x",
-            baseline_value="1",
-            target_value="1",
-            baseline_type="int",
-            target_type="int",
-            values_equal=True,
+        passed: ComparisonNonTensorRecord = _non_tensor_record(
+            "x", "1", "1", kind="int", equal=True
         )
-        failed: ComparisonNonTensorRecord = ComparisonNonTensorRecord(
-            name="x",
-            baseline_value="1",
-            target_value="2",
-            baseline_type="int",
-            target_type="int",
-            values_equal=False,
+        failed: ComparisonNonTensorRecord = _non_tensor_record(
+            "x", "1", "2", kind="int", equal=False
         )
         assert passed.category == "passed"
         assert failed.category == "failed"

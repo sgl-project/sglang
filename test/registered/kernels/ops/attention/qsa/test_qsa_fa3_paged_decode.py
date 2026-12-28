@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.mem_cache_utils import routed
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
@@ -38,9 +39,10 @@ def _fresh_resolver():
 
 def _make_backend(k_pool, v_pool, req_to_token, graph_rows=0):
     backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
-    layer_kv = SimpleNamespace(key=lambda: k_pool, value=lambda: v_pool)
-    backend.token_to_kv_pool = SimpleNamespace(
-        layer_router=SimpleNamespace(read=lambda layer_id: layer_kv)
+    backend.token_to_kv_pool = routed(
+        SimpleNamespace(
+            get_key_buffer=lambda _: k_pool, get_value_buffer=lambda _: v_pool
+        )
     )
     backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
     backend.qsa_profile = None

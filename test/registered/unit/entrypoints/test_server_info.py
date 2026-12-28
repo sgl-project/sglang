@@ -1,8 +1,7 @@
 """Endpoint-level tests for `/server_info`.
 
 `/server_info` is the introspection surface that external consumers
-(SGLang's own deprecated `/get_server_info` alias, monitoring tools,
-KV-aware routers) scrape to learn about the running server's
+(monitoring tools, KV-aware routers) scrape to learn about the running server's
 configuration. New `/server_info` behaviours should add their test
 classes to this file as the surface grows.
 
@@ -325,14 +324,20 @@ class TestModelInfoTransportParity(CustomTestCase):
             DisaggregationMode=SimpleNamespace(
                 Null="null", Prefill="prefill", Decode="decode"
             ),
+            PlaintextListenerRoutes=SimpleNamespace(All="all", Probe="probe"),
             ModelConfig=MagicMock(),
             DefaultSamplingParams=MagicMock(),
+            RequestLogConfig=MagicMock(),
+            RuntimeLoggingConfig=MagicMock(),
             ServerArgs=MagicMock(),
         )
         scheduler = SimpleNamespace(
             server_args=server_args,
             model_config=model_config,
-            kv_events_publisher=SimpleNamespace(local_kv_event_sources=lambda _: []),
+            kv_events_publisher=SimpleNamespace(
+                local_kv_event_sources=lambda _: [],
+                local_kv_event_relay=lambda _: None,
+            ),
             page_size=1,
             tree_cache=None,
             # The server loads the scheduler's tokenizer copy but reports the
@@ -450,8 +455,6 @@ class TestServerInfoExistingFieldsPreserved(CustomTestCase):
     the fields existing consumers depend on may be silently dropped.
 
     Existing `/server_info` consumers in the wild include:
-      * SGLang's own deprecated `/get_server_info` (forwards to the
-        same handler).
       * External monitoring tools that scrape the full ServerArgs.
       * KV-aware routers reading `kv_events_config`, `page_size`,
         `dp_size` directly to derive subscription info (this is the
@@ -516,6 +519,18 @@ class TestLoadPublishEndpointValidation(CustomTestCase):
             kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:5557"}',
             dp_size=4,
             load_publish_endpoint="tcp://*:5558",
+        )
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            check_load_publish_args(args)
+
+    def test_rejects_endpoint_overlapping_the_snapshot_port(self):
+        args = ServerArgs(
+            model_path="dummy",
+            kv_events_config=(
+                '{"publisher": "zmq", "endpoint": "tcp://*:5557",'
+                ' "snapshot_endpoint": "tcp://*:6000"}'
+            ),
+            load_publish_endpoint="tcp://*:6000",
         )
         with self.assertRaisesRegex(ValueError, "overlaps"):
             check_load_publish_args(args)
