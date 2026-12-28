@@ -17,6 +17,16 @@ on:
         type: string
         default: ''
         description: name of test suite to run via run_suite.py (mutually exclusive with test_case)
+      test_case:
+        required: false
+        type: string
+        default: ''
+        description: 'Repo-relative test file run directly (python <file>) instead of the suite; test_suite then only names the output directory.'
+      extra_pip_packages:
+        required: false
+        type: string
+        default: ''
+        description: 'Space separated pip package URLs (e.g. a patched wheel) installed inside the container before the test runs.'
       image:
         required: true
         type: string
@@ -226,6 +236,18 @@ jobs:
           cp ~/.cache/modelscope/hub/datasets/otavia/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json /tmp
           curl -o /tmp/test.jsonl -L https://gh-proxy.test.osinfra.cn/https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
 
+      - name: Install extra pip packages
+        if: inputs.extra_pip_packages != ''
+        shell: bash
+        env:
+          EXTRA_PIP_PACKAGES: ${{ inputs.extra_pip_packages }}
+        run: |
+          set -euo pipefail
+          for pkg in ${EXTRA_PIP_PACKAGES}; do
+            echo "Installing ${pkg}"
+            python -m pip install --force-reinstall --no-deps "${pkg}"
+          done
+
       - name: Run test
         timeout-minutes: ${{ fromJson(inputs.test_timeout_minutes) }}
         env:
@@ -247,9 +269,14 @@ jobs:
           echo "Source code path: ${sglang_source_path}"
           ln -sf ${sglang_source_path} /root/sglang
 
-          # Determine test mode: suite (run_suite.py --suite) or single case file.
+          # Determine test mode: a single test case file, or a registered suite.
           test_suite="${{ inputs.test_suite }}"
-          echo "Test mode: suite (${test_suite})"
+          test_case="${{ inputs.test_case }}"
+          if [ -n "${test_case}" ]; then
+            echo "Test mode: single case (${test_case})"
+          else
+            echo "Test mode: suite (${test_suite})"
+          fi
           tc_name="${test_suite}"
 
           # The ID is used to locate the current job instance,
@@ -377,7 +404,15 @@ jobs:
 
           echo "Running test: ${tc_name}"
           test_exit_code=0
-          cd test
+          if [ -n "${test_case}" ] && [ ! -f "${sglang_source_path}/${test_case}" ]; then
+            echo "The test case does not exist: ${sglang_source_path}/${test_case}"
+            exit 1
+          fi
+          # A single case file runs from the repo root; suite mode keeps the
+          # run_suite.py working directory.
+          if [ -z "${test_case}" ]; then
+            cd test
+          fi
 
           # Append `--nightly` and `--continue-on-error` arguments when the job belongs to the nightly pipeline.
           # --nightly: Collect test cases registered for nightly runs.
@@ -440,10 +475,15 @@ jobs:
             exit 0
           fi
 
-          # Run NPU test suite with run_suite.py.
-          # Capture mode (--enable-retry --max-attempts 1) keeps test subprocesses off the
-          # tee pipe, so leftover server processes cannot block the pipeline on exit.
-          ${PYTHON_FOR_SGLANG} -u run_suite.py --hw npu --suite ${test_suite} ${NIGHTLY_FLAG} ${PARTITION_ARGS} ${ONLY_FILE_ARGS} ${TIMEOUT_FLAG} --enable-retry --max-attempts 1 --timeout-per-file 7200 2>&1 | tee "${LOG_TEE_TARGETS[@]}" || test_exit_code=$?
+          if [ -n "${test_case}" ]; then
+            # Single-case mode: run the file directly through unittest's __main__.
+            ${PYTHON_FOR_SGLANG} -u "${test_case}" 2>&1 | tee "${LOG_TEE_TARGETS[@]}" || test_exit_code=$?
+          else
+            # Run NPU test suite with run_suite.py.
+            # Capture mode (--enable-retry --max-attempts 1) keeps test subprocesses off the
+            # tee pipe, so leftover server processes cannot block the pipeline on exit.
+            ${PYTHON_FOR_SGLANG} -u run_suite.py --hw npu --suite ${test_suite} ${NIGHTLY_FLAG} ${PARTITION_ARGS} ${ONLY_FILE_ARGS} ${TIMEOUT_FLAG} --enable-retry --max-attempts 1 --timeout-per-file 7200 2>&1 | tee "${LOG_TEE_TARGETS[@]}" || test_exit_code=$?
+          fi
 
           echo "Finished test: ${tc_name}"
 

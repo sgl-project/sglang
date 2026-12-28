@@ -1,0 +1,233 @@
+# Key-model performance/accuracy data collection for NPU releases.
+#
+# Runs the curated release case: A5 (Ascend 950) single-machine 1P1D PD
+# disaggregation with Mooncake TENT/MemFabric transfer (Qwen3-32B, prefill TP2
+# on cards 0-1 + decode TP2 on cards 2-3), through the single-node template.
+# A patched Mooncake MemFabric wheel is installed in the container before the
+# test runs. Metrics land in the versioned shared-disk layout
+# (/root/.cache/tests/output/...) consumed by the data dashboard, and are also
+# uploaded as workflow artifacts for direct download.
+#
+name: Release Model Data (NPU)
+
+on:
+  pull_request:
+    # Path-filtered to this file, so editing it is also how the collection is
+    # re-triggered for a PR.
+    paths:
+      - ".github/workflows/release-model-data-npu.yml"
+      # The single-node template the enabled case runs through.
+      - ".github/workflows/_npu-single-node-test-stage.yml"
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'NPU image used by the enabled case. Defaults to the Ascend 950 (A5) image the single-machine case needs.'
+        required: false
+        type: string
+        default: 'quay.io/ascend/sglang:cann9.2.0-950-20261228'
+
+concurrency:
+  group: npu-release-model-data-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  metadata:
+    name: build-run-metadata
+    runs-on: ubuntu-latest
+    outputs:
+      run_start_metadata: ${{ steps.meta.outputs.run_start_metadata }}
+    steps:
+      - name: Build run metadata
+        id: meta
+        run: |
+          BRANCH_LABEL="${{ github.ref_name }}"
+          BRANCH_LABEL="$(echo "${BRANCH_LABEL}" | tr -cd 'a-zA-Z0-9._/:' | tr '/:' '--')"
+          # Same {branch_label, workflow_name, create_time} layout as the nightly
+          # pipeline, so release data shares the dashboard's directory scheme.
+          RUN_START_METADATA="$(python3 -c "import json,sys; print(json.dumps({'branch_label':sys.argv[1],'workflow_name':sys.argv[2],'create_time':sys.argv[3]}))" "$BRANCH_LABEL" "${{ github.workflow }}" "$(date -u -d '+8 hours' +%Y%m%d-%H%M)")"
+          echo "run_start_metadata=${RUN_START_METADATA}" | tee -a $GITHUB_OUTPUT
+
+  # Single-machine (Ascend 950/a5): Qwen3-32B 1P1D PD disaggregation with
+  # Mooncake TENT/MemFabric transfer (prefill TP2 on cards 0-1, decode TP2 on
+  # cards 2-3), run directly on the 4-card runner.
+  collect:
+    name: test_npu_pd_disaggregation_mooncake_a5
+    needs: [metadata]
+    uses: ./.github/workflows/_npu-single-node-test-stage.yml
+    with:
+      runner: linux-amd64-a5-4
+      test_type: perf
+      # test_suite names the persisted output/log directory; the case file
+      # itself is handed over through test_case.
+      test_suite: test_npu_pd_disaggregation_mooncake_a5
+      test_case: test/registered/npu/basic_function/pd_disaggregation/test_npu_pd_disaggregation_mooncake_a5.py
+      # workflow_dispatch defaults the image; pull_request runs have no inputs,
+      # so fall back to the 950 image here as well.
+      image: ${{ inputs.image || 'quay.io/ascend/sglang:cann9.2.0-950-20261228' }}
+      # Install the patched Mooncake MemFabric wheel in the container before
+      # the PD test runs.
+      extra_pip_packages: 'https://sglang-npu.obs.cn-southwest-2.myhuaweicloud.com/ci/patch/mooncake_20261228/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_x86_64.whl'
+      run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}
+      is_nightly_pipeline_job: true
+      install_sglang_deps: false
+      device_type_for_deps: '950'
+      skip_pr_test_health_check: 'true'
+    secrets: inherit
+
+  publish:
+    name: publish-release-data
+    needs: [collect]
+    # Publish whatever was collected even if some case failed; skip on cancel.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download metrics artifacts
+        # No artifacts exist if every collect job failed before running the
+        # test; the consolidation step reports the empty result in that case.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npu-metrics-*
+          path: release-data
+
+      - name: Consolidate release data
+        env:
+          INPUT_DIR: release-data
+          OUTPUT_JSON: release-data.json
+          OUTPUT_MARKDOWN: release-data.md
+          RUN_ID: ${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          from datetime import datetime, timezone
+
+          input_dir = os.environ["INPUT_DIR"]
+
+          # Merge the downloaded per-case metrics.json files, one entry per
+          # (test_case, test_type) so a re-run overwrites instead of duplicating.
+          cases = {}
+          for filepath in sorted(
+              glob.glob(os.path.join(input_dir, "**", "metrics.json"), recursive=True)
+          ):
+              try:
+                  with open(filepath, encoding="utf-8") as f:
+                      data = json.load(f)
+              except (json.JSONDecodeError, OSError) as e:
+                  print(f"Warning: failed to read {filepath}: {e}")
+                  continue
+              test_case = data.get("test_case")
+              if not test_case:
+                  print(f"Warning: {filepath} has no test_case, skipped")
+                  continue
+              test_type = data.get("test_type", "unknown")
+              if (test_case, test_type) in cases:
+                  print(f"Warning: duplicate metrics for {(test_case, test_type)}")
+              raw_labels = data.get("labels")
+              metrics = data.get("metrics") or {}
+              # run_npu_e2e_test.py records "pass"/"fail"; older writers omit it.
+              status = data.get("status") or ("pass" if metrics else "unknown")
+              cases[(test_case, test_type)] = {
+                  "test_case": test_case,
+                  "test_type": test_type,
+                  "status": status,
+                  "metrics": metrics,
+                  "baselines": data.get("baselines") or {},
+                  "labels": raw_labels if isinstance(raw_labels, dict) else {},
+              }
+
+          ordered = [cases[key] for key in sorted(cases)]
+          payload = {
+              "source": "npu-key-model-release",
+              "run_id": os.environ["RUN_ID"],
+              "commit_sha": os.environ["COMMIT_SHA"],
+              "branch": os.environ["BRANCH"],
+              "generated_at": datetime.now(timezone.utc).isoformat(),
+              "cases": ordered,
+          }
+          with open(os.environ["OUTPUT_JSON"], "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+
+          def accuracy_rows(case):
+              """Accuracy rows; the evaluated dataset comes from dump_metric labels."""
+              if not case["metrics"]:
+                  return [f"| {case['test_case']} | {case['status']} | - | - | - | - |"]
+              rows = []
+              for name in sorted(case["metrics"]):
+                  labels = case["labels"].get(name) or {}
+                  dataset = (
+                      labels.get("dataset", "-") if isinstance(labels, dict) else "-"
+                  )
+                  baseline = case["baselines"].get(name, "-")
+                  rows.append(
+                      f"| {case['test_case']} | {case['status']} | {dataset} | "
+                      f"{name} | {case['metrics'][name]} | {baseline} |"
+                  )
+              return rows
+
+          def performance_table(cases):
+              """One row per case; columns are the union of the case metrics."""
+              metric_names = sorted(
+                  {name for case in cases for name in case["metrics"]}
+              )
+              header = ["Test case", "Status", *metric_names]
+              rows = [
+                  "| " + " | ".join(header) + " |",
+                  "| " + " | ".join(["---"] * len(header)) + " |",
+              ]
+              for case in cases:
+                  values = [case["test_case"], case["status"]]
+                  for name in metric_names:
+                      value = case["metrics"].get(name, "-")
+                      # Show the baseline next to the value: cases in the same
+                      # table may judge the same metric against different ones.
+                      baseline = case["baselines"].get(name)
+                      if baseline is not None:
+                          value = f"{value} (baseline {baseline})"
+                      values.append(str(value))
+                  rows.append("| " + " | ".join(values) + " |")
+              return rows
+
+          accuracy_cases = [case for case in ordered if case["test_type"] == "accuracy"]
+          performance_cases = [
+              case for case in ordered if case["test_type"] != "accuracy"
+          ]
+
+          lines = ["# NPU Key Model Release Data", ""]
+          if not ordered:
+              lines.append("No metrics were collected.")
+          else:
+              if accuracy_cases:
+                  lines += [
+                      "## Accuracy",
+                      "",
+                      "| Test case | Status | Dataset | Metric | Value | Baseline |",
+                      "| --- | --- | --- | --- | --- | --- |",
+                  ]
+                  for case in accuracy_cases:
+                      lines += accuracy_rows(case)
+                  lines.append("")
+              if performance_cases:
+                  lines += ["## Performance", ""]
+                  lines += performance_table(performance_cases)
+                  lines.append("")
+          markdown = "\n".join(lines) + "\n"
+          with open(os.environ["OUTPUT_MARKDOWN"], "w", encoding="utf-8") as f:
+              f.write(markdown)
+
+          print(f"Collected {len(ordered)} case(s) from {input_dir}")
+          print(markdown)
+          PY
+          cat release-data.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release data
+        uses: actions/upload-artifact@v4
+        with:
+          name: npu-release-data-${{ github.run_id }}
+          path: |
+            release-data.json
+            release-data.md
+          retention-days: 7
