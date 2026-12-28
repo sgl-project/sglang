@@ -310,14 +310,18 @@ class TestReceiverControlMessages(CustomTestCase):
 
     def test_a_refused_registration_tells_every_waiting_prefill(self):
         """The prefill is already waiting on the room, so the decode aborts
-        while it still holds the endpoints. The cached route answer carried
-        the refused version, but only the last room bound to the address drops
-        it: dropping it on the first refusal fails the siblings of the batch
-        in init(), before they hold those endpoints."""
+        while it still holds the endpoints. The cached route answer carried the
+        refused version, and every room of the batch is bound to the address
+        while each is refused, so the room that clears last is the one that
+        drops it."""
         receiver, sent = self._make_receiver("mooncake")
         mgr = receiver.kv_mgr
         mgr.prefill_info_table["prefill:8998"] = object()
-        mgr.addr_to_rooms_tracker["prefill:8998"].update({17, 18})
+        # The second room of the same batch, bound by its own constructor.
+        sibling = CommonKVReceiver(mgr, "prefill:8998", 18)
+        sibling.required_dst_info_num = 3
+        sibling.bootstrap_infos = receiver.bootstrap_infos
+        sibling._connect_to_bootstrap_server = receiver._connect_to_bootstrap_server
         mgr.registration_unsupported_reason = lambda version: "nope"
         mgr.record_failure = Mock()
         mgr.update_status = Mock()
@@ -330,13 +334,15 @@ class TestReceiverControlMessages(CustomTestCase):
         # One abort per endpoint, and no registration.
         self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
         self.assertTrue(all(len(frames) <= 4 for _, frames in sent))
+
+        # _resolve_pending_reqs() initializes every room of a batch before any
+        # of them clears, so both refusals see a sibling still bound.
+        self.assertFalse(sibling._register_kv_args())
+        self.assertIn("prefill:8998", mgr.prefill_info_table)
+        receiver.clear()
         self.assertIn("prefill:8998", mgr.prefill_info_table)
 
-        # Room 18 resolves its endpoints and is refused the same way; it is
-        # the last one out, so the next request renegotiates.
-        receiver.bootstrap_room, receiver.abort_notified = 18, False
-        mgr.addr_to_rooms_tracker["prefill:8998"].discard(17)
-        self.assertFalse(receiver._register_kv_args())
+        sibling.clear()
 
         self.assertNotIn("prefill:8998", mgr.prefill_info_table)
         self.assertEqual(len(sent), 6)
