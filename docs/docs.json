@@ -924,19 +924,18 @@
     "dark": "#9e3908"
   },
   "background": {
-    "decoration": "grid",
     "color": {
       "dark": "#1d1d1d",
-      "light": "#fffcfb"
+      "light": "#ffffff"
     }
   },
   "fonts": {
     "heading": {
-      "family": "Inter",
+      "family": "Plus Jakarta Sans",
       "weight": 600
     },
     "body": {
-      "family": "Inter",
+      "family": "Hanken Grotesk",
       "weight": 400
     }
   },
@@ -1208,6 +1207,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_4",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k3",
@@ -1233,6 +1233,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_1_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_2",
@@ -1436,6 +1437,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.3-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",

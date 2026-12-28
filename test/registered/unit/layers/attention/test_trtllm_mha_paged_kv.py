@@ -158,6 +158,15 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                 return_value=None,
             )
         )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    attn_tp_size=1, attn_dcp_size=1, attn_dcp_rank=0
+                ),
+            )
+        )
         if native_fp4:
             stack.enter_context(
                 patch.object(
@@ -191,13 +200,6 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                             )
                         )
                     ),
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    trtllm_mha_backend,
-                    "get_parallel",
-                    return_value=SimpleNamespace(attn_tp_size=1),
                 )
             )
         initialize = stack.enter_context(
@@ -261,6 +263,8 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
 
     def test_graph_variants_keep_decode_prefix_sums_and_verify_row_map_alive(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
+        backend.dcp_rank = 0
         backend.device = "cpu"
         backend.max_num_pages = 4
         backend.speculative_num_draft_tokens = 3
@@ -355,6 +359,7 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
 
     def _backend(self, *, min_bs=12, max_split_ctas=1 << 20):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend._full_attn_kv_splits = self.SPLITS
         backend._full_attn_kv_split_min_bs = min_bs
         backend._device_sm_count = self.SMS
@@ -552,6 +557,7 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
 
     def test_folded_path_skips_expanded_metadata_buffers(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend.device = "cpu"
         backend.max_num_pages = 4
         backend.speculative_num_draft_tokens = 7
@@ -594,6 +600,7 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
         bs = int(seq_lens.shape[0])
         num_q_heads = kv_heads * group
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend.uses_trtllm_gen_native_fp4 = False
         backend.prefill_uses_native_fp4 = False
         backend.decode_uses_native_fp4 = False
