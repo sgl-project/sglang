@@ -125,11 +125,12 @@ pub fn select_chat_formatter(
             match &mut formatter {
                 ChatFormatter::HuggingFace {
                     mode,
+                    model_hooks,
                     response_template_parser,
                     ..
                 } => {
-                    if let super::HuggingFaceMode::Strict(jinja) = mode {
-                        jinja.configure_reasoning_parser(parser);
+                    if matches!(mode, super::HuggingFaceMode::Strict(_)) {
+                        model_hooks.configure_template_parser(parser);
                     }
                     *response_template_parser = response_template;
                 }

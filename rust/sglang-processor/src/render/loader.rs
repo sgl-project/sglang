@@ -472,7 +472,7 @@ impl ChatFormatter {
         let qwen38_content_parts = qwen38 && chat_template.is_some_and(takes_content_parts);
         let minimax_m31 =
             minimax_m3 && !chat_template.unwrap_or_default().contains("thinking_mode");
-        let thinking = ThinkingTemplates::from_config(&config);
+        let (thinking, template_effort) = ThinkingTemplates::from_config_with_effort(&config);
         let unported_jinja =
             chat_template.is_some_and(super::thinking::needs_unported_jinja_normalizer);
         let message_context = if !preserve_model_context || force_compat {
@@ -506,8 +506,11 @@ impl ChatFormatter {
         let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
         let make_hf = |mode: super::HuggingFaceMode| {
             let developer_errors = DeveloperErrors::probe(&config, &formatter);
-            let hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
             let is_compat = !matches!(mode, super::HuggingFaceMode::Strict(_));
+            let mut hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
+            if !is_compat {
+                hooks = hooks.with_template_effort(template_effort);
+            }
             Self::HuggingFace {
                 formatter: formatter.clone(),
                 thinking,
@@ -535,8 +538,8 @@ impl ChatFormatter {
                 formatter,
                 message_context,
                 content_parts,
-                response_template_parser: false,
                 minimax_m31,
+                response_template_parser: false,
             }
         } else if qwen38 {
             Self::Qwen38 {
