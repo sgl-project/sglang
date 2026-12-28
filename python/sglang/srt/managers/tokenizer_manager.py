@@ -3696,6 +3696,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Send a batch of tokenized requests as a single batched request to the scheduler."""
         prepared_mm_items = []
         prepared_embeds = []
+        pending_handles = []
         dispatched = False
         states = {
             tokenized_obj.rid: self.rid_to_state.get(tokenized_obj.rid)
@@ -3731,6 +3732,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
             time_stats = [tokenized_obj.time_stats for tokenized_obj in tokenized_objs]
             for tokenized_obj in tokenized_objs:
+                # Only use synchronous SHM when there is no writer budget to bypass.
+                if (
+                    tokenized_obj.mm_inputs is not None
+                    and self.shm_feature_writer is None
+                ):
+                    wrap_shm_features(tokenized_obj, pending_handles=pending_handles)
                 tokenized_obj.encode_ipc_fields()
 
             if isinstance(tokenized_objs[0], TokenizedGenerateReqInput):
@@ -3757,6 +3764,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
         finally:
             if not dispatched:
+                for pointer in pending_handles:
+                    pointer.close_and_unlink()
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
                 self._cancel_cuda_ipc_features(tokenized_objs)
@@ -4324,6 +4333,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     samples.append((tmp_obj, tokenized_obj, state))
                 sample_requests.append(samples)
 
+            # The original requests would pin the pixel buffers after SHM dispatch.
+            del tokenized_objs
             for initial_rid, initial_state in initial_req_states.items():
                 if self.rid_to_state.get(initial_rid) is initial_state:
                     del self.rid_to_state[initial_rid]

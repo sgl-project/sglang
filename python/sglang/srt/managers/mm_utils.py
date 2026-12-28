@@ -1792,6 +1792,8 @@ def try_wrap_shm(
     use_pwrite: bool = False,
 ) -> Optional[ShmPointerMMData]:
     """The tensor's segment, or None when shared memory cannot be allocated."""
+    if tensor.numel() == 0:
+        return None
     try:
         pointer = ShmPointerMMData(
             tensor, precomputed_hash=precomputed_hash, use_pwrite=use_pwrite
