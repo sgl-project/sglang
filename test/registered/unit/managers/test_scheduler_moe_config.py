@@ -21,6 +21,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -89,6 +90,9 @@ class TestSchedulerMoeConfig(CustomTestCase):
                 stack.enter_context(mock.patch.object(scheduler_module, name))
             scheduler.init_moe_gemm_config()
 
+    @mock.patch(
+        "sglang.srt.arg_groups.speculative_hook.current_platform", CpuSRTPlatform()
+    )
     def test_moe_draft_of_a_dense_target_runs_the_users_runner(self):
         """A MoE draft of a dense target inherits the user's resolved runner and explicitness."""
         from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
