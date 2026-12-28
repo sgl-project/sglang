@@ -3,7 +3,6 @@
 
 pub mod adapter;
 pub mod chat_formatter;
-mod kimi;
 pub mod prompt;
 pub mod stats;
 
@@ -27,6 +26,24 @@ pub enum InputIdsForwarding {
     Ineligible,
     IneligibleMultimodal,
     TokenizeFailed,
+}
+
+/// Result of rendering and tokenizing a chat request for routing/forwarding.
+pub(crate) enum ChatTokenOutcome {
+    Encoded(prompt::RequestTokens),
+    /// The renderer intentionally declined (`TemplateError::NeedsRenderFallback`)
+    /// so the worker's Python path owns this request; not an operational error.
+    Fallback,
+    Failed,
+}
+
+impl ChatTokenOutcome {
+    pub(crate) fn into_tokens(self) -> Option<prompt::RequestTokens> {
+        match self {
+            Self::Encoded(tokens) => Some(tokens),
+            Self::Fallback | Self::Failed => None,
+        }
+    }
 }
 
 /// A model's chat formatter plus its fallback-logging state.
@@ -215,12 +232,13 @@ impl TokenizerRegistry {
                 pieces: TokenPieces::from_tokenizer_json(&json),
             }));
         }
+        let config_json = files.json("config.json").ok().flatten();
         me.chat_model = ChatModel {
-            context_length: files
-                .json("config.json")
-                .ok()
-                .flatten()
-                .map(|config| context_length(&config)),
+            model_type: config_json
+                .as_ref()
+                .and_then(|config| config["model_type"].as_str())
+                .map(str::to_owned),
+            context_length: config_json.as_ref().map(context_length),
             generation_config: files
                 .json("generation_config.json")
                 .ok()
@@ -331,7 +349,11 @@ impl TokenizerRegistry {
         let tokenizer = self.get(model_id)?;
         // The supported tiktoken models use Kimi's chunked encoding, also used for chat.
         let ids = if self.stats.backend().is_tiktoken() {
-            kimi::encode(&tokenizer, &[EncodeSegment::control(text)])
+            tokenizer
+                .encode_segments(&sglang_processor::kimi_k3_chunks(&[
+                    EncodeSegment::control(text),
+                ]))
+                .map(|encoding| encoding.into_token_ids())
         } else {
             adapter::encode(&tokenizer, text)
         }
@@ -405,26 +427,56 @@ impl TokenizerRegistry {
         routing: bool,
         mistral_common: bool,
     ) -> Option<prompt::RequestTokens> {
+        self.chat_tokens_outcome(model_id, request, routing, mistral_common)
+            .into_tokens()
+    }
+
+    pub(crate) fn chat_tokens_outcome(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        routing: bool,
+        mistral_common: bool,
+    ) -> ChatTokenOutcome {
         crate::off_worker::run(|| {
             // Clone the Arc and drop the DashMap guard before the CPU-bound
             // render+encode (mirrors `get`), so no shard read-lock is held across it.
-            let entry = Arc::clone(&*self.formatters.get(model_id)?);
-            let tokenizer = self.get(model_id)?;
+            let Some(entry) = self.formatters.get(model_id).map(|r| Arc::clone(&*r)) else {
+                return ChatTokenOutcome::Failed;
+            };
+            let Some(tokenizer) = self.get(model_id) else {
+                return ChatTokenOutcome::Failed;
+            };
             match entry
                 .formatter
                 .encode_for_worker(&tokenizer, request, routing, mistral_common)
             {
-                Ok(ids) if !ids.is_empty() => Some(prompt::RequestTokens {
+                Ok(ids) if !ids.is_empty() => ChatTokenOutcome::Encoded(prompt::RequestTokens {
                     ids,
                     rendered_from_chat: true,
                 }),
                 Ok(_) => {
                     entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
-                    None
+                    ChatTokenOutcome::Failed
+                }
+                Err(e)
+                    if e.chain().any(|cause| {
+                        matches!(
+                            cause.downcast_ref::<sglang_processor::TemplateError>(),
+                            Some(sglang_processor::TemplateError::NeedsRenderFallback { .. })
+                        )
+                    }) =>
+                {
+                    tracing::debug!(
+                        model = %model_id,
+                        cause = %format!("{e:#}"),
+                        "chat-formatter declined to engine fallback; forwarding messages unchanged"
+                    );
+                    ChatTokenOutcome::Fallback
                 }
                 Err(e) => {
                     entry.log_fallback(model_id, &format!("render or tokenize failed: {e:#}"));
-                    None
+                    ChatTokenOutcome::Failed
                 }
             }
         })

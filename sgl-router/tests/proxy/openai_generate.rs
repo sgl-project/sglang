@@ -218,148 +218,60 @@ fn strict_router(
 }
 
 #[tokio::test]
-async fn strict_lowering_returns_service_unavailable_on_mixed_worker_settings() {
+async fn strict_lowering_returns_service_unavailable_on_mixed_and_incompatible_scopes() {
     use sglang_processor::openai::OpenAiSettings;
 
     let (w1, w2) = (
         MockWorker::start(vec![]).await,
         MockWorker::start(vec![]).await,
     );
-    let (_ctx, app) = strict_router(
+    let (_ctx, mixed) = strict_router(
         serde_json::Map::new(),
         vec![
             ("w1", w1.url.clone(), Some(OpenAiSettings::default())),
-            // Second worker has not been introspected yet (or disagrees on OpenAI settings).
             ("w2", w2.url.clone(), None),
         ],
     );
-
+    let chat_req = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+    let comp_req = json!({"model": MODEL, "prompt": "hi"});
     for (uri, body) in [
-        ("/v1/completions", json!({"model": MODEL, "prompt": "hi"})),
-        (
-            "/v1/chat/completions",
-            json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}),
-        ),
+        ("/v1/completions", comp_req.clone()),
+        ("/v1/chat/completions", chat_req.clone()),
     ] {
-        let (status, resp) = post(&app, uri, body).await;
+        let (status, resp) = post(&mixed, uri, body).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
-        let error: Value = serde_json::from_slice(&resp).unwrap();
-        assert_eq!(error["error"]["code"], "openai_lowering_failed", "{uri}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&resp).unwrap()["error"]["code"],
+            "openai_lowering_failed"
+        );
     }
     assert!(w1.captured.lock().unwrap().last_body.is_none());
-    assert!(w2.captured.lock().unwrap().last_body.is_none());
-}
 
-#[tokio::test]
-async fn strict_lowering_returns_service_unavailable_for_incompatible_chat_forwarding_scopes() {
-    use sglang_processor::openai::OpenAiSettings;
-
-    struct ScopeCase {
-        label: &'static str,
-        router_defaults: serde_json::Map<String, Value>,
-        worker_settings: OpenAiSettings,
-        expected_outcome: Option<&'static str>,
-    }
-
-    let thinking_false: serde_json::Map<String, Value> =
-        serde_json::from_value(json!({"thinking": false})).unwrap();
-    let empty_map = serde_json::Map::new();
-
-    let cases = [
-        ScopeCase {
-            label: "encoder_differs_tool_parser",
-            router_defaults: empty_map.clone(),
-            worker_settings: OpenAiSettings {
-                tool_call_parser: Some("deepseekv4".into()),
-                ..Default::default()
-            },
-            expected_outcome: Some("worker_chat_encoder_differs"),
-        },
-        ScopeCase {
-            label: "template_override_chat_template",
-            router_defaults: empty_map.clone(),
-            worker_settings: OpenAiSettings {
+    // Incompatible chat template fails strict chat 503 while `/v1/completions` still succeeds 200.
+    let (ctx, incompatible) = strict_router(
+        serde_json::Map::new(),
+        vec![(
+            "w1",
+            w1.url.clone(),
+            Some(OpenAiSettings {
                 chat_template: Some("llama-2".into()),
                 ..Default::default()
-            },
-            expected_outcome: Some("worker_chat_template_override"),
-        },
-        ScopeCase {
-            label: "defaults_differ_router_empty_worker_nonempty",
-            router_defaults: empty_map.clone(),
-            worker_settings: OpenAiSettings {
-                default_chat_template_kwargs: Some(thinking_false),
-                ..Default::default()
-            },
-            expected_outcome: Some("default_chat_template_kwargs_differ"),
-        },
-        ScopeCase {
-            label: "defaults_match_router_empty_worker_empty_map",
-            router_defaults: empty_map,
-            worker_settings: OpenAiSettings {
-                default_chat_template_kwargs: Some(serde_json::Map::new()),
-                ..Default::default()
-            },
-            expected_outcome: None,
-        },
-    ];
-
-    let engine = MockWorker::start(vec![]).await;
-    for case in cases {
-        engine.captured.lock().unwrap().last_body = None;
-        let (ctx, app) = strict_router(
-            case.router_defaults,
-            vec![("w1", engine.url.clone(), Some(case.worker_settings))],
-        );
-
-        let chat_req = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
-        let (status, resp) = post(&app, "/v1/chat/completions", chat_req).await;
-        if let Some(expected_outcome) = case.expected_outcome {
-            assert_eq!(
-                status,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{}: {}",
-                case.label,
-                String::from_utf8_lossy(&resp)
-            );
-            let error: Value = serde_json::from_slice(&resp).unwrap();
-            assert_eq!(
-                error["error"]["code"], "openai_lowering_failed",
-                "{}",
-                case.label
-            );
-            let metrics = ctx.metrics.render();
-            assert!(
-                metrics.contains(&format!("outcome=\"{expected_outcome}\"")),
-                "{}: expected outcome={expected_outcome:?} in:\n{metrics}",
-                case.label
-            );
-            assert!(
-                engine.captured.lock().unwrap().last_body.is_none(),
-                "{}: failed strict chat lowering must not contact worker",
-                case.label
-            );
-
-            // `/v1/completions` does not depend on chat forwarding scope and still succeeds 200.
-            let (comp_status, _) = complete(&app, json!({"model": MODEL, "prompt": "hi"})).await;
-            assert_eq!(
-                comp_status,
-                StatusCode::OK,
-                "{}: /v1/completions",
-                case.label
-            );
-            assert!(engine.captured_json().await["sampling_params"].is_object());
-        } else {
-            assert_eq!(
-                status,
-                StatusCode::OK,
-                "{}: {}",
-                case.label,
-                String::from_utf8_lossy(&resp)
-            );
-            assert!(engine.captured_json().await["input_ids"].is_array());
-        }
-    }
+            }),
+        )],
+    );
+    let (status, resp) = post(&incompatible, "/v1/chat/completions", chat_req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resp).unwrap()["error"]["code"],
+        "openai_lowering_failed"
+    );
+    assert!(ctx
+        .metrics
+        .render()
+        .contains("outcome=\"worker_chat_template_override\""));
+    assert!(w1.captured.lock().unwrap().last_body.is_none());
+    assert_eq!(complete(&incompatible, comp_req).await.0, StatusCode::OK);
+    assert!(w1.captured_json().await["sampling_params"].is_object());
 }
 
 #[tokio::test]

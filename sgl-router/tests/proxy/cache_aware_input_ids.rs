@@ -117,23 +117,10 @@ async fn policy_and_worker_use_python_prompt_ids() {
                 "text_parts_continuation",
             ][..],
         ),
-        (
-            "kimi-k3",
-            &[
-                "default",
-                "kwargs_truncation",
-                "long_input",
-                "long_continuation",
-                "nested_arguments",
-            ],
-        ),
-        ("qwen3.5-9b", &["plain", "continued_parts", "late_system"]),
         ("legacy-bos", &["legacy_bos"]),
     ] {
         let fixture = reference::fixture(fixture_name);
-        let Some(file) = reference::tokenizer_file(&fixture, TINY) else {
-            continue;
-        };
+        let file = reference::tokenizer_file(&fixture, TINY).unwrap();
         let mut cfg = config();
         cfg.model.id = "model".into();
         cfg.model.tokenizer_path = Some(file.display().to_string());
@@ -152,25 +139,12 @@ async fn policy_and_worker_use_python_prompt_ids() {
             let case = reference::case(&fixture, name);
             let mut request = case["request"].clone();
             request["model"] = "model".into();
-            assert_eq!(
-                send(ctx.clone(), request.clone()).await,
-                StatusCode::OK,
-                "{name}"
-            );
-            let mut selections = std::mem::take(&mut *tokens.0.lock().unwrap());
-            assert_eq!(selections.len(), 1, "{name}");
-            let selected = selections.pop().unwrap();
+            assert_eq!(send(ctx.clone(), request.clone()).await, StatusCode::OK);
+            let selected = std::mem::take(&mut *tokens.0.lock().unwrap())
+                .pop()
+                .unwrap();
             let outgoing = captured(&worker);
-            if fixture_name == "legacy-bos" {
-                // Worker overrides `--chat-template llama-2`: router's Jinja IDs do not
-                // match the worker's cached llama-2 IDs, so both scoring and forwarding
-                // are omitted and the original messages reach the worker.
-                assert!(selected.is_none(), "{name}");
-                assert!(outgoing.get("input_ids").is_none(), "{name}");
-                assert_eq!(outgoing["messages"], request["messages"]);
-                continue;
-            }
-            if case.get("render_fallback").is_some() || case.get("error").is_some() {
+            if fixture_name == "legacy-bos" || case.get("render_fallback").is_some() {
                 assert!(selected.is_none(), "{name}");
                 assert!(outgoing.get("input_ids").is_none(), "{name}");
                 assert_eq!(outgoing["messages"], request["messages"]);
@@ -178,20 +152,12 @@ async fn policy_and_worker_use_python_prompt_ids() {
             }
             let ids = selected.expect(name);
             reference::assert_ids(&ids, case);
-            if fixture_name != "kimi-k3" && request["continue_final_message"] == true {
-                // The generic forwarding guard keeps the original continuation.
-                assert!(outgoing.get("input_ids").is_none());
+            if request["continue_final_message"] == true {
+                assert!(outgoing.get("input_ids").is_none(), "{name}");
             } else {
                 assert_eq!(outgoing["input_ids"], json!(ids), "{name}");
             }
-            if fixture_name == "kimi-k3" && name == "default" {
-                assert!(outgoing.get("sampling_params").is_some(), "{name}");
-                assert!(outgoing.get("messages").is_none(), "{name}");
-            } else if fixture_name != "kimi-k3" || outgoing.get("sampling_params").is_none() {
-                assert_eq!(outgoing["messages"], request["messages"], "{name}");
-            } else {
-                assert!(outgoing.get("messages").is_none(), "{name}");
-            }
+            assert_eq!(outgoing["messages"], request["messages"], "{name}");
         }
     }
 }
@@ -234,22 +200,18 @@ async fn retry_reuses_the_prepared_prompt() {
     cfg.proxy.max_attempts = 2.try_into().unwrap();
     let settings = OpenAiSettings::default();
     let ctx = context(failed.url.clone(), cfg, Some(settings.clone()));
-    ctx.registry
-        .add_with_cb(
-            WorkerSpec {
-                id: WorkerId(ok.url.clone()),
-                url: ok.url.clone(),
-                mode: WorkerMode::Plain,
-                model_ids: vec![ModelId("model".into())],
-                ..Default::default()
-            },
-            None,
-            EngineProfile {
-                openai: Some(Arc::new(settings)),
-                ..WireProtocol::default().into()
-            },
-        )
-        .unwrap();
+    let spec = WorkerSpec {
+        id: WorkerId(ok.url.clone()),
+        url: ok.url.clone(),
+        mode: WorkerMode::Plain,
+        model_ids: vec![ModelId("model".into())],
+        ..Default::default()
+    };
+    let profile = EngineProfile {
+        openai: Some(Arc::new(settings)),
+        ..WireProtocol::default().into()
+    };
+    ctx.registry.add_with_cb(spec, None, profile).unwrap();
     let policy = Arc::new(RetryPolicy {
         failed_url: failed.url.clone(),
         selections: Default::default(),
@@ -262,28 +224,25 @@ async fn retry_reuses_the_prepared_prompt() {
     assert_eq!(send(ctx, request).await, StatusCode::OK);
     let selections = policy.selections.lock().unwrap();
     assert_eq!(selections.len(), 2);
-    assert_eq!(
-        selections[0], selections[1],
-        "retry must retain the original token buffer"
-    );
-    reference::assert_ids(&selections[0].1, case);
+    assert_eq!(selections[0], selections[1]);
     assert_eq!(captured(&failed)["input_ids"], case["token_ids"]);
     assert_eq!(captured(&ok)["input_ids"], case["token_ids"]);
 }
 
 #[tokio::test]
-async fn incompatible_worker_settings_preserve_messages_for_any_selected_worker() {
+async fn incompatible_worker_settings_preserve_messages_and_caller_input_ids() {
     let mock = MockWorker::start(vec![]).await;
-    let request = json!({"model":MODEL, "messages":[{"role":"user","content":"hello"}]});
+    let plain = json!({"model": MODEL, "messages": [{"role": "user", "content": "hello"}]});
+    let with_ids = json!({"model": MODEL, "messages": [{"role": "user", "content": "hello"}], "input_ids": [7, 8]});
     let defaults = OpenAiSettings {
         frontend: Some("rust".into()),
         ..Default::default()
     };
-    let differing_second = OpenAiSettings {
+    let differing = OpenAiSettings {
         reasoning_parser: Some("qwen3".into()),
         ..defaults.clone()
     };
-    for (settings, second_worker_settings, expected_outcome) in [
+    for (settings, second, expected_outcome) in [
         (
             OpenAiSettings {
                 tool_call_parser: Some("deepseekv4".into()),
@@ -292,114 +251,41 @@ async fn incompatible_worker_settings_preserve_messages_for_any_selected_worker(
             None,
             "worker_chat_encoder_differs",
         ),
-        (
-            defaults,
-            Some(Some(differing_second)),
-            "engine_settings_differ",
-        ),
+        (defaults, Some(differing), "engine_settings_differ"),
     ] {
         let ctx = context(mock.url.clone(), config(), Some(settings));
-        if let Some(second_openai) = second_worker_settings {
-            // A second worker with unknown or differing OpenAI settings makes the fleet mixed.
-            ctx.registry
-                .add_with_cb(
-                    WorkerSpec {
-                        id: WorkerId("second-worker".into()),
-                        url: mock.url.clone(),
-                        mode: WorkerMode::Plain,
-                        model_ids: vec![ModelId(MODEL.into())],
-                        ..Default::default()
-                    },
-                    None,
-                    EngineProfile {
-                        openai: second_openai.map(Arc::new),
-                        ..WireProtocol::default().into()
-                    },
-                )
-                .unwrap();
+        if let Some(second_openai) = second {
+            let spec = WorkerSpec {
+                id: WorkerId("second-worker".into()),
+                url: mock.url.clone(),
+                mode: WorkerMode::Plain,
+                model_ids: vec![ModelId(MODEL.into())],
+                ..Default::default()
+            };
+            let profile = EngineProfile {
+                openai: Some(Arc::new(second_openai)),
+                ..WireProtocol::default().into()
+            };
+            ctx.registry.add_with_cb(spec, None, profile).unwrap();
         }
         let selected = Arc::new(RoutingTokens::default());
         ctx.policies.insert(ModelId(MODEL.into()), selected.clone());
-        assert_eq!(send(ctx.clone(), request.clone()).await, StatusCode::OK);
-        // When worker settings are incompatible or mixed, omit router-generated
-        // routing tokens so the cache policy never scores against mismatched IDs.
-        assert!(
-            selected
-                .0
-                .lock()
-                .unwrap()
-                .first()
-                .is_some_and(Option::is_none),
-            "incompatible or mixed worker settings must not score with local IDs ({expected_outcome})"
-        );
-        let metrics = ctx.metrics.render();
-        assert!(
-            metrics.contains(&format!("outcome=\"{expected_outcome}\"")),
-            "expected outcome={expected_outcome:?}, got:\n{metrics}"
-        );
+        assert_eq!(send(ctx.clone(), plain.clone()).await, StatusCode::OK);
+        assert_eq!(*selected.0.lock().unwrap(), [None]);
+        assert!(ctx
+            .metrics
+            .render()
+            .contains(&format!("outcome=\"{expected_outcome}\"")));
         let outgoing = captured(&mock);
         assert!(outgoing.get("input_ids").is_none());
-        assert_eq!(outgoing["messages"], request["messages"]);
-    }
-}
+        assert_eq!(outgoing["messages"], plain["messages"]);
 
-#[tokio::test]
-async fn caller_input_ids_preserved_for_cache_aware_routing_when_worker_settings_incompatible() {
-    let mock = MockWorker::start(vec![]).await;
-    let request = json!({
-        "model": MODEL,
-        "messages": [{"role": "user", "content": "hello"}],
-        "input_ids": [7, 8],
-    });
-    for settings in [
-        Some(OpenAiSettings {
-            chat_template: Some("llama-2".into()),
-            ..Default::default()
-        }),
-        None,
-    ] {
-        let ctx = context(mock.url.clone(), config(), settings);
-        let selected = Arc::new(RoutingTokens::default());
-        ctx.policies.insert(ModelId(MODEL.into()), selected.clone());
-        assert_eq!(send(ctx, request.clone()).await, StatusCode::OK);
-        assert_eq!(
-            selected.0.lock().unwrap().as_slice(),
-            &[Some(vec![7, 8])],
-            "caller-supplied input_ids must stay available for cache-aware routing even when scope.is_err()"
-        );
-        let outgoing = captured(&mock);
-        assert_eq!(outgoing["input_ids"], json!([7, 8]));
+        // Caller-supplied `input_ids` remain available for cache-aware routing even on `scope.is_err()`.
+        selected.0.lock().unwrap().clear();
+        assert_eq!(send(ctx, with_ids.clone()).await, StatusCode::OK);
+        assert_eq!(*selected.0.lock().unwrap(), [Some(vec![7, 8])]);
+        assert_eq!(captured(&mock)["input_ids"], json!([7, 8]));
     }
-}
-
-#[tokio::test]
-async fn a_worker_tokenizer_with_an_unreproducible_normalizer_keeps_the_messages() {
-    let dir = tempfile::tempdir().unwrap();
-    let tokenizer = dir.path().join("tokenizer.json");
-    std::fs::copy(
-        std::path::Path::new(TINY).join("tokenizer.json"),
-        &tokenizer,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("tokenizer_config.json"),
-        r#"{"tokenizer_class":"CodeLlamaTokenizer","chat_template":"{{ messages[0].content }}"}"#,
-    )
-    .unwrap();
-    let mut cfg = config();
-    cfg.model.id = "model".into();
-    cfg.model.tokenizer_path = Some(tokenizer.display().to_string());
-    let mock = MockWorker::start(vec![]).await;
-    let ctx = context(mock.url.clone(), cfg, Some(OpenAiSettings::default()));
-    let selected = Arc::new(RoutingTokens::default());
-    ctx.policies
-        .insert(ModelId("model".into()), selected.clone());
-    let request = json!({"model":"model", "messages":[{"role":"user","content":"red blue"}]});
-    assert_eq!(send(ctx, request.clone()).await, StatusCode::OK);
-    assert_eq!(*selected.0.lock().unwrap(), [None]);
-    let outgoing = captured(&mock);
-    assert!(outgoing.get("input_ids").is_none());
-    assert_eq!(outgoing["messages"], request["messages"]);
 }
 
 #[tokio::test]

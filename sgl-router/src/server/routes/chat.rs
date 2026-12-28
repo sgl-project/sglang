@@ -293,7 +293,6 @@ fn prepare_now<'a>(
                     .as_ref()
                     .map(|s| s.as_deref())
                     .map_err(|_| ()),
-                Worker::all_support_mistral_common_thinking(&workers),
                 path,
                 model,
                 fields,

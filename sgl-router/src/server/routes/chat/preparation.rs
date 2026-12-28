@@ -16,9 +16,9 @@ use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
-    has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
+    has_caller_input_ids, request_tokens_for, request_tokens_outcome_for_worker, RequestTokens,
 };
-use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
+use crate::tokenizer::{ChatTokenOutcome, ForwardingScope, TokenizerRegistry};
 use crate::workers::{MediaUrlPolicy, Worker};
 use axum::http::HeaderMap;
 use bytes::Bytes;
@@ -64,11 +64,9 @@ impl Preprocessor {
     fn forwarding_scope(
         &self,
         model: &ModelId,
-        settings: Result<Option<&OpenAiSettings>, ()>,
+        settings: Result<&OpenAiSettings, &'static str>,
     ) -> Result<ForwardingScope, &'static str> {
-        let settings = settings
-            .map_err(|_| "engine_settings_differ")?
-            .ok_or("engine_settings_unknown")?;
+        let settings = settings?;
         if !self.tokenizers.has_chat_formatter(&model.0) {
             return Ok(ForwardingScope::Never);
         }
@@ -100,16 +98,14 @@ impl Preprocessor {
     /// or why the request goes to the engine's own route.
     fn lower_openai(
         &self,
-        settings: Result<Option<&OpenAiSettings>, ()>,
+        settings: Result<&OpenAiSettings, &'static str>,
         scope: Result<ForwardingScope, &'static str>,
         path: &str,
         render: impl FnOnce(&Value) -> Option<Vec<u32>>,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<(GenerateRequest, Responder), &'static str> {
-        let settings = settings
-            .map_err(|_| "engine_settings_differ")?
-            .ok_or("engine_settings_unknown")?;
+        let settings = settings?;
         let messages_stream = header_str(headers, super::MESSAGES_STREAM_HEADER) == Some("1");
         let headers = OpenAiHeaders {
             // The router owns DP ranks; a client's header is never forwarded.
@@ -331,7 +327,6 @@ impl Preprocessor {
     pub(super) fn openai(
         &self,
         openai_settings: Result<Option<&OpenAiSettings>, ()>,
-        mistral_common: bool,
         path: &'static str,
         model: ModelId,
         fields: RoutingFields,
@@ -357,24 +352,29 @@ impl Preprocessor {
             .map(|(field, value)| (field.wire_name(), value.to_string()))
             .collect();
         let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
-        let scope = self.forwarding_scope(&model, openai_settings);
-        let settings_mistral = openai_settings
+        let settings = openai_settings
+            .map_err(|_| "engine_settings_differ")
+            .and_then(|s| s.ok_or("engine_settings_unknown"));
+        let scope = self.forwarding_scope(&model, settings);
+        let mistral_common = settings
             .ok()
-            .flatten()
             .is_some_and(|s| s.supports_mistral_common_thinking);
-        let render = |request: &Value| {
-            self.tokenizers
-                .encode_chat_for_worker(&model.0, request, false, settings_mistral)
+        let mut lowered_fallback = false;
+        let render = |request: &Value| match self.tokenizers.chat_tokens_outcome(
+            &model.0,
+            request,
+            false,
+            mistral_common,
+        ) {
+            ChatTokenOutcome::Encoded(tokens) => Some(tokens.ids),
+            ChatTokenOutcome::Fallback => {
+                lowered_fallback = true;
+                None
+            }
+            ChatTokenOutcome::Failed => None,
         };
         let lowered = self
-            .lower_openai(
-                openai_settings,
-                scope,
-                path,
-                render,
-                headers,
-                &with_defaults,
-            )
+            .lower_openai(settings, scope, path, render, headers, &with_defaults)
             .and_then(|(generate, responder)| {
                 let generate =
                     serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
@@ -417,18 +417,27 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body.as_ref().and_then(|body| {
-            if path == CHAT_PATH
-                && (render_declined || scope.is_err())
-                && !has_caller_input_ids(body)
+        let (tokens, render_fallback) = match parsed_body.as_ref() {
+            Some(body)
+                if path == CHAT_PATH
+                    && (render_declined || scope.is_err())
+                    && !has_caller_input_ids(body) =>
             {
-                None
-            } else {
-                request_tokens_for_worker(&self.tokenizers, &model, body, mistral_common)
+                (None, render_declined && lowered_fallback)
             }
+            Some(body) => {
+                request_tokens_outcome_for_worker(&self.tokenizers, &model, body, mistral_common)
+            }
+            None => (None, false),
+        };
+        let forwarding = forwarding_scope.map(|scope| {
+            input_ids_forwarding(
+                scope,
+                parsed_body.as_ref(),
+                tokens.as_ref(),
+                render_fallback,
+            )
         });
-        let forwarding = forwarding_scope
-            .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
         let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
@@ -1468,17 +1477,15 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
         "chat_template_kwargs",
         "reasoning",
         "reasoning_effort",
+        "response_format",
         "task",
+        "thinking",
     ] {
         if value.get(key).is_some_and(|v| !v.is_null()) {
             return false;
         }
     }
-    if value
-        .get("continue_final_message")
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
+    if sglang_processor::continues_final_message(value).unwrap_or(true) {
         return false;
     }
     !last_message_is_assistant(value)
@@ -1487,7 +1494,8 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
 /// Whether router-rendered `input_ids` replace engine tokenization.
 ///
 /// Only chats with forwarding enabled that pass the forwarding guard are
-/// eligible; an eligible chat without chat-rendered tokens is a failed offload.
+/// eligible; an eligible chat without chat-rendered tokens is a failed offload
+/// unless the renderer intentionally declined to the engine fallback.
 /// Multimodal chats are reported apart from other guard exclusions;
 /// `AllText` models skip the guard except for reasoning the engine folds
 /// into `reasoning_content`.
@@ -1495,6 +1503,7 @@ fn input_ids_forwarding(
     scope: ForwardingScope,
     request_value: Option<&Value>,
     request_tokens: Option<&RequestTokens>,
+    render_fallback: bool,
 ) -> InputIdsForwarding {
     if scope == ForwardingScope::Never {
         return InputIdsForwarding::Disabled;
@@ -1511,13 +1520,20 @@ fn input_ids_forwarding(
                 _ => can_forward_chat_tokens(v),
             }
     });
-    if !eligible {
+    if !eligible || render_fallback {
         InputIdsForwarding::Ineligible
     } else if request_tokens.is_some_and(|t| t.rendered_from_chat) {
         InputIdsForwarding::Forwarded
     } else {
         InputIdsForwarding::TokenizeFailed
     }
+}
+
+fn role_eq_ascii_ignore_case(message: &Value, expected: &str) -> bool {
+    message
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.eq_ignore_ascii_case(expected))
 }
 
 /// Whether the final chat message has `role: "assistant"` (a prefix /
@@ -1527,9 +1543,7 @@ fn last_message_is_assistant(value: &Value) -> bool {
         .get("messages")
         .and_then(|m| m.as_array())
         .and_then(|msgs| msgs.last())
-        .and_then(|m| m.get("role"))
-        .and_then(|r| r.as_str())
-        == Some("assistant")
+        .is_some_and(|m| role_eq_ascii_ignore_case(m, "assistant"))
 }
 
 /// Tool schemas and tool-call history require guarded exclusion on unverified
@@ -1552,7 +1566,7 @@ fn request_has_tools(value: &Value) -> bool {
         .and_then(|m| m.as_array())
         .is_some_and(|messages| {
             messages.iter().any(|message| {
-                message["role"] == "tool"
+                role_eq_ascii_ignore_case(message, "tool")
                     || ["tools", "tool_calls", "function_call"]
                         .iter()
                         .any(|key| message.get(key).is_some_and(nonempty))
@@ -1597,7 +1611,10 @@ fn request_has_role_rewrites(value: &Value) -> bool {
     let Some(messages) = value.get("messages").and_then(|v| v.as_array()) else {
         return false;
     };
-    messages.iter().skip(1).any(|m| m["role"] == "system")
+    messages
+        .iter()
+        .skip(1)
+        .any(|m| role_eq_ascii_ignore_case(m, "system"))
         || messages
             .windows(2)
             .any(|pair| pair[0]["role"] == "user" && pair[1]["role"] == "user")
@@ -2461,7 +2478,7 @@ mod tests {
         ]});
         assert!(!can_forward_chat_tokens(&value));
         assert_eq!(
-            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
             InputIdsForwarding::Ineligible
         );
         value["messages"][1]["reasoning_content"] = Value::Null;
@@ -2489,7 +2506,7 @@ mod tests {
             let value = json!({"messages": messages});
             assert!(!can_forward_chat_tokens(&value), "{roles:?}");
             assert_eq!(
-                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
                 InputIdsForwarding::Ineligible
             );
         }
@@ -2593,10 +2610,85 @@ mod tests {
                 rendered_from_chat,
             });
             assert_eq!(
-                input_ids_forwarding(scope, value, tokens.as_ref()),
+                input_ids_forwarding(scope, value, tokens.as_ref(), false),
                 expected,
                 "scope={scope:?}, request={value:?}, rendered={rendered:?}"
             );
+        }
+        assert_eq!(
+            input_ids_forwarding(guarded, Some(&chat), None, true),
+            Ineligible
+        );
+        for blocked in [
+            json!({"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": "true"}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": 1}),
+            json!({"messages": [{"role": "user", "content": "hi"}, {"role": "Assistant", "content": "ok"}]}),
+            json!({"messages": [{"role": "user", "content": "hi"}, {"role": "System", "content": "late"}]}),
+            json!({"messages": [{"role": "Tool", "content": "res"}]}),
+        ] {
+            assert!(!can_forward_chat_tokens(&blocked), "{blocked}");
+        }
+    }
+
+    #[test]
+    fn forwarding_scope_checks_worker_encoder_template_and_default_kwargs() {
+        let tokenizers = Arc::new(TokenizerRegistry::default());
+        let affixes = crate::tokenizer::adapter::PromptAffixes::default();
+        let formatter = crate::tokenizer::chat_formatter::ChatFormatter::from_tokenizer_config(
+            json!({"chat_template": "{{ messages[0].content }}"}),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .with_prompt_affixes(Some(&affixes));
+        tokenizers.attach_chat_formatter_for_test("m", formatter);
+        let prep = Preprocessor {
+            tokenizers,
+            sampling_overrides: SamplingOverrides::default(),
+            default_chat_template_kwargs: ChatTemplateKwargs::new(),
+            disable_input_ids_forwarding: false,
+            metrics: Arc::new(MetricsRegistry::default()),
+        };
+        let model = ModelId("m".into());
+        let thinking_false: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"thinking": false})).unwrap();
+        assert_eq!(
+            prep.forwarding_scope(&model, Err("engine_settings_differ")),
+            Err("engine_settings_differ")
+        );
+        for (settings, expected) in [
+            (
+                OpenAiSettings {
+                    tool_call_parser: Some("deepseekv4".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_encoder_differs"),
+            ),
+            (
+                OpenAiSettings {
+                    chat_template: Some("llama-2".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_template_override"),
+            ),
+            (
+                OpenAiSettings {
+                    default_chat_template_kwargs: Some(thinking_false),
+                    ..Default::default()
+                },
+                Err("default_chat_template_kwargs_differ"),
+            ),
+            (
+                OpenAiSettings {
+                    default_chat_template_kwargs: Some(serde_json::Map::new()),
+                    ..Default::default()
+                },
+                Ok(ForwardingScope::Guarded),
+            ),
+        ] {
+            assert_eq!(prep.forwarding_scope(&model, Ok(&settings)), expected);
         }
     }
 

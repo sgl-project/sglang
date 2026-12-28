@@ -152,6 +152,9 @@ impl ChatFormatter {
             return Ok(None);
         }
         let formatter = ProcessorFormatter::from_tokenizer_config_with_type(&cfg, model_type)?;
+        if formatter.is_unverified_native() {
+            return Ok(None);
+        }
         Ok(Some(Self::new(formatter, &cfg)))
     }
 

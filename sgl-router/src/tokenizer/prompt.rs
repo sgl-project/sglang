@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{adapter, TokenizerRegistry};
+use super::{adapter, ChatTokenOutcome, TokenizerRegistry};
 use crate::discovery::ModelId;
 
 /// Tokens produced at ingress for routing and optional engine forwarding.
@@ -29,28 +29,34 @@ pub fn request_tokens_for(
     model_id: &ModelId,
     value: &serde_json::Value,
 ) -> Option<RequestTokens> {
-    request_tokens_for_worker(tokenizers, model_id, value, false)
+    request_tokens_outcome_for_worker(tokenizers, model_id, value, false).0
 }
 
-pub(crate) fn request_tokens_for_worker(
+pub(crate) fn request_tokens_outcome_for_worker(
     tokenizers: &TokenizerRegistry,
     model_id: &ModelId,
     value: &serde_json::Value,
     mistral_common: bool,
-) -> Option<RequestTokens> {
+) -> (Option<RequestTokens>, bool) {
     if has_caller_input_ids(value) {
         // A flat u32 array (empty included) supplies routing tokens; anything
         // else yields none, leaving validation to the engine.
-        let ids = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
-        return Some(RequestTokens {
-            ids,
-            rendered_from_chat: false,
-        });
+        let tokens = serde::Deserialize::deserialize(&value["input_ids"])
+            .ok()
+            .map(|ids| RequestTokens {
+                ids,
+                rendered_from_chat: false,
+            });
+        return (tokens, false);
     }
     if value["messages"].is_array() {
-        return tokenizers.chat_tokens(&model_id.0, value, true, mistral_common);
+        return match tokenizers.chat_tokens_outcome(&model_id.0, value, true, mistral_common) {
+            ChatTokenOutcome::Encoded(tokens) => (Some(tokens), false),
+            ChatTokenOutcome::Fallback => (None, true),
+            ChatTokenOutcome::Failed => (None, false),
+        };
     }
-    routing_text_tokens(tokenizers, model_id, value)
+    (routing_text_tokens(tokenizers, model_id, value), false)
 }
 
 /// Tokenize a non-chat prompt for routing.
