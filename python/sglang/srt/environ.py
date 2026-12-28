@@ -465,8 +465,6 @@ class Envs:
     # IPC, broadcasters, and ports
     # ===================================================================
     SGLANG_USE_PICKLE_IPC = EnvBool(True)
-    # Log top-level PickleWrapper frames unwrapped on msgpack IPC decode.
-    SGLANG_LOG_PICKLE_IPC_OBJECTS = EnvBool(False)
     # Comma-separated peer IPs admitted by TCP-bound IPC sockets; empty admits all.
     SGLANG_ZMQ_ALLOWED_PEERS = EnvTuple(tuple())
     # Source IP for outgoing TCP IPC connects, so an allowlisting peer sees it.
@@ -640,8 +638,9 @@ class Envs:
     # ===================================================================
     # Runtime simulations
     # ===================================================================
-    # Benchmark mode: changes only the accepted length; verify still runs every op real
-    # serving runs, at real cost (SGLANG_SIMULATE_ACC_GREEDY is the opt-out).
+    # Benchmark mode: forces the accepted length c (DSpark: the stop row then draws from
+    # max(p - c/(c+1) q, 0)); verify still runs every op real serving runs, at real cost
+    # (SGLANG_SIMULATE_ACC_GREEDY is the opt-out).
     SGLANG_SIMULATE_ACC_LEN = EnvFloat(-1)
     SGLANG_SIMULATE_ACC_METHOD = EnvStr("match-expected")
     SGLANG_SIMULATE_ACC_TOKEN_MODE = EnvStr("fixed")
@@ -876,6 +875,23 @@ class Envs:
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # Hybrid SWA prefix cache: tokens between interior resume points published
+    # inside each checkpointed prompt span (a multiple of the page size); a later
+    # prompt that diverges inside a chunk resumes from the nearest one. 0 = off.
+    SGLANG_SWA_RESUME_POINT_INTERVAL = EnvInt(0)
+    # An unpublished (optimistic) request keeps only the window behind each
+    # interior resume point, freeing the rows between them, instead of every
+    # row from a floor up: every point stays publishable at points x window rows.
+    SGLANG_SWA_RETAIN_WINDOWS_ONLY = EnvBool(False)
+    # An optimistic (unpublished) prefill chunk inserts its interior resume points
+    # into the device tree at once, with their L3 backup deferred to the request's
+    # publishing insert, instead of keeping their window rows request-owned.
+    SGLANG_SWA_UNPUBLISHED_TREE_POINTS = EnvBool(False)
+    # Interior resume points stay device-only (L1): their nodes back up Full KV
+    # but no SWA window, so L3 SWA writes match a cache without interior points.
+    # A point less than one window before the insert's end still backs up its
+    # window: the end node's tail-only backup would not cover a full window.
+    SGLANG_SWA_INTERIOR_POINTS_L1_ONLY = EnvBool(False)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
@@ -1414,6 +1430,9 @@ class Envs:
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)
+    # Opt-in static unit-scale FP8 Q for eligible unified prefill;
+    # validate accuracy before enabling.
+    SGLANG_ENABLE_AITER_FP8_PREFILL_Q = EnvBool(False)
     SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR = EnvInt(8192)
     # Smaller MegaMoEV2 capacity for decode steps; a step with an extend on any
     # DP rank keeps SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR. Must hold one rank's
@@ -1535,8 +1554,6 @@ class Envs:
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)
-    # Use the graph-safe Triton-Ascend kernel for masked speculative KV commits.
-    SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE = EnvBool(False)
     # Quantize x to int8 in the dispatch operator (vendor alias consumed by the
     # Ascend DeepEP library; the MTP draft-build scopes override it to False).
     DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False)
@@ -2149,9 +2166,13 @@ class Envs:
     # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
     # declare it. Unset is the chunk size; <= 0 turns it off.
     SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
-    # Vision patches one encoder call takes when a video is encoded by frame group, in
-    # whole groups. Unset is one call per request and chunk, or four groups per call
-    # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
+    # Vision patches one encoder call takes per encoder rank (under
+    # --mm-enable-dp-encoder, chunking enforces the per-rank limit using the DP
+    # encoder's load-balanced rank assignment). For per-image batches, unset
+    # defaults to 40960 patches per rank to keep normal chunked-prefill batches
+    # unsplit while bounding peak ViT activation memory and allocator
+    # fragmentation on larger multi-image bursts; <= 0 disables per-image
+    # chunking without altering existing frame-group video packing.
     SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     # XPU: cap tiles per InternVL ViT forward for stable tp>1 execution.
     # 12 = InternVL per-image tile cap (IMAGE_MAX_NUM); 0 = off.
@@ -2542,9 +2563,20 @@ class Envs:
     # decode kernel, all draft tokens of a sequence in one launch; changes the
     # softmax reduction order.
     SGLANG_OPT_INKLING2_VERIFY_REL_BIAS_KERNEL = EnvBool(False)
+    # Use length-dependent splits for global verify attention on gfx950; the split
+    # buffers are sized by the context length.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV = EnvBool(False)
+    # Pipeline depth for long split programs of the above (0 = off), and the
+    # minimum far-key tiles a program needs to use it.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES = EnvInt(0)
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN = EnvInt(64)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
+    # ROCm gfx95 Inkling2 NVFP4 and MXFP8 experts at EP8 on AITER's fused MoE: NVFP4
+    # experts are requantized to MXFP4 at load and activations MX-quantized per row,
+    # which changes numerics. False keeps SGLang's own ROCm experts path.
+    SGLANG_OPT_USE_INKLING2_AITER_MOE = EnvBool(True)
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
@@ -2553,6 +2585,11 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    # ROCm: decode / MTP-verify PAGED top-k (<= 128 rows) on the Triton/Gluon
+    # single-pass selector (kernels/ops/attention/dsa/triton_topk_transform.py)
+    # instead of top-k v2 or HIP top-k. Exact top-k; tie order among equal keys at
+    # the boundary is not deterministic.
+    SGLANG_DSA_TOPK_TRITON = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
@@ -2992,6 +3029,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_MINIMAX_NPU_PREFILL_FIA",
             "SGLANG_ML4_DSPARK_STATIC_RUNTIME",
             "SGLANG_NPU_MOE_SITU_MXFP8_FUSED",
+            "SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE",
             "SGLANG_OPT_DFLASH_AUX_OVERLAP",
             "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
             "SGLANG_OPT_DFLASH_COMMIT_METADATA",
