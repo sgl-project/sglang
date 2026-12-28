@@ -708,7 +708,10 @@ class FlashInferAttnBackend(AttentionBackend):
             and get_schedule().chunked_prefill_size == -1
             and get_disagg().disaggregation_mode == "null"
             and get_observability().kv_canary.strip().lower() == "none"
-            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+            and (
+                check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+                or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+            )
         )
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:

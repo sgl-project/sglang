@@ -8,6 +8,7 @@ import torch
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_memory
 from sglang.srt.utils import is_flashinfer_available
@@ -116,6 +117,20 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
                 create=True,
             ):
                 self.assertFalse(backend._supports_direct_mis_kv(dtype))
+            for prefill_backend, expected_supported in (
+                (Backend.DISABLED, True),
+                (Backend.BREAKABLE, True),
+                (Backend.FULL, False),
+            ):
+                with get_exec().graph.override(
+                    cuda_graph_config=CudaGraphConfig.from_dict(
+                        {"prefill": {"backend": prefill_backend}}
+                    )
+                ):
+                    self.assertEqual(
+                        backend._supports_direct_mis_kv(dtype),
+                        expected_supported,
+                    )
         batch.multi_item_delimiter_indices = [
             torch.tensor([i, 16, 31]) for i in (2, 3, 4, 5)
         ]
