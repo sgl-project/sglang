@@ -859,8 +859,9 @@ def _parse_state_values(parsed: Any, width: int) -> list[float]:
 def _parse_calibration_and_units(
     robot: str, space: str, values: dict[str, list[str]]
 ) -> tuple[str, dict[str, Any] | None]:
-    units = _form_get(values, "joint_units")
+    units: Any = _form_get(values, "joint_units")
     raw_cal = _form_get(values, "calibration")
+    cal: Any = raw_cal
     if robot == "so101" and space == "joint":
         robot_type = _form_get(values, "robot_type")
         if (
@@ -869,40 +870,25 @@ def _parse_calibration_and_units(
             and robot_type.lower() == "dm05_so101"
         ):
             raise _WireError(400, "Specify joint_units for the LeRobot client")
-        parsed_cal = (
+        cal = (
             _strict_json_loads(raw_cal, "calibration") if raw_cal is not None else None
         )
-        try:
-            return dm1_flash_resolve_joint_units(robot, space, units, parsed_cal)
-        except ValueError as exc:
-            raise _WireError(400, str(exc)) from exc
-
-    if robot == "so101_nexarm" and space == "joint":
-        raw_hash = _form_get(values, "calibration_sha256")
-        if (
-            units is None
-            or raw_hash is None
-            or _strict_json_loads(raw_hash, "calibration_sha256")
-            != {"left": SO101_NEXARM_CALIBRATION_SHA256}
-        ):
-            raise _WireError(400, "Confirm SO101 left calibration hash and joint units")
-        parsed_units = _strict_json_loads(units, "joint_units")
-        try:
-            return dm1_flash_resolve_joint_units(robot, space, parsed_units, None)
-        except ValueError as exc:
-            raise _WireError(400, str(exc)) from exc
-
-    if robot == "so101_nexarm":
-        parsed_units = (
-            _strict_json_loads(units, "joint_units") if units is not None else None
-        )
-        try:
-            return dm1_flash_resolve_joint_units(robot, space, parsed_units, None)
-        except ValueError as exc:
-            raise _WireError(400, str(exc)) from exc
-
+    elif robot == "so101_nexarm":
+        if space == "joint":
+            raw_hash = _form_get(values, "calibration_sha256")
+            if (
+                units is None
+                or raw_hash is None
+                or _strict_json_loads(raw_hash, "calibration_sha256")
+                != {"left": SO101_NEXARM_CALIBRATION_SHA256}
+            ):
+                raise _WireError(
+                    400, "Confirm SO101 left calibration hash and joint units"
+                )
+        units = _strict_json_loads(units, "joint_units") if units is not None else None
+        cal = None
     try:
-        return dm1_flash_resolve_joint_units(robot, space, units, raw_cal)
+        return dm1_flash_resolve_joint_units(robot, space, units, cal)
     except ValueError as exc:
         raise _WireError(400, str(exc)) from exc
 
@@ -1169,25 +1155,13 @@ async def _handle_dexinf_operation(
         store = _get_history_store(request)
         ep_key = (route.mode, route.robot, session_id) if session_id else None
 
-        if route.operation == "start_episode":
+        if route.operation in ("start_episode", "end_episode"):
             assert ep_key is not None
             async with store.turn(ep_key):
-                await store.start(ep_key)
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "session_id": session_id,
-                    "worker": 0,
-                    "memory_history_enabled": True,
-                    "history_push_requires_synchronized_three_images": route.robot
-                    == "aloha",
-                }
-            )
-
-        if route.operation == "end_episode":
-            assert ep_key is not None
-            async with store.turn(ep_key):
-                await store.end(ep_key)
+                if route.operation == "start_episode":
+                    await store.start(ep_key)
+                else:
+                    await store.end(ep_key)
             return JSONResponse(
                 {
                     "ok": True,

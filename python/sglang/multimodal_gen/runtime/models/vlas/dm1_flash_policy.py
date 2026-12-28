@@ -88,7 +88,7 @@ _CHAT_START = (
 )
 _HISTORY_SEPARATOR = "\u2014"
 _STRIP_TAIL_CHARS = ".!?。！？…"
-_PYTHON_EXTRA_WS = frozenset("\u001c\u001d\u001e\u001f")
+_TASK_PREFIX_RE = re.compile(r"\A(?:task\s*:\s*)+", re.IGNORECASE)
 _LINE_SPLIT_RE = re.compile(r"[ \t\r\x0c\x0b]+")
 _TAG_RE = re.compile(r"<(box|point)\b([^<>]*)>")
 _ATTR_RE = re.compile(r"""\b(view|xyxy|xy)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
@@ -108,57 +108,15 @@ def _round_ties_even(val: float) -> int:
     return int(round(val))
 
 
-def _trim_py_ws(text: str) -> str:
-    start = 0
-    end = len(text)
-    while start < end and (text[start].isspace() or text[start] in _PYTHON_EXTRA_WS):
-        start += 1
-    while end > start and (
-        text[end - 1].isspace() or text[end - 1] in _PYTHON_EXTRA_WS
-    ):
-        end -= 1
-    return text[start:end]
-
-
-def _ltrim_py_ws(text: str) -> str:
-    idx = 0
-    end = len(text)
-    while idx < end and (text[idx].isspace() or text[idx] in _PYTHON_EXTRA_WS):
-        idx += 1
-    return text[idx:]
-
-
-def _strip_task_prefix(text: str) -> str | None:
-    if len(text) < 4:
-        return None
-    c0, c1, c2, c3 = text[0], text[1], text[2], text[3]
-    if (
-        c0 in ("t", "T")
-        and c1 in ("a", "A")
-        and c2 in ("s", "S", "\u017f")
-        and c3 in ("k", "K", "\u212a")
-    ):
-        rest = _ltrim_py_ws(text[4:])
-        if rest.startswith(":"):
-            return _ltrim_py_ws(rest[1:])
-    return None
-
-
 def normalize_task_body(instruction: str) -> str:
     """Normalize a task instruction identically to DM1 training and Dexinf."""
-    body = _trim_py_ws(instruction)
-    while True:
-        stripped = _strip_task_prefix(body)
-        if stripped is None:
-            break
-        body = stripped
+    body = _TASK_PREFIX_RE.sub("", instruction.strip())
     lines = []
     for raw_line in body.split("\n"):
-        cleaned = " ".join(p for p in _LINE_SPLIT_RE.split(_trim_py_ws(raw_line)) if p)
+        cleaned = " ".join(p for p in _LINE_SPLIT_RE.split(raw_line.strip()) if p)
         if cleaned:
             lines.append(cleaned)
-    joined = "\n".join(lines)
-    body = _trim_py_ws(joined.rstrip(_STRIP_TAIL_CHARS))
+    body = "\n".join(lines).rstrip(_STRIP_TAIL_CHARS).strip()
     if not body or body.lower() in ("none", "null", "nan"):
         raise ValueError("DM1 task must contain a nonempty instruction")
     return body
@@ -1230,24 +1188,25 @@ class DM1FlashPolicy:
         if not self.enable_action_cuda_graph or self.device.type != "cuda":
             return
         cfg = self.core.cfg
-        # Trigger one-time cuDNN Conv3d plan selection on the vision patch embedder.
-        _ = self.core.visual._encode_local_tubelets(
-            torch.zeros(
-                (1, cfg.vision_temporal_patch_size, 3, 64, 64),
-                dtype=torch.uint8,
-                device=self.device,
-            )
-        )
-        # Trigger one-time FLA Triton kernel compilation on the first linear-attention layer.
-        for layer in self.core.language_model.layers:
-            if layer.layer_type == "linear_attention":
-                dummy = torch.zeros(
-                    (64, cfg.vlm_hidden_size),
-                    dtype=self.compute_dtype,
+        # Warm up eager Conv3d and FLA kernels only when their fused replacements are inactive.
+        if self.vision._fused is None:
+            _ = self.core.visual._encode_local_tubelets(
+                torch.zeros(
+                    (1, cfg.vision_temporal_patch_size, 3, 64, 64),
+                    dtype=torch.uint8,
                     device=self.device,
                 )
-                layer.linear_attn.prefill(dummy)
-                break
+            )
+        if self._prefill_runner is None:
+            for layer in self.core.language_model.layers:
+                if layer.layer_type == "linear_attention":
+                    dummy = torch.zeros(
+                        (64, cfg.vlm_hidden_size),
+                        dtype=self.compute_dtype,
+                        device=self.device,
+                    )
+                    layer.linear_attn.prefill(dummy)
+                    break
         if self.tp_size > 1:
             from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_core import (
                 _tp_all_gather,
@@ -1312,38 +1271,7 @@ class DM1FlashPolicy:
             core = DM1FlashCoreModel(
                 arch, tp_size=tp_size, tp_rank=tp_rank, tp_group=tp_group
             )
-        head_dim = arch.vision_hidden_size // arch.vision_num_heads
-        core.visual.inv_freq = 1.0 / (
-            10000.0
-            ** (
-                torch.arange(0, head_dim // 2, 2, dtype=torch.float32, device=device)
-                / (head_dim // 2)
-            )
-        )
-        vlm_rot = int(arch.vlm_head_dim * arch.vlm_partial_rotary_factor)
-        core.language_model.inv_freq = 1.0 / (
-            arch.vlm_rope_theta
-            ** (
-                torch.arange(0, vlm_rot, 2, dtype=torch.float32, device=device)
-                / vlm_rot
-            )
-        )
-        act_rot = int(arch.action_head_dim * arch.action_partial_rotary_factor)
-        core.action_expert.inv_freq = 1.0 / (
-            arch.action_rope_theta
-            ** (
-                torch.arange(0, act_rot, 2, dtype=torch.float32, device=device)
-                / act_rot
-            )
-        )
-        core.action_expert.offsets = torch.arange(
-            arch.chunk_size, dtype=torch.long, device=device
-        )
-        fractions = torch.linspace(
-            0.0, 1.0, arch.action_hidden_size // 2, dtype=torch.float32, device=device
-        )
-        periods = 0.004 * (4.0 / 0.004) ** fractions
-        core.time_freq = (2.0 * math.pi) / periods
+        core.reset_buffers(device)
 
         load_dm1_flash_weights(
             core,

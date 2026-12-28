@@ -17,6 +17,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
+    validate_dm1_flash_tp_dims,
+)
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_decode import (
     fused_decode_layers,
     fused_lm_head,
@@ -352,26 +355,18 @@ def kv_shard_spec(
 
 def validate_arch_tp_size(cfg: DM1FlashArchConfig, tp_size: int) -> None:
     """Validate that tp_size cleanly divides all sharded DM1FlashArchConfig dimensions."""
-    if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
-        raise ValueError(
-            f"DM1-Flash tp_size must be a positive integer, got {tp_size!r}"
-        )
-    if tp_size == 1:
-        return
-    checks = (
-        ("vlm_linear_num_key_heads", cfg.vlm_linear_num_key_heads),
-        ("vlm_linear_num_value_heads", cfg.vlm_linear_num_value_heads),
-        ("vlm_num_attention_heads", cfg.vlm_num_attention_heads),
-        ("vlm_intermediate_size", cfg.vlm_intermediate_size),
-        ("vlm_vocab_size", cfg.vlm_vocab_size),
-        ("action_num_attention_heads", cfg.action_num_attention_heads),
-        ("action_intermediate_size", cfg.action_intermediate_size),
+    validate_dm1_flash_tp_dims(
+        tp_size,
+        vlm_linear_num_key_heads=cfg.vlm_linear_num_key_heads,
+        vlm_linear_num_value_heads=cfg.vlm_linear_num_value_heads,
+        vlm_num_attention_heads=cfg.vlm_num_attention_heads,
+        vlm_num_key_value_heads=cfg.vlm_num_key_value_heads,
+        vlm_intermediate_size=cfg.vlm_intermediate_size,
+        vlm_vocab_size=cfg.vlm_vocab_size,
+        action_num_attention_heads=cfg.action_num_attention_heads,
+        action_num_key_value_heads=cfg.action_num_key_value_heads,
+        action_intermediate_size=cfg.action_intermediate_size,
     )
-    for name, value in checks:
-        if value % tp_size != 0:
-            raise ValueError(f"DM1-Flash tp_size={tp_size} must divide {name}={value}")
-    kv_shard_spec(cfg.vlm_num_key_value_heads, tp_size, 0)
-    kv_shard_spec(cfg.action_num_key_value_heads, tp_size, 0)
 
 
 class _VisionBlock(nn.Module):
@@ -461,7 +456,6 @@ class DM1VisionEncoder(nn.Module):
         self.temporal_patch = cfg.vision_temporal_patch_size
         self.merge_size = cfg.vision_spatial_merge_size
         self.pos_side = int(round(cfg.vision_num_position_embeddings**0.5))
-        head_dim = cfg.vision_hidden_size // cfg.vision_num_heads
 
         self.patch_embed = nn.Module()
         self.patch_embed.proj = nn.Conv3d(
@@ -484,16 +478,21 @@ class DM1VisionEncoder(nn.Module):
         self.merger.linear_fc2 = nn.Linear(
             merged_dim, cfg.vision_out_hidden_size, bias=True
         )
-        inv_freq = 1.0 / (
-            10000.0
-            ** (
-                torch.arange(0, head_dim // 2, 2, dtype=torch.float32) / (head_dim // 2)
-            )
-        )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.init_buffers(self.pos_embed.weight.device)
         self._pos_cache: dict[
             tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
+
+    def init_buffers(self, device: torch.device) -> None:
+        head_dim = self.cfg.vision_hidden_size // self.cfg.vision_num_heads
+        inv_freq = 1.0 / (
+            10000.0
+            ** (
+                torch.arange(0, head_dim // 2, 2, dtype=torch.float32, device=device)
+                / (head_dim // 2)
+            )
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def _positions(
         self, grid_h: int, grid_w: int
@@ -1175,6 +1174,48 @@ class _DM1FullAttention(nn.Module):
         )
         return attn
 
+    def _finish_decode(
+        self,
+        q: torch.Tensor,
+        gate: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        *,
+        slot_tensor: torch.Tensor | None = None,
+        slot: int | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (
+            _dm1_gqa_splitk_stage1 is not None
+            and q.device.type == "cuda"
+            and (self.head_dim & (self.head_dim - 1)) == 0
+        ):
+            st = (
+                slot_tensor
+                if slot_tensor is not None
+                else torch.tensor([slot], dtype=torch.long, device=q.device)
+            )
+            attn = self._triton_decode_attn(q, k_cache, v_cache, st)
+        else:
+            ks = k_cache if slot is None else k_cache[:, :, : slot + 1, :]
+            vs = v_cache if slot is None else v_cache[:, :, : slot + 1, :]
+            attn = F.scaled_dot_product_attention(
+                q,
+                ks,
+                vs,
+                attn_mask=attn_mask,
+                dropout_p=0.0,
+                is_causal=False,
+                scale=self.head_dim**-0.5,
+                enable_gqa=True,
+            )
+        out = attn[0].transpose(0, 1) * torch.sigmoid(gate.float()).to(attn.dtype)
+        return _tp_all_reduce(
+            self.o_proj(out.reshape(1, self.num_heads * self.head_dim)),
+            self.tp_size,
+            self.tp_group,
+        )
+
     def decode_step(
         self,
         normed: torch.Tensor,
@@ -1187,29 +1228,7 @@ class _DM1FullAttention(nn.Module):
         q, gate, k, v = self._project_qkv_gate(normed, cos, sin)
         k_cache[:, :, slot : slot + 1, :].copy_(k)
         v_cache[:, :, slot : slot + 1, :].copy_(v)
-        if (
-            _dm1_gqa_splitk_stage1 is not None
-            and q.device.type == "cuda"
-            and (self.head_dim & (self.head_dim - 1)) == 0
-        ):
-            slot_tensor = torch.tensor([slot], dtype=torch.long, device=q.device)
-            attn = self._triton_decode_attn(q, k_cache, v_cache, slot_tensor)
-        else:
-            attn = F.scaled_dot_product_attention(
-                q,
-                k_cache[:, :, : slot + 1, :],
-                v_cache[:, :, : slot + 1, :],
-                dropout_p=0.0,
-                is_causal=False,
-                scale=self.head_dim**-0.5,
-                enable_gqa=True,
-            )
-        out = attn[0].transpose(0, 1) * torch.sigmoid(gate.float()).to(attn.dtype)
-        return _tp_all_reduce(
-            self.o_proj(out.reshape(1, self.num_heads * self.head_dim)),
-            self.tp_size,
-            self.tp_group,
-        )
+        return self._finish_decode(q, gate, k_cache, v_cache, slot=slot)
 
     def decode_step_static(
         self,
@@ -1225,28 +1244,8 @@ class _DM1FullAttention(nn.Module):
         q, gate, k, v = self._project_qkv_gate(normed, cos, sin)
         k_cache.index_copy_(2, slot_tensor, k)
         v_cache.index_copy_(2, slot_tensor, v)
-        if (
-            _dm1_gqa_splitk_stage1 is not None
-            and q.device.type == "cuda"
-            and (self.head_dim & (self.head_dim - 1)) == 0
-        ):
-            attn = self._triton_decode_attn(q, k_cache, v_cache, slot_tensor)
-        else:
-            attn = F.scaled_dot_product_attention(
-                q,
-                k_cache,
-                v_cache,
-                attn_mask=attn_mask,
-                dropout_p=0.0,
-                is_causal=False,
-                scale=self.head_dim**-0.5,
-                enable_gqa=True,
-            )
-        out = attn[0].transpose(0, 1) * torch.sigmoid(gate.float()).to(attn.dtype)
-        return _tp_all_reduce(
-            self.o_proj(out.reshape(1, self.num_heads * self.head_dim)),
-            self.tp_size,
-            self.tp_group,
+        return self._finish_decode(
+            q, gate, k_cache, v_cache, slot_tensor=slot_tensor, attn_mask=attn_mask
         )
 
     def action_attend(
@@ -1423,14 +1422,20 @@ class DM1VlmBackbone(nn.Module):
         )
         self.norm = nn.Module()
         self.norm.weight = nn.Parameter(torch.empty(cfg.vlm_hidden_size))
-        rotary_dim = int(cfg.vlm_head_dim * cfg.vlm_partial_rotary_factor)
-        inv_freq = 1.0 / (
-            cfg.vlm_rope_theta
-            ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim)
-        )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.init_buffers(self.embed_tokens.weight.device)
         # Set once every TP rank has compiled the SM90 decode kernels.
         self.fused_decode = False
+
+    def init_buffers(self, device: torch.device) -> None:
+        rotary_dim = int(self.cfg.vlm_head_dim * self.cfg.vlm_partial_rotary_factor)
+        inv_freq = 1.0 / (
+            self.cfg.vlm_rope_theta
+            ** (
+                torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device)
+                / rotary_dim
+            )
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def _lm_head(self, final_hidden: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         eps = self.cfg.vlm_rms_norm_eps
@@ -1547,40 +1552,24 @@ class DM1VlmBackbone(nn.Module):
         first_token = self._predict_next_token_tensor(hidden[-1:])
         return first_token, recurrent_states, conv_tails
 
-    def decode_step_inplace(
+    def _decode_layers_eager(
         self,
-        token_buf: torch.Tensor,
-        slot_buf: torch.Tensor,
-        mrope_pos_buf: torch.Tensor,
-        attn_mask: torch.Tensor | None,
+        step_h: torch.Tensor,
+        s_cos: torch.Tensor,
+        s_sin: torch.Tensor,
         k_caches: list[torch.Tensor],
         v_caches: list[torch.Tensor],
         recurrent_states: list[torch.Tensor | None],
         conv_tails: list[torch.Tensor | None],
         *,
+        slot_buf: torch.Tensor | None = None,
+        slot: int | None = None,
+        attn_mask: torch.Tensor | None = None,
         gdn_out_buf: torch.Tensor | None = None,
         ssm_idx_buf: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Graph-capturable single-token decode updating caches and recurrent states in place."""
         compute_dtype = self.layers[0].mlp.gate_proj.weight.dtype
-        prefix_map = {
-            idx: slot for slot, idx in enumerate(self.cfg.prefix_layer_indices)
-        }
-        step_h = self.embed_tokens(token_buf).float()
-        ang = mrope_pos_buf.float().unsqueeze(-1) * self.inv_freq.unsqueeze(0)
-        s_cos, s_sin = ang.cos(), ang.sin()
-        if self.fused_decode:
-            step_h = self._fused_decode_layers(
-                step_h,
-                s_cos,
-                s_sin,
-                slot_buf,
-                k_caches,
-                v_caches,
-                recurrent_states,
-                conv_tails,
-            )
-            return self._predict_next_token_tensor(step_h)
+        prefix_map = {idx: s for s, idx in enumerate(self.cfg.prefix_layer_indices)}
         for idx, layer in enumerate(self.layers):
             normed = _offset_rmsnorm(
                 step_h,
@@ -1591,15 +1580,21 @@ class DM1VlmBackbone(nn.Module):
             )
             if layer.layer_type == "full_attention":
                 kv_slot = prefix_map[idx]
-                mixed = layer.self_attn.decode_step_static(
-                    normed,
-                    s_cos,
-                    s_sin,
-                    k_caches[kv_slot],
-                    v_caches[kv_slot],
-                    slot_buf,
-                    attn_mask,
-                )
+                if slot_buf is not None:
+                    mixed = layer.self_attn.decode_step_static(
+                        normed,
+                        s_cos,
+                        s_sin,
+                        k_caches[kv_slot],
+                        v_caches[kv_slot],
+                        slot_buf,
+                        attn_mask,
+                    )
+                else:
+                    assert slot is not None
+                    mixed = layer.self_attn.decode_step(
+                        normed, s_cos, s_sin, k_caches[kv_slot], v_caches[kv_slot], slot
+                    )
             else:
                 state_vk = recurrent_states[idx]
                 conv_tail = conv_tails[idx]
@@ -1620,6 +1615,51 @@ class DM1VlmBackbone(nn.Module):
                 weight_compute=layer._post_norm_w_compute,
             )
             step_h = step_h + layer.mlp(mlp_in).float()
+        return step_h
+
+    def decode_step_inplace(
+        self,
+        token_buf: torch.Tensor,
+        slot_buf: torch.Tensor,
+        mrope_pos_buf: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+        k_caches: list[torch.Tensor],
+        v_caches: list[torch.Tensor],
+        recurrent_states: list[torch.Tensor | None],
+        conv_tails: list[torch.Tensor | None],
+        *,
+        gdn_out_buf: torch.Tensor | None = None,
+        ssm_idx_buf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Graph-capturable single-token decode updating caches and recurrent states in place."""
+        step_h = self.embed_tokens(token_buf).float()
+        ang = mrope_pos_buf.float().unsqueeze(-1) * self.inv_freq.unsqueeze(0)
+        s_cos, s_sin = ang.cos(), ang.sin()
+        if self.fused_decode:
+            step_h = self._fused_decode_layers(
+                step_h,
+                s_cos,
+                s_sin,
+                slot_buf,
+                k_caches,
+                v_caches,
+                recurrent_states,
+                conv_tails,
+            )
+        else:
+            step_h = self._decode_layers_eager(
+                step_h,
+                s_cos,
+                s_sin,
+                k_caches,
+                v_caches,
+                recurrent_states,
+                conv_tails,
+                slot_buf=slot_buf,
+                attn_mask=attn_mask,
+                gdn_out_buf=gdn_out_buf,
+                ssm_idx_buf=ssm_idx_buf,
+            )
         return self._predict_next_token_tensor(step_h)
 
     def prefill_and_decode(
@@ -1652,10 +1692,6 @@ class DM1VlmBackbone(nn.Module):
             return []
 
         length = int(input_ids.shape[0])
-        compute_dtype = self.layers[0].mlp.gate_proj.weight.dtype
-        prefix_map = {
-            idx: slot for slot, idx in enumerate(self.cfg.prefix_layer_indices)
-        }
         generated: list[int] = []
         token_id = int(first_token.item())
         slot = length
@@ -1682,35 +1718,17 @@ class DM1VlmBackbone(nn.Module):
                     recurrent_states,
                     conv_tails,
                 )
-            for idx, layer in enumerate(() if self.fused_decode else self.layers):
-                normed = _offset_rmsnorm(
+            else:
+                step_h = self._decode_layers_eager(
                     step_h,
-                    layer.input_layernorm.weight,
-                    self.cfg.vlm_rms_norm_eps,
-                    out_dtype=compute_dtype,
-                    weight_compute=layer._in_norm_w_compute,
+                    s_cos,
+                    s_sin,
+                    k_caches,
+                    v_caches,
+                    recurrent_states,
+                    conv_tails,
+                    slot=slot,
                 )
-                if layer.layer_type == "full_attention":
-                    kv_slot = prefix_map[idx]
-                    mixed = layer.self_attn.decode_step(
-                        normed, s_cos, s_sin, k_caches[kv_slot], v_caches[kv_slot], slot
-                    )
-                else:
-                    state_vk = recurrent_states[idx]
-                    conv_tail = conv_tails[idx]
-                    assert state_vk is not None and conv_tail is not None
-                    mixed = layer.linear_attn.decode_step_inplace(
-                        normed, state_vk, conv_tail
-                    )
-                step_h = step_h + mixed.float()
-                mlp_in = _offset_rmsnorm(
-                    step_h,
-                    layer.post_attention_layernorm.weight,
-                    self.cfg.vlm_rms_norm_eps,
-                    out_dtype=compute_dtype,
-                    weight_compute=layer._post_norm_w_compute,
-                )
-                step_h = step_h + layer.mlp(mlp_in).float()
             slot += 1
             mrope_pos += 1
             if token_id == self.cfg.eos_token_id:
@@ -1791,14 +1809,24 @@ class DM1ActionExpert(nn.Module):
         self.norm = nn.Module()
         self.norm.weight = nn.Parameter(torch.empty(h))
 
-        rotary_dim = int(cfg.action_head_dim * cfg.action_partial_rotary_factor)
+        self.init_buffers(self.final_time_modulator.weight.device)
+
+    def init_buffers(self, device: torch.device) -> None:
+        rotary_dim = int(
+            self.cfg.action_head_dim * self.cfg.action_partial_rotary_factor
+        )
         inv_freq = 1.0 / (
-            cfg.action_rope_theta
-            ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim)
+            self.cfg.action_rope_theta
+            ** (
+                torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device)
+                / rotary_dim
+            )
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.register_buffer(
-            "offsets", torch.arange(cfg.chunk_size, dtype=torch.long), persistent=False
+            "offsets",
+            torch.arange(self.cfg.chunk_size, dtype=torch.long, device=device),
+            persistent=False,
         )
 
     @staticmethod
@@ -1922,10 +1950,22 @@ class DM1FlashCoreModel(nn.Module):
         self.time_mlp_in = nn.Linear(h, h, bias=True)
         self.time_mlp_out = nn.Linear(h, h, bias=True)
 
-        fractions = torch.linspace(0.0, 1.0, h // 2, dtype=torch.float32)
+        self.reset_buffers(self.action_in_proj.weight.device)
+
+    def reset_buffers(self, device: torch.device) -> None:
+        """Materialize all non-persistent rotary and time buffers on ``device``."""
+        self.visual.init_buffers(device)
+        self.language_model.init_buffers(device)
+        self.action_expert.init_buffers(device)
+        fractions = torch.linspace(
+            0.0,
+            1.0,
+            self.cfg.action_hidden_size // 2,
+            dtype=torch.float32,
+            device=device,
+        )
         periods = 0.004 * (4.0 / 0.004) ** fractions
-        freq = (2.0 * math.pi) / periods
-        self.register_buffer("time_freq", freq, persistent=False)
+        self.register_buffer("time_freq", (2.0 * math.pi) / periods, persistent=False)
 
     @torch.no_grad()
     def prepare_fast_weights(self) -> None:

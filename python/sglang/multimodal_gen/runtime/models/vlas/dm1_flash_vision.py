@@ -521,13 +521,3 @@ class DM1VisionRuntime:
             for index in misses:
                 self.cache.put(keys[index], features[index])
         return self._join(image_features), self._join(features)
-
-
-def encode_dm1_vision_views(
-    visual: DM1VisionEncoder,
-    views: list[PreparedView],
-    device: torch.device,
-    compute_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Resize and encode multi-camera current and history views across TP ranks."""
-    return DM1VisionRuntime(visual, device, compute_dtype).encode(views)

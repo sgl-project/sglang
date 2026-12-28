@@ -31,6 +31,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
 from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
     dm1_flash_robot_width as robot_width,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
+    dm1_flash_validate_so101_calibration,
+)
 from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_ik import solve_joint_plan
 
 CHUNK_SIZE = 50
@@ -258,20 +261,6 @@ class Target(msgspec.Struct, frozen=True):
             rotvec.z,
             self.opening * opening_range,
         ]
-
-    def interpolate(self, nxt: Target, fraction: float) -> Target:
-        rel_rot = self.pose.rotation.inverse().compose(nxt.pose.rotation).vector()
-        return Target(
-            pose=Pose(
-                position=self.pose.position.add(
-                    nxt.pose.position.sub(self.pose.position).scale(fraction)
-                ),
-                rotation=self.pose.rotation.compose(
-                    Rotation.from_vector(rel_rot.scale(fraction))
-                ),
-            ),
-            opening=self.opening + (nxt.opening - self.opening) * fraction,
-        )
 
 
 class JointDef(msgspec.Struct, frozen=True):
@@ -874,29 +863,14 @@ def _encoder_scale(span: float) -> float:
 
 
 def _calibration_scales(calibration: dict[str, Any]) -> list[float]:
-    scales: list[float] = []
-    for idx, motor in enumerate(SO101_MOTORS):
-        row = calibration.get(motor)
-        if not isinstance(row, dict):
-            raise ValueError(f"Incomplete SO101 calibration for {motor}")
-        rmin = row.get("range_min")
-        rmax = row.get("range_max")
-        drive = row.get("drive_mode")
-        if (
-            isinstance(rmin, bool)
-            or isinstance(rmax, bool)
-            or isinstance(drive, bool)
-            or not isinstance(rmin, int)
-            or not isinstance(rmax, int)
-            or not isinstance(drive, int)
-        ):
-            raise ValueError(f"Incomplete SO101 calibration for {motor}")
-        if not (0 <= rmin < rmax <= 4095 and drive in (0, 1)):
-            raise ValueError(f"Invalid SO101 encoder calibration for {motor}")
-        if idx < 5:
-            direction = 1.0 if drive == 0 else -1.0
-            scales.append(_encoder_scale(float(rmax - rmin)) * direction)
-    return scales
+    dm1_flash_validate_so101_calibration(calibration)
+    return [
+        _encoder_scale(
+            float(calibration[motor]["range_max"] - calibration[motor]["range_min"])
+        )
+        * (1.0 if calibration[motor]["drive_mode"] == 0 else -1.0)
+        for motor in SO101_MOTORS[:5]
+    ]
 
 
 def calibration_digest(calibration: dict[str, Any]) -> str:

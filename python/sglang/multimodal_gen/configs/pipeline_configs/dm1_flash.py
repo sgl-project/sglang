@@ -212,7 +212,19 @@ def validate_dm1_flash_checkpoint_dir(path: Path) -> dict[str, Any]:
     return config
 
 
-def validate_dm1_flash_tp_size(cfg: dict[str, Any], tp_size: int) -> None:
+def validate_dm1_flash_tp_dims(
+    tp_size: int,
+    *,
+    vlm_linear_num_key_heads: int,
+    vlm_linear_num_value_heads: int,
+    vlm_num_attention_heads: int,
+    vlm_num_key_value_heads: int,
+    vlm_intermediate_size: int,
+    vlm_vocab_size: int,
+    action_num_attention_heads: int,
+    action_num_key_value_heads: int,
+    action_intermediate_size: int,
+) -> None:
     """Validate that tp_size cleanly divides all sharded DM1-Flash dimensions."""
     if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
         raise ValueError(
@@ -220,30 +232,45 @@ def validate_dm1_flash_tp_size(cfg: dict[str, Any], tp_size: int) -> None:
         )
     if tp_size == 1:
         return
-    vlm = cfg["vlm_config"]
-    txt = vlm["text_config"]
-    act = cfg["action_config"]
     checks = (
-        ("vlm_linear_num_key_heads", int(txt["linear_num_key_heads"])),
-        ("vlm_linear_num_value_heads", int(txt["linear_num_value_heads"])),
-        ("vlm_num_attention_heads", int(txt["num_attention_heads"])),
-        ("vlm_intermediate_size", int(txt["intermediate_size"])),
-        ("vlm_vocab_size", int(txt["vocab_size"])),
-        ("action_num_attention_heads", int(act["num_attention_heads"])),
-        ("action_intermediate_size", int(act["intermediate_size"])),
+        ("vlm_linear_num_key_heads", vlm_linear_num_key_heads),
+        ("vlm_linear_num_value_heads", vlm_linear_num_value_heads),
+        ("vlm_num_attention_heads", vlm_num_attention_heads),
+        ("vlm_intermediate_size", vlm_intermediate_size),
+        ("vlm_vocab_size", vlm_vocab_size),
+        ("action_num_attention_heads", action_num_attention_heads),
+        ("action_intermediate_size", action_intermediate_size),
     )
     for name, value in checks:
         if value % tp_size != 0:
             raise ValueError(f"DM1-Flash tp_size={tp_size} must divide {name}={value}")
     for name, kv_heads in (
-        ("vlm_num_key_value_heads", int(txt["num_key_value_heads"])),
-        ("action_num_key_value_heads", int(act["num_key_value_heads"])),
+        ("vlm_num_key_value_heads", vlm_num_key_value_heads),
+        ("action_num_key_value_heads", action_num_key_value_heads),
     ):
         if kv_heads % tp_size != 0 and tp_size % kv_heads != 0:
             raise ValueError(
                 f"DM1-Flash tp_size={tp_size} must divide or be a multiple of "
                 f"{name}={kv_heads}"
             )
+
+
+def validate_dm1_flash_tp_size(cfg: dict[str, Any], tp_size: int) -> None:
+    """Validate that tp_size cleanly divides all sharded DM1-Flash dimensions."""
+    txt = cfg["vlm_config"]["text_config"]
+    act = cfg["action_config"]
+    validate_dm1_flash_tp_dims(
+        tp_size,
+        vlm_linear_num_key_heads=int(txt["linear_num_key_heads"]),
+        vlm_linear_num_value_heads=int(txt["linear_num_value_heads"]),
+        vlm_num_attention_heads=int(txt["num_attention_heads"]),
+        vlm_num_key_value_heads=int(txt["num_key_value_heads"]),
+        vlm_intermediate_size=int(txt["intermediate_size"]),
+        vlm_vocab_size=int(txt["vocab_size"]),
+        action_num_attention_heads=int(act["num_attention_heads"]),
+        action_num_key_value_heads=int(act["num_key_value_heads"]),
+        action_intermediate_size=int(act["intermediate_size"]),
+    )
 
 
 @dataclass
