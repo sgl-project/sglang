@@ -20,9 +20,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
+    PrefillWrite,
     WindowRetirement,
     demand_inputs,
     largest_fitting_chunk,
@@ -55,6 +57,11 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
 RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -265,7 +272,8 @@ class _AdderCase(CustomTestCase):
         if adder.new_chunked_req is not req:
             return True
         for _ in range(prompt):
-            if self._adder(allocator).add_chunked_req(req) is None:
+            adder = self._adder(allocator)
+            if adder.add_chunked_req(req, adder.chunk_budget(req)) is None:
                 self._write_chunk(allocator, req, held)
                 return True
             if req.extend_end <= req.prefix_len:
@@ -324,7 +332,8 @@ class TestAdmission(_AdderCase):
         if self.adder.new_chunked_req is not req:
             return True
         for _ in range(len(req.full_untruncated_fill_ids)):
-            if self._adder(allocator, chunk=chunk).add_chunked_req(req) is None:
+            adder = self._adder(allocator, chunk=chunk)
+            if adder.add_chunked_req(req, adder.chunk_budget(req)) is None:
                 self._write_chunk(allocator, req, held)
                 return True
             if req.extend_end <= req.prefix_len:
@@ -543,11 +552,16 @@ class TestHostHitChargedAlike(CustomTestCase):
                 host_hit_tokens=host_hit,
             )
             fits = budget.can_allocate_prefill(
-                paged_input=budget.ceil_paged_tokens(host_hit + extend) + overhead,
-                extend_input_len=extend,
-                max_new_tokens=max_new,
-                chunk_limit=None,
-                cached_tokens=host_hit,
+                budget.price(
+                    PrefillWrite(
+                        checked_input_tokens=budget.ceil_paged_tokens(host_hit + extend)
+                        + overhead,
+                        extend_input_len=extend,
+                        max_new_tokens=max_new,
+                        chunk_limit=None,
+                        cached_tokens=host_hit,
+                    )
+                )
             )
             with self.subTest(available=allocator.full_available_size()):
                 self.assertEqual(admitted, fits)
@@ -581,9 +595,13 @@ class TestDecodeCeiling(CustomTestCase):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.token_to_kv_pool_allocator = storage.allocator
         queue.req_to_token_pool = storage.requests
-        queue.num_reserved_decode_tokens = 0
         queue.max_total_num_tokens = 10**6
-        queue._uses_swa_tail_prealloc = lambda: False
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            bind_window_tails=False,
+        )
         queue.scheduler = SimpleNamespace(
             enable_hisparse=False,
             output_streamer=MagicMock(),
