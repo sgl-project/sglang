@@ -7,7 +7,7 @@ import msgspec
 
 from sglang.srt.configs.loop_plan import LoopPlan, get_full_stack_loop_builder
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.runtime_context import get_exec, get_model, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -192,7 +192,7 @@ def _resolve_dflash_aux_hidden_state(
         draft = Qwen4DSpine2Config.from_hf_config(
             get_config(
                 spec.speculative_draft_model_path,
-                trust_remote_code=model_config.trust_remote_code,
+                trust_remote_code=get_model().trust_remote_code,
                 revision=spec.speculative_draft_model_revision,
             )
         )
