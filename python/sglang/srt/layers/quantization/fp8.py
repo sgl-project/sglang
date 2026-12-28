@@ -1105,6 +1105,55 @@ class Fp8LinearMethod(LinearMethodBase):
                     block_quant_dequant(weight, weight_scale, [32, 32], torch.bfloat16),
                     persistent=False,
                 )
+        sail_b32_mode = envs.SGLANG_SAIL_BLOCK32_MODE.get().strip().lower()
+        if (
+            sail_b32_mode in ("bf16", "channelwise")
+            and weight.is_cuda
+            and weight.dtype == torch.float8_e4m3fn
+            and self.weight_block_size == [32, 32]
+            and not self.use_marlin
+            and not getattr(layer, "keep_plain_weight_layout", False)
+        ):
+            from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+
+            if sail_b32_mode == "bf16":
+                w_bf16 = block_quant_dequant(
+                    weight, weight_scale, [32, 32], torch.bfloat16
+                ).contiguous()
+                layer.weight = torch.nn.Parameter(w_bf16, requires_grad=False)
+                layer.weight_scale_inv = torch.nn.Parameter(
+                    torch.empty(0, dtype=weight_scale.dtype, device=weight_scale.device),
+                    requires_grad=False,
+                )
+                layer._sail_block32_is_bf16 = True
+                layer._sail_block32_is_cw = False
+            else:
+                w_fp32 = block_quant_dequant(
+                    weight, weight_scale, [32, 32], torch.float32
+                )
+                fp8_max = torch.finfo(torch.float8_e4m3fn).max
+                row_scale = (
+                    w_fp32.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / fp8_max
+                ).contiguous()
+                q_w = (
+                    (w_fp32 / row_scale)
+                    .clamp(-fp8_max, fp8_max)
+                    .to(torch.float8_e4m3fn)
+                )
+                layer.weight = torch.nn.Parameter(q_w.t(), requires_grad=False)
+                layer.weight_scale = torch.nn.Parameter(row_scale, requires_grad=False)
+                layer.weight_scale_inv = torch.nn.Parameter(
+                    torch.empty(0, dtype=weight_scale.dtype, device=weight_scale.device),
+                    requires_grad=False,
+                )
+                layer._sail_block32_is_bf16 = False
+                layer._sail_block32_is_cw = True
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported while "
+                f"SGLANG_SAIL_BLOCK32_MODE={sail_b32_mode} repacking is active: "
+                "captured CUDA graphs retain these repacked weights."
+            )
+            return
         if self.block_fp8_as_mxfp8:
             self._prepare_block_fp8_as_mxfp8(layer)
 
@@ -1776,6 +1825,13 @@ class Fp8LinearMethod(LinearMethodBase):
             )
 
         if self.block_quant:
+            is_sail_bf16 = getattr(layer, "_sail_block32_is_bf16", False)
+            is_sail_cw = getattr(layer, "_sail_block32_is_cw", False)
+            if is_sail_bf16 or is_sail_cw:
+                return self._apply_sail_block32_repacked(
+                    layer, x, bias, is_bf16=is_sail_bf16
+                )
+
             if self.use_npu_block_fp8:
                 return self.w8a8_block_fp8_linear(
                     input=x,
@@ -1844,6 +1900,132 @@ class Fp8LinearMethod(LinearMethodBase):
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
             use_per_token_if_dynamic=self.use_per_token_if_dynamic,
+        )
+
+    def _dequant_sail_block32_activation_tuple(
+        self,
+        xq: torch.Tensor,
+        xs: Optional[torch.Tensor],
+        target_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if xs is None:
+            return xq if xq.dtype == target_dtype else xq.to(target_dtype)
+        xf = xq.float()
+        sf = (
+            torch.pow(2.0, xs.to(torch.float32) - 127.0)
+            if xs.dtype == torch.uint8
+            else xs.float()
+        )
+        wbs = getattr(self, "weight_block_size", None)
+        gk = int(wbs[1]) if (wbs and len(wbs) >= 2 and int(wbs[1]) > 0) else 0
+        exp_g = (xf.shape[-1] // gk) if (gk > 0 and xf.shape[-1] % gk == 0) else 0
+        if sf.ndim == 0 or sf.shape == (1,):
+            xf = xf * sf
+        elif sf.ndim == xf.ndim - 1 and sf.shape == xf.shape[:-1]:
+            xf = xf * sf.unsqueeze(-1)
+        elif sf.ndim == xf.ndim and sf.shape[:-1] == xf.shape[:-1]:
+            if sf.shape[-1] in (1, xf.shape[-1]):
+                xf = xf * sf
+            elif exp_g > 0 and sf.shape[-1] == exp_g:
+                xf = (
+                    xf.reshape(*xf.shape[:-1], exp_g, gk) * sf.unsqueeze(-1)
+                ).reshape(xf.shape)
+            elif exp_g == 0 and sf.shape[-1] > 1 and xf.shape[-1] % sf.shape[-1] == 0:
+                g = sf.shape[-1]
+                xf = (
+                    xf.reshape(*xf.shape[:-1], g, xf.shape[-1] // g) * sf.unsqueeze(-1)
+                ).reshape(xf.shape)
+            else:
+                raise RuntimeError(
+                    f"Incompatible FP8 activation scale shape {tuple(sf.shape)} "
+                    f"for input {tuple(xf.shape)} (expected group_k={gk})"
+                )
+        elif (
+            xf.ndim == 2
+            and sf.ndim == 2
+            and exp_g > 0
+            and sf.shape == (exp_g, xf.shape[0])
+        ):
+            xf = (xf.reshape(xf.shape[0], exp_g, gk) * sf.t().unsqueeze(-1)).reshape(
+                xf.shape
+            )
+        else:
+            raise RuntimeError(
+                f"Incompatible FP8 activation scale shape {tuple(sf.shape)} "
+                f"for input {tuple(xf.shape)} (expected group_k={gk})"
+            )
+        return xf.to(target_dtype)
+
+    def _apply_sail_block32_repacked(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        *,
+        is_bf16: bool,
+    ) -> torch.Tensor:
+        if is_bf16:
+            if isinstance(x, tuple):
+                xq, xs = x[0], x[1]
+                out_dtype = x[2] if len(x) > 2 else None
+                x_in = self._dequant_sail_block32_activation_tuple(
+                    xq, xs, layer.weight.dtype
+                )
+                out = torch.nn.functional.linear(x_in, layer.weight, bias)
+                return (
+                    out
+                    if (out_dtype is None or out.dtype == out_dtype)
+                    else out.to(out_dtype)
+                )
+            x_in = x if x.dtype == layer.weight.dtype else x.to(layer.weight.dtype)
+            return torch.nn.functional.linear(x_in, layer.weight, bias)
+
+        if isinstance(x, tuple):
+            xq, xs = x[0], x[1]
+            out_dtype = x[2] if len(x) > 2 else None
+            cw_direct_scale = xs is None or (
+                xs.dtype != torch.uint8
+                and (
+                    xs.ndim == 0
+                    or xs.shape == (1,)
+                    or (xs.ndim == xq.ndim - 1 and xs.shape == xq.shape[:-1])
+                    or (
+                        xs.ndim == xq.ndim
+                        and xs.shape[:-1] == xq.shape[:-1]
+                        and xs.shape[-1] == 1
+                    )
+                )
+            )
+            if cw_direct_scale:
+                return apply_fp8_linear(
+                    input=xq,
+                    weight=layer.weight,
+                    weight_scale=layer.weight_scale,
+                    input_scale=xs,
+                    bias=bias,
+                    cutlass_fp8_supported=self.cutlass_fp8_supported,
+                    use_per_token_if_dynamic=True,
+                    pre_quant_output_dtype=out_dtype,
+                )
+            deq_dtype = out_dtype if out_dtype is not None else torch.bfloat16
+            x_deq = self._dequant_sail_block32_activation_tuple(xq, xs, deq_dtype)
+            return apply_fp8_linear(
+                input=x_deq,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                input_scale=None,
+                bias=bias,
+                cutlass_fp8_supported=self.cutlass_fp8_supported,
+                use_per_token_if_dynamic=True,
+            )
+
+        return apply_fp8_linear(
+            input=x,
+            weight=layer.weight,
+            weight_scale=layer.weight_scale,
+            bias=bias,
+            cutlass_fp8_supported=self.cutlass_fp8_supported,
+            use_per_token_if_dynamic=True,
         )
 
 

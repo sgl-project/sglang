@@ -304,6 +304,16 @@ def commit_kv_proj_fused(
     use_low_latency: bool = False,
 ) -> list[torch.Tensor]:
     num_stages = len(wkv_linears)
+    if wkv_linears and any(
+        getattr(lin, "_sail_block32_is_cw", False)
+        or getattr(lin, "_sail_block32_is_bf16", False)
+        for lin in wkv_linears
+    ):
+        slices = []
+        for lin in wkv_linears:
+            out = lin(main_x)
+            slices.append(out[0] if isinstance(out, tuple) else out)
+        return slices if allow_strided_output else [kv.contiguous() for kv in slices]
     stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
 
     kv_all = None
@@ -382,6 +392,12 @@ def _stacked_wkv_weight(*, wkv_linears: list[torch.nn.Module]) -> _StackedWkvWei
 
 
 def _block_quant_stack_applies(*, wkv_linears: list[torch.nn.Module]) -> bool:
+    if any(
+        getattr(lin, "_sail_block32_is_cw", False)
+        or getattr(lin, "_sail_block32_is_bf16", False)
+        for lin in wkv_linears
+    ):
+        return False
     quant_method = wkv_linears[0].quant_method
     block_quant = hasattr(quant_method, "block_quant") and quant_method.block_quant
     if not (block_quant and hasattr(quant_method, "w8a8_block_fp8_linear")):
@@ -410,6 +426,10 @@ def _block_quant_stack_applies(*, wkv_linears: list[torch.nn.Module]) -> bool:
 
 def _dequant_supported(linear: torch.nn.Module) -> bool:
     """Mirrors the preconditions asserted in _dequant_linear_weight."""
+    if getattr(linear, "_sail_block32_is_cw", False) or getattr(
+        linear, "_sail_block32_is_bf16", False
+    ):
+        return False
     weight = linear.weight
     if weight.dtype in (torch.bfloat16, torch.float16, torch.float32):
         return True

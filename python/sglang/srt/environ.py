@@ -1768,6 +1768,10 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
+    # Opt-in load-time repacking for [32, 32] block-FP8 dense linear layers on
+    # T-Head SAIL (e.g., ZW-M890P) where BLOCK_SIZE_K=32 is K-loop bound.
+    # Valid values: "" (disabled, default), "channelwise" (zero extra VRAM), "bf16".
+    SGLANG_SAIL_BLOCK32_MODE = EnvStr("")
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
