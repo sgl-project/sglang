@@ -2,6 +2,7 @@ from typing import Any, TypedDict
 
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
 from sglang.srt.configs.loop_plan import LoopPlan, build_loop_plan
 
@@ -374,3 +375,20 @@ class Inkling2MTPConfig(PretrainedConfig):
             ),
         )
         return cls(**draft)
+
+
+def _configure_inkling2_draft(model_config) -> None:
+    if model_config.speculative_algorithm not in (None, "DSPARK"):
+        raise ValueError("Inkling2 MTP requires --speculative-algorithm DSPARK")
+    if (
+        model_config.quantization is not None
+        and model_config.is_draft_quantization_explicit
+    ):
+        raise ValueError("Inkling2 MTP uses its checkpoint BF16 precision")
+    model_config.quantization = None
+    model_config.hf_config = Inkling2MTPConfig.from_target(model_config.hf_config)
+    model_config.hf_text_config = model_config.hf_config
+
+
+for _arch in INKLING2_ARCHS:
+    register_draft_model_config(_arch, _configure_inkling2_draft)
