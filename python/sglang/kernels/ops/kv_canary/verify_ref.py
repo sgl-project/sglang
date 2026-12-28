@@ -57,6 +57,7 @@ def launch_canary_verify_kernel_torch_reference(
     if active <= 0:
         return
 
+    buf_i64 = label_rows_on_host(canary_buf)
     if isinstance(plan, ForwardChecks):
         offsets = plan.offsets.to(work_device)
         ids = torch.arange(active, device=work_device)
@@ -82,6 +83,20 @@ def launch_canary_verify_kernel_torch_reference(
             & (slots < limit)
         )
         slot_indices_host[valid] = torch.where(usable, slots, consts.UNBOUND_ROW)
+        if check_fingerprint and plan.observations is not None:
+            ends = offsets[1:]
+            complete = (ends > offsets[:-1]) & (ends <= active)
+            for lane in torch.where(complete)[0].tolist():
+                result = plan.observations[lane]
+                slot = int(slot_indices_host[ends[lane] - 1])
+                if int(result[0]) != consts.OBS_STAMPED:
+                    continue
+                seed = int(result[1]) & U64_MASK
+                if (
+                    slot == consts.UNBOUND_ROW
+                    or compute_slot_hash(buf_i64, slot) != seed
+                ):
+                    result[0], result[1] = consts.OBS_INCOMPLETE, 0
         # Chain only consecutive positions. Position zero uses the anchor.
         adjacent = (local > 0) & ((local != sink) | (gap == 0))
         prev_slot_indices_host = torch.where(
@@ -145,7 +160,6 @@ def launch_canary_verify_kernel_torch_reference(
     expected_input_ids_list: list[int] = kept_expected_input_ids
     prev_slot_indices_list: list[int] = kept_prev_slots
 
-    buf_i64 = label_rows_on_host(canary_buf)
     slot_limit = int(buf_i64.shape[0])
 
     host_real_kv_sources = materialize_real_kv_sources(

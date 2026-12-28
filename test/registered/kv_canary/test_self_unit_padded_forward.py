@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from sglang.kernels.ops.kv_canary.consts import (
     CANARY_CHAIN_ANCHOR,
+    CANARY_FIELD_TOKEN,
+    OBS_INCOMPLETE,
+    OBS_PADDING,
     RealKvHashMode,
     canary_chain_extend_hash,
     splitmix64,
@@ -107,10 +111,7 @@ class TestPaddedForward(CustomTestCase):
                 values = (slots * (7 + i) % 251).byte()
                 band.real_kv_sources[0].tensor[slots] = values[:, None]
             manager.post_ops_maybe_inside_graph(batch, pre)
-        return [
-            plan.write_offsets[: batch.batch_size + 1].tolist()
-            for plan in manager._workspace.write_plans
-        ]
+        return manager._workspace.observations[:, : batch.batch_size, 0].tolist()
 
     def _prefill(self, live, width, *, dp_padded=False):
         rows = torch.arange(width, device=self.device)
@@ -144,14 +145,14 @@ class TestPaddedForward(CustomTestCase):
                 for band in self.bands:
                     band.labels[padded] = 0x5E
                 res = self._forward(batch)
-                self.assertEqual(res, [[0, live]] * 2)
+                self.assertEqual(res, [[live]] * 2)
                 for band in self.bands:
                     self.assertTrue(torch.all(band.labels[padded] == 0x5E))
         # A DP peer may have extra padding or a completely synthetic request.
         for live in (64, 0):
             batch = self._prefill(live, 128, dp_padded=True)
             res = self._forward(batch)
-            self.assertEqual(res, [[0, live]] * 2)
+            self.assertEqual(res, [[live or OBS_PADDING]] * 2)
         self.assertEqual(self.log.violation_write_index.item(), 0)
 
     def test_oversized_prefill_resets_phase_before_forward(self):
@@ -171,7 +172,7 @@ class TestPaddedForward(CustomTestCase):
                     self._forward(batch)
         # A rejected batch must leave the manager ready for the next forward.
         res = self._forward(self._prefill(123, 128))
-        self.assertEqual(res, [[0, 123]] * 2)
+        self.assertEqual(res, [[123]] * 2)
         self.assertEqual(self.log.violation_write_index.item(), 0)
 
     def test_gemma4_in_place_position_update_stays_clean(self):
@@ -179,7 +180,7 @@ class TestPaddedForward(CustomTestCase):
         self._init_manager()
         batch = self._prefill(16, 16)
         res = self._forward(batch, mutate_positions_in_place=True)
-        self.assertEqual(res, [[0, 16]] * 2)
+        self.assertEqual(res, [[16]] * 2)
         self.assertEqual(self.log.violation_write_index.item(), 0)
 
     def test_mixed_requires_exactly_the_live_writes(self):
@@ -207,12 +208,58 @@ class TestPaddedForward(CustomTestCase):
         for n in (1, 0, 2):
             with self.subTest(decode_length=n):
                 batch.extend_seq_lens[1] = n
-                self._forward(batch)
+                res = self._forward(batch)
+                ends = [3, 6] if n == 1 else [OBS_INCOMPLETE] * 2
+                self.assertEqual(res, [ends] * 2)
                 for plan in self.manager._workspace.write_plans:
                     self.assertEqual(
                         plan.write_offsets.tolist(), [0, 3, 4, 4] if n == 1 else [0] * 4
                     )
         self.assertEqual(self.log.violation_write_index.item(), 0)
+
+    def test_tail_checks_the_live_terminal_digest(self):
+        self._init_manager()
+        self._forward(self._prefill(2, 2))
+        # Both copies have valid links and fingerprints. Only the full
+        # band's copy ends in a different token.
+        for band in self.bands:
+            band.labels[21].copy_(band.labels[11])
+            kv = band.real_kv_sources[0].tensor
+            kv[21].copy_(kv[11])
+        self.bands[0].labels.view(torch.int64)[21, CANARY_FIELD_TOKEN] = 99
+
+        self.table[1, 2] = 12
+        batch = make_forward_batch(
+            self.device,
+            bs=1,
+            seq_lens_list=(3,),
+            input_ids=torch.tensor([33], device=self.device),
+            out_cache_loc=torch.tensor([12], device=self.device),
+            global_num_token_non_padded_cpu=1,
+        )
+        batch.swa_stores = batch.out_cache_loc
+        manager = self.manager
+        for reference in (False, True):
+            with (
+                self.subTest(reference=reference),
+                patch(
+                    "sglang.kernels.ops.kv_canary.verify.use_torch_reference",
+                    return_value=reference,
+                ),
+                manager.with_ops_outside_graph(
+                    single_forward_indices=[0], maybe_inaccurate_forward_batch=batch
+                ),
+                manager.with_active_single_forward_manager(0),
+            ):
+                pre = manager.pre_ops_maybe_inside_graph(batch)
+                for plan in pre.verify_plans:
+                    plan.verify_slot_indices[1] = 21
+                manager.post_ops_maybe_inside_graph(batch, pre)
+                self.assertEqual(
+                    manager._workspace.observations[:, 0, 0].tolist(),
+                    [OBS_INCOMPLETE, 3],
+                )
+                self.assertEqual(self.log.violation_write_index.item(), 0)
 
     def test_decode_checks_the_sealed_prefix_after_padded_prefill(self):
         """Two prompts share a padded batch. Decode keeps a third, inactive lane."""
@@ -241,7 +288,7 @@ class TestPaddedForward(CustomTestCase):
         batch.extend_num_tokens = 10
         batch.swa_stores = batch.out_cache_loc[:8]
         res = self._forward(batch)
-        self.assertEqual(res, [[0, 5, 8, 8]] * 2)
+        self.assertEqual(res, [[5, 3, OBS_PADDING]] * 2)
 
         decode = make_forward_batch(
             device,
@@ -254,7 +301,7 @@ class TestPaddedForward(CustomTestCase):
         )
         decode.swa_stores = decode.out_cache_loc
         res = self._forward(decode)
-        self.assertEqual(res, [[0, 1, 2, 2]] * 2)
+        self.assertEqual(res, [[6, 4, OBS_PADDING]] * 2)
         self.assertEqual(self.log.violation_write_index.item(), 0)
 
         # Check the complete chain against CPU values, including the decode append.

@@ -234,6 +234,8 @@ class ForwardChecks:
     row_layout: torch.Tensor
     first: int
     rows: PhysicalRows
+    # TAIL checks the last live prefix row against the digest saved by HEAD.
+    observations: torch.Tensor | None = None
 
     @property
     def verify_slot_indices(self) -> torch.Tensor:
@@ -431,6 +433,7 @@ def launch_canary_verify_kernel(
         plan.history_offsets if forward else None,
         plan.token_shift if forward else 0,
         plan.row_layout if forward else None,
+        plan.observations if forward else None,
         plan.first if forward else 1,
         plan.rows.sink_tokens if forward else 0,
         plan.rows.page_size if forward else 1,
