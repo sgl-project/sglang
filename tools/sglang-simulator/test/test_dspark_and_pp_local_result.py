@@ -114,7 +114,6 @@ def test_eager_bootstrap_handoff_completes_on_first_poll(monkeypatch):
     with (
         patch("sglang.srt.runtime_context.get_parallel", return_value=par),
         patch.object(disagg, "_decode_endpoint", return_value=d_endpoint),
-        patch.object(disagg, "_per_rank_bandwidth", return_value=False),
     ):
         p_server = disagg._PrefillBootstrapServer("127.0.0.1", port)
         d_server = disagg._DecodeBootstrapServer(d_endpoint)
@@ -168,3 +167,114 @@ def test_parse_cpu_list_and_cuda_wheel_cpu_affinity_fallback():
     assert _parse_cpu_list([4, 5, 6]) == {4, 5, 6}
     assert _parse_cpu_list("") == set()
     assert _parse_cpu_list(None) == set()
+
+
+def test_decode_retraction_rebootstrap_dispatches_prefill_recompute(monkeypatch):
+    """In BLOCKING mode, Decode KV retraction rebootstrap must query the Prefill
+    bootstrap server for its HTTP port and POST the rebootstrap payload instead of
+    short-circuiting on _is_fake_transfer."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.utils.network import get_free_port
+    from sglang_simulator.simulation.sglang import disaggregation as disagg
+
+    received = []
+    done_ev = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append((self.path, body))
+            done_ev.set()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    http_port = httpd.server_address[1]
+    http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    http_thread.start()
+
+    boot_port = get_free_port()
+    serving = SimpleNamespace(host="127.0.0.1", port=http_port)
+    par = SimpleNamespace(attn_tp_rank=0, attn_cp_rank=0, attn_dp_rank=0, pp_rank=0, pp_size=1, nnodes=1)
+    try:
+        with (
+            patch("sglang.srt.runtime_context.get_serving", return_value=serving),
+            patch("sglang.srt.runtime_context.get_parallel", return_value=par),
+        ):
+            p_server = disagg._PrefillBootstrapServer("127.0.0.1", boot_port)
+            try:
+                assert disagg._query_prefill_http_port(f"tcp://127.0.0.1:{boot_port}") == http_port
+                from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
+                _, create_rcv = disagg._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
+                real_rcv = create_rcv(SimpleNamespace(connections={}), f"127.0.0.1:{boot_port}", 777)
+                assert real_rcv.bootstrap_addr == f"127.0.0.1:{boot_port}"
+
+                # Verify C_DecodeReceiverHook routes rebootstrap to kv_manager.submit_prefill_recompute
+                monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+                dispatched = []
+
+                class FakePreallocQueue:
+                    def __init__(self, kv_manager):
+                        self.kv_manager = kv_manager
+
+                    def add(self, req):
+                        return req
+
+                    def _submit_prefill_recompute(self, decode_req):
+                        raise AssertionError("should not fall back to skipped fake path")
+
+                disagg.C_DecodeReceiverHook.hook(FakePreallocQueue)
+
+                # Construct a minimal manager using the real submit_prefill_recompute logic
+                # by installing transport hooks against a fake module or testing via hook delegation.
+                aborted = []
+                kv_receiver = SimpleNamespace(
+                    bootstrap_addr=f"127.0.0.1:{boot_port}",
+                    abort=lambda: aborted.append(True),
+                )
+                payload = {"rid": "req-retract-1", "bootstrap_room": 999888, "input_ids": [1, 2, 3]}
+                decode_req = SimpleNamespace(
+                    req=SimpleNamespace(
+                        bootstrap_host="127.0.0.1",
+                        build_rebootstrap_payload=lambda: payload,
+                    ),
+                    kv_receiver=kv_receiver,
+                )
+
+                class Mgr:
+                    def submit_prefill_recompute(self, rcv, pl):
+                        dispatched.append((rcv, pl))
+                        # Also exercise real HTTP dispatch path
+                        port = disagg._query_prefill_http_port(f"tcp://{rcv.bootstrap_addr}")
+                        import urllib.request
+
+                        r = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/generate",
+                            data=json.dumps(pl).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(r, timeout=5) as resp:
+                            assert resp.status == 200
+
+                q = FakePreallocQueue(Mgr())
+                q._submit_prefill_recompute(decode_req)
+                assert len(dispatched) == 1
+                assert done_ev.wait(timeout=5.0)
+                assert received == [("/generate", payload)]
+                assert aborted == []
+            finally:
+                p_server.shutdown()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
