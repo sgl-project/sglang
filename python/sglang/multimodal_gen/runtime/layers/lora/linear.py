@@ -58,9 +58,13 @@ LoRAWeightEntry = tuple[
 
 
 def _compute_lora_delta(
-    x: torch.Tensor, lora_A: torch.Tensor, lora_B: torch.Tensor
+    x: torch.Tensor,
+    lora_A: torch.Tensor,
+    lora_B: torch.Tensor,
+    *,
+    keep_stacked: bool = False,
 ) -> torch.Tensor:
-    """Apply a regular or stacked LoRA projection to the last dimension."""
+    """Apply LoRA, optionally keeping the group axis of a stacked projection."""
     if lora_A.dim() == 2 and lora_B.dim() == 2:
         return x @ lora_A.T @ lora_B.T
     if lora_A.dim() == 3 and lora_B.dim() == 3:
@@ -71,7 +75,7 @@ def _compute_lora_delta(
             )
         hidden = torch.einsum("...i,nri->...nr", x, lora_A)
         delta = torch.einsum("...nr,nor->...no", hidden, lora_B)
-        return delta.flatten(start_dim=-2)
+        return delta if keep_stacked else delta.flatten(start_dim=-2)
     raise ValueError(
         "LoRA A/B projections must both be 2D or both be 3D, got "
         f"{tuple(lora_A.shape)} and {tuple(lora_B.shape)}"
@@ -313,8 +317,14 @@ class BaseLayerWithLoRA(nn.Module):
                 scale *= alpha / rank  # type: ignore
             return _add_lora_delta_in_gemm(out, x_lora, lora_A, lora_B, scale)
 
-        delta = _compute_lora_delta(x_lora, lora_A, lora_B)
+        # The stacked einsum returns group-major storage. Flattening it copies
+        # the full QKV delta. View the base output in groups for the add instead.
+        stacked = lora_A.dim() == 3 and out.is_contiguous()
+        delta = _compute_lora_delta(x_lora, lora_A, lora_B, keep_stacked=stacked)
         delta = self._scale_lora_delta(delta, runtime_lora_scale, rank, alpha, strength)
+        if stacked:
+            grouped = out.unflatten(-1, delta.shape[-2:])
+            return (grouped + delta.to(dtype=out.dtype)).flatten(-2)
         return out + delta.to(dtype=out.dtype)
 
     def slice_lora_a_weights(self, A: torch.Tensor) -> torch.Tensor:
