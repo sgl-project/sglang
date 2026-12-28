@@ -29,8 +29,8 @@ from sglang.srt.managers.scheduler_components.recv_skipper import (
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.tree_cache_builder import uses_ssm_state
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -718,7 +718,7 @@ class DPExtensionWord:
 
 
 class DPShutdownVoteSent:
-    """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
+    """Whether a gather has carried a shutdown vote (the adapter is frozen)."""
 
     __slots__ = ("value",)
 
@@ -1062,7 +1062,7 @@ class SchedulerDPAttnAdapter:
     # rank's after each gather (see DPExtensionWord).
     get_extension_word: Callable[[Optional[ScheduleBatch]], int] = lambda batch: 0
     on_extension_word: Optional[Callable[[DPExtensionWord], None]] = None
-    # Set once a gather carried this rank's own shutdown vote.
+    # Set once a gather carried any rank's shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
@@ -1131,7 +1131,7 @@ class SchedulerDPAttnAdapter:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
-        if shutdown_vote.local:
+        if shutdown_vote.any:
             self.shutdown_vote_sent.value = True
         if (
             shutdown_vote.any

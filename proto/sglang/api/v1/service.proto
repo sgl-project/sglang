@@ -28,7 +28,7 @@ service SglangService {
   // heartbeat. UNAVAILABLE on a stalled pipeline.
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
 
-  // `/get_model_info`: static model metadata, no scheduler round-trip.
+  // `/model_info`: static model metadata, no scheduler round-trip.
   rpc GetModelInfo(GetModelInfoRequest) returns (GetModelInfoResponse);
 
   // `/server_info`: one control round-trip, shaped through the runtime-metric
@@ -276,7 +276,7 @@ message GetModelInfoResponse {
   string tokenizer_path = 3;
   bool is_generation = 4;
   // The launch-time `--preferred-sampling-params` object, or null when unset.
-  // JSON carries the object itself (the HTTP `/get_model_info` shape); the
+  // JSON carries the object itself (the HTTP `/model_info` shape); the
   // protobuf field holds it as JSON text.
   optional string preferred_sampling_params = 5 [
     (sglang.json.v1.field_json).raw_json = true,
