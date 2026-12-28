@@ -7,6 +7,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as mod
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.runtime_context import get_parallel
@@ -167,6 +168,44 @@ class TestNPUCudaGraphBackend(CustomTestCase):
         self.assertEqual(output, "output")
         graph.update.assert_not_called()
         graph.replay.assert_called_once_with()
+
+    def test_replay_paged_mtp_skips_host_update_only_for_paged_capture(self):
+        for capture_mode, uses_paged_mtp in (
+            (ForwardMode.TARGET_VERIFY, True),
+            (ForwardMode.DRAFT_EXTEND_V2, True),
+            (ForwardMode.DECODE, False),
+        ):
+            with self.subTest(capture_mode=capture_mode):
+                runner = _make_decode_runner()
+                runner.capture_forward_mode = capture_mode
+                full_attn_backend = SimpleNamespace(
+                    use_paged_mtp=True,
+                    uses_paged_mtp=mock.Mock(return_value=uses_paged_mtp),
+                )
+                runner.attn_backend = SimpleNamespace(
+                    needs_cpu_seq_lens=True,
+                    full_attn_backend=full_attn_backend,
+                )
+                backend, _ = _make_backend(runner)
+                self.addCleanup(backend.cleanup)
+                graph = mock.Mock()
+                shape_key = ShapeKey(size=2)
+                backend._graphs[shape_key] = graph
+                backend._outputs[shape_key] = "output"
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    seq_lens_cpu=torch.tensor([5, 3]),
+                )
+
+                self.assertEqual(backend.replay(shape_key, batch), "output")
+                full_attn_backend.uses_paged_mtp.assert_called_once_with(capture_mode)
+                graph.replay.assert_called_once_with()
+                if uses_paged_mtp:
+                    graph.update.assert_not_called()
+                else:
+                    graph.update.assert_called_once_with(
+                        cpu_update_input=[{"actual_seq_lengths_kv": [5, 3]}]
+                    )
 
     def test_replay_decode_runner_uses_single_legacy_payload(self):
         # The merged call site must build the same payload the legacy
