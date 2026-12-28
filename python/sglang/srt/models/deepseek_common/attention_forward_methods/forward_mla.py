@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -74,6 +75,18 @@ _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
 _DSA_QFP8_ON_ALT = envs.SGLANG_OPT_DSA_QFP8_ON_ALT.get()
+_DSA_DECODE_ABSORB_SPLIT_STREAMS = envs.SGLANG_OPT_DSA_DECODE_ABSORB_SPLIT_STREAMS.get()
+_DSA_INDEXER_PRELAUNCH = (
+    envs.SGLANG_OPT_DSA_INDEXER_STREAM_SCHED.get()
+    and envs.SGLANG_OPT_DSA_INDEXER_PRELAUNCH.get()
+)
+
+
+@functools.cache
+def _decode_absorb_split_streams() -> tuple[torch.cuda.Stream, torch.cuda.Stream]:
+    """(absorb q chain, no-RoPE KV write), shared by every layer."""
+    return torch.cuda.Stream(), torch.cuda.Stream()
+
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -444,6 +457,88 @@ class DeepseekMLAForwardMixin:
             self._kv_cache_saved_early = True
         return q_nope, q_pe, k_pe, q_nope_out
 
+    def _use_decode_absorb_split_streams(
+        self: DeepseekV2AttentionMLA,
+        forward_batch: ForwardBatch,
+        q_replicate_active: bool,
+    ) -> bool:
+        # Decode only (the draft's decode steps, which reuse the extend's top-k):
+        # in verify / draft extend the absorb chain stays behind the indexer's
+        # GEMMs on alt_stream, or it takes their SMs.
+        return (
+            _DSA_DECODE_ABSORB_SPLIT_STREAMS
+            and forward_batch.forward_mode.is_decode_or_idle()
+            and self.dsa_decode_absorb_under_indexer
+            and not q_replicate_active
+            and self._decode_absorb_on_alt_stream()
+            and uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
+            and self.rotary_emb is None
+        )
+
+    def _absorb_on_split_streams(
+        self: DeepseekV2AttentionMLA,
+        q: torch.Tensor,
+        latent_cache: torch.Tensor,
+        k_nope: torch.Tensor,
+        forward_batch: ForwardBatch,
+        fork: torch.cuda.Event,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The no-RoPE absorb-under-indexer chain with the q chain and the KV
+        write on two streams forked at ``fork`` (the q / kv norms), joined into
+        the current stream. Same kernels and inputs as the alt_stream path."""
+        absorb_stream, kv_stream = _decode_absorb_split_streams()
+        absorb_stream.wait_event(fork)
+        kv_stream.wait_event(fork)
+        with torch.cuda.stream(kv_stream):
+            get_token_to_kv_pool().set_mla_kv_buffer(
+                self.attn_mqa,
+                KVWriteLoc.for_batch(forward_batch),
+                k_nope,
+                latent_cache[..., self.kv_lora_rank :].unsqueeze(1),
+            )
+            self._kv_cache_saved_early = True
+        with torch.cuda.stream(absorb_stream):
+            absorbed = self._absorb_q(
+                self.q_b_proj_forward(q),
+                latent_cache,
+                k_nope,
+                forward_batch,
+                w_kc=self.w_kc,
+                save_kv_early=False,
+                cast_q_fp8=_DSA_QFP8_ON_ALT,
+            )
+        current_stream = torch.cuda.current_stream()
+        current_stream.wait_stream(absorb_stream)
+        current_stream.wait_stream(kv_stream)
+        return absorbed
+
+    def _prelaunch_indexer_x_projections(
+        self: DeepseekV2AttentionMLA,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        prev_topk_indices: Optional[torch.Tensor],
+    ):
+        """Fork the indexer's x-only ops before fused_a in captured verify /
+        draft-extend graphs; returns the indexer to join after its call."""
+        from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        if not (
+            _DSA_INDEXER_PRELAUNCH
+            and self.use_dsa
+            and self.q_lora_rank is not None
+            and get_is_capture_mode()
+            and (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            and isinstance(self.indexer, IndexerKPool)
+            and self.should_run_indexer(prev_topk_indices)
+        ):
+            return None
+        self.indexer.prelaunch_x_projections(hidden_states)
+        return self.indexer
+
     def _make_mla_bmm_fusion_plan(
         self: DeepseekV2AttentionMLA,
         q: torch.Tensor,
@@ -665,6 +760,9 @@ class DeepseekMLAForwardMixin:
         k_pe = None
         q_nope_out_alt = None
         fusion_plan: Optional[MlaBmmFusionPlan] = None
+        prelaunched_indexer = self._prelaunch_indexer_x_projections(
+            hidden_states, forward_batch, prev_topk_indices
+        )
         if self.q_lora_rank is not None:
             q, latent_cache = (
                 get_attn_tp_context()
@@ -728,6 +826,12 @@ class DeepseekMLAForwardMixin:
             ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
+                split_absorb = self._use_decode_absorb_split_streams(
+                    forward_batch, q_replicate_active
+                )
+                if split_absorb:
+                    absorb_fork = torch.cuda.Event()
+                    absorb_fork.record(current_stream)
                 if not self.dsa_decode_absorb_under_indexer:
                     k_nope = k_nope.unsqueeze(1)
                 if self.should_run_indexer(prev_topk_indices):
@@ -740,7 +844,16 @@ class DeepseekMLAForwardMixin:
                     topk_indices = maybe_capture_indexer_topk(
                         self.layer_id, prev_topk_indices
                     )
-                if self.dsa_decode_absorb_under_indexer:
+                if prelaunched_indexer is not None:
+                    prelaunched_indexer.join_prelaunched_x_projections()
+                if split_absorb:
+                    # Captured after the indexer, as below, but neither waits for
+                    # the indexer's alt_stream work nor for each other.
+                    k_nope = k_nope.unsqueeze(1)
+                    q_nope, q_pe, k_pe, q_nope_out_alt = self._absorb_on_split_streams(
+                        q, latent_cache, k_nope, forward_batch, absorb_fork
+                    )
+                elif self.dsa_decode_absorb_under_indexer:
                     # Captured after the indexer: replay follows the first-captured
                     # parent's stream; alt first would run the layer's rest on a new one.
                     with torch.cuda.stream(self.alt_stream):
@@ -844,6 +957,8 @@ class DeepseekMLAForwardMixin:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
                         )
+                    if prelaunched_indexer is not None:
+                        prelaunched_indexer.join_prelaunched_x_projections()
         elif self.fuse_bmm_without_q_lora:
             (
                 q,

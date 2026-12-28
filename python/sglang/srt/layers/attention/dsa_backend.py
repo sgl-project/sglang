@@ -5258,7 +5258,21 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
             )
         sparse_mla_top_k_lens = None
+        # Set by the k-pool top-k under SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE.
+        prepadded = getattr(page_table_1, "sparse_mla_padded_page_table", None)
         if (
+            prepadded is not None
+            and _DSA_NOPE_PT_FUSED
+            and self.qk_rope_head_dim == 0
+            and not dcp_partial
+            and not replicated_dcp
+            and not row_plan.q_pad_rows
+            and prepadded[0].shape[0] == page_table_1.shape[0]
+            and prepadded[0].shape[1] == _padded_sparse_top_k(page_table_1.shape[1])
+        ):
+            sparse_mla_top_k = prepadded[0].shape[1]
+            page_table_1, sparse_mla_top_k_lens = prepadded
+        elif (
             _DSA_NOPE_PT_FUSED
             and self.qk_rope_head_dim == 0
             and not dcp_partial
