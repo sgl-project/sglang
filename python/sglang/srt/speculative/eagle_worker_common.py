@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -23,7 +24,12 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_exec, get_schedule, mamba_track_grid
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_schedule,
+    mamba_track_grid,
+)
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -39,13 +45,56 @@ from sglang.srt.speculative.spec_utils import (
     move_accept_tokens_to_target_kvcache,
     record_stream_each,
     record_stream_for_v2_verify,
+    simulated_acc_len_generator,
 )
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.async_probe import maybe_detect_oob
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_cuda, is_npu
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
 _is_npu = is_npu()
+
+logger = logging.getLogger(__name__)
+
+
+def qsa_index_share_requested(hf_config) -> bool:
+    """--json-model-override-args writes top-level hf_config attributes, while
+    checkpoint configs carry the flag on the nested text_config; read both."""
+    text_config = getattr(hf_config, "text_config", hf_config)
+    return bool(
+        getattr(
+            text_config,
+            "index_share_for_mtp_iteration",
+            getattr(hf_config, "index_share_for_mtp_iteration", False),
+        )
+    )
+
+
+def init_eagle_post_verify_graphs(
+    target_worker: TpModelWorker,
+    *,
+    topk: int,
+    speculative_runtime_hooks: Any,
+) -> tuple[Optional[EaglePostVerifyGraphs], Optional[torch.Generator]]:
+    """Build post-verify CUDA graphs and their shared forced-length RNG."""
+    # A key is captured at its first rounds, which attention-DP ranks do not reach
+    # together, and a capture may end in a collective over the TP group.
+    if not _is_cuda or topk != 1 or get_parallel().attn_dp_enabled:
+        logger.warning(
+            "The EAGLE post-verify graphs are disabled: they need CUDA, a chain "
+            "draft (topk 1) and no DP attention"
+        )
+        return None, None
+    # One stream of forced acceptance lengths, from which the post-verify
+    # graphs and the eager verify both draw; the global CPU RNG otherwise.
+    simulated_acc_len_rng = simulated_acc_len_generator(target_worker.random_seed)
+    post_verify_graphs = EaglePostVerifyGraphs(
+        target_worker=target_worker,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        speculative_runtime_hooks=speculative_runtime_hooks,
+    )
+    return post_verify_graphs, simulated_acc_len_rng
 
 
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(

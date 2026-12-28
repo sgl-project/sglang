@@ -145,14 +145,14 @@ def _build_runner(model_dir: str):
 
 
 def _draft_worker(runner):
-    from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+    from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-    worker = EagleDraftWorker.__new__(EagleDraftWorker)
+    worker = EAGLEWorkerV2.__new__(EAGLEWorkerV2)
     worker.draft_runner = runner
     # The split condition reads the target's prefill graphs; this runner
     # captured none, so the target does not bound the split.
-    worker.target_worker = SimpleNamespace(model_runner=runner)
+    worker._target_worker = SimpleNamespace(model_runner=runner)
     worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
     worker.topk = 1
     worker.seed_dsa_topk_from_draft_extend = False
