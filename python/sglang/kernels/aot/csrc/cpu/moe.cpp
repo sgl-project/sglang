@@ -945,8 +945,10 @@ at::Tensor fused_experts_cpu(
 
   int64_t M = hidden_states.size(0);
   int64_t K = hidden_states.size(1);
-  int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8 ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
-                                                           : (is_relu2 ? w1.size(1) : w1.size(1) / 2);
+  int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8
+                  ? (is_relu2 ? w1_scale.value().size(1) * w1_scale.value().size(3)
+                              : w1_scale.value().size(1) * w1_scale.value().size(3) / 2)
+                  : (is_relu2 ? w1.size(1) : w1.size(1) / 2);
   int64_t E = w1.size(0);
   int64_t topk = topk_weights_.size(1);
 

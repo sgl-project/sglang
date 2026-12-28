@@ -54,16 +54,18 @@ void fused_experts_int4_w4a8_kernel_impl(
   });
 
   // stage 1: fused intermediate_cache1 = activation(hidden_states @ w1)
+  const bool is_relu2 = activation == CPUActMethod::relu2;
+  const int64_t w1_nb_mult = is_relu2 ? 1 : 2;
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
   const int64_t NB = N / BLOCK_N;
   const int64_t G1 = K / group_size;
   const int64_t nc_bytes1 = (K >> 1) * BLOCK_N + KB1 * BLOCK_N * static_cast<int64_t>(sizeof(int32_t));
-  const int64_t stride_e1 = 2 * NB * nc_bytes1;
+  const int64_t stride_e1 = w1_nb_mult * NB * nc_bytes1;
   const int64_t meta_bytes1 = w1_is_sym ? kInt4GroupMetaSymBytes : kInt4GroupMetaAsymBytes;
   const int64_t meta_stride_nc1 = G1 * meta_bytes1;
-  const int64_t meta_stride_e1 = 2 * NB * meta_stride_nc1;
+  const int64_t meta_stride_e1 = w1_nb_mult * NB * meta_stride_nc1;
   const int64_t scale_stride_nc1 = KB1 * BLOCK_N;
-  const int64_t scale_stride_e1 = 2 * NB * scale_stride_nc1;
+  const int64_t scale_stride_e1 = w1_nb_mult * NB * scale_stride_nc1;
   const int64_t cache_size_per_thread = moe_btmp_elems_per_thread<int8_t>(N, K);
 
   AT_DISPATCH_BOOL(w1_is_sym, is_sym1, [&] {
@@ -88,80 +90,81 @@ void fused_experts_int4_w4a8_kernel_impl(
       }
       bool is_brgemm_used = false;
 
-      loop_2d<int8_t>(mb0, mb_end, nb0, nb_end, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-        const int64_t nb1 = nb + NB;
-        const int32_t expert_id = expert_ids[mb];
-        const int64_t m_size = offsets[mb + 1] - offsets[mb];
-        const bool use_brgemm = int4_w4a8_moe_use_brgemm(m_size);
-        is_brgemm_used = is_brgemm_used || use_brgemm;
-        const bool do_unpack = use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1]);
+      loop_2d<int8_t>(
+          mb0, mb_end, nb0, nb_end, w1_nb_mult * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+            const int64_t nb1 = nb + NB;
+            const int32_t expert_id = expert_ids[mb];
+            const int64_t m_size = offsets[mb + 1] - offsets[mb];
+            const bool use_brgemm = int4_w4a8_moe_use_brgemm(m_size);
+            is_brgemm_used = is_brgemm_used || use_brgemm;
+            const bool do_unpack = use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1]);
 
-        if (nb_offset == 0) {
-          const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-          for (int64_t m = 0; m < m_size; ++m) {
-            int32_t index = A_ids[m] / topk;
-            copy_stub(A + m * K, Aq_tmp + index * K, K);
-            std::memcpy(As + m * KB1, As_tmp + index * KB1, KB1 * sizeof(float));
-            std::memcpy(Azp + m * KB1, Azp_tmp + index * KB1, KB1 * sizeof(int32_t));
-          }
-        }
+            if (nb_offset == 0) {
+              const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+              for (int64_t m = 0; m < m_size; ++m) {
+                int32_t index = A_ids[m] / topk;
+                copy_stub(A + m * K, Aq_tmp + index * K, K);
+                std::memcpy(As + m * KB1, As_tmp + index * KB1, KB1 * sizeof(float));
+                std::memcpy(Azp + m * KB1, Azp_tmp + index * KB1, KB1 * sizeof(int32_t));
+              }
+            }
 
-        const uint8_t* __restrict__ B_e = packed_w1 + expert_id * stride_e1;
-        const int8_t* __restrict__ Bmeta_e = w1z + expert_id * meta_stride_e1;
-        const float* __restrict__ Bs_e = w1s + expert_id * scale_stride_e1;
+            const uint8_t* __restrict__ B_e = packed_w1 + expert_id * stride_e1;
+            const int8_t* __restrict__ Bmeta_e = w1z + expert_id * meta_stride_e1;
+            const float* __restrict__ Bs_e = w1s + expert_id * scale_stride_e1;
 
-        int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * 2 * K * BLOCK_N;
-        int8_t* dqB_tmp2 = dqB_tmp1 + K * BLOCK_N;
+            int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * w1_nb_mult * K * BLOCK_N;
+            int8_t* dqB_tmp2 = is_relu2 ? nullptr : (dqB_tmp1 + K * BLOCK_N);
 
-        tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
-            A,
-            B_e + nb * nc_bytes1,
-            C0,
-            dqB_tmp1,
-            C32,
-            As,
-            Azp,
-            Bs_e + nb * scale_stride_nc1,
-            Bmeta_e + nb * meta_stride_nc1,
-            nullptr,
-            m_size,
-            BLOCK_N,
-            K,
-            group_size,
-            K,
-            BLOCK_N,
-            use_brgemm,
-            do_unpack);
-        if (activation != CPUActMethod::relu2) {
-          tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
-              A,
-              B_e + nb1 * nc_bytes1,
-              C1,
-              dqB_tmp2,
-              C32,
-              As,
-              Azp,
-              Bs_e + nb1 * scale_stride_nc1,
-              Bmeta_e + nb1 * meta_stride_nc1,
-              nullptr,
-              m_size,
-              BLOCK_N,
-              K,
-              group_size,
-              K,
-              BLOCK_N,
-              use_brgemm,
-              do_unpack);
-        }
+            tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
+                A,
+                B_e + nb * nc_bytes1,
+                C0,
+                dqB_tmp1,
+                C32,
+                As,
+                Azp,
+                Bs_e + nb * scale_stride_nc1,
+                Bmeta_e + nb * meta_stride_nc1,
+                nullptr,
+                m_size,
+                BLOCK_N,
+                K,
+                group_size,
+                K,
+                BLOCK_N,
+                use_brgemm,
+                do_unpack);
+            if (!is_relu2) {
+              tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
+                  A,
+                  B_e + nb1 * nc_bytes1,
+                  C1,
+                  dqB_tmp2,
+                  C32,
+                  As,
+                  Azp,
+                  Bs_e + nb1 * scale_stride_nc1,
+                  Bmeta_e + nb1 * meta_stride_nc1,
+                  nullptr,
+                  m_size,
+                  BLOCK_N,
+                  K,
+                  group_size,
+                  K,
+                  BLOCK_N,
+                  use_brgemm,
+                  do_unpack);
+            }
 
-        if (activation == CPUActMethod::relu2) {
-          for (int64_t m = 0; m < m_size; ++m) {
-            relu2_stub(ic1 + (offsets[mb] + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, BLOCK_N);
-          }
-        } else {
-          apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, activation);
-        }
-      });
+            if (is_relu2) {
+              for (int64_t m = 0; m < m_size; ++m) {
+                relu2_stub(ic1 + (offsets[mb] + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, BLOCK_N);
+              }
+            } else {
+              apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, activation);
+            }
+          });
 
       if (is_brgemm_used) {
         at::native::cpublas::brgemm_release();
