@@ -17,6 +17,9 @@ This guide covers DeepSeek-V4.1-Flash deployment on A3 Series and 950PR/DT Serie
 a unified service setup with optional DSpark Static or Compact speculative decoding, an optional Mooncake
 Prefill-Decode (PD) setup, and HiCache L3.
 
+For a 950DT configuration with static DSpark, AscendOps MoE, and a common benchmark for unified and 1P1D serving,
+see [DeepSeek-V4.1-Flash best practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4.1_flash).
+
 Compact combines confidence estimates with a profiled steps-per-second (SPS) cost table to select per-request
 draft-prefix lengths and pack them for target verification, reducing logical verification work. The Compact workflow
 in this document is scoped to single-node unified deployment on A3 Series and 950PR/DT Series (A5) NPUs.
