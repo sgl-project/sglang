@@ -31,6 +31,7 @@ import triton  # type: ignore
 import triton.language as tl  # type: ignore
 
 from sglang.kernels.jit.utils import device_guard
+from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32, silu_f32
 
 
 def _next_pow2(n: int) -> int:
@@ -66,6 +67,7 @@ def _lingbot_vla_qkv_qknorm_rope_kernel(
     HQ: tl.constexpr,
     HKV: tl.constexpr,
     HALF_D: tl.constexpr,
+    ROUND_NORM: tl.constexpr,
 ):
     tok = tl.program_id(0)
     h_idx = tl.program_id(1)
@@ -85,14 +87,27 @@ def _lingbot_vla_qkv_qknorm_rope_kernel(
         tl.store(v_base + HALF_D + offs_h, x1.to(v_out_ptr.dtype.element_ty))
         return
 
-    # RMSNorm(D=128) in FP32, keeping full precision directly into RoPE
-    mean_sq = (tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) / D
-    rstd = tl.rsqrt(mean_sq + eps)
     w_ptr = qw_ptr if h_idx < HQ else kw_ptr
     w0 = tl.load(w_ptr + offs_h).to(tl.float32)
     w1 = tl.load(w_ptr + HALF_D + offs_h).to(tl.float32)
-    n0 = x0 * rstd * w0
-    n1 = x1 * rstd * w1
+    if ROUND_NORM:
+        # Preserve the 32-lane reduction of the release's 128-wide RMSNorm.
+        lanes = tl.arange(0, 32)
+        acc = tl.full((32,), 0.0, tl.float32)
+        for group in tl.static_range(4):
+            z = tl.load(src_base + group * 32 + lanes).to(tl.float32)
+            acc += mul_rn_f32(z, z)
+        for i in tl.static_range(5):
+            acc += tl.gather(acc, lanes ^ (1 << i), 0)
+        mean = tl.sum(tl.where(lanes == 0, acc, 0.0), 0) * (1.0 / 128)
+        rstd = cuda_rsqrtf(mean + eps)
+        n0 = ((x0 * rstd).to(tl.bfloat16) * w0).to(tl.bfloat16).to(tl.float32)
+        n1 = ((x1 * rstd).to(tl.bfloat16) * w1).to(tl.bfloat16).to(tl.float32)
+    else:
+        mean_sq = (tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) / D
+        rstd = tl.rsqrt(mean_sq + eps)
+        n0 = x0 * rstd * w0
+        n1 = x1 * rstd * w1
 
     cs_base = (b * S + s) * D
     c0 = tl.load(cos_ptr + cs_base + offs_h).to(tl.float32)
@@ -125,22 +140,26 @@ def lingbot_vla_qkv_qknorm_rope(
     num_kv_heads: int,
     head_dim: int,
     eps: float = 1e-6,
+    round_norm: bool = False,
     q_out: torch.Tensor | None = None,
     k_out: torch.Tensor | None = None,
     v_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bsz, seqlen, _ = qkv.shape
+    if round_norm and (head_dim != 128 or qkv.dtype != torch.bfloat16):
+        raise ValueError("Rounded QK normalization requires BF16 and 128-wide heads")
+    dtype = torch.float32 if round_norm else qkv.dtype
     if q_out is None:
         q_out = torch.empty(
-            (bsz, seqlen, num_heads, head_dim), device=qkv.device, dtype=qkv.dtype
+            (bsz, seqlen, num_heads, head_dim), device=qkv.device, dtype=dtype
         )
     if k_out is None:
         k_out = torch.empty(
-            (bsz, seqlen, num_kv_heads, head_dim), device=qkv.device, dtype=qkv.dtype
+            (bsz, seqlen, num_kv_heads, head_dim), device=qkv.device, dtype=dtype
         )
     if v_out is None:
         v_out = torch.empty(
-            (bsz, seqlen, num_kv_heads, head_dim), device=qkv.device, dtype=qkv.dtype
+            (bsz, seqlen, num_kv_heads, head_dim), device=qkv.device, dtype=dtype
         )
     with device_guard(qkv):
         grid = (bsz * seqlen, num_heads + 2 * num_kv_heads)
@@ -169,7 +188,9 @@ def lingbot_vla_qkv_qknorm_rope(
             HQ=num_heads,
             HKV=num_kv_heads,
             HALF_D=head_dim // 2,
-            num_warps=4,
+            ROUND_NORM=round_norm,
+            num_warps=1 if round_norm else 4,
+            enable_fp_fusion=not round_norm,
         )
     return q_out, k_out, v_out
 
@@ -386,6 +407,7 @@ def _lingbot_vla_silu_mul_kernel(
     n_rows,
     N: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ROUND_SILU: tl.constexpr,
 ):
     row = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -398,13 +420,17 @@ def _lingbot_vla_silu_mul_kernel(
     u = tl.load(gu_ptr + row64 * (2 * N) + N + cols, mask=mask, other=0.0).to(
         tl.float32
     )
-    y = (g * tl.sigmoid(g) * u).to(out_ptr.dtype.element_ty)
+    if ROUND_SILU:
+        y = silu_f32(g).to(out_ptr.dtype.element_ty).to(tl.float32) * u
+    else:
+        y = (g * tl.sigmoid(g) * u).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row64 * N + cols, y, mask=mask)
 
 
 def lingbot_vla_silu_mul(
     gate_up: torch.Tensor,
     *,
+    round_silu: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     n = int(gate_up.shape[-1]) // 2
@@ -421,6 +447,7 @@ def lingbot_vla_silu_mul(
             n_rows,
             N=n,
             BLOCK_N=block_n,
+            ROUND_SILU=round_silu,
             num_warps=4,
         )
     return out
@@ -429,6 +456,33 @@ def lingbot_vla_silu_mul(
 # =============================================================================
 # 4. ActionModel: Fused Residual Add + Precomputed-Time AdaptiveNorm
 # =============================================================================
+@triton.jit
+def _action_rstd(x, eps, N: tl.constexpr, RELEASE: tl.constexpr):
+    if RELEASE:
+        # Recreate the six 128-element loads of ATen's vectorized 768-wide reduction.
+        tl.static_assert(N == 768)
+        sq = tl.permute(tl.reshape(mul_rn_f32(x, x), (8, 32, 4)), (1, 2, 0))
+        even, odd = tl.split(tl.reshape(sq, (32, 4, 4, 2)))
+        low, high = tl.split(tl.reshape(even, (32, 4, 2, 2)))
+        low1, high1 = tl.split(tl.reshape(odd, (32, 4, 2, 2)))
+        p0, p4 = tl.split(low)
+        p1, p5 = tl.split(low1)
+        p2, _ = tl.split(high)
+        p3, _ = tl.split(high1)
+        acc = p0 + p1 + p2 + p3 + p4 + p5
+        ev, od = tl.split(tl.reshape(acc, (32, 2, 2)))
+        a, c = tl.split(ev)
+        b, d = tl.split(od)
+        partial = a + b + c + d
+        lanes = tl.arange(0, 32)
+        for i in tl.static_range(5):
+            partial += tl.gather(partial, lanes ^ (1 << i), 0)
+        mean_sq = tl.sum(tl.where(lanes == 0, partial, 0.0), 0) * (1.0 / N)
+        return cuda_rsqrtf(mean_sq + eps)
+    else:
+        return tl.rsqrt(tl.sum(x * x, axis=0) / N + eps)
+
+
 @triton.jit
 def _lingbot_vla_add_adaptive_rmsnorm_kernel(
     res_ptr,
@@ -441,6 +495,7 @@ def _lingbot_vla_add_adaptive_rmsnorm_kernel(
     n_rows,
     eps,
     HAS_DELTA: tl.constexpr,
+    RELEASE: tl.constexpr,
     W_DIM: tl.constexpr,
     BLOCK_W: tl.constexpr,
 ):
@@ -459,8 +514,7 @@ def _lingbot_vla_add_adaptive_rmsnorm_kernel(
     else:
         sf = vr
 
-    mean_sq = tl.sum(sf * sf, axis=0) / W_DIM
-    rstd = tl.rsqrt(mean_sq + eps)
+    rstd = _action_rstd(sf, eps, W_DIM, RELEASE)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     g = tl.load(gamma_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     b = tl.load(beta_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -476,6 +530,7 @@ def lingbot_vla_add_adaptive_rmsnorm(
     beta: torch.Tensor,
     *,
     eps: float = 1e-6,
+    release_norm: bool = False,
     sum_out: torch.Tensor | None = None,
     norm_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -504,7 +559,9 @@ def lingbot_vla_add_adaptive_rmsnorm(
             HAS_DELTA=has_delta,
             W_DIM=width,
             BLOCK_W=block_w,
-            num_warps=4,
+            RELEASE=release_norm,
+            enable_fp_fusion=not release_norm,
+            num_warps=1 if release_norm else 4,
         )
     return sum_out, norm_out
 
@@ -970,6 +1027,7 @@ def _lingbot_vla_sum_topk4_add_shared_res_norm_kernel(
     HAS_SHARED: tl.constexpr,
     HAS_RES: tl.constexpr,
     HAS_NEXT_NORM: tl.constexpr,
+    RELEASE: tl.constexpr,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -997,8 +1055,7 @@ def _lingbot_vla_sum_topk4_add_shared_res_norm_kernel(
 
     if HAS_NEXT_NORM:
         sf = val_q.to(tl.float32)
-        mean_sq = tl.sum(sf * sf, axis=0) / K
-        rstd = tl.rsqrt(mean_sq + eps)
+        rstd = _action_rstd(sf, eps, K, RELEASE)
         w = tl.load(next_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(next_g_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         beta = tl.load(next_b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -1020,6 +1077,7 @@ def lingbot_vla_routed_experts_sm100(
     next_gamma: torch.Tensor | None = None,
     next_beta: torch.Tensor | None = None,
     eps: float = 1e-6,
+    release_norm: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
         moe_align_block_size,
@@ -1060,7 +1118,7 @@ def lingbot_vla_routed_experts_sm100(
             BLOCK_N=64,
             BLOCK_K=64,
             num_warps=4,
-            num_stages=3,
+            num_stages=4 if release_norm else 3,
         )
         partial = hidden.new_empty((tokens, top_k, width), dtype=torch.float32)
         _lingbot_vla_moe_down_kernel[(max_blocks, triton.cdiv(width, 64))](
@@ -1098,9 +1156,11 @@ def lingbot_vla_routed_experts_sm100(
             HAS_SHARED=shared_out is not None,
             HAS_RES=residual is not None,
             HAS_NEXT_NORM=has_next,
+            RELEASE=release_norm,
+            enable_fp_fusion=not release_norm,
             K=width,
             BLOCK_K=block_k,
-            num_warps=4,
+            num_warps=1 if release_norm and has_next else 4,
         )
         if has_next:
             return out, next_norm_out

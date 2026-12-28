@@ -261,6 +261,23 @@ def test_router_topk4_and_routed_experts_sm100_bit_exact(tokens: int) -> None:
     _, ref_n = lingbot_vla_add_adaptive_rmsnorm(ref_moe, None, nw, ng, nb)
     assert torch.equal(out_h, ref_moe)
     assert torch.equal(out_n, ref_n)
+    if torch.cuda.get_device_capability() == (9, 0):
+        ref = lingbot_vla_rmsnorm(ref_moe[None], nw, 1e-6, ng[None], nb[None])[0]
+        h, n = lingbot_vla_routed_experts_sm100(
+            *expert_inputs,
+            shared_out=shared,
+            residual=res,
+            next_norm_weight=nw,
+            next_gamma=ng,
+            next_beta=nb,
+            release_norm=True,
+        )
+        assert torch.equal(h, ref_moe)
+        assert torch.equal(n.view(torch.int16), ref.view(torch.int16))
+        _, n = lingbot_vla_add_adaptive_rmsnorm(
+            ref_moe, None, nw, ng, nb, release_norm=True
+        )
+        assert torch.equal(n.view(torch.int16), ref.view(torch.int16))
 
 
 def test_pack_linears_zero_copy_and_packed_kv_cache() -> None:
