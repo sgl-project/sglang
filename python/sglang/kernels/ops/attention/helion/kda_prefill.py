@@ -377,6 +377,7 @@ def _intra_matrices_wide(
     chunk_indices: torch.Tensor,
     scale: float,
     is_varlen: hl.constexpr,  # pyrefly: ignore[bad-function-definition]
+    bounded_gate: hl.constexpr = False,  # pyrefly: ignore[bad-function-definition]
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute a full 16x64 causal matrix row per CTA."""
     B = q.size(0)
@@ -514,28 +515,49 @@ def _intra_matrices_wide(
                     out_dtype=torch.float32,
                 )
 
-            diag_delta = torch.clamp(
-                g_row - g_diag_anchor[None, :],
-                -126.0,
-                126.0,
-            )
-            diag_forward_factor = torch.exp2(diag_delta)
-            diag_backward_factor = torch.exp2(-diag_delta)
+            diag_delta = g_row - g_diag_anchor[None, :]
+            diag_forward_factor = torch.exp2(torch.clamp(diag_delta, -126.0, 126.0))
+            diag_backward_factor = torch.exp2(torch.clamp(-diag_delta, -126.0, 126.0))
             q_diag = q_row * diag_forward_factor
             k_diag_fwd = k_row * diag_forward_factor
             k_diag_bwd = k_row * diag_backward_factor
-            aqk_diag = hl.dot(
-                q_diag,
-                k_diag_bwd.T,
-                acc=aqk_diag,
-                out_dtype=torch.float32,
-            )
-            akk_diag = hl.dot(
-                k_diag_fwd,
-                k_diag_bwd.T,
-                acc=akk_diag,
-                out_dtype=torch.float32,
-            )
+            if bounded_gate:
+                aqk_diag = hl.dot(
+                    q_diag,
+                    k_diag_bwd.T,
+                    acc=aqk_diag,
+                    out_dtype=torch.float32,
+                )
+                akk_diag = hl.dot(
+                    k_diag_fwd,
+                    k_diag_bwd.T,
+                    acc=akk_diag,
+                    out_dtype=torch.float32,
+                )
+            else:
+                # Past +/-126 from the anchor the clamped factors stop cancelling,
+                # so such tiles form each pair directly. Upper entries are masked.
+                span = torch.where(row_valid[:, None], diag_delta.abs(), 0.0)
+                if span.amax(1).amax(0) > 126.0:
+                    pair_decay = torch.exp2(
+                        torch.clamp(g_row[:, None, :] - g_row[None, :, :], max=0.0)
+                    )
+                    k_pair = k_row[None, :, :] * pair_decay
+                    aqk_diag += (q_row[:, None, :] * k_pair).sum(-1)
+                    akk_diag += (k_row[:, None, :] * k_pair).sum(-1)
+                else:
+                    aqk_diag = hl.dot(
+                        q_diag,
+                        k_diag_bwd.T,
+                        acc=aqk_diag,
+                        out_dtype=torch.float32,
+                    )
+                    akk_diag = hl.dot(
+                        k_diag_fwd,
+                        k_diag_bwd.T,
+                        acc=akk_diag,
+                        out_dtype=torch.float32,
+                    )
 
         causal = row_local[:, None] >= col_lane[None, :]
         strictly_causal = row_local[:, None] > col_lane[None, :]
@@ -926,6 +948,7 @@ def chunk_kda_fwd_intra(
     scale: float,
     cu_seqlens: torch.Tensor | None,
     chunk_indices: torch.Tensor | None = None,
+    bounded_gate: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Helion equivalent of SGLang's intra-chunk KDA preparation."""
     is_varlen = cu_seqlens is not None
@@ -946,6 +969,7 @@ def chunk_kda_fwd_intra(
         chunk_indices,
         scale,
         is_varlen,
+        bounded_gate,
     )
     w, u = _intra_solve_recompute(
         akk,
@@ -1463,6 +1487,7 @@ def chunk_kda(
         scale,
         cu_seqlens,
         chunk_indices,
+        bounded_gate=lower_bound is not None,
     )
 
     is_varlen = cu_seqlens is not None
