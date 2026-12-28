@@ -138,6 +138,21 @@ class TestPolicyOrder(_ServerArgsTestCase):
         )
         self.assertEqual(planner.calc_priority([old, late]), [old, late])
 
+    def test_latency_tiers_retraction_ends_group_membership(self):
+        """A requeued request must wait for its old group to drain."""
+        planner = _make_planner("latency-tiers")
+        old = _make_req("old", "", [1])
+        late = _make_req("late", "", [1])
+        urgent = _make_req(
+            "urgent", "", [1], SamplingParams(custom_params={"ttft_tier": "ultra_fast"})
+        )
+        self.assertEqual(planner.calc_priority([old, urgent]), [urgent, old])
+        urgent.reset_for_retract()
+        self.assertEqual(
+            planner.calc_priority([old, late, urgent]), [old, late, urgent]
+        )
+        self.assertEqual(planner.calc_priority([late, urgent]), [urgent, late])
+
     def test_latency_tiers_rerank_survivors_and_restore_arrival_order(self):
         """A fixed pressure or sticky scores ignore changes in the running batch."""
         planner = _make_planner("latency-tiers")

@@ -31,8 +31,8 @@ def _pressure(running: list[Req] | None) -> float:
 
 class LatencyTiersRanker(BaseRanker):
     def __init__(self):
-        # Keep arrival order across reranks without retaining cancelled requests.
-        self._members: tuple[weakref.ReferenceType[Req], ...] = ()
+        # Retraction requeues the same Req instance for a new wait.
+        self._members: tuple[tuple[weakref.ReferenceType[Req], int], ...] = ()
 
     def sort(
         self,
@@ -46,12 +46,14 @@ class LatencyTiersRanker(BaseRanker):
         positions = {id(req): i for i, req in enumerate(head)}
         group = [
             r
-            for ref in self._members
-            if (r := ref()) is not None and id(r) in positions
+            for ref, count in self._members
+            if (r := ref()) is not None
+            and r.retraction_count == count
+            and id(r) in positions
         ]
         if not group:
             group = head
-            self._members = tuple(weakref.ref(r) for r in group)
+            self._members = tuple((weakref.ref(r), r.retraction_count) for r in group)
         if len(group) < 2:
             return
 
