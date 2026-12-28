@@ -20,9 +20,12 @@ from sglang.kernels.ops.kv_canary.verify import (
 )
 from sglang.kernels.ops.kv_canary.write import launch_canary_write_kernel
 from sglang.srt.environ import envs
+from sglang.srt.kv_canary.api import install_canary
+from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.storage.api import PoolKind
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache import memory_pool
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.memory.views import LabelViewSpec, MHAKVView, MLAKVView
@@ -37,7 +40,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPoolFP4,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.kv_canary._canary_helpers import (
@@ -69,6 +72,50 @@ class PoolPatcherHelper:
 
 
 class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
+    def test_install_rejects_unsupported_pools_before_attachment(self):
+        self.enterContext(get_context().override_server_args(page_size=256))
+        pools = [
+            _mha_pool(self.device, MHATokenToKVPoolMXFP8, dtype=torch.float8_e4m3fn),
+            _mla_pool(self.device),
+            _hybrid_linear_pool(self.device, mla=False),
+            DeepSeekV4TokenToKVPool(
+                max_num_reqs=1,
+                swa_size=256,
+                c4_size=0,
+                c128_size=0,
+                c4_state_pool_size=0,
+                c128_state_pool_size=0,
+                page_size=256,
+                swa_page_size=256,
+                dtype=torch.float8_e4m3fn,
+                c4_state_dtype=torch.float32,
+                c128_state_dtype=torch.float32,
+                qk_nope_head_dim=448,
+                qk_rope_head_dim=64,
+                indexer_head_dim=128,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+                compression_ratios=[0],
+            ),
+        ]
+        if not is_hip():
+            pools.append(_dsa_pool(self.device))
+        for pool in pools:
+            pool_type = type(pool)
+            runner = SimpleNamespace(owns_kv_pool=True, token_to_kv_pool=pool)
+            with (
+                self.subTest(pool=pool_type.__name__),
+                mock.patch.object(CanaryConfig, "from_env") as config,
+            ):
+                config.return_value = self.config
+                with self.assertRaisesRegex(NotImplementedError, pool_type.__name__):
+                    install_canary(model_runner=runner)
+                config.return_value = dataclasses.replace(
+                    self.config, mode=CanaryMode.NONE
+                )
+                self.assertIsNone(install_canary(model_runner=runner))
+
     def test_bands_follow_the_layer_router(self):
         """Labels count token slots even when the buffer's leading axis counts
         pages. Each source must alias the live pool, including DSA index keys."""
@@ -649,7 +696,7 @@ def _context(
 ) -> VerifyOrWriteContext:
     return VerifyOrWriteContext(
         canary_buf=band.labels,
-        kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
         violation_ring=log.ring,
         violation_write_index=log.write_index,
         slot_run_counter=log.slot_run_counter,

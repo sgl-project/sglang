@@ -205,18 +205,62 @@ class TestDecodeQueueCleanup(CustomTestCase):
         requests immediately, leaving healthy peers ready and allowing a later
         retry once the bad peer is fixed. Transient HTTP, transport-backend and
         wire-version mismatches retain normal retry counting."""
+        from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
+        from sglang.srt.disaggregation.base.conn import KVArgs
         from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang.srt.disaggregation.utils import setup_state_kv_args, state_wire
+        from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+        from sglang.srt.kv_canary.pd_labels import label_state_entries
+        from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
-        decode_key = "kv_canary.v2.partial.k"
-        decode_args = SimpleNamespace(
-            watermark_policy=None,
-            page_size=16,
-            state_types=[StateType.KV_CANARY],
-            state_wire_keys=[decode_key],
-        )
-        good_wire = [["kv_canary", decode_key]]
-        wrong_wire = [["kv_canary", "kv_canary.v2.all.k"]]
-        missing_wire = []
+        def register(mode):
+            pool = MHATokenToKVPool(
+                size=32,
+                page_size=16,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=16,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+            requests = ReqToTokenPool(
+                size=2, row_width=32, device="cpu", enable_memory_saver=False
+            )
+            alloc = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+            storage = kv_storage_of(requests, alloc)
+            if mode is not None:
+                labels = StaticCanaryStorage.attach(
+                    pool=pool,
+                    config=CanaryConfig(
+                        mode=CanaryMode.RAISE,
+                        ring_capacity=16,
+                        sweep_interval=0,
+                        real_kv_hash_mode=mode,
+                        enable_write_input_assert=False,
+                        enable_verify_token_assert=False,
+                        stats_print_every_n_steps=0,
+                    ),
+                    device=torch.device("cpu"),
+                    kv_token_id_vs_position_offset=0,
+                )
+                storage.bind_label_entries(
+                    label_state_entries(
+                        labels.bands(), page_size=pool.page_size, hash_mode=mode
+                    )
+                )
+            args = KVArgs()
+            args.page_size = pool.page_size
+            args.watermark_policy = None
+            setup_state_kv_args(args, storage)
+            return args
+
+        decode_args = register(RealKvHashMode.PARTIAL)
+        good_wire = state_wire(register(RealKvHashMode.PARTIAL))
+        wrong_wire = state_wire(register(RealKvHashMode.ALL))
+        missing_wire = state_wire(register(None))
 
         class PeerDirectory:
             try_ensure_parallel_info = CommonKVManager.try_ensure_parallel_info
@@ -271,14 +315,8 @@ class TestDecodeQueueCleanup(CustomTestCase):
         good, bad = "127.0.0.1:11501", "127.0.0.1:11502"
         route = "sglang.srt.disaggregation.common.conn.requests.get"
         healthy = response(state_wire=good_wire)
-        identity = SimpleNamespace(
-            watermark_policy=None,
-            page_size=16,
-            state_types=[StateType.KV_CANARY],
-            state_wire_keys=["kv_canary.v2.none"],
-            canary_rows_replicated=False,
-        )
-        labels = [["kv_canary", "kv_canary.v2.none"]]
+        identity = register(RealKvHashMode.NONE)
+        labels = state_wire(identity)
         for case, incompatible, compatible in (
             (
                 "3-to-2",

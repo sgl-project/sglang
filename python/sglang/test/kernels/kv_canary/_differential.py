@@ -191,9 +191,10 @@ def _run_both_verify(
     real_kv_sources_cuda: tuple[RealKvSource, ...],
     real_kv_sources_ref: tuple[RealKvSource, ...],
     real_kv_hash_mode: consts.RealKvHashMode,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
     assert_equal: bool = True,
     check_verify_expected_token: bool = True,
+    check_fingerprint: bool = True,
 ) -> None:
     launch_canary_verify_kernel(
         context=VerifyOrWriteContext(
@@ -209,6 +210,7 @@ def _run_both_verify(
         ),
         plan=plan_cuda,
         check_verify_expected_token=check_verify_expected_token,
+        check_fingerprint=check_fingerprint,
     )
     launch_canary_verify_kernel_torch_reference(
         context=VerifyOrWriteContext(
@@ -224,6 +226,7 @@ def _run_both_verify(
         ),
         plan=plan_ref,
         check_verify_expected_token=check_verify_expected_token,
+        check_fingerprint=check_fingerprint,
     )
     torch.cuda.synchronize()
 
@@ -248,8 +251,9 @@ def _run_both_write(
     real_kv_sources_cuda: tuple[RealKvSource, ...],
     real_kv_sources_ref: tuple[RealKvSource, ...],
     real_kv_hash_mode: consts.RealKvHashMode,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
     assert_equal: bool = True,
+    seal: bool = False,
 ) -> None:
     expected_tokens_for_launch = (
         expected_input_tokens if enable_write_verify_inputs else None
@@ -276,6 +280,7 @@ def _run_both_write(
         enable_write_input_assert=enable_write_verify_inputs,
         expected_input_tokens=expected_tokens_for_launch,
         expected_input_positions=expected_positions_for_launch,
+        seal=seal,
     )
     launch_canary_write_kernel_torch_reference(
         context=VerifyOrWriteContext(
@@ -296,6 +301,7 @@ def _run_both_write(
         enable_write_input_assert=enable_write_verify_inputs,
         expected_input_tokens=expected_tokens_for_launch,
         expected_input_positions=expected_positions_for_launch,
+        seal=seal,
     )
     torch.cuda.synchronize()
 
@@ -434,10 +440,11 @@ def run_verify_diff(
         (),
     ),
     real_kv_hash_mode: consts.RealKvHashMode = consts.RealKvHashMode.NONE,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
     device: torch.device = _DEVICE,
     assert_equal: bool = True,
     check_verify_expected_token: bool = True,
+    check_fingerprint: bool = True,
 ) -> tuple[FakeViolationLog, FakeViolationLog]:
     """Thin wrapper around ``_run_both_verify`` that creates a fresh log pair and packs (cuda, ref)
     buf/plan/source arguments into 2-tuples to drop ~8 lines of boilerplate per call site.
@@ -456,6 +463,7 @@ def run_verify_diff(
         kernel_kind=kernel_kind,
         assert_equal=assert_equal,
         check_verify_expected_token=check_verify_expected_token,
+        check_fingerprint=check_fingerprint,
     )
     return cuda_log, ref_log
 
@@ -475,9 +483,10 @@ def run_write_diff(
         (),
     ),
     real_kv_hash_mode: consts.RealKvHashMode = consts.RealKvHashMode.NONE,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
     device: torch.device = _DEVICE,
     assert_equal: bool = True,
+    seal: bool = False,
 ) -> tuple[FakeViolationLog, FakeViolationLog]:
     """Thin wrapper around ``_run_both_write`` that creates a fresh log pair and packs (cuda, ref)
     buf/plan/source arguments into 2-tuples to drop ~10 lines of boilerplate per call site.
@@ -501,6 +510,7 @@ def run_write_diff(
         real_kv_hash_mode=real_kv_hash_mode,
         kernel_kind=kernel_kind,
         assert_equal=assert_equal,
+        seal=seal,
     )
     return cuda_log, ref_log
 

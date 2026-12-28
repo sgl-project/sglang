@@ -32,6 +32,7 @@ def launch_canary_write_kernel_torch_reference(
     enable_write_input_assert: bool,
     expected_input_tokens: torch.Tensor | None,
     expected_input_positions: torch.Tensor | None,
+    seal: bool = False,
 ) -> None:
     canary_buf = context.canary_buf
     kernel_kind = context.kernel_kind
@@ -116,6 +117,15 @@ def launch_canary_write_kernel_torch_reference(
 
         seed_slot = int(seed_slot_indices_host[r].item())
         running_prev_hash = compute_slot_hash(buf_i64, seed_slot)
+        if not seal and seed_slot == consts.UNBOUND_ROW:
+            violation_rows.append(
+                _unbound_row(
+                    kernel_kind=int(kernel_kind),
+                    position=int(positions_host[entry_start].item()) - 1,
+                    token=-1,
+                    prev_hash=running_prev_hash,
+                )
+            )
 
         do_chain_position_assert = (seed_slot >= 0) and (
             enable_chain_position_assert_value != 0
@@ -130,10 +140,39 @@ def launch_canary_write_kernel_torch_reference(
         for entry_offset in range(entry_count):
             entry_idx = entry_start + entry_offset
             slot = int(out_cache_loc_host[entry_idx].item())
-            if slot < 0:
-                continue
             token = int(input_ids_host[entry_idx].item())
             position = int(positions_host[entry_idx].item())
+            if slot < 0:
+                if not seal and slot == consts.UNBOUND_ROW:
+                    violation_rows.append(
+                        _unbound_row(
+                            kernel_kind=int(kernel_kind),
+                            position=position,
+                            token=token,
+                            prev_hash=running_prev_hash,
+                        )
+                    )
+                continue
+
+            if seal:
+                violation_rows += _seal_row(
+                    buf_i64,
+                    slot=slot,
+                    token=token,
+                    position=position,
+                    expected_chain_hash=to_signed_int64(running_prev_hash),
+                    kernel_kind=int(kernel_kind),
+                )
+                buf_i64[slot, consts.CANARY_FIELD_REAL_KV_HASH] = to_signed_int64(
+                    _compute_real_kv_hash_scalar(
+                        slot_idx=slot, host_sources=host_real_kv_sources
+                    )
+                )
+                running_prev_hash = canary_chain_extend_hash(
+                    running_prev_hash, token, position
+                )
+                total_slots_written += 1
+                continue
 
             real_kv_hash_u64 = _compute_real_kv_hash_scalar(
                 slot_idx=slot,
@@ -217,3 +256,52 @@ def launch_canary_write_kernel_torch_reference(
         violation_ring.copy_(ring_host.to(violation_ring.device))
 
     violation_write_index[0] = violation_write_index[0] + len(violation_rows)
+
+
+def _seal_row(
+    buf_i64: torch.Tensor,
+    *,
+    slot: int,
+    token: int,
+    position: int,
+    expected_chain_hash: int,
+    kernel_kind: int,
+) -> list[list[int]]:
+    stored_token = int(buf_i64[slot, consts.CANARY_FIELD_TOKEN].item())
+    stored_position = int(buf_i64[slot, consts.CANARY_FIELD_POSITION].item())
+    stored_chain_hash = int(buf_i64[slot, consts.CANARY_FIELD_PREV_HASH].item())
+    fail_reason = consts.FailReason(0)
+    if stored_token != token:
+        fail_reason |= consts.FailReason.VERIFY_TOKEN_MISMATCH
+    if stored_position != position:
+        fail_reason |= consts.FailReason.VERIFY_POSITION_MISMATCH
+    if stored_chain_hash != expected_chain_hash:
+        fail_reason |= consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
+    if fail_reason == consts.FailReason(0):
+        return []
+    row = [0] * consts.VIOLATION_FIELDS
+    row[consts.VIOLATION_FIELD_KERNEL_KIND] = kernel_kind
+    row[consts.VIOLATION_FIELD_SLOT_IDX] = slot
+    row[consts.VIOLATION_FIELD_POSITION] = stored_position
+    row[consts.VIOLATION_FIELD_STORED_TOKEN] = stored_token
+    row[consts.VIOLATION_FIELD_EXPECTED_TOKEN] = token
+    row[consts.VIOLATION_FIELD_STORED_CHAIN_HASH] = stored_chain_hash
+    row[consts.VIOLATION_FIELD_EXPECTED_AUX] = expected_chain_hash
+    row[consts.VIOLATION_FIELD_FAIL_REASON_BITS] = int(fail_reason)
+    return [row]
+
+
+def _unbound_row(
+    *, kernel_kind: int, position: int, token: int, prev_hash: int
+) -> list[int]:
+    row = [0] * consts.VIOLATION_FIELDS
+    row[consts.VIOLATION_FIELD_KERNEL_KIND] = kernel_kind
+    row[consts.VIOLATION_FIELD_SLOT_IDX] = consts.UNBOUND_ROW
+    row[consts.VIOLATION_FIELD_POSITION] = position
+    row[consts.VIOLATION_FIELD_STORED_TOKEN] = token
+    row[consts.VIOLATION_FIELD_EXPECTED_TOKEN] = token
+    row[consts.VIOLATION_FIELD_STORED_CHAIN_HASH] = to_signed_int64(prev_hash)
+    row[consts.VIOLATION_FIELD_FAIL_REASON_BITS] = int(
+        consts.FailReason.WRITE_ROW_UNBOUND
+    )
+    return row

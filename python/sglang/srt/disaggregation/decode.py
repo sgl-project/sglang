@@ -2617,6 +2617,28 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
         return False
 
+    def _stamp_canary_labels(
+        self, req: Req, *, first_output_id: int, committed_prefix: int
+    ) -> None:
+        """Recreate the labels a real prefill transfer would have supplied."""
+        canary = self.scheduler.tp_worker.model_runner.canary_manager
+        if canary is None:
+            return
+
+        from sglang.srt.kv_canary.pd_labels import stamp_fake_transfer_handoff
+
+        stamp_fake_transfer_handoff(
+            req=req,
+            committed_prefix=committed_prefix,
+            first_output_id=first_output_id,
+            storage=kv_storage_of(
+                self.tree_cache.req_to_token_pool,
+                self.tree_cache.token_to_kv_pool_allocator,
+            ),
+            target_canary=canary,
+            draft_worker=self.scheduler.spec_worker,
+        )
+
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
@@ -2710,6 +2732,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if is_fake:
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
+                )
+                self._stamp_canary_labels(
+                    decode_req.req,
+                    first_output_id=committed_output_id,
+                    # The prefix the bootstrap committed: rows the decode held.
+                    committed_prefix=(
+                        0
+                        if decode_req.prefix_match is None
+                        else decode_req.prefix_match.decode_prefix_len
+                    ),
                 )
             else:
                 committed_output_id = output_id[0].item()

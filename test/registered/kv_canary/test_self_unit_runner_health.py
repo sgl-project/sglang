@@ -41,12 +41,7 @@ class TestSelfUnitManagerHealth(CanaryManagerTestCase):
         config = make_config(sweep_interval=0)
         manager = make_manager(device=self.device, config=config)
         manager._device_state.kernel_run_counters.zero_()
-        for tag in (
-            CanaryLaunchTag.HEAD_K_FULL,
-            CanaryLaunchTag.HEAD_V_FULL,
-            CanaryLaunchTag.TAIL_K_FULL,
-            CanaryLaunchTag.TAIL_V_FULL,
-        ):
+        for tag in (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.TAIL_FULL):
             manager._device_state.kernel_run_counters[tag.value] = 1
 
         manager._outer_step_counter = 1000
@@ -70,18 +65,13 @@ class TestSelfUnitManagerHealth(CanaryManagerTestCase):
             counters = manager._device_state.kernel_run_counters
             counters.zero_()
             for step in (1000, 2000):
-                for tag in (
-                    CanaryLaunchTag.HEAD_K_FULL,
-                    CanaryLaunchTag.HEAD_V_FULL,
-                    CanaryLaunchTag.TAIL_K_FULL,
-                    CanaryLaunchTag.TAIL_V_FULL,
-                ):
+                for tag in (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.TAIL_FULL):
                     counters[tag.value] += 1
                 manager._outer_step_counter = step
                 manager._health_checker.step()
 
         check_twice(is_draft=True)
-        with self.assertRaisesRegex(RuntimeError, "SWEEP_K_FULL"):
+        with self.assertRaisesRegex(RuntimeError, "SWEEP_FULL"):
             check_twice(is_draft=False)
 
     def test_periodic_stats_log_every_n_step(self) -> None:
@@ -126,30 +116,30 @@ class TestKernelRunCounterDeltaCheck(CustomTestCase):
         return torch.full((len(CanaryLaunchTag),), value, dtype=torch.int64)
 
     def test_first_check_raises_when_counter_never_incremented(self) -> None:
-        active_tags = (CanaryLaunchTag.HEAD_K_FULL, CanaryLaunchTag.TAIL_K_FULL)
+        active_tags = (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.TAIL_FULL)
         checker = self._make_checker(active_tags=active_tags, outer_step=100)
 
         host_counters = torch.zeros(len(CanaryLaunchTag), dtype=torch.int64)
         with self.assertRaises(RuntimeError) as cm:
             checker._postprocess_on_host(host_counters)
         message = str(cm.exception)
-        self.assertIn(CanaryLaunchTag.HEAD_K_FULL.name, message)
-        self.assertIn(CanaryLaunchTag.TAIL_K_FULL.name, message)
+        self.assertIn(CanaryLaunchTag.HEAD_FULL.name, message)
+        self.assertIn(CanaryLaunchTag.TAIL_FULL.name, message)
         self.assertIn("did not increase", message)
 
     def test_second_check_raises_when_delta_is_zero(self) -> None:
-        active_tags = (CanaryLaunchTag.HEAD_K_FULL,)
+        active_tags = (CanaryLaunchTag.HEAD_FULL,)
         checker = self._make_checker(active_tags=active_tags, outer_step=100)
 
         checker._postprocess_on_host(self._host_tensor(1))
         with self.assertRaises(RuntimeError) as cm:
             checker._postprocess_on_host(self._host_tensor(1))
         message = str(cm.exception)
-        self.assertIn(CanaryLaunchTag.HEAD_K_FULL.name, message)
+        self.assertIn(CanaryLaunchTag.HEAD_FULL.name, message)
         self.assertIn("did not increase", message)
 
     def test_no_raise_when_counter_increases(self) -> None:
-        active_tags = (CanaryLaunchTag.HEAD_K_FULL, CanaryLaunchTag.TAIL_K_FULL)
+        active_tags = (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.TAIL_FULL)
         checker = self._make_checker(active_tags=active_tags, outer_step=100)
 
         for value in (1, 5, 12, 100):

@@ -6,9 +6,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, VerifyPlan
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass, VerifyPlan
 from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
@@ -26,6 +25,7 @@ from sglang.srt.kv_canary.single_forward_manager.data import (
     PostOpsInsideGraphOutputBuffer,
 )
 from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.storage.api import CanaryBand
 from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
 from sglang.srt.utils.phase_checker import SimplePhaseChecker
 
@@ -53,6 +53,8 @@ class _PreOpsMaybeInsideGraphOutput:
     verify_plans: tuple[VerifyPlan, ...]
     write_plans: tuple[WritePlan, ...]
     expected_inputs: ExpectedInputs
+    input_ids: torch.Tensor
+    positions: torch.Tensor
 
 
 class SingleForwardManager:
@@ -64,7 +66,7 @@ class SingleForwardManager:
         config: CanaryConfig,
         device: torch.device,
         device_state: CanaryDeviceState,
-        buffer_groups: tuple[CanaryBufferGroup, ...],
+        bands: tuple[CanaryBand, ...],
         endpoints: tuple[CanaryEndpoint, ...],
         req_to_token_pool: ReqToTokenPool,
         swa_window_size: int,
@@ -79,7 +81,7 @@ class SingleForwardManager:
         self._config = config
         self._device = device
         self._device_state = device_state
-        self._buffer_groups = buffer_groups
+        self._bands = bands
         self._endpoints = endpoints
         self._req_to_token_pool = req_to_token_pool
         self._swa_window_size = swa_window_size
@@ -162,13 +164,13 @@ class SingleForwardManager:
             VerifyPlan.allocate(
                 verify_capacity=self._verify_capacity, device=self._device
             )
-            for _ in self._buffer_groups
+            for _ in self._bands
         )
         write_plans = tuple(
             WritePlan.allocate(
                 write_req_capacity=self._write_req_capacity, device=self._device
             )
-            for _ in self._buffer_groups
+            for _ in self._bands
         )
         expected_inputs = ExpectedInputs.allocate(
             capacity=self._write_entry_capacity, device=self._device
@@ -196,10 +198,13 @@ class SingleForwardManager:
         plan_input.fill_from_forward_batch(forward_batch=forward_batch)
 
         violation_log = self._device_state.violation_log
-        num_tokens = int(forward_batch.positions.shape[0])
-        expected_inputs_slice = expected_inputs.slice(num_tokens)
+        # Gemma4 updates positions in place during forward. Both passes must
+        # use the token and position that identified each row at entry.
+        input_ids = forward_batch.input_ids.clone()
+        positions = forward_batch.positions.clone()
+        expected_inputs_slice = expected_inputs.slice(positions.shape[0])
 
-        for group_idx, group in enumerate(self._buffer_groups):
+        for group_idx, group in enumerate(self._bands):
             verify_plan = verify_plans[group_idx]
             write_plan = write_plans[group_idx]
             invoke_plan(
@@ -222,7 +227,9 @@ class SingleForwardManager:
                 tag_filter=_is_head_tag,
                 verify_plan=verify_plan,
                 write_plan=write_plan,
-                forward_batch=forward_batch,
+                input_ids=input_ids,
+                positions=positions,
+                out_cache_loc=forward_batch.out_cache_loc,
                 expected_inputs=expected_inputs_slice,
                 violation_log=violation_log,
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
@@ -233,7 +240,9 @@ class SingleForwardManager:
         return _PreOpsMaybeInsideGraphOutput(
             verify_plans=verify_plans,
             write_plans=write_plans,
-            expected_inputs=expected_inputs,
+            expected_inputs=expected_inputs_slice,
+            input_ids=input_ids,
+            positions=positions,
         )
 
     def post_ops_maybe_inside_graph(
@@ -248,20 +257,20 @@ class SingleForwardManager:
         )
 
         violation_log = self._device_state.violation_log
-        num_tokens = int(forward_batch.positions.shape[0])
-        expected_inputs_slice = pre_ops_output.expected_inputs.slice(num_tokens)
         enable_write_input_assert = self._should_enable_write_input_assert_for_launch(
             forward_batch
         )
-        for group_idx, group in enumerate(self._buffer_groups):
+        for group_idx, group in enumerate(self._bands):
             launch_endpoints_per_forward(
                 endpoints=self._endpoints,
                 group=group,
                 tag_filter=_is_tail_tag,
                 verify_plan=pre_ops_output.verify_plans[group_idx],
                 write_plan=pre_ops_output.write_plans[group_idx],
-                forward_batch=forward_batch,
-                expected_inputs=expected_inputs_slice,
+                input_ids=pre_ops_output.input_ids,
+                positions=pre_ops_output.positions,
+                out_cache_loc=forward_batch.out_cache_loc,
+                expected_inputs=pre_ops_output.expected_inputs,
                 violation_log=violation_log,
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_write_input_assert=enable_write_input_assert,
@@ -308,18 +317,8 @@ class SingleForwardManager:
 
 
 def _is_head_tag(tag: CanaryLaunchTag) -> bool:
-    return tag in (
-        CanaryLaunchTag.HEAD_K_FULL,
-        CanaryLaunchTag.HEAD_V_FULL,
-        CanaryLaunchTag.HEAD_K_SWA,
-        CanaryLaunchTag.HEAD_V_SWA,
-    )
+    return tag.canary_pass is CanaryPass.HEAD
 
 
 def _is_tail_tag(tag: CanaryLaunchTag) -> bool:
-    return tag in (
-        CanaryLaunchTag.TAIL_K_FULL,
-        CanaryLaunchTag.TAIL_V_FULL,
-        CanaryLaunchTag.TAIL_K_SWA,
-        CanaryLaunchTag.TAIL_V_SWA,
-    )
+    return tag.canary_pass is CanaryPass.TAIL

@@ -66,7 +66,13 @@ class CapturedServerE2EBase(CanaryViolationAssertMixin, CustomTestCase):
 
 
 class CanaryE2EBase(CapturedServerE2EBase):
-    model_mode: ClassVar[Literal["mha", "swa", "dsv4", "eagle"]]
+    model_mode: ClassVar[
+        Literal[
+            "mha",
+            "swa",
+            "eagle",
+        ]
+    ]
     kv_canary_mode: ClassVar[CanaryMode]
     extra_env: ClassVar[dict[str, str]] = {}
     extra_server_args: ClassVar[tuple[str, ...]] = ()
@@ -95,11 +101,6 @@ class CanaryE2EBase(CapturedServerE2EBase):
             server_env.setdefault(
                 "SGLANG_KV_CANARY_SWA_DIVERGENCE_STATS_INTERVAL", "20"
             )
-            # SWA mode uses google/gemma-4-E2B-it, whose forward does a
-            # ``positions += 1`` in-place. canary's WRITE/VERIFY require
-            # forward_batch.positions to stay 0-indexed, so flip the gemma
-            # path to out-of-place shift for these tests.
-            server_env.setdefault("SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION", "1")
 
         cls._stdout_buf = io.StringIO()
         cls._stderr_buf = io.StringIO()

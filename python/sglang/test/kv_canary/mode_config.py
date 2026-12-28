@@ -23,9 +23,6 @@ _MODE_CONFIGS: dict[str, _ModeConfig] = {
     "swa": _ModeConfig(
         model_path="google/gemma-4-E2B-it",
     ),
-    "dsv4": _ModeConfig(
-        model_path="deepseek-ai/DeepSeek-V4-Flash",
-    ),
     "eagle": _ModeConfig(
         model_path=DEFAULT_TARGET_MODEL_EAGLE,
         server_args=(
@@ -46,6 +43,24 @@ _MODE_CONFIGS: dict[str, _ModeConfig] = {
             # trips the verify-logits NaN assert.
             "--dtype",
             "bfloat16",
+        ),
+    ),
+    # An EAGLE draft labels its own pool, whose rows ride with the target's.
+    "eagle_mock": _ModeConfig(
+        model_path="Qwen/Qwen3-0.6B",
+        server_args=(
+            "--load-format",
+            "dummy",
+            "--speculative-algorithm",
+            "EAGLE",
+            "--speculative-draft-model-path",
+            "Qwen/Qwen3-0.6B",
+            "--speculative-num-steps",
+            "1",
+            "--speculative-eagle-topk",
+            "1",
+            "--speculative-num-draft-tokens",
+            "2",
         ),
     ),
 }

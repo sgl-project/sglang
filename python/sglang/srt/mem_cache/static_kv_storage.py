@@ -201,6 +201,13 @@ class StaticKVStorage:
     def label_entries(self) -> Tuple[LabelStateEntry, ...]:
         return self._label_entries
 
+    def prompt_rows(self, req: Req) -> Tuple[torch.Tensor, Mapping[str, int]]:
+        """Return the prompt's full slots and each window's first retained position."""
+        slots = self.requests.req_to_token[
+            req.kv.req_pool_idx, : len(req.origin_input_ids)
+        ]
+        return slots, req.kv.evicted_seqlens()
+
     def adopt_bindings(self, other: StaticKVStorage) -> None:
         """Keep what ``other``, the same pools' storage over another request
         table, was told at startup."""

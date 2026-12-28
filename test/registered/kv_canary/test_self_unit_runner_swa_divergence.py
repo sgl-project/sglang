@@ -8,20 +8,20 @@ import torch
 
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
 from sglang.srt.environ import envs
-from sglang.srt.kv_canary.buffer_group import PoolKind
 from sglang.srt.kv_canary.runner import swa_divergence as swa_div_module
 from sglang.srt.kv_canary.runner.swa_divergence import (
     SwaDivergenceLog,
     SwaDivergenceReporter,
     compute_swa_full_idx_divergence,
 )
+from sglang.srt.kv_canary.storage.api import PoolKind
 from sglang.srt.utils import create_device_stream
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cuda_ci,
     register_xpu_ci,
 )
-from sglang.test.kv_canary.fixtures import DEFAULT_DEVICE, make_buffer_group
+from sglang.test.kv_canary.fixtures import DEFAULT_DEVICE, make_band
 from sglang.test.kv_canary.runner_test_base import CanaryManagerTestCase, make_manager
 from sglang.test.test_utils import CustomTestCase
 
@@ -101,15 +101,11 @@ class TestSwaDivergenceReporter(CustomTestCase):
         # step() just bumps forward_ct and stages nothing.
         for forward_idx in range(3):
             stats.observe_after_invoke_plan(
-                group=make_buffer_group(
-                    device=DEFAULT_DEVICE, kind=PoolKind.FULL, has_v=False, num_slots=1
-                ),
+                group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1),
                 verify_plan=_make_verify_plan(10),
             )
             stats.observe_after_invoke_plan(
-                group=make_buffer_group(
-                    device=DEFAULT_DEVICE, kind=PoolKind.SWA, has_v=False, num_slots=1
-                ),
+                group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1),
                 verify_plan=_make_verify_plan(3),
             )
             stats.step(
@@ -120,15 +116,11 @@ class TestSwaDivergenceReporter(CustomTestCase):
         # snapshots {forward_ct:4, verify_full:40, verify_swa:12} into the dict and
         # the staged future hangs onto it. forward_ct is now 4.
         stats.observe_after_invoke_plan(
-            group=make_buffer_group(
-                device=DEFAULT_DEVICE, kind=PoolKind.FULL, has_v=False, num_slots=1
-            ),
+            group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1),
             verify_plan=_make_verify_plan(10),
         )
         stats.observe_after_invoke_plan(
-            group=make_buffer_group(
-                device=DEFAULT_DEVICE, kind=PoolKind.SWA, has_v=False, num_slots=1
-            ),
+            group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1),
             verify_plan=_make_verify_plan(3),
         )
         stats.step(
@@ -193,19 +185,17 @@ class TestSwaDivergenceReporter(CustomTestCase):
         for batch in range(3):
             for _ in range(5):
                 stats.observe_after_invoke_plan(
-                    group=make_buffer_group(
+                    group=make_band(
                         device=DEFAULT_DEVICE,
                         kind=PoolKind.FULL,
-                        has_v=False,
                         num_slots=1,
                     ),
                     verify_plan=_make_verify_plan(7),
                 )
                 stats.observe_after_invoke_plan(
-                    group=make_buffer_group(
+                    group=make_band(
                         device=DEFAULT_DEVICE,
                         kind=PoolKind.SWA,
-                        has_v=False,
                         num_slots=1,
                     ),
                     verify_plan=_make_verify_plan(2),
@@ -404,15 +394,11 @@ class TestSwaDivergenceReporterWithCompute(CustomTestCase):
             req_to_token_pool=req_to_token_pool,
         )
         stats.observe_after_invoke_plan(
-            group=make_buffer_group(
-                device=DEFAULT_DEVICE, kind=PoolKind.FULL, has_v=False, num_slots=1
-            ),
+            group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1),
             verify_plan=_make_verify_plan(11),
         )
         stats.observe_after_invoke_plan(
-            group=make_buffer_group(
-                device=DEFAULT_DEVICE, kind=PoolKind.SWA, has_v=False, num_slots=1
-            ),
+            group=make_band(device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1),
             verify_plan=_make_verify_plan(3),
         )
 

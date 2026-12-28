@@ -20,21 +20,38 @@ if TYPE_CHECKING:
 CANARY_SLOT_BYTES: Final[int] = LABEL_BYTES
 
 
-class CanaryLaunchTag(IntEnum):
-    """Unique tag per (head | tail | sweep) × (K | V) × (FULL | SWA) launch."""
+class CanaryPass(IntEnum):
+    """What a launch checks and writes; every pass verifies before it writes.
 
-    HEAD_K_FULL = 0
-    HEAD_V_FULL = 1
-    TAIL_K_FULL = 2
-    TAIL_V_FULL = 3
-    SWEEP_K_FULL = 4
-    SWEEP_V_FULL = 5
-    HEAD_K_SWA = 6
-    HEAD_V_SWA = 7
-    TAIL_K_SWA = 8
-    TAIL_V_SWA = 9
-    SWEEP_K_SWA = 10
-    SWEEP_V_SWA = 11
+    - ``HEAD``, before the forward: the prefix rows' identity, then the new
+      rows' identity, their fingerprint unset.
+    - ``TAIL``, after it: the prefix rows' identity and fingerprint, then each
+      new row's identity again before storing its fingerprint.
+    - ``SWEEP``: cached rows' identity and fingerprint; writes nothing.
+    """
+
+    HEAD = 0
+    TAIL = 1
+    SWEEP = 2
+
+
+class CanaryLaunchTag(IntEnum):
+    """One tag per (pass, band) launch, numbered ``band * len(CanaryPass) + pass``."""
+
+    HEAD_FULL = 0
+    TAIL_FULL = 1
+    SWEEP_FULL = 2
+    HEAD_SWA = 3
+    TAIL_SWA = 4
+    SWEEP_SWA = 5
+
+    @property
+    def canary_pass(self) -> CanaryPass:
+        return CanaryPass(self.value % len(CanaryPass))
+
+    @classmethod
+    def of(cls, *, canary_pass: CanaryPass, band: int) -> CanaryLaunchTag:
+        return cls(band * len(CanaryPass) + canary_pass)
 
 
 def _assert_contiguous(tensor: torch.Tensor, name: str) -> None:
@@ -287,6 +304,7 @@ def launch_canary_verify_kernel(
     context: VerifyOrWriteContext,
     plan: VerifyPlan,
     check_verify_expected_token: bool,
+    check_fingerprint: bool = True,
 ) -> None:
     """Verify one canary buffer against a VerifyPlan.
 
@@ -310,6 +328,8 @@ def launch_canary_verify_kernel(
         context: Shared verify/write launch context, including canary buffer, launch tag, violation sink,
             health counters, and real KV fingerprint sources.
         plan: Pre-allocated VerifyPlan; addresses baked into cuda-graph capture.
+        check_fingerprint: Compare each row's real_kv_hash with its bytes. Off for the head pass: the
+            rows a forward's head stamps carry no fingerprint until its tail seals them.
 
     Token-to-KV slot 0 is unconditionally skipped by the verify kernel: SGLang's TokenToKVPoolAllocator
     reserves it for padded-token dummy writes, and zero-initialized req_to_token entries therefore point to
@@ -368,6 +388,7 @@ def launch_canary_verify_kernel(
             context=context,
             plan=plan,
             check_verify_expected_token=check_verify_expected_token,
+            check_fingerprint=check_fingerprint,
         )
         return
 
@@ -387,7 +408,10 @@ def launch_canary_verify_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_verify_module(check_verify_expected_token)
+    module = _jit_canary_verify_module(
+        check_verify_expected_token,
+        check_fingerprint,
+    )
     module.canary_verify_step_cuda(
         label_rows,
         plan.verify_slot_indices,
@@ -412,8 +436,10 @@ def launch_canary_verify_kernel(
 
 
 @cache_once
-def _jit_canary_verify_module(check_verify_expected_token: bool) -> Module:
-    args = make_cpp_args(check_verify_expected_token)
+def _jit_canary_verify_module(
+    check_verify_expected_token: bool, check_fingerprint: bool
+) -> Module:
+    args = make_cpp_args(check_verify_expected_token, check_fingerprint)
     return load_jit(
         "kv_canary_verify",
         *args,
