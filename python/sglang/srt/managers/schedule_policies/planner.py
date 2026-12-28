@@ -307,8 +307,8 @@ class SchedulePlanner:
         return waiting_queue
 
     def _sort_lpm_with_priority(
-        self, waiting_queue: list[Req], bootstrap_queue: Iterable[Req]
-    ) -> list[Req]:
+        self, waiting_queue: List[Req], bootstrap_queue: Iterable[Req]
+    ) -> List[Req]:
         """Longest cached prefix first, within a priority if priorities are on.
 
         Only the first WAITING_QUEUE_PREFIX_MATCH_MAX requests in (priority, arrival)

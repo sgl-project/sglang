@@ -154,6 +154,7 @@ def load_jit(
         cuda_files = converted  # absolute paths pass through resolve_sources below
         extra_cuda_cflags = _filter_hgcc_flags(extra_cuda_cflags) + sailify_flags
 
+    # Build lists first so concurrent gc.get_objects() cannot crash tuple resize.
     module_args = tuple([str(arg) for arg in args])
     compile_arch = resolve_compile_arch(cuda_arch_policy, module_args[0])
     spec = BuildSpec(

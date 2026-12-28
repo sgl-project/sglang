@@ -1113,6 +1113,9 @@ def _copy_tensor_allowing_storage_alias(
     dst[: src.shape[0]].copy_(src)
 
 
+_QPadPool = Dict[Tuple[int, int, torch.dtype, torch.device], List[torch.Tensor]]
+
+
 @dataclass
 class DSV4Metadata:
     core_attn_metadata: DSV4AttnMetadata
@@ -1143,7 +1146,7 @@ class DSV4Metadata:
     q_pad_buffer: Optional[torch.Tensor] = None
     # Set once a CUDA graph captures q_pad_buffer; it may not grow after that.
     q_pad_captured: bool = False
-    q_pad_pool: dict[tuple[int, int, torch.dtype, torch.device], list[torch.Tensor]] | None = None
+    q_pad_pool: Optional[_QPadPool] = None
 
     # What the candidate-source layer published for the index-source layers after
     # it, in the implementation's own type; never copied from the host.
@@ -1413,7 +1416,7 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_capacity: Optional[int] = None
         self._bcg_tail_buffers: Optional[tuple] = None
         self._bcg_tail_metadata: Dict[int, DSV4Metadata] = {}
-        self._bcg_q_pad_pool: dict[tuple[int, int, torch.dtype, torch.device], list[torch.Tensor]] = {}
+        self._bcg_q_pad_pool: _QPadPool = {}
         self._bcg_tail_num_token_non_padded: Optional[torch.Tensor] = None
         # Prefill CUDA graph source projection buffers per ratio, newest first.
         self._source_proj_bufs: Dict[int, list] = {}

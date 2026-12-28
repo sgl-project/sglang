@@ -1320,18 +1320,19 @@ class MqaAttentionBase(nn.Module):
             assert not getattr(meta, "q_pad_captured", False), (
                 "the padded query buffer grew after a CUDA graph captured it"
             )
-            pool = meta.q_pad_pool if meta is not None else None
+            pool = getattr(meta, "q_pad_pool", None)
             if pool is None:
                 buf = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
             else:
-                held = pool.setdefault(
+                # Keep prior buffers alive so captured CUDA graphs stay valid.
+                buffers = pool.setdefault(
                     (kernel_num_heads, self.head_dim, x.dtype, x.device), []
                 )
-                if not held or held[-1].shape[0] < x.shape[0]:
-                    held.append(
+                if not buffers or buffers[-1].shape[0] < x.shape[0]:
+                    buffers.append(
                         x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
                     )
-                buf = held[-1][: x.shape[0]]
+                buf = buffers[-1][: x.shape[0]]
             if meta is not None:
                 try:
                     meta.q_pad_buffer = buf
