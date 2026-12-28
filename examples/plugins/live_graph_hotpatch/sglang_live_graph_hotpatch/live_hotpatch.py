@@ -22,14 +22,6 @@ DEFAULT_TARGETS = (
     "sglang.kernels.ops.attention.decode_attention:_fwd_kernel_stage2"
 )
 
-RPC_METHODS = {
-    "plugin_hotpatch_discover": "rpc_discover",
-    "plugin_hotpatch_inspect": "rpc_inspect",
-    "plugin_hotpatch_apply": "rpc_apply",
-    "plugin_hotpatch_bench": "rpc_bench",
-    "plugin_hotpatch_rollback": "rpc_rollback",
-}
-
 
 class _CUDAKernelNodeParams(ctypes.Structure):
     _fields_ = [
@@ -402,19 +394,6 @@ def _ck_to_info(ck) -> Optional[Dict[str, Any]]:
     }
 
 
-def _walk_triton_cache(obj, out: list, depth: int = 0) -> None:
-    if depth > 4 or obj is None:
-        return
-    if isinstance(obj, dict):
-        for v in obj.values():
-            _walk_triton_cache(v, out, depth + 1)
-    else:
-        from triton.compiler.compiler import CompiledKernel
-
-        if isinstance(obj, CompiledKernel):
-            out.append(obj)
-
-
 def _add_graph_dict(
     gdict: Optional[Dict[Any, Any]],
     prefix: str,
@@ -519,7 +498,6 @@ def _index_all_targets(scheduler) -> Dict[str, Any]:
 
     for mod_name, sym_name in ordered_targets:
         tkey = f"{mod_name}:{sym_name}"
-        orig_jit = _STATE["discovered_jits"].get(tkey)
 
         ck_objs: List[Any] = []
         rec_by_func: Dict[int, Tuple[Any, Any, Any]] = {}
@@ -532,9 +510,6 @@ def _index_all_targets(scheduler) -> Dict[str, Any]:
                 if info is not None:
                     rec_by_func[info["func_ptr"]] = (g0, a0, kw0)
                 ck_objs.append(ck_obj)
-
-        if orig_jit is not None:
-            _walk_triton_cache(orig_jit.cache, ck_objs)
 
         base_ck_by_func: Dict[int, Dict[str, Any]] = {}
         for ck_obj in ck_objs:
@@ -744,6 +719,9 @@ def rpc_apply(
 
     t_c0 = time.perf_counter()
     cand_jit = load_candidate_symbol(candidate_file, candidate_fn)
+    from triton.runtime.autotuner import Autotuner
+
+    warmup_jit = cand_jit.fn if isinstance(cand_jit, Autotuner) else cand_jit
     dev_props = torch.cuda.get_device_properties(torch.cuda.current_device())
     max_shared = int(dev_props.shared_memory_per_block_optin)
 
@@ -762,7 +740,7 @@ def rpc_apply(
         kw["num_stages"] = (
             int(num_stages) if num_stages is not None else bck["num_stages"]
         )
-        ck = cand_jit.warmup(*args, grid=grid, **kw)
+        ck = warmup_jit.warmup(*args, grid=grid, **kw)
         cinfo = _ck_to_info(ck)
         if cinfo is None:
             raise RuntimeError(
@@ -914,29 +892,48 @@ def rpc_bench(
     )
 
 
+RPC_METHODS = {
+    "plugin_hotpatch_discover": rpc_discover,
+    "plugin_hotpatch_inspect": rpc_inspect,
+    "plugin_hotpatch_apply": rpc_apply,
+    "plugin_hotpatch_bench": rpc_bench,
+    "plugin_hotpatch_rollback": rpc_rollback,
+}
+
+
 def _rpc_hook(original, scheduler, recv_req):
-    handler_name = RPC_METHODS.get(recv_req.method)
-    if handler_name is None:
+    handler = RPC_METHODS.get(recv_req.method)
+    if handler is None:
         return original(scheduler, recv_req)
+    from sglang.srt.managers import scheduler as scheduler_module
     from sglang.srt.managers.io_struct import RpcReqOutput
 
     params = dict(recv_req.parameters or {})
     reply_file = params.pop("reply_file", None)
     tp_rank = int(scheduler.tp_rank)
     tp_size = int(scheduler.tp_size)
+    error = None
     try:
-        out_text = globals()[handler_name](scheduler, **params)
+        out_text = handler(scheduler, **params)
         if reply_file is not None:
             rf = Path(reply_file)
             rank_rf = Path(f"{reply_file}.rank{tp_rank}")
             rank_rf.write_text(out_text, encoding="utf-8")
             if tp_rank == 0 or tp_size == 1:
                 rf.write_text(out_text, encoding="utf-8")
-        return RpcReqOutput(success=True, message=f"ok:rank={tp_rank}/{tp_size}")
+        parsed = json.loads(out_text)
+        if isinstance(parsed, dict) and parsed.get("ok") is False:
+            error = (
+                f"rank={tp_rank}: {parsed.get('error', 'handler returned ok=false')}"
+            )
     except Exception as exc:
-        return RpcReqOutput(
-            success=False, message=f"rank={tp_rank}: {type(exc).__name__}: {exc}"
-        )
+        error = f"rank={tp_rank}: {type(exc).__name__}: {exc}"
+
+    errors = scheduler_module.control_request_all_gather_object(error)
+    errors = [e for e in dict.fromkeys(errors) if e is not None]
+    if errors:
+        return RpcReqOutput(success=False, message="; ".join(errors))
+    return RpcReqOutput(success=True, message=f"ok:rank={tp_rank}/{tp_size}")
 
 
 def install_hooks() -> None:

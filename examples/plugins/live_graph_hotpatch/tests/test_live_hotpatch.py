@@ -184,7 +184,7 @@ class LiveHotpatchCpuTest(unittest.TestCase):
 
     def test_07_autodiscover_metadata_and_rpc_registration(self) -> None:
         self.assertIn("plugin_hotpatch_discover", lh.RPC_METHODS)
-        self.assertEqual(lh.RPC_METHODS["plugin_hotpatch_discover"], "rpc_discover")
+        self.assertIs(lh.RPC_METHODS["plugin_hotpatch_discover"], lh.rpc_discover)
 
         class _FakeJit:
             src = "def fake_triton_kern(X, Y, N, BLOCK_SIZE: tl.constexpr):\n    pass\n"
@@ -196,6 +196,61 @@ class LiveHotpatchCpuTest(unittest.TestCase):
         self.assertEqual(meta["symbol"], "fake_triton_kern")
         self.assertEqual(meta["params"], ["X", "Y", "N", "BLOCK_SIZE"])
         self.assertEqual(meta["num_params"], 4)
+
+    def test_07b_rpc_hook_gathers_multi_rank_errors_and_ok_false(self) -> None:
+        import json
+        from unittest.mock import patch
+
+        from sglang.srt.managers import scheduler as scheduler_module
+
+        sched = SimpleNamespace(tp_rank=0, tp_size=2)
+        recv_req = SimpleNamespace(
+            method="plugin_hotpatch_apply",
+            parameters={},
+        )
+
+        # Rank 0 succeeds, rank 1 fails -> collective returns success=False.
+        with (
+            patch.dict(
+                lh.RPC_METHODS,
+                {"plugin_hotpatch_apply": lambda _s, **_kw: json.dumps({"ok": True})},
+            ),
+            patch.object(
+                scheduler_module,
+                "control_request_all_gather_object",
+                return_value=[None, "rank=1: FileNotFoundError: missing.py"],
+            ),
+        ):
+            out = lh._rpc_hook(lambda _s, _r: None, sched, recv_req)
+            self.assertFalse(out.success)
+            self.assertIn("rank=1", out.message)
+
+        # Handler returning {"ok": false} is treated as a rank error too.
+        seen_errors = []
+
+        def _capture_gather(err):
+            seen_errors.append(err)
+            return [err, None]
+
+        with (
+            patch.dict(
+                lh.RPC_METHODS,
+                {
+                    "plugin_hotpatch_apply": lambda _s, **_kw: json.dumps(
+                        {"ok": False, "error": "abi mismatch"}
+                    )
+                },
+            ),
+            patch.object(
+                scheduler_module,
+                "control_request_all_gather_object",
+                side_effect=_capture_gather,
+            ),
+        ):
+            out = lh._rpc_hook(lambda _s, _r: None, sched, recv_req)
+            self.assertFalse(out.success)
+            self.assertEqual(seen_errors, ["rank=0: abi mismatch"])
+            self.assertIn("abi mismatch", out.message)
 
     def test_08_collect_scheduler_graphs_for_dflash_and_eagle_v2(self) -> None:
         g_t1, g_t2 = _FakeGraph("t1"), _FakeGraph("t2")

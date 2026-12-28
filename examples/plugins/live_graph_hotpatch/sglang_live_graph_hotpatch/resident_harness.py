@@ -43,10 +43,12 @@ def make_engine_rpc_fn(
         reply_file = rdir / f"rpc_{method}_{secrets.token_hex(6)}.json"
         call_params = dict(params)
         call_params["reply_file"] = str(reply_file)
-        engine.collective_rpc(method, **call_params)
-        if not reply_file.is_file():
-            raise RuntimeError(f"RPC {method} did not produce reply file {reply_file}")
         try:
+            engine.collective_rpc(method, **call_params)
+            if not reply_file.is_file():
+                raise RuntimeError(
+                    f"RPC {method} did not produce reply file {reply_file}"
+                )
             return json.loads(reply_file.read_text(encoding="utf-8"))
         finally:
             reply_file.unlink(missing_ok=True)
@@ -262,14 +264,34 @@ class ResidentHotpatchDaemon:
                 }
             )
 
-        apply_res = self.rpc_fn(
-            "plugin_hotpatch_apply",
-            {
-                "target": target,
-                "candidate_file": str(candidate_file),
-                "candidate_fn": candidate_fn,
-            },
-        )
+        try:
+            apply_res = self.rpc_fn(
+                "plugin_hotpatch_apply",
+                {
+                    "target": target,
+                    "candidate_file": str(candidate_file),
+                    "candidate_fn": candidate_fn,
+                },
+            )
+        except Exception as exc:
+            try:
+                self.rpc_fn("plugin_hotpatch_rollback", {"target": target})
+            except Exception:
+                pass
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            return self.ledger.append(
+                {
+                    "trial_id": tid,
+                    "target": target,
+                    "candidate_file": str(candidate_file),
+                    "candidate_fn": candidate_fn,
+                    "verdict": "REJECT_ABI_OR_APPLY",
+                    "reasons": [f"{type(exc).__name__}: {exc}"],
+                    "elapsed_ms": elapsed_ms,
+                    "restarts": 0,
+                    "recaptures": 0,
+                }
+            )
         if not apply_res.get("ok"):
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return self.ledger.append(
@@ -321,7 +343,37 @@ class ResidentHotpatchDaemon:
         }
         if buckets is not None:
             bench_params["buckets"] = [str(b) for b in buckets]
-        bench_res = self.rpc_fn("plugin_hotpatch_bench", bench_params)
+        try:
+            bench_res = self.rpc_fn("plugin_hotpatch_bench", bench_params)
+            if not bench_res.get("ok", True):
+                raise RuntimeError(bench_res.get("error", "bench failed"))
+        except Exception as exc:
+            rb_ok = False
+            rb_ms = None
+            try:
+                rb = self.rpc_fn("plugin_hotpatch_rollback", {"target": target})
+                rb_ok = bool(rb.get("ok"))
+                rb_ms = rb.get("total_rollback_ms")
+            except Exception:
+                pass
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            return self.ledger.append(
+                {
+                    "trial_id": tid,
+                    "target": target,
+                    "candidate_file": str(candidate_file),
+                    "candidate_fn": candidate_fn,
+                    "verdict": "ROLLBACK_BENCH_ERROR",
+                    "reasons": [f"{type(exc).__name__}: {exc}"],
+                    "rollback_ok": rb_ok,
+                    "total_rollback_ms": rb_ms,
+                    "swap_ms": apply_res.get("swap_ms"),
+                    "patched_nodes": apply_res.get("patched_nodes"),
+                    "elapsed_ms": elapsed_ms,
+                    "restarts": 0,
+                    "recaptures": 0,
+                }
+            )
         per_bucket = bench_res.get("buckets") or {}
         deltas = [
             float(v["delta_us"])
@@ -362,29 +414,47 @@ class ResidentHotpatchDaemon:
 
     def handle_one_request_file(self, req_path: Path) -> Tuple[bool, Dict[str, Any]]:
         """Process one atomic request file in ``queue/`` and write ``resp_*.json``."""
-        req = json.loads(req_path.read_text(encoding="utf-8"))
-        req_id = req["req_id"]
-        op = req["op"]
-        args = req.get("args") or {}
+        req_id: Optional[str] = None
         should_stop = False
+        try:
+            req = json.loads(req_path.read_text(encoding="utf-8"))
+            req_id = req["req_id"]
+            op = req["op"]
+            args = req.get("args") or {}
 
-        if op == "discover":
-            resp = {"ok": True, "result": self.rpc_fn("plugin_hotpatch_discover", {})}
-        elif op == "inspect":
-            resp = {"ok": True, "result": self.rpc_fn("plugin_hotpatch_inspect", args)}
-        elif op == "eval_candidate":
-            resp = {"ok": True, "result": self.evaluate_candidate(**args)}
-        elif op == "rollback":
-            resp = {"ok": True, "result": self.rpc_fn("plugin_hotpatch_rollback", args)}
-        elif op == "shutdown":
-            resp = {"ok": True, "result": {"shutdown": True}}
-            should_stop = True
-        else:
-            resp = {"ok": False, "error": f"unknown op: {op}"}
-
-        resp_path = self.queue_dir / f"resp_{req_id}.json"
-        _atomic_write_json(resp_path, resp)
-        req_path.unlink(missing_ok=True)
+            if op == "discover":
+                resp = {
+                    "ok": True,
+                    "result": self.rpc_fn("plugin_hotpatch_discover", {}),
+                }
+            elif op == "inspect":
+                resp = {
+                    "ok": True,
+                    "result": self.rpc_fn("plugin_hotpatch_inspect", args),
+                }
+            elif op == "eval_candidate":
+                resp = {"ok": True, "result": self.evaluate_candidate(**args)}
+            elif op == "rollback":
+                resp = {
+                    "ok": True,
+                    "result": self.rpc_fn("plugin_hotpatch_rollback", args),
+                }
+            elif op == "shutdown":
+                resp = {"ok": True, "result": {"shutdown": True}}
+                should_stop = True
+            else:
+                resp = {"ok": False, "error": f"unknown op: {op}"}
+        except Exception as exc:
+            resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            if req_id is None:
+                stem = req_path.stem
+                if stem.startswith("req_"):
+                    req_id = stem[len("req_") :]
+            if req_id is not None:
+                resp_path = self.queue_dir / f"resp_{req_id}.json"
+                _atomic_write_json(resp_path, resp)
+            req_path.unlink(missing_ok=True)
         return should_stop, resp
 
     def serve_forever(

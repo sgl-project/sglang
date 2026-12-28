@@ -136,14 +136,15 @@ class TestLiveGraphHotpatchPlugin(CustomTestCase):
                 )
             )
 
-            class _BaseJit:
-                src = "def my_cand(a, b, c):\n    pass\n"
-                cache = {}
+            import triton
 
-                def fn(self, a, b, c):
-                    pass
+            from sglang.srt.managers import scheduler as scheduler_module
 
-            lh._STATE["discovered_jits"][TARGET] = _BaseJit()
+            @triton.jit
+            def _real_base_jit(a, b, c):
+                pass
+
+            lh._STATE["discovered_jits"][TARGET] = _real_base_jit
             lh._STATE["recorded_calls"][TARGET] = [
                 (_FakeCompiledKernel(base_fp), (4,), (), {})
             ]
@@ -169,6 +170,11 @@ class TestLiveGraphHotpatchPlugin(CustomTestCase):
                 return SimpleNamespace(record=lambda: None, elapsed_time=lambda _o: val)
 
             with (
+                patch.object(
+                    scheduler_module,
+                    "control_request_all_gather_object",
+                    side_effect=lambda err: [err],
+                ),
                 patch.object(lh, "_get_libcuda", return_value=(_FakeLibCuda(), "fake")),
                 patch.object(
                     lh, "_extract_kernel_nodes", return_value=[(0x5001, orig_params)]

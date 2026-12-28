@@ -11,9 +11,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import triton
+
 from sglang.srt.model_executor.runner_backend import FullCudaGraphBackend
 from sglang_live_graph_hotpatch import live_hotpatch as lh
 from sglang_live_graph_hotpatch import resident_harness as rh
+
+
+@triton.jit
+def _real_base_jit(a, b, c):
+    pass
+
 
 TARGET = "fake.mod:my_cand"
 
@@ -68,6 +76,7 @@ class TestResidentHarness(unittest.TestCase):
             "corrupt_kernel": _FakeCompiledKernel(0x2002),
             "slow_cand": _FakeCompiledKernel(0x2003),
             "fast_winner": _FakeCompiledKernel(0x2004),
+            "autotuned_winner": _FakeCompiledKernel(0x2004),
         }
 
         class _FakeGraph:
@@ -111,17 +120,16 @@ class TestResidentHarness(unittest.TestCase):
             is_fully_idle=lambda: True,
         )
 
-        class _BaseJit:
-            src = "def my_cand(a, b, c):\n    pass\n"
-            cache = {}
-
-            def fn(self, a, b, c):
-                pass
-
         base_ck = _FakeCompiledKernel(base_fp)
 
         def _fake_load_symbol(cand_file: str, cand_fn: str):
             ck = cand_specs[cand_fn]
+            if cand_fn == "autotuned_winner":
+                from triton.runtime.autotuner import Autotuner
+
+                auto = object.__new__(Autotuner)
+                auto.fn = SimpleNamespace(warmup=lambda *args, grid, **kw: ck)
+                return auto
             return SimpleNamespace(warmup=lambda *args, grid, **kw: ck)
 
         def _fake_event(enable_timing=True):
@@ -131,7 +139,7 @@ class TestResidentHarness(unittest.TestCase):
             return SimpleNamespace(record=lambda: None, elapsed_time=lambda _o: val)
 
         def _rpc_dispatch(method: str, params: dict) -> dict:
-            handler = getattr(lh, lh.RPC_METHODS[method])
+            handler = lh.RPC_METHODS[method]
             return json.loads(handler(scheduler, **params))
 
         def _parity():
@@ -140,7 +148,7 @@ class TestResidentHarness(unittest.TestCase):
             return True, "83734a94793b3121"
 
         fresh_state = lh._new_state()
-        fresh_state["discovered_jits"][TARGET] = _BaseJit()
+        fresh_state["discovered_jits"][TARGET] = _real_base_jit
         fresh_state["recorded_calls"][TARGET] = [(base_ck, (8,), (), {})]
 
         dev_props = SimpleNamespace(shared_memory_per_block_optin=232448)
@@ -187,10 +195,15 @@ class TestResidentHarness(unittest.TestCase):
             f_fast.write_text(
                 CAND_TEMPLATE.format(fn_name="fast_winner"), encoding="utf-8"
             )
+            f_auto = Path(td) / "auto.py"
+            f_auto.write_text(
+                "import triton\n\n@triton.autotune(configs=[], key=[])\n@triton.jit\ndef autotuned_winner(a, b, c):\n    pass\n",
+                encoding="utf-8",
+            )
 
             t = threading.Thread(
                 target=daemon.serve_forever,
-                kwargs={"poll_s": 0.005, "max_requests": 6},
+                kwargs={"poll_s": 0.005, "max_requests": 7},
                 daemon=True,
             )
             t.start()
@@ -213,6 +226,11 @@ class TestResidentHarness(unittest.TestCase):
             r5 = client.eval_candidate(
                 target=TARGET, candidate_file=str(f_fast), candidate_fn="fast_winner"
             )
+            r5b = client.eval_candidate(
+                target=TARGET,
+                candidate_file=str(f_auto),
+                candidate_fn="autotuned_winner",
+            )
             r6 = client.request("shutdown")
             t.join(timeout=5.0)
 
@@ -223,13 +241,14 @@ class TestResidentHarness(unittest.TestCase):
             self.assertEqual(r4["result"]["verdict"], "ROLLBACK_NO_GAIN")
             self.assertEqual(r5["result"]["verdict"], "KEPT_WINNER")
             self.assertLess(r5["result"]["mean_delta_us"], 0.0)
+            self.assertEqual(r5b["result"]["verdict"], "KEPT_WINNER")
             self.assertEqual(active_fp["current"], 0x2004)
             self.assertTrue(r6["result"]["shutdown"])
 
             ledger_path = sdir / "ledger.jsonl"
             summary = rh.verify_ledger(ledger_path, device_family="H100")
             self.assertTrue(summary["ok"])
-            self.assertEqual(summary["total_trials"], 5)
+            self.assertEqual(summary["total_trials"], 6)
             self.assertEqual(summary["best_kept_winner"]["candidate_fn"], "fast_winner")
 
             # Tamper detection check
@@ -241,6 +260,78 @@ class TestResidentHarness(unittest.TestCase):
             bad_summary = rh.verify_ledger(ledger_path, device_family="H100")
             self.assertFalse(bad_summary["ok"])
             self.assertIn("tamper", bad_summary["error"])
+
+    def test_daemon_survives_rpc_exceptions_and_autotuned_warmup(self) -> None:
+        base_fp = 0x1000
+        active_fp = {"current": base_fp}
+        rolled_back = []
+
+        with tempfile.TemporaryDirectory() as td:
+            f_ok = Path(td) / "cand.py"
+            f_ok.write_text(CAND_TEMPLATE.format(fn_name="my_cand"), encoding="utf-8")
+            sdir = Path(td) / "sess"
+            fail_mode = {"stage": "apply"}
+
+            def _rpc(method: str, params: dict) -> dict:
+                if method == "plugin_hotpatch_discover":
+                    return {
+                        "ok": True,
+                        "discovered_targets": {TARGET: {"params": ["a", "b", "c"]}},
+                    }
+                if method == "plugin_hotpatch_inspect":
+                    return {"ok": True, "targets": {}}
+                if method == "plugin_hotpatch_apply":
+                    if fail_mode["stage"] == "apply":
+                        raise RuntimeError("triton compile failed")
+                    active_fp["current"] = 0x2009
+                    return {"ok": True, "swap_ms": 0.1, "patched_nodes": 2}
+                if method == "plugin_hotpatch_bench":
+                    if fail_mode["stage"] == "bench":
+                        raise RuntimeError("scheduler busy")
+                    return {"ok": True, "buckets": {}}
+                if method == "plugin_hotpatch_rollback":
+                    rolled_back.append(params.get("target"))
+                    active_fp["current"] = base_fp
+                    return {"ok": True, "total_rollback_ms": 0.1}
+                raise RuntimeError(f"unexpected {method}")
+
+            daemon = rh.ResidentHotpatchDaemon(
+                sdir,
+                rpc_fn=_rpc,
+                eval_parity_fn=lambda: (True, "sig0"),
+                device_family="H100",
+            )
+            daemon.initialize()
+
+            # 1) Failing rpc_apply records REJECT_ABI_OR_APPLY without crashing daemon.
+            r_apply = daemon.evaluate_candidate(
+                target=TARGET, candidate_file=str(f_ok), candidate_fn="my_cand"
+            )
+            self.assertEqual(r_apply["verdict"], "REJECT_ABI_OR_APPLY")
+            self.assertIn("triton compile failed", r_apply["reasons"][0])
+
+            # 2) Failing rpc_bench rolls back candidate and records ROLLBACK_BENCH_ERROR.
+            fail_mode["stage"] = "bench"
+            r_bench = daemon.evaluate_candidate(
+                target=TARGET, candidate_file=str(f_ok), candidate_fn="my_cand"
+            )
+            self.assertEqual(r_bench["verdict"], "ROLLBACK_BENCH_ERROR")
+            self.assertTrue(r_bench["rollback_ok"])
+            self.assertEqual(active_fp["current"], base_fp)
+
+            # 3) Any unhandled error in handle_one_request_file writes resp and unlinks req.
+            req_path = daemon.queue_dir / "req_bad1.json"
+            req_path.write_text(
+                json.dumps(
+                    {"req_id": "bad1", "op": "eval_candidate", "args": {"bad": 1}}
+                ),
+                encoding="utf-8",
+            )
+            stop, resp = daemon.handle_one_request_file(req_path)
+            self.assertFalse(stop)
+            self.assertFalse(resp["ok"])
+            self.assertFalse(req_path.exists())
+            self.assertTrue((daemon.queue_dir / "resp_bad1.json").is_file())
 
 
 if __name__ == "__main__":
