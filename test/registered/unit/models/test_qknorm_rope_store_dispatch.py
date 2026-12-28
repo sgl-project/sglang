@@ -325,7 +325,8 @@ def test_torch_compile_fallback_keeps_backend_kv_write():
     """Under torch.compile, fallback RoPE forward_native must not receive fused_set_kv_buffer_arg."""
     T, nq, nk, D = 4, 4, 2, 64
     recorded_save_kv = []
-    rope = RotaryEmbedding(D, D, 128, 1000000, True, torch.bfloat16)
+    with patch.object(rope_base_mod, "_is_cuda", True):
+        rope = RotaryEmbedding(D, D, 128, 1000000, True, torch.bfloat16)
     qn = RMSNorm(D, eps=1e-6).to(torch.bfloat16)
     kn = RMSNorm(D, eps=1e-6).to(torch.bfloat16)
     rope.enter_torch_compile(num_tokens=T)
@@ -372,7 +373,10 @@ def test_runtime_guards_and_kernel_registry():
         assert spec.load() is getattr(qrs, fn_name)
 
     cg_cfg = CudaGraphConfig()
-    with get_context().override_server_args(cuda_graph_config=cg_cfg):
+    with (
+        get_context().override_server_args(cuda_graph_config=cg_cfg),
+        patch.object(rope_base_mod, "_is_cuda", True),
+    ):
         rope = RotaryEmbedding(128, 128, 1024, 1000000, True, torch.float32)
         qn = RMSNorm(128, eps=1e-6)
         kn = RMSNorm(128, eps=1e-6)
