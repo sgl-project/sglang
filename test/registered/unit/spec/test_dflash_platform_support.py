@@ -2,6 +2,7 @@ import sys
 from unittest.mock import patch
 
 import pytest
+
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
