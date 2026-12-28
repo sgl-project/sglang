@@ -193,14 +193,12 @@ def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
         return "the memory saver owns the KV allocation"
     if inputs.prefill_only_disable_kv_cache:
         return "the KV cache is disabled for prefill-only serving"
+    if inputs.kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+        return "FP4 KV pools allocate eagerly"
     if (
         inputs.mla_enabled
         and not inputs.enable_unified_memory
-        and (
-            inputs.enable_hisparse
-            or inputs.enable_dsa_cache_layer_split
-            or inputs.kv_cache_dtype in ("nvfp4", "fp4_mx_block16")
-        )
+        and (inputs.enable_hisparse or inputs.enable_dsa_cache_layer_split)
     ):
         return "this MLA cache layout allocates eagerly"
     if (

@@ -490,13 +490,23 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
     def load_scales_from_model(self, model_runner) -> None:
         from sglang.srt.model_loader.utils import resolve_language_model
 
-        model = getattr(model_runner, "model", model_runner)
-        language_model = (
-            model if hasattr(model, "layers") else resolve_language_model(model)
-        )
+        # A VLM can nest a causal LM under .language_model. Check each
+        # wrapper for a decoder accessor before descending into its .model.
+        language_model = model_runner
+        seen = set()
+        while not hasattr(language_model, "layers"):
+            if hasattr(language_model, "get_layers"):
+                decoder_layers = language_model.get_layers()
+                break
+            if id(language_model) in seen:
+                raise ValueError("Cycle while resolving NVFP4 decoder layers.")
+            seen.add(id(language_model))
+            language_model = resolve_language_model(language_model)
+        else:
+            decoder_layers = language_model.layers
 
         attention_layers = []
-        for layer in language_model.layers:
+        for layer in decoder_layers:
             if hasattr(layer, "self_attn"):
                 if hasattr(layer.self_attn, "attn"):
                     attention_layers.append(layer.self_attn.attn)
@@ -542,22 +552,21 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
                 if hasattr(layer, "v_scale") and layer.v_scale is not None
                 else 1.0
             )
-            # SM100 uses TRT-LLM GenMHA kernels that expect KV scales as
-            # amax / 448, but the calibrated checkpoint stores amax / (6 * 448).
-            # We multiply by E2M1_MAX (6.0) to bridge the gap.  SM120 uses a
-            # different kernel path where scales already include this factor.
-            # The FP4 data type itself is identical on both architectures.
-            # Reference: TRT-LLM FP8QDQLinearMethod.process_weights_after_loading_fused_qkv_linear
-            # https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/modules/linear.py
-            # BaseKVCacheMethod uses exactly 1.0 when the checkpoint did not
-            # provide calibrated KV scales. Keep that neutral fallback: turning
-            # it into 6.0 needlessly pushes the online block scales toward the
-            # low-precision end of E4M3. Real calibrated scales are tiny
-            # positive values and need the E2M1_MAX conversion below.
-            if get_platform().is_sm100 and k_scale != 1.0:
-                k_scale *= E2M1_MAX
-            if get_platform().is_sm100 and v_scale != 1.0:
-                v_scale *= E2M1_MAX
+            # SM100 GenMHA and FP8 windows both need amax / 448. ModelOpt
+            # can calibrate KV for FP8 independently of the weight format.
+            # Only NVFP4 scales (also assumed for untagged checkpoints)
+            # include the extra E2M1 divisor. Preserve the 1.0 fallback.
+            quant_method = getattr(layer, "quant_method", None)
+            quant_config = getattr(quant_method, "quant_config", None)
+            if quant_config is None:
+                quant_config = getattr(model_runner, "quant_config", None)
+            algo = getattr(quant_config, "kv_cache_quant_algo", None)
+            fp8_calibrated = isinstance(algo, str) and algo.upper() == "FP8"
+            if get_platform().is_sm100 and not fp8_calibrated:
+                if k_scale != 1.0:
+                    k_scale *= E2M1_MAX
+                if v_scale != 1.0:
+                    v_scale *= E2M1_MAX
             k_scales_cpu[layer_id] = k_scale
             v_scales_cpu[layer_id] = v_scale
             self.k_scales_float[layer_id] = k_scale

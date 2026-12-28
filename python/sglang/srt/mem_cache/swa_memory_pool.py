@@ -81,7 +81,7 @@ class SWAKVPool(BaseSWAKVPool):
         self.size = size
         self.size_swa = size_swa
         # ``dtype`` is the full-attention sub-pool's; ``swa_dtype`` overrides it
-        # for the sliding-window sub-pool (--kv-cache-dtype-skip-layers).
+        # for the sliding-window sub-pool.
         self.dtype = dtype
         self.swa_dtype = swa_dtype if swa_dtype is not None else dtype
         self.head_num = head_num
@@ -131,6 +131,10 @@ class SWAKVPool(BaseSWAKVPool):
                 "allocation_label": "SWA",
                 **kwargs,
             }
+            if swa_dtype is not None:
+                # A separate SWA dtype stores plain rows without the full
+                # pool's quantization recipe.
+                swa_kv_pool_kwargs.pop("quant_method", None)
 
         self.full_kv_pool = full_kv_pool_class(
             size=size,
@@ -140,7 +144,7 @@ class SWAKVPool(BaseSWAKVPool):
         )
         self.swa_kv_pool = swa_kv_pool_class(
             size=size_swa,
-            dtype=swa_dtype if swa_dtype is not None else dtype,
+            dtype=self.swa_dtype,
             layer_num=self.swa_layer_nums,
             **swa_kv_pool_kwargs,
         )
@@ -319,8 +323,8 @@ class SWAKVPool(BaseSWAKVPool):
         loc_info,
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
-        k_scale: float = 1.0,
-        v_scale: float = 1.0,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
     ):
         # loc_info bundles the full loc and the pre-translated window locs.
         loc, window_locs, _ = unwrap_write_loc(loc_info)

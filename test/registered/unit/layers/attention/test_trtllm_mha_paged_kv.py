@@ -92,7 +92,9 @@ def _draft_pool(*, hnd=False):
     )
 
 
-def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
+def _construct_backend(
+    runner, *, configured=0, xqa=False, native_fp4=False, window_pool=None
+):
     """Build a TRTLLMHAAttnBackend on CPU; returns it and the mocked
     ``_init_full_attn_kv_splits``."""
     access = (
@@ -148,7 +150,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         )
         stack.enter_context(
             patch.object(
-                trtllm_mha_backend, "resolve_window_kv_pool", return_value=None
+                trtllm_mha_backend, "resolve_window_kv_pool", return_value=window_pool
             )
         )
         stack.enter_context(
@@ -205,10 +207,101 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         initialize = stack.enter_context(
             patch.object(TRTLLMHAAttnBackend, "_init_full_attn_kv_splits")
         )
-        return TRTLLMHAAttnBackend(runner), initialize
+        return (
+            TRTLLMHAAttnBackend(runner, skip_prefill=window_pool is not None),
+            initialize,
+        )
 
 
 class TestTRTLLMHAPagedKV(CustomTestCase):
+    def test_window_dtype_controls_fused_writes_and_bmm_scales(self):
+        """FP8 windows use amax / 448 for both writes and reads, regardless
+        of whether the checkpoint calibrated KV for NVFP4 or FP8."""
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            NVFP4KVCacheMethod,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+        from sglang.srt.layers.radix_attention import RadixAttention
+        from sglang.srt.runtime_context import override_platform
+
+        fp4, fp8 = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
+        for full, window, draft, calibration in (
+            (fp4, fp8, False, "NVFP4"),
+            (fp4, fp8, False, "FP8"),
+            (fp4, fp8, True, "NVFP4"),
+            (fp8, torch.bfloat16, False, "FP8"),
+        ):
+            with self.subTest(
+                full=full, window=window, draft=draft, calibration=calibration
+            ):
+                runner = _fake_runner(req_to_token_row_width=64, kv_cache_dtype=full)
+                runner.is_draft_worker = draft
+                pool = SWAKVPool(
+                    size=64,
+                    size_swa=32,
+                    page_size=16,
+                    dtype=full,
+                    swa_dtype=window,
+                    head_num=2,
+                    head_dim=64,
+                    swa_attention_layer_ids=[0],
+                    full_attention_layer_ids=[1],
+                    device="cpu",
+                )
+                pool.register_mapping(torch.arange(64))
+                runner.token_to_kv_pool = pool
+                backend, _ = _construct_backend(
+                    runner, native_fp4=full == fp4, window_pool=pool
+                )
+                layer = RadixAttention(
+                    layer_id=0,
+                    scaling=0.5,
+                    num_heads=4,
+                    num_kv_heads=2,
+                    head_dim=64,
+                    quant_config=ModelOptFp4Config(
+                        is_checkpoint_nvfp4_serialized=True,
+                        kv_cache_quant_algo=calibration,
+                    ),
+                )
+                factor = 6 if calibration == "FP8" else 1
+                layer.k_scale.fill_(factor / 512)
+                layer.v_scale.fill_(factor / 256)
+                layer.quant_method.process_weights_after_loading(layer)
+                if full == fp4:
+                    method = NVFP4KVCacheMethod(num_layers=2, device="cpu")
+                    with override_platform(is_sm100=True):
+                        method.load_scales_from_model(
+                            SimpleNamespace(layers=[SimpleNamespace(attn=layer)])
+                        )
+                    backend.kv_cache_quant_method = method
+                backend.token_to_kv_pool = pool
+                backend.forward_metadata = TRTLLMMHAMetadata(
+                    swa_out_cache_loc=torch.arange(2)
+                )
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE, out_cache_loc=torch.arange(2)
+                )
+                target = backend.fused_kv_write_target(layer, batch)
+                if window == fp8:
+                    self.assertEqual(target.k_scale.item(), 6 / 512)
+                    self.assertEqual(target.v_scale.item(), 6 / 256)
+                else:
+                    self.assertIsNone(target)
+                self.assertEqual(backend._layer_kv_dtype(layer), window)
+                self.assertEqual(
+                    backend._should_use_fused_fp8_path(
+                        True, torch.ones(1), None, layer
+                    ),
+                    window == fp8,
+                )
+                self.assertEqual(
+                    backend._get_bmm_scales(layer),
+                    (3 / 512, 6 / 256) if window == fp8 else (0.5, 1.0),
+                )
+                layer.layer_id = 1
+                self.assertEqual(backend._layer_kv_dtype(layer), full)
+
     def test_draft_splits_logical_pages_without_moving_slots(self):
         runner = _fake_runner(req_to_token_row_width=512)
         runner.page_size = 256
@@ -601,6 +694,7 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
         num_q_heads = kv_heads * group
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
         backend.dcp_size = 1
+        backend.is_nvfp4_kvcache = False
         backend.uses_trtllm_gen_native_fp4 = False
         backend.prefill_uses_native_fp4 = False
         backend.decode_uses_native_fp4 = False
