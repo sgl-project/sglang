@@ -29,6 +29,10 @@ from sglang.multimodal_gen.runtime.entrypoints.local_media import (
     admit_media,
     request_media_scope,
 )
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    merge_image_input_list,
+    save_first_input_image,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -46,14 +50,12 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     build_sampling_params,
     flatten_extra_params,
     get_declared_request_extra_fields,
-    merge_image_input_list,
     parse_form_extra_value,
     process_generation_batch,
     request_extra_value,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
-    save_first_input_image,
     select_output_variant,
     temp_dir_if_disabled,
 )

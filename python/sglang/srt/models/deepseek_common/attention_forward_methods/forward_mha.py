@@ -296,6 +296,10 @@ class DeepseekMHAForwardMixin:
                         q.dtype,
                         forward_batch,
                     )
+        elif not self.use_dsa and self.kv_cache_dtype == "int8":
+            kv_a, k_pe = self._get_mla_kv_buffer(
+                forward_batch.out_cache_loc, q.dtype, forward_batch
+            )
         kv = self.kv_b_proj(kv_a)[0]
         kv = kv.view(-1, self.num_local_heads, self.qk_nope_head_dim + self.v_head_dim)
         k_nope = kv[..., : self.qk_nope_head_dim]
