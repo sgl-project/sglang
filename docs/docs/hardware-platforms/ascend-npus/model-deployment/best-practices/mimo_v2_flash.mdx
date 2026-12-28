@@ -114,7 +114,7 @@ do
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
         export SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -150,7 +150,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -201,7 +201,7 @@ sgl-router \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -296,7 +296,7 @@ do
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
         export SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -332,7 +332,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -383,7 +383,7 @@ sgl-router \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -478,7 +478,7 @@ do
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
         export SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -514,7 +514,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -565,7 +565,7 @@ sgl-router \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -660,7 +660,7 @@ do
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
         export SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -696,7 +696,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -747,7 +747,7 @@ sgl-router \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

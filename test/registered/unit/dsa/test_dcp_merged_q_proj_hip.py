@@ -9,10 +9,10 @@ from unittest import mock
 import torch
 
 from sglang.srt.layers.dcp import merged_q_proj
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 
 class TestMergedQbWqbContracts(CustomTestCase):
@@ -123,6 +123,8 @@ class TestMergedQbWqbContracts(CustomTestCase):
             n_heads = 32
             head_dim = 128
             fp4_index_k = True
+            # keeps main's fused FP4 front off, so the query pack below serves the call
+            skip_rope = False
             softmax_scale = 128**-0.5
 
             def wk(self, x):
@@ -424,9 +426,9 @@ class TestMergedQbWqbContracts(CustomTestCase):
         """Skipped or run first, the merged weight would silently never exist."""
         from sglang.srt.model_executor import model_runner
 
-        calls = mock.Mock()
+        steps = []
         runner = mock.MagicMock()
-        runner._prepare_replicated_q_proj = calls.replicate
+        runner._prepare_replicated_q_proj = lambda: steps.append("replicate")
         parallel = SimpleNamespace(dcp_enabled=True, dcp_replicate_q_proj=True)
         with (
             mock.patch.multiple(
@@ -436,15 +438,12 @@ class TestMergedQbWqbContracts(CustomTestCase):
                 build_attention_backends=mock.DEFAULT,
                 check_verify_scratch_writers=mock.DEFAULT,
                 init_dcp_prefill_crossover=mock.DEFAULT,
-                prepare_merged_q_proj=calls.merge,
+                prepare_merged_q_proj=lambda *, model: steps.append(("merge", model)),
             ),
             mock.patch.object(model_runner, "get_parallel", return_value=parallel),
         ):
             model_runner.ModelRunner.init_attention_backends(runner)
-        self.assertEqual(
-            calls.mock_calls,
-            [mock.call.replicate(), mock.call.merge(model=runner.model)],
-        )
+        self.assertEqual(steps, ["replicate", ("merge", runner.model)])
 
 
 if __name__ == "__main__":
