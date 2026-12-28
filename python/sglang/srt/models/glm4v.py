@@ -84,7 +84,13 @@ class Glm4vRMSNorm(RMSNorm):
 
 
 def glm4v_vision_reduces_over_attn_tp(use_data_parallel: bool) -> bool:
-    return is_dp_attention_enabled() and not use_data_parallel
+    # Attention DP and attention CP both narrow the attention-TP group below
+    # the full TP group. A vision attention sharded over the attention-TP
+    # group has to all-reduce over that same group, so prefill CP
+    # (--enable-prefill-cp --attn-cp-size > 1) needs this reduce too.
+    return (
+        is_dp_attention_enabled() or get_parallel().attn_cp_size > 1
+    ) and not use_data_parallel
 
 
 def _glm4v_vision_parallel_group(use_data_parallel: bool) -> str:
