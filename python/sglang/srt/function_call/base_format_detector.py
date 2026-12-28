@@ -594,7 +594,9 @@ class InvokeFormatDetector(BaseFormatDetector):
         """Find token after start, skipping tokens inside closed parameter values.
 
         A missing </parameter> still ends at token instead of consuming into the
-        next invoke or block.
+        next invoke or block. In streaming, if a value contains an earlier
+        closing token and its real </parameter> has not arrived in the buffer
+        yet, that token is indistinguishable from this missing-close form.
         """
         pos = start
         while True:

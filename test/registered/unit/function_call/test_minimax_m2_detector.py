@@ -154,6 +154,46 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
         )
         self.assertEqual(normal, " after")
 
+    def test_streaming_late_parameter_close_with_nested_close_tags(self):
+        """Document the streaming limit when a value contains both close tags.
+
+        Non-streaming sees the real </parameter> later in the full text and
+        keeps the whole value. Streaming must decide when the buffer ends at the
+        value's own block-end token; since the real </parameter> has not
+        arrived yet, it takes the tolerated missing-</parameter> path. Update
+        both expectations together if the streaming boundary is reworked.
+        """
+        text = (
+            f'{TOOL_CALL_START}\n<invoke name="write_file">\n'
+            '<parameter name="path">a.txt</parameter>\n'
+            '<parameter name="text">x </invoke> </minimax:tool_call> y</parameter>\n'
+            f"</invoke>\n{TOOL_CALL_END}"
+        )
+        reference = MinimaxM2Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in reference.calls],
+            [
+                (
+                    "write_file",
+                    {"path": "a.txt", "text": "x </invoke> </minimax:tool_call> y"},
+                )
+            ],
+        )
+        self.assertEqual(reference.normal_text, "")
+
+        chunks = []
+        for part in re.split(f"({TOOL_CALL_START}|{TOOL_CALL_END})", text):
+            if part in (TOOL_CALL_START, TOOL_CALL_END):
+                chunks.append(part)
+            else:
+                chunks.extend(part[i : i + 4] for i in range(0, len(part), 4))
+        got, normal = self._stream(chunks)
+        self.assertEqual(
+            [(name, json.loads(args)) for name, args in got],
+            [("write_file", {"path": "a.txt"})],
+        )
+        self.assertEqual(normal, " y</parameter>\n</invoke>\n</minimax:tool_call>")
+
     def test_two_calls_keep_their_own_arguments(self):
         self.assert_stream_matches_final(
             f'{TOOL_CALL_START}<invoke name="get_weather">'
