@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import uuid
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Optional, Union
 
 import msgspec
@@ -59,6 +60,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionStreamResponse,
+    MessageProcessingResult,
     ResponseFormat,
     StreamOptions,
     Tool,
@@ -82,6 +84,8 @@ from sglang.srt.entrypoints.search.web_tools import (
     refused_web_call,
     split_web_tool_calls,
 )
+from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 logger = logging.getLogger(__name__)
@@ -165,6 +169,47 @@ def _anthropic_usage_from_openai(
             0 if force_zero_output else (getattr(usage, "completion_tokens", 0) or 0)
         )
     return AnthropicUsage(**usage_fields)
+
+
+async def _expand_counted_mm_prompt_ids(
+    manager, processed: MessageProcessingResult, prompt_ids: list[int]
+) -> list[int]:
+    """Expand media placeholders like the generate path so counted tokens
+    match the input_tokens reported by /v1/messages."""
+    mm_processor = manager.mm_processor
+    if mm_processor is None:
+        raise ValueError(
+            "Counting multimodal tokens requires the multimodal processor."
+        )
+    mm_input = (
+        prompt_ids
+        if mm_processor.prefer_tokenized_input
+        else (processed.prompt or prompt_ids)
+    )
+    mm_request = GenerateReqInput(
+        text=mm_input if isinstance(mm_input, str) else None,
+        input_ids=mm_input if isinstance(mm_input, list) else None,
+        image_data=processed.image_data,
+        audio_data=processed.audio_data,
+        video_data=processed.video_data,
+    )
+    with media_budget():
+        mm_inputs = await mm_processor.process_mm_data_async(
+            image_data=processed.image_data,
+            audio_data=processed.audio_data,
+            input_text=mm_input,
+            request_obj=mm_request,
+        )
+    if mm_inputs is None:
+        return prompt_ids
+    try:
+        if mm_inputs.input_ids is not None:
+            return mm_inputs.input_ids
+        return prompt_ids
+    finally:
+        # No scheduler acknowledges this route's processor outputs, so the
+        # CUDA IPC leases they published must be released here.
+        manager._cancel_cuda_ipc_features((SimpleNamespace(mm_inputs=mm_inputs),))
 
 
 def _extract_system_text(
@@ -2377,19 +2422,21 @@ class AnthropicServing:
             )
 
         try:
-            is_multimodal = (
-                self.openai_serving_chat.tokenizer_manager.model_config.is_multimodal
-            )
-            processed = self.openai_serving_chat._process_messages(
-                chat_request, is_multimodal
-            )
+            chat = self.openai_serving_chat
+            manager = chat.tokenizer_manager
+            is_multimodal = manager.model_config.is_multimodal
+            processed = chat._process_messages(chat_request, is_multimodal)
 
-            if isinstance(processed.prompt_ids, list):
-                input_tokens = len(processed.prompt_ids)
-            else:
-                # prompt_ids is a string (multimodal case) — tokenize it
-                tokenizer = self.openai_serving_chat.tokenizer_manager.tokenizer
-                input_tokens = len(tokenizer.encode(processed.prompt_ids))
+            prompt_ids = processed.prompt_ids
+            if isinstance(prompt_ids, str):
+                prompt_ids = manager.tokenizer.encode(prompt_ids)
+            if is_multimodal and (
+                processed.image_data or processed.audio_data or processed.video_data
+            ):
+                prompt_ids = await _expand_counted_mm_prompt_ids(
+                    manager=manager, processed=processed, prompt_ids=prompt_ids
+                )
+            input_tokens = len(prompt_ids)
 
             return JSONResponse(
                 content=AnthropicCountTokensResponse(
