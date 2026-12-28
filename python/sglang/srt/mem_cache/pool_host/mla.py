@@ -185,8 +185,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 if info.scales is not None:
                     role = "target" if index == 0 else f"draft[{index - 1}]"
                     raise ValueError(
-                        f"MLA host cache does not support {role} FP4 KV: "
-                        "packed payload and separate block scales cannot be restored"
+                        f"MLA host cache cannot restore {role} KV with separate scales "
+                        "(block scales for packed FP4 KV or one FP32 scale per token "
+                        "for int8 KV)."
                     )
                 if index and (
                     (info.kv_cache_dim, info.dtype)

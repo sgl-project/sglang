@@ -716,7 +716,7 @@ class TestEagleEntries(CustomTestCase):
         )
         worker.__dict__.update(
             draft_owns_attention=False,
-            draft_worker=order.draft_worker,
+            draft_runner=order.draft_runner,
             init_attention_backend=order.init_attention_backend,
             parallel_layout=None,
         )
@@ -734,7 +734,7 @@ class TestEagleEntries(CustomTestCase):
         self.assertEqual(
             order.mock_calls,
             [
-                call.draft_worker.init_attention_backends(),
+                call.draft_runner.init_attention_backends(),
                 call.init_attention_backend(),
                 call.init_eagle_megakernel(draft_worker=worker),
             ],

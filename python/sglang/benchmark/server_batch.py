@@ -1262,7 +1262,7 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
     if bench_args.skip_token_capacity_check:
         skip_token_capacity_threshold = float("inf")
 
-    # Router /get_server_info responses carry "router_manager"; worker
+    # Router /server_info responses carry "router_manager"; worker
     # responses never do, so its presence confirms a router by design.
     if not internal_states and server_info.get("router_manager"):
         print(
