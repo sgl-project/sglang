@@ -220,16 +220,6 @@ class SlotGuard:
                     if slot in self.by_slot:
                         self.resident_pinned_slots_by_pool[slot[0]] -= 1
 
-    def pinned_slots_by_key(self, pool: PoolName) -> dict[str, int]:
-        # Snapshot resident pins only. A deferred release has no published keys.
-        with self.lock:
-            return {
-                key: slot_id
-                for (allocator_pool, slot_id) in self.refs
-                if allocator_pool == pool
-                for key, _ in self.by_slot.get((pool, slot_id), ())
-            }
-
     @contextmanager
     def eviction_scope(self, transfers: list[PoolTransfer]):
         with self.lock:

@@ -1219,13 +1219,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 0
                 self._assert_balanced(cache, allocator)
 
-    def test_prefetch_with_peer_pinned_checkpoint(self):
-        """A pinned victim can delay reuse. A locked pin must not reduce capacity twice."""
-        for locked in (False, True):
-            with self.subTest(locked=locked):
-                self._check_pinned_checkpoint(locked=locked)
-
-    def _check_pinned_checkpoint(self, *, locked):
+    def test_prefetch_evicts_past_peer_pinned_mamba(self):
+        """A peer-pinned checkpoint delays slot reuse until the next victim."""
         from sglang.srt.mem_cache.storage.supernode.peer import SlotGuard
 
         cache, backend, req, allocator = self._fixture(mamba=True)
@@ -1236,7 +1231,6 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             slots, PoolName.MAMBA, drain_methods=("available_size", "_do_alloc")
         )
         backend.pinned_slots = lambda pool: guard.resident_pinned_slots_by_pool[pool]
-        backend.pinned_slots_by_key = guard.pinned_slots_by_key
 
         def insert_checkpoint(token):
             return cache.insert(
@@ -1252,22 +1246,14 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         page_hash = cache.tree_core.get_last_hash_value(first_node)
         checkpoint = node_device_value(cache, first_node, ComponentType.MAMBA).item()
         pinned_slot = (PoolName.MAMBA, checkpoint)
-        entries = [(PoolName.MAMBA, page_hash, checkpoint, pinned_slot)]
-        if locked:
-            kv_slot = node_device_value(cache, first_node, ComponentType.FULL).item()
-            entries.append((PoolName.KV, page_hash, kv_slot, (PoolName.KV, kv_slot)))
-        guard.publish(entries)
-        guard.pin("reader", 10.0, {pool: [page_hash] for pool, *_ in entries})
+        guard.publish([(PoolName.MAMBA, page_hash, checkpoint, pinned_slot)])
+        guard.pin("reader", 10.0, {PoolName.MAMBA: [page_hash]})
 
-        lock = cache.lock(first_node) if locked else None
         held_states = slots.alloc(slots.available_size())
-        held_tokens = allocator.alloc(25 if locked else 0)
         self._enqueue(cache, req)
+        assert pinned_slot in guard.deferred_releases
         assert len(backend.prefetch_futures) == 1
-        assert (pinned_slot in guard.deferred_releases) == (not locked)
         guard.unpin("reader", 10.0)
-        cache.unlock(lock)
-        allocator.free(held_tokens)
         slots.free(held_states)
         self._assert_balanced(cache, allocator)
 

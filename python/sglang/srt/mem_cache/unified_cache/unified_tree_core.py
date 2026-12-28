@@ -3851,22 +3851,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Evictable token count for one component (0 if the component is absent)."""
         return self.component_evictable_size_.get(component_type, 0)
 
-    def count_locked_slots(
-        self, component_type: ComponentType, slots_by_key: dict[str, int]
-    ) -> int:
-        locked_slots = set()
-        for node in self._node_arena.values():
-            data = node.component_data[component_type]
-            if not data.lock_ref or data.value is None or not node.hash_value:
-                continue
-            keys = node.hash_value
-            if component_type == ComponentType.MAMBA:
-                keys = keys[-1:]
-            locked_slots.update(
-                slots_by_key[key] for key in keys if key in slots_by_key
-            )
-        return len(locked_slots)
-
     def component_protected_size(self, component_type: ComponentType) -> int:
         return self.component_protected_size_.get(component_type, 0)
 

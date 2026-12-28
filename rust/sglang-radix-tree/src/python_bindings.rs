@@ -1768,16 +1768,6 @@ macro_rules! __tree_core_methods {
                 Ok(self.core_attached(py).component_evictable_size(ct))
             }
 
-            fn count_locked_slots(
-                &self,
-                py: Python<'_>,
-                component_type: u8,
-                slots_by_key: HashMap<String, usize>,
-            ) -> PyResult<usize> {
-                let component = parse_component_type(component_type)?;
-                Ok(py.detach(|| self.core().count_locked_slots(component, &slots_by_key)))
-            }
-
             /// Protected token count for one component (0 if the component is absent).
             fn component_protected_size(&self, py: Python<'_>, component_type: u8) -> PyResult<usize> {
                 let ct = parse_component_type(component_type)?;
@@ -3271,15 +3261,6 @@ macro_rules! tree_core_binding {
             /// Evictable token count for one component (0 if the component is absent).
             fn component_evictable_size(&self, py: Python<'_>, component_type: u8) -> PyResult<usize> {
                 catch_native_panic(|| self.inner.component_evictable_size(py, component_type))
-            }
-
-            fn count_locked_slots(
-                &self,
-                py: Python<'_>,
-                component_type: u8,
-                slots_by_key: HashMap<String, usize>,
-            ) -> PyResult<usize> {
-                catch_native_panic(|| self.inner.count_locked_slots(py, component_type, slots_by_key))
             }
 
             /// Protected token count for one component (0 if the component is absent).

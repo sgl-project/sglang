@@ -914,13 +914,6 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def component_evictable_size(self, component_type: ComponentType) -> int:
         return self._binding.component_evictable_size(self._ids.core(component_type))
 
-    def count_locked_slots(
-        self, component_type: ComponentType, slots_by_key: dict[str, int]
-    ) -> int:
-        return self._binding.count_locked_slots(
-            self._ids.core(component_type), slots_by_key
-        )
-
     def component_protected_size(self, component_type: ComponentType) -> int:
         return self._binding.component_protected_size(self._ids.core(component_type))
 

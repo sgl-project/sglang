@@ -330,10 +330,6 @@ class UnifiedCacheLinker(ABC):
         """
         return 0
 
-    def pinned_slots_by_key(self, pool: PoolName) -> dict[str, int] | None:
-        """Resident physical slot IDs by page hash, or None for count-only backends."""
-        return None
-
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
@@ -1115,31 +1111,14 @@ class UnifiedCacheLinkerWrapper:
         return vote.tolist()
 
     def _can_reclaim(self, component: ComponentType, shortfall: int) -> bool:
-        tree = self.cache.tree_core
-        evictable = tree.component_evictable_size(component)
-        if shortfall > evictable:
-            return False
-
+        if component == ComponentType.MAMBA:
+            return shortfall <= self.cache.mamba_evictable_size(include_pinned=False)
+        evictable = self.cache.tree_core.component_evictable_size(component)
         if component == ComponentType.FULL:
-            pool, units_per_slot = PoolName.KV, self.cache.page_size
-        elif component == ComponentType.MAMBA:
-            pool, units_per_slot = PoolName.MAMBA, 1
-        else:
-            return True
-        pinned = self.cache_linker.pinned_slots(pool) * units_per_slot
-        surplus = evictable - shortfall
-        if pinned <= surplus:
-            return True
-
-        # Only inspect page hashes when overlapping locks could change the vote.
-        if pinned - surplus > tree.component_protected_size(component):
-            return False
-        slots_by_key = self.cache_linker.pinned_slots_by_key(pool)
-        if slots_by_key is None:
-            return False
-        locked_pins = tree.count_locked_slots(component, slots_by_key)
-        unlocked_pins = len(set(slots_by_key.values())) - locked_pins
-        return unlocked_pins * units_per_slot <= surplus
+            evictable -= (
+                self.cache_linker.pinned_slots(PoolName.KV) * self.cache.page_size
+            )
+        return shortfall <= evictable
 
     def _admit_prefetch(
         self, request: CacheRequestHandle, *, pages: int, lease_acquired: bool
