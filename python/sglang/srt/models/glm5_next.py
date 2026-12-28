@@ -88,6 +88,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
     use_triton_w8a8_fp8_kernel,
 )
 from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import (
@@ -1781,10 +1785,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
             "model.visual": "visual",
+            # HF transformers / compressed-tensors and ModelSlim checkpoints
+            # may nest f_a_proj / f_b_proj under a `.forget_gate.` submodule.
+            ".forget_gate.": ".",
             **(
                 {
                     # ModelSlim W8A8 checkpoint naming variants.
-                    ".forget_gate.": ".",
                     ".attn_hc.": ".hc_attn_",
                     ".ffn_hc.": ".hc_ffn_",
                 }
@@ -1889,9 +1895,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
         if not self.language_only and not should_skip_vision_tower(config):
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                allow_serialized_fp8=True,
+                pass_through_other=True,
+                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+            )
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
-                quant_config=quant_config,
+                quant_config=vision_quant_config,
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
@@ -1960,6 +1972,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
             )
 
         if _is_cuda:
+            if quant_config is not None and not quant_config.can_fuse_shared_expert():
+                return (
+                    "Quantization keeps shared experts at a higher precision than "
+                    "the routed experts, so they cannot be fused into the quantized "
+                    "routed-expert path."
+                )
             if _device_sm is not None and _device_sm < 80:
                 return "Shared experts fusion requires SM80 or newer GPUs."
             if get_moe_a2a_backend().is_deepep():

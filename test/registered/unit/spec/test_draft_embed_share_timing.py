@@ -32,12 +32,6 @@ class TestDraftEmbedShareTiming(CustomTestCase):
         events = []
 
         fake_draft_runner = SimpleNamespace(token_to_kv_pool=object())
-        fake_draft_worker = SimpleNamespace(
-            model_runner=fake_draft_runner,
-            alloc_memory_pool=mock.Mock(
-                side_effect=lambda **_: events.append("alloc_memory_pool")
-            ),
-        )
         target_worker = SimpleNamespace(
             random_seed=0,
             model_runner=SimpleNamespace(
@@ -48,7 +42,14 @@ class TestDraftEmbedShareTiming(CustomTestCase):
 
         with (
             envs.SGLANG_ENABLE_EMBED_REPLICATION.override(False),
-            mock.patch.object(eagle, "TpModelWorker", return_value=fake_draft_worker),
+            mock.patch.object(
+                eagle, "build_draft_model_runner", return_value=fake_draft_runner
+            ),
+            mock.patch.object(
+                eagle,
+                "alloc_draft_runner_memory_pool",
+                side_effect=lambda *_, **__: events.append("alloc_memory_pool"),
+            ),
             mock.patch.object(eagle, "model_draft_parallel_spec", return_value=None),
             mock.patch.object(
                 eagle, "resolve_draft_parallel_layout", return_value=None
@@ -58,7 +59,6 @@ class TestDraftEmbedShareTiming(CustomTestCase):
                 eagle, "draft_tp_context", lambda _layout: contextlib.nullcontext()
             ),
             mock.patch.object(eagle, "draft_pp_context", contextlib.nullcontext),
-            mock.patch.object(eagle, "draft_model_scope", contextlib.nullcontext),
             mock.patch.object(eagle, "default_tree_mask_mode", return_value=None),
             mock.patch.object(
                 eagle, "get_plan_stream", return_value=(None, contextlib.nullcontext())
@@ -104,19 +104,21 @@ class TestDraftEmbedShareTiming(CustomTestCase):
         self._override_spec_args(multi_layer_eagle=True)
         events = []
 
-        fake_draft_runners = [
-            SimpleNamespace(token_to_kv_pool=object(), model=SimpleNamespace()),
-            SimpleNamespace(token_to_kv_pool=object(), model=SimpleNamespace()),
-        ]
-        fake_draft_worker = SimpleNamespace(
-            model_runner_list=fake_draft_runners,
-            model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(architectures=["DeepseekV3ForCausalLMNextN"])
-            ),
-            alloc_memory_pool=mock.Mock(
-                side_effect=lambda **_: events.append("alloc_memory_pool")
-            ),
+        draft_model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV3ForCausalLMNextN"])
         )
+        fake_draft_runners = [
+            SimpleNamespace(
+                token_to_kv_pool=object(),
+                model=SimpleNamespace(),
+                model_config=draft_model_config,
+            ),
+            SimpleNamespace(
+                token_to_kv_pool=object(),
+                model=SimpleNamespace(),
+                model_config=draft_model_config,
+            ),
+        ]
         target_worker = SimpleNamespace(
             model_config=SimpleNamespace(vocab_size=32),
             model_runner=SimpleNamespace(
@@ -126,7 +128,14 @@ class TestDraftEmbedShareTiming(CustomTestCase):
 
         with (
             mock.patch.object(
-                multi_layer, "TpModelWorker", return_value=fake_draft_worker
+                multi_layer,
+                "build_draft_model_runners",
+                return_value=fake_draft_runners,
+            ),
+            mock.patch.object(
+                multi_layer,
+                "alloc_draft_runner_memory_pool",
+                side_effect=lambda *_, **__: events.append("alloc_memory_pool"),
             ),
             mock.patch.object(
                 multi_layer, "resolve_draft_parallel_layout", return_value=None
@@ -137,7 +146,6 @@ class TestDraftEmbedShareTiming(CustomTestCase):
                 lambda _layout: contextlib.nullcontext(),
             ),
             mock.patch.object(multi_layer, "draft_pp_context", contextlib.nullcontext),
-            mock.patch.object(multi_layer, "draft_model_scope", contextlib.nullcontext),
             mock.patch.object(multi_layer, "default_tree_mask_mode", return_value=None),
             mock.patch.object(
                 multi_layer,
@@ -146,7 +154,7 @@ class TestDraftEmbedShareTiming(CustomTestCase):
             ),
             mock.patch.object(multi_layer, "check_draft_branch_tail_copy"),
             mock.patch.object(
-                multi_layer.MultiLayerEagleDraftWorker, "_rebuild_topk1_chain_buffers"
+                multi_layer, "build_topk1_chain_buffers", return_value=(None, None)
             ),
             mock.patch.object(
                 multi_layer.MultiLayerEagleDraftWorker, "_init_boundary_kv_fix_state"

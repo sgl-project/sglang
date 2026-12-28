@@ -8,6 +8,7 @@ import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
+    _INTEL_XPU_MAX_Q_GROUP_SIZE,
     attention_backends_of,
     mamba_extra_buffer_of,
     model_config_of,
@@ -39,13 +40,14 @@ from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_attention_backend_compatibility,
     handle_mlu_graph_backend_compatibility,
     handle_sail_attention_backend_compatibility,
+    handle_xpu_attention_backend_compatibility,
 )
 from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -53,13 +55,25 @@ from sglang.srt.utils.common import (
 logger = logging.getLogger(__name__)
 
 
-# Largest GQA group DISPATCH_DECODE instantiates in sgl-kernel-xpu flash_attention.cpp.
-XPU_DECODE_MAX_Q_GROUP_SIZE = 16
+def _check_dcp_kv_head_layout(model_config: Any, tp_size: int, dcp_size: int) -> None:
+    from sglang.srt.configs.model_config import is_qwen3_5
+
+    # Every rank of a DCP group must hold the same KV heads: qwen3_5 shards qkv that
+    # way, other models only when kv_heads <= tp / dcp. Otherwise KV silently corrupts.
+    kv_head_layout_supported = is_qwen3_5(model_config.hf_config) or (
+        model_config.get_num_kv_heads(tp_size, dcp_size)
+        == model_config.get_num_kv_heads(tp_size)
+    )
+    if not kv_head_layout_supported:
+        raise ValueError(
+            f"--dcp-size {dcp_size} over {tp_size} TP ranks needs each rank to hold "
+            f"its DCP group's KV heads, which "
+            f"{model_config.hf_config.architectures[0]} does not. Use a smaller "
+            "--dcp-size."
+        )
 
 
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
-    from sglang.srt.configs.model_config import is_qwen3_5
-
     view = resolved_view(server_args)
     tp_size, dcp_size = view.tp_size, view.dcp_size
     if set(attention_backends_of(view)) != {"intel_xpu"}:
@@ -74,28 +88,18 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
         raise ValueError("--dcp-size > 1 on Intel XPU needs equal K and V head dims.")
     if tp_size % dcp_size != 0:
         raise ValueError(f"--dcp-size {dcp_size} must divide --tp-size {tp_size}.")
-    # Every rank of a DCP group must hold the same KV heads: qwen3_5 shards qkv that
-    # way, other models only when kv_heads <= tp / dcp. Otherwise KV silently corrupts.
-    kv_head_layout_supported = is_qwen3_5(model_config.hf_config) or (
-        model_config.get_num_kv_heads(tp_size, dcp_size)
-        == model_config.get_num_kv_heads(tp_size)
-    )
-    if not kv_head_layout_supported:
-        raise ValueError(
-            f"--dcp-size {dcp_size} at --tp-size {tp_size} needs each rank to hold "
-            f"its DCP group's KV heads, which "
-            f"{model_config.hf_config.architectures[0]} does not. Use a smaller "
-            "--dcp-size."
-        )
+    _check_dcp_kv_head_layout(model_config, tp_size, dcp_size)
 
-    attn_tp_size = tp_size // view.attn_cp_size
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=tp_size, attn_cp_size=view.attn_cp_size, attn_dp_size=view.attn_dp_size
+    )
     q_heads = max(1, model_config.get_max_num_attention_heads() // attn_tp_size)
     kv_heads = max(1, model_config.get_num_kv_heads(attn_tp_size, dcp_size))
     q_group = q_heads * dcp_size // kv_heads
-    if q_group > XPU_DECODE_MAX_Q_GROUP_SIZE:
+    if q_group > _INTEL_XPU_MAX_Q_GROUP_SIZE:
         raise ValueError(
             f"--dcp-size {dcp_size} gives the intel_xpu decode kernel a GQA group of "
-            f"{q_group}, above the {XPU_DECODE_MAX_Q_GROUP_SIZE} it is built for. Use "
+            f"{q_group}, above the {_INTEL_XPU_MAX_Q_GROUP_SIZE} it is built for. Use "
             "a smaller --dcp-size or a larger --tp-size."
         )
 
@@ -246,6 +250,18 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "requires SM100 (trtllm-gen context kernel): the SM90/SM120 "
                 "fmha_v2 prefill path does not implement CP shard masking."
             )
+        if decode_backend == "trtllm_mha" and cfg.dcp_size > 1:
+            # Only plain decode merges the per-rank LSE; trtllm-gen (SM100) returns it.
+            if (
+                prefill_backend == "trtllm_mha"
+                or cfg.speculative_algorithm is not None
+                or not get_platform().is_sm100
+            ):
+                raise ValueError(
+                    "--dcp-size > 1 with the TRTLLM MHA decode backend needs SM100, "
+                    "a separate prefill backend (e.g. --prefill-attention-backend "
+                    "triton) and no speculative decoding."
+                )
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
@@ -262,6 +278,7 @@ def handle_attention_backend_compatibility(server_args: Any):
         _check_xpu_dcp(server_args, model_config)
 
     run_post_process_pass(server_args, _intel_xpu_page_constraint)
+    handle_xpu_attention_backend_compatibility(server_args)
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 
@@ -461,6 +478,31 @@ def handle_linear_attn_backend(server_args: Any):
     verify = cfg.linear_attn_verify_backend
     if verify is None and decode == "flashinfer":
         verify = "flashinfer"
+    if (
+        cfg.enable_linear_replayssm_spec
+        and verify == "flashinfer"
+        and _uses_kda_backend(server_args)
+    ):
+        if cfg.linear_attn_verify_backend == "flashinfer":
+            raise ValueError(
+                "--enable-linear-replayssm-spec with KDA cannot use "
+                "--linear-attn-verify-backend flashinfer: FlashInfer KDA "
+                "verify does not write ReplaySSM rings and requires "
+                "intermediate_ssm. Use --linear-attn-verify-backend triton "
+                "or nv_cutedsl (FlashInfer decode is still supported)."
+            )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            linear_attn_verify_backend="triton",
+        )
+        verify = "triton"
+        logger.info(
+            "--enable-linear-replayssm-spec with KDA does not support the "
+            "FlashInfer verify kernel; falling back "
+            "--linear-attn-verify-backend to triton. FlashInfer decode is "
+            "unchanged."
+        )
     if (
         pp_spec_stable_rows_enabled()
         and verify == "flashinfer"
