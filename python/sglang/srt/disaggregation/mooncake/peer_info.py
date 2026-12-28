@@ -10,6 +10,7 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 
+from sglang.srt.disaggregation.base.conn import KVTransferDestination
 from sglang.srt.disaggregation.common.peer import PeerLayout
 from sglang.srt.disaggregation.common.staging_handler import (
     StagingTransferInfo,
@@ -34,6 +35,7 @@ class TransferInfo(msgspec.Struct):
     is_dummy: bool
     decode_prefix_len: Optional[int] = None
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
+    destination: KVTransferDestination = KVTransferDestination.DEVICE
     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
     staging: Optional[StagingTransferInfo] = None
 
@@ -62,5 +64,9 @@ class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
     @property
     def export_keys(self) -> List[MooncakeBufferKey]:
         """One key per base in desc, in the same order: KV, aux, each state
-        type's, then the staging ring when the decode has one."""
-        return self.keys.flat() + ([PEER_STAGING_KEY] if self.has_staging else [])
+        type's, staging ring (when present), then host KV (tv2)."""
+        return (
+            self.keys.flat()
+            + ([PEER_STAGING_KEY] if self.has_staging else [])
+            + list(self.keys.host_kv)
+        )

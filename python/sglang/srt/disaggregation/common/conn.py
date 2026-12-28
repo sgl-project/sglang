@@ -3690,6 +3690,9 @@ class CommonKVReceiver(BaseKVReceiver):
         self.abort_notified: bool = False
         self._send_cancelled: bool = False
         self._abort_generation: Optional[int] = None
+        self._destination: KVTransferDestination = KVTransferDestination.DEVICE
+        self._metadata_publish_attempted: bool = False
+        self._metadata_published_peers: int = 0
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
@@ -4151,8 +4154,10 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             return
         if destination != KVTransferDestination.DEVICE:
-            raise NotImplementedError("Host KV destinations are not supported")
+            if not self.supports_host_destination:
+                raise NotImplementedError("Host KV destinations are not supported")
 
+        self._destination = destination
         self._sent_metadata = dict(
             kv_indices=kv_indices,
             aux_index=aux_index,
@@ -4170,9 +4175,15 @@ class CommonKVReceiver(BaseKVReceiver):
                 self.bootstrap_room, self.bootstrap_infos, self
             )
 
+        extra_fields = (
+            {"destination": destination}
+            if destination != KVTransferDestination.DEVICE
+            else {}
+        )
         for bootstrap_info in self.bootstrap_infos:
             if self._is_send_cancelled():
                 return
+            self._metadata_publish_attempted = True
             message = self.kv_mgr.build_transfer_frames(
                 version=self.wire_version,
                 bootstrap_room=self.bootstrap_room,
@@ -4183,6 +4194,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 decode_prefix_len=decode_prefix_len,
                 is_dummy=bootstrap_info["is_dummy"],
                 device_kv_indices=device_kv_indices,
+                **extra_fields,
             )
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
@@ -4190,6 +4202,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 operation="send_metadata",
             ):
                 return
+            self._metadata_published_peers += 1
 
         if not timeout_started:
             self.init_time = time.time()
@@ -4264,6 +4277,22 @@ class CommonKVReceiver(BaseKVReceiver):
             is_from_another_rank=failure_reason is None,
         )
 
+    def is_abort_release_safe(self) -> bool:
+        if self._destination != KVTransferDestination.HOST:
+            return super().is_abort_release_safe()
+        if not self._metadata_publish_attempted or self._metadata_published_peers == 0:
+            return True
+        if (
+            self.conclude_state == KVPoll.Success
+            or self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Success
+        ):
+            return True
+        if not self.kv_mgr.enable_deferred_decode_kv_release:
+            return True
+        return self.kv_mgr.is_abort_release_safe(
+            self.bootstrap_room, self._metadata_published_peers
+        )
+
     def abort(self):
         if not self._owns_bootstrap_room:
             self.conclude_state = KVPoll.Failed
@@ -4272,7 +4301,15 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.record_failure(self.bootstrap_room, "Aborted by AbortReq.")
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             self.conclude_state = KVPoll.Failed
-        self.ensure_abort_notified()
+        # Host destinations have no release deadline: even a partial publish
+        # (init_time still None) must arm a generation before sending ABORT so
+        # prefill replies with AbortAck and host rows do not leak permanently.
+        force_arm = (
+            self._destination == KVTransferDestination.HOST
+            and self._metadata_publish_attempted
+            and self._metadata_published_peers > 0
+        )
+        self.ensure_abort_notified(force_arm=force_arm)
 
     def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
         """Notify the prefill ranks (and arm drain-ack accounting) exactly once.
