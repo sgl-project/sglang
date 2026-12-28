@@ -146,6 +146,15 @@ class MockHiCacheStorage(HiCacheStorage):
         storage_path: Optional[str] = None,
         backend_name: Optional[str] = None,
     ):
+        if (
+            backend_name == "mooncake"
+            and storage_config is not None
+            and storage_config.unified_pool_plans is not None
+        ):
+            raise NotImplementedError(
+                "Unified storage for DSA and DeepSeek V4/V4.1 native pools "
+                "requires the file backend."
+            )
         self.storage_config = storage_config
         self.backend_name = backend_name
         self.mem_pool_host = mem_pool_host
@@ -166,6 +175,21 @@ class MockHiCacheStorage(HiCacheStorage):
         self._connections_lock = threading.Lock()
         self._conns_by_tid: dict[int, sqlite3.Connection] = {}
         self._ensure_db_initialized()
+
+    @property
+    def rank_keyed_mha_drafts(self) -> bool:
+        return self.backend_name == "mooncake"
+
+    def _has_logical_only_kv_anchor(self) -> bool:
+        return (
+            self.mem_pool_host is not None
+            and hasattr(self.mem_pool_host, "kv_buffer")
+            and self.mem_pool_host.kv_buffer is None
+            and (
+                self.storage_config is None
+                or self.storage_config.unified_pool_plans is None
+            )
+        )
 
     def _is_mha_draft_sidecar(self, pool_name: Optional[str]) -> bool:
         if self.backend_name != "mooncake" or pool_name not in (
@@ -363,6 +387,8 @@ class MockHiCacheStorage(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
+        if self._has_logical_only_kv_anchor():
+            return [True] * len(keys)
         return self._lookup_hits(keys)
 
     def batch_set_v1(
@@ -371,7 +397,8 @@ class MockHiCacheStorage(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        self.batch_set(keys)
+        if not self._has_logical_only_kv_anchor():
+            self.batch_set(keys)
         return [True] * len(keys)
 
     def exists(self, key: str) -> bool:
@@ -395,7 +422,12 @@ class MockHiCacheStorage(HiCacheStorage):
             return PoolTransferResult(0, {}, [])
 
         transfers = list(pool_transfers or ())
-        kv_resolved = [self._resolve_keys(key, PoolName.KV) for key in keys]
+        logical_kv_anchor = self._has_logical_only_kv_anchor()
+        kv_resolved = (
+            []
+            if logical_kv_anchor
+            else [self._resolve_keys(key, PoolName.KV) for key in keys]
+        )
         pool_resolved = {
             transfer.name: [self._resolve_keys(key, transfer.name) for key in keys]
             for transfer in transfers
@@ -407,13 +439,17 @@ class MockHiCacheStorage(HiCacheStorage):
             for stem in stems
         )
 
-        kv_pages = next(
-            (
-                i
-                for i, stems in enumerate(kv_resolved)
-                if not all(stem in existing for stem in stems)
-            ),
-            len(keys),
+        kv_pages = (
+            len(keys)
+            if logical_kv_anchor
+            else next(
+                (
+                    i
+                    for i, stems in enumerate(kv_resolved)
+                    if not all(stem in existing for stem in stems)
+                ),
+                len(keys),
+            )
         )
         hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
         restorable = list(range(1, kv_pages + 1))

@@ -9,6 +9,7 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sglang_simulator.simulation.sglang.hicache_storage as storage_mod
@@ -16,6 +17,9 @@ import torch
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
 from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.simulation.sglang.cache_controller import (
+    _complete_sidecar_prefetch,
+)
 from sglang_simulator.simulation.sglang.hicache_storage import (
     C_StorageBackendFactory,
     MockHiCacheStorage,
@@ -42,6 +46,7 @@ from sglang.srt.mem_cache.hicache_storage import (  # noqa: E402
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
+    PoolTransferResult,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout  # noqa: E402
 from sglang.srt.mem_cache.storage.backend_factory import (  # noqa: E402
@@ -240,6 +245,8 @@ def test_backend_factory_supports_registered_backends_and_rejects_unknown(
         mooncake = StorageBackendFactory.create_backend("mooncake", cfg, None)
         file_store = StorageBackendFactory.create_backend("file", cfg, None)
         try:
+            assert mooncake.rank_keyed_mha_drafts is True
+            assert file_store.rank_keyed_mha_drafts is False
             idx = torch.arange(2, dtype=torch.int64)
             assert mooncake.batch_set_v1(["h0", "h1"], idx) == [True, True]
             assert file_store.batch_get_v1(["h0", "h1", "h2"], idx) == [
@@ -338,14 +345,6 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
 
         # Verify scheduler-driven hybrid prefetch populates extra_pool_hit_pages
         # and marks pool_transfers_done so UnifiedRadixCache retains sidecar hits.
-        from types import SimpleNamespace
-
-        from sglang_simulator.simulation.sglang.cache_controller import (
-            _complete_sidecar_prefetch,
-        )
-
-        from sglang.srt.mem_cache.hicache_storage import PoolTransferResult
-
         swa_transfer = PoolTransfer(
             name=PoolName.SWA,
             keys=["k0", "k1"],
@@ -371,6 +370,44 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
         assert op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 2}
     finally:
         store.close()
+
+    # Logical-only KV anchor (mem_pool_host.kv_buffer is None, e.g. DeepSeek-V4
+    # on Mooncake): only v2 sidecar pools are written, yet batch_exists_v2 must
+    # still report the sidecar-bounded prefix and Mooncake must reject unified_pool_plans.
+    anchor_store = MockHiCacheStorage(
+        storage_config=_make_storage_config(model_name="dsv4-mla-bf16"),
+        mem_pool_host=SimpleNamespace(kv_buffer=None),
+        storage_path=str(tmp_path / "logical_anchor.db"),
+        backend_name="mooncake",
+    )
+    try:
+        idx = torch.arange(4, dtype=torch.int64)
+        assert anchor_store.batch_set_v1(pages[:2], idx) == [True, True]
+        assert anchor_store.batch_get_v1(pages[:2], idx) == [True, True]
+        anchor_store.batch_set_v2(
+            [
+                PoolTransfer(
+                    name=PoolName.DEEPSEEK_V4_C128,
+                    keys=["k1", "k3"],
+                    hit_policy=PoolHitPolicy.BLOCK_GROUPS,
+                    block_pages=2,
+                )
+            ]
+        )
+        anchor_res = anchor_store.batch_exists_v2(pages, [queries[1]])
+        assert anchor_res.kv_hit_pages == 4
+        assert anchor_res.restorable_prefix_pages == [2, 4]
+    finally:
+        anchor_store.close()
+
+    with pytest.raises(NotImplementedError, match="requires the file backend"):
+        MockHiCacheStorage(
+            storage_config=_make_storage_config(
+                unified_pool_plans={PoolName.KV: SimpleNamespace(suffixes=["s0"])}
+            ),
+            storage_path=str(tmp_path / "invalid_mc_unified.db"),
+            backend_name="mooncake",
+        )
 
 
 def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
