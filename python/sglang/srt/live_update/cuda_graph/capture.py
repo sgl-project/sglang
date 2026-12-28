@@ -55,7 +55,7 @@ def _probe(fn):
     g = torch.cuda.CUDAGraph(keep_graph=True)
     with get_registry().suspended(), torch.cuda.graph(g):
         fn()
-    nodes = driver.kernel_nodes(driver.as_graph(g.raw_cuda_graph()))
+    nodes = driver.kernel_nodes(driver.as_graph(g.raw_cuda_graph()), allow_events=False)
     return [(KernelRef(name=k.name, func=k.func), k.launch) for k in nodes]
 
 

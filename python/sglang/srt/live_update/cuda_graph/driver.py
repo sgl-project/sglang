@@ -101,13 +101,16 @@ class KernelNode:
         )
 
 
-def kernel_nodes(graph) -> list[KernelNode]:
-    """Never skip a node that could hide a module reference or side effect."""
+def kernel_nodes(graph, *, allow_events: bool = True) -> list[KernelNode]:
+    """Scan a template without modifying its events. Launcher probes must reject them."""
     kernels = []
     for node in nodes(graph):
         kind = node_kind(node)
         if kind == "kernel":
             kernels.append(kernel_node_at(node))
+        elif allow_events and kind in ("event_record", "event_wait"):
+            # Cloning preserves the event and its dependencies. It is not spliceable.
+            continue
         elif kind not in ("memset", "empty"):
             raise GraphUpdateRefused(f"unsupported graph node: {kind}")
     return kernels
@@ -234,6 +237,10 @@ def node_kind(node) -> str:
         return "memset"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY:
         return "empty"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD:
+        return "event_record"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT:
+        return "event_wait"
     return f"other ({t})"
 
 
