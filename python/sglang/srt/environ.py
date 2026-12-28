@@ -2279,6 +2279,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Token budget of the encoded chat-segment cache, per tokenizer; one entry holds at
+    # most an eighth. Full: about 260 MB with large entries, 1 GB with two-token ones.
+    SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS = EnvInt(1 << 23)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2459,6 +2462,10 @@ class Envs:
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+    # gfx950 DeepSeek-V4 attention block (layers/attention/dsv4/hip_attn_block.py): verify
+    # wqkv_a split-K reduce fused with q_norm + quant, bf16 compressor input, and ck_tile
+    # wo_b / wq_b instances for some prefill row counts; bit-equal to the stock path.
+    SGLANG_HIP_DSV4_ATTN_BLOCK = EnvBool(False)
     # gfx950 shared-expert SwiGLU + MXFP8 quant (the native / aiter down_proj operand) on the
     # FlyDSL flat-chunk kernel instead of Triton, from MIN_M rows; bit-equal output.
     SGLANG_HIP_SILU_MXFP8_FLYDSL = EnvBool(False)
@@ -2477,12 +2484,19 @@ class Envs:
     # When SGLANG_NPU_DSV41_FLASHMLA_PREFILL is enabled, fuse Q-RoPE + sparse attention +
     # inverse O-RoPE + per-32 MXFP8 cast into flash_mla.fused_norm_rope_attn_rope_cast.prefill.
     SGLANG_NPU_DSV41_FUSED_FLASHMLA_PREFILL = EnvBool(True)
+    # gfx950 DSv4 attention projections: tuned per-M routes for wqkv_a (N=2048, K=7168),
+    # and for o_proj a 16-row pre-shuffle of wo_a plus FlyDSL wo_a / wo_b tiles.
+    SGLANG_HIP_DSV4_WQKV_A_GEMM = EnvBool(False)
+    SGLANG_HIP_DSV4_O_PROJ_GEMM = EnvBool(False)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
     # CUDA: fuse inverse RoPE into the UE8M0 FP8 wo_a activation quantization.
     # Off by default; requires the FP8 wo_a path.
     SGLANG_OPT_FP8_WO_A_FUSED_INVROPE = EnvBool(False)
+    # SM103a (GB300): Split-K=2 2-CTA cluster DSMEM MXFP8 wo_a_einsum kernel for
+    # DeepSeek-V4.1 mega attention (M <= 128, G=8, N=1024, K=4096).
+    SGLANG_OPT_DSV41_SM103_WO_A_EINSUM = EnvBool(False)
     # ROCm gfx950 TP-only: overlap wo_b's all-reduce with its GEMM through mori
     # cco. Off by default: it reserves a symmetric window outside torch's
     # allocator, so a run that enables it wants a lower --mem-fraction-static.
