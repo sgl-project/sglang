@@ -98,6 +98,10 @@ from sglang.srt.disaggregation.utils import (
     pp_local_result_key,
     state_wire,
 )
+from sglang.srt.disaggregation.zmq_socket_cache import (
+    ZmqPushSocketCache,
+    max_cached_endpoints_for_context,
+)
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
@@ -527,8 +531,8 @@ class CommonKVManager(BaseKVManager):
 
         # bind zmq socket
         self._zmq_ctx = zmq.Context()
-        # Raise libzmq's per-context socket cap because this manager caches two
-        # sockets per decode endpoint, so large fleets can exceed the default.
+        # Raise libzmq's per-context socket cap because each monitored endpoint
+        # uses three libzmq sockets (PUSH plus the inproc monitor PAIR).
         self._zmq_ctx.set(
             zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get()
         )
@@ -540,10 +544,18 @@ class CommonKVManager(BaseKVManager):
         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
         self._status_lock = threading.Lock()
         self._closed_rooms: OrderedDict[int, None] = OrderedDict()
-        self._socket_cache: Dict[str, zmq.Socket] = {}
-        self._monitor_cache: Dict[str, zmq.Socket] = {}
-        self._socket_send_locks: Dict[str, threading.Lock] = {}
-        self._socket_lock = threading.Lock()
+        self._outbound_sockets = ZmqPushSocketCache(
+            ctx=self._zmq_ctx,
+            max_entries=max_cached_endpoints_for_context(
+                self._zmq_ctx,
+                reserved_sockets=1,
+                monitor_disconnect=True,
+            ),
+            send_timeout_ms_fn=self._outbound_send_timeout_ms,
+            monitor_disconnect=True,
+            reconnect_ivl=-1,
+            tcp_keepalive=True,
+        )
         self.failure_records: Dict[int, str] = {}
         self.failure_lock = threading.Lock()
         # Change only through _add_staging_outstanding / _pop_staging_outstanding:
@@ -2660,59 +2672,23 @@ class CommonKVManager(BaseKVManager):
         self._registered_generation = _prefill_generation_of(response.headers)
         logger.debug("Prefill successfully registered to bootstrap server.")
 
-    def _connect(self, endpoint: str, is_ipv6: bool = False):
-        with self._socket_lock:
-            sock = self._socket_cache.get(endpoint)
-            if sock is not None:
-                monitor = self._monitor_cache.get(endpoint)
-                disconnected = False
-                if monitor is not None:
-                    try:
-                        monitor.recv_multipart(zmq.NOBLOCK)
-                        disconnected = True
-                    except zmq.Again:
-                        pass
-                    except zmq.ZMQError:
-                        disconnected = True
-                if not disconnected:
-                    return sock
-                sock.close(linger=0)
-                if monitor is not None:
-                    monitor.close()
-                self._socket_cache.pop(endpoint, None)
-                self._monitor_cache.pop(endpoint, None)
+    def _outbound_send_timeout_ms(self) -> int:
+        return (
+            envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000
+            if self.defer_decode_allocation
+            else 30000
+        )
 
-            sock = self._zmq_ctx.socket(zmq.PUSH)
-            if is_ipv6:
-                sock.setsockopt(zmq.IPV6, 1)
-            sock.setsockopt(zmq.RECONNECT_IVL, -1)
-            sock.setsockopt(
-                zmq.SNDTIMEO,
-                envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000
-                if self.defer_decode_allocation
-                else 30000,
-            )
-            sock.setsockopt(zmq.LINGER, 0)
-            sock.setsockopt(zmq.TCP_KEEPALIVE, 1)
-            sock.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 30)
-            sock.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 5)
-            sock.setsockopt(zmq.TCP_KEEPALIVE_CNT, 3)
-            sock.connect(endpoint)
-            self._socket_cache[endpoint] = sock
-            self._monitor_cache[endpoint] = sock.get_monitor_socket(
-                zmq.EVENT_DISCONNECTED
-            )
-            self._socket_send_locks.setdefault(endpoint, threading.Lock())
-            return sock
+    def _connect(self, endpoint: str, is_ipv6: bool = False):
+        sock, _ = self._outbound_sockets.get_or_connect(endpoint, is_ipv6=is_ipv6)
+        return sock
 
     def _send_multipart_locked(
         self, endpoint: str, parts: List[bytes], is_ipv6: bool = False
     ):
         # Cached sockets are shared across sender threads and zmq sockets are
         # not thread-safe; serialize sends per endpoint.
-        sock = self._connect(endpoint, is_ipv6=is_ipv6)
-        with self._socket_send_locks[endpoint]:
-            sock.send_multipart(parts)
+        self._outbound_sockets.send_multipart(endpoint, parts, is_ipv6=is_ipv6)
 
     def get_mha_kv_ptrs_with_pp(
         self,
@@ -3652,9 +3628,18 @@ class CommonKVReceiver(BaseKVReceiver):
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
-    _socket_cache = {}
-    _socket_locks = {}
-    _global_lock = threading.Lock()
+    _outbound_sockets = ZmqPushSocketCache(
+        ctx=_ctx,
+        max_entries=max_cached_endpoints_for_context(
+            _ctx,
+            reserved_sockets=0,
+            monitor_disconnect=False,
+        ),
+        # Bound send so a dead peer cannot block the scheduler forever.
+        send_timeout_ms_fn=lambda: (
+            envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000
+        ),
+    )
 
     def __init__(
         self,
@@ -3987,59 +3972,19 @@ class CommonKVReceiver(BaseKVReceiver):
 
     @classmethod
     def _connect(cls, endpoint: str, is_ipv6: bool = False):
-        with cls._global_lock:
-            if endpoint not in cls._socket_cache:
-                sock = cls._ctx.socket(zmq.PUSH)
-                if is_ipv6:
-                    sock.setsockopt(zmq.IPV6, 1)
-                sock.setsockopt(zmq.LINGER, 0)
-                # Bound send so a dead peer cannot block the scheduler forever.
-                sock.setsockopt(
-                    zmq.SNDTIMEO,
-                    envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000,
-                )
-                sock.connect(endpoint)
-                cls._socket_cache[endpoint] = sock
-                cls._socket_locks[endpoint] = threading.Lock()
-            return cls._socket_cache[endpoint], cls._socket_locks[endpoint]
+        return cls._outbound_sockets.get_or_connect(endpoint, is_ipv6=is_ipv6)
 
     @classmethod
     def disconnect_endpoint(cls, endpoint: str):
-        with cls._global_lock:
-            sock = cls._socket_cache.pop(endpoint, None)
-            lock = cls._socket_locks.pop(endpoint, None)
-        if sock:
-            if lock:
-                with lock:
-                    sock.close()
-            else:
-                sock.close()
+        if cls._outbound_sockets.disconnect(endpoint):
             logger.debug(f"Disconnected stale ZMQ PUSH socket (receiver): {endpoint}")
 
     @classmethod
     def close_all_sockets(cls):
         """Close all cached PUSH sockets on role switch, keeping ``_ctx`` reusable."""
-        with cls._global_lock:
-            entries = list(cls._socket_cache.items())
-            locks = cls._socket_locks.copy()
-            cls._socket_cache.clear()
-            cls._socket_locks.clear()
-
-        # Close outside _global_lock: _connect drops it before the per-endpoint lock.
-        for endpoint, sock in entries:
-            lock = locks.get(endpoint)
-            try:
-                if lock:
-                    with lock:
-                        sock.close(linger=0)
-                else:
-                    sock.close(linger=0)
-            except Exception:
-                logger.exception(
-                    f"Failed to close ZMQ PUSH socket (receiver): {endpoint}"
-                )
-        if entries:
-            logger.debug(f"Closed {len(entries)} receiver ZMQ PUSH socket(s)")
+        closed = cls._outbound_sockets.close_all()
+        if closed:
+            logger.debug(f"Closed {closed} receiver ZMQ PUSH socket(s)")
 
     @property
     def wire_version(self) -> WireVersion:

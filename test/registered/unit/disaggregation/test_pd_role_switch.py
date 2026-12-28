@@ -297,9 +297,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m.executors = [concurrent.futures.ThreadPoolExecutor(1) for _ in range(3)]
         m.server_socket = MagicMock()
         m._zmq_ctx = MagicMock()
-        m._socket_lock = threading.Lock()
-        m._socket_cache = {}
-        m._monitor_cache = {}
+        m._outbound_sockets = MagicMock()
         m.transport = MagicMock()
         m._tp_up_scratch = MagicMock()
         m.request_status = MagicMock(spec=PPConsensusStore)
@@ -441,13 +439,7 @@ class TestMooncakeBootstrapThreadRobustness(unittest.TestCase):
         # ABORT for an unknown room takes the "ignoring" branch and still
         # ACKs, giving a side-effect-free probe of the receive loop.
         m.request_status = {}
-        m._socket_send_locks = {}
-
-        def _connect(endpoint, is_ipv6=False):
-            m._socket_send_locks.setdefault(endpoint, threading.Lock())
-            return m._connect.return_value
-
-        m._connect = MagicMock(side_effect=_connect)
+        m._send_multipart_locked = MagicMock()
         self.m = m
         self._push = self._ctx.socket(zmq.PUSH)
         self._push.connect(f"tcp://127.0.0.1:{port}")
@@ -471,7 +463,7 @@ class TestMooncakeBootstrapThreadRobustness(unittest.TestCase):
         )
 
     def _wait_acks(self, n, timeout=10.0):
-        send = self.m._connect.return_value.send_multipart
+        send = self.m._send_multipart_locked
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if send.call_count >= n:

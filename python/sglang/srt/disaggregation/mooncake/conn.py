@@ -547,19 +547,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.transfer_queues = []
 
         # Close cached PUSH sockets (used by _connect for status sync).
-        with self._socket_lock:
-            for sock in self._socket_cache.values():
-                try:
-                    sock.close(linger=0)
-                except Exception:
-                    pass
-            for monitor in self._monitor_cache.values():
-                try:
-                    monitor.close()
-                except Exception:
-                    pass
-            self._socket_cache.clear()
-            self._monitor_cache.clear()
+        self._outbound_sockets.close_all()
 
         try:
             self.server_socket.close(linger=0)
