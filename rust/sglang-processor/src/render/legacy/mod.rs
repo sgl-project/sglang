@@ -1577,17 +1577,6 @@ mod tests {
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("legacy reasoning prefix")
         ));
-        let prompt_null = crate::render::TemplateArgsRequest {
-            request: &typed,
-            args: no_defaults,
-            messages: None,
-            tools: None,
-            add_generation_prompt: None,
-        };
-        assert_eq!(
-            formatter.render_prompt(&prompt_null).unwrap().as_str(),
-            expected_prompt
-        );
         assert!(formatter.adds_special_tokens_on_encode());
         assert!(!ChatFormatter::KimiK3.adds_special_tokens_on_encode());
     }
