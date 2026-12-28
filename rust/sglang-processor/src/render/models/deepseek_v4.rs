@@ -680,6 +680,7 @@ fn attach_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn message_tools_validation_stripping_and_tool_choice_parity() {
