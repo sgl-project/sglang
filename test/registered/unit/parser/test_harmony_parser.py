@@ -289,6 +289,23 @@ class TestHarmonyParser(CustomTestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].event_type, "reasoning")
 
+    def test_split_analysis_end_marker(self):
+        marker = "<|end|>"
+        for split in range(1, len(marker)):
+            with self.subTest(split=split):
+                parser = HarmonyParser()
+                events = parser.parse(
+                    "<|channel|>analysis<|message|>thought" + marker[:split]
+                )
+                self.assertEqual([e.content for e in events], ["thought"])
+                events += parser.parse(
+                    marker[split:] + "<|channel|>final<|message|>answer<|return|>"
+                )
+                self.assertEqual(
+                    [(e.event_type, e.content) for e in events if e.content],
+                    [("reasoning", "thought"), ("normal", "answer")],
+                )
+
     def test_strategy_selection_text(self):
         """Test automatic strategy selection for text format."""
         events = self.parser.parse("analysis test content")

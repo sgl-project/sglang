@@ -237,10 +237,12 @@ class CanonicalStrategy:
 
         # Extract partial content after <|message|>
         content_start = tokens[message_pos].end
-        content = text[content_start:]
+        content, hold = prefix_hold(text[content_start:], ["<|end|>", "<|call|>"])
+        if hold and not content:
+            return None
 
         # Return partial reasoning content and preserve the channel structure for next parse
-        remaining_text = text[tokens[start_pos].start : content_start]
+        remaining_text = text[tokens[start_pos].start : content_start] + hold
         return Event("reasoning", content), remaining_text
 
     def _extract_channel_type(self, header_text: str) -> Optional[str]:
