@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import triton
+from packaging.version import InvalidVersion, Version
 
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import get_device_name, is_gfx95_supported, is_hip, is_xpu
@@ -116,24 +117,25 @@ def get_moe_configs(
 
     # Discover available triton config dirs on disk and search newest-first.
     configs_root = os.path.join(config_dir, "configs")
-    available_versions = sorted(
-        (
-            d.removeprefix("triton_").replace("_", ".")
-            for d in os.listdir(configs_root)
-            if d.startswith("triton_")
-        ),
-        key=lambda v: tuple(int(x) for x in v.split(".")),
-        reverse=True,
-    )
+    available_versions = []
+    with os.scandir(configs_root) as entries:
+        for entry in entries:
+            if (
+                entry.name == version_dir
+                or not entry.name.startswith("triton_")
+                or not entry.is_dir()
+            ):
+                continue
+            version = entry.name.removeprefix("triton_").replace("_", ".")
+            try:
+                parsed_version = Version(version)
+            except InvalidVersion:
+                continue
+            # Version can normalize suffixes, so keep the actual directory name.
+            available_versions.append((parsed_version, entry.name))
 
-    for try_triton_version in available_versions:
-        if try_triton_version == triton_version:
-            continue
-        try_config_file_path = os.path.join(
-            configs_root,
-            f"triton_{try_triton_version.replace('.', '_')}",
-            json_file_name,
-        )
+    for try_triton_version, directory in sorted(available_versions, reverse=True):
+        try_config_file_path = os.path.join(configs_root, directory, json_file_name)
         if os.path.exists(try_config_file_path):
             with open(try_config_file_path) as f:
                 logger.warning(
