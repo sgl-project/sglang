@@ -901,9 +901,19 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 if verdict is not written:
                     written.copy_(reference)
             return
-        dec[:, :, start : start + count].copy_(
-            self._blended_frames(part, overlap)[:, :, :count]
-        )
+        dst = dec[:, :, start : start + count]
+        if overlap is None:
+            dst.copy_(part[:, :, :count])
+            return
+
+        # Keep the full blend ramp even if padding trims the write inside it.
+        extent = min(self.frame_overlap, overlap.shape[2], part.shape[2])
+        if extent:
+            blended = self.blend(overlap, part[:, :, :extent], extent, dim=-3)
+            written = min(extent, count)
+            dst[:, :, :written].copy_(blended[:, :, :written])
+        if count > extent:
+            dst[:, :, extent:].copy_(part[:, :, extent:count])
 
     def _decode_temporal_streaming(
         self, z, z_head, z_tail, num_chunks, pad_tokens, on_frames
