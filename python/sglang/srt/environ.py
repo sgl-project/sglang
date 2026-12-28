@@ -1699,6 +1699,17 @@ class Envs:
     # Opt-in SM103 dual-half parallel fused EH RMSNorm (H=4096 BF16, PDL off).
     SGLANG_OPT_EH_NORM_SM103 = EnvBool(False)
     SGLANG_OPT_EH_NORM_SM103_HALF_WARPS = EnvInt(4)
+    # NextN draft: the embedding gather (replicated BF16 table) folded into the
+    # SM103 eh_norm kernel (needs SGLANG_OPT_EH_NORM_SM103).
+    SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED = EnvBool(False)
+    # NextN draft layer's TP boundaries on the push-plane all-reduce fusion:
+    # post-attn AR + residual + RMSNorm, and (with SGLANG_NEXTN_MOE_DEFER_FINALIZE)
+    # MoE finalize + shared add + AR + residual + final norm. EXTEND also on the
+    # draft extend.
+    SGLANG_OPT_NEXTN_DRAFT_AR_FUSION = EnvBool(False)
+    SGLANG_OPT_NEXTN_DRAFT_AR_FUSION_EXTEND = EnvBool(False)
+    # NextN draft forward: create the zero buffer at its first use.
+    SGLANG_OPT_NEXTN_LAZY_ZERO_BUFFER = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")

@@ -175,7 +175,10 @@ def final_norm(
         if residual is None:
             raise RuntimeError("invalid final deferred MoE handoff")
         hidden_states, residual = finalize_norm.finalize(
-            handoff=hidden_states, residual=residual, gamma=layernorm.gemma_weight
+            handoff=hidden_states,
+            residual=residual,
+            # An RMSNorm final norm (the NextN draft's shared_head.norm) has no gemma_weight.
+            gamma=getattr(layernorm, "gemma_weight", None),
         )
         if capture is not None:
             capture(residual)

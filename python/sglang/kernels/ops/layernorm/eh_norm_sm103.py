@@ -6,6 +6,7 @@ Environment controls:
   - SGLANG_OPT_EH_NORM_SM103_HALF_WARPS=4 : warps per half-CTA (2, 4, or 8; default 4)
   - SGLANG_OPT_EH_NORM_CACHE_DIR=<dir>    : override torch extension build directory
 """
+
 from __future__ import annotations
 
 import os
@@ -42,9 +43,7 @@ def _load_extension():
     build_dir = os.environ.get("SGLANG_OPT_EH_NORM_CACHE_DIR")
     if not build_dir:
         base = (
-            os.environ.get("TORCH_EXTENSIONS_DIR")
-            or os.environ.get("TMPDIR")
-            or "/tmp"
+            os.environ.get("TORCH_EXTENSIONS_DIR") or os.environ.get("TMPDIR") or "/tmp"
         )
         build_dir = str(Path(base) / f"eh_norm_sm103_{arch}")
     Path(build_dir).mkdir(parents=True, exist_ok=True)
@@ -123,6 +122,78 @@ def fused_eh_norm_sm103(
     )
     ext.eh_norm_sm103_run(
         inputs_embeds,
+        previous_hidden,
+        enorm_weight,
+        hnorm_weight,
+        output,
+        float(eps),
+        hw,
+    )
+    return output
+
+
+def is_embed_eh_norm_fused_enabled() -> bool:
+    """SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED=1 (needs SGLANG_OPT_EH_NORM_SM103=1): the NextN draft's embedding
+    gather (and its id cast) runs inside the eh_norm kernel. Bit-exact (same table rows, same kernel math)."""
+    return (
+        is_eh_norm_sm103_enabled() and envs.SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED.get()
+    )
+
+
+def embed_eh_norm_sm103_supported(
+    input_ids: torch.Tensor,
+    table: torch.Tensor,
+    previous_hidden: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+) -> bool:
+    return (
+        input_ids.is_cuda
+        and input_ids.dim() == 1
+        and input_ids.is_contiguous()
+        and input_ids.dtype in (torch.int32, torch.int64)
+        and table.is_cuda
+        and table.dtype == torch.bfloat16
+        and table.dim() == 2
+        and table.shape[1] == 4096
+        and table.stride(1) == 1
+        and previous_hidden.dtype == torch.bfloat16
+        and previous_hidden.dim() == 2
+        and previous_hidden.shape[0] == input_ids.shape[0]
+        and previous_hidden.shape[1] == 4096
+        and previous_hidden.stride(1) == 1
+        and enorm_weight.dtype == torch.bfloat16
+        and hnorm_weight.dtype == torch.bfloat16
+    )
+
+
+def fused_embed_eh_norm_sm103(
+    input_ids: torch.Tensor,
+    table: torch.Tensor,
+    previous_hidden: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float,
+    *,
+    output: Optional[torch.Tensor] = None,
+    half_warps: Optional[int] = None,
+) -> torch.Tensor:
+    """``fused_eh_norm_sm103(table[input_ids], previous_hidden, ...)`` in one launch."""
+    if output is None:
+        output = torch.empty(
+            (input_ids.shape[0], 8192), dtype=table.dtype, device=table.device
+        )
+    if input_ids.shape[0] == 0:
+        return output
+    ext = _load_extension()
+    hw = (
+        int(envs.SGLANG_OPT_EH_NORM_SM103_HALF_WARPS.get())
+        if half_warps is None
+        else int(half_warps)
+    )
+    ext.eh_norm_sm103_gather_run(
+        input_ids,
+        table,
         previous_hidden,
         enorm_weight,
         hnorm_weight,
