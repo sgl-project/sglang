@@ -15,6 +15,7 @@
 # ==============================================================================
 import copy
 import json
+import math
 from typing import Iterable, List, Optional, Set, Tuple
 
 import einops
@@ -204,8 +205,19 @@ class Gemma3Attention(nn.Module):
             self.sliding_window = get_attention_sliding_window_size(config)
         else:
             # Global attention. Use the values in config.json.
-            self.rope_theta = rope_params["full_attention"].get("rope_theta", 1000000.0)
+            global_rope = rope_params["full_attention"]
+            self.rope_theta = global_rope.get("rope_theta", 1000000.0)
             self.rope_scaling = {"rope_type": "default"}
+            if (
+                _is_cpu
+                and _is_cpu_amx_available
+                and global_rope.get("rope_type") == "linear"
+            ):
+                # AMX uses this cache instead of the model-level position embeddings.
+                # Gemma 3 already includes the linear factor in its context length.
+                factor = float(global_rope["factor"])
+                self.rope_scaling = {"rope_type": "linear", "factor": factor}
+                max_position_embeddings = math.ceil(max_position_embeddings / factor)
             self.sliding_window = None
         self.rotary_emb = get_rope(
             self.head_dim,
