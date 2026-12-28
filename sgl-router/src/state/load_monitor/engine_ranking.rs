@@ -90,7 +90,8 @@ fn compare_prefill_load(
         .then_with(|| prefill_load_key(left).cmp(&prefill_load_key(right)))
 }
 
-/// Ranks decode engines by per-DP-rank active occupancy without treating unknown capacity as zero.
+/// Ranks decode engines by per-DP-rank active occupancy; an engine that does
+/// not report KV capacity ranks behind one that does.
 pub(crate) fn compare_decode_engines(
     left: &Arc<Worker>,
     right: &Arc<Worker>,

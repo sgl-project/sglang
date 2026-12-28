@@ -35,7 +35,7 @@ use sglang_processor::openai::OpenAiSettings;
 use tracing::warn;
 use url::Url;
 
-use crate::state::kv_events::{EventConfig, RankEndpoints};
+use crate::state::kv_events::{format_tcp_endpoint, EventConfig, RankEndpoints};
 
 /// Default timeout for `/server_info`. Conservative for a small JSON
 /// payload served by SGLang's HTTP server.
@@ -408,13 +408,27 @@ pub(crate) fn resolve_event_config(
             }
             raw_hosts
                 .into_iter()
-                .map(|raw| {
+                .enumerate()
+                .map(|(dp_rank, raw)| {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() || is_wildcard_host(trimmed) {
-                        host.clone()
-                    } else {
-                        trimmed.to_owned()
+                        return host.clone();
                     }
+                    // Same trust boundary as `rank_endpoints`: a host that fails
+                    // concrete-endpoint validation (loopback on a remote worker,
+                    // malformed) falls back to the default host.
+                    if validate_concrete_tcp_endpoint(&format_tcp_endpoint(trimmed, 1), allow_loopback)
+                        .is_none()
+                    {
+                        warn!(
+                            worker_url = %worker_url,
+                            dp_rank,
+                            advertised_host = %trimmed,
+                            "introspect: dp_rank_hosts entry is not a dialable host; falling back to default host"
+                        );
+                        return host.clone();
+                    }
+                    trimmed.to_owned()
                 })
                 .collect()
         }
@@ -962,6 +976,44 @@ mod tests {
             .expect("kv_events present");
         assert!(cfg_null.dp_rank_hosts.is_empty());
         assert_eq!(cfg_null.host_for_rank(1), "127.0.0.1");
+    }
+
+    /// `dp_rank_hosts` entries cross the same trust boundary as
+    /// `rank_endpoints`: loopback on a remote worker and malformed hosts
+    /// fall back to the default host instead of being dialed.
+    #[test]
+    fn dp_rank_hosts_reject_loopback_and_malformed_hosts_on_remote_workers() {
+        let block: KvEventsBlock = serde_json::from_value(json!({
+            "publisher": "zmq",
+            "endpoint_host": "*",
+            "endpoint_port_base": 5557,
+            "dp_rank_hosts": ["127.0.0.1", "localhost", "bad host", "a/b", "192.0.2.9", "fd00::9"],
+            "topic": "",
+            "block_size": 64,
+            "dp_size": 6,
+        }))
+        .unwrap();
+        let cfg = resolve_event_config(block, "http://10.0.0.5:30000", false);
+        assert_eq!(cfg.host, "10.0.0.5");
+        for rank in 0..4 {
+            assert_eq!(cfg.host_for_rank(rank), "10.0.0.5", "rank {rank}");
+        }
+        assert_eq!(cfg.host_for_rank(4), "192.0.2.9");
+        assert_eq!(cfg.host_for_rank(5), "fd00::9");
+
+        let loopback_block: KvEventsBlock = serde_json::from_value(json!({
+            "publisher": "zmq",
+            "endpoint_host": "*",
+            "endpoint_port_base": 5557,
+            "dp_rank_hosts": ["127.0.0.2", "::1"],
+            "topic": "",
+            "block_size": 64,
+            "dp_size": 2,
+        }))
+        .unwrap();
+        let cfg = resolve_event_config(loopback_block, "http://127.0.0.1:30000", false);
+        assert_eq!(cfg.host_for_rank(0), "127.0.0.2");
+        assert_eq!(cfg.host_for_rank(1), "::1");
     }
 
     #[tokio::test]

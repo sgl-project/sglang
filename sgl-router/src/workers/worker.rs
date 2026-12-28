@@ -465,8 +465,8 @@ pub struct Worker {
     /// Timestamped dispatches per DP rank, claimed only by
     /// [`Worker::dp_rank_timestamped_guard`].
     dp_rank_slots: Arc<[SlotRegistry]>,
-    /// Round-robin position over this worker's DP ranks (starts at 0 for
-    /// deterministic `--dp-rank-policy round_robin`).
+    /// Round-robin position over this worker's DP ranks, randomly seeded so
+    /// fresh router replicas do not synchronize onto the same starting rank.
     dp_rank_turn: AtomicUsize,
     /// Randomly seeded tie-break position for load-based DP-rank policies so
     /// fresh router replicas do not synchronize onto rank 0 at startup.
