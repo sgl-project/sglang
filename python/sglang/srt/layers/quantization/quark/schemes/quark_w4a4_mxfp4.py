@@ -426,9 +426,7 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
             w = _dequant_mxfp4_to_bf16(layer.weight.data, layer.weight_scale.data)
             # Store in the activation dtype (bf16 by default) so F.linear matches
             # x.dtype -- a no-op for bf16, and keeps FP16-activation models working.
-            layer.weight = torch.nn.Parameter(
-                w.to(self.out_dtype), requires_grad=False
-            )
+            layer.weight = torch.nn.Parameter(w.to(self.out_dtype), requires_grad=False)
             # FP4 block scales are folded into the bf16 weight; drop them.
             layer.weight_scale = None
             layer.dequantized_bf16 = True
