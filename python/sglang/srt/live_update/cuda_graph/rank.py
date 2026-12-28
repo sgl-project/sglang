@@ -7,27 +7,18 @@ The local graph state, receipts and module ownership live in step.py.
 
 from __future__ import annotations
 
-import logging
-from typing import TYPE_CHECKING, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Callable
 
 import torch
-
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphPlan,
     GraphRollbackError,
-    GraphSwap,
     GraphUpdateRefused,
-    KernelCommunication,
 )
-from sglang.srt.live_update.cuda_graph.step import (
-    GraphStep,
-    _adapter_swaps,
-    _graph_inputs,
-)
-from sglang.srt.live_update.kernels import KernelAdapter, KernelBuild
 
 if TYPE_CHECKING:
+    from sglang.srt.live_update.cuda_graph.step import GraphStep
     from sglang.srt.live_update.cuda_graph.updater import GraphReceipt
 
 
@@ -62,59 +53,6 @@ def control_gather(value) -> list:
     )
 
     return control_request_all_gather_object(value)
-
-
-def barrier(group=None) -> None:
-    if world_size(group) > 1:
-        torch.distributed.barrier(group=group)
-
-
-def collective_agree(value: bool | int, group=None) -> bool:
-    """Require at least two ranks and unanimous success or equal positive counts."""
-    # A failed rank must still participate before anyone can launch the next kernel.
-    values = gather(value, group)
-    return len(values) > 1 and value > 0 and all(v == value for v in values)
-
-
-def graph_swaps(
-    adapters: Sequence[KernelAdapter],
-    previous: Sequence[KernelBuild],
-    builds: Sequence[KernelBuild],
-    *,
-    group=None,
-) -> Optional[list[GraphSwap]]:
-    """Agree on every adapter before any rank can warm up a collective."""
-    try:
-        jobs = _graph_inputs(adapters, previous, builds)
-        signature = (
-            None
-            if jobs is None
-            else [
-                (
-                    a.family,
-                    mode.value,
-                    len(old),
-                    [(b.name, b.digest) for b in (*old, *new)],
-                )
-                for a, old, new, mode, _ in jobs
-            ]
-        )
-    except Exception:
-        # A metadata error is a failed vote, not an early return on this rank.
-        logging.getLogger(__name__).exception("Cannot determine graph communication")
-        jobs = signature = None
-    votes = gather(signature, group)
-    if jobs is None or any(other != signature for other in votes):
-        return None
-
-    # Run at most one collective adapter, before any local probe can fail.
-    jobs.sort(key=lambda job: job[3] is not KernelCommunication.COLLECTIVE)
-    if jobs and jobs[0][3] is KernelCommunication.COLLECTIVE:
-        if len(votes) < 2 or (
-            len(jobs) > 1 and jobs[1][3] is KernelCommunication.COLLECTIVE
-        ):
-            return None
-    return _adapter_swaps(jobs, group)
 
 
 def agree_graph_plans(
@@ -167,7 +105,7 @@ def agree_apply_results(
     # holding a new receipt may pop it. All ranks must vote on cleanup.
     if receipt is not None:
         try:
-            step.undo()
+            step.undo(expected=receipt)
         except Exception as exc:
             rollback_error = f"rank {rank_id()}: {exc}"
     failures = [e for e in gather(rollback_error) if e]
@@ -180,11 +118,3 @@ def agree_apply_results(
         )
         raise GraphRollbackError(step.rollback_error)
     raise RuntimeError("commit undone on every rank: " + "; ".join(errors))
-
-
-def check_rollback_history(
-    pending: int, sites: int, keep: int, *, gather: Callable
-) -> None:
-    states = gather((pending, sites, keep))
-    if pending != sites or any(state != states[0] for state in states):
-        raise GraphUpdateRefused("ranks disagree on graph rollback history")
