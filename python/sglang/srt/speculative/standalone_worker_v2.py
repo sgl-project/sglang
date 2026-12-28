@@ -1,93 +1,25 @@
-import logging
-from typing import Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
-from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.runtime_context import (
-    get_device,
-    get_parallel,
-    get_schedule,
-    get_spec,
-)
-from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.adaptive_runtime_state import (
-    AdaptiveController,
-)
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
-from sglang.srt.speculative.draft_worker_common import (
-    alloc_draft_runner_memory_pool,
-    build_draft_model_runner,
-)
-from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
-from sglang.srt.speculative.eagle_worker_common import (
-    check_draft_branch_tail_copy,
-)
-from sglang.srt.speculative.eagle_worker_v2 import (
-    EagleDraftWorker,
-    EAGLEWorkerV2,
-    resolve_bf16_draft_logits_processor,
-)
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_utils import (
-    draft_pp_context,
-    draft_tp_context,
-    get_plan_stream,
-)
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from sglang.srt.speculative.adaptive_runtime_state import AdaptiveController
 
 
-class StandaloneDraftWorker(EagleDraftWorker):
-    """Custom EagleDraftWorker that doesn't share embeddings/lm_head with target model."""
+class StandaloneWorkerV2(EAGLEWorkerV2):
+    """EAGLEWorkerV2 variant whose draft model keeps its own embeddings and lm_head."""
 
-    def __init__(
-        self,
-        server_args: ServerArgs,
-        gpu_id: int,
-        nccl_port: int,
-        target_worker: TpModelWorker,
-    ):
-        # copy args
-        self.server_args = server_args
-        self.gpu_id = gpu_id
-        self.target_worker = target_worker
-
-        # Args for easy access
-        self.device = get_device().device
-        self.topk = get_spec().speculative_eagle_topk
-        self.speculative_num_steps = get_spec().speculative_num_steps
-        self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
-        self.speculative_algorithm = SpeculativeAlgorithm.from_string(
-            get_spec().speculative_algorithm
-        )
-
-        self._rebuild_topk1_chain_buffers()
-
+    def _resolve_draft_parallel_layout(self):
         # Retain the target's attention topology when swapping TP groups.
-        self.parallel_layout = resolve_draft_parallel_layout(
+        return resolve_draft_parallel_layout(
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        # Load draft model weights only, under the MoE backends its captures and
-        # forwards (inherited from EagleDraftWorker) run with.
-        with draft_tp_context(self.parallel_layout), draft_pp_context():
-            self.draft_runner = build_draft_model_runner(
-                server_args=server_args,
-                gpu_id=gpu_id,
-                nccl_port=nccl_port,
-                target_model_config=target_worker.model_runner.model_config,
-            )
-
-        self._bf16_draft_logits_processor = resolve_bf16_draft_logits_processor(
-            self.draft_runner.model,
-            hidden_size=self.draft_runner.model_config.hidden_size,
-            vocab_size=self.draft_runner.model_config.vocab_size,
-            tp_size=get_parallel().tp_size,
-        )
-        self.tree_mask_mode = default_tree_mask_mode()
-        self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
-        # draft_forward reads this (set in EagleDraftWorker.__init__, skipped here).
+    def _init_dsa_index_share_state(self) -> None:
         self.index_share_for_mtp_iteration = (
             getattr(
                 self.draft_runner.model_config.hf_config,
@@ -96,89 +28,35 @@ class StandaloneDraftWorker(EagleDraftWorker):
             )
             and self.topk == 1
         )
-        self.dsa_index_topk = None
         self.dsa_seed_topk_width = None
         self.seed_dsa_topk_from_draft_extend = False
-        self.dsa_extend_topk_buf = None
-        # _draft_extend_for_prefill reads this; the KV-only split is for NextN drafts.
-        self.can_split_prefill_draft_extend = False
 
-    def alloc_memory_pool(
-        self,
-        memory_pool_config=None,
-        req_to_token_pool=None,
-        token_to_kv_pool_allocator=None,
-        sampling_params_pool=None,
-    ):
-        """Standalone: allocate pools without sharing embeddings."""
-        self.req_to_token_pool = req_to_token_pool
-        self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        alloc_draft_runner_memory_pool(
-            self.draft_runner,
-            memory_pool_config=memory_pool_config,
-            req_to_token_pool=req_to_token_pool,
-            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
-            sampling_params_pool=sampling_params_pool,
-        )
-        check_draft_branch_tail_copy(
-            self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
-        )
-        self.init_token_map()
-        self.init_lm_head()
+    def _can_split_prefill_draft_extend(self) -> bool:
+        # The KV-only prefill split is for NextN drafts.
+        return False
 
-    def init_lm_head(self):
-        """Override to prevent sharing embeddings and lm_head with target model."""
-        # For standalone worker, we don't share embeddings and lm_head
-        # The draft model uses its own embeddings and lm_head
+    def _maybe_share_embed_before_pool_sizing(self) -> None:
         pass
 
+    def init_lm_head(self) -> None:
+        # Standalone drafts use their own embeddings and lm_head.
+        pass
 
-class StandaloneWorkerV2(EAGLEWorkerV2):
-    def __init__(
-        self,
-        server_args: ServerArgs,
-        gpu_id: int,
-        nccl_port: int,
-        target_worker: TpModelWorker,
-    ):
-        BaseSpecWorker.__init__(self)
-
-        # Parse arguments
-        self.server_args = server_args
-        self.topk = get_spec().speculative_eagle_topk
-        self.speculative_num_steps = get_spec().speculative_num_steps
-        self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
-        self.gpu_id = gpu_id
-        self.device = get_device().device
-        self._target_worker = target_worker
-        self.page_size = get_schedule().page_size
-        self.speculative_algorithm = SpeculativeAlgorithm.from_string(
-            get_spec().speculative_algorithm
-        )
-
-        # Create our custom draft worker that doesn't share embeddings/lm_head
-        self._draft_worker = StandaloneDraftWorker(
-            server_args,
-            gpu_id,
-            nccl_port,
-            target_worker,
-        )
-
+    def _validate_draft_model_config(self) -> None:
         self._validate_vocab_compatibility(
-            target_vocab_size=target_worker.model_runner.model_config.vocab_size,
+            target_vocab_size=self.target_worker.model_runner.model_config.vocab_size,
         )
 
-        self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
-
+    def _init_adaptive_controller(self) -> Optional[AdaptiveController]:
         # TODO: Adaptive speculative
-        self.adaptive_controller: Optional[AdaptiveController] = None
+        return None
 
     def _validate_vocab_compatibility(
         self,
         target_vocab_size: int,
     ) -> None:
         """Raise ValueError if the draft and target vocabularies are incompatible."""
-        draft_vocab_size = self._draft_worker.draft_runner.model_config.vocab_size
+        draft_vocab_size = self.draft_runner.model_config.vocab_size
         if target_vocab_size != draft_vocab_size:
             raise ValueError(
                 f"STANDALONE speculative decoding requires the draft model to share the "

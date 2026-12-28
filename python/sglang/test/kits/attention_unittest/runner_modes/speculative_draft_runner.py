@@ -20,7 +20,7 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
 )
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.srt.speculative.frozen_kv_mtp_cuda_graph_runner import (
     FrozenKVMTPCudaGraphRunner,
 )
@@ -28,7 +28,7 @@ from sglang.srt.speculative.frozen_kv_mtp_info import (
     FrozenKVMTPContext,
     FrozenKVMTPDraftInput,
 )
-from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import FrozenKVMTPDraftWorker
+from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import FrozenKVMTPWorkerV2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     _token_loc as _dsa_token_loc,
@@ -158,7 +158,7 @@ class _TinyDraftModel(nn.Module):
         raise RuntimeError("EAGLEDraftCudaGraphRunner should call worker.draft_forward")
 
 
-class _EagleDraftWorkerHarness:
+class _EagleWorkerHarness:
     def __init__(
         self,
         *,
@@ -184,12 +184,12 @@ class _EagleDraftWorkerHarness:
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
         self._bf16_draft_logits_processor = None
         self.model_runner.forward = model_forward
-        self.draft_forward = MethodType(EagleDraftWorker.draft_forward, self)
+        self.draft_forward = MethodType(EAGLEWorkerV2.draft_forward, self)
         self._build_verify_draft_probs = MethodType(
-            EagleDraftWorker._build_verify_draft_probs, self
+            EAGLEWorkerV2._build_verify_draft_probs, self
         )
         # draft_forward's topk=1 fast path reads these prealloc buffers (built
-        # in EagleDraftWorker.__init__, which the harness skips), so build them
+        # in EAGLEWorkerV2.__init__, which the harness skips), so build them
         # here. _rebuild_topk1_chain_buffers asserts num_draft_tokens ==
         # num_steps + 1; the fast path never reads num_draft_tokens, so pin it.
         self.device = self.model_runner.device
@@ -197,8 +197,8 @@ class _EagleDraftWorkerHarness:
             self.speculative_num_draft_tokens = self.speculative_num_steps + 1
         self._topk1_parents_prealloc = None
         self._topk1_score_indices_prealloc = None
-        EagleDraftWorker._rebuild_topk1_chain_buffers(self)
-        EagleDraftWorker._init_dsa_index_share_state(self)
+        EAGLEWorkerV2._rebuild_topk1_chain_buffers(self)
+        EAGLEWorkerV2._init_dsa_index_share_state(self)
 
     @property
     def draft_model_runner(self):
@@ -243,24 +243,28 @@ class _FrozenKVMTPWorkerHarness:
         )
         self.model_runner.forward = model_forward
         self._hidden_size = settings.hidden_size
-        self.draft_forward = MethodType(FrozenKVMTPDraftWorker.draft_forward, self)
+        self.draft_forward = MethodType(FrozenKVMTPWorkerV2.draft_forward, self)
         self._frozen_kv_target_view = MethodType(
-            FrozenKVMTPDraftWorker._frozen_kv_target_view,
+            FrozenKVMTPWorkerV2._frozen_kv_target_view,
             self,
         )
-        self._set_positions = MethodType(FrozenKVMTPDraftWorker._set_positions, self)
+        self._set_positions = MethodType(FrozenKVMTPWorkerV2._set_positions, self)
         self._init_frozen_kv_metadata = MethodType(
-            FrozenKVMTPDraftWorker._init_frozen_kv_metadata,
+            FrozenKVMTPWorkerV2._init_frozen_kv_metadata,
             self,
         )
         self._init_frozen_kv_metadata_capture_cuda_graph = MethodType(
-            FrozenKVMTPDraftWorker._init_frozen_kv_metadata_capture_cuda_graph,
+            FrozenKVMTPWorkerV2._init_frozen_kv_metadata_capture_cuda_graph,
             self,
         )
         self._init_frozen_kv_metadata_replay_cuda_graph = MethodType(
-            FrozenKVMTPDraftWorker._init_frozen_kv_metadata_replay_cuda_graph,
+            FrozenKVMTPWorkerV2._init_frozen_kv_metadata_replay_cuda_graph,
             self,
         )
+
+    @property
+    def draft_runner(self):
+        return self.model_runner
 
     @property
     def draft_model_runner(self):
@@ -374,7 +378,7 @@ def _build_eagle_draft_fixture(
         settings.speculative_num_steps,
     ).create_decode_backend()
     fixture.runner.draft_attn_backend = draft_attn_backend
-    worker = _EagleDraftWorkerHarness(
+    worker = _EagleWorkerHarness(
         fixture=fixture,
         draft_attn_backend=draft_attn_backend,
         model_forward=adapter.make_model_forward(fixture, settings),
@@ -419,7 +423,7 @@ def _build_frozen_kv_mtp_fixture(
 
 
 def _run_eagle_draft_eager(
-    worker: _EagleDraftWorkerHarness,
+    worker: _EagleWorkerHarness,
     batch: ForwardBatch,
     *,
     init_eager_metadata: Callable[..., None] | None = None,
@@ -441,7 +445,7 @@ def _run_frozen_kv_mtp_eager(
 
 
 def _capture_eagle_draft_graph_runner(
-    worker: _EagleDraftWorkerHarness,
+    worker: _EagleWorkerHarness,
     draft_attn_backend,
     settings: EagleDraftRunnerSettings,
 ) -> EAGLEDraftCudaGraphRunner:
