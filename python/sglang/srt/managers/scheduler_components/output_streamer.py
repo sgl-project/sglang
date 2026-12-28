@@ -270,6 +270,20 @@ class SchedulerOutputStreamer:
         skip_req: Optional[Req] = None,
         is_idle_batch: bool = False,
     ):
+        if not is_idle_batch and not self.has_additional_customized_info:
+            force_interval = DEFAULT_FORCE_STREAM_INTERVAL
+            for req in reqs:
+                if req is skip_req:
+                    continue
+                if (
+                    req.stream
+                    or req.finished()
+                    or len(req.output_ids) % force_interval == 0
+                ):
+                    break
+            else:
+                return
+
         return_hidden_states = any(
             req.return_hidden_states for req in reqs if req is not skip_req
         )

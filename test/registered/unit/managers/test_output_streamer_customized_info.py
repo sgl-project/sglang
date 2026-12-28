@@ -1154,5 +1154,120 @@ class TestOutputStreamerPrefillWeightVersions(unittest.TestCase):
         self.assertIsNone(payload.prefill_weight_versions)
 
 
+class TestOutputStreamerSilentNonStreamFastPath(unittest.TestCase):
+    FORCE_INTERVAL = 50
+
+    def setUp(self):
+        _enter_streamer_scope(self)
+        interval_patch = patch(
+            "sglang.srt.managers.scheduler_components.output_streamer.DEFAULT_FORCE_STREAM_INTERVAL",
+            self.FORCE_INTERVAL,
+        )
+        interval_patch.start()
+        self.addCleanup(interval_patch.stop)
+
+    def test_silent_nonstream_skips_accumulator_and_flushes_at_force_interval(self):
+        outputs = []
+        streamer = _streamer(outputs)
+        req = _FakeReq("r0", [10])
+        interval = self.FORCE_INTERVAL
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.output_streamer._GenerationStreamAccumulator",
+            wraps=_GenerationStreamAccumulator,
+        ) as acc_cls:
+            for step in range(1, interval):
+                req.output_ids = list(range(step))
+                req.output_ids_through_stop = req.output_ids
+                streamer._stream_output_generation([req], False)
+            self.assertEqual(outputs, [])
+            self.assertEqual(acc_cls.call_count, 0)
+
+            req.output_ids = list(range(interval))
+            req.output_ids_through_stop = req.output_ids
+            streamer._stream_output_generation([req], False)
+            self.assertEqual(acc_cls.call_count, 1)
+            self.assertEqual(len(outputs), 1)
+            self.assertEqual(outputs[0].rids, ["r0"])
+            self.assertEqual(list(row_output_ids(outputs[0], 0)), list(range(interval)))
+
+    def test_single_step_finish_streaming_and_staggered_mixed_batches(self):
+        outputs = []
+        streamer = _streamer(outputs)
+
+        # Single-step terminal non-stream request emits immediately.
+        terminal = _FakeReq("term", [7], finished=True)
+        streamer._stream_output_generation([terminal], False)
+        self.assertEqual([o.rids for o in outputs], [["term"]])
+        self.assertTrue(terminal.finished_output)
+
+        # Streaming batch emits on non-multiple-of-interval steps.
+        s0, s1 = _FakeReq("s0", [1]), _FakeReq("s1", [2])
+        s0.stream = s1.stream = True
+        streamer._stream_output_generation([s0, s1], False)
+        self.assertEqual(outputs[-1].rids, ["s0", "s1"])
+
+        # Staggered non-stream + mixed stream/non-stream batches emit due rows only.
+        quiet = _FakeReq("q0", [1, 2])
+        due = _FakeReq("due", list(range(self.FORCE_INTERVAL)))
+        streamer._stream_output_generation([quiet, due], False)
+        self.assertEqual(outputs[-1].rids, ["due"])
+
+        stream_req = _FakeReq("s2", [9])
+        stream_req.stream = True
+        streamer._stream_output_generation([quiet, stream_req], False)
+        self.assertEqual(outputs[-1].rids, ["s2"])
+        self.assertEqual(list(row_output_ids(outputs[-1], 0)), [9])
+
+    def test_skip_req_idle_batch_and_additional_customized_info_guards(self):
+        outputs = []
+        streamer = _streamer(outputs)
+        quiet = _FakeReq("quiet", [1, 2])
+        finished = _FakeReq("done", [3], finished=True)
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.output_streamer._GenerationStreamAccumulator",
+            wraps=_GenerationStreamAccumulator,
+        ) as acc_cls:
+            streamer._stream_output_generation(
+                [finished, quiet], False, skip_req=finished
+            )
+            self.assertEqual(outputs, [])
+            self.assertEqual(acc_cls.call_count, 0)
+
+        streamer._stream_output_generation([finished, quiet], False)
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0].rids, ["done"])
+
+        # Idle batch must still emit an empty payload even with silent/empty reqs.
+        streamer._stream_output_generation([quiet], False, is_idle_batch=True)
+        self.assertEqual(len(outputs), 2)
+        self.assertEqual(outputs[1].rids, [])
+
+        # Subclasses with additional customized info must still invoke their hook.
+        seen_calls = []
+
+        class CustomStreamer(SchedulerOutputStreamer):
+            has_additional_customized_info = True
+
+            def build_additional_customized_info(self, reqs):
+                seen_calls.append(list(reqs))
+                return {}
+
+        custom_outputs = []
+        custom_streamer = CustomStreamer(
+            send_to_detokenizer=SimpleNamespace(send_output=custom_outputs.append),
+            tree_cache=None,
+            server_args=SimpleNamespace(enable_lmcache=False),
+            is_generation=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            skip_tokenizer_init=False,
+            enable_hicache_storage=lambda: False,
+        )
+        custom_streamer._stream_output_generation([quiet], False)
+        self.assertEqual(seen_calls, [[]])
+        self.assertEqual(custom_outputs, [])
+
+
 if __name__ == "__main__":
     unittest.main()
