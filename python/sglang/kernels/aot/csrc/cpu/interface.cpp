@@ -2,13 +2,9 @@
 
 #include "shm.h"
 
-// Communication settings
-static int world_rank = -1;
 static int world_size = -1;
 
 static bool is_initialized = false;
-
-static bool all_ranks_local_p = false;
 
 void initialize(int64_t size, int64_t rank) {
   if (is_initialized) {
@@ -24,14 +20,6 @@ void initialize(int64_t size, int64_t rank) {
     ls = std::stoi(std::getenv("LOCAL_SIZE"));
   }
 
-  if (size >= 1 && size == ls) {
-    all_ranks_local_p = true;
-  }
-
-  world_size = size;
-  world_rank = rank;
-  is_initialized = true;
-
   const char* addr_string = std::getenv("MASTER_ADDR");
   if (addr_string == NULL) {
     addr_string = "";
@@ -41,9 +29,11 @@ void initialize(int64_t size, int64_t rank) {
     port_string = "";
   }
 
-  if (all_ranks_local_p) {
+  if (size >= 1 && size == ls) {
     shm_default_initialize(size, rank, addr_string, port_string);
   }
+  world_size = size;
+  is_initialized = true;
 }
 
 void shm_allreduce(torch::Tensor& data, int64_t op, int64_t handle) {
