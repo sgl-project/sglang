@@ -1,6 +1,7 @@
 ---
 name: sglang-bisect-ci-regression
-description: Investigate consistently failing SGLang CI tests by extracting the failure signature from scheduled or rerun workflows, bisecting the passing/failing commit window, checking runner or hardware specificity, and optionally reproducing on a remote GPU host.
+description: Bisect failing SGLang CI tests by signature, commit window, runner/hardware, GPU repro.
+disable-model-invocation: true
 ---
 
 # SGLang Bisect CI Regression
@@ -28,27 +29,29 @@ If SSH target and docker container are not provided, the skill will only perform
 
 ## Background: Scheduled CI Runs
 
-SGLang uses the `pr-test.yml` workflow with **scheduled runs** (cron-triggered) to periodically test the `main` branch. These runs are the primary data source for detecting regressions:
+SGLang runs scheduled (`event: schedule`) workflows on `main` across tiers to
+catch regressions that slip past PR-level CI (interaction bugs between merged
+PRs, hardware-specific issues, environment drift):
 
-- **Workflow**: `pr-test.yml` with `event: schedule`
-- **Branch**: `main`
-- **Dashboard**: https://github.com/sgl-project/sglang/actions/workflows/pr-test.yml?query=event%3Aschedule
-- **Frequency**: Runs multiple times daily, each pinned to the HEAD of `main` at trigger time
-- **Purpose**: Catches regressions that slip through PR-level CI (e.g., interaction bugs between merged PRs, hardware-specific issues)
+- **Base & Extra**: `pr-test.yml` (cron on `main`; also invokes `pr-test-extra.yml`), plus hardware workflows such as `pr-test-amd.yml` and `pr-test-xpu.yml`
+- **Nightly**: `nightly-test-nvidia.yml` (and hardware variants `nightly-test-*.yml`)
+- **Weekly**: `weekly-test-nvidia.yml`, `weekly-test-cpu.yml`
 
-Always use these scheduled runs (not PR-triggered runs) when bisecting regressions on `main`. The `--event schedule` filter in `gh run list` ensures you only see these periodic main-branch runs.
+Use scheduled runs on `main` (`--event schedule --branch main`), not PR-triggered
+runs, when bisecting main-branch regressions. Select the workflow file that owns
+the failing test's tier (`WORKFLOW`, e.g. `pr-test.yml`, `pr-test-amd.yml`,
+`nightly-test-nvidia.yml`, `weekly-test-nvidia.yml`, or `weekly-test-cpu.yml`).
 
 ## Workflow
 
 ### Phase 1: Extract the Failure Signature
 
-1. **Get the failing test details from CI logs.** If given a URL, fetch logs directly. If given a test name, find recent scheduled runs of `pr-test.yml` on `main` that failed:
+1. **Get the failing test details from CI logs.** If given a URL, fetch logs directly. If given a test name, pick the owning scheduled workflow (`pr-test.yml`, `pr-test-amd.yml`, `nightly-test-nvidia.yml`, `weekly-test-nvidia.yml`, `weekly-test-cpu.yml`, etc.) and list recent scheduled runs on `main`:
 
 ```bash
-# List recent scheduled runs targeting main (the primary source of truth for regressions)
-# These are cron-triggered runs visible at:
-# https://github.com/sgl-project/sglang/actions/workflows/pr-test.yml?query=event%3Aschedule
-gh run list --repo sgl-project/sglang --workflow="pr-test.yml" --event schedule --branch main --limit 20 --json databaseId,conclusion,createdAt,headSha
+# List recent scheduled runs targeting main for the owning workflow
+WORKFLOW="pr-test.yml"  # or pr-test-amd.yml, nightly-test-nvidia.yml, weekly-test-nvidia.yml, weekly-test-cpu.yml
+gh run list --repo sgl-project/sglang --workflow="$WORKFLOW" --event schedule --branch main --limit 20 --json databaseId,conclusion,createdAt,headSha
 
 # Find the job containing the test
 gh run view {RUN_ID} --repo sgl-project/sglang --json jobs --jq '.jobs[] | select(.conclusion == "failure") | {name, conclusion, databaseId}'
@@ -66,7 +69,7 @@ gh run view {RUN_ID} --repo sgl-project/sglang --job {JOB_ID} --log 2>&1 | grep 
 
 ### Phase 2: Temporal Bisection
 
-3. **Find the boundary between passing and failing runs.** Walk through the scheduled run history (from the `pr-test.yml` schedule runs on `main`) to identify:
+3. **Find the boundary between passing and failing runs.** Walk through the scheduled run history of that workflow on `main` to identify:
    - Last known PASSING run (sha + date)
    - First known FAILING run (sha + date)
 
@@ -145,8 +148,6 @@ ssh {SSH_TARGET} "docker exec {CONTAINER} bash -c 'cd /path/to/sglang && git fet
 ssh {SSH_TARGET} "docker exec {CONTAINER} bash -c 'cd /tmp && curl -L https://github.com/sgl-project/sglang/archive/refs/heads/main.tar.gz | tar xz && cd sglang-main && pip install -e \"python[all]\"'"
 # Reinstall (after git fetch)
 ssh {SSH_TARGET} "docker exec {CONTAINER} bash -c 'cd /path/to/sglang && pip install -e \"python[all]\"'"
-# Install test dependencies if needed
-ssh {SSH_TARGET} "docker exec {CONTAINER} pip install peft rouge-score"
 ```
 
 12. **Create a minimal reproduction script** that:
@@ -219,6 +220,6 @@ One of:
 
 - **Always check runner identity** before concluding it's a code regression. Many "consistent" failures are actually runner-specific.
 - **Test partition assignments change over time** as tests are added/removed. A test may move between partitions, landing on different runner types.
-- **H200 runners** use `/root/actions-runner/` path and machine names like `gpu-h200-worker-*`. Non-H200 runners use `/public_sglang_ci/runner-*` paths.
-- When running remote reproduction, use `run_in_background` for long-running tests and check output with `TaskOutput`.
+- **Compare runner labels and GPU/driver headers** from the job logs rather than assuming uniform hardware across a runner pool.
+- For long-running remote reproductions, redirect output to a log file and monitor it asynchronously so the terminal does not time out.
 - Container environments may be stale - always verify package versions match CI before drawing conclusions.
