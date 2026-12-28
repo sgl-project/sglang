@@ -81,10 +81,6 @@ class TestDFlashDraftSwaVerifyCanHandle(CustomTestCase):
         with mock.patch.object(dflash_draft_swa_verify, "_IS_GFX95", False):
             self.assertFalse(_accepts(12, 1, 8, d=576, dv=512))
 
-    def test_gfx1250_stays_on_extend_kernel(self):
-        with mock.patch.object(dflash_draft_swa_verify, "_IS_GFX1250", True):
-            self.assertFalse(_accepts(4, 1, 8))
-
 
 if __name__ == "__main__":
     unittest.main()

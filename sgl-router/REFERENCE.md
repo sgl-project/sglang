@@ -228,7 +228,12 @@ client sent. The router picks the first of these that applies:
 
 1. A hash of the sticky routing key or session id, so a conversation keeps
    its rank and router replicas agree.
-2. The rank with the deepest cached prefix in the local KV tree.
+2. The rank with the deepest cached prefix in the local KV tree. Under
+   `--policy cache_aware`, a rank's prefix counts only when it passes the
+   same hit thresholds worker selection uses
+   (`--cache-affinity-min-matched-tokens`, default 1024, and
+   `--cache-affinity-min-match-ratio`), so a short shared system or tool
+   preamble does not pin every new session onto the one rank that holds it.
 3. The rank with the fewest requests this router has in flight on it; with
    `--dp-rank-policy round_robin`, the worker's ranks in turn; or with
    `--dp-rank-policy least_tokens`, the rank expected to hold the fewest KV
@@ -250,6 +255,19 @@ by different signals. The decode request names the prefill rank in
 `disagg_prefill_dp_rank`, and the bootstrap room satisfies
 `room % prefill_dp_size == prefill_rank`.
 
+For PD decode, `least_in_flight` uses the engine's load feed when every rank
+has reported within 1.5 seconds. The router scans every rank and picks the
+fewest running plus queued requests, charging each rank the requests this
+router dispatched to it since its report -- scaled by the replica count to
+stand in for the other routers' unseen dispatches -- and crediting local
+completions since that report. Ties break by scan order, which starts at the
+reported request total modulo the rank count, shifted by this replica's
+stagger (`--replica-index`/`--replica-count`, or peer-discovered; random
+without coordinates), so replicas rotate in phase but land on different
+ranks. Missing or stale reports restore local in-flight ranking. Each
+worker's round-robin sequence starts at a random offset so independent
+routers need not start on the same rank.
+
 A decode rank picked on arrival only starts decoding once prefill has queued,
 computed and sent the KV, so when prefill queues are long, even ranks with
 equal requests in flight run unequal batches. `--decode-dispatch-limit N` still
@@ -258,7 +276,8 @@ rank on to decode before decode streams their first token; the rest wait at
 the router in arrival order and get their decode rank when they are sent.
 Prefill must start a request before decode connects, so prefill engines need
 `--optimistic-prefill-attempts` above 0 or
-`--disaggregation-decode-allocation-policy prefill_complete`; the router
+`--disaggregation-decode-allocation-policy` set to `prefill_complete` or
+`prefill_start`. The router
 refuses to register a prefill whose `/server_info` reports neither, since its
 gated requests could never start. A request that expires or loses its
 client while waiting has its prefill aborted; requests with a caller-set `rid`

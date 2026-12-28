@@ -38,7 +38,7 @@ Then run the **Python** command from the panel below. Checkpoint paths refer to 
 Pull the official nightly image, which already includes the MiMo-V2.6 support:
 
 ```bash Command
-docker pull lmsysorg/sglang:dev
+docker pull lmsysorg/sglang-nightly:dev
 ```
 
 </Tab>
