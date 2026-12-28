@@ -1,6 +1,7 @@
 #pragma once
 #include "gemm.h"
 #include "vec.h"
+#include "workspace.h"
 
 template <typename scalar_t>
 inline void fill_stub(scalar_t* __restrict__ out, scalar_t val, int64_t size) {
@@ -259,13 +260,40 @@ inline int64_t moe_btmp_elems_per_thread(int64_t N, int64_t K) {
       int64_t(get_cache_blocks<T>(BLOCK_N * N)) * BLOCK_N * N);
 }
 
-// Cap Stage 2 pre-unpacked w2 buffer in B_tmp for W4A8 MoE (INT4 / MXFP4); returns 0 if exceeding the cap.
+// Cap Stage 2 pre-unpacked w2 buffer in B_tmp for W4A8 MoE (INT4 / MXFP4); returns 0 on decode,
+// if exceeding kMaxW4A8MoePreunpackBytes, or if expanding B_tmp would exceed kMaxCachedWorkspaceBytes.
 constexpr int64_t kMaxW4A8MoePreunpackBytes = 512LL * 1024 * 1024;
 
-inline int64_t moe_w4a8_b2_unpacked_bytes(int64_t E, int64_t N, int64_t K) {
+inline int64_t moe_w4a8_b2_unpacked_bytes(int64_t M, int64_t N, int64_t K, int64_t E, int64_t topk, int num_threads) {
+  if (M * topk < 8 * E) {
+    return 0;
+  }
+  constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   const int64_t bytes = E * div_up(K, BLOCK_N) * BLOCK_N * N;
-  return bytes <= kMaxW4A8MoePreunpackBytes ? bytes : 0;
+  if (bytes > kMaxW4A8MoePreunpackBytes) {
+    return 0;
+  }
+  const int64_t b_thread_bytes = num_threads * moe_btmp_elems_per_thread<int8_t>(N, K);
+  if (bytes <= b_thread_bytes) {
+    return bytes;
+  }
+  static_assert(kInt4W4A8KBlock == kMxfp4W4A8ActGroupSize);
+  const int64_t max_num_tokens_padded = M * topk + E * (BLOCK_M - 1);
+  const int64_t max_num_blocks = div_up(max_num_tokens_padded, BLOCK_M);
+  const int64_t align_elems =
+      max_num_tokens_padded + max_num_blocks + (num_threads + 1) * E + (E + 1) + (max_num_blocks + 1);
+  const int64_t act_scale_elems = std::max(M * div_up(K, kInt4W4A8KBlock), M * topk * div_up(N, kInt4W4A8KBlock));
+  const size_t total =
+      cpu::align_up_bytes(static_cast<size_t>(bytes), cpu::kWorkspaceAlign) +
+      cpu::align_up_bytes(static_cast<size_t>(num_threads * BLOCK_M * K), cpu::kWorkspaceAlign) +
+      cpu::align_up_bytes(static_cast<size_t>(align_elems) * sizeof(int32_t), cpu::kWorkspaceAlign) +
+      cpu::align_up_bytes(static_cast<size_t>(M * topk * N) * sizeof(uint16_t), cpu::kWorkspaceAlign) +
+      cpu::align_up_bytes(static_cast<size_t>(M * topk * K) * sizeof(uint16_t), cpu::kWorkspaceAlign) +
+      cpu::align_up_bytes(static_cast<size_t>(std::max(M * K, M * topk * N)), cpu::kWorkspaceAlign) +
+      cpu::align_up_bytes(static_cast<size_t>(act_scale_elems) * sizeof(float), cpu::kWorkspaceAlign) +
+      cpu::align_up_bytes(static_cast<size_t>(act_scale_elems) * sizeof(int32_t), cpu::kWorkspaceAlign);
+  return total <= cpu::kMaxCachedWorkspaceBytes ? bytes : 0;
 }
 
 struct MoeExpertRange {
@@ -299,17 +327,22 @@ inline std::vector<MoeExpertRange> moe_build_expert_ranges(
   }
 
   // Small-M decode: every active expert has 1 block; keep original order with zero overhead.
-  if (max_len <= 1 || raw.size() <= 1) {
+  if (max_len <= 1) {
     return raw;
   }
 
-  // Split only genuinely skewed mega-hot experts into equal chunks of ~avg_len blocks
-  // (zero splitting on uniform routing where max_len <= 2 * avg_len).
+  // Split experts into balanced chunks:
+  //  * Many active experts (num_raw >= num_threads): only split genuinely skewed mega-hot experts
+  //    (zero splitting on uniform routing where max_len <= 2 * avg_blocks).
+  //  * Few active experts (num_raw < num_threads, e.g. EP rank with 1-4 local experts): target
+  //    MB / num_threads blocks per chunk so parallel_2d(num_ranges, NB) saturates the thread pool.
   const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
   const int64_t num_raw = static_cast<int64_t>(raw.size());
-  const int32_t avg_blocks = static_cast<int32_t>(div_up(MB, num_raw));
-  const int32_t chunk_target = std::max<int32_t>(4, avg_blocks);
-  const int32_t split_thresh = std::max<int32_t>(8, 2 * avg_blocks);
+  const bool few_experts = num_raw < num_threads;
+  const int32_t avg_blocks = static_cast<int32_t>(div_up(MB, few_experts ? num_threads : num_raw));
+  const int32_t chunk_target = few_experts ? std::max<int32_t>(1, avg_blocks) : std::max<int32_t>(4, avg_blocks);
+  const int32_t split_thresh =
+      few_experts ? std::max<int32_t>(1, 2 * avg_blocks) : std::max<int32_t>(8, 2 * avg_blocks);
   std::vector<MoeExpertRange> ranges;
   ranges.reserve(raw.size() + MB / chunk_target);
   for (const auto& r : raw) {

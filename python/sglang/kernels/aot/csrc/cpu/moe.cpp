@@ -782,11 +782,10 @@ MoeScratch alloc_moe_scratch(
   constexpr int64_t BLOCK_M = block_size_m();
 
   // M-invariant per-thread scratch first so thread slice addresses stay fixed across dynamic M.
-  // For W4A8 MoE (INT4 / MXFP4), size B_tmp to also hold Stage 2 pre-unpacked w2 on prefill
-  // (untouched pages on decode cost 0 RSS).
+  // For W4A8 MoE prefill, expand B_tmp to hold Stage 2 pre-unpacked w2 when within kMaxCachedWorkspaceBytes.
   int64_t b_bytes = num_threads * btmp_size_per_thread(quant, N, K);
   if (quant == CPUQuantMethod::INT4_W4A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8) {
-    b_bytes = std::max(b_bytes, moe_w4a8_b2_unpacked_bytes(E, N, K));
+    b_bytes = std::max(b_bytes, moe_w4a8_b2_unpacked_bytes(M, N, K, E, topk, num_threads));
   }
   const size_t off_B = b_bytes > 0 ? ws.reserve_bytes(static_cast<size_t>(b_bytes)) : 0;
   const size_t off_A = ws.reserve_bytes(static_cast<size_t>(num_threads * BLOCK_M * K * get_act_elem_size(quant)));
