@@ -1163,10 +1163,31 @@ class TokenizerControlMixin:
         self: TokenizerManager, obj: SetInternalStateReq
     ) -> List[bool]:
         self.auto_create_handle_loop()
+        # A tokenizer with a /dev/shm feature budget holds multimodal requests
+        # to max_queued_requests too, read from its own copy of the config.
+        holds_queue_limit = (
+            "max_queued_requests" in obj.server_args
+            and self.shm_feature_writer is not None
+        )
+        if holds_queue_limit and get_serving().tokenizer_worker_num > 1:
+            # The reply comes back to this worker only, so the others would
+            # keep the old limit.
+            logger.warning(
+                "Updating max_queued_requests is rejected: each tokenizer "
+                "worker holds requests waiting for /dev/shm to its own copy of "
+                "the limit, and the update reaches one of them."
+            )
+            return [False]
         responses: List[
             SetInternalStateReqOutput
         ] = await self.set_internal_state_communicator(obj)
-        return [res.updated for res in responses]
+        updated = [res.updated for res in responses]
+        if holds_queue_limit and updated and all(updated):
+            self.record_config_updates(
+                "update_server_args",
+                max_queued_requests=obj.server_args["max_queued_requests"],
+            )
+        return updated
 
     async def dumper_control(
         self: TokenizerManager, obj: DumperControlReqInput

@@ -12,7 +12,10 @@ from fastapi.testclient import TestClient
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.io_struct import SetInternalStateReq
+from sglang.srt.managers.io_struct import (
+    SetInternalStateReq,
+    SetInternalStateReqOutput,
+)
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
 )
@@ -212,7 +215,11 @@ class TestSetInternalStateOverHTTP(InternalStateTestCase):
         manager = SimpleNamespace(
             auto_create_handle_loop=mock.Mock(),
             set_internal_state_communicator=communicate,
+            # No /dev/shm feature budget: a text model, or the budget is off.
+            shm_feature_writer=None,
+            record_config_updates=rc.get_context().override,
         )
+        self.manager = manager
 
         async def set_internal_state(obj):
             return await TokenizerControlMixin.set_internal_state(manager, obj)
@@ -311,6 +318,51 @@ class TestSetInternalStateOverHTTP(InternalStateTestCase):
         self.assertEqual(response.json(), [True, True])
         for controller in self.controllers:
             self.assertIsNone(controller.scheduler.max_queued_requests)
+
+    def _other_process_schedulers(self, *updated: bool):
+        # Schedulers publish their own context, so an update they take leaves
+        # the tokenizer's config as it was.
+        async def communicate(obj):
+            self.received.append(obj)
+            return [SetInternalStateReqOutput(updated=u) for u in updated]
+
+        self.manager.set_internal_state_communicator = communicate
+
+    def test_tokenizer_with_a_shm_budget_follows_an_accepted_queue_limit(self):
+        """A tokenizer that holds requests waiting for /dev/shm to the queue
+        limit must use the limit the schedulers accepted, not the launch one."""
+        self.manager.shm_feature_writer = object()
+        self._other_process_schedulers(True, False)
+        self._post('{"server_args": {"max_queued_requests": 4}}')
+        self.assertEqual(rc.get_schedule().max_queued_requests, LAUNCH_QUEUE)
+
+        self._other_process_schedulers(True, True)
+        for body, value in (("4", 4), ("null", None)):
+            with self.subTest(value=value):
+                response = self._post(
+                    f'{{"server_args": {{"max_queued_requests": {body}}}}}'
+                )
+                self.assertEqual(response.json(), [True, True])
+                self.assertEqual(rc.get_schedule().max_queued_requests, value)
+
+    def test_queue_limit_is_refused_when_several_tokenizer_workers_hold_it(self):
+        """Only the worker that served the request hears the reply, so the
+        update is refused before a scheduler applies it."""
+        rc.get_context().override("test", tokenizer_worker_num=2)
+        self._other_process_schedulers(True, True)
+        # Without a /dev/shm budget no tokenizer worker reads the limit.
+        response = self._post('{"server_args": {"max_queued_requests": 4}}')
+        self.assertEqual(response.json(), [True, True])
+        self.assertEqual(rc.get_schedule().max_queued_requests, LAUNCH_QUEUE)
+
+        self.manager.shm_feature_writer = object()
+        self.received.clear()
+        response = self._post(
+            '{"server_args": {"max_queued_requests": 4, "max_prefill_tokens": 4096}}'
+        )
+        self.assertEqual(response.json(), [False])
+        self.assertEqual(self.received, [])
+        self.assertEqual(rc.get_schedule().max_queued_requests, LAUNCH_QUEUE)
 
     def test_boolean_worker_command_and_null_reset_still_work(self):
         response = self._post(
