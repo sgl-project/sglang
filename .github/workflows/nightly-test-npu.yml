@@ -103,11 +103,13 @@ jobs:
             echo "ref=${{ inputs.ref }}" >> $GITHUB_OUTPUT
           fi
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
-          # TEMP: pull_request runs carry no inputs, so pin the PR rerun to
-          # nightly-test-{1,2,8,16}-npu-a3 and nightly-acc-test-2-npu-a3; every
+          # TEMP: pull_request runs carry no inputs, so pin the PR rerun to the
+          # EPLB threshold case (nightly-test-8-npu-a3), the single-node accuracy
+          # jobs (nightly-acc-test-{2,16}-npu-a3) and the GLM-5.3-Flash 1P1D 16P
+          # GPQA accuracy case (nightly-poc-multi-node-specified-tests); every
           # other test job is disabled in this temporary pipeline.
           if [ -z "${JOB_FILTER}" ] && [ "${{ github.event_name }}" = "pull_request" ]; then
-            JOB_FILTER="nightly-test-1-npu-a3,nightly-test-2-npu-a3,nightly-test-8-npu-a3,nightly-test-16-npu-a3,nightly-acc-test-2-npu-a3"
+            JOB_FILTER="nightly-test-8-npu-a3,nightly-acc-test-2-npu-a3,nightly-acc-test-16-npu-a3,nightly-poc-multi-node-specified-tests"
           fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           # Reject unknown job ids so a typo cannot skip every job while the gate
@@ -187,7 +189,7 @@ jobs:
 
   nightly-test-1-npu-a3:
     name: nightly-test-1-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -204,7 +206,7 @@ jobs:
 
   nightly-test-2-npu-a3:
     name: nightly-test-2-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -253,13 +255,16 @@ jobs:
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '60'
       timeout_per_file: '3600'
+      # TEMP: only the EPLB threshold case is enabled in this temporary pipeline.
+      only_tests: |
+        test/registered/npu/basic_function/parallel_strategy/expert_parallelism/test_npu_eplb_min_rebalancing_utilization_threshold.py
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
     secrets: inherit
 
   nightly-test-16-npu-a3:
     name: nightly-test-16-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -337,23 +342,17 @@ jobs:
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
       test_timeout_minutes: '180'
 
-  # TEMP: kept enabled in this rerun for the failed Qwen3.6-27B 1P GPQA accuracy
-  # case, together with nightly-test-{1,2,8,16}-npu-a3.
   nightly-acc-test-2-npu-a3:
     name: nightly-acc-test-2-npu-a3
-    # TEMP: test_npu_qwen3_6_27b_1p_gpqa passed in runs 51554612645 and
-    # 51711979019; the job is disabled in this rerun.
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       use_image_sglang: ${{ inputs.use_image_sglang || false }}
-      runner: linux-aarch64-a3-2-
+      runner: linux-aarch64-a3-800i-sglang-karc-fed-2
       test_type: 'accuracy'
       test_suite: nightly-acc-test-2-npu-a3
-      only_tests: |
-        test/registered/npu/accuracy/qwen3_6_27b/test_npu_qwen3_6_27b_1p_gpqa.py
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -363,13 +362,13 @@ jobs:
 
   nightly-acc-test-16-npu-a3:
     name: nightly-acc-test-16-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       use_image_sglang: ${{ inputs.use_image_sglang || false }}
-      runner: linux-aarch64-a3-16-
+      runner: linux-aarch64-a3-800i-sglang-karc-fed-16
       test_type: 'accuracy'
       test_suite: nightly-acc-test-16-npu-a3
       is_nightly_pipeline_job: true
@@ -397,12 +396,10 @@ jobs:
        device_type_for_deps: 'a5'
        run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 
-  # Re-enabled for the GLM-5.3-Flash 1P1D 16P mooncake case, whose router node
+  # Re-enabled for the GLM-5.3-Flash 1P1D 16P GPQA case, whose router node
   # consumes the prebuilt router artifact.
   sgl-router-build-aarch64:
-    # TEMP: only the GLM-5.3-Flash 1P1D 16P mooncake case consumes the prebuilt
-    # router artifact; it passed in run 51711979019 and is disabled in this rerun.
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
@@ -496,18 +493,16 @@ jobs:
       accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
-  # TEMP: only the GLM-5.3-Flash 1P1D 16P mooncake case is enabled in this rerun.
-  # The prefix100 perf and GPQA accuracy cases passed in PR run 51237272992 (after
-  # dropping TORCH_TRANSFER_TO_NPU) and stay commented out below. The GLM-5.3 1P1D
-  # 32P prefix90 + 16k prefix0 entry is commented out below as well. The
-  # GLM-5.3-Flash 1M prefix100 workload and the 1M prefix100 workloads live in
+  # TEMP: only the GLM-5.3-Flash 1P1D 16P GPQA accuracy case is enabled in this
+  # rerun. The mooncake, prefix100 perf and GLM-5.3 1P1D 32P entries are
+  # commented out below. The GLM-5.3-Flash 1M prefix100 workload and the 1M
+  # prefix100 workloads live in
   # test_npu_glm_5_3_flash_w8a8_1p1d_16p_in1m_out1k_prefix100.py and
   # test_npu_glm_5_3_w8a8_1p1d_32p_in1m_out1k_prefix100.py, which are not in
   # this matrix yet.
   nightly-poc-multi-node-specified-tests:
     name: multi-node-poc-specified-tests
-    # TEMP: the mooncake case passed in run 51711979019 and is disabled in this rerun.
-    if: false
+    if: true
     needs: [set-image-config, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
@@ -532,23 +527,25 @@ jobs:
           #   test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix100_20ms.py
           #   test_type: 'perf'
           #   prefill_decode_deployment: 'separation'
-          # - name: glm_5_3_flash_w8a8_1p1d_16p_gpqa
-          #   prefill_size: 1
-          #   decode_size: 1
-          #   router_size: 1
-          #   test_case: test/registered/npu/accuracy/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_gpqa.py
-          #   test_type: 'accuracy'
-          #   prefill_decode_deployment: 'separation'
           # Same topology as the case's NPU_TEST_RESOURCE_INFO (1 prefill +
           # 1 decode + 1 router, PD separation), passed explicitly because this
-          # job always sends the node counts to the runner.
-          - name: test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake
+          # job always sends the node counts to the runner. The dataset is
+          # pinned to gpqa_diamond so the weekday gsm8k default never applies.
+          - name: glm_5_3_flash_w8a8_1p1d_16p_gpqa
             prefill_size: 1
             decode_size: 1
             router_size: 1
-            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake.py
-            test_type: 'perf'
+            test_case: test/registered/npu/accuracy/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_gpqa.py
+            test_type: 'accuracy'
             prefill_decode_deployment: 'separation'
+            accuracy_dataset: 'gpqa_diamond'
+          # - name: test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake
+          #   prefill_size: 1
+          #   decode_size: 1
+          #   router_size: 1
+          #   test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake.py
+          #   test_type: 'perf'
+          #   prefill_decode_deployment: 'separation'
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
