@@ -385,6 +385,10 @@ class Envs:
     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+    # Opt-in draft-only quantized lm_head ("nvfp4" or "fp8"); target lm_head stays BF16.
+    SGLANG_DRAFT_LM_HEAD_QUANT = EnvStr("")
+    # FlashInfer mm_fp4 backend for SGLANG_DRAFT_LM_HEAD_QUANT=nvfp4.
+    SGLANG_DRAFT_LM_HEAD_FP4_BACKEND = EnvStr("cudnn")
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
