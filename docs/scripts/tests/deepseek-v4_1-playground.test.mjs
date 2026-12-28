@@ -130,6 +130,21 @@ test("Flash-1214 Ascend launch and cURL use the same configured port", () => {
   }
 });
 
+test("Playground Env offers only the port that the selected recipe uses", () => {
+  const start = playgroundSource.indexOf("  const placeholderGroups =");
+  const end = playgroundSource.indexOf("\n  const handleSaveEnv", start);
+  assert.ok(start >= 0 && end > start, "Could not locate placeholderGroups");
+  const groupsFor = new Function(
+    "config", "base", `${playgroundSource.slice(start, end)}\nreturn placeholderGroups;`,
+  );
+  const ports = (sel) => Object.values(groupsFor(config, { ...selection, ...sel }))
+    .flat().map(({ key }) => key).filter((key) => key.endsWith("_PORT"));
+
+  assert.deepEqual(ports({ hw: "a3", variant: "flash-1214", quant: "w4a8" }), ["ASCEND_1214_PORT"]);
+  assert.deepEqual(ports({ hw: "a5", variant: "flash-1214" }), ["ASCEND_1214_PORT"]);
+  assert.deepEqual(ports({ hw: "a5", variant: "flash-1017" }), ["CURL_PORT"]);
+});
+
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
   assert.ok(command.includes("source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh"));

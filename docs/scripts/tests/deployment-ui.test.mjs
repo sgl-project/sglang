@@ -288,6 +288,20 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
     { kind: "host-and-port", portVar: "CURL_DECODE_PORT" },
   );
 
+  for (const describe of [depCurlHelpers.describeCurlFooter, pgCurlHelpers.describeCurlFooter]) {
+    for (const overriddenPort of [null, 8000]) {
+      assert.deepEqual(
+        describe(
+          "curl http://{{CURL_HOST}}:{{ASCEND_1214_PORT}}/v1/chat/completions",
+          "curl http://localhost:8001/v1/chat/completions",
+          overriddenPort,
+          true,
+        ),
+        { kind: "host-and-port", portVar: "ASCEND_1214_PORT" },
+      );
+    }
+  }
+
   const hwStart = deploymentSource.indexOf('<div style={s.title}>Hardware Platform</div>');
   const hwEnd = deploymentSource.indexOf("{visibleSelectorDims", hwStart);
   assert.ok(hwStart >= 0 && hwEnd > hwStart, "Could not locate Hardware Platform section");

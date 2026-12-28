@@ -3392,6 +3392,7 @@ export const Playground = ({ config }) => {
   const placeholderGroups = (() => {
     const out = { command: [], curl: [] };
     for (const [key, meta] of Object.entries(config.placeholders || {})) {
+      if (typeof meta.showWhen === "function" && !meta.showWhen(base)) continue;
       (out[meta.target] || (out[meta.target] = [])).push({ key, ...meta });
     }
     return out;
@@ -3497,9 +3498,10 @@ export const Playground = ({ config }) => {
   const describeCurlFooter = (template, text, overriddenPort, hasRouter) => {
     const raw = String(template || "");
     const usesHost = /\{\{CURL_HOST\}\}/.test(raw);
-    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT)\}\}/);
+    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT|ASCEND_1214_PORT)\}\}/);
     const portVar = portVarMatch ? portVarMatch[1] : null;
-    if (usesHost && portVar && overriddenPort == null) {
+    // A PD role overrides only the CURL_* ports.
+    if (usesHost && portVar && (overriddenPort == null || !portVar.startsWith("CURL_"))) {
       return { kind: "host-and-port", portVar };
     }
     if (usesHost && portVar && overriddenPort != null) {
