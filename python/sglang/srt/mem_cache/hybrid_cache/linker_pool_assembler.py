@@ -34,6 +34,13 @@ def _compact_indexer_key_tag(active_indices: Sequence[int], total_buffers: int) 
     return f"c{len(active_indices)}_{digest}"
 
 
+def _dsa_layout_key_tag(
+    layer_mapping: dict[int, int | tuple[int, ...]],
+) -> str:
+    sig = repr(sorted(layer_mapping.items())).encode()
+    return "swa-full-" + hashlib.sha256(sig).hexdigest()[:12]
+
+
 class DevicePoolEntry:
     """Zero-copy linker view over one physical device pool."""
 
@@ -563,6 +570,7 @@ def _build_dsa_device_pool_group(
     ]
     if len(draft_kv_buffers) != len(draft_indexer_buffers):
         raise ValueError("DSA MTP KV and indexer draft layer counts must match.")
+    has_subset_layout = layer_mapping is not None
     layer_mapping = _with_packed_draft_mapping(
         (
             layer_mapping
@@ -572,6 +580,7 @@ def _build_dsa_device_pool_group(
         target_device_layer_num=num_layers,
         draft_layer_num=len(draft_kv_buffers),
     )
+    layout_tag = _dsa_layout_key_tag(layer_mapping) if has_subset_layout else ""
     if any(
         not kvcache.index_k_with_scale_buffer[depth].numel()
         for depth in range(len(draft_indexer_buffers))
@@ -591,6 +600,7 @@ def _build_dsa_device_pool_group(
             layer_mapping=layer_mapping,
             page_size=page_size,
             rows_are_pages=False,
+            key_tag=layout_tag,
         ),
     ]
     # Shared-topk slots have zero-row placeholders. Only owning layers have
@@ -609,6 +619,8 @@ def _build_dsa_device_pool_group(
         if mapped:
             index_mapping[layer] = mapped[0] if len(mapped) == 1 else mapped
     if active:
+        compact_tag = _compact_indexer_key_tag(tuple(active), len(index_buffers))
+        indexer_tag = "_".join(filter(None, (layout_tag, compact_tag)))
         entries.append(
             DevicePoolEntry(
                 name=PoolName.INDEXER,
@@ -624,7 +636,7 @@ def _build_dsa_device_pool_group(
                 layer_mapping=index_mapping,
                 page_size=page_size,
                 rows_are_pages=True,
-                key_tag=_compact_indexer_key_tag(tuple(active), len(index_buffers)),
+                key_tag=indexer_tag,
             )
         )
     return DevicePoolGroup(

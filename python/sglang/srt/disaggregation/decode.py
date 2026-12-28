@@ -245,6 +245,9 @@ class _ReceiveScan:
         self.device_count = 0
         self.remaining = float("inf")
         self._budget = None
+        self._admitted_peaks: Optional[
+            Tuple[Req, int, Dict[str, Tuple[int, int, int, int]]]
+        ] = None
 
     @property
     def credit(self) -> RunningCredit:
@@ -292,16 +295,33 @@ class _ReceiveScan:
     ) -> ReceiveStatus | ReclaimShortfall:
         memory = self.queue.preallocator
         allocated = memory.prepare_receive(req, fill, resident)
-        return memory.admit_receive(
+        peaks_out: Dict[str, Tuple[int, int, int, int]] = {}
+        status = memory.admit_receive(
             req,
             allocated=allocated,
             resident=resident,
             credit=self.credit,
             budget=self.budget(),
             clip=CLIP_MAX_NEW_TOKEN,
+            window_peaks_out=peaks_out,
         )
+        self._admitted_peaks = (
+            (req, CLIP_MAX_NEW_TOKEN, peaks_out)
+            if status is ReceiveStatus.READY and peaks_out
+            else None
+        )
+        return status
 
     def record_take(self, restore_tokens: int, req: Optional[Req] = None):
+        cached = self._admitted_peaks
+        self._admitted_peaks = None
+        cached_peaks = (
+            cached[2]
+            if cached is not None
+            and cached[0] is req
+            and cached[1] == CLIP_MAX_NEW_TOKEN
+            else None
+        )
         self.remaining -= 1
         self.device_count += 1
         self._budget = None
@@ -312,6 +332,7 @@ class _ReceiveScan:
                 req,
                 restore_tokens=restore_tokens,
                 clip=CLIP_MAX_NEW_TOKEN,
+                cached_window_peaks=cached_peaks,
             )
 
 

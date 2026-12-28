@@ -100,10 +100,7 @@ LOAD_TOPIC = "load"
 # host, not a substring: "::" appears inside every IPv6 address, so a
 # substring test would wrongly call a concrete remote host bindable.
 _BIND_WILDCARD_HOSTS = frozenset({"*", "0.0.0.0", "::"})
-# Same set in the bracketed form `parse_advertisable_tcp` emits on /server_info.
 _ADVERTISED_WILDCARD_HOSTS = frozenset({"*", "0.0.0.0", "::", "[::]"})
-
-
 _IPV4_WILDCARD_HOSTS = frozenset({"*", "0.0.0.0"})
 _IPV6_WILDCARD_HOSTS = frozenset({"::", "[::]"})
 
@@ -116,13 +113,18 @@ def _system_ipv6_v6only() -> bool:
         return False
 
 
+def _strip_host_brackets_and_zone(host: str) -> str:
+    raw = host.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    return raw.split("%", 1)[0].strip()
+
+
 def _parse_host_ip(
     host: str,
 ) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    raw = host[1:-1] if host.startswith("[") and host.endswith("]") else host
-    raw = raw.split("%", 1)[0].strip()
     try:
-        return ipaddress.ip_address(raw)
+        return ipaddress.ip_address(_strip_host_brackets_and_zone(host))
     except ValueError:
         return None
 
@@ -138,15 +140,10 @@ def _socket_accepts_host(
         return not addr.is_ipv6
     if bound_host in _IPV6_WILDCARD_HOSTS:
         return addr.is_ipv6 or not ipv6_v6only
-    raw_bound = (
-        bound_host[1:-1]
-        if bound_host.startswith("[") and bound_host.endswith("]")
-        else bound_host
-    ).split("%", 1)[0]
+    raw_bound = _strip_host_brackets_and_zone(bound_host)
     if not allow_loopback and is_unreachable_host(raw_bound):
         return False
-    bound_ip = _parse_host_ip(raw_bound)
-    addr_ip = _parse_host_ip(addr.host)
+    bound_ip, addr_ip = _parse_host_ip(raw_bound), _parse_host_ip(addr.host)
     if bound_ip is not None and addr_ip is not None:
         return bound_ip == addr_ip
     return raw_bound == addr.host
@@ -155,25 +152,21 @@ def _socket_accepts_host(
 def _bound_socket_hosts(
     server_args: Any, descriptor: dict[str, Any]
 ) -> tuple[str, ...]:
-    """Return the bind hosts of every locally bound ZMQ socket described by ``descriptor``."""
     from sglang.srt.arg_groups.model_override_base import resolving_view
 
     hosts = [descriptor["endpoint_host"]]
     resolved = resolving_view(server_args)
-    raw = resolved.kv_events_config
-    if raw:
+    if resolved.kv_events_config:
         try:
-            cfg = KVEventsConfig.from_cli(raw)
+            cfg = KVEventsConfig.from_cli(resolved.kv_events_config)
         except Exception:
             return tuple(hosts)
-        if "replay_endpoint_port_base" in descriptor:
-            replay = parse_advertisable_tcp(cfg.replay_endpoint)
-            if replay is not None:
-                hosts.append(replay[0])
-        if "snapshot_endpoint_port_base" in descriptor:
-            snapshot = parse_advertisable_tcp(cfg.snapshot_endpoint)
-            if snapshot is not None:
-                hosts.append(snapshot[0])
+        for key, ep in (
+            ("replay_endpoint_port_base", cfg.replay_endpoint),
+            ("snapshot_endpoint_port_base", cfg.snapshot_endpoint),
+        ):
+            if key in descriptor and (parsed := parse_advertisable_tcp(ep)) is not None:
+                hosts.append(parsed[0])
         if "load_endpoint_port_base" in descriptor:
             load_range, _ = resolve_load_pub_range(
                 kv_endpoint=cfg.endpoint,
@@ -193,13 +186,6 @@ def resolve_kv_events_advertise_host(
     endpoint_host: Optional[str] = None,
     bound_hosts: Optional[tuple[str, ...]] = None,
 ) -> Optional[str]:
-    """Return this node's routable host for multi-node KV/load ZMQ endpoints.
-
-    IPv6 literals are returned bracketed (e.g. ``[fd00::2]``) so subscribers
-    can splice ``tcp://{host}:{port}`` without ambiguity. Returns ``None`` if
-    no non-loopback address compatible with every locally bound socket family
-    can be determined.
-    """
     active_hosts = bound_hosts or ((endpoint_host,) if endpoint_host else ())
     ipv6_v6only = _system_ipv6_v6only()
     parsed_ips = [_parse_host_ip(h) for h in active_hosts]
@@ -215,8 +201,7 @@ def resolve_kv_events_advertise_host(
     )
     if requires_ipv4 and requires_ipv6:
         logger.warning(
-            "kv-events: bound sockets %r mix incompatible IPv4 and IPv6 "
-            "endpoints; omitting shared advertise host",
+            "kv-events: bound sockets %r mix incompatible IPv4 and IPv6 endpoints; omitting shared advertise host",
             active_hosts,
         )
         return None
@@ -225,13 +210,8 @@ def resolve_kv_events_advertise_host(
         and not requires_ipv4
         and (requires_ipv6 or all(h in _IPV6_WILDCARD_HOSTS for h in active_hosts))
     )
-    allow_loopback = False
-    if dist_init_addr:
-        dist_host, _ = parse_peer_host_port(dist_init_addr)
-        allow_loopback = bool(
-            dist_host and is_unreachable_host(dist_host.split("%", 1)[0])
-        )
-
+    dist_host = parse_peer_host_port(dist_init_addr)[0] if dist_init_addr else ""
+    allow_loopback = bool(dist_host and is_unreachable_host(dist_host.split("%", 1)[0]))
     try:
         ip = get_local_ip_auto(
             fallback="127.0.0.1" if allow_loopback else None,
@@ -245,10 +225,7 @@ def resolve_kv_events_advertise_host(
             e,
         )
         return None
-    raw = ip.strip()
-    if raw.startswith("[") and raw.endswith("]"):
-        raw = raw[1:-1]
-    raw = raw.split("%", 1)[0].strip()
+    raw = _strip_host_brackets_and_zone(ip)
     if not raw:
         return None
     addr = NetworkAddress(raw, 0)
@@ -261,9 +238,8 @@ def resolve_kv_events_advertise_host(
         for h in active_hosts
     ):
         logger.warning(
-            "kv-events: resolved host %r is incompatible with bound sockets "
-            "%r; set SGLANG_HOST_IP or bind all ZMQ endpoints to a shared "
-            "address family",
+            "kv-events: resolved host %r is incompatible with bound sockets %r; "
+            "set SGLANG_HOST_IP or bind all ZMQ endpoints to a shared address family",
             addr.host,
             active_hosts,
         )
@@ -272,13 +248,7 @@ def resolve_kv_events_advertise_host(
 
 
 def gather_kv_events_dp_rank_hosts(server_args: Any) -> Optional[list[str]]:
-    """Gather the reachable host for each publishing DP rank across nodes.
-
-    Collective over ``pp_rank == 0``'s TP group when DP-attention spans
-    multiple nodes (``nnodes >= 2`` and ``attn_dp_size >= 2``). Only
-    group-uniform topology and joiner checks gate entry into the collective so
-    per-node config mismatches or local IP-detection errors never strand peers.
-    """
+    # Only group-uniform topology checks gate entry into the pp_rank 0 collective.
     parallel = get_parallel()
     if (
         parallel.pp_rank != 0
@@ -287,14 +257,12 @@ def gather_kv_events_dp_rank_hosts(server_args: Any) -> Optional[list[str]]:
         or get_exec().moe.is_ep_joiner
     ):
         return None
-
     kv_events_config = get_observability().kv_events_config
     descriptor = describe_kv_events_publisher(server_args) if kv_events_config else None
     wildcard_kv = (
         descriptor is not None
         and descriptor["endpoint_host"] in _ADVERTISED_WILDCARD_HOSTS
     )
-
     local_entry: Optional[tuple[int, Optional[str], int]] = None
     if wildcard_kv and is_kv_publisher_rank(kv_events_config):
         dp_rank = select_kv_publisher_dp_rank(
@@ -305,33 +273,23 @@ def gather_kv_events_dp_rank_hosts(server_args: Any) -> Optional[list[str]]:
             bound_hosts=_bound_socket_hosts(server_args, descriptor),
         )
         local_entry = (dp_rank, host, parallel.node_rank)
-
     gathered = parallel.tp_group.all_gather_object(local_entry)
     if not wildcard_kv:
         return None
-
     dp_size = descriptor["dp_size"]
     hosts_by_rank: dict[int, str] = {}
     node_ranks: set[int] = set()
     for item in gathered:
-        if item is not None:
-            rank, host, node_rank = item
-            if 0 <= rank < dp_size:
-                node_ranks.add(node_rank)
-                if host is not None:
-                    hosts_by_rank[rank] = host
-
-    # When every pp_rank 0 publisher runs on node 0 (e.g. PP stages that each
-    # fit on one node), single-host worker_url substitution already reaches all
-    # ranks and avoids overriding proxies/port-forwards.
+        if item is not None and 0 <= item[0] < dp_size:
+            node_ranks.add(item[2])
+            if item[1] is not None:
+                hosts_by_rank[item[0]] = item[1]
     if node_ranks == {0}:
         return None
-
     if len(hosts_by_rank) != dp_size:
         logger.warning(
-            "kv-events: resolved hosts for only %d/%d multi-node DP ranks "
-            "(rank=%s); omitting dp_rank_hosts from /server_info. Set "
-            "SGLANG_HOST_IP or SGLANG_LOCAL_IP_NIC if auto-detection fails.",
+            "kv-events: resolved hosts for only %d/%d multi-node DP ranks (rank=%s); "
+            "omitting dp_rank_hosts from /server_info. Set SGLANG_HOST_IP or SGLANG_LOCAL_IP_NIC if auto-detection fails.",
             len(hosts_by_rank),
             dp_size,
             parallel.tp_rank,

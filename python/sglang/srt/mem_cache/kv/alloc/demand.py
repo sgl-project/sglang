@@ -347,15 +347,30 @@ def decode_window_peak_tokens(
     shares_prefixes: bool = False,
     reprefill_tail_tokens: int = 0,
     retire_by_forward: bool = False,
+    prompt_end: int = 0,
+    new_prompt_rows: int = 0,
 ) -> int:
     tail, max_new_tokens = max(0, tail), max(0, max_new_tokens)
     if page_size < 1:
         raise ValueError(f"page size {page_size}")
     if window is None or window <= 0:
         return tail + max_new_tokens
-    initial = ceil_align(tail, page_size)
+    if shares_prefixes and prompt_end > 0:
+        new_rows = max(0, new_prompt_rows)
+        initial = ceil_align(min(tail, new_rows), page_size)
+        locked_floor = prompt_end // page_size * page_size
+        written = max(0, locked_floor - max(prompt_end - tail, prompt_end - new_rows))
+        retained = retained_window_tokens(
+            window, page_size, reprefill_tail_tokens=reprefill_tail_tokens
+        )
+        locked_prompt = min(written, 2 * retained - page_size)
+        decode_tail = max(0, prompt_end - max(locked_floor, prompt_end - tail))
+    else:
+        initial = ceil_align(tail, page_size)
+        locked_prompt = 0
+        decode_tail = tail
     if max_new_tokens == 0:
-        return initial
+        return max(initial, locked_prompt + ceil_align(decode_tail, page_size))
     own_cap = decode_window_cap(
         window,
         page_size,
@@ -368,9 +383,11 @@ def decode_window_peak_tokens(
         retire_by_forward=retire_by_forward,
     )
     unbounded = (
-        ceil_align(tail + max_new_tokens + decode_retire_lag, page_size) + headroom
+        ceil_align(decode_tail + max_new_tokens + decode_retire_lag, page_size)
+        + headroom
     )
-    return max(initial, min(unbounded, own_cap))
+    priv_peak = max(ceil_align(decode_tail, page_size), min(unbounded, own_cap))
+    return max(initial, locked_prompt + priv_peak)
 
 
 def _decode_window_rows(

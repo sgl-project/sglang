@@ -906,6 +906,7 @@ def warn_multi_node_kv_events(server_args: Any) -> None:
     if cfg.node_rank != 0 or cfg.nnodes // cfg.pp_size < 2:
         return
     from sglang.srt.disaggregation.kv_events import (
+        _ADVERTISED_WILDCARD_HOSTS,
         KVEventsConfig,
         parse_bindable_tcp,
     )
@@ -916,10 +917,11 @@ def warn_multi_node_kv_events(server_args: Any) -> None:
     kv_binds = kv_config.bind
     if kv_binds is None:
         kv_binds = parse_bindable_tcp(kv_config.endpoint) is not None
+    wildcard_kv = descriptor["endpoint_host"] in _ADVERTISED_WILDCARD_HOSTS
     published = [
         name
         for name, binds in (
-            ("KV events", kv_binds),
+            ("KV events", kv_binds and not wildcard_kv),
             # The load range always binds a wildcard host.
             (
                 "load reports (--load-publish-endpoint)",

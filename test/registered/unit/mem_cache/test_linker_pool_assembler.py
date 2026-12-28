@@ -500,6 +500,46 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         assert _compact_indexer_key_tag((0, 2), 3) != _compact_indexer_key_tag(
             (0, 1), 3
         )
+        kv_tag = group.entry_map[PoolName.KV].key_tag
+        idx_tag = group.entry_map[PoolName.INDEXER].key_tag
+        assert kv_tag.startswith("swa-full-") and idx_tag.startswith(f"{kv_tag}_c")
+        with get_parallel().override(attn_dcp_size=1):
+            all_l = DSATokenToKVPool(size=128, layer_num=4, dtype=torch.bfloat16, **dsa)
+            no_d = SimpleNamespace(mtp_draft_device_pools=())
+            dg = resolve_hybrid_device_pool_group(
+                kvcache=all_l,
+                page_size=64,
+                params=no_d,
+                components={ComponentType.FULL},
+            )
+            hd = SWAKVPool(
+                128,
+                128,
+                64,
+                torch.bfloat16,
+                1,
+                16,
+                [2],
+                [0, 1, 3],
+                "cpu",
+                **dict(skw, full_kv_pool_kwargs=dsa),
+            )
+            hg = resolve_hybrid_device_pool_group(
+                kvcache=hd,
+                page_size=64,
+                params=no_d,
+                components={ComponentType.FULL, ComponentType.SWA},
+            )
+        assert (
+            dg.entry_map[PoolName.KV].key_tag,
+            dg.entry_map[PoolName.INDEXER].key_tag,
+        ) == ("", "")
+        h_kv = hg.entry_map[PoolName.KV].key_tag
+        assert (
+            h_kv.startswith("swa-full-")
+            and hg.entry_map[PoolName.INDEXER].key_tag == h_kv
+        )
+        assert hg.entry_map[PoolName.INDEXER].key_tag != idx_tag
 
     def test_unified_linker_requires_plain_mla(self):
         """Only token-major MLA pages may use the shared MLA keys."""

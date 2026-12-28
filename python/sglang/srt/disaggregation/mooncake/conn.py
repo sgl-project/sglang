@@ -273,35 +273,56 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
-def _sync_batch_descriptor_bound(*, num_senders: int, uses_tcp: bool = True) -> int:
-    if not uses_tcp:
-        return 0
-    # Concurrent senders split one peer's Mooncake TCP queue; never 0 on TCP,
-    # which max_transfer_batch_descriptors reads as unbounded.
-    return max(1, get_mooncake_tcp_queued_transfers_per_peer() // num_senders)
+class _TcpDescriptorBudget:
+    def __init__(self, limit: int):
+        self.limit = max(1, limit)
+        self._in_flight = 0
+        self._cond = threading.Condition()
+
+    def acquire(self, wanted: int) -> int:
+        with self._cond:
+            while self._in_flight >= self.limit:
+                self._cond.wait()
+            grant = min(wanted, self.limit - self._in_flight)
+            self._in_flight += grant
+            return grant
+
+    def release(self, grant: int) -> None:
+        with self._cond:
+            self._in_flight -= grant
+            self._cond.notify_all()
+
+
+def _take_copy_slice(
+    copies: Sequence[Copy], ci: int, ri: int, room: int
+) -> Tuple[List[Copy], int, int]:
+    batch: List[Copy] = []
+    while room > 0 and ci < len(copies):
+        c = copies[ci]
+        avail = len(c.ranges) - ri
+        if avail <= 0:
+            ci, ri = ci + 1, 0
+            continue
+        take = min(room, avail)
+        batch.append(
+            c
+            if ri == 0 and take == len(c.ranges)
+            else Copy(src=c.src, dst=c.dst, ranges=c.ranges[ri : ri + take])
+        )
+        room -= take
+        ci, ri = (ci + 1, 0) if ri + take >= len(c.ranges) else (ci, ri + take)
+    return batch, ci, ri
 
 
 def _bounded_copy_batches(copies: List[Copy], max_ranges: int) -> Iterator[List[Copy]]:
-    # Each batch drains before the next is submitted, so concurrent senders
-    # never hold more than their share of the peer's Mooncake admission queue.
     if max_ranges <= 0 or sum(len(c.ranges) for c in copies) <= max_ranges:
         yield copies
         return
-    batch, room = [], max_ranges
-    for c in copies:
-        start = 0
-        while start < len(c.ranges):
-            take = min(room, len(c.ranges) - start)
-            batch.append(
-                Copy(src=c.src, dst=c.dst, ranges=c.ranges[start : start + take])
-            )
-            start += take
-            room -= take
-            if room == 0:
-                yield batch
-                batch, room = [], max_ranges
-    if batch:
-        yield batch
+    ci, ri = 0, 0
+    while ci < len(copies):
+        batch, ci, ri = _take_copy_slice(copies, ci, ri, max_ranges)
+        if batch:
+            yield batch
 
 
 def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
@@ -319,9 +340,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
-    # Descriptors per synchronous Mooncake batch; 0 sends a transfer as one batch.
-    # The prefill role, the only sender, bounds it in __init__.
+    # Descriptors per synchronous Mooncake batch; 0 sends a transfer as one batch
+    # unless a peer TCP descriptor budget slices concurrent bursts.
     max_transfer_batch_descriptors = 0
+    _tcp_peer_descriptor_limit = 0
 
     def __init__(
         self,
@@ -429,14 +451,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             if transfer_thread_pool_size is None:
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
-            # At most this many threads send at once: the workers or their executors.
             uses_tcp = bool(
                 self.engine is not None and self.engine.uses_tcp_transport() is True
             )
-            self.max_transfer_batch_descriptors = _sync_batch_descriptor_bound(
-                num_senders=transfer_thread_pool_size,
-                uses_tcp=uses_tcp,
+            self._tcp_peer_descriptor_limit = (
+                get_mooncake_tcp_queued_transfers_per_peer() if uses_tcp else 0
             )
+            self._tcp_peer_budgets: weakref.WeakKeyDictionary[
+                MooncakePeer, _TcpDescriptorBudget
+            ] = weakref.WeakKeyDictionary()
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
             self.transfer_queues: List[FastQueue] = [
                 FastQueue() for _ in range(transfer_queue_size)
@@ -966,12 +989,43 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _transfer_copies(self, peer: MooncakePeer, copies: List[Copy]) -> int:
         """Write `copies` to a decode peer through the transport; 0 on success."""
-        if not any(len(c.ranges) for c in copies):
+        remaining = sum(len(c.ranges) for c in copies)
+        if remaining == 0:
             return 0
-        for batch in _bounded_copy_batches(copies, self.max_transfer_batch_descriptors):
-            result = self.transport.status_all(
-                self.transport.write_all(peer.remote, batch)
-            )
+        limit = getattr(self, "_tcp_peer_descriptor_limit", 0)
+        cap = self.max_transfer_batch_descriptors
+        if limit <= 0:
+            for batch in _bounded_copy_batches(copies, cap):
+                result = self.transport.status_all(
+                    self.transport.write_all(peer.remote, batch)
+                )
+                if result.status is not Status.DONE:
+                    logger.error(
+                        "Transfer to session %s did not complete (%s): %s",
+                        peer.session_id,
+                        result.status.name,
+                        result.reason,
+                    )
+                    return -1
+            return 0
+        with self.session_lock:
+            budget = self._tcp_peer_budgets.get(peer)
+            if budget is None:
+                budget = _TcpDescriptorBudget(limit)
+                self._tcp_peer_budgets[peer] = budget
+        ci, ri = 0, 0
+        while remaining > 0:
+            grant = budget.acquire(remaining if cap <= 0 else min(remaining, cap))
+            try:
+                if ci == 0 and ri == 0 and grant == remaining:
+                    batch, ci = copies, len(copies)
+                else:
+                    batch, ci, ri = _take_copy_slice(copies, ci, ri, grant)
+                result = self.transport.status_all(
+                    self.transport.write_all(peer.remote, batch)
+                )
+            finally:
+                budget.release(grant)
             if result.status is not Status.DONE:
                 logger.error(
                     "Transfer to session %s did not complete (%s): %s",
@@ -980,6 +1034,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     result.reason,
                 )
                 return -1
+            remaining -= grant
         return 0
 
     def _send_raw_blocks(self, session_id: str, transfer_blocks) -> int:

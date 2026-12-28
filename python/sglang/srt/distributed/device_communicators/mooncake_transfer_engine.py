@@ -84,43 +84,41 @@ def _ibverbs_openable_devices() -> Optional[Set[str]]:
         lib.ibv_free_device_list(devices)
 
 
+def _port_is_active(ports_dir: str) -> bool:
+    try:
+        ports = os.listdir(ports_dir)
+    except OSError:
+        return False
+    for port in ports:
+        try:
+            with open(os.path.join(ports_dir, port, "state"), encoding="utf-8") as f:
+                if "ACTIVE" in f.read().upper():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def _has_usable_rdma_device(device_name: Optional[str]) -> bool:
     if not os.path.isdir(_IB_SYSFS_PATH):
         return False
-    if device_name:
-        candidates = [d.strip() for d in device_name.split(",") if d.strip()]
-    else:
-        try:
-            candidates = os.listdir(_IB_SYSFS_PATH)
-        except OSError:
-            return False
-    if not candidates:
+    try:
+        candidates = (
+            [d.strip() for d in device_name.split(",") if d.strip()]
+            if device_name
+            else os.listdir(_IB_SYSFS_PATH)
+        )
+    except OSError:
         return False
-
-    active_candidates = []
-    for dev in candidates:
-        ports_dir = os.path.join(_IB_SYSFS_PATH, dev, "ports")
-        if not os.path.isdir(ports_dir):
-            continue
-        try:
-            ports = os.listdir(ports_dir)
-        except OSError:
-            continue
-        for port in ports:
-            try:
-                with open(
-                    os.path.join(ports_dir, port, "state"), encoding="utf-8"
-                ) as f:
-                    if "ACTIVE" in f.read().upper():
-                        active_candidates.append(dev)
-                        break
-            except OSError:
-                continue
-    if not active_candidates:
+    active = [
+        dev
+        for dev in candidates
+        if _port_is_active(os.path.join(_IB_SYSFS_PATH, dev, "ports"))
+    ]
+    if not active:
         return False
-
     openable = _ibverbs_openable_devices()
-    return bool(openable and any(dev in openable for dev in active_candidates))
+    return bool(openable and any(dev in openable for dev in active))
 
 
 def parse_ib_device_config(

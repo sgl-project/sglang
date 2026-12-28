@@ -109,14 +109,6 @@ def estimate_default_max_running_requests(
     rows_per_request: int = 1,
     fallback_page_size: int = 1,
 ) -> int:
-    """Estimate default max_running_requests per DP worker.
-
-    Preserves the historic [2048, 4096] range up to 256K context; above 256K,
-    scales the default cap from the allocated int32 row width and physical row
-    count (including the index-0 padding row and PD extra slots) so req_to_token
-    stays within 2 GiB down to one running request unless --max-running-requests
-    is passed explicitly.
-    """
     ctx = max(1, context_len)
     estimated = int(token_capacity / ctx * 512)
     if ctx <= DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD:
@@ -124,18 +116,19 @@ def estimate_default_max_running_requests(
             min(estimated, DEFAULT_MAX_RUNNING_REQUESTS_CEIL),
             DEFAULT_MAX_RUNNING_REQUESTS_FLOOR,
         )
-    if req_to_token_row_width is None:
-        row_width = _resolve_default_row_width(ctx, fallback_page_size)
-    else:
-        row_width = max(ctx, req_to_token_row_width)
+    row_width = (
+        _resolve_default_row_width(ctx, fallback_page_size)
+        if req_to_token_row_width is None
+        else max(ctx, req_to_token_row_width)
+    )
     max_physical_rows = DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES // (4 * row_width)
     budget_cap = max(
-        1,
-        (max_physical_rows - max(0, pre_alloc_rows) - 1) // max(1, rows_per_request),
+        1, (max_physical_rows - max(0, pre_alloc_rows) - 1) // max(1, rows_per_request)
     )
-    floor = min(DEFAULT_MAX_RUNNING_REQUESTS_FLOOR, budget_cap)
-    ceil = min(DEFAULT_MAX_RUNNING_REQUESTS_CEIL, budget_cap)
-    return max(min(estimated, ceil), floor)
+    return max(
+        min(estimated, min(DEFAULT_MAX_RUNNING_REQUESTS_CEIL, budget_cap)),
+        min(DEFAULT_MAX_RUNNING_REQUESTS_FLOOR, budget_cap),
+    )
 
 
 def _request_estimate(plan, inp):

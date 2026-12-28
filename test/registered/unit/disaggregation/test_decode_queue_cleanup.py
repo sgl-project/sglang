@@ -1197,10 +1197,8 @@ def _swa_env():
         return r
 
     def queue(win_cap=4736, window=128, reserved=512, running=(), ev=0, ckpt=0, rep=0):
-        alloc, rp = (
-            _Alloc(win_cap),
-            NS(holds_state_slots=False, available_size=lambda: 16),
-        )
+        alloc = _Alloc(win_cap)
+        rp = NS(holds_state_slots=False, available_size=lambda: 16)
         tails = lambda s, *, keep_insert_boundary: {
             "swa": window_tail_len(
                 s, window, 64, keep_insert_boundary=keep_insert_boundary
@@ -1268,7 +1266,7 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
         from sglang.srt.mem_cache.kv_cache_configurator import compute_swa_request_cap
         from sglang.srt.utils.common import ceil_align
 
-        req, queue, admit, _, _, nop = _swa_env()
+        req, queue, admit, _, status_cls, nop = _swa_env()
         for algo, dr, win in ((None, 0, 128), ("EAGLE", 4, 128), ("DFLASH", 16, 8192)):
             with ExitStack() as s:
                 _swa_ctx(s, algo=algo, draft=dr)
@@ -1297,7 +1295,7 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
             lr = req("long", prompt=512, alloc=3520, evict=3264)
             qr, ar = queue(win_cap=448, reserved=0, running=[lr])
             ar.adjust(-3520, -256)
-            assert qr.preallocator._window_retractable_lens(lr) == {"swa": 256}
+            assert qr.preallocator.running_credit([lr]).windows == {"swa": 256}
             assert not admit(qr, ar, req("inc"))
             qb, ab = queue(win_cap=4608, window=8192, reserved=0)
             big = req("big", prompt=94)
@@ -1305,9 +1303,22 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
         with ExitStack() as s:
             _swa_ctx(s, shares=True)
             hit = req("hit", 512, 512, 512, 320)
-            assert queue(running=[hit], ev=192)[
-                0
-            ].preallocator._window_retractable_lens(hit) == {"swa": 0}
+            assert queue(running=[hit], ev=192)[0].preallocator.running_credit(
+                [hit]
+            ).windows == {"swa": 0}
+            qc, ac = queue(win_cap=768, window=512, reserved=0)
+            cold = req("cold512", prompt=512, new=512)
+            assert not admit(qc, ac, cold) and qc._check_if_req_exceed_kv_capacity(cold)
+            qw, aw = queue(win_cap=1088, window=512, reserved=0)
+            aw.adjust(-512, -512)
+            cr_w = qw.preallocator.running_credit([])
+            bg_w = qw._admission_budget(credit=cr_w, extra_reserved_reqs=0)
+            assert not admit(qw, aw, req("c512", prompt=512, new=512))
+            wkw = dict(allocated=0, resident=512, credit=cr_w, budget=bg_w, clip=32768)
+            assert (
+                qw.preallocator.admit_receive(req("w512", prompt=512, new=512), **wkw)
+                is status_cls.READY
+            )
 
         for shares, ckpt, rep in ((False, 0, 0), (True, 256, 128)):
             with ExitStack() as s:
@@ -1382,14 +1393,15 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
                 alloc.adjust(-64, -64)
                 inc.kv.kv_allocated_len, inc.kv.kv_committed_len = 64, 32
                 scan.record_take(0, req=inc)
-            assert peaks == len(run) + 16
+            assert peaks == len(run) + 8
             lr = req("lt", prompt=32)
             assert scan.admit(lr, 32, 0) is status_cls.READY
             alloc.adjust(-64, -64)
             lr.kv.kv_allocated_len, lr.kv.kv_committed_len = 64, 32
+            lr.kv.set_evicted_seqlen("swa", 8)
             scan.record_take(0, req=lr)
             assert scan.admit(req("lt2", prompt=32), 32, 0) is status_cls.NO_ROOM
-            assert peaks == len(run) + 19
+            assert peaks == len(run) + 11
 
             peaks, loads, orig_load = 0, 0, q._decode_load
 

@@ -233,6 +233,7 @@ class TestSwaHybridStageOffsets(CustomTestCase):
 
 class _RecordingKVManager:
     get_mha_kv_ptrs_with_pp = CommonKVManager.get_mha_kv_ptrs_with_pp
+    _mla_kv_entry_span_with_pp = CommonKVManager._mla_kv_entry_span_with_pp
     get_mla_kv_ptrs_with_pp = CommonKVManager.get_mla_kv_ptrs_with_pp
     _generic_entry_pairs = MooncakeKVManager._generic_entry_pairs
     _state_stride_mismatch = MooncakeKVManager._state_stride_mismatch
@@ -955,6 +956,32 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
                 assert len(blks) == 4
         finally:
             ov.restore()
+
+        full_ids, swa_ids = [0, 3, 6, 7, 8, 9], [1, 2, 4, 5, 10, 11]
+        dst_swa = [0] * len(swa_ids)
+        mc = SimpleNamespace(
+            hf_text_config=None,
+            full_attention_layer_ids=full_ids,
+            swa_attention_layer_ids=swa_ids,
+        )
+        for start, count in ((0, 6), (6, 6)):
+            p, ka = _plain_pool(layer_num=count), KVArgs()
+            p.start_layer = start
+            _set_stage_list_offsets(
+                ka, pool=p, model_config=mc, layer_shard_enabled=False
+            )
+            owned = [lid for lid in swa_ids if start <= lid < start + count]
+            mgr = _RecordingKVManager(
+                prefill_start_layer=ka.prefill_start_layer, pp_size=2
+            )
+            mgr.is_mla_backend, mgr.kv_args = True, ka
+            pkw = dict(num_src_entries=len(owned), num_dst_entries=len(swa_ids))
+            pkw.update(item_lens=[32] * len(owned), dst_item_lens=[32] * len(swa_ids))
+            pkw.update(state_type=StateType.SWA, force_flat=False)
+            pkw.update(src_layer_ids=None, dst_layer_ids=None)
+            for src_i, dst_j, _ in mgr._generic_entry_pairs(**pkw):
+                dst_swa[dst_j] = 100 + owned[src_i]
+        assert dst_swa == [100 + lid for lid in swa_ids]
 
 
 if __name__ == "__main__":

@@ -454,7 +454,6 @@ def get_local_ip_by_remote(*, prefer_ipv6: bool = False) -> Optional[str]:
 
 
 def parse_peer_host_port(peer_addr: str, default_port: int = 80) -> tuple[str, int]:
-    """Extract ``(host, port)`` from ``host:port``, ``[ipv6]:port``, or bare host/IPv6."""
     raw = peer_addr.strip()
     if not raw:
         return "", default_port
@@ -471,12 +470,6 @@ def parse_peer_host_port(peer_addr: str, default_port: int = 80) -> tuple[str, i
 def get_local_ip_for_peer(
     peer_addr: str, *, prefer_ipv6: bool = False
 ) -> Optional[str]:
-    """Return the local source IP selected by the OS routing table to reach ``peer_addr``.
-
-    Accepts ``host:port`` (bracketed IPv6) or a bare host/IPv6. Uses a
-    non-sending UDP ``connect()`` so no packets leave the host. Returns
-    ``None`` when ``peer_addr`` is loopback/unspecified or unroutable.
-    """
     if not peer_addr:
         return None
     host, port = parse_peer_host_port(peer_addr)
@@ -484,12 +477,7 @@ def get_local_ip_for_peer(
         return None
     try:
         infos = socket.getaddrinfo(
-            host,
-            port,
-            socket.AF_UNSPEC,
-            socket.SOCK_DGRAM,
-            0,
-            socket.AI_ADDRCONFIG,
+            host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM, 0, socket.AI_ADDRCONFIG
         )
     except (socket.gaierror, OSError):
         return None

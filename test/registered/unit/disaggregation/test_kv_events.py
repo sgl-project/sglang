@@ -808,6 +808,14 @@ class TestMultiNodeKvEventsHostGather(CustomTestCase):
             par.nnodes = 1
             assert kve.gather_kv_events_dp_rank_hosts(args) is None
 
+        from sglang.srt.arg_groups import validation_hook as vh
+
+        with self.assertNoLogs(vh.logger, level="WARNING"):
+            vh.warn_multi_node_kv_events(ServerArgs(**base, kv_events_config=cfg2))
+        with self.assertLogs(vh.logger, level="WARNING") as wlogs:
+            vh.warn_multi_node_kv_events(args)
+        assert "load reports" in wlogs.output[0] and "KV events" not in wlogs.output[0]
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import group_units
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
-    _sync_batch_descriptor_bound,
+    _TcpDescriptorBudget,
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
@@ -248,18 +248,49 @@ class TestMooncakeTransferBatching(unittest.TestCase):
         fm = self._make_manager(side_effect=[0, -1], max_batch_descriptors=4)
         assert self._send(fm, **scat) == -1
         assert fm.engine.batch_transfer_sync.call_count == 2
-        b0 = _sync_batch_descriptor_bound(num_senders=12, uses_tcp=False)
-        rm = self._make_manager(max_batch_descriptors=b0)
-        assert b0 == 0 and self._send(rm, **scat) == 0
+        rm = self._make_manager()
+        assert self._send(rm, **scat) == 0
         assert rm.engine.batch_transfer_sync.call_count == 1
 
-        b_cases = ((None, 12, 5461), ("4096", 4, 1024), ("70000", 4, 256), ("2", 4, 1))
-        for lim, snd, exp in b_cases:
-            with patch.dict(os.environ):
-                os.environ.pop(_TCP_QUEUED, None)
-                if lim is not None:
-                    os.environ[_TCP_QUEUED] = lim
-                assert _sync_batch_descriptor_bound(num_senders=snd) == exp
+        import weakref
+
+        in_flight = peak_in_flight = 0
+        entered, release, mu = Event(), Event(), Lock()
+
+        def tracked_sync(_sess, srcs, _dsts, _lens, _intent):
+            nonlocal in_flight, peak_in_flight
+            with mu:
+                in_flight += len(srcs)
+                peak_in_flight = max(peak_in_flight, in_flight)
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=5)
+            with mu:
+                in_flight -= len(srcs)
+            return 0
+
+        tm = self._make_manager(side_effect=tracked_sync)
+        tm._tcp_peer_descriptor_limit, tm._tcp_peer_budgets = (
+            12,
+            weakref.WeakKeyDictionary(),
+        )
+        tm.session_lock = Lock()
+        assert (
+            self._send(tm, **scat) == 0
+            and tm.engine.batch_transfer_sync.call_count == 1
+        )
+        entered.clear()
+        release.clear()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(self._send, tm, **scat)
+            assert entered.wait(timeout=5)
+            f2 = pool.submit(self._send, tm, **scat)
+            release.set()
+            assert f1.result() == 0 and f2.result() == 0
+        assert peak_in_flight <= 12 and in_flight == 0
+        b = _TcpDescriptorBudget(4)
+        assert b.acquire(10) == 4
+        b.release(4)
 
         f_pkg, f_mod = types.ModuleType("mooncake"), types.ModuleType("mooncake.engine")
         f_mod.TransferEngine = lambda: SimpleNamespace(
