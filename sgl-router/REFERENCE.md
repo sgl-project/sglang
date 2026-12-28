@@ -319,10 +319,11 @@ connections leave the pool after 3 s, under the engine's keep-alive
 ### Circuit breaker
 
 Each worker has a circuit breaker: after `--cb-threshold` (default 3)
-consecutive failures the worker is taken out of routing until a request already
-sent to it succeeds or, once `--cb-cool-down-secs` (default 30) has passed, a
-probe request does. Under `--worker-urls` it is the only thing that takes a
-dead or hung worker out of routing, since there is no active health check.
+consecutive failures the worker is taken out of routing until
+`--cb-cool-down-secs` (default 30) has passed and a probe request succeeds
+(late completions of already-in-flight requests while open do not close the
+breaker). Under `--worker-urls` it is the only thing that takes a dead or hung
+worker out of routing, since there is no active health check.
 A failure is a transport error, a timeout, or a 5xx other than 500 and 503: a
 500 (an exception raised for that one request) and backpressure (503, 429) mean
 the worker answered, so they never open the breaker. When every eligible
