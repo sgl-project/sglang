@@ -38,6 +38,7 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
@@ -200,20 +201,36 @@ def test_lm_head_vp_groups_alias_or_stay_inside_a_pp_stage(tp, dp, pp, vp, alias
             parallel_state.destroy_model_parallel()
 
 
-def test_quick_allreduce_precedes_custom_allreduce_and_symmetric_memory():
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.world_size = 2
-    coordinator.unique_name = "test"
-    coordinator.hpu_communicator = None
-    coordinator.xpu_communicator = None
-    coordinator.npu_communicator = None
-    coordinator.pymscclpp_comm = None
-    coordinator.tlx_ar_comm = None
-    coordinator.torch_symm_mem_comm = None
-    coordinator.pcie_ipc_comm = None
-    coordinator._fi_workspace_hint = None
+@pytest.fixture
+def coordinator():
+    with (
+        patch.object(dist, "get_rank", return_value=0),
+        patch.object(dist, "new_group", side_effect=[Mock(), Mock()]),
+        patch.object(parallel_state, "_register_group"),
+        patch.object(
+            parallel_state,
+            "_group_coordinator_device",
+            return_value=torch.device("cpu"),
+        ),
+        patch.object(
+            parallel_state, "get_torch_distributed_pg_options", return_value=None
+        ),
+    ):
+        return parallel_state.GroupCoordinator(
+            group_ranks=[[0, 1]],
+            local_rank=0,
+            torch_distributed_backend="gloo",
+            group_name="test_quick_reduce",
+            use_pynccl=False,
+            use_mscclpp=False,
+            use_custom_allreduce=False,
+            use_torch_symm_mem_all_reduce=False,
+            use_hpu_communicator=False,
+            use_xpu_communicator=False,
+        )
+
+
+def test_quick_allreduce_precedes_custom_allreduce_and_symmetric_memory(coordinator):
     coordinator.qr_comm = Mock(disabled=False)
     coordinator.qr_comm.should_quick_allreduce.return_value = True
     coordinator.ca_comm = Mock(disabled=False)
@@ -237,26 +254,18 @@ def test_quick_allreduce_precedes_custom_allreduce_and_symmetric_memory():
     assert output is quick_output
     outplace_all_reduce.assert_called_once_with(
         input_,
-        group_name="test",
+        group_name=coordinator.unique_name,
         outplace_all_reduce_method="qr",
     )
     coordinator.ca_comm.should_custom_ar.assert_called_once_with(input_)
     coordinator.pynccl_comm.all_reduce.assert_not_called()
 
 
-def test_auto_outplace_resolution_prefers_quick_allreduce():
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
+def test_auto_outplace_resolution_prefers_quick_allreduce(coordinator):
     coordinator.qr_comm = Mock(disabled=False)
     coordinator.qr_comm.should_quick_allreduce.return_value = True
     coordinator.ca_comm = Mock(disabled=False)
     coordinator.ca_comm.should_custom_ar.return_value = True
-    coordinator.pymscclpp_comm = None
-    coordinator.tlx_ar_comm = None
-    coordinator.pcie_ipc_comm = None
-    coordinator.torch_symm_mem_comm = None
-    coordinator.pynccl_comm = None
     input_ = Mock()
 
     with patch.object(parallel_state, "is_hip", return_value=True):
@@ -266,24 +275,14 @@ def test_auto_outplace_resolution_prefers_quick_allreduce():
 
 
 @pytest.mark.parametrize("has_quick_allreduce", [False, True])
-def test_destroy_handles_quick_allreduce_before_process_groups(has_quick_allreduce):
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
+def test_destroy_handles_quick_allreduce_before_process_groups(
+    coordinator, has_quick_allreduce
+):
     events = []
-    coordinator._on_destroy = []
-    coordinator.pcie_ipc_comm = None
-    coordinator.tlx_ar_comm = None
     if has_quick_allreduce:
         coordinator.qr_comm = Mock()
         coordinator.qr_comm.close.side_effect = lambda: events.append("qr")
-    coordinator.device_group = "device"
-    cpu_group = Mock(group_name="cpu")
-    coordinator.cpu_group = cpu_group
-    coordinator.pynccl_comm = None
-    coordinator.pymscclpp_comm = None
-    coordinator.ca_comm = None
-    coordinator.mq_broadcaster = None
+    device_group, cpu_group = coordinator.device_group, coordinator.cpu_group
 
     with patch.object(
         parallel_state.torch.distributed,
@@ -293,7 +292,7 @@ def test_destroy_handles_quick_allreduce_before_process_groups(has_quick_allredu
         coordinator.destroy()
 
     expected = ["qr"] if has_quick_allreduce else []
-    assert events == [*expected, "device", cpu_group]
+    assert events == [*expected, device_group, cpu_group]
     assert getattr(coordinator, "qr_comm", None) is None
 
 
