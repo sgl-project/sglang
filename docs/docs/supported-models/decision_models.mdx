@@ -65,9 +65,11 @@ print(response.json())
 The server reads the checkpoint's `decision.json` and `decision_template.jinja`
 for answer labels, prompt formatting, calibration temperatures and request
 limits. Options retain their input order. Both endpoints reject unknown request fields
-for this checkpoint. The BF16 checkpoint allows up to
-512 questions per request, 2–501 options or score levels per question, and
-131,072 input tokens per question. The server's context, prefill budget and
+for this checkpoint. The BF16 and NVFP4 checkpoints support
+up to 512 questions per request and 2–256 options or score levels per question.
+Each model read can contain up to 131,072 input tokens. When questions share a
+read, keep the total number of candidates across those questions at or below
+1,024. The server's context, prefill budget and
 available KV capacity can impose a smaller limit. Longer inputs are rejected
 without truncation or compaction.
 

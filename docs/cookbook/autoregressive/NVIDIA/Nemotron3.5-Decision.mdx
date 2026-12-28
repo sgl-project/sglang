@@ -63,7 +63,7 @@ Nemotron Decision uses bidirectional prefill without text generation, so it supp
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Inputs and limits</td>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Text and JSON only, up to 512 questions per request and 2 to 501 options or score levels in input order (read from <code>decision.json</code>). Images and non-empty <code>assets</code> are rejected.</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Text and JSON only. The BF16 and NVFP4 checkpoints support up to 512 questions per request and 2 to 256 options or score levels per question, in input order. For shared-state reads, keep the total across questions at or below 1,024 candidates per read (<code>decision.json</code>). Images and non-empty <code>assets</code> are rejected.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Generation and sessions</td>
