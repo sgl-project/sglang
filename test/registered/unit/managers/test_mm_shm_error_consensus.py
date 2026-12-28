@@ -18,7 +18,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     BatchTokenizedEmbeddingReqInput,
     MMInputsProcessError,
@@ -34,8 +33,8 @@ from sglang.srt.managers.scheduler import (  # noqa: E402
     Scheduler,
     _MultimodalInputProcessingError,
 )
-from sglang.srt.managers.scheduler_components.request_receiver import (  # noqa: E402
-    SchedulerRequestReceiver,
+from sglang.srt.managers.scheduler_components.mm_request_processor import (  # noqa: E402
+    MultimodalRequestProcessor,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.unlimited_ocr_v2 import (  # noqa: E402
@@ -88,22 +87,13 @@ def _request(feature, rid: str = "vlm-request") -> TokenizedEmbeddingReqInput:
     )
 
 
-def _receiver(mm_input_validator=None) -> SchedulerRequestReceiver:
-    return SchedulerRequestReceiver(
-        recv_from_tokenizer=None,
-        recv_skipper=None,
-        input_blocker=None,
-        mm_receiver=None,
-        model_config=SimpleNamespace(is_multimodal=True),
-        max_recv_per_poll=-1,
-        request_retirer=None,
-        get_last_batch=lambda: None,
-        rust_server_mode=False,
+def _mm_processor(mm_input_validator=None) -> MultimodalRequestProcessor:
+    return MultimodalRequestProcessor(
         mm_input_validator=mm_input_validator,
     )
 
 
-def _gemma4_receiver(*, unified=False):
+def _gemma4_processor(*, unified=False) -> MultimodalRequestProcessor:
     from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
     from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
 
@@ -118,7 +108,7 @@ def _gemma4_receiver(*, unified=False):
         ),
         text_config=SimpleNamespace(hidden_size=4096),
     )
-    return _receiver(model_cls.build_mm_input_validator(hf_config))
+    return _mm_processor(model_cls.build_mm_input_validator(hf_config))
 
 
 def _vision_request(width=768, rid="image", *, video=False):
@@ -135,14 +125,16 @@ def _vision_request(width=768, rid="image", *, video=False):
 class TestGemma4InputFailureConsensus(CustomTestCase):
     def _finalize(self, requests):
         with patch(
-            "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+            "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
             return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
         ):
-            _gemma4_receiver()._finalize_shm_features(requests)
+            _gemma4_processor().prepare_features(requests)
 
     def test_mixed_requests_reject_bad_pixels_before_vision(self):
         """#26751: grayscale/RGBA patch width must not kill a healthy encoder."""
-        from sglang.srt.models.gemma4_vision import Gemma4VisionPatchEmbedder
+        from sglang.srt.models.gemma_common.gemma4_vision import (
+            Gemma4VisionPatchEmbedder,
+        )
 
         projection = Gemma4VisionPatchEmbedder(
             SimpleNamespace(
@@ -189,15 +181,15 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
                     bad.mm_inputs.mm_items[0].feature = torch.zeros(2, 4, width)
                     bad.mm_inputs.mm_items[0].set("image_position_ids", positions)
                     with patch(
-                        "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                        "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
                         return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
                     ):
-                        _gemma4_receiver(unified=unified)._finalize_shm_features([bad])
+                        _gemma4_processor(unified=unified).prepare_features([bad])
                     self.assertIsInstance(bad.mm_inputs, MMInputsProcessError)
 
     def test_patch_count_must_fill_the_pooling_kernel(self):
         """The Gemma 4 pooler raises unless patches are a multiple of k**2."""
-        from sglang.srt.models.gemma4_vision import Gemma4VisionPooler
+        from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionPooler
 
         pooler = Gemma4VisionPooler(SimpleNamespace(hidden_size=8))
         for patches in (2, 6):
@@ -266,17 +258,17 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
                 with self.subTest(width=width, video=video):
                     req = _vision_request(width, video=video)
                     with patch(
-                        "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                        "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
                         return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
                     ):
-                        _gemma4_receiver(unified=True)._finalize_shm_features([req])
+                        _gemma4_processor(unified=True).prepare_features([req])
                     self.assertEqual(
                         isinstance(req.mm_inputs, MMInputsProcessError), rejected
                     )
 
     def test_validation_without_shm_skips_rank_collectives(self):
         """Every TP rank validates the same broadcast metadata on its own."""
-        module = "sglang.srt.managers.scheduler_components.request_receiver"
+        module = "sglang.srt.managers.scheduler_components.mm_request_processor"
         parallel = SimpleNamespace(
             attn_dp_enabled=False, tp_size=2, tp_group=SimpleNamespace(cpu_group=None)
         )
@@ -286,21 +278,41 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
             patch(f"{module}.barrier") as barrier,
             patch(f"{module}.all_reduce") as all_reduce,
         ):
-            _gemma4_receiver()._finalize_shm_features([bad, good])
+            _gemma4_processor().prepare_features([bad, good])
         barrier.assert_not_called()
         all_reduce.assert_not_called()
         self.assertIsInstance(bad.mm_inputs, MMInputsProcessError)
         self.assertIsInstance(good.mm_inputs, MultimodalProcessorOutput)
 
     def test_pipeline_relay_preserves_rejection(self):
+        from sglang.srt.managers import io_struct
+
         bad, good = _vision_request(256), _vision_request()
         good.mm_inputs.mm_items[0].hash = 7
         self._finalize([bad, good])
         relayed = strip_mm_features_for_pp_relay([bad, good])
-        self._finalize(relayed)
-        self.assertIsInstance(relayed[0].mm_inputs, MMInputsProcessError)
-        self.assertIsInstance(relayed[1].mm_inputs, MultimodalProcessorOutput)
-        self.assertIsNone(relayed[1].mm_inputs.mm_items[0].feature)
+        expected_msg = relayed[0].mm_inputs.message
+
+        with (
+            get_context().override_server_args(
+                _model_config=SimpleNamespace(is_multimodal=True)
+            ),
+            patch.object(io_struct, "_USE_PICKLE_IPC", True),
+            patch("pickle.dumps", side_effect=AssertionError),
+            patch("pickle.loads", side_effect=AssertionError),
+        ):
+            wire = io_struct.request_batch_wire()
+            raw = wire.dumps(relayed)
+            received = wire.loads(raw)
+            for req in received:
+                req.decode_ipc_fields()
+
+        self._finalize(received)
+        self.assertIsInstance(received[0].mm_inputs, MMInputsProcessError)
+        self.assertEqual(received[0].mm_inputs.message, expected_msg)
+        self.assertIsInstance(received[1].mm_inputs, MultimodalProcessorOutput)
+        self.assertIsNone(received[1].mm_inputs.mm_items[0].feature)
+        self.assertEqual(received[1].mm_inputs.mm_items[0].hash, 7)
 
 
 class TestShmStorageOwnership(unittest.TestCase):
@@ -375,11 +387,7 @@ class TestShmPointerFailureCleanup(CustomTestCase):
 
 
 class TestModelSpecificDataShmWrap(CustomTestCase):
-    """The opt-in SHM wrap of ``model_specific_data`` (crop tiles).
-
-    The switch is read in the tokenizer process only; the scheduler detects
-    pointers by type, so a request wrapped here is always unwrapped there.
-    """
+    """The processor declares whether crop tiles can travel through SHM."""
 
     def setUp(self):
         from sglang.srt.managers import mm_utils
@@ -390,9 +398,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.addCleanup(self._restore)
         mm_utils._is_default_tensor_transport = False
         self.enterContext(get_context().override_server_args(skip_tokenizer_init=False))
-
-    def _gate(self, enabled):
-        self.enterContext(envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.override(enabled))
 
     def _restore(self):
         self.mm_utils._is_default_tensor_transport = self._saved_default
@@ -430,8 +435,15 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         obj = SimpleNamespace(mm_inputs=output_cls(mm_items=[item]))
         return self.mm_utils.wrap_shm_features(obj)
 
-    def test_wraps_only_large_tensors_when_enabled(self):
-        self._gate(True)
+    def test_default_processor_keeps_model_data_inline(self):
+        item = self._item()
+        tensor = torch.ones((1024, 1024))
+        item.set("big", tensor)
+        self._wrap(item, MultimodalProcessorOutput)
+        self._track(item)
+        self.assertTrue(torch.equal(item.model_specific_data["big"], tensor))
+
+    def test_ocr_wraps_only_large_tensors(self):
         item = self._item()
         item.set("tiny", torch.zeros(16))  # 64 bytes, below the threshold
         tiny = item.model_specific_data["tiny"]
@@ -445,7 +457,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.assertEqual(small.shape, item.model_specific_data["images_crop"].shape)
 
     def test_has_shm_features_sees_the_wrapped_crop(self):
-        self._gate(True)
         item = self._item()
         item.set("big", torch.zeros((1024, 1024)))
 
@@ -456,7 +467,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.assertTrue(self.mm_utils.has_shm_features([self._req(item)]))
 
     def test_copy_shares_the_dict_so_wrap_must_not_mutate_in_place(self):
-        self._gate(True)
         item = self._item()
         item.set("big", torch.zeros((1024, 1024)))
         clone = copy.copy(item)
@@ -475,7 +485,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         )
 
     def test_discard_releases_the_crop_segment(self):
-        self._gate(True)
         item = self._item()
         item.set("big", torch.zeros((1024, 1024)))
         self._wrap(item)
@@ -489,7 +498,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
 
     def test_placeholder_crop_ships_as_a_shape_only_view(self):
         """A crop-free page publishes no segment and no bulk bytes."""
-        self._gate(True)
         item = MultimodalDataItem(modality=Modality.IMAGE)
         item.set("feature", torch.zeros(1))
         item.set("images_crop", torch.zeros((1, 1, 3, 1024, 1024)))
@@ -508,8 +516,62 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.assertEqual(after - before, 1, "only the feature segment is allocated")
         self.assertTrue(bool((crop == 0).all()))
 
+        from sglang.srt.managers import io_struct
+        from sglang.srt.utils.media_wire import MediaDecoder, encode_media
+
+        req = io_struct.TokenizedGenerateReqInput(
+            rid="ocr-placeholder",
+            input_text="",
+            input_ids=array("q", [1]),
+            input_embeds=None,
+            mm_inputs=UnlimitedOCRV2ProcessorOutput(mm_items=[item]),
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=0,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        with (
+            get_context().override_server_args(
+                _model_config=SimpleNamespace(is_multimodal=True)
+            ),
+            patch.object(io_struct, "_USE_PICKLE_IPC", True),
+        ):
+            req.encode_ipc_fields()
+            sock_bytes = io_struct.msgpack_encode(req)
+            self.assertLess(len(sock_bytes), 4096)
+            sock_req = io_struct.msgpack_decode(sock_bytes)
+
+            prep_bytes = io_struct.PreparedRequestBatchWire.dumps([sock_req])
+            self.assertLess(len(prep_bytes), 4096)
+            (prep_req,) = io_struct.PreparedRequestBatchWire.loads(prep_bytes)
+            prep_req.decode_ipc_fields()
+
+            relay_bytes = io_struct.RequestBatchWire.dumps([prep_req])
+            self.assertLess(len(relay_bytes), 4096)
+            (relay_req,) = io_struct.RequestBatchWire.loads(relay_bytes)
+            relay_req.decode_ipc_fields()
+
+            for decoded_req in (prep_req, relay_req):
+                restored_crop = decoded_req.mm_inputs.mm_items[0].model_specific_data[
+                    "images_crop"
+                ]
+                self.assertEqual(tuple(restored_crop.shape), (1, 1, 3, 1024, 1024))
+                self.assertEqual(restored_crop.dtype, torch.float32)
+                self.assertEqual(restored_crop.stride(), (0, 0, 0, 0, 0))
+                self.assertLess(restored_crop.untyped_storage().nbytes(), 1024)
+                self.assertTrue(bool((restored_crop == 0).all()))
+
+        media_bytes = encode_media(crop)
+        self.assertLess(len(media_bytes), 1024)
+        media_crop = MediaDecoder().decode(media_bytes)
+        self.assertEqual(tuple(media_crop.shape), (1, 1, 3, 1024, 1024))
+        self.assertEqual(media_crop.stride(), (0, 0, 0, 0, 0))
+        self.assertLess(media_crop.untyped_storage().nbytes(), 1024)
+
     def test_real_crops_are_not_treated_as_placeholders(self):
-        self._gate(True)
         item = MultimodalDataItem(modality=Modality.IMAGE)
         item.set("feature", torch.zeros(1))
         item.set("images_crop", torch.rand((1, 4, 3, 640, 640)))
@@ -538,11 +600,11 @@ class TestShmRequestFailureConsensus(CustomTestCase):
                 return_value=SimpleNamespace(skip_tokenizer_init=False),
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
                 return_value=parallel,
             ),
         ):
-            _receiver()._finalize_shm_features([req])
+            _mm_processor().prepare_features([req])
 
         self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
         with self.assertRaises(_MultimodalInputProcessingError):
@@ -561,23 +623,25 @@ class TestShmRequestFailureConsensus(CustomTestCase):
 
         with (
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                return_value=True,
+                "sglang.srt.managers.scheduler_components.mm_request_processor.classify_shm_features",
+                return_value=(True, True),
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features"
+                "sglang.srt.managers.scheduler_components.mm_request_processor.unwrap_shm_features"
             ),
-            patch("sglang.srt.managers.scheduler_components.request_receiver.barrier"),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.all_reduce",
+                "sglang.srt.managers.scheduler_components.mm_request_processor.barrier"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.mm_request_processor.all_reduce",
                 side_effect=inject_peer_failure,
             ) as all_reduce,
         ):
-            _receiver()._finalize_shm_features([req])
+            _mm_processor().prepare_features([req])
 
         all_reduce.assert_called_once()
         self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
@@ -594,19 +658,19 @@ class TestShmRequestFailureConsensus(CustomTestCase):
 
         with (
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                return_value=True,
+                "sglang.srt.managers.scheduler_components.mm_request_processor.classify_shm_features",
+                return_value=(True, True),
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features",
+                "sglang.srt.managers.scheduler_components.mm_request_processor.unwrap_shm_features",
                 side_effect=materialize,
             ),
         ):
-            _receiver()._finalize_shm_features([batch])
+            _mm_processor().prepare_features([batch])
 
         self.assertIsInstance(failed_req.mm_inputs, MMInputsProcessError)
         self.assertIsInstance(healthy_req.mm_inputs, MultimodalProcessorOutput)

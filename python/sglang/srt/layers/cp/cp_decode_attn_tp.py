@@ -48,7 +48,7 @@ def can_defer_cp_decode_attn_tp() -> bool:
     """
     parallel = get_parallel()
     return (
-        parallel.enable_cp_decode_attn_tp
+        parallel.cp_decode_attn_mode == "tp"
         and parallel.enable_prefill_cp
         and parallel.attn_cp_size == parallel.tp_size
         and parallel.attn_cp_size > 1
@@ -82,11 +82,11 @@ def configure_cp_decode_attn_tp(linear, *, defer_all_reduce: bool = False) -> No
         raise ValueError(
             "CP decode attention TP deferral requires reduce_results=False"
         )
-    if get_parallel().enable_cp_decode_attn_tp and get_parallel().attn_cp_size > 1:
+    if get_parallel().cp_decode_attn_mode == "tp" and get_parallel().attn_cp_size > 1:
         linear._derived_weight_cache_error = (
             "Online weight updates are not supported with CP decode attention TP: "
             "cached weight/scale shards and captured CUDA graphs would retain old "
-            "weights. Restart without --enable-cp-decode-attn-tp to update weights."
+            "weights. Restart without --cp-decode-attn-mode to update weights."
         )
 
 
@@ -94,11 +94,12 @@ class CpDecodeAttnTpContext:
     """Slices replicated attention weights across CP ranks during decode."""
 
     def __init__(self):
-        enable_attn_tp = get_parallel().enable_cp_decode_attn_tp
-
-        if enable_attn_tp and get_parallel().attn_cp_size > 1:
-            self.decode_tp_rank = get_parallel().attn_cp_rank
-            self.decode_tp_size = get_parallel().attn_cp_size
+        parallel = get_parallel()
+        # With DP, only target decode/verify bypasses slicing. DSpark draft
+        # attention still needs the TP weight views.
+        if parallel.cp_decode_attn_mode in ("tp", "dp") and parallel.attn_cp_size > 1:
+            self.decode_tp_rank = parallel.attn_cp_rank
+            self.decode_tp_size = parallel.attn_cp_size
             logger.info("Enable CP decode attention TP")
         else:
             self.decode_tp_rank = None
@@ -124,7 +125,7 @@ class CpDecodeAttnTpContext:
     def _slice(
         self, tensor: torch.Tensor, dim: int, *, is_scale: bool = False
     ) -> torch.Tensor:
-        if dim not in (0, 1) or tensor.ndim <= dim:
+        if not 0 <= dim < tensor.ndim or (dim > 1 and not is_scale):
             raise ValueError(
                 f"CP decode attn TP: cannot slice {tensor.shape=} at {dim=}"
             )
@@ -225,19 +226,27 @@ class CpDecodeAttnTpContext:
             return []
 
         attrs = [(linear_instance, "weight", dim)]
+        if getattr(linear_instance, "_block_fp8_bf16_weight", None) is not None:
+            attrs.append((linear_instance, "_block_fp8_bf16_weight", dim))
         for scale_name in ("weight_scale_inv", "weight_scale"):
             scale = getattr(linear_instance, scale_name, None)
-            if scale is not None:
-                if dim == 1 and scale.dtype == torch.int32 and scale.ndim == 2:
-                    # DeepGEMM UE8M0 packs four 128-element K-block scales per
-                    # int32. Checking the padded scale shape alone misses a
-                    # logical K boundary inside one of these packed groups.
-                    if linear_instance.weight.shape[1] % (self.decode_tp_size * 512):
-                        raise ValueError(
-                            "CP decode attn TP: each packed UE8M0 K shard must "
-                            "contain a multiple of 512 weight columns"
-                        )
-                attrs.append((linear_instance, scale_name, dim))
+            if scale is None:
+                continue
+            if dim == 1 and scale.dtype == torch.int32 and scale.ndim == 2:
+                # DeepGEMM UE8M0 packs four K-block scales per int32. The weight
+                # shard must end on a packed group even if the scale is padded.
+                if linear_instance.weight.shape[1] % (self.decode_tp_size * 512):
+                    raise ValueError(
+                        "CP decode attn TP: each packed UE8M0 K shard must "
+                        "contain a multiple of 512 weight columns"
+                    )
+            # Per-output-channel scales are independent of an input-K slice.
+            if dim == 1 and scale.ndim == 1:
+                continue
+            # wo_a block scales can be [groups, N/128, K/128].
+            scale_dim = scale.ndim - 1 if dim == 1 else 0
+            if scale.numel() > 1 and scale.shape[scale_dim] != 1:
+                attrs.append((linear_instance, scale_name, scale_dim))
         return attrs
 
     # ==================== Context manager ====================
