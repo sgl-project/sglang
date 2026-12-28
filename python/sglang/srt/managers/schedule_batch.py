@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -875,7 +880,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             and self.is_prefill_only
             and bool(self.reqs)
             and (
-                all(r.token_indices_to_pool is not None for r in self.reqs)
+                (
+                    check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+                    and all(r.token_indices_to_pool is not None for r in self.reqs)
+                )
                 or (
                     get_exec().features.enable_mis
                     and all(
