@@ -54,11 +54,11 @@ _IS_GFX95 = is_gfx95_supported()
 
 # The bit-identical tiled compact commit, for the shapes it supports.
 _TILED_COMMIT_BV = 32
-_TILED_COMMIT_HEADS_PER_PROGRAM = 4
-_TILED_COMMIT_STAGES = 2
-_TILED_COMMIT_WARPS = 1
-# Checked and timed with this ring only; the single-warp program spills larger rings.
-_TILED_COMMIT_RING = 16
+_TILED_COMMIT_HEADS_PER_PROGRAM = 8
+_TILED_COMMIT_STAGES = 3
+_TILED_COMMIT_WARPS = 4
+# Verified bit-identical and tuned on B300 for ring=16 (stages=3) and ring=32 (stages=2).
+_TILED_COMMIT_RINGS = (16, 32)
 # Each single-warp program folds its heads in series; with fewer programs per SM than
 # this (small batches, few heads per rank) the stock commit is faster. The stock kernel
 # built with the track snapshot is heavier, so with track rows the bound is lower.
@@ -93,7 +93,7 @@ def _use_tiled_commit(
         and _bitwise_checked_arch(d_cache.device.index)
         # The stock no-track fold is an FMA only through Triton's FP fusion.
         and triton.knobs.language.default_fp_fusion
-        and d_cache.shape[-2] == _TILED_COMMIT_RING
+        and d_cache.shape[-2] in _TILED_COMMIT_RINGS
         and d_cache.dtype in (torch.bfloat16, torch.float16)
         and k_cache.dtype == d_cache.dtype
         and K >= 16
@@ -1714,9 +1714,10 @@ def commit_gdn_replayssm_circular(
             HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
         )
         kernel = gdn_replayssm_compact_commit_tiled_kernel
+        tiled_stages = 2 if d_cache.shape[-2] >= 32 else _TILED_COMMIT_STAGES
         extra = dict(
             HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
-            NUM_STAGES=_TILED_COMMIT_STAGES,
+            NUM_STAGES=tiled_stages,
         )
     else:
         grid = (triton.cdiv(V, BV), B, HV * num_layers)

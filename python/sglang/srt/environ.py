@@ -2791,7 +2791,10 @@ class Envs:
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
-    SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
+    SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(True)
+    # Force folding GDN ReplaySSM circular ring into checkpoint state on every commit
+    # instead of deferring folds until ring capacity or prefix-cache tracking.
+    SGLANG_GDN_REPLAYSSM_FOLD_EVERY_COMMIT = EnvBool(False)
 
     # ===================================================================
     # Plugin system
