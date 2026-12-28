@@ -388,6 +388,8 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         runner._is_full_backend = False
         runner._captured_attn_metadata_max_bs = 2
         runner.prefer_eager_mixed_prefill = False
+        runner._requires_exact_prefill_bucket = False
+        runner._gdn_norm_layouts = ()
         runner.prefill_backend_name = Backend.BREAKABLE
         runner._captured_mha_companion = False
         runner._has_uncapturable_chunked_prefix.return_value = False
@@ -504,6 +506,120 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         self.assertTrue(vote(companion=False))
         batch.decode_to_extend_prefix_lens.assert_not_called()
         self.assertIsNone(runner.can_replay_locally.call_args.kwargs["prefix_lens"])
+
+    def test_local_mlp_counts_skip_shared_bucket_check(self):
+        runner = dp_attn.PrefillCudaGraphRunner.__new__(dp_attn.PrefillCudaGraphRunner)
+        runner.enable_lora = False
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._backend_vote_prefill_cuda_graph = None
+        runner._backend_prefill_graph_replay_matches_eager = None
+        runner._is_full_backend = False
+        runner._captured_attn_metadata_max_bs = None
+        runner.prefer_eager_mixed_prefill = False
+        runner._requires_exact_prefill_bucket = True
+        runner._gdn_norm_layouts = ()
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner._captured_mha_companion = False
+        runner._capture_chunked_prefix = False
+        runner.capture_hidden_mode = None
+        runner.max_num_tokens = 16
+        runner.capture_num_tokens = [8, 16]
+
+        tbo_preparer = Mock()
+        tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.EXTEND.value)
+        tbo_preparer.compute_output.return_value = (None, ForwardMode.EXTEND)
+
+        def fake_all_gather(output, local, group, **_):
+            peer = local.clone()
+            peer[0] = peer[1] = 16
+            output.copy_(torch.stack([local, peer]).flatten())
+
+        def run(require_mlp_tp_gather: bool):
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                extend_num_tokens=8,
+                extend_lens=[8],
+                extend_logprob_start_lens=[7],
+                spec_info=None,
+                encoder_swa_reset=None,
+                return_logprob=False,
+                batch_size=lambda: 1,
+                input_embeds=None,
+                replace_embeds=None,
+                prefix_lens=[0],
+                multimodal_inputs=None,
+                seq_lens_cpu=torch.tensor([8]),
+                reqs=[SimpleNamespace(rid="req-0", seqlen=8)],
+                has_bidir_reqs=False,
+                dp_balance_stats=None,
+            )
+            with (
+                envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+                patch.object(dp_attn, "_ENABLE_METRICS_DP_ATTENTION", False),
+                patch.object(
+                    dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer
+                ),
+                patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+                patch.object(dp_attn, "dp_gather_slot", return_value=0),
+                patch.object(
+                    dp_attn,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        num_dp_ranks=2,
+                        attn_dp_size=2,
+                        pp_size=1,
+                        attn_tp_size=1,
+                        attn_cp_size=1,
+                        tp_group=SimpleNamespace(
+                            device_group=_DEVICE_GROUP,
+                            device="cpu",
+                            cpu_group=_CPU_GROUP,
+                            active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                        ),
+                    ),
+                ),
+                patch.object(
+                    dp_attn,
+                    "check_cuda_graph_backend",
+                    side_effect=lambda phase, backend: backend == Backend.BREAKABLE,
+                ),
+                patch.object(
+                    dp_attn, "prefill_graph_tolerates_sum_len", return_value=False
+                ),
+                patch.object(
+                    dp_attn,
+                    "get_schedule",
+                    return_value=SimpleNamespace(
+                        runs_ahead_of_forwards=False,
+                        disable_overlap_schedule=True,
+                    ),
+                ),
+                patch.object(
+                    dp_attn, "exchange_sync_rows", side_effect=fake_all_gather
+                ),
+            ):
+                return dp_attn.prepare_mlp_sync_batch_raw(
+                    batch,
+                    model_runner=SimpleNamespace(
+                        prefill_cuda_graph_runner=runner,
+                        spec_algorithm=SpeculativeAlgorithm.NONE,
+                        model_config=object(),
+                    ),
+                    get_idle_batch=Mock(),
+                    disable_cuda_graph=False,
+                    require_mlp_tp_gather=require_mlp_tp_gather,
+                    offload_tags=set(),
+                )
+
+        local_only = run(require_mlp_tp_gather=False)
+        self.assertEqual(local_only.global_num_tokens, [8])
+        self.assertTrue(local_only.can_run_dp_prefill_cuda_graph)
+
+        shared = run(require_mlp_tp_gather=True)
+        self.assertEqual(shared.global_num_tokens, [8, 16])
+        self.assertFalse(shared.can_run_dp_prefill_cuda_graph)
 
 
 class TestDPShutdownVote(CustomTestCase):
