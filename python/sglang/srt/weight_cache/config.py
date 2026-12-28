@@ -318,7 +318,7 @@ _SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
 # Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
 # support record: a model may write its weights during inference, or hold state
 # that a snapshot does not carry.
-_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset()
+_SNAPSHOT_MODEL_CLASSES = frozenset({"sglang.srt.models.qwen3.Qwen3ForCausalLM"})
 
 # Formats an owner may publish from: DefaultModelLoader reading the checkpoint
 # files that LoadSpec.checkpoint_id and weight_files name, unchanged. Every other

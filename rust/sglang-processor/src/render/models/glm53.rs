@@ -10,8 +10,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    decline_unrepresentable_numbers, has_unrepresentable_raw_numbers, join_text_parts,
-    prepare_model_jinja_args, render_model_jinja, template_tools,
+    decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
+    template_tools,
 };
 use crate::render::RenderError;
 use crate::render::template::ChatInput;
@@ -46,7 +46,6 @@ pub(crate) fn render(
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
-    let has_unrepresentable_number = has_unrepresentable_raw_numbers(messages, tools.as_deref());
     let mut messages = messages
         .iter()
         .map(template_message)
@@ -58,7 +57,7 @@ pub(crate) fn render(
         return Err("no messages to render".into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
+    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
     let prompt = render_model_jinja(
         formatter,
         Some(message_context),
@@ -202,5 +201,28 @@ mod tests {
             formatter.unwrap(),
             ChatFormatter::HuggingFace { .. }
         ));
+    }
+
+    #[test]
+    fn stripped_extra_fields_with_unrepresentable_numbers_do_not_decline() {
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": concat!(
+            "{#- [gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value> -#}",
+            "{%- for m in messages -%}{{ m.role }}:{{ m.content }};{% endfor -%}"
+        )}))
+        .unwrap();
+        assert!(matches!(formatter, ChatFormatter::Glm53 { .. }));
+        let (prompt, prefix) = formatter
+            .render_request(
+                json!({
+                    "model": "test",
+                    "messages": [
+                        {"role": "user", "content": "Hi", "extra_neg_zero": -0.0, "extra_huge": 1e20}
+                    ]
+                }),
+                &std::collections::HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(prompt.as_str(), "user:Hi;");
+        assert!(prefix.is_empty());
     }
 }
