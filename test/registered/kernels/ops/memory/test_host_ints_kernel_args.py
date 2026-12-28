@@ -24,9 +24,7 @@ class TestHostIntsKernelArgs(CustomTestCase):
         rng = random.Random(0)
         for dtype in (torch.int32, torch.int64):
             for sizes in ((1, 1), (3, 5), (0, 4), (16, 16), (64, 64)):
-                lists = [
-                    [rng.randint(0, 1_100_000) for _ in range(n)] for n in sizes
-                ]
+                lists = [[rng.randint(0, 1_100_000) for _ in range(n)] for n in sizes]
                 got = host_ints_to_device(lists, dtype, "cuda")
                 for g, v in zip(got, lists):
                     self.assertEqual(g.dtype, dtype)
@@ -37,9 +35,7 @@ class TestHostIntsKernelArgs(CustomTestCase):
     def test_gather_matches_resolve_track_slots(self):
         rng = random.Random(1)
         for dtype in (torch.int32, torch.int64):
-            mapping = torch.randint(
-                1, 1 << 20, (32, 9), dtype=dtype, device="cuda"
-            )
+            mapping = torch.randint(1, 1 << 20, (32, 9), dtype=dtype, device="cuda")
             pool = SimpleNamespace(
                 req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
             )

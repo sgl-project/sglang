@@ -57,8 +57,9 @@ class TestDSASiblingMetadataCopy(CustomTestCase):
                 )
             for s, f in zip(stock, fused):
                 self.assertIs(f.forward_metadata, f.decode_cuda_graph_metadata[BS])
-                want, got = tensor_buffers(s.forward_metadata), tensor_buffers(
-                    f.forward_metadata
+                want, got = (
+                    tensor_buffers(s.forward_metadata),
+                    tensor_buffers(f.forward_metadata),
                 )
                 self.assertEqual(want.keys(), got.keys())
                 for name, ref in want.items():
