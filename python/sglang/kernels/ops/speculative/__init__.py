@@ -142,3 +142,7 @@ register_op(
 )
 
 __all__ = []
+
+# NextN draft step boundary on the CA-v2 push plane; built with NVRTC through
+# sgl-nvidia-mega's builder, checked on SM103 at TP4 and TP8.
+register_op("speculative.draft_hop", KernelBackend.JIT, spec.CUDA_SM100_TO_SM103)

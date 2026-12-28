@@ -100,8 +100,8 @@ from sglang.srt.utils.device import (
     async_d2h,
     async_h2d_tensor,
     is_cpu,
-    is_gfx95_supported,
     is_cuda,
+    is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -115,6 +115,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_NEXTN_DRAFT_HOP = envs.SGLANG_OPT_NEXTN_DRAFT_HOP.get()
 _is_gfx95 = is_hip() and is_gfx95_supported()
 _is_cpu = is_cpu()
 _is_cuda = is_cuda()
@@ -1037,6 +1038,18 @@ class LogitsProcessor(nn.Module):
                     if self.can_exchange_argmax_dp
                     else self._get_argmax_partials(pruned_states, lm_head)
                 )
+                if (
+                    _NEXTN_DRAFT_HOP
+                    and partials is not None
+                    and not isinstance(partials, torch.Tensor)
+                ):
+                    # This step's top-1 runs in the next step's hop kernel (the sink is filled).
+                    return LogitsProcessorOutput(
+                        next_token_logits=None,
+                        hidden_states=hidden_states_to_store,
+                        last_hidden_states=last_hidden_states_to_store,
+                        mm_input_embeds=logits_metadata.mm_input_embeds,
+                    )
                 if partials is not None:
                     return LogitsProcessorOutput(
                         next_token_logits=None,
@@ -2048,6 +2061,11 @@ class LogitsProcessor(nn.Module):
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
         assert logits.shape == (num_rows, local_width), logits.shape
+        if _NEXTN_DRAFT_HOP:
+            from sglang.srt.speculative import nextn_draft_hop
+
+            if nextn_draft_hop.try_park(logits):
+                return nextn_draft_hop.DEFERRED
         draft_topk1_shard_partials(
             logits,
             tp_rank=group.rank_in_group,

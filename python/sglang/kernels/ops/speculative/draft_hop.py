@@ -1,0 +1,517 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The NextN draft step boundary ("hop") in one launch (SGLANG_OPT_NEXTN_DRAFT_HOP).
+
+Served TP8 chain between draft step i's LM head and step i+1's decoder layer:
+  _draft_topk1_shard_partials -> CA-v2 1-shot push all-reduce -> _draft_topk1_partials_finalize
+  -> embed + eh_norm -> replicated eh_proj GEMV (4096 x 8192, 67 MB per rank) -> input_layernorm.
+This kernel does everything up to the input_layernorm in one grid of G = 128 GEMV CTAs + 1 reader CTA:
+  1. prologue, before griddepcontrol.wait: each GEMV CTA copies its RPC rows of this rank's eh_proj K slice
+     (row-parallel: rank r owns columns [r*KS, (r+1)*KS) of [enorm(embed), hnorm(hidden)]) into shared memory
+     (a candidate producer issues its copy after its candidate);
+  2. full mode (logits given): GEMV CTAs < rows*S reduce one 2048-column split of the LM-head shard to a top-1
+     candidate (the served 4 fp32 lanes and NaN mapping) and push its 16 B to every rank's push-plane slot; the reader
+     CTA polls the W*S candidates, finalizes as draft_topk1_postprocess_from_partials (leftmost max), writes the
+     DraftTopk1Sink (topk_index, topk_p = 1, draft_tokens[:, column], positions += 1) and, on a rank whose slice is in
+     the embedding half, publishes the tokens with a release flag (tag = epoch high word + 1) that the GEMV CTAs
+     acquire. Front-only mode takes the token ids from ``ids``;
+  3. the slice input: enorm(embed[token]) or hnorm(prev_hidden), with eh_norm_sm103's exact reduction order and
+     roundings (bit-identical to the served eh_input); the hidden-half ranks do not wait on the token;
+  4. GEMV of the slice from shared memory (fp32), the RPC fp32 partials pushed to every rank (one-shot all-reduce
+     on the plane, Lamport slots), summed in rank order, rounded once to bf16: eh_proj's output, accumulation
+     order only (the served GEMV rounds the same fp32 dot product once, in another K order).
+Epoch protocol and slot layout are the CA-v2 push plane's: side = epoch & 1, every reader
+clears what it read, every CTA commits once; no counters, so it replays in graphs.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import logging
+from typing import Optional
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+NT = 256
+HID = 4096
+GRID = 128
+RPC = HID // GRID
+BLK = 2048  # argmax split width (NT * 8)
+MAXR = 16
+CAND_OFF = 0
+AR_OFF = 1 << 16
+
+SOURCE = r"""
+typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short u16;
+#define NT 256
+#define HID 4096
+#define RPC 32
+#define BLK 2048
+#define MAXR 16
+#define CAND_OFF 0
+#define AR_OFF 65536
+// KS (slice width) and W (world) are -D defines
+struct Params {
+  const u16* logits; const long long* ids; long long* tidx; float* tp; long long* pos; long long* dtok;
+  const u16* emb; const u16* prev; const u16* enw; const u16* hnw; const u16* wsl; u16* out; int* ctl;
+  u64 ws[16]; u64* epoch;
+  int lstride; int lw; int colbase; int vocab; int rank; int rows; int S; int pstride; int ostride;
+  int dtstride; int dtcol; float eps; u32 slot_bytes;
+};
+static __device__ __forceinline__ bool better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
+static __device__ __forceinline__ u32 nz(u32 w) { return w == 0u ? 0x80000000u : w; }
+static __device__ __forceinline__ float bf2f(u32 h) { return __uint_as_float((h & 0xffffu) << 16); }
+static __device__ __forceinline__ u32 f2bf(float f) { u16 h; asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(f)); return (u32)h; }
+static __device__ __forceinline__ u32 smem_u32(const void* p) { return (u32)__cvta_generic_to_shared(p); }
+static __device__ __forceinline__ void ld4_sys(u64 a, u32& x0, u32& x1, u32& x2, u32& x3) {
+  asm volatile("ld.relaxed.sys.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3) : "l"(a) : "memory");
+}
+static __device__ __forceinline__ void st4_sys(u64 a, u32 x0, u32 x1, u32 x2, u32 x3) {
+  asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(a), "r"(x0), "r"(x1), "r"(x2), "r"(x3) : "memory");
+}
+static __device__ __forceinline__ void st4_zero(u64 a) {
+  asm volatile("st.global.v4.u32 [%0], {%1,%1,%1,%1};" :: "l"(a), "r"(0u) : "memory");
+}
+
+// eh_norm_sm103_bf16_kernel<4>'s reduction, one row per warp: lane l plays threads l + 32 m (m = 0..3) of the served
+// 128-thread block (vec ids t + 128 i, fma in element order), each m's xor tree is the served warp m's, and the four
+// warp sums are added in order 0..3: bit-identical. Then the slice's outputs bf16(x * rstd * w).
+static __device__ __forceinline__ void norm_rows(const Params& p, bool ehalf, int koff, const long long* s_tok,
+                                                 int rows, u16* xsm, float* s_rstd, int tid) {
+  const int lane = tid & 31, warp = tid >> 5;
+  const u16* const w = ehalf ? p.enw : p.hnw;
+  for (int r = warp; r < rows; r += NT / 32) {
+    const u16* const x = ehalf ? p.emb + (u64)s_tok[r] * HID : p.prev + (u64)r * p.pstride;
+    uint4 v[4][4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[m][i] = ((const uint4*)x)[lane + 32 * m + 128 * i];
+    float wsum[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      float ss = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const u32 q[4] = {v[m][i].x, v[m][i].y, v[m][i].z, v[m][i].w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float a = __uint_as_float(q[j] << 16), b = __uint_as_float(q[j] & 0xffff0000u);
+          ss = fmaf(a, a, ss); ss = fmaf(b, b, ss);
+        }
+      }
+      ss += __shfl_xor_sync(0xffffffffu, ss, 16); ss += __shfl_xor_sync(0xffffffffu, ss, 8);
+      ss += __shfl_xor_sync(0xffffffffu, ss, 4); ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+      ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+      wsum[m] = ss;
+    }
+    const float tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    if (lane == 0) s_rstd[r] = rsqrtf(tot * (1.0f / 4096.0f) + p.eps);
+  }
+  __syncthreads();
+  // the slices, every thread
+  for (int j = tid; j < rows * (KS / 8); j += NT) {
+    const int r = j / (KS / 8), c = j % (KS / 8);
+    const u16* const x = ehalf ? p.emb + (u64)s_tok[r] * HID : p.prev + (u64)r * p.pstride;
+    const float rstd = s_rstd[r];
+    const uint4 a = ((const uint4*)x)[koff / 8 + c], b = ((const uint4*)w)[koff / 8 + c];
+    const u32 qa[4] = {a.x, a.y, a.z, a.w}, qb[4] = {b.x, b.y, b.z, b.w};
+    u32 o[4];
+#pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+      const float x0 = __uint_as_float(qa[jj] << 16), x1 = __uint_as_float(qa[jj] & 0xffff0000u);
+      const float w0 = __uint_as_float(qb[jj] << 16), w1 = __uint_as_float(qb[jj] & 0xffff0000u);
+      o[jj] = f2bf(x0 * rstd * w0) | (f2bf(x1 * rstd * w1) << 16);
+    }
+    ((uint4*)(xsm + r * KS))[c] = make_uint4(o[0], o[1], o[2], o[3]);
+  }
+  __syncthreads();
+}
+
+
+#define GRID 128
+#define MAXC 1024
+// The reader CTA: poll the W*S candidates of each row, finalize like draft_topk1_postprocess_from_partials (leftmost
+// max), clear the slots, write the sink.
+static __device__ __forceinline__ void read_tokens(const Params& p, u64 ebase, u32* s_c, int rows, int tid,
+                                                bool publish, u32 tag, long long pos0) {
+  const int nc = W * p.S;
+  for (int j = tid; j < rows * nc; j += NT) {
+    const int row = j / nc, c = j % nc, owner = c / p.S, s = c % p.S;
+    const u64 a = p.ws[p.rank] + ebase + (u64)owner * p.slot_bytes + CAND_OFF + (u64)(row * p.S + s) * 16;
+    u32 x0, x1, x2, x3;
+    do { ld4_sys(a, x0, x1, x2, x3); } while (x0 == 0u || x1 == 0u || x2 == 0u || x3 == 0u);
+    st4_zero(a);
+    s_c[j * 4 + 0] = x0; s_c[j * 4 + 1] = x1; s_c[j * 4 + 2] = x2; s_c[j * 4 + 3] = x3;
+  }
+  __syncthreads();
+  // warp w finalizes rows w, w+8: leftmost max over the candidates in (owner, split) = column order
+  const int lane = tid & 31;
+  for (int row = tid >> 5; row < rows; row += NT / 32) {
+    float best = __uint_as_float(0xff800000u); int bj = 0x7fffffff;
+    for (int c = lane; c < nc; c += 32) {
+      const u32* q = s_c + (row * nc + c) * 4;
+      const u32 hi = (u32)__uint_as_float(q[0]), lo = (u32)__uint_as_float(q[1]);
+      const float v = __uint_as_float((hi << 16) | lo);
+      if (v > best || (v == best && c < bj)) { best = v; bj = c; }
+    }
+#pragma unroll
+    for (int s = 16; s >= 1; s >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, best, s); const int oj = __shfl_xor_sync(0xffffffffu, bj, s);
+      if (ov > best || (ov == best && oj < bj)) { best = ov; bj = oj; }
+    }
+    if (bj == 0x7fffffff) bj = 0;  // every candidate -inf (the served loop keeps index 0)
+    if (lane == 0) {
+      const long long t = (long long)__uint_as_float(s_c[(row * nc + bj) * 4 + 2]);
+      // the GEMV CTAs of an embedding-half rank acquire (tag << 32 | token) per row: one 8 B release, no fence
+      if (publish)
+        asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p.ctl + 16 + 2 * row), "l"(((u64)tag << 32) | (u64)t) : "memory");
+      p.tidx[row] = t; p.tp[row] = 1.0f;
+      if (p.dtok) p.dtok[(u64)row * p.dtstride + p.dtcol] = t;
+    }
+  }
+  if (p.pos && tid < rows) p.pos[tid] = pos0 + 1;  // loaded at the reader's start
+  __syncthreads();
+}
+
+static __device__ __forceinline__ void prefetch_rows(const Params& p, uint4* smem4, int n0, int tid) {
+  const uint4* src = (const uint4*)(p.wsl + (u64)n0 * KS);
+  for (int i = tid; i < RPC * KS / 8; i += NT)
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smem_u32(smem4 + i)), "l"(src + i) : "memory");
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_constant__ Params p) {
+  // CTAs 0..GRID-1: one RPC-row block of the GEMV each (and the top-1 candidates); CTA GRID: the reader (polls the
+  // candidates, writes the sink, publishes the tokens to the GEMV CTAs of an embedding-half rank). A dedicated reader:
+  // polling from a GEMV CTA queued behind its SM's in-flight weight prefetch (+5 us at TP4).
+  extern __shared__ __align__(16) uint4 smem4[];
+  u16* const wsm = (u16*)smem4;                 // [RPC][KS]
+  u16* const xsm = wsm + RPC * KS;              // [MAXR][KS]
+  __shared__ float s_wv[NT / 32]; __shared__ int s_wi[NT / 32], s_wn[NT / 32];
+  __shared__ long long s_tok[MAXR];
+  __shared__ float s_rstd[MAXR];
+  __shared__ float s_part[MAXR][RPC];
+  const int cta = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int n0 = cta * RPC, rows = p.rows;
+  const bool reader = cta == GRID;
+  const bool producer = !reader && p.logits != nullptr && cta < rows * p.S;
+  // 1. this CTA's weight rows, before the wait (static weights); a candidate producer issues them after its candidate
+  // (its logits loads would queue behind its SM's prefetch)
+  if (!reader && !producer) prefetch_rows(p, smem4, n0, tid);
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const u32 ehi = ((volatile u32*)p.epoch)[1];
+  const u64 ebase = (u64)(ehi & 1u) * W * p.slot_bytes;
+  const u32 tag = ehi + 1u;
+  const int kglob = p.rank * KS;
+  const bool ehalf = kglob < HID;                // this rank's slice is in enorm(embed)
+  const int koff = ehalf ? kglob : kglob - HID;
+  const bool full = p.logits != nullptr;
+  if (reader) {
+    if (full) {
+      const long long pos0 = (p.pos && tid < rows) ? p.pos[tid] : 0;  // issued before the poll
+      read_tokens(p, ebase, (u32*)smem4, rows, tid, ehalf, tag, pos0);  // candidates in the reader's dynamic smem
+    }
+  } else {
+    // 2a. top-1 candidates of this rank's shard
+    if (producer) {
+      const int row = cta / p.S, split = cta % p.S;
+      float bv = __uint_as_float(0xff800000u); int bi = 0x7fffffff, fnan = 0x7fffffff;
+      const int local = split * BLK + tid * 8;
+      const u16* src = p.logits + (u64)row * p.lstride + local;
+      float v[8];
+      if (local + 8 <= p.lw) {
+        const uint4 a = *(const uint4*)src; const u32 q[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { v[2 * j] = __uint_as_float(q[j] << 16); v[2 * j + 1] = __uint_as_float(q[j] & 0xffff0000u); }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = local + j < p.lw ? __uint_as_float(((u32)src[j]) << 16) : __uint_as_float(0xff800000u);
+      }
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col = p.colbase + local + j; float x = v[j];
+        if (local + j >= p.lw || col >= p.vocab) continue;
+        if (x != x) { fnan = min(fnan, col); x = -1e30f; }
+        if (better(x, col, bv, bi)) { bv = x; bi = col; }
+      }
+#pragma unroll
+      for (int s = 16; s >= 1; s >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, s); const int oi = __shfl_xor_sync(0xffffffffu, bi, s);
+        fnan = min(fnan, __shfl_xor_sync(0xffffffffu, fnan, s));
+        if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+      }
+      if (lane == 0) { s_wv[warp] = bv; s_wi[warp] = bi; s_wn[warp] = fnan; }
+      __syncthreads();
+      if (tid < W) {
+#pragma unroll
+        for (int w = 0; w < NT / 32; ++w) {
+          if (better(s_wv[w], s_wi[w], bv, bi)) { bv = s_wv[w]; bi = s_wi[w]; }
+          fnan = min(fnan, s_wn[w]);
+        }
+        const u32 bits = __float_as_uint(bv);
+        const u32 c0 = nz(__float_as_uint((float)(bits >> 16))), c1 = nz(__float_as_uint((float)(bits & 0xffffu)));
+        const u32 c2 = nz(__float_as_uint((float)bi)), c3 = nz(__float_as_uint(fnan < 0x7fffffff ? (float)fnan : -1.0f));
+        st4_sys(p.ws[tid] + ebase + (u64)p.rank * p.slot_bytes + CAND_OFF + (u64)(row * p.S + split) * 16, c0, c1, c2, c3);
+      }
+      prefetch_rows(p, smem4, n0, tid);
+      __syncthreads();
+    }
+    // 2b. tokens (embedding-half ranks only: the hidden-half slice does not depend on them)
+    if (ehalf) {
+      if (full) {
+        if (tid < rows) {
+          u64 v;
+          do { asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p.ctl + 16 + 2 * tid) : "memory"); } while ((u32)(v >> 32) != tag);
+          s_tok[tid] = (long long)(v & 0xffffffffull);
+        }
+      } else if (tid < rows) {
+        s_tok[tid] = p.ids[tid];
+      }
+    }
+    __syncthreads();
+    // 3. slice inputs
+    norm_rows(p, ehalf, koff, s_tok, rows, xsm, s_rstd, tid);
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+    // 4. GEMV: warp w takes rows w, w+8, w+16, w+24 of the CTA's RPC; lane takes 16 B pieces lane + 32 j
+    for (int i = warp; i < RPC; i += NT / 32) {
+      uint4 wr[KS / 256];
+#pragma unroll
+      for (int j = 0; j < KS / 256; ++j) wr[j] = ((const uint4*)(wsm + i * KS))[lane + 32 * j];
+      for (int r = 0; r < rows; ++r) {
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < KS / 256; ++j) {
+          const uint4 xv = ((const uint4*)(xsm + r * KS))[lane + 32 * j];
+          const u32 qw[4] = {wr[j].x, wr[j].y, wr[j].z, wr[j].w}, qx[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            acc = fmaf(__uint_as_float(qw[k] << 16), __uint_as_float(qx[k] << 16), acc);
+            acc = fmaf(__uint_as_float(qw[k] & 0xffff0000u), __uint_as_float(qx[k] & 0xffff0000u), acc);
+          }
+        }
+#pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, s);
+        if (lane == 0) s_part[r][i] = acc;
+      }
+    }
+    __syncthreads();
+    // 5. one-shot all-reduce of the fp32 partials: push RPC floats per row to every rank, poll every (row, source)
+    // at once into the free xsm buffer, sum in rank order
+    for (int j = tid; j < rows * W * (RPC / 4); j += NT) {
+      const int r = j / (W * (RPC / 4)), d = (j / (RPC / 4)) % W, v = j % (RPC / 4);
+      const u64 off = ebase + (u64)p.rank * p.slot_bytes + AR_OFF + ((u64)r * HID + n0) * 4 + v * 16;
+      st4_sys(p.ws[d] + off, nz(__float_as_uint(s_part[r][4 * v])), nz(__float_as_uint(s_part[r][4 * v + 1])),
+              nz(__float_as_uint(s_part[r][4 * v + 2])), nz(__float_as_uint(s_part[r][4 * v + 3])));
+    }
+    float* const s_rx = (float*)xsm;              // [rows][W][RPC] (W * RPC * 4 <= KS * 2)
+    for (int j = tid; j < rows * W * (RPC / 4); j += NT) {
+      const int r = j / (W * (RPC / 4)), src = (j / (RPC / 4)) % W, v = j % (RPC / 4);
+      const u64 a = p.ws[p.rank] + ebase + (u64)src * p.slot_bytes + AR_OFF + ((u64)r * HID + n0) * 4 + v * 16;
+      u32 x0, x1, x2, x3;
+      do { ld4_sys(a, x0, x1, x2, x3); } while (x0 == 0u || x1 == 0u || x2 == 0u || x3 == 0u);
+      st4_zero(a);
+      ((uint4*)s_rx)[j] = make_uint4(x0, x1, x2, x3);
+    }
+    __syncthreads();
+    for (int j = tid; j < rows * RPC; j += NT) {
+      const int r = j / RPC, k = j % RPC;
+      float acc = s_rx[(r * W) * RPC + k];
+#pragma unroll
+      for (int src = 1; src < W; ++src) acc += s_rx[(r * W + src) * RPC + k];
+      p.out[(u64)r * p.ostride + n0 + k] = (u16)f2bf(acc);
+    }
+  }
+  // 6. EpochCounter::commit: CTA 0 adds 2^32 - (G - 1), the others 1 (the side flips at the last commit, after every
+  // CTA has read it)
+  if (tid == 0) {
+    const u64 add = cta == 0 ? ((u64)1 << 32) - (u64)(gridDim.x - 1) : (u64)1;
+    asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" :: "l"(p.epoch), "l"(add) : "memory");
+  }
+}
+"""
+
+
+class _Params(ctypes.Structure):
+    _fields_ = (
+        [
+            (n, ctypes.c_void_p)
+            for n in (
+                "logits",
+                "ids",
+                "tidx",
+                "tp",
+                "pos",
+                "dtok",
+                "emb",
+                "prev",
+                "enw",
+                "hnw",
+                "wsl",
+                "out",
+                "ctl",
+            )
+        ]
+        + [("ws", ctypes.c_uint64 * 16), ("epoch", ctypes.c_void_p)]
+        + [
+            (n, ctypes.c_int)
+            for n in (
+                "lstride",
+                "lw",
+                "colbase",
+                "vocab",
+                "rank",
+                "rows",
+                "S",
+                "pstride",
+                "ostride",
+                "dtstride",
+                "dtcol",
+            )
+        ]
+        + [("eps", ctypes.c_float), ("slot_bytes", ctypes.c_uint32)]
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _kernel(world: int):
+    from sgl_nvidia_mega.common import jit
+
+    ks = 2 * HID // world
+    major, minor = torch.cuda.get_device_capability()
+    cubin = jit.compile_source(
+        SOURCE,
+        f"nextn_draft_hop_w{world}",
+        f"sm_{major}{minor}a",
+        ("-std=c++17", f"-DKS={ks}", f"-DW={world}"),
+    )
+    smem = (RPC * ks + MAXR * ks) * 2
+    return jit.load(cubin, "draft_hop", (NT, 1, 1), smem)
+
+
+class PushPlane:
+    """Raw view of a CA-v2 push plane: every rank's slot base, the local epoch word, the slot stride."""
+
+    def __init__(
+        self, ptrs, epoch: torch.Tensor, slot_bytes: int, rank: int, world: int
+    ):
+        self.ptrs, self.epoch, self.slot_bytes, self.rank, self.world = (
+            list(ptrs),
+            epoch,
+            int(slot_bytes),
+            rank,
+            world,
+        )
+
+
+class HopState:
+    """Per draft model: this rank's eh_proj K slice, the counter word, the plane."""
+
+    def __init__(self, eh_weight: torch.Tensor, plane, rank: int, world: int):
+        assert eh_weight.dtype == torch.bfloat16 and eh_weight.shape == (HID, 2 * HID)
+        assert world in (2, 4, 8) and plane.world == world and plane.rank == rank
+        ks = 2 * HID // world
+        self.world, self.rank, self.ks = world, rank, ks
+        self.wslice = eh_weight[:, rank * ks : (rank + 1) * ks].contiguous()
+        self.plane = plane
+        self.ctl = torch.zeros(64, dtype=torch.int32, device=eh_weight.device)
+        assert AR_OFF + MAXR * HID * 4 <= plane.slot_bytes, plane.slot_bytes
+        _kernel(world)
+
+
+def draft_hop(
+    state: HopState,
+    *,
+    emb: torch.Tensor,
+    prev_hidden: torch.Tensor,
+    enorm_w: torch.Tensor,
+    hnorm_w: torch.Tensor,
+    eps: float,
+    out: Optional[torch.Tensor] = None,
+    ids: Optional[torch.Tensor] = None,
+    logits: Optional[torch.Tensor] = None,
+    vocab_size: int = 0,
+    topk_p: Optional[torch.Tensor] = None,
+    topk_index: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
+    draft_tokens: Optional[torch.Tensor] = None,
+    draft_token_column: int = 0,
+) -> torch.Tensor:
+    """eh_proj(eh_norm(embed[token], prev_hidden)) for every row, the token from ``ids`` (front-only) or from the
+    LM-head shard ``logits`` through the top-1 exchange (full mode; also writes the sink)."""
+    from sgl_nvidia_mega.common import jit
+
+    rows = prev_hidden.shape[0]
+    assert (
+        0 < rows <= MAXR
+        and prev_hidden.stride(1) == 1
+        and prev_hidden.dtype == torch.bfloat16
+    )
+    if out is None:
+        out = torch.empty((rows, HID), dtype=torch.bfloat16, device=prev_hidden.device)
+    P = _Params()
+    if logits is not None:
+        assert (
+            logits.dtype == torch.bfloat16
+            and logits.stride(1) == 1
+            and logits.shape[0] == rows
+        )
+        lw = logits.shape[1]
+        S = (lw + BLK - 1) // BLK
+        assert (
+            rows * S <= GRID
+            and state.world * S * rows <= 1024
+            and state.world * lw < (1 << 24)
+        )
+        P.logits, P.lstride, P.lw, P.colbase, P.vocab, P.S = (
+            logits.data_ptr(),
+            logits.stride(0),
+            lw,
+            state.rank * lw,
+            vocab_size,
+            S,
+        )
+        P.tidx, P.tp = topk_index.data_ptr(), topk_p.data_ptr()
+        P.pos = positions.data_ptr() if positions is not None else 0
+        if draft_tokens is not None:
+            assert draft_tokens.dtype == torch.long and draft_tokens.stride(1) == 1
+            P.dtok, P.dtstride, P.dtcol = (
+                draft_tokens.data_ptr(),
+                draft_tokens.stride(0),
+                draft_token_column,
+            )
+    else:
+        assert (
+            ids is not None
+            and ids.dtype == torch.long
+            and ids.numel() == rows
+            and ids.is_contiguous()
+        )
+        P.ids = ids.data_ptr()
+    P.emb, P.prev, P.enw, P.hnw = (
+        emb.data_ptr(),
+        prev_hidden.data_ptr(),
+        enorm_w.data_ptr(),
+        hnorm_w.data_ptr(),
+    )
+    P.wsl, P.out, P.ctl = state.wslice.data_ptr(), out.data_ptr(), state.ctl.data_ptr()
+    for i, ptr in enumerate(state.plane.ptrs):
+        P.ws[i] = ptr
+    P.epoch = state.plane.epoch.data_ptr()
+    P.rank, P.rows, P.pstride, P.ostride = (
+        state.rank,
+        rows,
+        prev_hidden.stride(0),
+        out.stride(0),
+    )
+    P.eps, P.slot_bytes = float(eps), state.plane.slot_bytes
+    jit.launch(
+        _kernel(state.world),
+        (GRID + 1, 1, 1),
+        [P],
+        torch.cuda.current_stream().cuda_stream,
+    )
+    return out

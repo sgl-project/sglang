@@ -2067,6 +2067,13 @@ class Envs:
     SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
     SGLANG_SPEC_DRAFT_TOPK1_SINK = EnvBool(False)
     SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
+    # NextN draft step boundary (top-1 exchange + sink, embed + eh_norm, row-parallel
+    # eh_proj + one-shot all-reduce) in one kernel; needs the top-1 sink and the
+    # argmax exchange. FRONT also runs it (ids given) on the first draft decode step,
+    # EXTEND on the draft extend (measured slower at 6 rows, so off).
+    SGLANG_OPT_NEXTN_DRAFT_HOP = EnvBool(False)
+    SGLANG_OPT_NEXTN_DRAFT_HOP_FRONT = EnvBool(True)
+    SGLANG_OPT_NEXTN_DRAFT_HOP_EXTEND = EnvBool(False)
     SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
