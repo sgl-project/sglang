@@ -1603,10 +1603,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         *,
         strided_target_verify_qkv: bool,
     ) -> Optional[tuple[torch.Tensor, ...]]:
-        """(normalized q, normalized k, v, g, beta) from one HIP launch, or None where
+        """HIP only: (normalized q, normalized k, v, g, beta) from one launch, or None where
         the separate kernels run. Captured and eager extend must both take it: its Q/K
         norm sums in another order than l2norm_fwd, so mixing them changes the output."""
-        if not is_hip() or not _use_fused_prefill_prepare(
+        if not _use_fused_prefill_prepare(
             layer,
             self.kernel_dispatcher.extend_kernel,
             own_prefill_gates=(
@@ -1666,9 +1666,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
-        prepared = self._fused_prefill_prepare(
-            layer, mixed_qkv, a, b, strided_target_verify_qkv=False
-        )
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer, mixed_qkv, a, b, strided_target_verify_qkv=False
+            )
         if prepared is not None:
             query, key, value, g, beta = prepared
         else:
@@ -1742,13 +1744,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        prepared = self._fused_prefill_prepare(
-            layer,
-            mixed_qkv,
-            a,
-            b,
-            strided_target_verify_qkv=self._use_strided_target_verify_qkv,
-        )
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                strided_target_verify_qkv=self._use_strided_target_verify_qkv,
+            )
         if prepared is not None:
             query, key, value, g, beta = prepared
         else:
