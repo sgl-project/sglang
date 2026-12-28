@@ -19,6 +19,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse, Response
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
@@ -27,6 +28,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.local_media import (
     admit_media,
+    register_request_upload,
     request_media_scope,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
@@ -248,6 +250,49 @@ def _resolve_image_path(
     return image_path
 
 
+_RESERVED_UPLOAD_FIELDS = frozenset(
+    {
+        "input_reference",
+        "video_reference",
+        "audio_reference",
+        "reference_image_files",
+        "media_files",
+    }
+)
+
+
+async def _save_multipart_media_uploads(
+    raw_form: Any,
+    media_files: list[UploadFile] | None,
+    *,
+    request_id: str,
+    uploads_dir: str,
+) -> None:
+    for index, upload in enumerate(media_files or ()):
+        saved = await save_first_input_image(
+            upload, f"{request_id}_media_{index}", uploads_dir
+        )
+        if saved is None:
+            continue
+        register_request_upload(str(index), saved)
+        basename = os.path.basename((upload.filename or "").replace("\\", "/"))
+        if basename and basename not in {".", ".."}:
+            register_request_upload(basename, saved, allow_ambiguous=True)
+
+    extra_index = 0
+    for field_name, item in raw_form.multi_items():
+        if field_name in _RESERVED_UPLOAD_FIELDS or not isinstance(
+            item, StarletteUploadFile
+        ):
+            continue
+        saved = await save_first_input_image(
+            item, f"{request_id}_slot_{extra_index}", uploads_dir
+        )
+        extra_index += 1
+        if saved is not None:
+            register_request_upload(field_name, saved, allow_ambiguous=True)
+
+
 def _build_video_sampling_params(request_id: str, request: VideoGenerationsRequest):
     """Resolve video-specific defaults (fps, seconds → num_frames) then
     delegate to the shared build_sampling_params."""
@@ -322,7 +367,9 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
     }
 
     kwargs = sampling_params_cls.lower_video_request_kwargs(request, kwargs)
-    sampling_params = build_sampling_params(request_id, **kwargs)
+    sampling_params = build_sampling_params(
+        request_id, sampling_params_cls=sampling_params_cls, **kwargs
+    )
     if (
         isinstance(sampling_params, SamplingParams)
         and sampling_params.data_type == DataType.ACTION
@@ -472,6 +519,7 @@ async def create_video(
     video_reference: Optional[UploadFile] = File(None),
     audio_reference: Optional[UploadFile] = File(None),
     reference_image_files: Optional[list[UploadFile]] = File(None),
+    media_files: Optional[list[UploadFile]] = File(None),
     video_url: Optional[str] = Form(None),
     video_path: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
@@ -542,6 +590,12 @@ async def create_video(
         )
         try:
             if is_multipart:
+                await _save_multipart_media_uploads(
+                    raw_form,
+                    media_files,
+                    request_id=request_id,
+                    uploads_dir=uploads_dir,
+                )
                 if reference_image_files:
                     if "reference_images" not in get_declared_request_extra_fields(
                         sampling_params_cls, "video"

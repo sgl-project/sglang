@@ -90,6 +90,11 @@ made only of model-specific single-purpose stages.
   or the joint latent state needs it.
 - Offline `generate` and HTTP serving must build the same validated request
   object, and request-contract tests must cover it.
+- Declare custom direct or structured media fields in
+  `SamplingParams.request_media_fields()` (never hardcode model field names in
+  `openai/utils.py`), setting `localize=True` when decoders or `ffmpeg` require
+  local files so HTTP clients can supply `https://` URLs, `data:` URIs, or
+  multipart `upload://` attachments without shared server storage.
 - The root checkpoint plus a variant flag must resolve the partition; users
   must not have to pick internal subdirectories.
 - Reject an invalid task, condition role or order, target canvas or duration,
@@ -295,5 +300,7 @@ Go through "PR Checklist" in the guide, then confirm:
       SSIM and PSNR with the cause of the difference.
 - [ ] Every non-bit-exact fast path is registered at its `quality` level and
       `exact` still runs the reference chain.
-- [ ] For a coupled multimodal model, every output stream is checked and both
-      entry points share one request contract.
+- [ ] For a coupled multimodal model, every output stream is checked, custom
+      media fields are declared in `request_media_fields()` and tested over
+      HTTP without a shared filesystem, and both entry points share one request
+      contract.

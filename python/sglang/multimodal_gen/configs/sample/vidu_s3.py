@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass, field
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 
@@ -19,6 +22,13 @@ class ViduS3SamplingParams(SamplingParams):
     @classmethod
     def video_request_extra_fields(cls):
         return frozenset({"audio_path", "reference_images", "reference_timeline"})
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        return {
+            **super().request_media_fields(),
+            "reference_timeline": MediaFieldSpec(keys=frozenset({"images"})),
+        }
 
     @classmethod
     def lower_video_request_kwargs(cls, request, kwargs):

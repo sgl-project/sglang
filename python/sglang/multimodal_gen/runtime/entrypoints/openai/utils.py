@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Generator, Literal, Optional
@@ -15,11 +16,16 @@ from pydantic import BaseModel
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.lora import normalize_request_lora
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.local_media import (
     admit_media,
     admit_structured_media,
+    is_registered_upload_ref,
+    map_structured_media,
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     AsyncSchedulerClient,
@@ -34,7 +40,7 @@ from sglang.multimodal_gen.runtime.observability.logging import (
 )
 from sglang.multimodal_gen.runtime.observability.trace_wrapper import trace_req
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.common import parse_size
 from sglang.multimodal_gen.runtime.utils.image_io import (
     ensure_path_within_root,
@@ -478,32 +484,45 @@ _MEDIA_URL_FIELDS = (
     "reference_url",
     "control_path",
 )
+_TRANSPORT_MEDIA_FIELDS = (
+    "video_url",
+    "input_reference",
+    "reference_url",
+)
 
 
-def _validate_remote_media_value(field_name: str, value: str) -> None:
+def _validate_remote_media_value(
+    field_name: str, value: str, *, structured: bool = False
+) -> None:
     """Reject a media field value that would make a loader fetch remotely.
 
     http(s) URLs must pass the shared media URL policy (public hosts only);
-    ``data:`` URLs are self-contained and allowed; local paths and base64
-    payloads have no scheme and are allowed. Any other scheme-like prefix
-    (``file:``, ``concat:``, ``ftp:``, ...) is rejected: loaders such as
-    PyAV/FFmpeg would interpret it as a fetch protocol. So is a value whose
-    text before the first ``/`` holds ``:`` other than a one-letter drive, and
-    one that starts with ``subfile,``: FFmpeg reads both
-    ``subfile,,start,0,end,9,,:http:h/x`` and ``subfile,//:http:h/x`` as
-    protocol strings with no URL scheme. No DNS lookup here (this runs on the
-    event loop); a hostname's addresses are checked when the loader connects.
+    ``data:`` URLs are self-contained and allowed; registered per-request
+    ``upload://`` references are allowed; local paths and base64 payloads have
+    no scheme and are allowed. Any other scheme-like prefix (``file:``,
+    ``concat:``, ``ftp:``, ...) is rejected: loaders such as PyAV/FFmpeg would
+    interpret it as a fetch protocol. So is a value whose text before the first
+    ``/`` holds ``:`` other than a one-letter drive, and one that starts with
+    ``subfile,``: FFmpeg reads both ``subfile,,start,0,end,9,,:http:h/x`` and
+    ``subfile,//:http:h/x`` as protocol strings with no URL scheme. No DNS
+    lookup here (this runs on the event loop); a hostname's addresses are
+    checked when the loader connects.
     """
     head = value.split("/", 1)[0]
     colon = head.find(":")
     names_protocol = value.lower().startswith("subfile,") or (
         colon >= 0 and not (colon == 1 and head[0].isalpha())
     )
+    allowed_inline = (
+        ("data", "base64", "tar+offset", "tar+b64header") if structured else ("data",)
+    )
     try:
         scheme = urlparse(value).scheme.lower()
         if scheme in ("http", "https"):
             check_remote_media_url(value)
-        elif scheme != "data" and ("://" in value or names_protocol):
+        elif scheme == "upload" and is_registered_upload_ref(value):
+            return
+        elif scheme not in allowed_inline and ("://" in value or names_protocol):
             raise _bad_request(
                 f"{field_name} must be a local path, a base64 payload, or an http(s) media URL"
             )
@@ -514,19 +533,68 @@ def _validate_remote_media_value(field_name: str, value: str) -> None:
     raise _bad_request(f"{field_name} points to a disallowed media URL")
 
 
-def _validate_remote_media_paths(kwargs: dict[str, Any]) -> None:
+def _validate_direct_media_field(
+    field_name: str, value: Any, *, structured: bool = False
+) -> None:
+    if value is None:
+        return
+    values = value if isinstance(value, (list, tuple)) else [value]
+    for item in values:
+        if isinstance(item, str) and item:
+            _validate_remote_media_value(field_name, item, structured=structured)
+
+
+def _validate_structured_media_value(
+    field_name: str, value: Any, media_keys: Collection[str]
+) -> None:
+    def _check(item: Any) -> Any:
+        if isinstance(item, str) and item:
+            _validate_remote_media_value(field_name, item, structured=True)
+        return item
+
+    map_structured_media(value, media_keys, _check)
+
+
+def _validate_remote_media_paths(
+    kwargs: dict[str, Any],
+    *,
+    media_fields: Mapping[str, MediaFieldSpec] | None = None,
+) -> None:
     """Fail fast (400) on remote media URLs the loaders must not fetch."""
-    for name in _MEDIA_URL_FIELDS:
+    fields: dict[str, MediaFieldSpec] = {
+        name: MediaFieldSpec() for name in _MEDIA_URL_FIELDS
+    }
+    if media_fields is not None:
+        fields.update(media_fields)
+    for name, spec in fields.items():
         value = kwargs.get(name)
         if value is None:
             continue
-        values = value if isinstance(value, (list, tuple)) else [value]
-        for item in values:
-            if isinstance(item, str) and item:
-                _validate_remote_media_value(name, item)
+        if spec.keys is None:
+            _validate_direct_media_field(name, value)
+        else:
+            _validate_structured_media_value(name, value, spec.keys)
 
 
-def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
+def _resolve_request_media_fields(
+    server_args: Any,
+    sampling_params_cls: type[SamplingParams] | None = None,
+) -> dict[str, MediaFieldSpec]:
+    if isinstance(sampling_params_cls, type) and issubclass(
+        sampling_params_cls, SamplingParams
+    ):
+        return sampling_params_cls.request_media_fields()
+    if isinstance(server_args, ServerArgs):
+        return resolve_sampling_params_cls(server_args).request_media_fields()
+    return SamplingParams.request_media_fields()
+
+
+def build_sampling_params(
+    request_id: str,
+    *,
+    sampling_params_cls: type[SamplingParams] | None = None,
+    **kwargs,
+) -> SamplingParams:
     """Build SamplingParams from request parameters.
 
     Handles size parsing, output_quality resolution, and None filtering before
@@ -550,36 +618,20 @@ def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    media_fields = _resolve_request_media_fields(server_args, sampling_params_cls)
     _reject_remote_model_paths(kwargs)
     _validate_request_lora(kwargs.get("lora"), server_args)
-    _validate_remote_media_paths(kwargs)
-    for field in (
-        *_MEDIA_URL_FIELDS,
-        "audio_path",
-        "pose_video_path",
-        "reference_images",
-    ):
+    _validate_remote_media_paths(kwargs, media_fields=media_fields)
+    for field in _TRANSPORT_MEDIA_FIELDS:
         if field in kwargs:
             kwargs[field] = admit_media(kwargs[field])
-    conditions = kwargs.get("condition_inputs")
-    if isinstance(conditions, dict):
-        kwargs["condition_inputs"] = {
-            name: admit_media(value)
-            if name in ("camera_path", "intrinsics_path")
-            else value
-            for name, value in conditions.items()
-        }
-    for field, keys in (
-        ("reference_timeline", {"images"}),
-        ("conditions", {"uri"}),
-        (
-            "multiview",
-            {"vision", "control", "vision_path", "control_path", "condition_path"},
-        ),
-        ("lidar", {"control_path", "condition_path"}),
-    ):
-        if field in kwargs:
-            kwargs[field] = admit_structured_media(kwargs[field], keys)
+    for field, spec in media_fields.items():
+        if field not in kwargs:
+            continue
+        if spec.keys is None:
+            kwargs[field] = admit_media(kwargs[field])
+        else:
+            kwargs[field] = admit_structured_media(kwargs[field], spec.keys)
     _validate_diffusers_kwargs(kwargs)
     _validate_request_profiling(kwargs)
     has_explicit_compression = kwargs.get("output_compression") is not None
