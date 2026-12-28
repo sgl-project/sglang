@@ -2,12 +2,12 @@ import unittest
 
 import torch
 
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.gdn_attention import (
-    GDNAttentionCase,
     make_gdn_cases,
+    make_gdn_layout_cases,
+    make_gdn_split_op_cases,
     run_gdn_attention_case,
 )
 from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
@@ -23,21 +23,7 @@ register_amd_ci(est_time=20, suite="base-b-test-1-gpu-large-amd")
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
 class TestTorchNativeGDNBackendCorrectness(CustomTestCase):
     CASES = make_gdn_cases("torch_native")
-    SPLIT_OP_CASES = (
-        (
-            GDNAttentionCase(
-                name="runner_split_op_gdn_extend_ragged_page_boundary",
-                backend="torch_native",
-                forward_mode=ForwardMode.EXTEND,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(0, 8, 16),
-                extend_lens=(15, 8, 1),
-            ),
-            32,
-        ),
-    )
+    SPLIT_OP_CASES = make_gdn_split_op_cases("torch_native")
 
     def test_projected_gdn_attention_cases(self):
         for case in self.CASES:
@@ -45,27 +31,7 @@ class TestTorchNativeGDNBackendCorrectness(CustomTestCase):
                 run_gdn_attention_case(self, case)
 
     # Layout-robustness. See dense/test_triton.py for the rationale.
-    LAYOUT_ROBUSTNESS_CASES = (
-        GDNAttentionCase(
-            name="layout_gdn_extend_two_request",
-            backend="torch_native",
-            forward_mode=ForwardMode.EXTEND,
-            num_k_heads=4,
-            num_v_heads=4,
-            page_size=16,
-            prefix_lens=(0, 0),
-            extend_lens=(16, 16),
-        ),
-        GDNAttentionCase(
-            name="layout_gdn_decode_page_boundary",
-            backend="torch_native",
-            forward_mode=ForwardMode.DECODE,
-            num_k_heads=4,
-            num_v_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = make_gdn_layout_cases("torch_native")
 
     def test_layout_robustness_cases(self):
         for case in self.LAYOUT_ROBUSTNESS_CASES:

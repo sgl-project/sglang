@@ -9,11 +9,15 @@ the router can subscribe per replica (the `dp_size` it reads from
 
 import atexit
 import json
+import os
+import shutil
+import tempfile
 import threading
 import time
 import unittest
 from collections import OrderedDict, deque
 from queue import Queue
+from typing import get_args, get_type_hints
 from unittest.mock import patch
 
 import msgspec
@@ -23,6 +27,7 @@ from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    EventBatch,
     EventPublisherFactory,
     KVEventBatch,
     StorageMedium,
@@ -36,11 +41,19 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
+RUST_KV_EVENT_BATCH_FIXTURE = os.path.join(
+    os.path.dirname(__file__),
+    *[os.pardir] * 4,
+    "rust/sglang-server/testdata/kv_event_batch.hex",
+)
+
 
 class TestLocalKvEventSource(CustomTestCase):
-    def _publisher(self, attn_dp_rank=0, **config):
+    def _publisher(self, attn_dp_rank=0, local_relay=False, **config):
         publisher = EventPublisherFactory.create(
-            json.dumps({"publisher": "zmq", **config}), attn_dp_rank=attn_dp_rank
+            json.dumps({"publisher": "zmq", **config}),
+            attn_dp_rank=attn_dp_rank,
+            local_relay=local_relay,
         )
         atexit.unregister(publisher.shutdown)
         self.addCleanup(publisher.shutdown)
@@ -98,17 +111,48 @@ class TestLocalKvEventSource(CustomTestCase):
             else:
                 self.fail("No event received from the advertised local source")
 
+    def test_private_socket_carries_the_stream_for_the_rust_server(self):
+        """The private socket the Rust server relays carries the published batches;
+        only a publishing zmq publisher binds it."""
+        for config in (None, json.dumps({"publisher": "null"})):
+            off = EventPublisherFactory.create(config, local_relay=True)
+            self.assertIsNone(off.local_relay_endpoint())
+
+        publisher = self._publisher(local_relay=True, endpoint="inproc://kv-relay-test")
+        relay = {
+            "endpoint": publisher.local_relay_endpoint(),
+            "topic": "",
+            "dp_rank": 0,
+        }
+        self._assert_event_received(publisher, relay)
+
+    def test_relay_socket_that_cannot_bind_leaves_the_launch_running(self):
+        """A TMPDIR too long for a socket path turns off only the gRPC stream."""
+        long_tmpdir = os.path.join(tempfile.mkdtemp(), "d" * 120)
+        os.mkdir(long_tmpdir)
+        self.addCleanup(shutil.rmtree, os.path.dirname(long_tmpdir))
+        with patch.object(tempfile, "tempdir", long_tmpdir):
+            publisher = self._publisher(
+                local_relay=True, endpoint="inproc://kv-relay-too-long"
+            )
+        self.assertIsNone(publisher.local_relay_endpoint())
+        self.assertEqual(os.listdir(long_tmpdir), [])
+
 
 class TestShutdown(CustomTestCase):
     def test_full_queue_does_not_skip_socket_cleanup(self):
         with patch.object(threading.Thread, "start"):
             publisher = ZmqEventPublisher(
-                attn_dp_rank=0, endpoint="inproc://kv-shutdown-test", max_queue_size=1
+                attn_dp_rank=0,
+                endpoint="inproc://kv-shutdown-test",
+                max_queue_size=1,
+                local_relay=True,
             )
         atexit.unregister(publisher.shutdown)
         publisher.publish(KVEventBatch(ts=1.0, events=[]))
         publisher.shutdown()
         self.assertTrue(publisher._pub.closed)
+        self.assertFalse(os.path.exists(publisher._relay_endpoint[len("ipc://") :]))
 
 
 class TestBlockStoredWireFormat(CustomTestCase):
@@ -188,6 +232,77 @@ class TestBlockStoredWireFormat(CustomTestCase):
             [getattr(event, "ownership", None) for event in batch.events],
             [None, None, None, "kvcr", "kvcr"],
         )
+
+
+class TestRustServerDecodedFields(CustomTestCase):
+    def test_event_fields_match_the_rust_server_decoder(self):
+        """A new event type fails the Rust server's decoder (kv_events/wire.rs), a new
+        field is dropped: add both there, in kv_events.proto and in the fixture. The
+        router decodes the same bytes in sgl-router/src/state/kv_events/wire.rs and
+        sgl-router/sgl-kv-indexer/src/bridge.rs."""
+        self.assertEqual(EventBatch.__struct_fields__, ("ts", "events", "attn_dp_rank"))
+        (events,) = get_args(get_type_hints(KVEventBatch)["events"])
+        self.assertEqual(
+            {
+                event.__struct_config__.tag: event.__struct_fields__
+                for event in get_args(events)
+            },
+            {
+                "BlockStored": (
+                    "block_hashes",
+                    "parent_block_hash",
+                    "token_ids",
+                    "block_size",
+                    "lora_id",
+                    "medium",
+                    "cache_salt",
+                    "session_id",
+                    "lora_name",
+                    "mm_routing_spans",
+                    "request_cache_salt",
+                    "ownership",
+                ),
+                "BlockRemoved": ("block_hashes", "medium", "ownership"),
+                "AllBlocksCleared": (),
+            },
+        )
+        batch = KVEventBatch(
+            ts=1.5,
+            attn_dp_rank=3,
+            events=[
+                BlockStored(
+                    block_hashes=[-7, 2**62],
+                    parent_block_hash=-1,
+                    token_ids=[1, 2, 2**40, 3],
+                    block_size=2,
+                    lora_id=5,
+                    medium=StorageMedium.CPU,
+                    cache_salt="salt",
+                    session_id="session",
+                    lora_name="adapter",
+                    mm_routing_spans=[[(0, 1, "image")], []],
+                    request_cache_salt="request",
+                    ownership="kvcr",
+                ),
+                # An EAGLE page: (token, next token) pairs.
+                BlockStored(
+                    block_hashes=[11],
+                    parent_block_hash=None,
+                    token_ids=[(1, 2), (2, 3)],
+                    block_size=2,
+                    lora_id=None,
+                    request_cache_salt=None,
+                ),
+                BlockRemoved(
+                    block_hashes=[-7], medium=StorageMedium.GPU, ownership="kvcr"
+                ),
+                AllBlocksCleared(),
+            ],
+        )
+        with open(RUST_KV_EVENT_BATCH_FIXTURE) as fixture:
+            self.assertEqual(
+                msgspec.msgpack.encode(batch).hex(), fixture.read().strip()
+            )
 
 
 class TestNamespacedBlockHash(CustomTestCase):
@@ -280,13 +395,16 @@ class TestNamespacedBlockHash(CustomTestCase):
                 _kv_event_from_tagged,
             )
 
-            stored_c = _kv_event_from_tagged(
-                event=("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None),
-                lora_names=lora_names,
-                dynamo_format=False,
+            def convert_event(event):
+                return _kv_event_from_tagged(
+                    event=event, lora_names=lora_names, dynamo_format=False
+                )
+
+            stored_c = convert_event(
+                ("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None)
             )
-            stored_b = _kv_event_from_tagged(
-                event=(
+            stored_b = convert_event(
+                (
                     "block_stored",
                     [123],
                     None,
@@ -296,19 +414,11 @@ class TestNamespacedBlockHash(CustomTestCase):
                     None,
                     None,
                     bidir_req.extra_key,
-                ),
-                lora_names=lora_names,
-                dynamo_format=False,
+                )
             )
-            removed_c = _kv_event_from_tagged(
-                event=("block_removed", [123], "GPU", None),
-                lora_names=lora_names,
-                dynamo_format=False,
-            )
-            removed_b = _kv_event_from_tagged(
-                event=("block_removed", [123], "GPU", bidir_req.extra_key),
-                lora_names=lora_names,
-                dynamo_format=False,
+            removed_c = convert_event(("block_removed", [123], "GPU", None))
+            removed_b = convert_event(
+                ("block_removed", [123], "GPU", bidir_req.extra_key)
             )
         self.assertEqual(stored_c.block_hashes, [123])
         self.assertEqual(removed_c.block_hashes, [123])
@@ -378,6 +488,19 @@ class TestReplay(CustomTestCase):
             self.assertEqual(batch.attn_dp_rank, 0)
         self.assertEqual(frames[2][3], b"")
 
+    def test_publisher_without_replay_endpoint_keeps_no_history(self):
+        """Only the replay endpoint reads past batches; without one,
+        publishing must not retain them."""
+        publisher = ZmqEventPublisher(
+            attn_dp_rank=0, endpoint="inproc://kv-no-replay-test"
+        )
+        atexit.unregister(publisher.shutdown)
+        self.addCleanup(publisher.shutdown)
+        for _ in range(3):
+            publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+        publisher._event_queue.join()
+        self.assertEqual(len(publisher._buffer), 0)
+
 
 class TestZmqReplayBackpressure(CustomTestCase):
     def setUp(self):
@@ -392,10 +515,14 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.publisher._endpoint = "inproc://live"
         self.publisher._replay_endpoint = "inproc://replay"
         self.publisher._hwm = 100
+        self.publisher._local_relay = False
+        self.publisher._relay_endpoint = None
+        self.publisher._relay_dir = None
         self.publisher._bind = None
         self.publisher._topic_bytes = b"kv@prefill@model"
         self.publisher._buffer = deque(maxlen=1024)
         self.publisher._pending_replays = OrderedDict()
+        self.publisher._waiting_replays = OrderedDict()
         socket_factory = zmq.Context.socket
 
         def low_hwm_socket(context, socket_type):
@@ -431,6 +558,15 @@ class TestZmqReplayBackpressure(CustomTestCase):
             self.publisher._service_replay()
             client.poll(1, zmq.POLLIN)
         self.fail("Replay did not deliver its terminal marker")
+
+    def _close_and_wait_for_release(self, client):
+        """Close ``client`` and serve the replay socket for up to a second,
+        until no replay is pending."""
+        client.close(linger=0)
+        deadline = time.monotonic() + 1
+        while self.publisher._pending_replays and time.monotonic() < deadline:
+            self.publisher._service_replay()
+            time.sleep(0.001)
 
     def test_full_queue_retries_tail_and_pins_requested_history(self):
         batches = [(seq, f"batch-{seq}".encode()) for seq in range(1024)]
@@ -528,6 +664,8 @@ class TestZmqReplayBackpressure(CustomTestCase):
         healthy = self._client(b"healthy")
         self._request(healthy)
         self.assertEqual(list(self.publisher._pending_replays), [b"stalled"])
+        # The socket is read at the limit: the request waits in the publisher.
+        self.assertEqual(list(self.publisher._waiting_replays), [b"healthy"])
         state = self.publisher._pending_replays[b"stalled"]
         with patch(
             "sglang.srt.disaggregation.kv_events.time.monotonic",
@@ -539,15 +677,78 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.assertNotIn(b"stalled", self.publisher._pending_replays)
         self.assertEqual(len(self._collect(healthy)), 17)
 
+    def test_closed_reader_releases_its_slot_at_the_pending_limit(self):
+        # libzmq frees a closed peer's pipe only when the socket is read; the
+        # next send then fails and the slot frees before the idle timeout.
+        self.publisher.MAX_PENDING_REPLAYS = 1
+        self.publisher._buffer.extend((seq, b"data") for seq in range(16))
+        client = self._client()
+        self._request(client)
+        self.assertIn(b"reader", self.publisher._pending_replays)
+        self._close_and_wait_for_release(client)
+        self.assertFalse(self.publisher._pending_replays)
+
+    def test_repeated_request_from_one_reader_is_ignored(self):
+        self.publisher._buffer.extend([(0, b"first"), (1, b"second")])
+        client = self._client()
+        self._request(client)
+        self._request(client)
+        self.assertEqual(len(self._collect(client)), 3)
+        for _ in range(3):
+            self.publisher._service_replay()
+        self.assertFalse(client.poll(100, zmq.POLLIN))
+
+    def test_repeated_request_while_waiting_is_ignored(self):
+        self.publisher.MAX_PENDING_REPLAYS = 1
+        self.publisher._buffer.extend((seq, b"data") for seq in range(16))
+        stalled = self._client(b"stalled")
+        self._request(stalled)
+        waiting = self._client(b"waiting")
+        self._request(client=waiting, start=0)
+        self._request(client=waiting, start=8)
+        # The first request keeps its place and its start.
+        self.assertEqual(list(self.publisher._waiting_replays), [b"waiting"])
+        self.assertEqual(self.publisher._waiting_replays[b"waiting"][0], 0)
+
+    def test_request_that_waited_too_long_is_dropped(self):
+        self.publisher.MAX_PENDING_REPLAYS = 1
+        self.publisher._buffer.extend((seq, b"data") for seq in range(16))
+        stalled = self._client(b"stalled")
+        self._request(stalled)
+        waiting = self._client(b"waiting")
+        self._request(waiting)
+        _start, since = self.publisher._waiting_replays[b"waiting"]
+        later = since + self.publisher.REPLAY_IDLE_TIMEOUT + 1
+        with patch(
+            "sglang.srt.disaggregation.kv_events.time.monotonic", return_value=later
+        ):
+            with self.assertLogs(
+                "sglang.srt.disaggregation.kv_events", "WARNING"
+            ) as logs:
+                self.publisher._service_replay()
+                self.publisher._service_replay()
+        self.assertFalse(self.publisher._pending_replays)
+        self.assertFalse(self.publisher._waiting_replays)
+        self.assertIn("expired waiting", logs.output[-1])
+
+    def test_full_waiting_queue_drops_the_request(self):
+        self.publisher.MAX_PENDING_REPLAYS = 1
+        self.publisher.MAX_WAITING_REPLAYS = 1
+        self.publisher._buffer.extend((seq, b"data") for seq in range(16))
+        stalled = self._client(b"stalled")
+        self._request(stalled)
+        waiting = self._client(b"waiting")
+        self._request(waiting)
+        dropped = self._client(b"dropped")
+        with self.assertLogs("sglang.srt.disaggregation.kv_events", "WARNING"):
+            self._request(dropped)
+        self.assertEqual(list(self.publisher._waiting_replays), [b"waiting"])
+
     def test_disconnected_reader_does_not_retain_replay(self):
         self.publisher._buffer.extend((seq, b"data") for seq in range(16))
         client = self._client()
         self._request(client)
-        client.close(linger=0)
-        deadline = time.monotonic() + 1
-        while self.publisher._pending_replays and time.monotonic() < deadline:
-            self.publisher._service_replay()
-            time.sleep(0.001)
+        self._close_and_wait_for_release(client)
         self.assertFalse(self.publisher._pending_replays)
 
 

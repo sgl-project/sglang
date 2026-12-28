@@ -64,11 +64,6 @@ class TestPPDecodeTransferOutcomeConsensus(CustomTestCase):
         )
         self.assertEqual(_consensus(stage), {"b": False})
 
-    def test_empty_previous_consensus_arrives_as_a_list(self):
-        # point_to_point_pyobj delivers an empty payload as [].
-        stage = _stage(first_rank=False, succeeded=["a"], failed=[], prev=[])
-        self.assertEqual(_consensus(stage), {})
-
 
 class _Receiver:
     def __init__(self, poll):

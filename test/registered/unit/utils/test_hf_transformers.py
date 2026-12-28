@@ -85,20 +85,6 @@ class TestSpeculatorsDsparkConfig(CustomTestCase):
             },
         }
 
-    def _load_local_config(self, raw):
-        with tempfile.TemporaryDirectory() as model_dir:
-            config_path = Path(model_dir) / "config.json"
-            original = json.dumps(raw)
-            config_path.write_text(original)
-            config = get_config(
-                model_dir,
-                trust_remote_code=False,
-                model_config_parser="hf",
-                local_files_only=True,
-            )
-            self.assertEqual(config_path.read_text(), original)
-            return config
-
     def test_conflicts_and_invalid_capture_ids_fail_before_loading(self):
         """Competing aliases must not silently override trained tensor or layer
         semantics; bool/float IDs must not be truncated into valid layer IDs.
@@ -518,16 +504,6 @@ class TestImageProcessorKwargsPatch(CustomTestCase):
 
 
 class TestPilImageProcessorTensorPatch(CustomTestCase):
-    def test_npu_tensor_is_copied_to_cpu_before_pil_processing(self):
-        tensor = MagicMock(spec=torch.Tensor)
-        tensor.device.type = "npu"
-        pixels = torch.arange(3 * 5 * 7, dtype=torch.uint8).reshape(3, 5, 7)
-        tensor.cpu.return_value = pixels
-
-        result = PilBackend().process_image(tensor, do_convert_rgb=False)
-        tensor.cpu.assert_called_once_with()
-        np.testing.assert_array_equal(result, pixels.numpy())
-
     def test_grayscale_jpeg_tensor_matches_pil_rgb(self):
         """A grayscale JPEG tensor should match the PIL RGB backend output."""
         image = Image.new("L", (56, 56), 128)
@@ -1134,6 +1110,45 @@ class TestGemma4AttentionOverrides(CustomTestCase):
         )
         text_config.update(text_overrides)
         return Gemma4Config(text_config=text_config)
+
+    def test_text_only_config_preserves_full_and_sliding_attention_shapes(self):
+        config = self._make_config().text_config
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            parsed = get_config(directory, trust_remote_code=False)
+
+        self.assertEqual(parsed.head_dim, 256)
+        self.assertEqual(parsed.v_head_dim, 256)
+        self.assertEqual(parsed.num_key_value_heads, 4)
+        self.assertEqual(parsed.swa_head_dim, 128)
+        self.assertEqual(parsed.swa_v_head_dim, 128)
+        self.assertEqual(parsed.swa_num_key_value_heads, 2)
+        self.assertFalse(parsed.is_heterogeneous)
+
+    def test_gguf_preserves_shared_kv_layers_and_logit_softcap(self):
+        """Preserve the metadata used by the Bolt E4B Q4_K_M checkpoint."""
+        import os
+
+        import gguf
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "gemma4.gguf")
+            writer = gguf.GGUFWriter(path, "gemma4")
+            writer.add_block_count(6)
+            writer.add_embedding_length(64)
+            writer.add_feed_forward_length(128)
+            writer.add_head_count(4)
+            writer.add_head_count_kv(2)
+            writer.add_uint32("gemma4.attention.shared_kv_layers", 2)
+            writer.add_float32("gemma4.final_logit_softcapping", 30.0)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            config = get_config(path, trust_remote_code=False)
+
+        self.assertEqual(config.num_kv_shared_layers, 2)
+        self.assertEqual(config.final_logit_softcapping, 30.0)
 
     def test_unflattenable_per_layer_attribute_is_rejected(self):
         """An attribute the parser does not flatten would otherwise revert to

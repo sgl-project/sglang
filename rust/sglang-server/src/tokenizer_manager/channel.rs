@@ -14,33 +14,62 @@ use bytes::Bytes;
 use crate::message::request::SchedulerRequest;
 
 /// ToSchedulerTx: TokenizerManager → scheduler `recv_requests`.
-/// Producers are Rust TM workers; the single consumer is the Python thread.
+/// Intake is the sole producer and the Python thread the sole consumer.
 /// Carries [`SchedulerRequest`] (scalar msgpack header + named buffers), not a
 /// single msgpack blob, so no tensor ever goes through msgpack or gets copied.
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub struct ToSchedulerTx {
     tx: flume::Sender<SchedulerRequest>,
+    cap: usize,
     priority_tx: flume::Sender<SchedulerRequest>,
     pushed: Arc<PushedCounters>,
 }
 
 /// Cumulative generation requests, and their input tokens, pushed onto the
-/// request ring. The scheduler counts the ones it takes in and publishes that
-/// count in each load snapshot (`total_received_*`), so pushed minus received
-/// is what a snapshot does not show yet, however old it is.
+/// request ring, plus the requests the frontend accepted and has not pushed
+/// yet with the input ids each had at acceptance ([`Unpushed`]). The
+/// scheduler counts the ones it takes in and publishes that count in each
+/// load snapshot (`total_received_*`), so accepted minus received is what a
+/// snapshot does not show yet, however old it is.
+///
+/// A token-in request counts its input ids from acceptance, before its media
+/// is fetched and expanded; a text request counts none until it is
+/// tokenized. Its push counts the final ids and ends the acceptance count, so
+/// the total moves by the difference (negative after a truncation), and what
+/// was pushed is exactly what the scheduler counts as received.
 #[derive(Debug, Default)]
 pub struct PushedCounters {
     reqs: AtomicU64,
     tokens: AtomicU64,
+    /// The requests accepted and not pushed yet, also counted in `reqs`.
+    unpushed_reqs: AtomicU64,
 }
 
 impl PushedCounters {
-    /// `(requests, input tokens)` pushed so far.
+    /// `(requests, input tokens)` pushed so far plus those accepted and not
+    /// pushed yet.
     pub fn get(&self) -> (u64, u64) {
         (
             self.reqs.load(Ordering::SeqCst),
             self.tokens.load(Ordering::SeqCst),
         )
+    }
+
+    /// The generation requests the frontend accepted and has not pushed yet.
+    pub fn unpushed_requests(&self) -> u64 {
+        self.unpushed_reqs.load(Ordering::SeqCst)
+    }
+
+    /// Count a generation request the frontend accepted, with the
+    /// `input_tokens` it has so far, until the returned [`Unpushed`] is
+    /// dropped.
+    pub fn accept(self: &Arc<Self>, input_tokens: u64) -> Unpushed {
+        self.unpushed_reqs.fetch_add(1, Ordering::SeqCst);
+        self.add(1, input_tokens);
+        Unpushed {
+            counters: self.clone(),
+            tokens: input_tokens,
+        }
     }
 
     fn add(&self, reqs: u64, tokens: u64) {
@@ -51,6 +80,26 @@ impl PushedCounters {
     fn sub(&self, reqs: u64, tokens: u64) {
         self.reqs.fetch_sub(reqs, Ordering::SeqCst);
         self.tokens.fetch_sub(tokens, Ordering::SeqCst);
+    }
+}
+
+/// A generation request the frontend accepted and has not pushed to the
+/// scheduler yet, counted in [`PushedCounters`] with the input tokens it was
+/// accepted with while it lives: it travels with the request through media
+/// fetch, preprocessing and tokenization, and takes back exactly what its
+/// acceptance counted when the request is dropped (refused, aborted, its
+/// client gone) or at its push, which counts the final ids instead
+/// ([`ToSchedulerTx::try_push_generation`]).
+#[derive(Debug)]
+pub struct Unpushed {
+    counters: Arc<PushedCounters>,
+    tokens: u64,
+}
+
+impl Drop for Unpushed {
+    fn drop(&mut self) {
+        self.counters.sub(1, self.tokens);
+        self.counters.unpushed_reqs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -67,9 +116,25 @@ pub struct ToSchedulerRx {
     /// [`drain`]: ToSchedulerRx::drain
     stash: Mutex<Option<SchedulerRequest>>,
     /// Wakes a parked [`wait`](ToSchedulerRx::wait) without a request (see
-    /// [`ToSchedulerRx::waker`]).
+    /// [`ToSchedulerRx::waker`]); one slot, so wakes before a wait coalesce.
     wake_tx: flume::Sender<()>,
     wake_rx: flume::Receiver<()>,
+}
+
+/// Ends the scheduler's parked wait for requests at once, without a request
+/// to drain: for a state change, or work queued outside the request ring,
+/// that the scheduler must act on now rather than at its next idle wake-up.
+/// Wakes sent while the scheduler is not parked coalesce into one.
+#[derive(Clone)]
+pub struct SchedulerWaker(flume::Sender<()>);
+
+impl SchedulerWaker {
+    /// End the scheduler's parked wait, or its next one if it is not parked.
+    pub fn wake(&self) {
+        // Full: a wake is already pending. Disconnected: the scheduler side
+        // is gone, and there is nothing to wake.
+        let _ = self.0.try_send(());
+    }
 }
 
 impl ToSchedulerTx {
@@ -77,19 +142,41 @@ impl ToSchedulerTx {
     /// caller can fail the request rather than block a worker thread.
     #[inline]
     pub fn try_push(&self, msg: SchedulerRequest) -> bool {
-        self.tx.try_send(msg).is_ok()
+        (self.cap == 0 || self.tx.len() < self.cap) && self.tx.try_send(msg).is_ok()
+    }
+
+    pub fn push_ordered_abort(&self, msg: SchedulerRequest) -> bool {
+        if self.cap == 0 || self.tx.is_empty() {
+            self.push_priority(msg)
+        } else {
+            self.tx.send(msg).is_ok()
+        }
     }
 
     /// [`try_push`](Self::try_push) for a generation request of
     /// `input_tokens`, counted in [`PushedCounters`]. Counted before the push
     /// and taken back if it fails, so a count read after a snapshot is never
-    /// behind what that snapshot received.
-    pub fn try_push_generation(&self, msg: SchedulerRequest, input_tokens: u64) -> bool {
+    /// behind what that snapshot received. The request's `unpushed` count, if
+    /// it has one, ends after that, so the request is counted throughout and
+    /// its tokens move from those it was accepted with to `input_tokens`.
+    pub fn try_push_generation(
+        &self,
+        msg: SchedulerRequest,
+        input_tokens: u64,
+        unpushed: Option<Unpushed>,
+    ) -> bool {
+        debug_assert!(
+            unpushed
+                .as_ref()
+                .is_none_or(|unpushed| Arc::ptr_eq(&unpushed.counters, &self.pushed)),
+            "an accepted request is counted where it is pushed"
+        );
         self.pushed.add(1, input_tokens);
         let pushed = self.try_push(msg);
         if !pushed {
             self.pushed.sub(1, input_tokens);
         }
+        drop(unpushed);
         pushed
     }
 
@@ -171,9 +258,10 @@ impl ToSchedulerRx {
 
     /// A handle that ends a parked [`wait`](Self::wait) at once (returning
     /// `true`), for a state change the scheduler must act on without a request:
-    /// the listeners closing at the end of a drain.
-    pub fn waker(&self) -> flume::Sender<()> {
-        self.wake_tx.clone()
+    /// the listeners closing at the end of a drain, or an embedding package's
+    /// own queue for the scheduler.
+    pub fn waker(&self) -> SchedulerWaker {
+        SchedulerWaker(self.wake_tx.clone())
     }
 }
 
@@ -214,14 +302,20 @@ impl FromSchedulerRx {
     }
 }
 
-/// Build both halves of a bounded ring.
+/// Intake enforces the ring limit for ordinary requests so ordered aborts
+/// can always join the same FIFO. Zero capacity remains a rendezvous.
 pub fn to_scheduler(cap: usize) -> (ToSchedulerTx, ToSchedulerRx) {
-    let (tx, rx) = flume::bounded(cap);
+    let (tx, rx) = if cap == 0 {
+        flume::bounded(0)
+    } else {
+        flume::unbounded()
+    };
     let (priority_tx, priority_rx) = flume::unbounded();
-    let (wake_tx, wake_rx) = flume::unbounded();
+    let (wake_tx, wake_rx) = flume::bounded(1);
     (
         ToSchedulerTx {
             tx,
+            cap,
             priority_tx,
             pushed: Arc::default(),
         },
@@ -283,17 +377,35 @@ mod tests {
     }
 
     /// A generation push counts its request and tokens; one the full ring
-    /// refuses is not counted, and neither is a plain push.
+    /// refuses is not counted, and neither is a plain push. An accepted
+    /// request counts from its acceptance with the ids it had then; its push
+    /// leaves exactly its final ids counted, fewer (truncated) or more
+    /// (expanded), and a refused one leaves nothing.
     #[test]
     fn generation_push_counts_only_what_the_ring_takes() {
-        let (tx, rx) = to_scheduler(1);
+        let (tx, rx) = to_scheduler(2);
         let pushed = tx.pushed();
-        assert!(tx.try_push_generation(msg(b"a"), 7));
-        assert!(!tx.try_push_generation(msg(b"b"), 5));
-        assert_eq!(pushed.get(), (1, 7));
-        rx.drain(1);
+        let (a, b, c) = (pushed.accept(4), pushed.accept(9), pushed.accept(3));
+        assert_eq!(pushed.get(), (3, 16));
+        assert!(tx.try_push_generation(msg(b"a"), 7, Some(a)));
+        assert!(tx.try_push_generation(msg(b"b"), 6, Some(b)));
+        assert_eq!(pushed.get(), (3, 16));
+        assert!(!tx.try_push_generation(msg(b"c"), 5, Some(c)));
+        assert_eq!(pushed.get(), (2, 13));
+        rx.drain(2);
         assert!(tx.try_push(msg(b"control")));
-        assert_eq!(pushed.get(), (1, 7));
+        assert_eq!(pushed.get(), (2, 13));
+    }
+
+    #[test]
+    fn disconnect_bypasses_capacity_but_preserves_order_across_drains() {
+        let (tx, rx) = to_scheduler(1);
+        assert!(tx.try_push(msg(b"request")));
+        assert!(tx.push_ordered_abort(msg(b"abort")));
+        assert!(!tx.try_push(msg(b"full")));
+        assert_eq!(rx.drain(1)[0].header, b"request"[..]);
+        assert_eq!(rx.drain(1)[0].header, b"abort"[..]);
+        assert!(tx.try_push(msg(b"next")));
     }
 
     #[test]
@@ -320,19 +432,26 @@ mod tests {
         assert_eq!(rx.drain(1)[0].header, Bytes::from_static(b"abort"));
     }
 
-    /// The waker ends a parked `wait` without a message to drain.
+    /// The waker ends a parked `wait` without a message to drain; wakes sent
+    /// while nothing waits end only the next wait.
     #[test]
     fn waker_ends_a_parked_wait() {
         let (_tx, rx) = to_scheduler(8);
         let waker = rx.waker();
+        let parked = waker.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            let _ = waker.send(());
+            parked.wake();
         });
         let started = std::time::Instant::now();
         assert!(rx.wait(Duration::from_secs(5)));
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(rx.drain(16).is_empty());
+        for _ in 0..3 {
+            waker.wake();
+        }
+        assert!(rx.wait(Duration::from_secs(5)));
+        assert!(!rx.wait(Duration::from_millis(20)), "the wakes coalesced");
     }
 
     /// A full from_scheduler channel parks the producer until the consumer drains — the

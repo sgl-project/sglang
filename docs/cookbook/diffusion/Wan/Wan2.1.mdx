@@ -4,11 +4,12 @@ description: "Deploy Wan2.1 video generation models with SGLang - community cont
 metatags:
     description: "Deploy Wan2.1 video generation models with SGLang - community contribution guide for Wan Video's diffusion models."
 modalities: [video]
+use_cases: [video-generation]
+capabilities: [t2v, i2v]
+highlights: ["1.3B / 14B", "bilingual text"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "text-to-video", "image-to-video", "1.3B / 14B", "bilingual text"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>1.3B / 14B</span><span>bilingual text</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Wan/wan21.jsx';
@@ -29,6 +30,14 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 
 Choose the 1.3B T2V model for consumer-GPU experiments and the 14B models when quality matters more than footprint. Wan2.1 is a dense DiT family; for timestep-specialized MoE capacity or the unified 5B TI2V path, use Wan2.2 instead.
 
+Additional registered checkpoints use their own sampling defaults:
+
+| Variant | Checkpoint IDs |
+| --- | --- |
+| FastWan | `FastVideo/FastWan2.1-T2V-1.3B-Diffusers` |
+| TurboWan | `IPostYellow/TurboWan2.1-T2V-1.3B-Diffusers`<br/>`IPostYellow/TurboWan2.1-T2V-14B-Diffusers`<br/>`IPostYellow/TurboWan2.1-T2V-14B-720P-Diffusers` |
+| Wan Fun | `weizhou03/Wan2.1-Fun-1.3B-InP-Diffusers` |
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.
@@ -45,7 +54,7 @@ Current supported optimization options are listed in the [SGLang diffusion suppo
 
 - `--vae-path`: Path to a custom VAE model or HuggingFace model ID. If not specified, the VAE will be loaded from the main model path.
 - `--num-gpus {NUM_GPUS}`: Number of GPUs to use.
-- `--tp-size {TP_SIZE}`: Tensor parallelism size (for the encoder/DiT; keep \(\leq 1\) if relying heavily on CPU offload).
+- `--tp-size {TP_SIZE}`: Tensor parallelism size (for the encoder/DiT; keep $\leq 1$ if relying heavily on CPU offload).
 - `--sp-degree {SP_SIZE}`: Sequence parallelism degree.
 - `--ulysses-degree {ULYSSES_DEGREE}`: Degree of DeepSpeed-Ulysses-style SP in USP.
 - `--ring-degree {RING_DEGREE}`: Degree of ring attention-style SP in USP.

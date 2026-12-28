@@ -70,12 +70,12 @@ class MoeLoraFp8QuantInfo(msgspec.Struct, kw_only=True):
         return quant_info
 
 
-def admit_k_tiles(scheme: str, quant_info) -> None:
-    """Both hidden and intermediate widths must be 128-aligned because each becomes K."""
+def admit_k_tiles(scheme: str, quant_info, multiple: int = 128) -> None:
+    """Hidden and intermediate widths each become K: both must align to its tile."""
     for name in ("hidden_size", "intermediate_size"):
-        if getattr(quant_info, name) % 128:
+        if getattr(quant_info, name) % multiple:
             raise NotImplementedError(
-                f"{scheme} MoE LoRA requires {name} % 128 == 0, "
+                f"{scheme} MoE LoRA requires {name} % {multiple} == 0, "
                 f"got {getattr(quant_info, name)}"
             )
 
@@ -161,10 +161,40 @@ class MoeLoraFp8TensorQuantInfo(msgspec.Struct, kw_only=True):
         )
 
 
+def bind_swizzled_blockscales(base_layer: FusedMoE) -> None:
+    """lora_cutedsl's NVFP4 scale layout: tcgen05 atoms, swizzled into each scale
+    parameter's own storage with ``w*_blockscale_swizzled`` as its alias, or bound
+    as a padded parameter of that name when the shape needs padding."""
+    from sglang.srt.layers.quantization.utils import swizzle_blockscale
+    from sglang.srt.layers.utils import alias_or_bind_derived_param
+
+    for name in ("w13", "w2"):
+        alias_or_bind_derived_param(
+            base_layer,
+            f"{name}_weight_scale",
+            f"{name}_blockscale_swizzled",
+            swizzle_blockscale(getattr(base_layer, f"{name}_weight_scale")),
+        )
+
+
+def bind_swizzled_blockscales_on_receiver(model: torch.nn.Module) -> None:
+    """A remote_instance receiver copies a seed's parameters by name and skips
+    weight prep: bind, before it receives, what a lora_cutedsl seed's prep binds."""
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptNvFp4FusedMoEMethod,
+    )
+
+    for module in model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
+            bind_swizzled_blockscales(module)
+
+
 class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
     """E4M3 or packed E2M1 pairs; E8M0 scales per 32 (MXFP8, MXFP4) or E4M3 per 16
     (NVFP4). W13: [E, S*I, H / elements_per_byte]; W2: [E, H, I / elements_per_byte];
-    scales: checkpoint-form bytes [E, rows, K / sf_vec_size]."""
+    scales: checkpoint-form bytes [E, rows, K / sf_vec_size], or the loader's packed
+    tcgen05 atoms when ``scales_packed``."""
 
     w13_weight: torch.Tensor
     w13_scale: torch.Tensor
@@ -174,10 +204,13 @@ class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
     num_local_experts: int
     intermediate_size: int
     hidden_size: int
+    scales_packed: bool = False
 
     @functools.cached_property
     def packed_scales(self) -> tuple[torch.Tensor, torch.Tensor]:
         """The W13 and W2 block scales in the tcgen05 atom order."""
+        if self.scales_packed:
+            return self.w13_scale.view(-1), self.w2_scale.view(-1)
         from sglang.kernels.ops.lora.moe.quant_blockscaled import pack_scale_atoms
 
         return pack_scale_atoms(self.w13_scale), pack_scale_atoms(self.w2_scale)
@@ -191,30 +224,38 @@ class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
         elements_per_byte: int,
         scale_attr: str = "weight_scale_inv",
         sf_vec_size: int = 32,
+        k_multiple: int = 128,
         **extra,
     ):
+        w13_raw = getattr(base_layer, f"w13_{scale_attr}")
+        w2_raw = getattr(base_layer, f"w2_{scale_attr}")
+        w13_swizzled = getattr(base_layer, "w13_blockscale_swizzled", None)
+        w2_swizzled = getattr(base_layer, "w2_blockscale_swizzled", None)
+        scales_packed = w13_swizzled is not None and w2_swizzled is not None
         quant_info = cls(
             w13_weight=base_layer.w13_weight,
-            w13_scale=getattr(base_layer, f"w13_{scale_attr}").view(torch.uint8),
+            w13_scale=(w13_swizzled if scales_packed else w13_raw).view(torch.uint8),
             w2_weight=base_layer.w2_weight,
-            w2_scale=getattr(base_layer, f"w2_{scale_attr}").view(torch.uint8),
+            w2_scale=(w2_swizzled if scales_packed else w2_raw).view(torch.uint8),
             elements_per_byte=elements_per_byte,
             num_local_experts=int(base_layer.num_local_experts),
             intermediate_size=int(base_layer.intermediate_size_per_partition),
             hidden_size=int(base_layer.hidden_size),
+            scales_packed=scales_packed,
             **extra,
         )
-        admit_k_tiles(scheme, quant_info)
+        admit_k_tiles(scheme, quant_info, k_multiple)
+        # The checkpoint's scales: swizzling in place keeps their shape.
         for name, scale, rows, k in (
             (
                 "w13_scale",
-                quant_info.w13_scale,
+                w13_raw,
                 quant_info.w13_weight.shape[1],
                 quant_info.hidden_size,
             ),
             (
                 "w2_scale",
-                quant_info.w2_scale,
+                w2_raw,
                 quant_info.hidden_size,
                 quant_info.intermediate_size,
             ),
@@ -301,8 +342,9 @@ class MoeLoraNvFp4QuantInfo(MoeLoraBlockScaledQuantInfo):
     def from_layer(cls, base_layer: FusedMoE) -> MoeLoraNvFp4QuantInfo:
         if getattr(base_layer.quant_method.quant_config, "is_w4a16", False):
             raise ValueError(
-                "lora_cutedsl does not support W4A16_NVFP4 experts. "
-                "Use --moe-runner-backend lora_marlin."
+                "W4A16_NVFP4 experts carry no activation scales for the W4A4 "
+                "block-scaled GEMM; lora_cutedsl reads them with BF16 activations "
+                "(MoeLoraNvFp4A16QuantInfo)."
             )
         mode = nvfp4_activation_scale_mode(base_layer)
         recipe = None
@@ -330,6 +372,49 @@ class MoeLoraNvFp4QuantInfo(MoeLoraBlockScaledQuantInfo):
             act_scale_mode=mode,
             recipe=recipe,
             **input_scales,
+        )
+
+
+def nvfp4_keeps_bf16_activations(quant_config) -> bool:
+    """Whether lora_cutedsl serves an NVFP4 layer with BF16 activations (W4A16)."""
+    return bool(
+        getattr(quant_config, "is_w4a16", False)
+        or envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+    )
+
+
+class MoeLoraNvFp4A16QuantInfo(MoeLoraBlockScaledQuantInfo):
+    """ModelOpt NVFP4 experts read with BF16 activations: no activation scale, and one
+    FP32 global weight scale per expert that the gate and up halves share."""
+
+    w13_global_scale: torch.Tensor  # fp32 [E]
+    w2_global_scale: torch.Tensor  # fp32 [E]
+    top_k: int  # the input gather of the gate/up GEMM is compiled for it
+
+    @classmethod
+    def from_layer(cls, base_layer: FusedMoE) -> MoeLoraNvFp4A16QuantInfo:
+        num_local_experts = int(base_layer.num_local_experts)
+        w13_global = base_layer.w13_weight_scale_2.float().reshape(
+            num_local_experts, -1
+        )
+        untied = int((w13_global != w13_global[:, :1]).any(dim=1).sum())
+        if untied:
+            raise NotImplementedError(
+                f"{untied} of {num_local_experts} local experts have different gate "
+                "and up global weight scales; the W4A16 CuTe DSL GEMM applies one "
+                "per expert to both halves."
+            )
+        # Packed pairs take K % 16 for whole scale groups; the provider admits the rest.
+        return cls._from_layer(
+            base_layer,
+            scheme="NVFP4 W4A16",
+            elements_per_byte=2,
+            scale_attr="weight_scale",
+            sf_vec_size=16,
+            k_multiple=16,
+            w13_global_scale=w13_global[:, 0].contiguous(),
+            w2_global_scale=base_layer.w2_weight_scale_2.float().reshape(-1),
+            top_k=int(base_layer.moe_runner_config.top_k),
         )
 
 

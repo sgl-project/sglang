@@ -170,6 +170,10 @@ class KVTransferEstimator:
             return 0.0
         return self.excursion.sample(nbytes, req_id, wave_index)
 
+    def finish_request(self, req_id: str) -> None:
+        if self.excursion is not None:
+            self.excursion._req_rngs.pop(req_id, None)
+
     def describe(self) -> str:
         name = f"[{self.network}]" if self.network else ""
         excursion = (

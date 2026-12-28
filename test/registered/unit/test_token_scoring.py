@@ -25,12 +25,17 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 class ScoringManager(TokenizerManagerScoreMixin):
     """Replace only model execution; keep request construction and score extraction real."""
 
-    def __init__(self, enable_mis=False, generation=True):
+    def __init__(self, enable_mis=False, generation=True, token_id_vocab_size=None):
         self.server_args = ServerArgs(model_path="dummy", enable_mis=enable_mis)
         publish(self.server_args, role="test")
         self.is_generation = generation
         self.tokenizer = SimpleNamespace(vocab_size=8)
         self.logits = torch.tensor([-1000.0, -999.0, -997.0, -996.0, 0, 1, 2, 3])
+        self.model_config = SimpleNamespace(
+            token_id_vocab_size=(
+                len(self.logits) if token_id_vocab_size is None else token_id_vocab_size
+            )
+        )
         self.requests = []
 
     async def generate_request(self, request, raw_request):
@@ -57,6 +62,12 @@ class ScoringManager(TokenizerManagerScoreMixin):
                     embedding = [embedding] * count
                 results.append({"meta_info": meta, "embedding": embedding})
         yield results
+
+
+def _softmax_request(query, items, labels):
+    return ScoringRequest(
+        query=query, items=items, label_token_ids=labels, apply_softmax=True
+    )
 
 
 class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
@@ -199,12 +210,7 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
                 for labels in ([7, token_id], [[7], [1, token_id]]):
                     with self.subTest(enable_mis=enable_mis, labels=labels):
                         manager = ScoringManager(enable_mis=enable_mis)
-                        request = ScoringRequest(
-                            query=[],
-                            items=[[4], [5]],
-                            label_token_ids=labels,
-                            apply_softmax=True,
-                        )
+                        request = _softmax_request([], [[4], [5]], labels=labels)
                         response = await OpenAIServingScore(
                             manager
                         )._handle_non_streaming_request(request, request, None)
@@ -216,6 +222,96 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
                             f"Token ID {token_id} is out of vocabulary (vocab size: 8)",
                         )
                         self.assertEqual(manager.requests, [])
+
+    async def test_http_allows_added_special_and_model_vocab_tokens(self):
+        base_vocab = {"[UNK]": 0, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+        raw_tokenizer = Tokenizer(WordLevel(base_vocab, unk_token="[UNK]"))
+        raw_tokenizer.pre_tokenizer = Whitespace()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=raw_tokenizer, unk_token="[UNK]"
+        )
+        tokenizer.add_special_tokens(
+            {"eos_token": "<|im_end|>", "additional_special_tokens": ["<think>"]}
+        )
+        eos_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        think_id = tokenizer.convert_tokens_to_ids("<think>")
+        self.assertEqual(tokenizer.vocab_size, 6)
+        self.assertEqual(len(tokenizer), 8)
+        self.assertGreaterEqual(eos_id, tokenizer.vocab_size)
+        self.assertGreaterEqual(think_id, tokenizer.vocab_size)
+
+        model_vocab_size = 10
+        logits = torch.arange(model_vocab_size, dtype=torch.float32)
+
+        for enable_mis in (False, True):
+            for with_tokenizer in (True, False):
+                with self.subTest(enable_mis=enable_mis, with_tokenizer=with_tokenizer):
+                    manager = ScoringManager(
+                        enable_mis=enable_mis,
+                        token_id_vocab_size=model_vocab_size,
+                    )
+                    manager.tokenizer = tokenizer if with_tokenizer else None
+                    manager.logits = logits
+                    handler = OpenAIServingScore(manager)
+
+                    single_req = _softmax_request([], [[1]], labels=[eos_id])
+                    single_resp = await handler._handle_non_streaming_request(
+                        single_req, single_req, None
+                    )
+                    self.assertEqual(single_resp.status_code, 200)
+                    self.assertEqual(json.loads(single_resp.body)["scores"], [[1.0]])
+
+                    ragged_req = _softmax_request(
+                        [],
+                        [[1], [2]],
+                        labels=[[eos_id, think_id], [5, model_vocab_size - 1]],
+                    )
+                    ragged_resp = await handler._handle_non_streaming_request(
+                        ragged_req, ragged_req, None
+                    )
+                    self.assertEqual(ragged_resp.status_code, 200)
+                    ragged_body = json.loads(ragged_resp.body)
+                    for labels, scores in zip(
+                        ragged_req.label_token_ids, ragged_body["scores"]
+                    ):
+                        torch.testing.assert_close(
+                            torch.tensor(scores),
+                            torch.softmax(logits[labels], dim=0),
+                        )
+
+                    manager.requests.clear()
+                    oob_req = _softmax_request([], [[1]], labels=[model_vocab_size])
+                    oob_resp = await handler._handle_non_streaming_request(
+                        oob_req, oob_req, None
+                    )
+                    self.assertEqual(oob_resp.status_code, 400)
+                    oob_body = json.loads(oob_resp.body)
+                    self.assertEqual(oob_body["type"], "BadRequestError")
+                    self.assertEqual(
+                        oob_body["message"],
+                        f"Token ID {model_vocab_size} is out of vocabulary (vocab size: {model_vocab_size})",
+                    )
+                    self.assertEqual(manager.requests, [])
+
+    async def test_http_enforces_tighter_model_token_id_vocab_size(self):
+        manager = ScoringManager(token_id_vocab_size=6)
+        handler = OpenAIServingScore(manager)
+
+        ok_req = _softmax_request([], [[1]], labels=[5])
+        ok_resp = await handler._handle_non_streaming_request(ok_req, ok_req, None)
+        self.assertEqual(ok_resp.status_code, 200)
+        self.assertEqual(json.loads(ok_resp.body)["scores"], [[1.0]])
+
+        manager.requests.clear()
+        oob_req = _softmax_request([], [[1]], labels=[6])
+        oob_resp = await handler._handle_non_streaming_request(oob_req, oob_req, None)
+        self.assertEqual(oob_resp.status_code, 400)
+        oob_body = json.loads(oob_resp.body)
+        self.assertEqual(
+            oob_body["message"],
+            "Token ID 6 is out of vocabulary (vocab size: 6)",
+        )
+        self.assertEqual(manager.requests, [])
 
     async def test_small_temperature_is_finite(self):
         for enable_mis in (False, True):
@@ -292,18 +388,8 @@ class TestMisEmptyItemRejection(CustomTestCase):
                 self.assertEqual(manager.requests, [])
 
         for bad_request in (
-            ScoringRequest(
-                query=[4],
-                items=[[]],
-                label_token_ids=[1, 3],
-                apply_softmax=True,
-            ),
-            ScoringRequest(
-                query="Rate:",
-                items="",
-                label_token_ids=[5, 6],
-                apply_softmax=True,
-            ),
+            _softmax_request([4], [[]], labels=[1, 3]),
+            _softmax_request("Rate:", "", labels=[5, 6]),
         ):
             with self.subTest(bad_http_items=bad_request.items):
                 manager = ScoringManager(enable_mis=True)
@@ -323,12 +409,7 @@ class TestMisEmptyItemRejection(CustomTestCase):
                 self.assertEqual(manager.requests, [])
 
         manager = ScoringManager(enable_mis=True)
-        empty_batch_req = ScoringRequest(
-            query="Rate:",
-            items=[],
-            label_token_ids=[5, 6],
-            apply_softmax=True,
-        )
+        empty_batch_req = _softmax_request("Rate:", [], labels=[5, 6])
         empty_http_resp = await OpenAIServingScore(
             manager
         )._handle_non_streaming_request(
@@ -348,12 +429,7 @@ class TestMisEmptyItemRejection(CustomTestCase):
 
         default_manager = ScoringManager(enable_mis=False)
         default_manager.tokenizer = _make_word_tokenizer()
-        default_scalar_empty_req = ScoringRequest(
-            query="Rate:",
-            items="",
-            label_token_ids=[5, 6],
-            apply_softmax=True,
-        )
+        default_scalar_empty_req = _softmax_request("Rate:", "", labels=[5, 6])
         default_http_resp = await OpenAIServingScore(
             default_manager
         )._handle_non_streaming_request(
