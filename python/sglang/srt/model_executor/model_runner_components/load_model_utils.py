@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import datetime
+import hashlib
 import logging
 import os
 import socket
 import threading
+from contextlib import AbstractContextManager, nullcontext
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import msgspec
 import torch
-import torch.distributed as dist
 
 from sglang.srt.arg_groups.overrides import (
     modelexpress_transport_of,
@@ -40,10 +41,14 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_serving,
     get_spec,
+    requested_model_path,
 )
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks, sync_result
+from sglang.srt.weight_cache.utils import load_format_identity, resolve_load_group
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -53,9 +58,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
-
-
-UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
 
 
 def reserve_rope_cache_for_long_sequences(model, model_config):
@@ -141,6 +143,42 @@ def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
         model_config.dtype = torch.float16
         if torch.cuda.get_device_capability()[1] < 5:
             raise RuntimeError("SGLang only supports sm75 and above.")
+
+
+def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> None:
+    """Agree on the load before any loader-specific communication can start."""
+    moe = get_exec().moe
+    if moe.elastic_ep_backend == "mooncake" and moe.is_ep_joiner:
+        return
+    group = resolve_load_group(load_config.load_group)
+    if group is None or group.world_size == 1:
+        return
+
+    # A raw load can span different cache roots and GPU capabilities.
+    # Snapshot readers check their environment separately in LoadSpec.
+    try:
+        draft = model_config.is_draft_model
+        identity = (
+            load_format_identity(load_config.load_format),
+            load_format_identity(load_config.fallback_load_format),
+            load_config.remote_instance_weight_loader_backend,
+            load_config.weight_cache_mode,
+            get_model().is_startup_weight_load_overlap,
+            draft,
+            load_config.draft_model_idx,
+            requested_model_path(is_draft_model=draft),
+            model_config.revision,
+            str(model_config.dtype),
+            model_config.quantization,
+        )
+        # Keep paths and remote URLs out of the gathered report.
+        digest = hashlib.sha256(msgspec.msgpack.encode(identity)).hexdigest()
+        message = RankMessage(agree=f"load settings {digest}".encode())
+    except Exception as exc:
+        message = RankMessage(error=repr(exc))
+    # No weights have moved yet. A missing peer here need not wait out the
+    # full post-processing timeout.
+    sync_ranks(group=group, message=message, timeout=timedelta(seconds=120))
 
 
 def maybe_trigger_remote_instance_nccl_send_group(
@@ -298,11 +336,19 @@ def maybe_register_debug_tensor_dump_hook(
 
 def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
     from sglang.srt.configs.modelopt_config import ModelOptConfig
+    from sglang.srt.model_loader.loader import filter_extra_config_for_load_format
 
+    target_load_format = get_model().load_format
+    resolved_load_format = load_format or target_load_format
+    extra_config = get_model().model_loader_extra_config
+    if load_format is not None and resolved_load_format != target_load_format:
+        extra_config = filter_extra_config_for_load_format(
+            extra_config, resolved_load_format
+        )
     return dict(
-        load_format=load_format or get_model().load_format,
+        load_format=resolved_load_format,
         download_dir=get_model().download_dir,
-        model_loader_extra_config=get_model().model_loader_extra_config,
+        model_loader_extra_config=extra_config,
         remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
         modelopt_config=ModelOptConfig(
             quant=get_model().modelopt_quant,
@@ -371,6 +417,59 @@ def maybe_enable_ipc_weight_cache(
         load_config.load_format = LoadFormat.IPC_CACHE
 
 
+def prepare_model_config_for_construction(
+    model_config: ModelConfig, *, is_draft_worker: bool, device: str
+) -> None:
+    """Write the launch settings that the model reads from its HF config.
+
+    Called before the model is identified (LoadSpec) and constructed, by the engine
+    and by a weight cache owner, so both identify and build the same model.
+    """
+    if is_draft_worker:
+        return
+    architectures = model_config.hf_config.architectures or []
+    is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
+    ple_offload_embedding = get_exec().offload.ple_offload_embedding
+    if ple_offload_embedding and not is_qwen4_exp:
+        raise ValueError(
+            "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
+        )
+    if is_qwen4_exp:
+        model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding
+        model_config.hf_text_config.ple_offload_backend = (
+            get_exec().offload.ple_offload_backend
+        )
+        if get_exec().offload.ple_offload_backend != "file":
+            model_config.hf_text_config.ple_offload_dir = (
+                get_exec().offload.ple_offload_dir
+            )
+        else:
+            from sglang.srt.layers.ple_host_table import (
+                check_file_backend_supported,
+                default_ple_table_dir,
+            )
+
+            model_config.hf_text_config.ple_offload_dir = (
+                get_exec().offload.ple_offload_dir
+                or default_ple_table_dir(get_model().model_path)
+            )
+            if ple_offload_embedding and device == "cuda":
+                check_file_backend_supported(
+                    torch.cuda.current_device() if torch.cuda.is_available() else 0
+                )
+    # An Engram hasher builds its token map from the tokenizer, which the
+    # checkpoint does not name: the model is identified with it.
+    if getattr(model_config.hf_text_config, "engram_layer_ids", None):
+        tokenizer_path = get_serving().tokenizer_path
+        if tokenizer_path and os.path.isdir(tokenizer_path):
+            tokenizer_path = os.path.realpath(tokenizer_path)
+        model_config.hf_text_config.engram_tokenizer = [
+            tokenizer_path,
+            get_model().revision,
+            get_serving().tokenizer_mode,
+        ]
+
+
 def load_model_with_memory_saver(
     *,
     model_config: ModelConfig,
@@ -383,37 +482,9 @@ def load_model_with_memory_saver(
     # Remove monkey_patch when linear.py quant remove dependencies with vllm
     monkey_patch_vllm_parallel_state()
 
-    if not is_draft_worker:
-        architectures = model_config.hf_config.architectures or []
-        is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
-        ple_offload_embedding = get_exec().offload.ple_offload_embedding
-        if ple_offload_embedding and not is_qwen4_exp:
-            raise ValueError(
-                "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
-            )
-        if is_qwen4_exp:
-            model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding
-            model_config.hf_text_config.ple_offload_backend = (
-                get_exec().offload.ple_offload_backend
-            )
-            if get_exec().offload.ple_offload_backend != "file":
-                model_config.hf_text_config.ple_offload_dir = (
-                    get_exec().offload.ple_offload_dir
-                )
-            else:
-                from sglang.srt.layers.ple_host_table import (
-                    check_file_backend_supported,
-                    default_ple_table_dir,
-                )
-
-                model_config.hf_text_config.ple_offload_dir = (
-                    get_exec().offload.ple_offload_dir
-                    or default_ple_table_dir(get_model().model_path)
-                )
-                if ple_offload_embedding and device == "cuda":
-                    check_file_backend_supported(
-                        torch.cuda.current_device() if torch.cuda.is_available() else 0
-                    )
+    prepare_model_config_for_construction(
+        model_config, is_draft_worker=is_draft_worker, device=device
+    )
 
     enable_cpu_backup = get_exec().features.enable_weights_cpu_backup or (
         is_draft_worker and get_exec().features.enable_draft_weights_cpu_backup
@@ -482,25 +553,24 @@ def load_model_with_memory_saver(
     )
 
 
-def dist_barrier_after_load(
-    *,
-    elastic_ep_backend: str | None,
-    tp_rank: int,
-    is_ep_joiner: bool = False,
-) -> None:
-    if elastic_ep_backend == "mooncake":
-        # Mooncake does not support `monitored_barrier`
-        if not is_ep_joiner:
-            dist.barrier(group=get_parallel().tp_group.cpu_group)
-    else:
-        # Handle the case where some ranks do not finish loading.
-        try:
-            dist.monitored_barrier(
-                group=get_parallel().tp_group.cpu_group,
-                timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
-                wait_all_ranks=True,
-            )
-        except RuntimeError:
-            raise ValueError(
-                f"TP rank {tp_rank} could finish the model loading, but there are other ranks that didn't finish loading. It is likely due to unexpected failures (e.g., OOM) or a slow node."
-            ) from None
+def sync_after_load(
+    *, load_group: LoadGroup, deferred: bool = False
+) -> AbstractContextManager[None]:
+    """Report local startup checks together, once the real weights are in place.
+
+    Keep loaders that run their own collectives outside this scope. On failure
+    their peers may still be waiting inside the loader.
+    """
+    moe = get_exec().moe
+    if deferred or (moe.elastic_ep_backend == "mooncake" and moe.is_ep_joiner):
+        # Overlap syncs at commit. A joiner's peers are already serving.
+        return nullcontext()
+
+    # Match preflight across PP stages or within a draft's captured stage.
+    # Independent checkpoint reads still use the runner's TP barrier.
+    group = (
+        get_parallel().tp_group
+        if load_group is None
+        else resolve_load_group(load_group)
+    )
+    return sync_result(group=group)
