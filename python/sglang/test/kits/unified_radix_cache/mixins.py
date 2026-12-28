@@ -7,9 +7,7 @@ from typing import Optional
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import (
-    Req,
-)
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
     InsertParams,
@@ -17,8 +15,9 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import (
-    ComponentType,
+    CacheTransferPhase,
     EvictLayer,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -65,7 +64,7 @@ class UnifiedRadixCacheFixtures:
         req.last_host_node = match.last_host_node
         req.best_match_node = match.best_match_node
         req.host_hit_length = match.host_hit_length
-        req.swa_host_hit_length = match.swa_host_hit_length
+        req.matched_window_host_hit_lengths = dict(match.window_host_hit_lengths)
         req.mamba_host_hit_length = match.mamba_host_hit_length
 
     def _make_seq(self, start: int, num_pages: int) -> list[int]:
@@ -164,7 +163,19 @@ class UnifiedRadixCacheFixtures:
                 if ct not in self.cfg.components:
                     continue
                 value = node_device_value(cache, ancestor, ct)
-                if value is not None and node_host_value(cache, ancestor, ct) is None:
+                if value is None or node_host_value(cache, ancestor, ct) is not None:
+                    continue
+                if ct == ComponentType.MAMBA:
+                    # Attaching a host slot also records the duplicate.
+                    phase = CacheTransferPhase.BACKUP_HOST
+                    transfers = cache.tree_core.build_hicache_transfers(
+                        ct, ancestor, phase
+                    )
+                    transfers[0].host_indices = value.clone()
+                    cache.tree_core.commit_hicache_transfers(
+                        ancestor, phase, {ct: transfers}, cache_actions=[]
+                    )
+                else:
                     cache.tree_core.set_component_host_value_raw(
                         ancestor, ct, value.clone()
                     )
@@ -322,9 +333,13 @@ class UnifiedRadixCacheFixtures:
         return chain
 
     def _release_ongoing_load_back_locks(self, cache):
-        for node, lock_params, host_lock_params in list(
-            cache.ongoing_load_back.values()
-        ):
+        receipts = []
+        for entry in cache.ongoing_load_back.values():
+            if isinstance(entry, list):
+                receipts.extend(entry)
+            else:
+                receipts.append(entry)
+        for node, lock_params, host_lock_params in receipts:
             cache.dec_lock_ref(node, lock_params)
             cache.dec_host_lock_ref(node, host_lock_params)
         cache.ongoing_load_back.clear()

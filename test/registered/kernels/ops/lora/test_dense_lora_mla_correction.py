@@ -20,9 +20,10 @@ from sglang.srt.lora.dense import mla_correction  # noqa: E402
 from sglang.srt.lora.dense.runner import DenseLoraRunner  # noqa: E402
 from sglang.srt.lora.utils import LoRABatchInfo, Phase  # noqa: E402
 from sglang.srt.lora.workspace import LoraWorkspace  # noqa: E402
-from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=25, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the correction kernels need CUDA"
@@ -170,6 +171,21 @@ def test_correction_matches_legacy_and_reference(decode, side):
         rtol=2e-2,
         atol=2e-2,
     )
+
+
+@pytest.mark.parametrize("decode", [True, False])
+def test_grouped_wo_a_correction(decode):
+    # DeepSeek V4.1 Flash TP4 has two local groups and no K rows in B.
+    groups, dim, width = 2, 4096, 1024
+    info, slots = _batch(decode)
+    a, b = _pool(53, groups, qk_nope=0, v_dim=width, kv=dim)
+    layer = _attention(_engine(info, slots, decode), info, a, b).kv_b_proj
+    x = torch.randn(len(slots), groups, dim, device=DEVICE, dtype=DTYPE)
+    base = torch.randn(len(slots), groups, width, device=DEVICE, dtype=DTYPE)
+    prepared = mla_correction.prepare_grouped_correction(layer, x)
+    out = mla_correction.apply_correction(prepared, base.clone())
+    expected = base.float() + _reference(x, a, b, slots, "v", qk_nope=0)
+    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.parametrize("mode", ["eager", "decode_graph", "prefill_graph"])

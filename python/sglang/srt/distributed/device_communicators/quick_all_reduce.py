@@ -16,6 +16,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
     is_weak_contiguous,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
@@ -176,10 +177,10 @@ class QuickAllReduce:
         regime_str = os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
         if regime_str not in QuickReduceRegime.__members__:
             logger.warning(
-                "Custom quick allreduce:",
+                "Custom quick allreduce: "
                 f"Invalid quantization level: {regime_str}. "
                 "Supported levels: "
-                f"{list(QuickReduceRegime.__members__.keys())}",
+                f"{list(QuickReduceRegime.__members__.keys())}"
             )
             return
 
@@ -198,13 +199,8 @@ class QuickAllReduce:
         # ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB is specified in MB
         qr_max_size = int(os.environ.get("ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", 0))
         if qr_max_size > 0:
-            if qr_max_size < 1:
-                logger.info(
-                    "You should not set a max_size smaller than 1MB, which can "
-                    "lead to error or degradation to custom allreduce or rccl."
-                )
             qr_max_size = qr_max_size * MB
-        # If qr_max_size is None, then 2GB is used by default.
+        # A qr_max_size of 0 keeps the kernel default (2GB).
         self._ptr = ops.init_custom_qr(self.rank, self.world_size, qr_max_size)
         self.qr_max_size = qr_max_size if qr_max_size > 0 else ops.qr_max_size()
         self.create_shared_buffer()
@@ -228,6 +224,9 @@ class QuickAllReduce:
         if self.disabled:
             return False
         if inp.dtype not in self._SUPPORTED_DTYPES:
+            return False
+        # the JIT build behind SGLANG_ROCM_QUICK_ALL_REDUCE_JIT reduces bf16 only
+        if not ops.qr_supports(self._ptr, inp.dtype):
             return False
         inp_size = inp.numel() * inp.element_size()
         # custom quick allreduce requires input byte size to be
@@ -362,6 +361,23 @@ def create_quick_allreduce(
             )
             _configure_bundled_int8_env()
             return _QuickAllReduceAdapter(QuickAllReduce(group=group, device=device))
+        # MiniMax-M3.1 selects the bundled TP4 JIT path even in AITER images.
+        # Its INT4 policy runs INT8 for small messages; retain that policy only
+        # for groups the JIT actually serves.
+        if (
+            codec == "INT4"
+            and os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION") == "INT4"
+            and envs.SGLANG_ROCM_QUICK_ALL_REDUCE_JIT.get()
+            and ops.IS_QUICK_AR_AVAILABLE
+        ):
+            from sglang.kernels.ops.communication.quick_all_reduce_hip import (
+                jit_serves,
+            )
+
+            if jit_serves(dist.get_world_size(group)):
+                return _QuickAllReduceAdapter(
+                    QuickAllReduce(group=group, device=device)
+                )
         _configure_aiter_quickreduce_env()
         try:
             from aiter.dist.device_communicators.quick_all_reduce import (

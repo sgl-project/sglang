@@ -31,7 +31,7 @@ def test_mxfp8_linear_matches_bf16_and_accepts_prequantized(request) -> None:
     if torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("cuBLASLt MXFP8 block scaling requires Blackwell or newer")
     request.getfixturevalue("single_process_model_parallel")
-    from sglang.kernels.ops.diffusion import silu_mul_mxfp8
+    from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import silu_mul_mxfp8
 
     in_f, out_f, rows = 512, 384, 200
     layer = _layer(in_f, out_f, bias=False)
@@ -55,6 +55,31 @@ def test_mxfp8_linear_matches_bf16_and_accepts_prequantized(request) -> None:
     out_tensor, _ = layer(act)
     out_tuple, _ = layer(silu_mul_mxfp8(hidden))
     assert torch.equal(out_tensor, out_tuple)
+
+
+def test_mxfp8_linear_with_bias_matches_bf16(request) -> None:
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    if not current_platform.is_cuda() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("cuBLASLt MXFP8 block scaling requires NVIDIA Blackwell or newer")
+    request.getfixturevalue("single_process_model_parallel")
+
+    in_f, out_f, rows = 512, 384, 200
+    layer = _layer(in_f, out_f, bias=True)
+    g = torch.Generator(device="cpu").manual_seed(2)
+    weight = (torch.randn(out_f, in_f, generator=g) * 0.02).to("cuda", torch.bfloat16)
+    bias = (torch.randn(out_f, generator=g) * 0.05).to("cuda", torch.bfloat16)
+    with torch.no_grad():
+        layer.weight.copy_(weight)
+        layer.bias.copy_(bias)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer.mxfp8
+
+    x = torch.randn(rows, in_f, generator=g).to("cuda", torch.bfloat16)
+    out, _ = layer(x)
+    ref = x.float() @ weight.float().t() + bias.float()
+    rel = ((out.float() - ref).norm() / ref.norm()).item()
+    assert rel < 0.05, rel
 
 
 def _assert_aligned_layer_falls_back(params_dtype: torch.dtype) -> None:

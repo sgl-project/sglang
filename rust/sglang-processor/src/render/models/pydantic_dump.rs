@@ -4,17 +4,34 @@
 use serde_json::{Map, Value, json};
 
 use super::schema_types::normalize_json_schema_types;
+use crate::chat_protocol::pydantic_bool;
+use crate::render::RenderError;
 
-/// The request's `continue_final_message`, coerced as pydantic's `bool`.
+/// The request's `continue_final_message`, coerced as pydantic's `bool`; or
+/// the DeepSeek API spelling of the same continuation, a final assistant
+/// message carrying `prefix: true`, which SGLang's
+/// `map_deepseek_prefix_completion` validator maps onto the flag.
 pub fn continues_final_message(request: &Value) -> Result<bool, String> {
-    request
+    if request
         .get("continue_final_message")
-        .map_or(Ok(false), pydantic_bool)
+        .map_or(Ok(false), pydantic_bool)?
+    {
+        return Ok(true);
+    }
+    Ok(request["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .is_some_and(|last| {
+            last["prefix"] == Value::Bool(true)
+                && last["role"]
+                    .as_str()
+                    // Raw input: pydantic lowercases the role only later.
+                    .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        }))
 }
 
-/// `_handle_last_assistant_message`: the `continue_final_message` prefix, taken
-/// off a final assistant turn with text content; without the flag that turn
-/// renders as a user turn.
+/// `_handle_last_assistant_message`: strip a continued assistant prefix, or
+/// rewrite a final assistant turn to `user` when `reasoning_content` is null.
 pub(crate) fn split_continuation(messages: &mut Vec<Value>, continuing: bool) -> String {
     let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") else {
         return String::new();
@@ -26,12 +43,14 @@ pub(crate) fn split_continuation(messages: &mut Vec<Value>, continuing: bool) ->
         messages.pop();
         return content;
     }
-    *last = json!({"role": "user", "content": content});
+    if last["reasoning_content"].is_null() {
+        *last = json!({"role": "user", "content": content});
+    }
     String::new()
 }
 
-/// The pydantic dump SGLang renders: roles lowercased, unknown and null fields
-/// dropped, `user` reduced to role and content, null content blanked.
+/// Lowercase roles, promote assistant `reasoning` (`_reasoning_alias`), drop
+/// unknown/null fields, and blank null content.
 pub(super) fn engine_message(message: Value) -> Value {
     let mut message = match message {
         Value::Object(message) => message,
@@ -42,6 +61,15 @@ pub(super) fn engine_message(message: Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_lowercase();
+    if role == "assistant"
+        && message.get("reasoning_content").is_none_or(Value::is_null)
+        && let Some(reasoning) = message
+            .get_mut("reasoning")
+            .filter(|v| v.is_string())
+            .map(Value::take)
+    {
+        message.insert("reasoning_content".into(), reasoning);
+    }
     let kept: &[&str] = if role == "user" {
         &["content"]
     } else {
@@ -98,6 +126,59 @@ pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
         .collect()
 }
 
+/// `protocol.py::validate_assistant_tool_call_names`: every assistant tool call
+/// must carry a non-empty string `function.name`.
+pub(super) fn validate_tool_call_names(message: &Value) -> Result<(), RenderError> {
+    if message["role"] != "assistant" {
+        return Ok(());
+    }
+    let calls = message.get("tool_calls").and_then(Value::as_array);
+    for (index, call) in calls.into_iter().flatten().enumerate() {
+        let Some(function) = call.get("function").and_then(Value::as_object) else {
+            continue;
+        };
+        if function
+            .get("name")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(format!("tool_calls[{index}]: 'function.name' is required").into());
+        }
+    }
+    Ok(())
+}
+
+/// `validate_assistant_tool_call_names` + `normalize_assistant_tool_call_arguments(strict=True)`;
+/// deeply nested arguments beyond serde_json's recursion limit decline to the engine.
+pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
+    validate_tool_call_names(message)?;
+    if message["role"] != "assistant" {
+        return Ok(());
+    }
+    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
+    for call in calls.into_iter().flatten() {
+        let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if let Some(arguments) = function.get_mut("arguments")
+            && let Some(text) = arguments.as_str()
+        {
+            let parsed = serde_json::from_str::<Value>(text).map_err(|error| {
+                if error.to_string().starts_with("recursion limit exceeded") {
+                    RenderError::Declined("deeply nested tool arguments".into())
+                } else {
+                    "Assistant tool call function.arguments must be valid JSON.".into()
+                }
+            })?;
+            if !parsed.is_object() {
+                return Err("Assistant tool call function.arguments must be a JSON object.".into());
+            }
+            *arguments = parsed;
+        }
+    }
+    Ok(())
+}
+
 /// `protocol.py::Function.model_dump()`, after `Tool._propagate_defer_loading`
 /// and `_validate_request`'s schema-type normalization. `Function._serialize`
 /// keeps the keys in the order the client sent them, then the rest as declared,
@@ -136,22 +217,80 @@ pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> 
     }
     Ok(function)
 }
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
 
-/// pydantic's lax `bool`: booleans, 0 and 1, and the yes/no words in any case.
-pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
-    let parsed = match value {
-        Value::Bool(value) => Some(*value),
-        Value::Number(number) => match number.as_f64() {
-            Some(0.0) => Some(false),
-            Some(1.0) => Some(true),
-            _ => None,
-        },
-        Value::String(text) => match text.to_lowercase().as_str() {
-            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
-            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
-            _ => None,
-        },
-        _ => None,
-    };
-    parsed.ok_or_else(|| format!("expected a boolean, got {value}"))
+    use serde_json::json;
+
+    use super::*;
+    use crate::render::{ChatFormatter, RenderError, TemplateError};
+
+    /// `map_deepseek_prefix_completion`: a final assistant message carrying
+    /// `prefix: true` continues, whatever the role's casing, and wins over an
+    /// explicit `continue_final_message: false`; elsewhere it is ignored.
+    #[test]
+    fn prefix_spells_continue_final_message() {
+        let prefixed = |role: &str| {
+            json!([
+                {"role": "user", "content": "Hi"},
+                {"role": role, "content": "Hel", "prefix": true},
+            ])
+        };
+        for role in ["assistant", "Assistant"] {
+            let body = json!({"messages": prefixed(role)});
+            assert_eq!(continues_final_message(&body), Ok(true), "{role}");
+        }
+        let body = json!({"messages": prefixed("assistant"), "continue_final_message": false});
+        assert_eq!(continues_final_message(&body), Ok(true));
+
+        for messages in [
+            // `prefix` false or absent leaves the default.
+            json!([{"role": "assistant", "content": "Hel", "prefix": false}]),
+            json!([{"role": "assistant", "content": "Hel"}]),
+            // Only the final message counts, and only an assistant one.
+            json!([
+                {"role": "assistant", "content": "Hel", "prefix": true},
+                {"role": "user", "content": "Hi"},
+            ]),
+            json!([{"role": "user", "content": "Hi", "prefix": true}]),
+        ] {
+            let body = json!({"messages": messages});
+            assert_eq!(continues_final_message(&body), Ok(false), "{messages}");
+        }
+    }
+
+    #[test]
+    fn parse_tool_arguments_declines_deeply_nested_json() {
+        let nested = format!("{{\"a\": {}{}}}", "[".repeat(200), "]".repeat(200));
+        let mut message = engine_message(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": nested}},
+            ],
+        }));
+        assert!(matches!(
+            parse_tool_arguments(&mut message),
+            Err(RenderError::Declined(ref msg)) if msg == "deeply nested tool arguments"
+        ));
+
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "f", "arguments": nested}},
+                ]},
+                {"role": "tool", "tool_call_id": "a", "content": "r"},
+            ]
+        });
+        assert!(matches!(
+            formatter.render_request(body, &HashMap::new()),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "deeply nested tool arguments"
+        ));
+    }
 }

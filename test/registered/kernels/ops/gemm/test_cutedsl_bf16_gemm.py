@@ -6,11 +6,8 @@ import sys
 import pytest
 import torch
 
-from sglang.kernels.jit.utils import (
-    get_ci_test_range,
-    get_jit_cuda_arch,
-    is_hip_runtime,
-)
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import get_ci_test_range, is_hip_runtime
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -34,7 +31,7 @@ NUM_TOKENS = get_ci_test_range(list(range(1, 33)), [1, 15, 16, 32])
 @pytest.mark.parametrize("n,k", SHAPES)
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 def test_cutedsl_bf16_gemm(num_tokens, k, n, has_bias):
-    if is_hip_runtime() or get_jit_cuda_arch().major != 10:
+    if not current_arch().is_sm(10):
         pytest.skip("SM10x required")
 
     torch.manual_seed(num_tokens)
@@ -67,7 +64,7 @@ def test_empty_batch_not_tgv_eligible(n, k):
 def test_cutedsl_bf16_gemm_empty_batch(has_bias):
     """Empty input must yield the empty [0, N] output, mirroring F.linear —
     launching TGV with a 0-CTA grid fails with CUDA_ERROR_INVALID_VALUE."""
-    if is_hip_runtime() or get_jit_cuda_arch().major != 10:
+    if not current_arch().is_sm(10):
         pytest.skip("SM10x required")
 
     n, k = 6144, 2048
@@ -108,6 +105,25 @@ def test_k3_front_fp32_router_sm107(m):
     torch.testing.assert_close(
         selected.sort(dim=-1).values, selected_ref.sort(dim=-1).values
     )
+
+
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("m", [1, 16, 64])
+def test_cutedsl_bf16_gemm_out_fp32(m, has_bias):
+    if not current_arch().is_sm(10):
+        pytest.skip("SM10x required")
+
+    n, k = 1536, 7168
+    torch.manual_seed(m)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    weight = (torch.randn(n, k, device="cuda") / math.sqrt(k)).to(torch.bfloat16)
+    bias = torch.randn(n, dtype=torch.bfloat16, device="cuda") if has_bias else None
+    out = torch.empty(m, n, dtype=torch.float32, device="cuda")
+    cutedsl_bf16_gemm_out(x, weight, out, bias)
+    ref = torch.mm(x, weight.T, out_dtype=torch.float32)
+    if bias is not None:
+        ref += bias.float()
+    torch.testing.assert_close(out, ref, rtol=0, atol=0.005)
 
 
 if __name__ == "__main__":

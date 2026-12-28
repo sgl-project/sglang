@@ -9,13 +9,14 @@ import torch
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.srt.utils.common import is_npu
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.utils.device import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
         BaseIndexerMetadata,
     )
+    from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
     from sglang.srt.layers.attention.verify_mask import VerifyMask
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
@@ -29,17 +30,15 @@ def resolve_window_kv_pool(model_runner: ModelRunner) -> Optional[KVCache]:
     """The pool whose window sub-pool this runner's window layers address, or
     None when there is none.
 
-    A draft runner shares the target's allocator for token bookkeeping but owns
-    a separate KV pool, so the allocator's pool is not its pool. A frozen-KV MTP
-    draft is the exception: it reads the target's KV directly.
+    A draft runner that owns a separate non-window KV pool shares the target's
+    allocator for token bookkeeping, so it does not fall back to the allocator's
+    pool. A draft runner that borrows the target's KV pool already holds that
+    pool as ``model_runner.token_to_kv_pool`` and resolves on the first check.
     """
     active_pool = model_runner.token_to_kv_pool
     if active_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
         return active_pool
-    if (
-        model_runner.is_draft_worker
-        and not model_runner.spec_algorithm.is_frozen_kv_mtp()
-    ):
+    if model_runner.is_draft_worker:
         return None
     kvcache = model_runner.token_to_kv_pool_allocator.get_kvcache()
     if kvcache.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
@@ -59,7 +58,11 @@ def resolve_window_id_space(
         return None
     allocator = model_runner.token_to_kv_pool_allocator
     if allocator.hands_out_virtual_ids and window_pool.requires_physical_write_loc:
-        return allocator.id_spaces().get(IdSpaceKind.SLIDING_WINDOW)
+        # The runner's ids resolve the sliding-window role to the storage its
+        # window layers live in: the target's window for the target, and for
+        # a fused draft its host, which is a band of its own when the draft's
+        # window differs from every target window.
+        return model_runner.runner_ids.space(IdSpaceKind.SLIDING_WINDOW)
     return window_pool.id_spaces().get(IdSpaceKind.SLIDING_WINDOW)
 
 
@@ -100,11 +103,30 @@ class AttentionBackend(ABC):
     those must migrate to ``init_forward_metadata_out_graph(fb, in_capture)``.
     """
 
+    # Whether extend metadata covers the rows MLP sync pads the batch to, so
+    # attention takes the padded queries rather than only the real rows.
+    plans_padded_extend_rows: bool = False
+
     # Resolved per-mode backend names, stamped by ModelRunner.init_attention_backend
     prefill_attention_backend_str: Optional[str] = None
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    supports_retained_recurrent_state: bool = False
+    # Whether decode runs faster when the scheduler orders rows longest KV first.
+    prefers_longest_kv_first: bool = False
+    # Bind-time cap on the window sub-pools one runner's layers attend through.
+    max_window_sub_pools: int = 1
+
+    def window_capacity_children(self) -> list:
+        """The backends a wrapper runs its layers' attention through, whose
+        window capacity binds in its place; none for a leaf."""
+        return []
+
+    def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
+        """The full-attention backend that serves a forward in this mode."""
+        return self
+
     # Whether target verify runs correctly under decode context parallelism:
     # each rank reads its shard of the DCP-widened pages with the global causal
     # bound and returns its LSE for the cross-rank merge.
@@ -138,9 +160,7 @@ class AttentionBackend(ABC):
 
     @property
     def kv_layers(self) -> KVLayerRouter:
-        """Per-layer KV of ``token_to_kv_pool``, derived on every access: a
-        frozen-KV MTP draft swaps its backend's pool for the target's, and its
-        reads and writes must follow the swap."""
+        """Per-layer KV router of ``token_to_kv_pool``."""
         return self.token_to_kv_pool.layer_router
 
     def get_fused_kv_write_buffers(
@@ -157,10 +177,13 @@ class AttentionBackend(ABC):
         self.init_forward_metadata_out_graph(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
 
-    def glue_target_verify_metadata(self) -> str:
-        """Empty if the target verify prep may be captured into the metadata glue graph
-        (reads only runner slots and backend buffers), else the reason it may not."""
-        return "the attention backend declares no host-free target verify prep"
+    @property
+    def requires_eager_metadata(self) -> bool:
+        """Whether metadata preparation has host work required on every replay."""
+        return False
+
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self.requires_eager_metadata
 
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
@@ -203,7 +226,20 @@ class AttentionBackend(ABC):
         Default: no-op.
         """
 
+    def init_prefill_cuda_graph_state(
+        self, *, max_num_tokens: int, max_req_slots: int
+    ) -> None:
+        """Allocate backend-owned stable buffers before prefill capture."""
+
     supports_draft_extend_metadata_staging: bool = False
+
+    def stage_draft_extend_metadata(self, forward_batch: ForwardBatch):
+        """Fill the DRAFT_EXTEND_V2 metadata a draft chain's captured steps read,
+        once before the chain's first replay. Called only when
+        ``supports_draft_extend_metadata_staging`` holds."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not stage draft-extend metadata"
+        )
 
     def draft_extend_metadata_captured_in_graph(self) -> bool:
         """True when :py:meth:`init_forward_metadata_in_graph` fully rebuilds
@@ -229,6 +265,9 @@ class AttentionBackend(ABC):
     # Most requests one replay of that captured metadata can carry (None: no
     # bound). Fixed at init: the dp-attention replay vote checks it too.
     prefill_cuda_graph_max_batch_size: Optional[int] = None
+    # Maximum aggregate query tokens per prefill capture, including padding
+    # (None: no backend-specific limit).
+    prefill_cuda_graph_max_tokens: Optional[int] = None
 
     # Backends may keep MIXED prefill eager under DP attention when replaying
     # the EXTEND graph is a known serving-performance regression.
@@ -245,6 +284,12 @@ class AttentionBackend(ABC):
     prefill_cuda_graph_default_max_seq_len: Optional[int] = None
     dllm_attention = None
 
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ) -> Optional[AttentionGraphVariants]:
+        """Decode graph variants to capture, or None for one graph per batch size."""
+        return None
+
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         """Declare where this backend's scheduler-shared reads end per mode.
         Override only for audited deviations from this conservative default."""
@@ -256,7 +301,6 @@ class AttentionBackend(ABC):
         self,
         forward_batch: ForwardBatch,
         *,
-        num_qo_tokens: int,
         build_snapshot: bool = True,
     ) -> SharedReadEnds:
         """Return this batch's prefill read end, building a snapshot when asked.
@@ -271,13 +315,11 @@ class AttentionBackend(ABC):
         if forward_batch.forward_mode != ForwardMode.EXTEND:
             return SharedReadEnds.UNKNOWN
         if build_snapshot:
-            return self._snapshot_prefill_shared_reads(
-                forward_batch, num_qo_tokens=num_qo_tokens
-            )
+            return self._snapshot_prefill_shared_reads(forward_batch)
         return self.shared_read_ends(forward_batch.forward_mode)
 
     def _snapshot_prefill_shared_reads(
-        self, forward_batch: ForwardBatch, *, num_qo_tokens: int
+        self, forward_batch: ForwardBatch
     ) -> SharedReadEnds:
         """Snapshot late shared reads; return PRE_REPLAY only if none remain.
 
@@ -428,6 +470,14 @@ class AttentionBackend(ABC):
         """Run a forward for decode."""
         raise NotImplementedError()
 
+    def fp8_query_dtype(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.dtype]:
+        """The fp8 dtype this backend casts ``layer``'s query to for this batch,
+        or None. A model may then hand attention a query already in that dtype
+        (e.g. written by the RoPE kernel) and skip the cast."""
+        return None
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -453,9 +503,15 @@ class AttentionBackend(ABC):
         """Run a forward for mix."""
         raise NotImplementedError()
 
-    def support_triton(self):
-        """Check if the current backend supports triton."""
-        return True
+    def low_ratio_decode_index_positions(
+        self, *, layer, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """The positions whose indexer queries this backend wants projected ahead of
+        its low-ratio scoring, passed back as ``index_q`` of
+        ``forward_low_ratio_sources``. None means the backend scores its own queries,
+        which is the default and what every backend without a DeepGEMM decode path
+        does, ROCm among them."""
+        return None
 
     def get_indexer_metadata(
         self,

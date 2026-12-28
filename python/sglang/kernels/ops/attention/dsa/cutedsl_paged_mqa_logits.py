@@ -11,12 +11,14 @@ and the context is long.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.utils import HardwareInfo
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
 from sglang.kernels.ops.attention.dsa.cutedsl_fp8_paged_mqa_logits import (
     FP8MQALogitsKernel,
 )
@@ -178,7 +180,14 @@ class CuteDSLPagedMQALogitsRunner:
     (compute_block_kv, phys_block_kv, num_heads, head_dim, next_n, num_sms).
     """
 
-    kernel_cache: dict[tuple, object] = dict()
+    kernel_cache = get_jit_cache(
+        "dsa_fp8_paged_mqa_logits",
+        source_paths=(
+            __file__,
+            Path(__file__).with_name("cutedsl_fp8_paged_mqa_logits.py"),
+        ),
+        enable_tvm_ffi=True,
+    )
 
     @classmethod
     def _compile(
@@ -223,10 +232,11 @@ class CuteDSLPagedMQALogitsRunner:
         max_blocks_per_seq = cute.sym_int()
         num_ctas = cute.sym_int()
 
-        kv_fake = cute.runtime.make_fake_compact_tensor(
+        # Rows (physical blocks) may be strided; TMA needs 16-byte strides.
+        kv_fake = cute.runtime.make_fake_tensor(
             cutlass.Uint8,
             (sym_num_phys_blocks, block_bytes),
-            stride_order=(1, 0),
+            stride=(cute.sym_int64(divisibility=16), 1),
         )
 
         q_fake = cute.runtime.make_fake_compact_tensor(
@@ -355,8 +365,8 @@ class CuteDSLPagedMQALogitsRunner:
         else:
             w_2d = weights.reshape(B, N).t()
 
-        # Flatten fused KV to [num_phys_blocks, block_bytes]
-        kv_flat = kv_fused.reshape(num_phys_blocks, -1)
+        # [num_phys_blocks, block_bytes]; .view keeps strided blocks in place.
+        kv_flat = kv_fused.view(num_phys_blocks, -1)
 
         # Allocate output with alignment padding
         SPLIT_KV = compute_block_kv * 2  # NUM_MATH_WG = 2
