@@ -1796,6 +1796,8 @@ def gdn_replayssm_spec_decode(
         and rawk_cache is not None
         and beta_cache is None
         and use_qk_l2norm_in_kernel
+        # The prep launch's width: another one sums the products in another order.
+        and num_warps == 1
     )
     if qk_prep:
         block_v, num_stages = 64, 1

@@ -141,6 +141,13 @@ class TestGdnReplaySSMBatchedLaunch(CustomTestCase):
             self.assertEqual(grids, [(n + 1, H)])
             ref_out, ref_ring, ref_grids = verify(rings, cursors, inputs, NEVER)
             self.assertEqual(ref_grids, [])
+            _, _, wide_grids = verify(
+                rings,
+                cursors,
+                {**inputs, "num_warps": 2},
+                spec._VERIFY_RESIDENT_PROGRAMS,
+            )
+            self.assertEqual(wide_grids, [])
             self.assertTrue(out[: n * D].flatten(1).ne(0).any(1).all())
             self.assertTrue(torch.equal(out, ref_out), n)
             for name in RINGS:
