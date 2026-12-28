@@ -29,7 +29,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.weight_cache.schema import LoadSpec
 
-_HEADER = b"SGV\x04"
+_HEADER = b"SGV\x05"
 _PARTS = ("Python state", "tensor layout", "storage bytes")
 _SIZE = 32
 
@@ -81,7 +81,7 @@ def _expert_map():
 
 def _describe(model, spec, fetched):
     try:
-        walk = _Walk(model)
+        walk = _Walk(model, spec.model_class)
         walk.visit(spec.role, "role")
         walk.visit(model, "model")
         if spec.role == "target":
@@ -123,8 +123,12 @@ class _Walk:
     so aliases and cycles work across different types.
     """
 
-    def __init__(self, model):
-        self.handlers = self._HANDLERS | _qwen3_handlers()
+    def __init__(self, model, model_class):
+        factory = _MODEL_HANDLERS.get(model_class)
+        self.handlers = (
+            self._HANDLERS if factory is None else self._HANDLERS | factory()
+        )
+        self.in_hf_config = False
         self.state = blake3.blake3()
         self.seen = {}
         self.tensors: list[_TensorView] = []
@@ -167,6 +171,8 @@ class _Walk:
             return handler
 
         # These families define a common field layout across concrete classes.
+        if isinstance(obj, PretrainedConfig):
+            return _Walk._hf_config
         if isinstance(obj, msgspec.Struct):
             return _Walk._struct
         if isinstance(obj, nn.Module) or (
@@ -219,7 +225,10 @@ class _Walk:
             raise ValidationError(f"{path}: unsupported OrderedDict attributes")
         # Module registries and other mappings have observable iteration order.
         self.emit("mapping", len(obj))
-        for i, (key, value) in enumerate(obj.items()):
+        items = obj.items()
+        if self.in_hf_config and type(obj) is dict:
+            items = sorted(items)
+        for i, (key, value) in enumerate(items):
             self.visit(key, f"{path}.key[{i}]", depth + 1)
             self.visit(value, f"{path}[{i}]", depth + 1)
 
@@ -288,6 +297,18 @@ class _Walk:
             obj.device.type,
         )
 
+    def _process_group(self, obj, path, depth):
+        # Group handles and creation counters are local. These queries use only
+        # local metadata, so validation never needs peers to enter a collective.
+        self.emit(
+            "process_group",
+            obj.group_desc,
+            torch.distributed.get_backend(obj),
+            torch.distributed.get_process_group_ranks(obj),
+            obj.rank(),
+            obj.size(),
+        )
+
     def _stream(self, obj, path, depth):
         if obj.device.index != torch.cuda.current_device():
             raise ValidationError(f"{path}: nonlocal stream")
@@ -305,22 +326,32 @@ class _Walk:
         self._fields(obj, path, depth)
 
     def _gatherer(self, obj, path, depth):
-        # CUDA uses a process-local sentinel for lazy setup and None for disabled.
+        # Scheduling determines the capacity of the reader's lazy buffer.
+        fields = vars(obj).copy()
+        fields.pop("_max_tokens")
         uninitialized = "_state" if obj._state is obj._UNINIT else None
-        self._fields(obj, path, depth, uninitialized=uninitialized)
+        self._fields(obj, path, depth, fields=fields, uninitialized=uninitialized)
 
-    def _fields(self, obj, path, depth, *, uninitialized=None):
+    def _hf_config(self, obj, path, depth):
+        # LoadSpec sorts JSON keys recursively. Walk the live values in that
+        # order so we still check their types and references.
+        fields = dict(sorted(vars(obj).items()))
+        fields.pop("_name_or_path", None)
+        fields.pop("name_or_path", None)
+        if obj is self.root_config:
+            fields.pop("context_len", None)
+        previous = self.in_hf_config
+        self.in_hf_config = True
+        try:
+            self._fields(obj, path, depth, fields=fields)
+        finally:
+            self.in_hf_config = previous
+
+    def _fields(self, obj, path, depth, *, fields=None, uninitialized=None):
         if any(vars(base).get("__slots__") for base in type(obj).__mro__):
             raise ValidationError(f"{path}: unsupported slots")
-        fields = vars(obj)
-        if isinstance(obj, PretrainedConfig):
-            # Match LoadSpec's HF policy. Keep the reader's local paths and
-            # serving limit, while still checking every derived model field.
-            fields = fields.copy()
-            fields.pop("_name_or_path", None)
-            fields.pop("name_or_path", None)
-            if obj is self.root_config:
-                fields.pop("context_len", None)
+        if fields is None:
+            fields = vars(obj)
         local = _local_fields(type(obj))
         self.emit("fields", len(fields))
         # Forward code can iterate vars(self). Sorting would hide reordering.
@@ -356,6 +387,7 @@ class _Walk:
         MethodType: _method,
         FunctionType: _function,
         torch.cuda.Stream: _stream,
+        torch.distributed.ProcessGroup: _process_group,
         LockType: _lock,
     }
 
@@ -396,6 +428,10 @@ def _qwen3_handlers():
         UnquantizedEmbeddingMethod: _Walk._fields,
         UnquantizedLinearMethod: _Walk._fields,
     }
+
+
+# Keyed by LoadSpec.model_class. Unregistered models get common handlers only.
+_MODEL_HANDLERS = {"sglang.srt.models.qwen3.Qwen3ForCausalLM": _qwen3_handlers}
 
 
 def _tensor_digests(

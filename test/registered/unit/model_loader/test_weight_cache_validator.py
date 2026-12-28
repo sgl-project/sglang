@@ -25,7 +25,10 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
-SPEC = types.SimpleNamespace(role="draft")
+SPEC = types.SimpleNamespace(role="draft", model_class="torch.nn.modules.module.Module")
+QWEN3_SPEC = types.SimpleNamespace(
+    role="draft", model_class="sglang.srt.models.qwen3.Qwen3ForCausalLM"
+)
 
 
 def _model():
@@ -198,6 +201,7 @@ class TestFinalState(CustomTestCase):
             b"SGV\x01" + data[4:],
             b"SGV\x02" + data[4:],
             b"SGV\x03" + data[4:],
+            b"SGV\x04" + data[4:],
             data[:-1],
             data + b"x",
             b"SGV\\xff" + data[4:],
@@ -336,7 +340,7 @@ class TestFinalState(CustomTestCase):
 
     def test_target_checks_external_map_and_draft_skips_it(self):
         model = nn.Module()
-        target = types.SimpleNamespace(role="target")
+        target = types.SimpleNamespace(role="target", model_class=SPEC.model_class)
         metadata = types.SimpleNamespace(mapping=torch.tensor([0, 1]))
         with mock.patch.object(validator, "_expert_map", return_value=metadata) as get:
             self.check(model, model)
@@ -414,8 +418,10 @@ class _OrderedOps(nn.Module):
 
 class TestValidatorMembers(CustomTestCase):
     def check(self, owner, reader):
-        expected = validator.attest(model=owner, spec=SPEC)
-        validator.validate(model=reader, spec=SPEC, storages={}, attestation=expected)
+        expected = validator.attest(model=owner, spec=QWEN3_SPEC)
+        validator.validate(
+            model=reader, spec=QWEN3_SPEC, storages={}, attestation=expected
+        )
 
     def test_qwen3_reader_keeps_its_local_config(self):
         """A valid hit can have a different serving limit and checkpoint path."""
@@ -433,6 +439,10 @@ class TestValidatorMembers(CustomTestCase):
 
         owner = build("/owner", 8192)
         reader = build("/reader", 4096)
+        rope = reader.config.rope_parameters
+        reader.config.rope_parameters = dict(reversed(rope.items()))
+        fields = vars(reader.config)
+        fields["hidden_size"] = fields.pop("hidden_size")
         self.check(owner, reader)
         self.assertEqual(reader.config.context_len, 4096)
         self.assertEqual(reader.config._name_or_path, "/reader")
@@ -447,6 +457,17 @@ class TestValidatorMembers(CustomTestCase):
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(owner, reader)
 
+    def test_mapping_order_outside_hf_config(self):
+        from transformers import Qwen3Config
+
+        owner, reader = nn.Module(), nn.Module()
+        owner.config = Qwen3Config()
+        reader.config = Qwen3Config()
+        owner.options = {"a": 1, "b": 2}
+        reader.options = {"b": 2, "a": 1}
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(owner, reader)
+
     def test_amx_packing_options(self):
         """Untied CPU LM heads retain their packing method after loading."""
         from sglang.srt.layers.amx_utils import PackWeightMethod
@@ -455,6 +476,9 @@ class TestValidatorMembers(CustomTestCase):
         for model in (owner, reader):
             model.quant_method = PackWeightMethod(weight_names=["weight"])
         self.check(owner, reader)
+        # A model without a registered handler must still reject this helper.
+        with self.assertRaisesRegex(validator.ValidationError, "model.quant_method"):
+            validator.attest(model=owner, spec=SPEC)
         reader.quant_method.transpose_dims = [(0, 1)]
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(owner, reader)
@@ -475,7 +499,7 @@ class TestValidatorMembers(CustomTestCase):
                 with self.assertRaisesRegex(
                     validator.ValidationError, r"model\.quant_method"
                 ):
-                    validator.attest(model=model, spec=SPEC)
+                    validator.attest(model=model, spec=QWEN3_SPEC)
 
     def test_instance_field_order(self):
         owner, reader = _OrderedOps(), _OrderedOps()
@@ -626,6 +650,35 @@ class TestValidatorMembers(CustomTestCase):
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(a, b)
 
+    def test_logprob_process_group(self):
+        from sglang.srt.layers.logprob_processor import InputLogprobProcessor
+
+        def build(rank):
+            model = nn.Module()
+            group = torch.distributed.ProcessGroup(rank, 2)
+            model.processor = InputLogprobProcessor(vocab_size=16, chunking_group=group)
+            return model
+
+        owner, reader = build(0), build(0)
+        with (
+            mock.patch.object(
+                torch.distributed, "get_backend", return_value="gloo"
+            ) as backend,
+            mock.patch.object(
+                torch.distributed, "get_process_group_ranks", return_value=[1, 3]
+            ) as ranks,
+        ):
+            self.check(owner, reader)
+            backend.side_effect = ["gloo", "nccl"]
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(owner, reader)
+            backend.side_effect = None
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(owner, build(1))
+            ranks.side_effect = [[1, 3], [1, 2]]
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(owner, reader)
+
     def test_multimem_gatherer_uninitialized_vs_disabled(self):
         from sglang.srt.distributed import parallel_state
         from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
@@ -640,12 +693,18 @@ class TestValidatorMembers(CustomTestCase):
             mock.patch.object(parallel_state, "get_tp_group", return_value=tp_group),
         ):
             a.gatherer = MultimemAllGatherer(max_tokens=1)
-            b.gatherer = MultimemAllGatherer(max_tokens=1)
-            disabled = MultimemAllGatherer(max_tokens=1, enabled=False)
-        self.check(a, b)
-        b.gatherer = disabled
-        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            b.gatherer = MultimemAllGatherer(max_tokens=32)
             self.check(a, b)
+            b.gatherer = MultimemAllGatherer(max_tokens=32, enabled=False)
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(a, b)
+            a.gatherer = MultimemAllGatherer(max_tokens=1, enabled=False)
+            self.check(a, b)
+            b.gatherer = MultimemAllGatherer(
+                max_tokens=1, enabled=False, skip_entry_sync=True
+            )
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(a, b)
 
     def test_lock_must_be_quiescent(self):
         import threading

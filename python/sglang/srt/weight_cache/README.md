@@ -168,29 +168,36 @@ and the explicit helper types in `validator.py`. Function references include
 their identity in that build, defaults and captured state. Validation never
 calls a model function to discover its value.
 
-The HF config follows the same rules as the load specification. Local
-checkpoint paths and the top-level serving limit (`context_len`) stay local
-to the reader. Derived fields on model layers still participate in validation.
+As in the load specification, HF config fields and nested plain dictionaries
+are compared in sorted key order. Checkpoint paths and the top-level serving
+limit (`context_len`) stay local to the reader. Derived fields on model layers
+still participate in validation, including the order of ordinary mappings.
 
 `_Walk.visit` compares immutable values by content before tracking references.
-The dispatcher combines `_HANDLERS` with the lazily imported Qwen3 types in
-`_qwen3_handlers()`. Register an exact class with `_fields` when all its state
-lives in `vars(obj)`. Otherwise give it a dedicated handler and call `visit`
-on its children to preserve aliases and cycles. Only modules, dataclasses and
-`msgspec.Struct` records have generic object handlers. Unknown types raise
-`ValidationError` with the field path.
+The dispatcher starts with common `_HANDLERS` and looks up a lazy handler
+factory in `_MODEL_HANDLERS` by `LoadSpec.model_class`. Register an exact
+class with `_fields` when all its state lives in `vars(obj)`. Otherwise give
+it a dedicated handler and call `visit` on its children to preserve aliases
+and cycles. Modules, dataclasses, HF configs and `msgspec.Struct` records
+have generic handlers. Unknown types raise `ValidationError` with the field
+path.
 
 Transformers can set `_is_hf_initialized` on modules during ordinary
 construction and leave it absent on meta. The exporter replays the owner's
 boolean marker even if it predates checkpoint loading. The validator still
 compares it as an ordinary field.
 
-Communication groups are compared by logical name, ranks, rank within
-the group, world size and device kind. Each process constructs its own
-communicator handles. CUDA streams must be local and match priority and
-default-stream status. Locks must be unlocked. These objects still participate
-in reference tracking. Active hooks, unknown native objects and unsupported
-tensor types refuse the snapshot.
+Communication groups are compared by ordered membership, rank within the
+group and world size. Coordinators also compare logical name and device kind.
+Raw PyTorch process groups compare description and backend. These checks use
+local metadata only. The multimem gatherer keeps its own token capacity,
+which depends on scheduling. Validation still distinguishes lazy setup from
+a disabled gatherer and checks the synchronization policy.
+
+CUDA streams must be local and match priority and default-stream status.
+Locks must be unlocked. These objects still participate in reference tracking.
+Active hooks, unknown native objects and unsupported tensor types refuse the
+snapshot.
 
 The validator cannot infer whether a declared scratch field is actually
 written before use. Check those declarations and compare raw and installed
