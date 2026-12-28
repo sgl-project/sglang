@@ -936,8 +936,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Tree walk only; skips match_prefix's session shortcut, finalizers and linker.
         if self.disable:
             return
-        result = self.tree_core.match_prefix(MatchPrefixParams(key=key))
-        self._apply_cache_actions(result.cache_actions)
+        actions = self.tree_core.touch_prefix(MatchPrefixParams(key=key))
+        self._apply_cache_actions(actions)
 
     def supports_prefix_sharing(self) -> bool:
         return not self.disable

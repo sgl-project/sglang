@@ -4184,7 +4184,7 @@ def root_child(core):
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("mode", ["pending", "buffer", "both", "ordinary"])
-@pytest.mark.parametrize("split_by", ["insert", "match"])
+@pytest.mark.parametrize("split_by", ["insert", "match", "touch"])
 def test_split_pending_backup_action(backend, mode, split_by):
     core = _tree_core(backend)
     core.set_hicache_enabled()
@@ -4196,14 +4196,15 @@ def test_split_pending_backup_action(backend, mode, split_by):
     leaf = core.match_prefix(MatchPrefixParams(key=_key([1, 2, 3, 4]))).best_match_node
     if has_ack:
         core.mark_write_through_pending([leaf], ack_id=leaf)
-    # Both insertion and matching can split the existing node.
     if split_by == "insert":
-        result = _insert(core, [1, 2], [10, 11])
+        actions = _insert(core, [1, 2], [10, 11]).cache_actions
+    elif split_by == "touch":
+        actions = core.touch_prefix(MatchPrefixParams(key=_key([1, 2])))
     else:
-        result = core.match_prefix(MatchPrefixParams(key=_key([1, 2])))
+        actions = core.match_prefix(MatchPrefixParams(key=_key([1, 2]))).cache_actions
     split_actions = [
         action
-        for action in result.cache_actions
+        for action in actions
         if isinstance(action, UpdatePendingBackupOnNodeSplit)
     ]
     assert len(split_actions) == int(has_ack or has_buffer)

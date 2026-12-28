@@ -576,6 +576,12 @@ class UnifiedTreeCoreInterface(ABC):
         """Match a key; returns the device prefix length + boundary NodeIds."""
         ...
 
+    def touch_prefix(
+        self, params: MatchPrefixParams
+    ) -> list[CacheAction | ComponentAction]:
+        """Refresh recency and return any actions from splitting the matched path."""
+        return self.match_prefix(params).cache_actions
+
     @abstractmethod
     def match_full_device_prefix(self, key: RadixKey) -> tuple[int, NodeId, int]:
         """Return (matched tokens, deepest node, FULL tokens pinned by it)."""
