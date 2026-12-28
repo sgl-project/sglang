@@ -92,6 +92,10 @@ class TestQuarkMxfp4AsmNarrowLayer(CustomTestCase):
         scheme = quark_w4a4_mxfp4.QuarkW4A4MXFP4({}, {})
 
         with (
+            # On gfx942 the module-level _dequant_linear_to_bf16 is True, which
+            # would send this layer down the bf16-dequant path and skip the ASM
+            # triton selection this test exercises; force it off here.
+            mock.patch.object(quark_w4a4_mxfp4, "_dequant_linear_to_bf16", False),
             mock.patch.object(quark_w4a4_mxfp4, "_use_aiter_asm_fp4_gemm", True),
             mock.patch.object(
                 quark_w4a4_mxfp4, "is_gfx95_supported", return_value=True
