@@ -3468,6 +3468,8 @@ pub struct OpenAiResponsesRequest {
     pub routed_dp_rank: ::core::option::Option<i64>,
     #[prost(int64, optional, tag = "40")]
     pub disagg_prefill_dp_rank: ::core::option::Option<i64>,
+    #[prost(bool, optional, tag = "41")]
+    pub no_stop_trim: ::core::option::Option<bool>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OpenAiResponsesInputTokensDetails {

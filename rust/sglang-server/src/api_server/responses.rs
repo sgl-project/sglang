@@ -991,6 +991,9 @@ impl Responses<'_> {
         if let Some(repetition_penalty) = request.repetition_penalty {
             chat_body["repetition_penalty"] = json!(repetition_penalty);
         }
+        if let Some(no_stop_trim) = request.no_stop_trim {
+            chat_body["no_stop_trim"] = json!(no_stop_trim);
+        }
         match request
             .text
             .as_deref()
@@ -1174,6 +1177,9 @@ impl Responses<'_> {
         }
         if let Some(repetition_penalty) = request.repetition_penalty {
             sampling.repetition_penalty = repetition_penalty;
+        }
+        if let Some(no_stop_trim) = request.no_stop_trim {
+            sampling.no_stop_trim = no_stop_trim;
         }
         if let Some(schema) = plan.json_schema.clone() {
             sampling.json_schema = Some(schema);

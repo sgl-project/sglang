@@ -3384,6 +3384,7 @@ class OpenAiResponsesRequest(msgspec.Struct, kw_only=True, frozen=True):
     bootstrap_room: Optional[Int64OrList] = None
     routed_dp_rank: Optional[int] = None
     disagg_prefill_dp_rank: Optional[int] = None
+    no_stop_trim: Optional[bool] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "OpenAiResponsesRequest":
@@ -10906,6 +10907,8 @@ def decode_OpenAiResponsesRequest(value: Any) -> OpenAiResponsesRequest:
             kw["routed_dp_rank"] = None if x is None else _expect_int(x, expected="i64")
         elif key == "disagg_prefill_dp_rank":
             kw["disagg_prefill_dp_rank"] = None if x is None else _expect_int(x, expected="i64")
+        elif key == "no_stop_trim":
+            kw["no_stop_trim"] = None if x is None else _expect_bool(x, expected="a boolean")
     return OpenAiResponsesRequest(**kw)
 
 
@@ -10986,6 +10989,8 @@ def encode_OpenAiResponsesRequest(v: OpenAiResponsesRequest) -> Dict[str, Any]:
         d["routed_dp_rank"] = v.routed_dp_rank
     if v.disagg_prefill_dp_rank is not None:
         d["disagg_prefill_dp_rank"] = v.disagg_prefill_dp_rank
+    if v.no_stop_trim is not None:
+        d["no_stop_trim"] = v.no_stop_trim
     return d
 
 

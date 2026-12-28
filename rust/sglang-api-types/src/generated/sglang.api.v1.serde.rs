@@ -20034,6 +20034,9 @@ impl ::serde::Serialize for OpenAiResponsesRequest {
         if let Some(v) = &self.disagg_prefill_dp_rank {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "disagg_prefill_dp_rank", v)?;
         }
+        if let Some(v) = &self.no_stop_trim {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "no_stop_trim", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -20089,6 +20092,7 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiResponsesRequest {
                 let mut f_bootstrap_room = None;
                 let mut f_routed_dp_rank = None;
                 let mut f_disagg_prefill_dp_rank = None;
+                let mut f_no_stop_trim = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "background" => {
@@ -20388,6 +20392,12 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiResponsesRequest {
                             }
                             f_disagg_prefill_dp_rank = Some(map.next_value::<Option<i64>>()?);
                         }
+                        "no_stop_trim" => {
+                            if f_no_stop_trim.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("no_stop_trim"));
+                            }
+                            f_no_stop_trim = Some(map.next_value::<Option<bool>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -20433,6 +20443,7 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiResponsesRequest {
                     bootstrap_room: f_bootstrap_room.flatten(),
                     routed_dp_rank: f_routed_dp_rank.flatten(),
                     disagg_prefill_dp_rank: f_disagg_prefill_dp_rank.flatten(),
+                    no_stop_trim: f_no_stop_trim.flatten(),
                 })
             }
         }

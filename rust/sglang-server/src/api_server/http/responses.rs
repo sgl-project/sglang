@@ -269,6 +269,55 @@ mod tests {
         );
     }
 
+    /// `no_stop_trim` reaches the engine from the HTTP and the gRPC route;
+    /// without it the matched stop is trimmed.
+    #[tokio::test]
+    async fn no_stop_trim_reaches_the_engine() {
+        use crate::api_server::http::openai::test_utils::{
+            answering_app_state_with_request, chatml_formatter, chunk,
+        };
+        use crate::message::config::ServerArgs;
+        use crate::message::request::RequestKind;
+
+        let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = submitted.clone();
+        let args = Arc::new(ServerArgs {
+            served_model_name: "model".into(),
+            ..Default::default()
+        });
+        let state =
+            answering_app_state_with_request(args, chatml_formatter(), None, move |request| {
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generation");
+                };
+                seen.lock()
+                    .unwrap()
+                    .push(generate.sampling_params.no_stop_trim);
+                chunk(request.rid.as_str(), "ok", true)
+            });
+        let app = app(state.clone());
+        for body in [
+            r#"{"input": "hi", "stop": ["X"], "no_stop_trim": true}"#,
+            r#"{"input": "hi", "stop": ["X"]}"#,
+        ] {
+            let (status, answer) = post_json(&app, "/v1/responses", body).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&answer)
+            );
+            let request: api::OpenAiResponsesRequest = serde_json::from_str(body).unwrap();
+            let adapter = Responses {
+                core: &state.core,
+                chat_formatter: state.chat_formatter.as_ref(),
+                server_args: &state.server_args,
+            };
+            adapter.create(&request).await.unwrap();
+        }
+        assert_eq!(*submitted.lock().unwrap(), [true, true, false, false]);
+    }
+
     /// The refusals Python gives without the response store, a harmony
     /// model or a tool server, and its validation 400s, with its envelope.
     #[tokio::test]
