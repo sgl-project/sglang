@@ -126,6 +126,7 @@ def _launch(
         # The stub server's fatal failure is a truthy Mock: the watcher would
         # SIGQUIT pytest's parent.
         patch.object(rust_server.RustServer, "_watch_fatal_failure"),
+        patch.object(rust_server.RustServer, "_write_request_dumps"),
         # Would SIGQUIT pytest's parent.
         patch.object(rust_server.RustServer, "_fail_fatally") as fail_startup,
         patch.object(

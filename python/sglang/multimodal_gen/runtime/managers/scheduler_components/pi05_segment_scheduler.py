@@ -16,7 +16,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 if TYPE_CHECKING:
-    from sglang.multimodal_gen.runtime.vla.pi05_segment import Pi05FlowState
+    from sglang.multimodal_gen.runtime.vla.pi05.segment import Pi05FlowState
 
 logger = init_logger(__name__)
 
