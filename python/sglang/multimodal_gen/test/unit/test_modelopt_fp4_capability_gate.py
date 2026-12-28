@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
 )
@@ -11,7 +11,7 @@ from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
 
 CAPABILITY_PATH = (
     "sglang.multimodal_gen.runtime.layers.quantization."
-    "modelopt_quant.current_platform.get_device_capability"
+    "modelopt.config.current_platform.get_device_capability"
 )
 
 
