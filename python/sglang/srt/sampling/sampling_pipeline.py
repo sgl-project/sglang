@@ -32,7 +32,6 @@ them.
 from __future__ import annotations
 
 import dataclasses
-from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import msgspec
@@ -160,17 +159,30 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         self, logits_output: LogitsProcessorOutput, forward_batch: ForwardBatch
     ) -> None:
         """The requested tokens' logprobs, without sampling or the watermark."""
+        from sglang.srt.layers.sampler import SGLANG_RETURN_ORIGINAL_LOGPROB
+
         if not forward_batch.token_ids_logprobs:
             return
         sampling_info = forward_batch.sampling_info
         _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=None
         )
+
+        def prepare_logprobs(logits: torch.Tensor) -> torch.Tensor:
+            logits = _adjust_after_watermark(logits, sampling_info)
+            # Match the scores returned when a neighboring request needs sampling.
+            if sampling_info.facts.all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
+                return logits
+            if self.sampler.rl_on_policy_target is not None:
+                return logits.bfloat16().div(sampling_info.temperatures).bfloat16()
+            # Reuse the FP32 logits buffer instead of allocating another vocab table.
+            return logits.float().div_(sampling_info.temperatures)
+
         self.sampler.compute_logprobs_only(
             logits_output,
             forward_batch.top_logprobs_nums,
             forward_batch.token_ids_logprobs,
-            preprocess_fn=partial(_adjust_after_watermark, sampling_info=sampling_info),
+            preprocess_fn=prepare_logprobs,
         )
 
     def bind_verify(self, batch: ScheduleBatch, rows: VerifyRows) -> VerifyStep:
