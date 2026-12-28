@@ -125,6 +125,8 @@ Use a single node with one Ulysses rank per GPU. Set `--num-gpus` and `--ulysses
 
 To run MAGI-2 on a single **H200 or RTX PRO 6000 Blackwell**, offload both Qwen and the DiT layer by layer. Keep **0 of 40 DiT layers** resident and prefetch **one layer** at a time. Budget about **1 TiB of host RAM**. On Hopper, SGLang automatically packs BF16 expert weights losslessly.
 
+The planned INT4 checkpoint targets **less than 300 GB of host RAM** for single-GPU inference.
+
 Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Start with one denoising step to check memory, then set `--num-inference-steps 16` for a full generation.
 
 ```bash Single-GPU memory check (720p, 5 seconds)
@@ -373,7 +375,9 @@ Use the request from the picker, or run this example against one of the FP8 serv
 )
 ```
 
-Check for both video and audio streams. Set `target.duration_seconds` to `10` for the longer test. To change the input, edit the JSON in the same POST request.
+Check for both video and audio streams. Set `target.duration_seconds` to `10` or `30` for longer clips. Check [GPU memory and layer placement](#fit-longer-clips) before running 30 seconds.
+
+The picker's **First frame + references** example combines both inputs. For I2VA alone, remove `reference_groups` and the `ref_N` mentions in the prompt. For Ref2VA alone, remove `input_reference`.
 
 - **Text (T2VA):** Keep `guidance_scale` at `1` and omit `negative_prompt`. Default sampling is 16 Euler steps with synchronized 44.1 kHz stereo audio.
 - **First frame (I2VA):** Set `input_reference` (or `--image-path` in `sglang generate`) to a server-readable image. MAGI-2 center-crops it and holds the first video latent clean at every step.
