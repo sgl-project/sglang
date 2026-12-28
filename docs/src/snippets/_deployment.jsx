@@ -29,6 +29,7 @@
 //                      announces itself as unverified (tooltip + in-cell note).
 //                      Blocked options flash their disableReason under the row
 //                      when tapped, so the reason also reaches touch readers.
+//                      Set disableReason to false for a silent disabled radio.
 //   overlayDims        optional — rows that do NOT participate in cell lookup; the
 //                      picked option layers onto the matched cell, so an orthogonal
 //                      knob does not multiply the cell count. Same option shape plus
@@ -97,7 +98,7 @@
 //   dockerImages       optional — `docker run` image, keyed by
 //                      `hw|variant|quant` then `variant|quant` then
 //                      `hw|quant|strategy` then `hw|quant` then `hw`;
-//                      falls back to `lmsysorg/sglang:dev`
+//                      falls back to `lmsysorg/sglang-nightly:dev`
 //   dockerHostNetworkWhen optional — `(selection, {flags, env}) => boolean`
 //   dockerMounts       optional — additional `-v` mount specs, as an array or
 //                      `(selection) => array`
@@ -280,7 +281,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       width: "100%", maxWidth: "420px", height: "28px",
       padding: "4px 10px", boxSizing: "border-box",
       borderRadius: "6px", fontSize: "12.5px", lineHeight: "18px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       background: isDark ? "#181818" : "#fff",
       color: isDark ? "#ededed" : "#171717",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
@@ -308,7 +309,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px", cursor: "pointer",
       display: "inline-flex", flexDirection: "column",
-      alignItems: "flex-start", justifyContent: "center", gap: "2px",
+      alignItems: "flex-start", justifyContent: "flex-start", gap: "2px",
       fontWeight: "500", fontSize: "12px", lineHeight: "1.3",
       userSelect: "none", textAlign: "left",
     },
@@ -316,7 +317,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     disabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
     hwSubtitle: {
       fontSize: "10.5px", fontWeight: 400, lineHeight: "1.25",
-      fontVariantNumeric: "tabular-nums",
       whiteSpace: "normal", overflowWrap: "anywhere", flexShrink: 1, minWidth: 0,
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
@@ -337,7 +337,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     commandFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 12px",
-      padding: "6px 12px",
+      padding: "6px 10px",
       borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       background: isDark ? "#242424" : "#fafafa",
       fontSize: "12px",
@@ -374,27 +374,36 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           }
         : {}),
       fontSize: "12px", fontWeight: active ? 600 : 500,
-      fontVariantNumeric: "tabular-nums",
       lineHeight: "1",
       cursor: busy ? "not-allowed" : "pointer",
       opacity: busy ? 0.6 : 1,
     }),
     commandPre: {
       padding: "12px 16px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "12px", lineHeight: "1.5",
       color: isDark ? "#ededed" : "#262626",
       whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
     },
+    // Hanging indent: wrapped rows start at the flag column.
+    commandLine: { display: "block", paddingInlineStart: "2ch", textIndent: "-2ch" },
     // Amber callout under the command when speculative decoding (MTP, DSpark, ...)
     // is on but --max-running-requests isn't set (SGLang then caps it at 48).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
-      margin: "8px 12px", padding: "8px 12px", borderRadius: "8px",
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "8px",
       fontSize: "12px", lineHeight: "1.65",
       background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
       border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
+    },
+    mtpError: {
+      display: "flex", alignItems: "flex-start", gap: "8px",
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "8px",
+      fontSize: "12px", lineHeight: "1.65",
+      background: isDark ? "rgba(239, 68, 68, 0.14)" : "#fef2f2",
+      color: isDark ? "#fecaca" : "#991b1b",
+      border: `1px solid ${isDark ? "rgba(248, 113, 113, 0.3)" : "#fca5a5"}`,
     },
     mtpWarnIcon: {
       display: "inline-flex", flexShrink: 0, marginTop: "2px",
@@ -409,11 +418,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         verified:      isDark ? "#0f2e22" : "#d1fae5",
         "in-progress": isDark ? "#1e3a8a" : "#dbeafe",
         unverified:    isDark ? "#431c10" : "#fef3c7",
+        error:         isDark ? "#3b1114" : "#fee2e2",
       }[verifyStatusOf(status)],
       color: {
         verified:      isDark ? "#6ee7b7" : "#065f46",
         "in-progress": isDark ? "#bfdbfe" : "#1e40af",
         unverified:    isDark ? "#fde68a" : "#92400e",
+        error:         isDark ? "#fca5a5" : "#991b1b",
       }[verifyStatusOf(status)],
       // The in-progress label is long; keep the pill on one line and let the
       // header row wrap around it instead of breaking the text mid-badge.
@@ -421,7 +432,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }),
     badgeDot: (status) => ({
       width: "8px", height: "8px", borderRadius: "50%",
-      background: { verified: "#10b981", "in-progress": "#3b82f6", unverified: "#f59e0b" }[
+      background: { verified: "#10b981", "in-progress": "#3b82f6", unverified: "#f59e0b", error: "#ef4444" }[
         verifyStatusOf(status)
       ],
     }),
@@ -438,7 +449,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     copyLabelItem: {
       gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px",
     },
-    iconRow: { display: "inline-flex", flexWrap: "wrap", gap: "6px" },
+    iconRow: {
+      display: "inline-grid",
+      gridAutoFlow: "column",
+      gridAutoColumns: "1fr",
+      gap: "6px",
+    },
     runModeWrap: {
       display: "inline-flex", alignItems: "center",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
@@ -474,9 +490,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         ? {
             background: isDark ? "#333333" : "#ffffff",
             color: isDark ? "#f5f5f5" : "#171717",
-            boxShadow: isDark
-              ? "inset 0 0 0 1px rgba(255,255,255,0.22)"
-              : "inset 0 0 0 1px rgba(0,0,0,0.16), 0 1px 2px rgba(0,0,0,0.06)",
+            boxShadow: isDark ? "none" : "0 1px 2px rgba(0,0,0,0.06)",
           }
         : {}),
     }),
@@ -494,12 +508,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       maxWidth: "720px", width: "92%", maxHeight: "min(85dvh, calc(100% - 24px))", overflowY: "auto",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
+      outline: "none",
     },
     modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "14px" },
     modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
     modalSubtitle: {
       fontSize: "11px", marginTop: "3px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
       wordBreak: "break-all",
     },
@@ -518,7 +533,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
     },
     formKeyBadge: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "10.5px", fontWeight: 400,
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
@@ -528,7 +543,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
       color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
     },
     sectionHeading: {
       fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
@@ -542,7 +557,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
     },
     modalFooterCode: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "11px", fontWeight: 500,
       color: isDark ? "#d4d4d4" : "#262626",
     },
@@ -596,11 +611,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       height: "24px", padding: "1px 9px 0", boxSizing: "border-box",
       fontSize: "12px", lineHeight: 1, cursor: "pointer",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px",
-      background: isDark ? "#181818" : "#fff",
-      color: isDark ? "#ededed" : "#262626",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
     benchChipActive: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
     benchBlock: {
@@ -628,7 +640,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     benchKey: { color: isDark ? "#a1a1a1" : "#6b6b6b" },
     benchVal: {
       color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
       fontWeight: 500,
     },
     benchNotes: {
@@ -636,10 +647,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     benchLegend: {
-      fontSize: "10px", fontStyle: "italic",
+      fontSize: "11px", fontStyle: "italic",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
       marginTop: "6px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
     benchEmpty: {
       fontSize: "12px", fontStyle: "italic",
@@ -713,7 +723,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     benchTableValue: {
       textAlign: "right", fontSize: "12px",
       color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
       fontWeight: 500,
       whiteSpace: "nowrap",
     },
@@ -731,6 +740,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     verified: "Verified",
     "in-progress": "Verifying",
     unverified: "Not Verified",
+    error: "Invalid",
   };
   // Booleans keep their historical meaning; an unrecognized status id falls
   // back to "unverified" rather than to truthiness (a typo must never read as
@@ -1203,7 +1213,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const image = (cell.pd && cell.dockerImage) || di[`${sel.hw}|${sel.variant}|${sel.quant}`]
         || di[`${sel.variant}|${sel.quant}`]
         || di[`${sel.hw}|${sel.quant}|${sel.strategy}`]
-        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang:dev";
+        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang-nightly:dev";
       const dockerRunCommand = typeof config.dockerRunCommand === "function"
         ? config.dockerRunCommand(sel)
         : (config.dockerRunCommand || "sglang serve");
@@ -1350,10 +1360,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     cmd = interpolate(cmd, envValues, modelName);
     if (multinode) {
-      const header =
-        `# Multi-node (${nnodes} nodes). Run the same command on every node with:\n` +
-        `#   <node-rank> = 0 on the head node, 1..${nnodes - 1} on the others\n` +
-        `#   <node0-ip>  = IP of the head node (reachable from all others)`;
+      const rankRange = nnodes === 2 ? "1 on the worker node" : `1..${nnodes - 1} on the worker nodes`;
+      const header = commandBuilder
+        ? `# Multi-node (${nnodes} nodes). Run on every node, setting --node-rank to 0 on the head node and ${rankRange}.`
+        : `# Multi-node (${nnodes} nodes). Run the same command on every node with:\n` +
+          `#   <node-rank> = 0 on the head node, 1..${nnodes - 1} on the others\n` +
+          `#   <node0-ip>  = IP of the head node (reachable from all others)`;
       cmd = `${header}\n${cmd}`;
     }
     return cmd;
@@ -1676,8 +1688,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       }
       return groups;
     }
+    const VENDOR_ORDER = [
+      "blackwell", "hopper", "rubin", "ada", "ampere", "nvidia",
+      "consumer", "amd", "intel", "npu", "tpu", "ppu", "apple", "cpu",
+    ];
+    const orderedVendors = Object.keys(catalog).sort((a, b) => {
+      const ia = VENDOR_ORDER.indexOf(a);
+      const ib = VENDOR_ORDER.indexOf(b);
+      return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib) || a.localeCompare(b);
+    });
     const groups = [];
-    for (const [vendor, list] of Object.entries(catalog)) {
+    for (const vendor of orderedVendors) {
+      const list = catalog[vendor];
       const items = list.filter((hw) => supported.has(hw.id))
         .map((hw) => ({ id: hw.id, label: hw.label, subtitle: hw.vram, description: hw.description, disabled: hw.disabled, disableReason: hw.disableReason }));
       if (items.length) groups.push({ label: vendor.toUpperCase(), items });
@@ -1785,18 +1807,56 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
   const STORAGE_KEY = "sglang-deploy-env";
   const [env, setEnv] = useState(() => placeholderDefaults(config.placeholders));
+  // Host, port and token apply to every page. Paths and other fields belong to one page.
+  const SHARED_ENV_KEYS = ["HOST_IP", "PORT", "HF_TOKEN", "CURL_HOST", "CURL_PORT"];
+  const pageEnvKey = () => `${STORAGE_KEY}:${window.location.pathname}`;
+  const loadEnvStore = (key) => {
+    try { return JSON.parse(window.localStorage.getItem(key)) || {}; } catch { return {}; }
+  };
+  const readEnv = () => {
+    const defaults = placeholderDefaults(config.placeholders);
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    const out = { ...defaults };
+    for (const key of Object.keys(defaults)) {
+      const value = (SHARED_ENV_KEYS.includes(key) ? shared : own)[key];
+      if (typeof value === "string" && value.trim()) out[key] = value;
+    }
+    if (!shared.CURL_PORT && defaults.CURL_PORT === defaults.PORT) out.CURL_PORT = out.PORT;
+    return out;
+  };
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        setEnv({ ...placeholderDefaults(config.placeholders), ...parsed });
-      }
-    } catch {}
+    const sync = () => setEnv(readEnv());
+    sync();
+    window.addEventListener("sglang-env-change", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("sglang-env-change", sync);
+      window.removeEventListener("storage", sync);
+    };
   }, []);
   const saveEnv = (next) => {
-    setEnv(next);
-    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    for (const key of Object.keys(placeholderDefaults(config.placeholders))) {
+      const value = String(next[key] ?? "").trim();
+      if (value === env[key]) continue;
+      const store = SHARED_ENV_KEYS.includes(key) ? shared : own;
+      if (value) store[key] = value;
+      else delete store[key];
+    }
+    for (const key of Object.keys(shared)) if (!SHARED_ENV_KEYS.includes(key)) delete shared[key];
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(shared));
+      window.localStorage.setItem(pageEnvKey(), JSON.stringify(own));
+    } catch {}
+    window.dispatchEvent(new Event("sglang-env-change"));
+  };
+  const onBackdropPointerDown = (e) => {
+    e.currentTarget.dataset.press = e.target === e.currentTarget ? "1" : "";
+  };
+  const onBackdropClick = (e) => {
+    if (e.currentTarget.dataset.press) closeModal();
   };
 
   const [sel, setSel] = useState(() => initialSelectionFromCells());
@@ -1901,7 +1961,35 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const [modal, setModal] = useState(null); // 'curl' | 'env' | 'bench' | null
   const modalBoxRef = useRef(null);
   const modalTriggerRef = useRef(null);
+  const [modalSwap, setModalSwap] = useState(false);
+  // Plays the CSS exit on `el`, then commits the state change that unmounts it.
+  const closeWithExit = (el, commit) => {
+    if (!el || !el.isConnected || scrollBehavior() === "instant") {
+      commit();
+      return;
+    }
+    if (el.dataset.closing) return;
+    const token = String(performance.now());
+    el.dataset.closing = token;
+    Promise.allSettled(el.getAnimations().map((a) => a.finished)).then(() => {
+      if (el.dataset.closing === token) commit();
+    });
+  };
+  const cancelExit = (el) => {
+    if (!el || !el.dataset.closing) return false;
+    delete el.dataset.closing;
+    return true;
+  };
+  const closeModal = () => {
+    closeWithExit(modalBoxRef.current, () => setModal((cur) => (cur === modal ? null : cur)));
+  };
+  // The backdrop opens in the browser's top layer, above the header and outside page stacking.
+  const [showInTopLayer] = useState(() => (el) => {
+    if (el && typeof el.showPopover === "function" && !el.matches(":popover-open")) el.showPopover();
+  });
   const openModal = (next, triggerEl) => {
+    if (modal === next && cancelExit(modalBoxRef.current)) return;
+    setModalSwap(modal !== null);
     if (modal === null) {
       modalTriggerRef.current = triggerEl
         || (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
@@ -1910,6 +1998,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     setModal(next);
   };
+  const isCoarsePointer = () =>
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
   useEffect(() => {
     if (modal === null) {
       const trigger = modalTriggerRef.current;
@@ -1920,14 +2010,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       return;
     }
     if (modalBoxRef.current && !modalBoxRef.current.contains(document.activeElement)) {
-      const initialTarget = modalBoxRef.current.querySelector(
-        "input.sg-command-input, .sg-modal-close-btn, button:not(:disabled)"
-      );
-      if (initialTarget) initialTarget.focus();
+      const initialTarget = isCoarsePointer() || modal !== "env"
+        ? modalBoxRef.current
+        : (modalBoxRef.current.querySelector(
+            "input.sg-command-input, .sg-modal-close-btn, button:not(:disabled)"
+          ) || modalBoxRef.current);
+      if (initialTarget) initialTarget.focus({ preventScroll: true });
     }
     const onKey = (e) => {
       if (e.key === "Escape") {
-        setModal(null);
+        closeModal();
         return;
       }
       if (e.key === "Tab" && modalBoxRef.current) {
@@ -1946,12 +2038,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         }
       }
     };
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    // Lock the root scroller. Locking body turns it into a scroll container and detaches the sticky header.
+    const page = document.documentElement;
+    const prev = page.style.overflow;
+    page.style.overflow = "hidden";
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prev;
+      page.style.overflow = prev;
     };
   }, [modal]);
 
@@ -1968,7 +2062,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     : config.runModes;
   const runModes = configuredRunModes || (isDynamic ? ["python"] : ["python", "docker"]);
   const [runMode, setRunMode] = useState(runModes[0]); // "python" | "docker"
-  const [builderScope, setBuilderScope] = useState("base");
+  const [builderServerOpen, setBuilderServerOpen] = useState(false);
   const [builderAdvanced, setBuilderAdvanced] = useState(false);
   const [openTopologySelect, setOpenTopologySelect] = useState(null);
   const [topologyActiveIdx, setTopologyActiveIdx] = useState(0);
@@ -1977,6 +2071,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const [topologyMenuMaxH, setTopologyMenuMaxH] = useState(220);
   const topologyFieldRefs = useRef({});
   const topologyTriggerRefs = useRef({});
+  const rollIntentRef = useRef(null);
   const overflowObserversRef = useRef(new Map());
   const syncOverflowAttr = (el) => {
     if (!el || !el.parentElement) return;
@@ -1992,6 +2087,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     el.parentElement.dataset.hasHbar = hasHbar ? "true" : "false";
     el.parentElement.dataset.hasVbar = hasVbar ? "true" : "false";
     el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
+    el.parentElement.dataset.overflowXStart = el.scrollLeft > 2 ? "true" : "false";
     el.parentElement.style.setProperty("--sg-hbar-h", `${hbarH}px`);
     el.parentElement.style.setProperty("--sg-vbar-w", `${vbarW}px`);
   };
@@ -2017,16 +2113,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const copyTimerRef = useRef(null);
   const curlCopyTimerRef = useRef(null);
   const benchCopyTimerRef = useRef(null);
-  const [serveExpanded, setServeExpanded] = useState(false);
-  const [requestExpanded, setRequestExpanded] = useState(false);
   const [builderHeadAddress, setBuilderHeadAddress] = useState("<head-node-ip>");
   const [builderNodeRank, setBuilderNodeRank] = useState(0);
   useEffect(() => {
-    if (!builderAdvanced || builderScope !== "base") setOpenTopologySelect(null);
-  }, [builderAdvanced, builderScope]);
+    if (!builderAdvanced) setOpenTopologySelect(null);
+  }, [builderAdvanced]);
   useEffect(() => {
     if (!openTopologySelect) return;
-    const menuId = `sgd-builder-topo-${openTopologySelect}`;
+    const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${openTopologySelect}`;
     const optEl = document.getElementById(`${menuId}-opt-${topologyActiveIdx}`);
     if (optEl && typeof optEl.scrollIntoView === "function") {
       optEl.scrollIntoView({ block: "nearest" });
@@ -2039,6 +2133,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       if (benchCopyTimerRef.current) clearTimeout(benchCopyTimerRef.current);
     };
   }, []);
+  const closeTopologySelect = () => {
+    const key = openTopologySelect;
+    const menu = document.getElementById(`${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`);
+    closeWithExit(menu, () => setOpenTopologySelect((cur) => (cur === key ? null : cur)));
+  };
   const syncTopologyMenuLayout = (key, optionCount) => {
     const trig = topologyTriggerRefs.current[key];
     if (!trig || typeof window === "undefined") return;
@@ -2046,7 +2145,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
     const nav = typeof document !== "undefined" ? document.getElementById("navbar") : null;
     const topSafe = Math.max(12, Math.ceil(nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0) + 8);
-    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    // Menus stop above the floating assistant bar while it is on screen.
+    const bar = document.querySelector('[data-assistant-bar]:not([data-sg-bar-hidden="true"]) .chat-assistant-floating-input > div > div');
+    const barRect = bar ? bar.getBoundingClientRect() : null;
+    const bottomSafe = barRect && barRect.height ? Math.min(window.innerHeight, barRect.top) : window.innerHeight;
+    const spaceBelow = Math.max(0, bottomSafe - r.bottom - 12);
     const spaceAbove = Math.max(0, r.top - topSafe);
     const estH = Math.min(220, Math.max(1, optionCount) * 32 + 10);
     const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
@@ -2057,17 +2160,23 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (!openTopologySelect) return;
     const onPointerDown = (e) => {
       const wrap = topologyFieldRefs.current[openTopologySelect];
-      if (wrap && !wrap.contains(e.target)) setOpenTopologySelect(null);
+      if (wrap && !wrap.contains(e.target)) closeTopologySelect();
     };
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
         const trigger = topologyTriggerRefs.current[openTopologySelect];
-        setOpenTopologySelect(null);
+        closeTopologySelect();
         if (trigger && typeof trigger.focus === "function") trigger.focus();
       }
     };
+    const openWidth = window.innerWidth;
     const onResize = () => {
+      // A rotation or fold moves the trigger, so the menu closes with it.
+      if (window.innerWidth !== openWidth) {
+        setOpenTopologySelect(null);
+        return;
+      }
       const menu = document.getElementById(`${DEPLOYMENT_COMPONENT_ID}-topo-menu-${openTopologySelect}`);
       const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 4;
       syncTopologyMenuLayout(openTopologySelect, count);
@@ -2082,14 +2191,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
   }, [openTopologySelect]);
   // Tapping a disabled option surfaces its reason under the row — hover-only
-  // tooltips never reach touch readers. {dim, reason}; each note clears only
-  // itself, so a newer note is never cut short by an older timer.
+  // tooltips never reach touch readers. Kept until the next valid selection so
+  // the layout never jumps back unexpectedly mid-read.
   const [blockedNote, setBlockedNote] = useState(null);
   const flashBlockedNote = (dim, reason) => {
-    const note = { dim, reason };
-    setBlockedNote(note);
-    setTimeout(() => setBlockedNote((cur) => (cur === note ? null : cur)), 4000);
+    setBlockedNote({ dim, reason });
   };
+  useEffect(() => {
+    setBlockedNote(null);
+  }, [sel]);
   useEffect(() => {
     if (builderNodeRank >= Number(sel.nodes || 1)) setBuilderNodeRank(0);
   }, [sel.nodes, builderNodeRank]);
@@ -2229,9 +2339,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       // Clicking the active thumb again withdraws the vote.
       const next = currentRating && currentRating.mine === vote ? "none" : vote;
       const startRev = refs.rev.current[votedId] || 0;
+      const expected = currentRating && {
+        ...currentRating,
+        mine: next === "none" ? null : next,
+        up: currentRating.up + (next === "up" ? 1 : 0) - (currentRating.mine === "up" ? 1 : 0),
+        down: currentRating.down + (next === "down" ? 1 : 0) - (currentRating.mine === "down" ? 1 : 0),
+      };
       refs.postInFlight.current[votedId] = true;
       setRatings((prev) => ({
         ...prev,
+        ...(expected ? { cache: { ...prev.cache, [votedId]: expected } } : {}),
         busyById: { ...prev.busyById, [votedId]: true },
         errorById: { ...prev.errorById, [votedId]: null },
       }));
@@ -2253,6 +2370,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         } else {
           setRatings((prev) => ({
             ...prev,
+            ...(currentRating ? { cache: { ...prev.cache, [votedId]: currentRating } } : {}),
             errorById: { ...prev.errorById, [votedId]: "Could not save vote." },
           }));
         }
@@ -2609,7 +2727,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // Anchor links render as scrollIntoView buttons so the selection hash is preserved.
   const renderWarn = (text) => {
     const out = [];
-    const re = /\[([^\]]+)\]\((#[^)]+|https:\/\/[^)]+)\)|`([^`]+)`/g;
+    const re = /\[([^\]]+)\]\((#[^)]+|https:\/\/[^)]+)\)|\x60([^\x60]+)\x60/g;
     const linkStyle = {
       color: isDark ? "#FDBA74" : "#C2410C",
       fontWeight: 600,
@@ -2890,9 +3008,73 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (value !== Number(currentValue)) commit(value);
   };
 
-  const renderBuilderNumberInput = ({ identity, value, min, max, label, disabled, onCommit }) => (
+  // Draws a rolling copy of a number over its input. Only a pointer press on
+  // plus or minus arms it; typing, keyboard activation, and resets stay instant.
+  const armRoll = (event, identity, trend) => {
+    rollIntentRef.current = event.detail > 0 ? { identity, trend } : null;
+  };
+  const paintRoll = (el, identity, value) => {
+    if (!el) return;
+    const next = String(value);
+    const prev = el.dataset.value;
+    const intent = rollIntentRef.current;
+    const trend = intent && intent.identity === identity ? intent.trend : 0;
+    if (trend) rollIntentRef.current = null;
+    if (prev === next) return;
+    el.dataset.value = next;
+    const host = el.parentElement;
+    const stop = () => {
+      el.replaceChildren();
+      if (host) delete host.dataset.rolling;
+    };
+    if (prev === undefined || !trend || scrollBehavior() === "instant") {
+      stop();
+      return;
+    }
+    const cell = (strip, slot, digit) => {
+      const node = [...strip.children].find((c) => c.dataset.slot === String(slot))
+        || strip.appendChild(document.createElement("span"));
+      node.dataset.slot = String(slot);
+      node.style.top = `${slot * 100}%`;
+      node.textContent = digit;
+    };
+    const place = (digit) => {
+      const strip = document.createElement("span");
+      strip.dataset.slot = "0";
+      cell(strip, 0, digit);
+      const wrap = document.createElement("span");
+      wrap.append(strip);
+      return wrap;
+    };
+    if (!el.childElementCount) el.append(...[...prev].map(place));
+    while (el.childElementCount < next.length) el.prepend(place(""));
+    if (host) host.dataset.rolling = "true";
+    // Reading layout gives a new strip a starting frame before transitioning.
+    el.getBoundingClientRect();
+    const digits = next.padStart(el.childElementCount, " ");
+    [...el.children].forEach((wrap, index) => {
+      const strip = wrap.firstElementChild;
+      const slot = Number(strip.dataset.slot);
+      const digit = digits[index].trim();
+      const shown = [...strip.children].find((c) => c.dataset.slot === String(slot));
+      if (shown && shown.textContent === digit) return;
+      cell(strip, slot + trend, digit);
+      strip.dataset.slot = String(slot + trend);
+    });
+    requestAnimationFrame(() => {
+      for (const { firstElementChild: strip } of el.children) {
+        strip.style.transform = `translateY(${Number(strip.dataset.slot) * -100}%)`;
+      }
+      Promise.allSettled(el.getAnimations({ subtree: true }).map((a) => a.finished)).then(() => {
+        if (!el.getAnimations({ subtree: true }).length) stop();
+      });
+    });
+  };
+
+  const renderBuilderNumberInput = ({ identity, value, min, max, label, disabled, className, onCommit }) => (
     <input
       key={identity}
+      className={className}
       ref={(el) => {
         if (!el) return;
         const canonical = `${value}|${min}|${max}|${disabled ? 1 : 0}`;
@@ -2912,6 +3094,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       defaultValue={value}
       aria-label={label}
       onFocus={(event) => event.currentTarget.select()}
+      onMouseUp={(event) => event.preventDefault()}
       onBlur={(event) => commitBuilderNumber(
         event,
         value,
@@ -2930,20 +3113,45 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     />
   );
 
+  const validResourceValues = (key, selection) => {
+    if (!commandBuilder) return [];
+    const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 1 };
+    if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(selection)) {
+      return [Number(bounds.disabledValue ?? selection[key] ?? bounds.min ?? 1)];
+    }
+    const declared = typeof bounds.allowedValues === "function"
+      ? bounds.allowedValues(selection)
+      : (bounds.allowedValues || []);
+    const candidates = declared.length
+      ? declared
+      : Array.from(
+          { length: Math.max(0, Number(bounds.max) - Number(bounds.min) + 1) },
+          (_, i) => Number(bounds.min) + i,
+        );
+    const valid = candidates.filter((v) => {
+      const next = normalizeBuilderSelection({ ...selection, [key]: v, topology_mode: "auto" });
+      return !(commandBuilder.resolveDeployment(next)?.builder?.errors || []).length;
+    });
+    return valid.length ? valid : candidates;
+  };
+
   const updateBuilderResource = (key, delta) => {
     if (!commandBuilder) return;
     const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
     setSel((prev) => {
       if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(prev)) return prev;
-      const values = typeof bounds.allowedValues === "function"
-        ? bounds.allowedValues(prev)
-        : (bounds.allowedValues || []);
+      const values = validResourceValues(key, prev);
       const current = Number(prev[key]);
-      const value = values.length
-        ? values[Math.max(0, Math.min(values.length - 1,
-            values.findIndex((candidate) => candidate === current) + delta))]
-        : Math.min(bounds.max, Math.max(bounds.min, current + delta));
-      return normalizeBuilderSelection({ ...prev, [key]: value, topology_mode: "auto" });
+      let idx = values.indexOf(current);
+      if (idx < 0) {
+        idx = delta > 0
+          ? values.findIndex((v) => v > current)
+          : values.findLastIndex((v) => v < current);
+        const value = idx >= 0 ? values[idx] : (delta > 0 ? values[values.length - 1] : values[0]);
+        return normalizeBuilderSelection({ ...prev, [key]: value, topology_mode: "auto" });
+      }
+      const nextIdx = Math.max(0, Math.min(values.length - 1, idx + delta));
+      return normalizeBuilderSelection({ ...prev, [key]: values[nextIdx], topology_mode: "auto" });
     });
   };
 
@@ -2954,18 +3162,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
     setSel((prev) => {
       if (typeof bounds.disabledWhen === "function" && bounds.disabledWhen(prev)) return prev;
-      const values = typeof bounds.allowedValues === "function"
-        ? bounds.allowedValues(prev)
-        : (bounds.allowedValues || []);
+      const values = validResourceValues(key, prev);
       const bounded = Math.min(bounds.max, Math.max(bounds.min, value));
       return normalizeBuilderSelection({
-      ...prev,
-      [key]: values.length
-        ? values.reduce((closest, candidate) =>
-            Math.abs(candidate - bounded) < Math.abs(closest - bounded) ? candidate : closest,
-          values[0])
-        : bounded,
-      topology_mode: "auto",
+        ...prev,
+        [key]: values.length
+          ? values.reduce((closest, candidate) =>
+              Math.abs(candidate - bounded) < Math.abs(closest - bounded) ? candidate : closest,
+            values[0])
+          : bounded,
+        topology_mode: "auto",
       });
     });
   };
@@ -3109,7 +3315,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const checked = selectedId === item.id;
     const disabled = !isEnabled(dim, item.id);
     const rawReason = item.disableReason ?? item.disabledReason;
-    const disableReason = disabled
+    const disableReason = disabled && rawReason !== false
       ? (typeof rawReason === "function"
           ? rawReason(sel)
           : rawReason) || "Not supported for the current selection"
@@ -3132,7 +3338,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         onClick={(e) => {
           if (disabled) {
             e.preventDefault();
-            if (!checked) flashBlockedNote(dim, disableReason);
+            if (!checked && disableReason) flashBlockedNote(dim, disableReason);
             return;
           }
           handleSelect(dim, item.id);
@@ -3240,7 +3446,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       ];
 
   if (commandBuilder) {
-    const scopeLabel = { base: "Setup", serve: "Server", request: "Request" };
     const scopedDims = (scope) => overlayDimSpecs.filter((dim) => {
       if ((dim.scope || "base") !== scope) return false;
       if (dim.kind === "number") {
@@ -3259,8 +3464,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const verification = builderMeta.verification || {};
     const scopeIsVerified = (scope) => scopedDims(scope).every((dim) => {
       const option = (dim.options || []).find((entry) => entry.id === sel[dim.id]);
-      // A pick whose `soft` predicate is active is by definition outside the
-      // verified matrix — the scope badge must not keep reading Verified.
+      // A pick whose soft predicate is active is outside the verified matrix,
+      // so the scope badge must not keep reading Verified.
       if (option && optionSoft(option, sel)) return false;
       const predicate = option?.verifiedWhen ?? dim.verifiedWhen;
       return typeof predicate === "function" ? !!predicate(sel) : predicate !== false;
@@ -3271,15 +3476,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const requestStatus = invalid
       ? "error"
       : (scopeIsVerified("request") ? (verification.request || verifyStatus) : "unverified");
-    const statusText = (status) => ({
-      verified: "Verified",
-      unverified: "Unverified",
-      "in-progress": "Verification in progress",
-      error: "Invalid configuration",
-    }[status] || "Unverified");
     const selectedOption = (dim) => (dim.options || []).find((option) => option.id === sel[dim.id]);
     const hardwareLabel = hwGroups.flatMap((group) => group.items)
       .find((hardware) => hardware.id === sel.hw)?.label || sel.hw.toUpperCase();
+    const selectedHwDesc = hwGroups.flatMap((g) => g.items).find((item) => item.id === sel.hw)?.description || "";
     const recommendedRecipe = recommendedBuilderRecipe(sel.hw, sel);
     const recommendedIsVerified = !!recommendedRecipe && !recommendedRecipe.unverified
       && (typeof recommendedRecipe.verifiedWhen !== "function" || recommendedRecipe.verifiedWhen(sel));
@@ -3295,6 +3495,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           || String(sel[dim.id]) === String(expected)
           || (sel[dim.id] === "auto" && (dim.id === "placement" || dim.default === "auto"));
       });
+    const recGpus = recommendedRecipe
+      ? Number(recommendedRecipe.nodes) * Number(recommendedRecipe.gpus_per_node)
+      : 0;
 
     const restoreRecommendedRecipe = () => {
       if (!recommendedRecipe) return;
@@ -3316,374 +3519,166 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
     const cleanBuilderText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
 
-    const renderBuilderChoice = (item, dim) => {
-      const checked = sel[dim.id] === item.id;
-      const disabled = !isEnabled(dim.id, item.id);
-      const soft = !disabled && optionSoft(item, sel);
-      const reason = disabled
-        ? item.disableReason || "Not available for this configuration"
-        : soft
-          ? item.softReason || "Runs, but this combination is not a verified recipe yet."
-          : "";
-      // aria-disabled instead of the disabled attribute: the control stays
-      // focusable and hoverable, so the reason is reachable by tooltip, by
-      // keyboard, and by the tap-feedback note below the row.
-      return (
-        <button
-          key={item.id}
-          type="button"
-          className="sgd-builder-choice"
-          data-selected={checked ? "true" : "false"}
-          data-blocked={disabled ? "true" : undefined}
-          data-soft={soft ? "true" : undefined}
-          aria-disabled={disabled}
-          aria-pressed={checked}
-          title={reason}
-          onClick={() => {
-            if (disabled) { flashBlockedNote(dim.id, reason); return; }
-            handleSelect(dim.id, item.id);
-          }}
-        >
-          <span className="sgd-builder-choice-dot" aria-hidden="true" />
-          <span>{cleanBuilderText(item.label)}</span>
-          {item.subtitle && <small>{renderAutoParenthetical(cleanBuilderText(item.subtitle))}</small>}
-        </button>
-      );
-    };
+    const validNodes = validResourceValues("nodes", sel);
+    const validGpus = validResourceValues("gpus_per_node", sel);
+    const showNodesStepper = validNodes.length > 1;
+    const showGpusStepper = validGpus.length > 1;
+    const hasResourceControls = showNodesStepper || showGpusStepper;
+    const activeFactors = [
+      Number(topology.tp_size) > 1 && `TP ${topology.tp_size}`,
+      Number(topology.ulysses_degree) > 1 && `Ulysses ${topology.ulysses_degree}`,
+      Number(topology.ring_degree) > 1 && `Ring ${topology.ring_degree}`,
+    ].filter(Boolean);
+    const activeTopoText = activeFactors.join(", ");
+    const fixedResourceLabel = [
+      `${totalGpus} GPU${totalGpus === 1 ? "" : "s"}`,
+      ...activeFactors,
+    ].join(", ");
+    const showTopologyToggle = hasResourceControls || totalGpus > 1;
+    const topoPanelId = `${DEPLOYMENT_COMPONENT_ID}-topo-panel`;
+    const serverPanelId = `${DEPLOYMENT_COMPONENT_ID}-server-options`;
 
-    const renderBuilderDimension = (dim) => {
-      const currentOption = selectedOption(dim);
-      const dimDesc = cleanBuilderText(dim.description);
-      const optionDesc = cleanBuilderText(currentOption?.description);
-      const showOptionDesc = Boolean(optionDesc && optionDesc !== dimDesc);
-      const isCurrentSoft = Boolean(currentOption && optionSoft(currentOption, sel));
-      const softNoteText = isCurrentSoft
-        ? (cleanBuilderText(
-            typeof currentOption.softReason === "function"
-              ? currentOption.softReason(sel)
-              : currentOption.softReason
-          ) || "Not verified yet for this hardware configuration.")
-        : "";
-      return (
-        <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
-          <div className="sgd-builder-section-heading">
-            <span>{dim.title}</span>
-          </div>
-          <div className="sgd-builder-row-body">
-            <div
-              className="sgd-builder-choice-grid"
-              data-has-subtitles={visibleOptions(dim, sel).some((option) => Boolean(option.subtitle)) ? "true" : "false"}
-            >
-              {visibleOptions(dim, sel).map((option) => renderBuilderChoice(option, dim))}
-            </div>
-            {blockedNote && blockedNote.dim === dim.id && (
-              <p className="sgd-builder-blocked-note" role="status">
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
-                <span>{blockedNote.reason}</span>
-              </p>
-            )}
-            {(isCurrentSoft || dimDesc || showOptionDesc || dim.learnMore || dim.docsHref) && (
-              <div className="sgd-builder-row-note">
-                {isCurrentSoft && <p className="sgd-builder-soft-note">{softNoteText}</p>}
-                {dimDesc && <p>{dimDesc}</p>}
-                {showOptionDesc && <p>{optionDesc}</p>}
-                {(dim.learnMore || dim.docsHref) && (
-                  <div className="sgd-builder-row-links">
-                    {dim.learnMore && (
-                      <a href={dim.learnMore}>
-                        {renderUiIcon("info", 12)}
-                        Learn more
-                      </a>
-                    )}
-                    {dim.docsHref && (
-                      <a href={dim.docsHref}>
-                        {renderUiIcon("book", 12)}
-                        SGLang docs
-                      </a>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </section>
-      );
-    };
-
-    const renderStepper = (key, label, detail) => {
+    const renderResourceStepper = (key, label, validValues) => {
       const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
       const disabled = typeof bounds.disabledWhen === "function" && bounds.disabledWhen(sel);
+      const current = Number(sel[key]);
+      const minValid = validValues.length ? validValues[0] : bounds.min;
+      const maxValid = validValues.length ? validValues[validValues.length - 1] : bounds.max;
+      const identity = `resource-${key}`;
       return (
-        <div className="sgd-builder-stepper-field">
-          <div>
-            <span>{label}</span>
-            {detail && <small>{detail}</small>}
-          </div>
-          <div className="sgd-builder-stepper" aria-label={label}>
+        <div className="sg-dep-stepper-field">
+          <span className="sg-dep-stepper-label">{label}</span>
+          <div className="sg-dep-stepper" role="group" aria-label={label}>
             <button
               type="button"
               aria-label={`Decrease ${label}`}
-              disabled={disabled || Number(sel[key]) <= bounds.min}
-              onClick={() => updateBuilderResource(key, -1)}
-            >{renderUiIcon("minus", 12)}</button>
+              disabled={disabled || current <= minValid}
+              onClick={(event) => {
+                armRoll(event, identity, -1);
+                updateBuilderResource(key, -1);
+              }}
+            >{renderUiIcon("minus", 11)}</button>
             {renderBuilderNumberInput({
-              identity: `resource-${key}`,
+              identity,
               value: sel[key],
-              min: bounds.min,
-              max: bounds.max,
+              min: minValid,
+              max: maxValid,
               label,
               disabled,
               onCommit: (value) => setBuilderResource(key, value),
             })}
+            <i
+              className="sg-num-roll"
+              aria-hidden="true"
+              ref={(el) => paintRoll(el, identity, sel[key])}
+            />
             <button
               type="button"
               aria-label={`Increase ${label}`}
-              disabled={disabled || Number(sel[key]) >= bounds.max}
-              onClick={() => updateBuilderResource(key, 1)}
-            >{renderUiIcon("plus", 12)}</button>
+              disabled={disabled || current >= maxValid}
+              onClick={(event) => {
+                armRoll(event, identity, 1);
+                updateBuilderResource(key, 1);
+              }}
+            >{renderUiIcon("plus", 11)}</button>
           </div>
         </div>
       );
     };
 
-    const renderBaseScope = () => (
-      <div className="sgd-builder-scope-panel" data-scope="base">
-        <section className="sgd-builder-section sgd-builder-row-section">
-          <div className="sgd-builder-section-heading"><span>Hardware</span></div>
-          <div className="sgd-builder-row-body">
-            <div className="sgd-builder-hardware-grid">
-              {hwGroups.flatMap((group) => group.items).map((item) => {
-                const selected = sel.hw === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="sgd-builder-hardware"
-                    data-selected={selected ? "true" : "false"}
-                    aria-pressed={selected}
-                    onClick={() => handleSelect("hw", item.id)}
-                  >
-                    <span className="sgd-builder-choice-dot" aria-hidden="true" />
-                    <span className="sgd-builder-hw-line">
-                      <strong>{cleanBuilderText(item.label)}</strong>
-                      {cleanBuilderText(item.subtitle) ? <small>{cleanBuilderText(item.subtitle)}</small> : null}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </section>
-        {recommendedRecipe && (
-          <section className="sgd-builder-recipe">
-            <div>
-              {/* Derived marks an estimated hardware recipe; an untested
-                  request does not turn a measured server into an estimate. */}
-              <span>{recommendedRecipe.unverified ? "Derived recipe" : "Recommended recipe"} / {hardwareLabel}</span>
-              <strong>
-                {[
-                  `${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node} GPU${recommendedRecipe.nodes * recommendedRecipe.gpus_per_node === 1 ? "" : "s"}`,
-                  recommendedRecipe.tp_size > 1 && `TP ${recommendedRecipe.tp_size}`,
-                  `Ulysses ${recommendedRecipe.ulysses_degree}`,
-                  recommendedRecipe.ring_degree > 1 && `Ring ${recommendedRecipe.ring_degree}`,
-                  overlayDimSpecs.find((dim) => dim.id === "placement")?.options
-                    ?.find((option) => option.id === recommendedRecipe.placement)?.label
-                    || { resident: "Resident", fsdp: "FSDP", offload: "Offload" }[recommendedRecipe.placement],
-                ].filter(Boolean).join(", ")}
-              </strong>
-            </div>
-            <div>
-              {recommendedInUse
-                ? renderStatus(recommendedIsVerified ? "verified" : "unverified")
-                : <button type="button" className="sgd-builder-text-action" onClick={restoreRecommendedRecipe}>{renderUiIcon("check", 14)}<span>{recommendedIsVerified ? "Use verified recipe" : "Apply recipe"}</span></button>}
-            </div>
-          </section>
-        )}
-
-        <section className="sgd-builder-section sgd-builder-row-section">
-          <div className="sgd-builder-section-heading">
-            <span>Resources</span>
-            <small>{cleanBuilderText(builderMeta.topologySummary || "No valid topology")}</small>
-          </div>
-          <div className="sgd-builder-row-body">
-            <div className="sgd-builder-resource-grid">
-              {renderStepper("nodes", "Nodes")}
-              {renderStepper("gpus_per_node", "GPUs / node")}
-            </div>
-            {Number(sel.nodes) > 1 && (
-              <p className="sgd-builder-resource-summary">
-                {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} GPUs
-              </p>
+    const renderBuilderOption = (item, dim, stacked = false) => {
+      const checked = sel[dim.id] === item.id;
+      const disabled = !isEnabled(dim.id, item.id);
+      const soft = !disabled && optionSoft(item, sel);
+      const rawReason = item.disableReason ?? item.disabledReason;
+      const reason = disabled
+        ? ((typeof rawReason === "function" ? rawReason(sel) : rawReason) || "Not available for this configuration")
+        : soft
+          ? ((typeof item.softReason === "function" ? item.softReason(sel) : item.softReason)
+            || "Runs, but this combination is not a verified recipe yet.")
+          : "";
+      const baseStyle = stacked ? s.stackedChoiceBase : s.hwChoiceBase;
+      return (
+        <label
+          key={item.id}
+          className="sg-command-visualizer-choice"
+          role="radio"
+          aria-checked={checked}
+          aria-disabled={disabled}
+          data-soft={soft ? "true" : undefined}
+          tabIndex={disabled ? -1 : (checked ? 0 : -1)}
+          style={{
+            ...baseStyle,
+            ...(checked ? s.checked : {}),
+            ...(disabled ? (checked ? { cursor: "default" } : s.disabled) : {}),
+          }}
+          title={reason}
+          onClick={(e) => {
+            if (disabled) {
+              e.preventDefault();
+              if (!checked && reason) flashBlockedNote(dim.id, reason);
+              return;
+            }
+            handleSelect(dim.id, item.id);
+          }}
+          onKeyDown={(e) => {
+            if (disabled) return;
+            if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowUp") {
+              const scope = e.currentTarget.closest('[role="radiogroup"]');
+              if (!scope) return;
+              const radios = [...scope.querySelectorAll('[role="radio"][aria-disabled="false"]')];
+              const pos = radios.indexOf(e.currentTarget);
+              if (pos < 0 || radios.length < 2) return;
+              e.preventDefault();
+              const delta = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+              const target = radios[(pos + delta + radios.length) % radios.length];
+              if (target) {
+                target.focus();
+                target.click();
+              }
+              return;
+            }
+            if (e.key !== "Enter" && e.key !== " ") return;
+            e.preventDefault();
+            handleSelect(dim.id, item.id);
+          }}
+        >
+          <input type="radio" checked={checked} disabled={disabled} readOnly style={{ display: "none" }} />
+          <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+            {soft && (
+              <span
+                className="sg-dep-soft-dot"
+                aria-hidden="true"
+                style={{
+                  width: "6px",
+                  height: "6px",
+                  borderRadius: "50%",
+                  flexShrink: 0,
+                  background: checked ? "rgba(255,255,255,0.85)" : "#f59e0b",
+                }}
+              />
             )}
-            <button
-              type="button"
-              className="sgd-builder-text-action sgd-builder-topology-toggle"
-              aria-expanded={builderAdvanced}
-              onClick={() => setBuilderAdvanced((open) => !open)}
-            >
-              <span>Advanced topology</span>
-              <span className="sgd-builder-topology-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
-            </button>
-            {builderAdvanced && (
-              <div className="sgd-builder-advanced">
-                <p>Auto uses an exact verified recipe when one exists. Manual values are allowed when the model constraints remain valid.</p>
-                <div className="sgd-builder-topology-inputs">
-                  {[
-                    ["tp_size", "Tensor parallel", [1, 2, 4, 8]],
-                    ["ulysses_degree", "Ulysses", [1, 2, 4, 8, 16]],
-                    ["ring_degree", "Ring", [1, 2, 4, 8]],
-                  ].map(([key, label, values]) => {
-                    const currentVal = Number(sel.topology_mode === "manual" ? sel[key] : (topology[key] || 1));
-                    const isOpen = openTopologySelect === key;
-                    const labelId = `${DEPLOYMENT_COMPONENT_ID}-topo-label-${key}`;
-                    const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`;
-                    const selectedIdx = Math.max(0, values.indexOf(currentVal));
-                    const openMenu = (startIdx) => {
-                      syncTopologyMenuLayout(key, values.length);
-                      setTopologyActiveIdx(Math.max(0, startIdx));
-                      setOpenTopologySelect(key);
-                    };
-                    const chooseValue = (value) => {
-                      editBuilderTopology(key, value);
-                      setOpenTopologySelect(null);
-                      const trigger = topologyTriggerRefs.current[key];
-                      if (trigger && typeof trigger.focus === "function") trigger.focus();
-                    };
-                    return (
-                      <div
-                        key={key}
-                        className="sgd-builder-topology-field"
-                        data-open={isOpen ? "true" : "false"}
-                        ref={(el) => { topologyFieldRefs.current[key] = el; }}
-                      >
-                        <span
-                          id={labelId}
-                          className="sgd-builder-topology-label"
-                          onClick={() => {
-                            const trigger = topologyTriggerRefs.current[key];
-                            if (trigger) trigger.focus();
-                            if (isOpen) setOpenTopologySelect(null);
-                            else openMenu(selectedIdx);
-                          }}
-                        >{label}</span>
-                        <div className="sgd-builder-select-wrap">
-                          <button
-                            type="button"
-                            ref={(el) => { topologyTriggerRefs.current[key] = el; }}
-                            className="sgd-builder-select-trigger"
-                            role="combobox"
-                            aria-haspopup="listbox"
-                            aria-expanded={isOpen}
-                            aria-controls={isOpen ? menuId : undefined}
-                            aria-labelledby={labelId}
-                            aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
-                            onClick={() => {
-                              if (isOpen) setOpenTopologySelect(null);
-                              else openMenu(selectedIdx);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                                e.preventDefault();
-                                if (!isOpen) {
-                                  openMenu(selectedIdx);
-                                } else {
-                                  const delta = e.key === "ArrowDown" ? 1 : -1;
-                                  setTopologyActiveIdx((idx) => (idx + delta + values.length) % values.length);
-                                }
-                              } else if (e.key === "Home" && isOpen) {
-                                e.preventDefault();
-                                setTopologyActiveIdx(0);
-                              } else if (e.key === "End" && isOpen) {
-                                e.preventDefault();
-                                setTopologyActiveIdx(values.length - 1);
-                              } else if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                if (!isOpen) openMenu(selectedIdx);
-                                else chooseValue(values[topologyActiveIdx] ?? currentVal);
-                              } else if (e.key === "Tab" && isOpen) {
-                                setOpenTopologySelect(null);
-                              }
-                            }}
-                          >
-                            <span className="sgd-builder-select-value">{currentVal}</span>
-                            <span className="sgd-builder-select-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
-                          </button>
-                          {isOpen && (
-                            <div
-                              id={menuId}
-                              role="listbox"
-                              aria-labelledby={labelId}
-                              className="sgd-builder-select-menu"
-                              data-align={topologyAlignEnd ? "end" : "start"}
-                              data-placement={topologyPlaceTop ? "top" : "bottom"}
-                              style={{ maxHeight: `${topologyMenuMaxH}px` }}
-                            >
-                              {values.map((value, idx) => {
-                                const active = value === currentVal;
-                                const highlighted = idx === topologyActiveIdx;
-                                return (
-                                  <button
-                                    key={value}
-                                    id={`${menuId}-opt-${idx}`}
-                                    type="button"
-                                    role="option"
-                                    tabIndex={-1}
-                                    aria-selected={active}
-                                    data-highlighted={highlighted ? "true" : "false"}
-                                    className="sgd-builder-select-option"
-                                    onMouseEnter={() => setTopologyActiveIdx(idx)}
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={() => chooseValue(value)}
-                                  >
-                                    <span>{value}</span>
-                                    {active && <span className="sgd-builder-select-check" aria-hidden="true">{renderUiIcon("check")}</span>}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-                <button
-                  type="button"
-                  className="sgd-builder-text-action"
-                  disabled={sel.topology_mode === "auto"}
-                  onClick={() => setSel((prev) => normalizeBuilderSelection({ ...prev, topology_mode: "auto" }))}
-                >{renderUiIcon("reset", 14)}<span>Use automatic topology</span></button>
-              </div>
-            )}
-            {(errors.length > 0 || warnings.length > 0) && (
-              <div className="sgd-builder-messages" data-state={errors.length ? "error" : "warning"}>
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
-                <div className="sgd-builder-messages-body">
-                  {(errors.length ? errors : warnings).map((message, index) => <p key={index}>{message}</p>)}
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
+            <span>{cleanBuilderText(item.label)}</span>
+          </span>
+          {item.subtitle && (
+            <small style={{ ...s.hwSubtitle, ...(checked ? { color: "#ffffff" } : {}) }}>
+              {renderAutoParenthetical(cleanBuilderText(item.subtitle))}
+            </small>
+          )}
+        </label>
+      );
+    };
 
-        {baseDims.map(renderBuilderDimension)}
-      </div>
-    );
-
-    const renderUnifiedRow = (dim) => {
+    const renderBuilderRow = (dim, separated = true) => {
       if (!dim) return null;
-      const options = visibleOptions(dim, sel);
+      const options = dim.kind === "number" ? [] : visibleOptions(dim, sel);
       const currentOption = selectedOption(dim);
-      const recommended = typeof currentOption?.recommendedWhen === "function"
-        ? currentOption.recommendedWhen(sel)
-        : !!currentOption?.recommended;
-      const hasSubtitles = options.some((option) => Boolean(option.subtitle));
       const resolvedValue = cleanBuilderText(builderMeta.resolvedSettings?.[dim.id]);
       const currentLabel = cleanBuilderText(currentOption?.label);
       const showResolved = Boolean(resolvedValue && resolvedValue !== currentLabel);
       const dimDesc = cleanBuilderText(dim.description);
       const optionDesc = cleanBuilderText(currentOption?.description);
-      const showOptionDesc = Boolean(optionDesc && optionDesc !== dimDesc);
+      const singleCaption = optionDesc || dimDesc || "";
       const isCurrentSoft = Boolean(currentOption && optionSoft(currentOption, sel));
       const softNoteText = isCurrentSoft
         ? (cleanBuilderText(
@@ -3692,345 +3687,782 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               : currentOption.softReason
           ) || "Not verified yet for this hardware configuration.")
         : "";
-      const showRecTag = recommended && !/^recommended$/i.test(String(currentLabel || "").trim());
+      const isSingle = dim.kind !== "number" && options.length === 1;
+      const stackRow = dim.kind !== "number" && options.some((o) => o.subtitle && (
+        String(o.subtitle).length > 14
+        || (String(o.label || "").length + String(o.subtitle).length) > 28
+      ));
       return (
-        <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
-          <div className="sgd-builder-section-heading">
+        <div
+          key={dim.id}
+          className="sg-dep-row"
+          style={{
+            ...(separated ? s.selectorRowSeparated : s.selectorRow),
+            ...(isSingle && stackRow ? { alignItems: "center" } : {}),
+          }}
+        >
+          <div
+            className="sg-dep-row-label"
+            style={{
+              ...s.selectorRowLabel,
+              flexDirection: "column",
+              alignItems: "flex-start",
+              justifyContent: "center",
+              gap: "2px",
+              ...(stackRow && !isSingle ? { minHeight: "44px" } : {}),
+            }}
+          >
             <span>{dim.title}</span>
-            {(showResolved || showRecTag || (!recommended && dim.quality)) && (
-              <div className="sgd-builder-section-meta">
-                {showResolved && <small className="sgd-builder-resolved-val">{resolvedValue}</small>}
-                {showRecTag && <small className="sgd-builder-rec-tag">Recommended</small>}
-                {!recommended && dim.quality && <small>{cleanBuilderText(dim.quality)}</small>}
-              </div>
+            {showResolved && (
+              <small className="sg-dep-resolved-val">{resolvedValue}</small>
             )}
           </div>
-          <div className="sgd-builder-row-body">
+          <div
+            className="sg-sel-choices"
+            role={dim.kind === "number" || isSingle ? undefined : "radiogroup"}
+            aria-label={dim.kind === "number" || isSingle ? undefined : dim.title}
+            data-stacked={stackRow && !isSingle ? "true" : undefined}
+            style={s.hwItemsRow}
+          >
             {dim.kind === "number" ? (() => {
               const unitText = dim.unit ?? "outputs";
-              const wideStepper = Number(dim.max) >= 10000;
+              const wideNumber = Number(dim.max) >= 10000;
+              const identity = `dim-${dim.id}`;
+              if (wideNumber) {
+                return (
+                  <div className="sg-dep-stepper-field">
+                    {renderBuilderNumberInput({
+                      identity,
+                      value: sel[dim.id],
+                      min: dim.min,
+                      max: dim.max,
+                      label: dim.title,
+                      className: "sg-command-input sg-dep-wide-num-input",
+                      onCommit: (value) => setSel((prev) => ({ ...prev, [dim.id]: value })),
+                    })}
+                    {unitText && <span className="sg-dep-stepper-unit">{unitText}</span>}
+                  </div>
+                );
+              }
               return (
-                <div
-                  className="sgd-builder-stepper-field sgd-builder-stepper-field--inline"
-                  data-has-unit={unitText ? "true" : "false"}
-                >
-                  {unitText && (
-                    <div>
-                      <span>{unitText}</span>
-                    </div>
-                  )}
-                  <div className="sgd-builder-stepper" data-wide={wideStepper ? "true" : undefined} aria-label={dim.title}>
+                <div className="sg-dep-stepper-field">
+                  <div
+                    className="sg-dep-stepper"
+                    role="group"
+                    aria-label={dim.title}
+                  >
                     <button
                       type="button"
                       aria-label={`Decrease ${dim.title}`}
                       disabled={Number(sel[dim.id]) <= dim.min}
-                      onClick={() => setSel((prev) => ({
-                        ...prev,
-                        [dim.id]: Math.max(dim.min, Number(prev[dim.id]) - 1),
-                      }))}
-                    >{renderUiIcon("minus", 12)}</button>
+                      onClick={(event) => {
+                        armRoll(event, identity, -1);
+                        setSel((prev) => ({
+                          ...prev,
+                          [dim.id]: Math.max(dim.min, Number(prev[dim.id]) - 1),
+                        }));
+                      }}
+                    >{renderUiIcon("minus", 11)}</button>
                     {renderBuilderNumberInput({
-                      identity: `dim-${dim.id}`,
+                      identity,
                       value: sel[dim.id],
                       min: dim.min,
                       max: dim.max,
                       label: dim.title,
                       onCommit: (value) => setSel((prev) => ({ ...prev, [dim.id]: value })),
                     })}
+                    <i
+                      className="sg-num-roll"
+                      aria-hidden="true"
+                      ref={(el) => paintRoll(el, identity, sel[dim.id])}
+                    />
                     <button
                       type="button"
                       aria-label={`Increase ${dim.title}`}
                       disabled={Number(sel[dim.id]) >= dim.max}
-                      onClick={() => setSel((prev) => ({
-                        ...prev,
-                        [dim.id]: Math.min(dim.max, Number(prev[dim.id]) + 1),
-                      }))}
-                    >{renderUiIcon("plus", 12)}</button>
+                      onClick={(event) => {
+                        armRoll(event, identity, 1);
+                        setSel((prev) => ({
+                          ...prev,
+                          [dim.id]: Math.min(dim.max, Number(prev[dim.id]) + 1),
+                        }));
+                      }}
+                    >{renderUiIcon("plus", 11)}</button>
                   </div>
+                  {unitText && <span className="sg-dep-stepper-unit">{unitText}</span>}
                 </div>
               );
-            })() : (
-              <div className="sgd-builder-choice-grid" data-has-subtitles={hasSubtitles ? "true" : "false"}>
-                {options.map((option) => renderBuilderChoice(option, dim))}
-              </div>
+            })() : isSingle ? (
+              <span
+                style={{
+                  ...s.fixedChoicePill,
+                  ...(stackRow ? { flexDirection: "column", alignItems: "flex-start", gap: "2px" } : {}),
+                }}
+                data-fixed="true"
+              >
+                {stackRow ? (
+                  <>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                      <span style={s.fixedChoiceDot} aria-hidden="true" />
+                      <span>{cleanBuilderText(options[0].label)}</span>
+                    </span>
+                    {options[0].subtitle && <small style={s.hwSubtitle}>{renderAutoParenthetical(cleanBuilderText(options[0].subtitle))}</small>}
+                  </>
+                ) : (
+                  <>
+                    <span style={s.fixedChoiceDot} aria-hidden="true" />
+                    <span>{cleanBuilderText(options[0].label)}</span>
+                    {options[0].subtitle && <small style={s.hwSubtitle}>{renderAutoParenthetical(cleanBuilderText(options[0].subtitle))}</small>}
+                  </>
+                )}
+              </span>
+            ) : (
+              options.map((option) => renderBuilderOption(option, dim, stackRow))
             )}
             {blockedNote && blockedNote.dim === dim.id && (
-              <p className="sgd-builder-blocked-note" role="status">
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
+              <p className="sg-dep-blocked-note" role="status" style={{ flexBasis: "100%", margin: "2px 0 0" }}>
+                <span aria-hidden="true">{renderUiIcon("warning")}</span>
                 <span>{blockedNote.reason}</span>
               </p>
             )}
-            {(isCurrentSoft || dimDesc || showOptionDesc || dim.learnMore || dim.docsHref) && (
-              <div className="sgd-builder-row-note">
-                {isCurrentSoft && <p className="sgd-builder-soft-note">{softNoteText}</p>}
-                {dimDesc && <p>{dimDesc}</p>}
-                {showOptionDesc && <p>{optionDesc}</p>}
-                {(dim.learnMore || dim.docsHref) && (
-                  <div className="sgd-builder-row-links">
-                    {dim.learnMore && (
-                      <a href={dim.learnMore}>
-                        {renderUiIcon("info", 12)}
-                        Learn more
-                      </a>
+            {isCurrentSoft ? (
+              <p style={{ ...s.rowCaption, color: isDark ? "#fbbf24" : "#b45309" }}>{softNoteText}</p>
+            ) : singleCaption ? (
+              <p style={s.rowCaption}>{singleCaption}</p>
+            ) : null}
+          </div>
+        </div>
+      );
+    };
+
+    const summarizeOverrides = (dims) => {
+      const changed = [];
+      for (const dim of dims) {
+        if (String(sel[dim.id]) === String(dim.default)) continue;
+        if (dim.kind === "number") {
+          changed.push(`${dim.title}: ${sel[dim.id]}`);
+        } else {
+          const opt = selectedOption(dim);
+          if (opt) changed.push(`${dim.title}: ${cleanBuilderText(opt.label)}`);
+        }
+      }
+      return changed.slice(0, 3).join(", ") + (changed.length > 3 ? ` +${changed.length - 3}` : "");
+    };
+
+    const collapseServeDims = serveDims.length >= 3;
+    const isServerOpen = collapseServeDims ? builderServerOpen : true;
+    const showCurlBtn = Boolean(config.curl);
+    const showEnvBtn = Object.keys(config.placeholders || {}).length > 0;
+    const serveOverrideSummary = collapseServeDims ? summarizeOverrides(serveDims) : "";
+    const serverGuideHref = serveDims.find((d) => d.learnMore)?.learnMore || serveDims.find((d) => d.docsHref)?.docsHref || "";
+    const visibleMainDims = [...baseDims, ...(isServerOpen ? serveDims : [])];
+    const hasVisibleSoftOption = (dims) => dims.some((dim) =>
+      dim.kind !== "number"
+      && visibleOptions(dim, sel).some((opt) => isEnabled(dim.id, opt.id) && optionSoft(opt, sel))
+    );
+    const showMainSoftLegend = hasVisibleSoftOption(visibleMainDims);
+    const showRequestSoftLegend = hasVisibleSoftOption(requestDims);
+    // Avoid repeating request-scoped soft captions inside the server Command callout.
+    const activeRequestSoftNotes = requestDims
+      .map((dim) => {
+        const opt = selectedOption(dim);
+        if (!opt || !optionSoft(opt, sel)) return "";
+        return cleanBuilderText(typeof opt.softReason === "function" ? opt.softReason(sel) : opt.softReason) || "";
+      })
+      .filter(Boolean);
+    const commandWarnings = warnings.filter((msg) => {
+      const norm = cleanBuilderText(msg);
+      return !activeRequestSoftNotes.some((note) => note && (norm === note || norm.includes(note.slice(0, 36))));
+    });
+
+    return (
+      <div
+        id={DEPLOYMENT_COMPONENT_ID}
+        style={s.container}
+        className="not-prose sg-command-visualizer sgd-ar-builder"
+      >
+        <div className="sg-visualizer-flow" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+          {/* Card 1: Hardware Platform (grouped by vendor/architecture, matching AR) */}
+          {hwGroups.length > 0 && (
+            <div style={s.cardColumn} role="radiogroup" aria-label="Hardware Platform">
+              <div style={s.title}>Hardware Platform</div>
+              {hwGroups.map((g, groupIndex) => (
+                <div
+                  key={g.label || "hardware"}
+                  className="sg-dep-row"
+                  style={groupIndex > 0 ? s.vendorRowSeparated : s.vendorRow}
+                >
+                  {g.label && (
+                    <div className="sg-dep-row-label" style={s.vendorLabel}>
+                      {g.label}
+                    </div>
+                  )}
+                  <div className="sg-hw-choices" style={s.hwItemsRow}>
+                    {g.items.map((item) => renderButton(item, "hw", sel.hw))}
+                    {selectedHwDesc && g.items.some((item) => item.id === sel.hw) && (
+                      <p style={s.rowCaption}>{selectedHwDesc}</p>
                     )}
-                    {dim.docsHref && (
-                      <a href={dim.docsHref}>
-                        {renderUiIcon("book", 12)}
-                        SGLang docs
-                      </a>
+                  </div>
+                </div>
+              ))}
+              {blockedNote && blockedNote.dim === "hw" && (
+                <p className="sg-dep-blocked-note" role="status">
+                  <span aria-hidden="true">{renderUiIcon("warning")}</span>
+                  <span>{blockedNote.reason}</span>
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Card 2: Resources + Model/Server options (unified AR card) */}
+          <div style={s.cardColumn}>
+            <div className="sg-dep-row" style={s.selectorRow}>
+              <div className="sg-dep-row-label" style={s.selectorRowLabel}>Resources</div>
+              <div className="sg-sel-choices sg-dep-resources-body" style={s.hwItemsRow}>
+                {!hasResourceControls ? (
+                  <div className="sg-dep-resources-bar">
+                    <span style={s.fixedChoicePill} data-fixed="true">
+                      <span style={s.fixedChoiceDot} aria-hidden="true" />
+                      <span>{fixedResourceLabel}</span>
+                    </span>
+                    {showTopologyToggle && (
+                      <button
+                        type="button"
+                        className="sg-dep-disclosure-btn"
+                        aria-expanded={builderAdvanced}
+                        aria-controls={topoPanelId}
+                        onClick={() => setBuilderAdvanced((open) => !open)}
+                      >
+                        <span>Topology</span>
+                        <span className="sg-dep-disclosure-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="sg-dep-resources-bar">
+                    {showNodesStepper && renderResourceStepper("nodes", "Nodes", validNodes)}
+                    {showGpusStepper && renderResourceStepper("gpus_per_node", "GPUs / node", validGpus)}
+                    {showTopologyToggle && (
+                      <button
+                        type="button"
+                        className="sg-dep-disclosure-btn"
+                        aria-expanded={builderAdvanced}
+                        aria-controls={topoPanelId}
+                        onClick={() => setBuilderAdvanced((open) => !open)}
+                      >
+                        <span>{activeTopoText ? `Topology: ${activeTopoText}` : "Topology"}</span>
+                        <span className="sg-dep-disclosure-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                      </button>
+                    )}
+                    {recommendedRecipe && !recommendedInUse && serveStatus !== "verified" && (
+                      <button
+                        type="button"
+                        className="sg-command-action-btn sg-dep-recommend-btn"
+                        style={s.iconButton}
+                        onClick={restoreRecommendedRecipe}
+                      >
+                        {renderUiIcon("reset", 12)}
+                        <span>{`Reset to ${recGpus} GPU${recGpus === 1 ? "" : "s"}`}</span>
+                      </button>
                     )}
                   </div>
                 )}
+                {Number(sel.nodes) > 1 && (
+                  <p style={s.rowCaption}>
+                    {sel.nodes} nodes × {sel.gpus_per_node} {hardwareLabel} = {totalGpus} GPUs
+                  </p>
+                )}
+                {showTopologyToggle && builderAdvanced && (
+                  <div id={topoPanelId} className="sg-dep-topology-panel">
+                    <div className="sg-dep-topology-inputs">
+                      {[
+                        ["tp_size", "Tensor parallel", [1, 2, 4, 8]],
+                        ["ulysses_degree", "Ulysses", [1, 2, 4, 8, 16]],
+                        ["ring_degree", "Ring", [1, 2, 4, 8]],
+                      ].map(([key, label, values]) => {
+                        const currentVal = Number(sel.topology_mode === "manual" ? sel[key] : (topology[key] || 1));
+                        const isOpen = openTopologySelect === key;
+                        const labelId = `${DEPLOYMENT_COMPONENT_ID}-topo-label-${key}`;
+                        const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`;
+                        const selectedIdx = Math.max(0, values.indexOf(currentVal));
+                        const openMenu = (startIdx) => {
+                          syncTopologyMenuLayout(key, values.length);
+                          setTopologyActiveIdx(Math.max(0, startIdx));
+                          setOpenTopologySelect(key);
+                        };
+                        const chooseValue = (value) => {
+                          editBuilderTopology(key, value);
+                          closeTopologySelect();
+                          const trigger = topologyTriggerRefs.current[key];
+                          if (trigger && typeof trigger.focus === "function") trigger.focus();
+                        };
+                        return (
+                          <div
+                            key={key}
+                            className="sgd-builder-topology-field"
+                            data-open={isOpen ? "true" : "false"}
+                            ref={(el) => { topologyFieldRefs.current[key] = el; }}
+                          >
+                            <span
+                              id={labelId}
+                              className="sgd-builder-topology-label"
+                              onClick={() => {
+                                const trigger = topologyTriggerRefs.current[key];
+                                if (trigger) trigger.focus();
+                                if (isOpen) cancelExit(document.getElementById(menuId)) || closeTopologySelect();
+                                else openMenu(selectedIdx);
+                              }}
+                            >{label}</span>
+                            <div className="sgd-builder-select-wrap">
+                              <button
+                                type="button"
+                                ref={(el) => { topologyTriggerRefs.current[key] = el; }}
+                                className="sgd-builder-select-trigger"
+                                role="combobox"
+                                aria-haspopup="listbox"
+                                aria-expanded={isOpen}
+                                aria-controls={isOpen ? menuId : undefined}
+                                aria-labelledby={labelId}
+                                aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
+                                onClick={() => {
+                                  if (isOpen) cancelExit(document.getElementById(menuId)) || closeTopologySelect();
+                                  else openMenu(selectedIdx);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                                    e.preventDefault();
+                                    if (!isOpen) {
+                                      openMenu(selectedIdx);
+                                    } else {
+                                      const delta = e.key === "ArrowDown" ? 1 : -1;
+                                      setTopologyActiveIdx((idx) => (idx + delta + values.length) % values.length);
+                                    }
+                                  } else if (e.key === "Home" && isOpen) {
+                                    e.preventDefault();
+                                    setTopologyActiveIdx(0);
+                                  } else if (e.key === "End" && isOpen) {
+                                    e.preventDefault();
+                                    setTopologyActiveIdx(values.length - 1);
+                                  } else if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    if (!isOpen) openMenu(selectedIdx);
+                                    else chooseValue(values[topologyActiveIdx] ?? currentVal);
+                                  } else if (e.key === "Tab" && isOpen) {
+                                    setOpenTopologySelect(null);
+                                  }
+                                }}
+                              >
+                                <span className="sgd-builder-select-value">{currentVal}</span>
+                                <span className="sgd-builder-select-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                              </button>
+                              {isOpen && (
+                                <div
+                                  id={menuId}
+                                  role="listbox"
+                                  aria-labelledby={labelId}
+                                  className="sgd-builder-select-menu"
+                                  data-align={topologyAlignEnd ? "end" : "start"}
+                                  data-placement={topologyPlaceTop ? "top" : "bottom"}
+                                  style={{ maxHeight: `${topologyMenuMaxH}px` }}
+                                >
+                                  {values.map((value, idx) => {
+                                    const active = value === currentVal;
+                                    const highlighted = idx === topologyActiveIdx;
+                                    return (
+                                      <button
+                                        key={value}
+                                        id={`${menuId}-opt-${idx}`}
+                                        type="button"
+                                        role="option"
+                                        tabIndex={-1}
+                                        aria-selected={active}
+                                        data-highlighted={highlighted ? "true" : "false"}
+                                        className="sgd-builder-select-option"
+                                        onMouseEnter={() => setTopologyActiveIdx(idx)}
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() => chooseValue(value)}
+                                      >
+                                        <span>{value}</span>
+                                        {active && <span className="sgd-builder-select-check" aria-hidden="true">{renderUiIcon("check")}</span>}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className="sg-dep-disclosure-btn sg-dep-reset-btn"
+                        disabled={sel.topology_mode === "auto"}
+                        onClick={() => setSel((prev) => normalizeBuilderSelection({ ...prev, topology_mode: "auto" }))}
+                      >
+                        {renderUiIcon("reset", 12)}
+                        <span>Auto</span>
+                      </button>
+                    </div>
+                    <p style={{ ...s.rowCaption, margin: "4px 0 0" }}>
+                      Auto selects a verified recipe when available. Manual values are allowed while model constraints hold.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {baseDims.map((dim) => renderBuilderRow(dim, true))}
+
+            {serveDims.length > 0 && !collapseServeDims && serveDims.map((dim) => renderBuilderRow(dim, true))}
+
+            {collapseServeDims && (
+              <div className="sg-dep-row" style={s.selectorRowSeparated}>
+                <div className="sg-dep-row-label" style={s.selectorRowLabel}>Server Options</div>
+                <div className="sg-sel-choices" style={{ ...s.hwItemsRow, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="sg-command-action-btn sg-dep-disclosure-pill"
+                    style={s.iconButton}
+                    aria-expanded={isServerOpen}
+                    aria-controls={serverPanelId}
+                    onClick={() => setBuilderServerOpen((open) => !open)}
+                  >
+                    <span>
+                      {isServerOpen
+                        ? `Hide ${serveDims.length} ${serveDims.length === 1 ? "option" : "options"}`
+                        : `Show ${serveDims.length} ${serveDims.length === 1 ? "option" : "options"}`}
+                    </span>
+                    <span className="sg-dep-disclosure-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+                  </button>
+                  {serverGuideHref && isServerOpen && (
+                    <a href={serverGuideHref} className="sg-dep-row-link">
+                      {renderUiIcon("info", 12)}
+                      <span>Server option guide</span>
+                    </a>
+                  )}
+                  {!isServerOpen && serveOverrideSummary && (
+                    <span className="sg-dep-override-summary">{serveOverrideSummary}</span>
+                  )}
+                </div>
+              </div>
+            )}
+            {collapseServeDims && isServerOpen && (
+              <div id={serverPanelId} className="sg-dep-server-panel">
+                {serveDims.map((dim) => renderBuilderRow(dim, true))}
+              </div>
+            )}
+
+            {showMainSoftLegend && (
+              <div role="note" className="sg-dep-soft-legend" style={s.cardNote}>
+                <span
+                  aria-hidden="true"
+                  style={{ width: "6px", height: "6px", borderRadius: "50%", background: "#f59e0b", flexShrink: 0, marginTop: "6px" }}
+                />
+                <span>Amber dot indicates an option that runs outside the verified recipe matrix on this hardware.</span>
               </div>
             )}
           </div>
-        </section>
-      );
-    };
 
-    const renderBuilderMessages = () => (
-      (errors.length > 0 || warnings.length > 0) ? (
-        <div className="sgd-builder-messages" data-state={errors.length ? "error" : "warning"}>
-          <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
-          <div className="sgd-builder-messages-body">
-            {(errors.length ? errors : warnings).map((message, index) => <p key={index}>{message}</p>)}
-          </div>
-        </div>
-      ) : null
-    );
-
-    const renderServerScope = () => (
-      <div className="sgd-builder-scope-panel" data-scope="serve">
-        {serveDims.map(renderUnifiedRow)}
-        {renderBuilderMessages()}
-      </div>
-    );
-
-    const renderRequestScope = () => (
-      <div className="sgd-builder-scope-panel" data-scope="request">
-        {requestDims.map(renderUnifiedRow)}
-        {renderBuilderMessages()}
-      </div>
-    );
-
-    const renderScopeControls = () => {
-      if (builderScope === "base") return renderBaseScope();
-      if (builderScope === "serve") return renderServerScope();
-      return renderRequestScope();
-    };
-
-    const renderStatus = (status) => (
-      <span className="sgd-builder-status" data-status={status}>
-        <span aria-hidden="true" />
-        <span>{statusText(status)}</span>
-      </span>
-    );
-
-    const renderOutputCard = (type) => {
-      const serve = type === "serve";
-      const text = serve ? command : curlText;
-      const canExpand = text.split("\n").length > 9;
-      const expanded = serve ? serveExpanded : requestExpanded;
-      const setExpanded = serve ? setServeExpanded : setRequestExpanded;
-      const status = serve ? serveStatus : requestStatus;
-      const emphasized = builderScope === "base" || builderScope === type;
-      return (
-        <section
-          className="sgd-builder-output"
-          data-output={type}
-          data-emphasized={emphasized ? "true" : "false"}
-        >
-          <header>
-            <div className="sgd-builder-output-index"><span>{serve ? "1" : "2"}</span></div>
-            <div className="sgd-builder-output-title">
-              <strong>{serve ? "Serve" : "Request"}</strong>
-              <span>
-                {serve
-                  ? `${hardwareLabel} / ${activeRunMode === "docker" ? "Docker" : "Python"}`
-                  : "cURL"}
-              </span>
-            </div>
-            <div className="sgd-builder-output-actions">
-              {renderStatus(status)}
-              {(() => {
-                const copyVal = serve ? copied : curlCopied;
-                const isCopied = copyVal === "copied" || copyVal === true;
-                const isFailed = copyVal === "failed";
-                return (
-                  <button
-                    type="button"
-                    className="sgd-builder-copy"
-                    disabled={invalid}
-                    aria-label={isCopied ? "Copied" : isFailed ? "Copy failed" : "Copy command"}
-                    data-copied={isCopied ? "true" : undefined}
-                    data-copy-failed={isFailed ? "true" : undefined}
-                    onClick={serve ? handleCopy : copyCurl}
-                  >
-                    <svg className="sgd-builder-copy-glyph" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>
-                    <svg className="sgd-builder-copy-check" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.75 8.65 6.15 12.05 13.25 3.95" /></svg>
-                    <svg className="sgd-builder-copy-fail" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.55v2.75" /><circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" /></svg>
-                  </button>
-                );
-              })()}
-            </div>
-          </header>
-          {serve && runModes.length > 1 && (
-            <div className="sgd-builder-output-tabs" role="tablist" aria-label="Serve command format">
-              {runModes.map((mode) => (
-                <button
-                  type="button"
-                  role="tab"
-                  id={`${DEPLOYMENT_COMPONENT_ID}-serve-tab-${mode}`}
-                  aria-controls={`${DEPLOYMENT_COMPONENT_ID}-serve-panel`}
-                  aria-selected={activeRunMode === mode}
-                  data-selected={activeRunMode === mode ? "true" : "false"}
-                  key={mode}
-                  onClick={() => setRunMode(mode)}
-                ><span>{mode === "docker" ? "Docker" : "Python"}</span></button>
-              ))}
-            </div>
-          )}
-          {serve && Number(sel.nodes) > 1 && (
-            <div className="sgd-builder-node-fields">
-              <label>
-                <span>Head address</span>
-                <input
-                  value={builderHeadAddress}
-                  disabled={sel.hw === "xeon"}
-                  onChange={(event) => setBuilderHeadAddress(event.target.value)}
-                />
-              </label>
-              <label>
-                <span>Node rank</span>
-                {renderBuilderNumberInput({
-                  identity: "node-rank",
-                  value: builderNodeRank,
-                  min: 0,
-                  max: Number(sel.nodes) - 1,
-                  label: "Node rank",
-                  disabled: sel.hw === "xeon",
-                  onCommit: setBuilderNodeRank,
-                })}
-              </label>
-            </div>
-          )}
-          <div
-            className="sgd-builder-code"
-            role={serve && runModes.length > 1 ? "tabpanel" : undefined}
-            id={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-panel` : undefined}
-            aria-labelledby={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-tab-${activeRunMode}` : undefined}
-          >
-            <pre
-              className={expanded ? "is-expanded" : ""}
-              ref={bindOverflowX(`builder-${type}`)}
-              onScroll={(e) => syncOverflowAttr(e.currentTarget)}
-            ><code>{text}</code></pre>
-          </div>
-          {invalid && (
-            <div className="sgd-builder-output-error">
-              <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
-              <span>{errors[0]}</span>
-            </div>
-          )}
-          <footer>
-            {canExpand && (
-              <button type="button" className="sgd-builder-text-action" onClick={() => setExpanded(!expanded)}>
-                <span style={{ display: "inline-grid", alignItems: "center", justifyItems: "start" }}>
-                  <span style={{ gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px", visibility: expanded ? "hidden" : "visible" }} aria-hidden={expanded || undefined}>
-                    {renderUiIcon("chevrons-up-down", 14)}
-                    <span>Expand</span>
-                  </span>
-                  <span style={{ gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px", visibility: expanded ? "visible" : "hidden" }} aria-hidden={!expanded || undefined}>
-                    {renderUiIcon("chevrons-down-up", 14)}
-                    <span>Collapse</span>
-                  </span>
-                </span>
-              </button>
-            )}
-            <div>
-              <button type="button" className="sgd-builder-text-action" onClick={(e) => openModal("env", e.currentTarget)}>
-                {renderUiIcon("env", 14)}
-                <span>Variables</span>
-              </button>
-            </div>
-          </footer>
-        </section>
-      );
-    };
-
-    return (
-      <section
-        id={DEPLOYMENT_COMPONENT_ID}
-        className="not-prose sg-command-visualizer sgd-command-builder"
-        style={{ scrollMarginTop: "104px" }}
-        aria-label={`${config.modelName} command builder`}
-      >
-        <div className="sgd-builder-scope-tabs" role="tablist" aria-label="Command builder scope">
-          {["base", "serve", "request"].map((scope, idx, scopes) => (
-            <button
-              type="button"
-              role="tab"
-              key={scope}
-              tabIndex={builderScope === scope ? 0 : -1}
-              aria-label={scopeLabel[scope]}
-              aria-selected={builderScope === scope}
-              aria-controls={`${DEPLOYMENT_COMPONENT_ID}-controls`}
-              data-active={builderScope === scope ? "true" : "false"}
-              onClick={() => setBuilderScope(scope)}
-              onKeyDown={(e) => {
-                if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
-                e.preventDefault();
-                const nextIdx = e.key === "Home" ? 0
-                  : e.key === "End" ? scopes.length - 1
-                  : (idx + (e.key === "ArrowRight" ? 1 : -1) + scopes.length) % scopes.length;
-                setBuilderScope(scopes[nextIdx]);
-                const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
-                if (btns && btns[nextIdx]) btns[nextIdx].focus();
+          {/* Card 3: Command box (unified AR design) */}
+          <div className="sg-dep-cmd-card" style={{ ...s.card, alignItems: "flex-start" }}>
+            <div
+              className="sg-dep-cmd-title"
+              style={{
+                ...s.title,
+                display: "flex",
+                alignItems: "center",
+                boxSizing: "border-box",
+                minHeight: "36px",
+                paddingTop: "1px",
+                lineHeight: "16px",
               }}
             >
-              <span>{scopeLabel[scope]}</span>
-            </button>
-          ))}
-        </div>
+              <span>Command</span>
+            </div>
+            <div style={s.commandWrap}>
+              <div className="sg-cmd-head" style={s.commandHeader}>
+                <div className="sg-cmd-head-left" style={s.headerLeft}>
+                  <div
+                    style={s.badge(serveStatus)}
+                    title={serveStatus === "in-progress" ? "Final verification in progress" : undefined}
+                  >
+                    <span style={s.badgeDot(serveStatus)} />
+                    <span>{VERIFY_LABEL[verifyStatusOf(serveStatus)]}</span>
+                  </div>
+                  {runModes.length > 1 ? (
+                    <div style={s.runModeWrap} role="tablist" aria-label="Output format">
+                      {runModes.map((mode, index) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className="sg-command-visualizer-tab"
+                          tabIndex={activeRunMode === mode ? 0 : -1}
+                          style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
+                          onClick={() => setRunMode(mode)}
+                          onKeyDown={(e) => {
+                            if (runModes.length < 2) return;
+                            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+                            e.preventDefault();
+                            const nextIdx = e.key === "Home" ? 0
+                              : e.key === "End" ? runModes.length - 1
+                              : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
+                            setRunMode(runModes[nextIdx]);
+                            const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
+                            if (btns && btns[nextIdx]) btns[nextIdx].focus();
+                          }}
+                          role="tab"
+                          id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
+                          aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
+                          aria-selected={activeRunMode === mode}
+                        >
+                          <span>{mode === "docker" ? "Docker" : "Python"}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <span style={s.commandFormatLabel}>
+                      {activeRunMode === "docker" ? "Docker" : "Python"}
+                    </span>
+                  )}
+                </div>
+                <div className="sg-cmd-head-actions" style={s.iconRow}>
+                  <button
+                    type="button"
+                    className="sg-command-action-btn"
+                    disabled={invalid}
+                    data-copied={copied === "copied" || copied === true ? "true" : undefined}
+                    data-copy-failed={copied === "failed" ? "true" : undefined}
+                    style={{ ...s.iconButton, ...(invalid ? s.disabled : {}) }}
+                    onClick={handleCopy}
+                  >
+                    {renderCopyLabel(copied)}
+                  </button>
+                  {showCurlBtn && (
+                    <button
+                      type="button"
+                      className="sg-command-action-btn"
+                      style={s.iconButton}
+                      onClick={(e) => openModal("curl", e.currentTarget)}
+                    >
+                      {renderUiIcon("curl")}
+                      <span>cURL</span>
+                    </button>
+                  )}
+                  {showEnvBtn && (
+                    <button
+                      type="button"
+                      className="sg-command-action-btn"
+                      style={s.iconButton}
+                      onClick={(e) => openModal("env", e.currentTarget)}
+                    >
+                      {renderUiIcon("env")}
+                      <span>Env</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              {Number(sel.nodes) > 1 && (
+                <div className="sg-dep-node-fields">
+                  <label className="sg-dep-node-field">
+                    <span>Head address</span>
+                    <input
+                      className="sg-command-input"
+                      value={builderHeadAddress}
+                      disabled={sel.hw === "xeon"}
+                      onChange={(event) => setBuilderHeadAddress(event.target.value)}
+                    />
+                  </label>
+                  <label className="sg-dep-node-field sg-dep-node-rank">
+                    <span>Node rank</span>
+                    {renderBuilderNumberInput({
+                      identity: "node-rank",
+                      value: builderNodeRank,
+                      min: 0,
+                      max: Number(sel.nodes) - 1,
+                      label: "Node rank",
+                      disabled: sel.hw === "xeon",
+                      className: "sg-command-input",
+                      onCommit: setBuilderNodeRank,
+                    })}
+                  </label>
+                </div>
+              )}
+              <pre
+                className="sg-cmd-pre"
+                role={runModes.length > 1 ? "tabpanel" : undefined}
+                id={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-panel` : undefined}
+                aria-labelledby={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-tab-${activeRunMode}` : undefined}
+                style={s.commandPre}
+              >
+                {command.split("\n").map((line, i, lines) => (
+                  <span key={i} style={s.commandLine}>{line}{i < lines.length - 1 ? "\n" : ""}</span>
+                ))}
+              </pre>
+              {errors.length > 0 && (
+                <div className="sg-cmd-warn" role="alert" style={s.mtpError}>
+                  <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                    {errors.map((message, index) => <div key={index}>{message}</div>)}
+                  </div>
+                </div>
+              )}
+              {errors.length === 0 && commandWarnings.length > 0 && (
+                <div className="sg-cmd-warn" role="status" style={s.mtpWarn}>
+                  <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                    {commandWarnings.map((message, index) => <div key={index}>{message}</div>)}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
 
-        <div className="sgd-builder-main" data-scope={builderScope}>
           <div
-            id={`${DEPLOYMENT_COMPONENT_ID}-controls`}
-            className="sgd-builder-controls"
-            role="tabpanel"
-            aria-label={`${scopeLabel[builderScope]} settings`}
+            role="note"
+            className="sg-dep-footer-note sg-dep-cli-tip"
+            style={{
+              padding: "6px 12px",
+              fontSize: "12px",
+              color: isDark ? "#a1a1a1" : "#6b6b6b",
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "2px 5px",
+            }}
           >
-            {renderScopeControls()}
-          </div>
-          <div className="sgd-builder-output-rail">
-            {builderScope !== "request" && renderOutputCard("serve")}
-            {builderScope !== "serve" && renderOutputCard("request")}
+            <strong style={{ color: isDark ? "#ededed" : "#171717" }}>Tip:</strong>
+            <span>
+              {requestDims.length > 0
+                ? "Customize request options inside cURL, or see the"
+                : "For more server options, see the"}
+            </span>
+            <a
+              href="/docs/sglang-diffusion/api/cli"
+              className="sg-dep-cli-link"
+              style={{
+                color: isDark ? "#FDBA74" : "#C2410C",
+                fontWeight: 600,
+                textDecoration: "underline",
+                textUnderlineOffset: "0.34em",
+                textDecorationThickness: "1px",
+                textDecorationSkipInk: "none",
+                textDecorationColor: "currentColor",
+              }}
+            >
+              CLI reference
+            </a>
           </div>
         </div>
 
-        {builderScope === "serve" && (
-          <p className="sgd-builder-docs-tip">
-            <strong>Tip:</strong> For more server options, see the{" "}
-            <a href="/docs/sglang-diffusion/api/cli">CLI reference</a>.
-          </p>
+        {/* cURL modal (AR design + interactive diffusion request options) */}
+        {modal === "curl" && (
+          <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+              <div className="sg-modal-head" style={s.modalHeader}>
+                <div>
+                  <div style={s.modalTitle}>cURL example</div>
+                  <div style={s.modalSubtitle}>{config.modelName}</div>
+                </div>
+                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
+                  {renderUiIcon("close")}
+                </button>
+              </div>
+              <div className="sg-modal-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                {requestDims.length > 0 && (
+                  <div className="sg-curl-req-dims" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                    {requestDims.map((dim, idx) => renderBuilderRow(dim, idx > 0))}
+                    {showRequestSoftLegend && (
+                      <div role="note" className="sg-dep-soft-legend" style={s.cardNote}>
+                        <span
+                          aria-hidden="true"
+                          style={{ width: "6px", height: "6px", borderRadius: "50%", background: "#f59e0b", flexShrink: 0, marginTop: "6px" }}
+                        />
+                        <span>Amber dot indicates a request setting outside the verified matrix on this hardware.</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div style={{ ...s.commandWrap, flex: "0 0 auto" }}>
+                  <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "14px" }}>
+                    <div style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                      <div style={s.badge(requestStatus)}>
+                        <span style={s.badgeDot(requestStatus)} />
+                        <span>{VERIFY_LABEL[verifyStatusOf(requestStatus)]}</span>
+                      </div>
+                      <span style={{ fontFamily: "var(--sg-mono)", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                        {curlEndpointLabel}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="sg-command-action-btn"
+                      disabled={invalid}
+                      data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                      data-copy-failed={curlCopied === "failed" ? "true" : undefined}
+                      style={{ ...s.iconButton, ...(invalid ? s.disabled : {}) }}
+                      onClick={copyCurl}
+                    >
+                      {renderCopyLabel(curlCopied)}
+                    </button>
+                  </div>
+                  <pre className="sg-cmd-pre" style={s.commandPre}>{curlText}</pre>
+                  {invalid && (
+                    <div className="sg-cmd-warn" role="alert" style={s.mtpError}>
+                      <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                      <div>{errors[0]}</div>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="sg-modal-foot" style={s.modalFooter}>
+                <p style={s.modalFooterNote}>
+                  {curlFooterInfo.kind === "host-and-port" && (<>Host and port come from <span style={s.modalFooterCode}>CURL_HOST</span> and <span style={s.modalFooterCode}>{curlFooterInfo.portVar || "CURL_PORT"}</span>.</>)}
+                  {curlFooterInfo.kind === "host-routed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is set by the PD router.</>)}
+                  {curlFooterInfo.kind === "host-fixed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is fixed by this recipe.</>)}
+                  {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
+                  {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
+                </p>
+                <div className="sg-curl-foot-actions" style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  <button
+                    type="button"
+                    className="sg-command-action-btn sg-curl-foot-copy"
+                    disabled={invalid}
+                    data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                    data-copy-failed={curlCopied === "failed" ? "true" : undefined}
+                    style={{ ...s.iconButton, ...(invalid ? s.disabled : {}) }}
+                    onClick={copyCurl}
+                  >
+                    {renderCopyLabel(curlCopied)}
+                  </button>
+                  {showEnvBtn && (
+                    <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
+                      {renderUiIcon("env")}
+                      <span>Open Env</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
         )}
 
+        {/* Env modal (unified AR design) */}
         {modal === "env" && (
-          <div className="sg-modal-backdrop" style={s.modalBackdrop} onClick={() => setModal(null)}>
-            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Command variables" className="sg-modal-box" style={s.modalBox} onClick={(event) => event.stopPropagation()}>
+          <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
-                <div style={s.modalTitle}>Command variables</div>
-                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+                <div style={s.modalTitle}>Env / placeholder values</div>
+                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                   {renderUiIcon("close")}
                 </button>
               </div>
               <div className="sg-modal-body">
-              {["command", "curl"].map((target) => placeholderGroups[target].length > 0 && (
-                <div key={target}>
-                  <div style={s.sectionHeading}>{target === "command" ? "Serve" : "Request"}</div>
+              {placeholderGroups.curl.length > 0 && (
+                <div>
+                  <div style={{ ...s.sectionHeading, marginTop: 0 }}>cURL placeholders</div>
                   <div className="sg-modal-form-grid" style={s.formGrid}>
-                    {placeholderGroups[target].map(({ key, label }, fieldIndex) => {
-                      const inputId = `sg-dep-builder-env-${target}-${key}`;
+                    {placeholderGroups.curl.map(({ key, label }, fieldIndex) => {
+                      const inputId = `sg-dep-builder-env-curl-${key}`;
                       return (
                         <div key={key} style={s.formField}>
                           <label htmlFor={inputId} style={s.formLabel}>
@@ -4041,7 +4473,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                             id={inputId}
                             className="sg-command-input"
                             style={s.formInput}
-                            autoFocus={target === "command" && fieldIndex === 0}
+                            autoFocus={!isCoarsePointer() && fieldIndex === 0}
                             value={envDraft[key] ?? ""}
                             onChange={(event) => setEnvDraft({ ...envDraft, [key]: event.target.value })}
                           />
@@ -4050,19 +4482,47 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     })}
                   </div>
                 </div>
-              ))}
+              )}
+              {placeholderGroups.command.length > 0 && (
+                <div>
+                  <div style={s.sectionHeading}>Command placeholders</div>
+                  <div className="sg-modal-form-grid" style={s.formGrid}>
+                    {placeholderGroups.command.map(({ key, label }, fieldIndex) => {
+                      const inputId = `sg-dep-builder-env-command-${key}`;
+                      return (
+                        <div key={key} style={s.formField}>
+                          <label htmlFor={inputId} style={s.formLabel}>
+                            <span>{label}</span>
+                            <span style={s.formKeyBadge}>{key}</span>
+                          </label>
+                          <input
+                            id={inputId}
+                            className="sg-command-input"
+                            style={s.formInput}
+                            autoFocus={!isCoarsePointer() && placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                            value={envDraft[key] ?? ""}
+                            onChange={(event) => setEnvDraft({ ...envDraft, [key]: event.target.value })}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               </div>
               <div className="sg-modal-foot" style={s.modalFooter}>
-                <p style={s.modalFooterNote}>Saved locally in browser storage across cookbooks.</p>
+                <p style={s.modalFooterNote}>
+                  Host, port, and token apply to every cookbook page. Other values apply to this page.
+                </p>
                 <div className="sg-modal-actions" style={s.modalActionGrid}>
-                  <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
-                  <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}><span>Save</span></button>
+                  <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
+                  <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); closeModal(); }}><span>Save</span></button>
                 </div>
               </div>
             </div>
           </div>
         )}
-      </section>
+      </div>
     );
   }
 
@@ -4078,7 +4538,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   return (
     <div
       id={DEPLOYMENT_COMPONENT_ID}
-      style={{ ...s.container, scrollMarginTop: "104px" }}
+      style={s.container}
       className="not-prose sg-command-visualizer"
     >
       <div className="sg-visualizer-flow" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
@@ -4337,44 +4797,41 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               id={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-panel` : undefined}
               aria-labelledby={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-tab-${activeRunMode}` : undefined}
               style={s.commandPre}
-            >{command}</pre>
+            >
+              {command.split("\n").map((line, i, lines) => (
+                <span key={i} style={s.commandLine}>{line}{i < lines.length - 1 ? "\n" : ""}</span>
+              ))}
+            </pre>
             {cell && cell.warn && (
-              <div style={s.mtpWarn}>
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
                 <div>{renderWarn(cell.warn)}</div>
               </div>
             )}
             {mtpHint && (
-              <div style={s.mtpWarn}>
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
                 <div>Speculative decoding ({specAlgoName}) is on. SGLang {specDefaultMrr === 48 ? "resets" : "defaults"} <code>--max-running-requests</code> to <strong>{specDefaultMrr}</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</div>
               </div>
             )}
             {specPinnedHint && (
-              <div style={s.mtpWarn}>
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("info")}</span>
                 <div>Speculative decoding ({specAlgoName}) is on and this recipe pins <code>--max-running-requests</code> to <strong>{specMrrValue}</strong>. Adjust it to match your target concurrency. Removing the flag falls back to <strong>{specDefaultMrr}</strong>.</div>
               </div>
             )}
             {recipeId && ratingAvailable && (
               <div style={s.commandFooter} className="sg-recipe-rating-bar" aria-busy={!rating || ratingBusy}>
-                <span>
-                  Did this recipe work for you?
-                  {ratingError && (
-                    <span role="status" style={{ marginLeft: "8px", color: isDark ? "#fca5a5" : "#b91c1c" }}>
-                      {ratingError}
-                    </span>
-                  )}
-                </span>
+                <span>Did this recipe work for you?</span>
                 <div style={s.ratingGroup} role="group" aria-label="Recipe feedback">
                   <button
                     type="button"
                     className="sg-recipe-rating-btn"
-                    disabled={ratingBusy}
+                    aria-disabled={ratingBusy}
                     aria-pressed={rating ? rating.mine === "up" : false}
                     aria-label={rating ? `This recipe worked (${rating.up})` : "This recipe worked"}
                     onClick={() => castVote("up")}
-                    style={s.ratingButton("up", rating ? rating.mine === "up" : false, ratingBusy)}
+                    style={s.ratingButton("up", rating ? rating.mine === "up" : false, false)}
                   >
                     {renderUiIcon("up", 14)}
                     <span style={{ lineHeight: 1 }}>{rating ? rating.up : 0}</span>
@@ -4383,16 +4840,21 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <button
                     type="button"
                     className="sg-recipe-rating-btn"
-                    disabled={ratingBusy}
+                    aria-disabled={ratingBusy}
                     aria-pressed={rating ? rating.mine === "down" : false}
                     aria-label={rating ? `This recipe did not work (${rating.down})` : "This recipe did not work"}
                     onClick={() => castVote("down")}
-                    style={s.ratingButton("down", rating ? rating.mine === "down" : false, ratingBusy)}
+                    style={s.ratingButton("down", rating ? rating.mine === "down" : false, false)}
                   >
                     {renderUiIcon("down", 14)}
                     <span style={{ lineHeight: 1 }}>{rating ? rating.down : 0}</span>
                   </button>
                 </div>
+                {ratingError && (
+                  <span role="status" style={{ flexBasis: "100%", color: isDark ? "#fca5a5" : "#b91c1c" }}>
+                    {ratingError}
+                  </span>
+                )}
               </div>
             )}
           </>)}
@@ -4477,6 +4939,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       {/* Agentic long-context link (opt-in per page) — same scroll-only pattern. */}
       {agenticLink && (
         <div
+          className="sg-dep-footer-note"
           style={{
             padding: "0 12px 6px",
             fontSize: "12px",
@@ -4504,7 +4967,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               fontWeight: 600,
               lineHeight: "1.55",
               textAlign: "left",
-              display: "inline",
+              display: "inline-flex",
+              alignItems: "center",
             }}
           >
             <span
@@ -4537,21 +5001,21 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* cURL modal */}
       {modal === "curl" && (
-        <div className="sg-modal-backdrop" style={s.modalBackdrop} onClick={() => setModal(null)}>
-          <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+        <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+          <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div>
                 <div style={s.modalTitle}>cURL example</div>
                 <div style={s.modalSubtitle}>{modelName || "(unresolved)"}</div>
               </div>
-              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                 {renderUiIcon("close")}
               </button>
             </div>
             <div className="sg-modal-body">
               <div style={s.commandWrap}>
                 <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-                  <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                  <span style={{ fontFamily: "var(--sg-mono)", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
                     {curlEndpointLabel}
                   </span>
                   <button
@@ -4576,7 +5040,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
                 {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
               </p>
-              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => setModal("env")}>
+              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
                 {renderUiIcon("env")}
                 <span>Open Env</span>
               </button>
@@ -4587,11 +5051,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* Env modal */}
       {modal === "env" && (
-        <div className="sg-modal-backdrop" style={s.modalBackdrop} onClick={() => setModal(null)}>
-          <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+        <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+          <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div style={s.modalTitle}>Env / placeholder values</div>
-              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                 {renderUiIcon("close")}
               </button>
             </div>
@@ -4612,7 +5076,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           id={inputId}
                           className="sg-command-input"
                           style={s.formInput}
-                          autoFocus={fieldIndex === 0}
+                          autoFocus={!isCoarsePointer() && fieldIndex === 0}
                           value={envDraft[key] ?? ""}
                           onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                         />
@@ -4638,7 +5102,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           id={inputId}
                           className="sg-command-input"
                           style={s.formInput}
-                          autoFocus={placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                          autoFocus={!isCoarsePointer() && placeholderGroups.curl.length === 0 && fieldIndex === 0}
                           value={envDraft[key] ?? ""}
                           onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                         />
@@ -4651,11 +5115,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             </div>
             <div className="sg-modal-foot" style={s.modalFooter}>
               <p style={s.modalFooterNote}>
-                Values persist in browser storage across cookbooks.
+                Host, port, and token apply to every cookbook page. Other values apply to this page.
               </p>
               <div className="sg-modal-actions" style={s.modalActionGrid}>
-                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
-                <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}><span>Save</span></button>
+                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
+                <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); closeModal(); }}><span>Save</span></button>
               </div>
             </div>
           </div>
@@ -4699,11 +5163,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           accCmd = interpolate(selAcc.template, env, modelName);
         }
         return (
-          <div className="sg-modal-backdrop" style={s.modalBackdrop} onClick={() => setModal(null)}>
-            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+          <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div style={s.modalTitle}>Benchmark commands</div>
-                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                   {renderUiIcon("close")}
                 </button>
               </div>
@@ -4722,6 +5186,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         <button
                           key={a.key}
                           type="button"
+                          className="sg-command-visualizer-choice"
                           aria-pressed={a.key === selAcc.key}
                           style={{ ...s.benchChip, ...(a.key === selAcc.key ? s.benchChipActive : {}) }}
                           onClick={() => setBenchAcc(a.key)}
@@ -4765,6 +5230,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         <button
                           key={c}
                           type="button"
+                          className="sg-command-visualizer-choice"
                           aria-pressed={c === selConc}
                           style={{ ...s.benchChip, ...(c === selConc ? s.benchChipActive : {}) }}
                           onClick={() => setBenchConc(c)}
@@ -4800,7 +5266,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 <p style={s.modalFooterNote}>
                   Edit <span style={s.modalFooterCode}>CURL_HOST</span> / <span style={s.modalFooterCode}>CURL_PORT</span> in the Env panel.
                 </p>
-                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => setModal("env")}>
+                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
                   {renderUiIcon("env")}
                   <span>Open Env</span>
                 </button>
