@@ -75,7 +75,6 @@ def chunk_gated_delta_rule_fwd(
     use_init_h0 = (
         not is_intel
         and not torch.is_grad_enabled()
-        and output_indices is not None
         and single_chunk_only
         and not inplace_update
         and track_state is None
@@ -83,7 +82,6 @@ def chunk_gated_delta_rule_fwd(
         and initial_state_indices is not None
         and cu_seqlens is not None
         and q.shape[1] >= CHUNK_SIZE
-        and k.shape[-1] <= 128
     )
     if use_init_h0:
         h = None
@@ -403,7 +401,10 @@ def chunk_gated_delta_rule(
             g = g.contiguous()
         if not beta.is_contiguous():
             beta = beta.contiguous()
-        if initial_state_indices is not None and not initial_state_indices.is_contiguous():
+        if (
+            initial_state_indices is not None
+            and not initial_state_indices.is_contiguous()
+        ):
             initial_state_indices = initial_state_indices.contiguous()
         if cu_seqlens is not None and not cu_seqlens.is_contiguous():
             cu_seqlens = cu_seqlens.contiguous()
