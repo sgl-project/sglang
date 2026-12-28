@@ -948,18 +948,18 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
         #      create_weights so Triton's 64-element intermediate padding is applied;
         #    - MXFP8 accepts 32-aligned intermediate_size=192 (% 128 != 0) and raises
         #      on unsupported bias/unaligned shapes;
-        #    - _check_static_shape_078 accepts all modes across SM100/103/107
+        #    - _check_static_shape accepts all modes across SM100/103/107
         #      (including SM107 mxfp4w8a_k64);
         #    - W4A16_NVFP4 (`is_w4a16=True`) selects `nvfp4_per_token`.
         from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
             SUPPORTED_BI_MOE_MODES,
-            _check_static_shape_078,
+            _check_static_shape,
         )
         from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
 
         for arch in (100, 103, 107):
             for bi_m in SUPPORTED_BI_MOE_MODES:
-                _check_static_shape_078(bi_m, arch, e, topk, hidden, inter, True)
+                _check_static_shape(bi_m, arch, e, topk, hidden, inter, True)
 
         with get_flags().moe.override(
             runner_backend=MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT,

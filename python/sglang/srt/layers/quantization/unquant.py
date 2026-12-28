@@ -1974,11 +1974,12 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         elif get_moe_runner_backend().is_flashinfer_batch_invariant():
             from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
                 DIRECT_WEIGHT_UPDATE_ERROR,
-                flashinfer_bi_bf16_layer_unsupported_reason,
+                flashinfer_bi_layer_unsupported_reason,
             )
 
-            reason = flashinfer_bi_bf16_layer_unsupported_reason(
+            reason = flashinfer_bi_layer_unsupported_reason(
                 moe_runner_config=moe_runner_config,
+                mode="bf16",
                 with_bias=self.with_bias,
                 device=layer.w13_weight.device,
             )

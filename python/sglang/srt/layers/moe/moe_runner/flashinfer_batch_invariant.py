@@ -247,7 +247,8 @@ def flashinfer_bi_activation(config: MoeRunnerConfig) -> Any:
     )
 
 
-def _check_static_shape_078(
+# Static shape check until FlashInfer >= 0.7.9 adds ExpertConfig.hidden_size.
+def _check_static_shape(
     mode: str,
     arch: int,
     num_experts: int,
@@ -378,7 +379,7 @@ def flashinfer_bi_layer_unsupported_reason(
     try:
         _ = flashinfer_bi_activation(moe_runner_config)
         major, minor = torch.cuda.get_device_capability(dev_idx)
-        _check_static_shape_078(
+        _check_static_shape(
             mode,
             major * 10 + minor,
             moe_runner_config.num_experts or 0,
@@ -390,20 +391,6 @@ def flashinfer_bi_layer_unsupported_reason(
     except Exception as exc:
         return str(exc)
     return None
-
-
-def flashinfer_bi_bf16_layer_unsupported_reason(
-    *,
-    moe_runner_config: MoeRunnerConfig,
-    with_bias: bool,
-    device: Optional[torch.device] = None,
-) -> Optional[str]:
-    return flashinfer_bi_layer_unsupported_reason(
-        moe_runner_config=moe_runner_config,
-        mode="bf16",
-        with_bias=with_bias,
-        device=device,
-    )
 
 
 def _initial_tune_max_tokens() -> int:
