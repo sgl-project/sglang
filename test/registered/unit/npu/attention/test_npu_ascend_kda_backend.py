@@ -416,12 +416,6 @@ class TestAscendKDAExtendKernel(CustomTestCase):
             )
         return result, fwd, ssm_states, gate
 
-    def test_3d_gate_is_unflattened(self):
-        _, fwd, _, gate = self._run(torch.tensor([1, 2], dtype=torch.int32), False)
-        self.assertEqual(gate.call_args.args[0].shape, (1, 6, 8))
-        self.assertIs(fwd.call_args.args[3], gate.return_value)
-        torch.testing.assert_close(fwd.call_args.args[4], torch.full((1, 6, 2), 0.5))
-
     def test_extend_gathers_from_later_layer_view(self):
         device = "npu" if hasattr(torch, "npu") and torch.npu.is_available() else "cpu"
         original = torch.arange(3 * 4 * 2 * 4 * 4).reshape(3, 4, 2, 4, 4).bfloat16()
@@ -435,9 +429,13 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         torch.testing.assert_close(pool.cpu(), original)
 
     def test_extend_scatters_final_state_and_returns_out(self):
-        result, fwd, ssm_states, _ = self._run(
+        result, fwd, ssm_states, gate = self._run(
             torch.tensor([1, 2], dtype=torch.int32), False
         )
+        self.assertEqual(gate.call_args.args[0].shape, (1, 6, 8))
+        self.assertIs(fwd.call_args.args[3], gate.return_value)
+        torch.testing.assert_close(fwd.call_args.args[4], torch.full((1, 6, 2), 0.5))
+
         out = result
         self.assertEqual(out.shape, (6, 2, 4))
         kwargs = fwd.call_args.kwargs

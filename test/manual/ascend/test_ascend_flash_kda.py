@@ -10,11 +10,13 @@ import torch_npu  # noqa: F401  # Registers the NPU device.
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
     AscendKDAAttnBackend,
-    KDAAttnBackend,
     _AscendKDAExtendKernel,
     _flash_state_positions,
 )
-from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
+from sglang.srt.layers.attention.linear.kda_backend import (
+    KDAAttnBackend,
+    KDAKernelDispatcher,
+)
 from sglang.test.test_utils import CustomTestCase
 
 

@@ -951,10 +951,9 @@ class TestMegaMoEShared(CustomTestCase):
             NPUMXFP8MoEMethod,
         )
 
-        kernel = object.__new__(NPUMXFP8MoEMethod)
         layer = SimpleNamespace(
-            w13_kernel=kernel,
-            w2_kernel=kernel,
+            w13_kernel=NPUMXFP8MoEMethod("w13"),
+            w2_kernel=NPUMXFP8MoEMethod("w2"),
             w13_weight=torch.empty(2, 64, 128, dtype=torch.float8_e4m3fn),
             w13_weight_scale=torch.ones(2, 1, 128, 2, dtype=torch.uint8),
             w2_weight=torch.empty(2, 64, 64, dtype=torch.float8_e4m3fn),
