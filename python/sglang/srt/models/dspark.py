@@ -45,10 +45,6 @@ logger = logging.getLogger(__name__)
 
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
-_FP8_LM_HEAD_RELOAD_ERR = (
-    "Online weight updates are not supported with "
-    "--speculative-dspark-lm-head-dtype fp8."
-)
 
 
 def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -85,7 +81,6 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
             lm_head._fp8_weight_cache = w_fp8
             lm_head._fp8_wscale_cache = w_scale
             lm_head._fp8_weight_key = key
-            lm_head._derived_weight_cache_error = _FP8_LM_HEAD_RELOAD_ERR
     from sglang.kernels.arch import current_arch
 
     if (
@@ -745,11 +740,6 @@ class DSparkDraftMixin:
         # out of range. DSv4 (MoE) drafts expose this via ``num_stages``; mirror
         # that convention for dense DSpark drafts.
         self.num_stages = int(config.num_hidden_layers)
-        spec = get_spec()
-        if spec is not None and spec.speculative_dspark_lm_head_dtype == "fp8":
-            self._derived_weight_cache_error = _FP8_LM_HEAD_RELOAD_ERR
-            if self.lm_head is not None:
-                self.lm_head._derived_weight_cache_error = _FP8_LM_HEAD_RELOAD_ERR
 
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
@@ -759,10 +749,6 @@ class DSparkDraftMixin:
         if hasattr(self, "configure_embed_dtype"):
             self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
-        spec = get_spec()
-        if spec is not None and spec.speculative_dspark_lm_head_dtype == "fp8":
-            self._derived_weight_cache_error = _FP8_LM_HEAD_RELOAD_ERR
-            lm_head._derived_weight_cache_error = _FP8_LM_HEAD_RELOAD_ERR
         if self.quantize_markov_bias and isinstance(self.markov_head, VanillaMarkov):
             self.markov_head.bias_quant_dtype = (
                 get_spec().speculative_dspark_lm_head_dtype

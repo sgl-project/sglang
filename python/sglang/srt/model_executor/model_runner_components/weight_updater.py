@@ -92,7 +92,16 @@ def _unsupported_derived_weight_cache_error(
             if reason is not None:
                 return reason
     from sglang.kernels.ops.gemm.bf16_fp32 import hpc_bf16xfp32_gemm_enabled
+    from sglang.srt.runtime_context import get_context, get_spec
 
+    if (
+        get_context().is_config_namespace_published("spec")
+        and get_spec().speculative_dspark_lm_head_dtype == "fp8"
+    ):
+        return (
+            "Online weight updates are not supported with "
+            "--speculative-dspark-lm-head-dtype fp8."
+        )
     if hpc_bf16xfp32_gemm_enabled():
         return (
             "Online weight updates are not supported while the HPC-Ops "
