@@ -35,7 +35,7 @@ The adaptive mechanism has three pieces:
 
 The controller maintains **independent EMA trackers for each batch size range**, so observations at small BS don't pollute the large BS signal. Each BS range can have its own candidate steps, hysteresis thresholds, and ceiling coefficient.
 
-BS ranges are defined as lower bounds in the config file (e.g., keys `"1"` and `"8"` mean BS 1–7 uses one slot, BS 8+ uses another). `SpecRuntimeState` objects are shared across BS ranges with the same step count — each state owns CUDA graphs captured for the reachable padded batch sizes of that step.
+Slot keys are lower bounds on the batch size used for routing. With CUDA graphs enabled, the controller uses the smallest configured graph size that fits the batch. Above the largest graph size it uses the actual batch size. With graph sizes `[4, 8]` and keys `"1"` and `"8"`, a batch of 7 uses slot 8. A batch below every key uses the first slot. `SpecRuntimeState` objects are shared across ranges with the same step count. Each state owns graphs for the reachable padded sizes of that step.
 
 ```mermaid
 ---
@@ -93,18 +93,14 @@ After each verify pass, SGLang reads the accepted draft length per request, comp
 
 The decision logic is intentionally conservative:
 
-- `warmup_batches` skips the first few batches
-- `update_interval` avoids switching every batch
+- Each slot updates its EMA during `warmup_batches` when drafting is enabled. Tier changes wait until warmup ends.
+- With `warmup_batches=10` and `update_interval=5`, the first decision occurs at that slot's 15th nonempty update and the next at its 20th.
 - `down_hysteresis` and `up_hysteresis` reduce oscillation
 - `ceiling_coeff` — an optional EMA ceiling rule can cap `num_steps` proportionally to observed draft quality, preventing over-speculation at high BS
 
-Conceptually, the policy probes one step beyond the observed acceptance:
+For a positive tier, the controller first checks whether it can move down. The threshold is the previous tier minus `0.5`, or `0.5` for a previous tier of zero, plus `down_hysteresis`. Equality permits a drop.
 
-```text
-target_steps ≈ clamp(round(ema_accept_len) + 1, min(candidate_steps), max(candidate_steps))
-```
-
-So if recent requests consistently accept more drafted tokens, the policy tends to move up. If they start rejecting earlier, it tends to move down.
+If the tier did not drop, it can rise when the EMA strictly exceeds the current tier minus `0.5` plus `up_hysteresis`. For `[1, 3, 7]` with one active step and `up_hysteresis=0`, an EMA of `0.5` keeps one step and `0.6` selects three. Each direction can traverse multiple candidates.
 
 ## Usage
 
@@ -175,7 +171,7 @@ The config file is optional. When provided, each integer BS-slot key must specif
     <tr>
       <td><code>ceiling_coeff</code></td>
       <td><code>0</code> (disabled)</td>
-      <td>EMA ceiling coefficient; set &gt; 0 to cap steps proportionally to draft quality</td>
+      <td>A positive coefficient caps a held or descending tier at <code>max(1, ceil(EMA × ceiling_coeff))</code> when a lower candidate is available. An upward probe can exceed this ceiling.</td>
     </tr>
   </tbody>
 </table>
@@ -223,7 +219,7 @@ curl -s http://127.0.0.1:30000/server_info | jq '.internal_states[0] | {speculat
 ```
 
 - `speculative_num_steps` is the current active tier
-- `avg_spec_accept_length` helps explain whether the server is likely to move up or down
+- `avg_spec_accept_length` divides the reporter's total accepted tokens by its total forward count. It appears once that count is positive. The controller uses a separate moving average of accepted draft tokens for each batch-size slot.
 
 ## Tuning tips
 
