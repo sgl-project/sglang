@@ -9,6 +9,7 @@ the fused top-k transform hands the attention backend.
 
 import logging
 from functools import lru_cache
+from importlib.resources import files
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -55,6 +56,18 @@ def model_shape_supported(
     )
 
 
+def flashinfer_has_kernel() -> bool:
+    """Checks the kernel sources too: the FlashInfer 0.7.8 wheel has the Python
+    API without them, and the JIT build then fails."""
+    try:
+        from flashinfer.dsa_indexer import dsa_indexer_det_topk  # noqa: F401
+
+        package = files("flashinfer.experimental.sm120_dsa_indexer")
+    except ImportError:
+        return False
+    return package.joinpath("csrc", "binding.cu").is_file()
+
+
 @lru_cache(maxsize=1)
 def runtime_ok() -> bool:
     """Whether this process serves the fused indexer: SM12x and a FlashInfer
@@ -70,10 +83,8 @@ def runtime_ok() -> bool:
 
     if torch.cuda.get_device_capability()[0] != 12:
         return False
-    try:
-        from flashinfer.dsa_indexer import dsa_indexer_det_topk  # noqa: F401
-    except ImportError:
-        return _refuse("FlashInfer has no dsa_indexer")
+    if not flashinfer_has_kernel():
+        return _refuse("FlashInfer does not ship the SM120 DSA indexer kernel")
     logger.info("SM120 fused DSA indexer enabled")
     return True
 

@@ -23,9 +23,14 @@ def _skip_reason():
         return "the fused indexer is SM12x-only"
     try:
         import deep_gemm  # noqa: F401
-        from flashinfer.dsa_indexer import dsa_indexer_det_topk  # noqa: F401
     except ImportError as exc:
         return f"missing dependency: {exc}"
+    from sglang.srt.layers.attention.dsa.sm120_fused_indexer import (
+        flashinfer_has_kernel,
+    )
+
+    if not flashinfer_has_kernel():
+        return "FlashInfer does not ship the SM120 DSA indexer kernel"
     return None
 
 
