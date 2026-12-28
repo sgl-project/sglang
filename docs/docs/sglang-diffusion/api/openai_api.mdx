@@ -369,6 +369,18 @@ model-specific `enable_audio` field (form field or `extra_body`, default `true`)
 set to `false` gives a silent output.
 </Note>
 
+**Create a video with keyboard actions (ABot-World Iris)**
+
+For [ABot-World Iris](/docs/sglang-diffusion/api/cli#offline-action-conditioned-video),
+send one initial image and an ordered list of key combinations to `POST /v1/videos`.
+Actions are inputs, not robot commands returned by the action API. In a multipart
+request, repeat `action_sequence[]` once per block. For example, add
+`-F 'action_sequence[]=W' -F 'action_sequence[]=D'` to the image upload above.
+
+Omit `seconds` and `num_frames` to infer the duration from the actions.
+Each block adds 12 frames after the initial frame, so two blocks produce
+25 frames at the default 12 FPS. An explicit frame count must match the sequence.
+
 #### MP4 encoding
 
 `x264_preset` picks the libx264 preset for the returned MP4: `ultrafast`,

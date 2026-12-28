@@ -9,12 +9,15 @@
 //! serialized element by element, so no row, string or JSON value is built
 //! first.
 
+use std::sync::Arc;
+
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
 use serde::ser::{SerializeMap, SerializeSeq}; // codespell:ignore ser
 use serde::{Serialize, Serializer};
 
 use super::frame::CoreOutput;
+use crate::message::prompt_columns::PromptColumn;
 use crate::message::request::FlatTopLogprobs;
 use crate::message::response::{LeF32s, LeI32s};
 
@@ -74,6 +77,7 @@ pub(crate) struct TopLogprobKeys {
     top_logprobs_num: usize,
     flat: FlatTopLogprobs,
     prompt: Option<PromptTopLogprobs>,
+    columns: Option<Arc<[PromptColumn]>>,
 }
 
 impl TopLogprobKeys {
@@ -89,6 +93,7 @@ impl TopLogprobKeys {
             top_logprobs_num,
             flat,
             prompt: None,
+            columns: None,
         })
     }
 
@@ -96,6 +101,13 @@ impl TopLogprobKeys {
     /// nothing is copied but their row lengths), when a key needs them: the
     /// flat prompt keys or the weights. Nested rows need no cache.
     pub(crate) fn observe(&mut self, delta: &CoreOutput) {
+        if let Some(columns) = delta
+            .extras
+            .as_deref()
+            .and_then(|ex| ex.in_prompt_columns.as_ref())
+        {
+            self.columns = Some(columns.clone());
+        }
         if let Some(extras) = delta.extras.as_deref()
             && !extras.in_top_lens.is_empty()
             && (self.flat.prompt || extras.in_top_weights.is_some())
@@ -117,6 +129,7 @@ impl TopLogprobKeys {
     pub(crate) fn frame(&self, output: &mut CoreOutput, finished: bool) -> Option<FrameKeys> {
         let mut keys = FrameKeys {
             b64: self.flat.b64,
+            columns: self.columns.clone(),
             input: None,
             weights: None,
             output: None,
@@ -154,7 +167,11 @@ impl TopLogprobKeys {
         if self.flat.output {
             keys.output = self.output_rows(output, finished);
         }
-        (keys.input.is_some() || keys.weights.is_some() || keys.output.is_some()).then_some(keys)
+        (keys.input.is_some()
+            || keys.weights.is_some()
+            || keys.output.is_some()
+            || keys.columns.is_some())
+        .then_some(keys)
     }
 }
 
@@ -227,16 +244,27 @@ struct Weights {
 #[derive(Debug)]
 pub(crate) struct FrameKeys {
     b64: bool,
+    columns: Option<Arc<[PromptColumn]>>,
     input: Option<FlatRows>,
     weights: Option<Weights>,
     output: Option<FlatRows>,
 }
 
 impl FrameKeys {
+    /// Structured response fields take precedence over an extension's choice of name.
+    pub(crate) fn retain_prompt_columns(&mut self, available: impl Fn(&str) -> bool) {
+        if let Some(columns) = &self.columns {
+            let allowed = |column: &PromptColumn| available(&column.layout.name);
+            if !columns.iter().all(&allowed) {
+                self.columns = Some(columns.iter().filter(|c| allowed(c)).cloned().collect());
+            }
+        }
+    }
+
     /// Whether the frame carries a whole prompt's worth of entries, whose
     /// rendering scales with the prompt.
     pub(crate) fn has_prompt_rows(&self) -> bool {
-        self.input.is_some() || self.weights.is_some()
+        self.input.is_some() || self.weights.is_some() || self.columns.is_some()
     }
 }
 
@@ -347,6 +375,11 @@ impl FlatRows {
 impl Serialize for FrameKeys {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
+        if let Some(columns) = &self.columns {
+            for column in columns.iter() {
+                map.serialize_entry(&column.layout.name, column)?;
+            }
+        }
         if let Some(input) = &self.input {
             input.serialize_entries(&mut map, self.b64)?;
         }
@@ -372,5 +405,109 @@ impl Serialize for FrameKeys {
             output.serialize_entries(&mut map, self.b64)?;
         }
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod prompt_column_tests {
+    use super::*;
+    use crate::message::prompt_columns::{PromptColumnLayout, PromptDtype};
+    use crate::message::response::{BatchHeader, for_each_chunk, frame_decode_batch_cols};
+
+    #[test]
+    fn prompt_columns_match_python_across_schemas_and_stream_frames() {
+        let (fixture, events) = crate::api_server::core::frame_metadata_case("prompt_columns");
+        assert_eq!(events.len(), 5);
+        for event in events {
+            let expected = fixture["meta_info"][event.rid.as_str()]
+                .as_object()
+                .unwrap();
+            let prompt = CoreOutput::from(event);
+            for flat in [
+                FlatTopLogprobs::default(),
+                FlatTopLogprobs {
+                    prompt: true,
+                    output: false,
+                    b64: true,
+                },
+            ] {
+                let mut keys = TopLogprobKeys::new(true, 2, flat).unwrap();
+                let mut first = prompt.clone();
+                let mut later = CoreOutput::default();
+                for (frame, finished) in [(&mut first, false), (&mut later, true)] {
+                    keys.observe(frame);
+                    let rendered = serde_json::to_value(keys.frame(frame, finished)).unwrap();
+                    let mut reported = rendered.as_object().cloned().unwrap_or_default();
+                    reported.retain(|name, _| !KEYS.contains(&name.as_str()));
+                    assert_eq!(&reported, expected);
+                }
+            }
+        }
+    }
+
+    fn field(name: &str, rows: u32, width: u16) -> PromptColumnLayout {
+        PromptColumnLayout {
+            name: name.to_owned(),
+            dtype: PromptDtype::F32,
+            rows,
+            width,
+        }
+    }
+
+    fn header(layouts: Vec<Vec<PromptColumnLayout>>) -> BatchHeader {
+        BatchHeader {
+            rids: vec!["a".into(), "b".into()],
+            tok_lens: vec![0; 2],
+            finish_reasons: vec![None; 2],
+            prompt_tokens: vec![3, 4],
+            cached_tokens: vec![0; 2],
+            reasoning_tokens: vec![0; 2],
+            in_prompt_columns: layouts,
+            ..Default::default()
+        }
+    }
+
+    fn rejects(header: &[u8], data: &[u8]) {
+        let packet = frame_decode_batch_cols(header, &[data]);
+        let result = for_each_chunk(&packet.slice(1..), |_| panic!("invalid row routed"));
+        assert!(!result.ok);
+        assert_eq!(result.rids.len(), 2);
+    }
+
+    #[test]
+    fn prompt_columns_reject_invalid_layouts_before_routing_any_row() {
+        for fields in [
+            vec![vec![field("input_score", 0, 1)]], // short request column
+            vec![vec![], vec![field("id", 0, 0)]],
+            vec![vec![], vec![field("input_top_logprobs_val_flat", 0, 0)]],
+            vec![vec![], vec![field("input_score", 0, 1025)]],
+            vec![
+                vec![],
+                vec![field("input_score", 0, 1), field("input_score", 0, 1)],
+            ],
+            vec![
+                vec![],
+                vec![field("input_score", 0, 0), field("input_other", 1, 0)],
+            ],
+            vec![
+                vec![],
+                (0..33)
+                    .map(|i| field(&format!("input_value{i}"), 0, 0))
+                    .collect(),
+            ],
+            vec![vec![], vec![field("input_score", 1, 1)]], // truncated data
+        ] {
+            rejects(&rmp_serde::to_vec(&header(fields)).unwrap(), &[]);
+        }
+        let mut h = header(vec![vec![], vec![field("input_score", 0, 0)]]);
+        h.in_lp_lens = vec![0, 2]; // two prompt positions require a scored row
+        rejects(&rmp_serde::to_vec(&h).unwrap(), &[0; 16]);
+        let h = header(vec![vec![], vec![field("input_score", 0, 0)]]);
+        let encoded = rmp_serde::to_vec(&h).unwrap();
+        rejects(&encoded, &[0]); // stray byte
+        let mut unknown = encoded;
+        let dtype = unknown.windows(3).position(|w| w == b"f32").unwrap();
+        unknown[dtype..dtype + 3].copy_from_slice(b"bad");
+        rejects(&unknown, &[]); // unknown dtype
     }
 }

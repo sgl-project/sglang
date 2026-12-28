@@ -197,6 +197,9 @@ impl CoreOutput {
             extras.in_lp_idx = delta_extras.in_lp_idx.clone();
             extras.in_lp_txt = delta_extras.in_lp_txt.clone();
         }
+        if delta_extras.in_prompt_columns.is_some() {
+            extras.in_prompt_columns = delta_extras.in_prompt_columns.clone();
+        }
         // The values, ids and weights are slices of the frame: cloning them
         // copies no elements.
         if !delta_extras.in_top_lens.is_empty() {
@@ -281,7 +284,8 @@ struct DeltaFields<'a> {
 ///
 /// Expected lifecycle states are values rather than transport errors so each
 /// adapter can render them according to its own protocol.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Peers send it to each other msgpack-encoded (`HealthCheckReq`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum HealthStatus {
     Healthy,
     NotReady,

@@ -158,17 +158,23 @@ class TestOnlineWeightUpdate(CustomTestCase):
         self.assertLess(((out - ref).norm() / ref.norm()).item(), 1e-2)
 
     def test_refresh_is_a_no_op_for_other_draft_workers(self):
-        """Every EAGLEWorkerV2 subclass forwards the refresh; draft workers without
-        an NVFP4 copy (standalone skips __init__, frozen-KV has no override) must not raise."""
+        """Workers without an NVFP4 draft lm_head copy (StandaloneWorkerV2 never
+        quantizes; FrozenKVMTPWorkerV2 inherits BaseSpecWorker's no-op; non-last PP
+        EAGLEWorkerV2 has draft_runner=None) must not raise."""
         from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import (
-            FrozenKVMTPDraftWorker,
+            FrozenKVMTPWorkerV2,
         )
-        from sglang.srt.speculative.standalone_worker_v2 import StandaloneDraftWorker
+        from sglang.srt.speculative.standalone_worker_v2 import StandaloneWorkerV2
 
-        self.assertFalse(StandaloneDraftWorker.draft_lm_head_nvfp4)
-        FrozenKVMTPDraftWorker.refresh_weight_copies(SimpleNamespace())
+        self.assertFalse(StandaloneWorkerV2.draft_lm_head_nvfp4)
+        FrozenKVMTPWorkerV2.refresh_weight_copies(SimpleNamespace())
         eagle_worker_v2.EAGLEWorkerV2.refresh_weight_copies(
-            SimpleNamespace(_draft_worker=None)
+            SimpleNamespace(
+                draft_lm_head_nvfp4=False,
+                draft_runner=None,
+                target_worker=None,
+                hot_token_id=None,
+            )
         )
 
 
