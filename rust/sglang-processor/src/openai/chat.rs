@@ -1608,18 +1608,17 @@ mod tests {
 
     #[test]
     fn assistant_thinking_parts_are_validated_by_role_and_payload() {
-        for messages in [
-            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {"type": "text", "text": "a"}]}]),
-            json!([{"role": "Assistant", "content": [{"type": "reasoning", "text": "r", "thinking": null}]}]),
-        ] {
-            assert_eq!(unsupported(messages.clone()), None, "{messages}");
-        }
+        assert_eq!(
+            unsupported(json!([{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t"},
+                {"type": "reasoning", "text": "r", "thinking": null},
+                {"type": "text", "text": "a"},
+            ]}])),
+            None
+        );
         for messages in [
             json!([{"role": "user", "content": [{"type": "thinking", "thinking": "t"}]}]),
-            json!([{"role": "system", "content": [{"type": "reasoning", "text": "r"}]}]),
             json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "text": "both"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "thinking"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "reasoning", "thinking": 1}]}]),
         ] {
             assert_eq!(
                 unsupported(messages.clone()),

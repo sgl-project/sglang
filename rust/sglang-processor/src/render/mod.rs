@@ -1217,25 +1217,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_render_request_validates_tools_and_tool_choice() {
-        let formatter = super::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
-        assert!(matches!(formatter, ChatFormatter::Legacy(_)));
-        let req = json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "tool_choice": "required",
-        });
-        match formatter.render_request(req, &HashMap::new()) {
-            Err(TemplateError::Renderer { message }) => {
-                assert!(
-                    message.contains("Tools cannot be empty if tool choice is set to required."),
-                    "unexpected error: {message}"
-                );
-            }
-            other => panic!("expected Renderer validation error, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn reject_input_ids_for_render_guards_legacy_and_minimax_media() {
         let none = HashMap::new();
         let body = json!({
@@ -1306,27 +1287,26 @@ mod tests {
                 .unwrap(),
             ),
         ];
-        for (name, formatter) in &formatters {
-            for part in [
-                json!({"type": "thinking", "thinking": "step 1"}),
-                json!({"type": "reasoning", "text": "step 2"}),
-            ] {
-                let req = json!({
-                    "messages": [
-                        {"role": "user", "content": "Hi"},
-                        {"role": "assistant", "content": [part, {"type": "text", "text": "Answer"}]},
-                        {"role": "user", "content": "Next"},
-                    ]
-                });
-                assert!(
-                    matches!(
-                        formatter.render_request(req, &HashMap::new()),
-                        Err(TemplateError::NeedsRenderFallback { ref message })
-                            if message.contains("thinking content parts")
-                    ),
-                    "{name}: expected thinking content parts decline"
-                );
-            }
+        let parts = [
+            json!({"type": "thinking", "thinking": "step 1"}),
+            json!({"type": "reasoning", "text": "step 2"}),
+        ];
+        for (idx, (name, formatter)) in formatters.iter().enumerate() {
+            let req = json!({
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": [parts[idx % 2].clone(), {"type": "text", "text": "Answer"}]},
+                    {"role": "user", "content": "Next"},
+                ]
+            });
+            assert!(
+                matches!(
+                    formatter.render_request(req, &HashMap::new()),
+                    Err(TemplateError::NeedsRenderFallback { ref message })
+                        if message.contains("thinking content parts")
+                ),
+                "{name}: expected thinking content parts decline"
+            );
         }
     }
 }

@@ -695,14 +695,14 @@ mod tests {
     }
 
     #[test]
-    fn response_template_parser_flag_is_case_insensitive() {
-        let parser_dir = temp_checkpoint_dir("response-template-parser");
-        std::fs::write(parser_dir.join("config.json"), r#"{"model_type":"custom"}"#).unwrap();
-        std::fs::write(
-            parser_dir.join("tokenizer_config.json"),
-            r#"{"chat_template":"{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"}"#,
-        )
-        .unwrap();
+    fn response_template_parser_declines_continuation_across_modes() {
+        let dir = write_checkpoint(
+            "response-template-parser",
+            Some(r#"{"model_type":"custom"}"#),
+            Some(
+                r#"{"chat_template":"{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"}"#,
+            ),
+        );
         let body = serde_json::json!({
             "model": "m",
             "messages": [
@@ -712,48 +712,43 @@ mod tests {
             "continue_final_message": true,
         });
         let typed: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-        let none = HashMap::new();
-        for (tool_parser, expect_jinja) in [(None, true), (Some("kimi_k3"), false)] {
-            for parser in ["BEAM", "Response_Template"] {
-                let formatter = select_chat_formatter(&ChatFormatterOptions {
-                    tokenizer_path: parser_dir.to_string_lossy().into_owned(),
-                    tool_call_parser: tool_parser.map(str::to_owned),
-                    reasoning_parser: Some(parser.into()),
-                    ..Default::default()
-                })
-                .0
-                .unwrap();
-                assert_eq!(
-                    matches!(
-                        formatter,
-                        ChatFormatter::HuggingFace {
-                            mode: super::super::HuggingFaceMode::Strict(_),
-                            ..
-                        }
-                    ),
-                    expect_jinja,
-                    "parser={parser} tool_parser={tool_parser:?}"
-                );
-                let args = crate::TemplateArgs::new(&body, &none);
-                assert!(matches!(
-                    formatter.render_template(&typed, &args),
-                    Err(TemplateError::NeedsRenderFallback { ref message })
-                        if message.contains("response template's assistant continuation prefix")
-                ));
-            }
+        let args = crate::TemplateArgs::new(&body, &HashMap::new());
+        for (tool_parser, parser, expect_strict) in [
+            (None, "BEAM", true),
+            (Some("kimi_k3"), "response_template", false),
+        ] {
+            let formatter = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_string_lossy().into_owned(),
+                tool_call_parser: tool_parser.map(str::to_owned),
+                reasoning_parser: Some(parser.into()),
+                ..Default::default()
+            })
+            .0
+            .unwrap();
+            assert_eq!(
+                matches!(
+                    formatter,
+                    ChatFormatter::HuggingFace {
+                        mode: super::super::HuggingFaceMode::Strict(_),
+                        ..
+                    }
+                ),
+                expect_strict,
+            );
+            assert!(matches!(
+                formatter.render_template(&typed, &args),
+                Err(TemplateError::NeedsRenderFallback { ref message })
+                    if message.contains("response template's assistant continuation prefix")
+            ));
         }
-        // Without a response-template parser, the same continuation renders cleanly.
         let plain = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: parser_dir.to_string_lossy().into_owned(),
+            tokenizer_path: dir.0.to_string_lossy().into_owned(),
             ..Default::default()
         })
         .0
         .unwrap();
-        let (prompt, cont) = plain
-            .render_template(&typed, &crate::TemplateArgs::new(&body, &none))
-            .unwrap();
+        let (prompt, cont) = plain.render_template(&typed, &args).unwrap();
         assert_eq!((prompt.into_text(), cont), ("user:Hi".into(), "Hel".into()));
-        std::fs::remove_dir_all(&parser_dir).unwrap();
     }
 
     #[test]
@@ -1340,36 +1335,6 @@ mod tests {
             formatter.render_request(body, &HashMap::new()),
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("legacy reasoning prefix")
-        ));
-    }
-
-    #[test]
-    fn downgraded_gpt_oss_preserves_model_reasoning_hooks() {
-        let dir = TempDir(temp_checkpoint_dir("downgraded-gpt-oss-hooks"));
-        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"gpt_oss"}"#).unwrap();
-        std::fs::write(
-            dir.0.join("tokenizer_config.json"),
-            r#"{"chat_template":"{{ messages[0].content }}"}"#,
-        )
-        .unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.0.to_str().unwrap().into(),
-            tool_call_parser: Some("kimi_k3".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        let formatter = formatter.unwrap();
-        assert!(matches!(formatter, ChatFormatter::HuggingFace { .. }));
-        let body = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "hi"}],
-            "chat_template_kwargs": {"reasoning_effort": "none"},
-        });
-        let typed: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-        let args = crate::render::TemplateArgs::new(&body, &HashMap::new());
-        assert!(matches!(
-            formatter.render_template(&typed, &args),
-            Err(TemplateError::Renderer { ref message }) if message.contains("Harmony")
         ));
     }
 

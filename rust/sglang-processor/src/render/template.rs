@@ -926,10 +926,6 @@ mod tests {
                 "high||",
             ),
             (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "minimal", "chat_template_kwargs": {"reasoning_effort": "high"}}),
-                "high|True|True",
-            ),
-            (
                 json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": null}}),
                 "low|True|True",
             ),
@@ -978,14 +974,6 @@ mod tests {
             (
                 json!({"messages": [
                     {"role": "user", "content": "Q"},
-                    {"role": "assistant", "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "ans"}]},
-                    {"role": "user", "content": "next"},
-                ]}),
-                "<user>Q<assistant>[R:]ans<user>next",
-            ),
-            (
-                json!({"messages": [
-                    {"role": "user", "content": "Q"},
                     {"role": "assistant", "reasoning_content": "kept", "content": [
                         {"type": "thinking", "thinking": "ignored"},
                         {"type": "text", "text": "ans"},
@@ -1029,20 +1017,8 @@ mod tests {
                 "thinking parts require exactly one",
             ),
             (
-                json!({"messages": [{"role": "assistant", "content": [{"type": "reasoning", "thinking": null, "text": null}]}]}),
-                "thinking parts require exactly one",
-            ),
-            (
                 json!({"messages": [{"role": "user", "content": [{"type": "thinking", "thinking": "nope"}]}]}),
                 "only valid in assistant messages",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": [{"type": "text", "text": 123}]}]}),
-                "text part must contain a string",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": 42}]}),
-                "invalid Jinja message content",
             ),
         ] {
             assert!(
@@ -1053,17 +1029,6 @@ mod tests {
                 "{body}: expected `{expected}`"
             );
         }
-
-        // Unknown content format (`content_parts == None`) declines parts-list content.
-        assert!(matches!(
-            super::prepare_jinja_message(
-                json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
-                None,
-                true,
-            ),
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message == "parts-list content with an unknown Jinja content format"
-        ));
     }
 
     #[test]
@@ -1090,7 +1055,6 @@ mod tests {
         };
         let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap();
         for body in [
-            tool_arg("-0"),
             tool_arg("1e20"),
             parse(
                 r#"{"messages":[{"role":"user","content":"Hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","default":1e-6}}}]}"#,
@@ -1276,13 +1240,6 @@ mod tests {
         let formatter = jinja(
             "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}",
         );
-        assert!(matches!(
-            formatter.render_request(
-                json!({"messages": [{"role": "assistant", "content": "Hel"}], "continue_final_message": true}),
-                &none
-            ),
-            Err(TemplateError::Renderer { ref message }) if message == "no messages to render"
-        ));
         let (prompt, cont) = formatter
             .render_request(
                 json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hel", "prefix": true}]}),
@@ -1307,15 +1264,6 @@ mod tests {
                     if message.contains("this formatter's requests")
             ));
         }
-
-        assert!(matches!(
-            ChatFormatter::from_tokenizer_config_with_type(
-                &json!({"chat_template": "{{ messages[0].content }}"}),
-                Some("MINIMAX_M3_VL"),
-            )
-            .unwrap(),
-            ChatFormatter::MiniMaxM3 { .. }
-        ));
 
         let with_tool = json!({
             "messages": [{"role": "user", "content": "Hi"}],

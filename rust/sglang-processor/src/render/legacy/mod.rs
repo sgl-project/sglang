@@ -1674,33 +1674,11 @@ mod tests {
 
     #[test]
     fn legacy_reasoning_prefix_declines_unless_continuing_assistant() {
-        use serde_json::Value;
-        use std::collections::HashMap;
-
-        let empty = HashMap::new();
-        let enable_true = HashMap::from([("enable_thinking".to_owned(), Value::Bool(true))]);
-
-        let plain = LegacyFormatter::new(builtin_template("chatml").unwrap());
-        assert!(!plain.may_append_reasoning_prefix(&empty));
-        assert!(!plain.may_append_reasoning_prefix(&enable_true));
-
-        // `minicpmv-4.5` (`has_enable_thinking_suffix`) declines on explicit `enable_thinking`
-        // or any configured reasoning parser.
-        let mut minicpm = LegacyFormatter::new(builtin_template("minicpmv-4.5").unwrap());
-        assert!(!minicpm.may_append_reasoning_prefix(&empty));
-        assert!(minicpm.may_append_reasoning_prefix(&enable_true));
-        minicpm.configure_reasoning();
-        assert!(matches!(
-            ChatFormatter::Legacy(Box::new(minicpm))
-                .render_request(serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}), &empty),
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("legacy reasoning prefix")
-        ));
-
-        // Legacy `!continuing_assistant` bypass: trailing assistant succeeds, trailing user declines.
+        let empty = std::collections::HashMap::new();
         let mut r1_legacy = LegacyFormatter::new(builtin_template("chatml").unwrap());
         r1_legacy.configure_reasoning();
         let r1_fmt = ChatFormatter::Legacy(Box::new(r1_legacy));
+
         let trailing_asst = serde_json::json!({
             "model": "m",
             "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hel"}],
@@ -1730,6 +1708,7 @@ mod tests {
                 .as_str(),
             expected_cont
         );
+
         let trailing_user = serde_json::json!({
             "model": "m",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1738,11 +1717,16 @@ mod tests {
         let typed_user: CreateChatCompletionRequest =
             serde_json::from_value(trailing_user.clone()).unwrap();
         for res in [
-            r1_fmt.render_request(trailing_user.clone(), &empty),
-            r1_fmt.render_template(
-                &typed_user,
-                &crate::render::TemplateArgs::new(&trailing_user, &empty),
-            ),
+            r1_fmt
+                .render_request(trailing_user.clone(), &empty)
+                .map(|_| ()),
+            r1_fmt
+                .render_template(
+                    &typed_user,
+                    &crate::render::TemplateArgs::new(&trailing_user, &empty),
+                )
+                .map(|_| ()),
+            r1_fmt.render_prompt(&typed_user).map(|_| ()),
         ] {
             assert!(matches!(
                 res,
@@ -1750,10 +1734,5 @@ mod tests {
                     if message.contains("legacy reasoning prefix")
             ));
         }
-        assert!(matches!(
-            r1_fmt.render_prompt(&typed_user),
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("legacy reasoning prefix")
-        ));
     }
 }

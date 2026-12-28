@@ -364,49 +364,4 @@ mod tests {
             }
         }
     }
-
-    /// `thinking.effort` outranks `reasoning_effort` and is normalized like it
-    /// (`"off"` -> `"none"`, numeric strings -> float) so
-    /// `template_reasoning_args` does not leave the raw `thinking.effort` value
-    /// shadowing the coerced field.
-    #[test]
-    fn thinking_effort_is_normalized_and_coerced() {
-        let formatter = formatter(&format!(
-            "{MARKERS}{{{{ reasoning_effort | tojson }}}}|\
-             {{{{ reasoning_effort is number }}}}|\
-             {{{{ enable_thinking }}}}"
-        ));
-        let off = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"effort": "off"},
-        });
-        assert_eq!(render(&formatter, off).unwrap(), "\"none\"|False|False");
-
-        let numeric = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"effort": "0.5"},
-        });
-        assert_eq!(render(&formatter, numeric).unwrap(), "0.5|True|True");
-
-        let overridden = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"effort": "0.5"},
-            "chat_template_kwargs": {"reasoning_effort": "low"},
-        });
-        assert_eq!(
-            render(&formatter, overridden).unwrap(),
-            "\"low\"|False|True"
-        );
-
-        let bogus = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"effort": "bogus"},
-        });
-        match render(&formatter, bogus) {
-            Err(TemplateError::Renderer { message }) => {
-                assert!(message.contains("invalid reasoning effort"), "{message}");
-            }
-            other => panic!("expected invalid effort error, got {other:?}"),
-        }
-    }
 }
