@@ -440,6 +440,48 @@ class NPUW4A4MXFP4MoEMethod(_NPUMoEMethodBase):
     ) -> None:
         self._validate_weight_prefix(layer, weight_prefix)
 
+        # Only the ascend_ops dispatcher selects the MegaMoE weight layout.
+        from sglang.srt.layers.moe.utils import AscendOpsConfig
+
+        config = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
+        fused = isinstance(config, AscendOpsConfig) and config.uses_fused_op
+        customize_dtype = None
+        if fused:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if (
+                not is_npu_arch35()
+                or config.prefill != "fused_op"
+                or config.decode != "fused_op"
+                or layer.moe_tp_size != 1
+            ):
+                raise ValueError(
+                    "W4A4 MegaMoE requires Arch35, MoE TP=1, and fused_op "
+                    "in both phases because its W2 layout differs from ordinary GMM"
+                )
+            if type(layer.w13_kernel) is not type(layer.w2_kernel):
+                raise ValueError(
+                    "Arch35 W4A4 MegaMoE requires homogeneous W13/W2 formats"
+                )
+            if any(
+                getattr(layer, f"{weight_prefix}_{suffix}", None) is not None
+                for suffix in (
+                    "bias",
+                    "weight_bias",
+                    "scale_bias",
+                    "weight_offset",
+                    "weight_scale_second",
+                )
+            ):
+                raise ValueError("W4A4 MegaMoE requires unbiased MXFP4 expert weights")
+            if type(self.hidden_states_quantizer.quant_dtype) is not int:
+                raise RuntimeError("W4A4 MegaMoE requires the torch_npu FP4 enum")
+            # CANN consumes packed NZ for W13 and unpacked NZ for W2.
+            if weight_prefix == "w2":
+                customize_dtype = torch.float8_e4m3fn
+
         weight = getattr(layer, f"{weight_prefix}_weight")
         if weight.dtype != torch.uint8:
             # Only packed uint8 is an offline checkpoint, not arbitrary dtypes.
@@ -456,9 +498,23 @@ class NPUW4A4MXFP4MoEMethod(_NPUMoEMethodBase):
             )
 
         weight_scale = getattr(layer, f"{weight_prefix}_weight_scale")
-        weight.data, weight_scale.data = prepare_mxfp4_moe_weight(
-            weight.data, weight_scale.data, customize_dtype=None
+        prepared_weight, prepared_scale = prepare_mxfp4_moe_weight(
+            weight.data, weight_scale.data, customize_dtype=customize_dtype
         )
+        if fused:
+            import torch_npu
+
+            weight_format = torch_npu.get_npu_format(prepared_weight)
+            expected_formats = (29, 50, 51) if weight_prefix == "w2" else (29,)
+            if (
+                int(getattr(weight_format, "value", weight_format))
+                not in expected_formats
+            ):
+                raise RuntimeError(
+                    f"W4A4 MegaMoE {weight_prefix} requires NZ format "
+                    f"{expected_formats}, got {weight_format}"
+                )
+        weight.data, weight_scale.data = prepared_weight, prepared_scale
 
         # There is no FP4 dispatch path, including under DeepEP low latency.
         # Keep BF16 dispatch and quantize immediately before each GMM.

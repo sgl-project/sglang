@@ -200,14 +200,14 @@ export const config = (() => {
         'source /usr/local/Ascend/ascend-toolkit/set_env.sh',
         'source /usr/local/Ascend/nnal/atb/set_env.sh',
       ];
-      return `${npuSetup.join('\n')}\n\n${npuEnv.map((env) => `export ${env}`).join('\n')}\n\npython3 -m sglang.launch_server \\\n${npuFlags.map((flag) => `  ${flag}`).join(' \\\n')}`;
+      return `${npuSetup.join('\n')}\n\n${npuEnv.map((env) => `export ${env}`).join('\n')}\n\nsglang serve \\\n${npuFlags.map((flag) => `  ${flag}`).join(' \\\n')}`;
     }
 
     const quantSuffix = quantization === 'fp8' ? '-FP8' : '';
     const thinkingSuffix = thinking === 'thinking' ? '-Thinking' : '-Instruct';
     const modelName = `Qwen/Qwen3-Next-${modelSizeConfig.baseName}${thinkingSuffix}${quantSuffix}`;
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelName}`;
 
     if (hardware === 'xeon') {

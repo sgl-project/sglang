@@ -108,6 +108,7 @@ def _mtp_make_draft_pool(target, allocator, kind, start_layer):
     kvc = KVCacheConfigurator.__new__(KVCacheConfigurator)
     kvc.device = target.device
     kvc.is_draft_worker = True
+    kvc.token_to_kv_pool = None
     kvc.page_size = _GATHER_PAGE_SIZE
     kvc.use_mla_backend = kind == "mla"
     kvc.kv_cache_dtype = _GATHER_DTYPE
