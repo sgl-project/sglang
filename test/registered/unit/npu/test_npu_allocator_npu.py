@@ -69,6 +69,10 @@ class TestAllocExtend(CustomTestCase):
         self.assertEqual(out.dtype, torch.int32)
         self.assertEqual(out.shape, (3,))
         self.alloc_extend_indices.assert_called_once()
+        self.assertEqual(self.alloc_extend_indices.call_args.args[-1], 3)
+        self.assertEqual(
+            self.alloc_extend_indices.call_args.kwargs, {"num_new_pages": 1}
+        )
         self.assertEqual(len(allocator.free_pages), 7)
 
     def test_page_count_is_computed_when_omitted(self):
@@ -84,6 +88,10 @@ class TestAllocExtend(CustomTestCase):
         self.assertIsNotNone(out)
         self.assertEqual(out.shape, (3,))
         self.alloc_extend_indices.assert_called_once()
+        self.assertEqual(self.alloc_extend_indices.call_args.args[-1], 3)
+        self.assertEqual(
+            self.alloc_extend_indices.call_args.kwargs, {"num_new_pages": 1}
+        )
         self.assertEqual(len(allocator.free_pages), 7)
 
     def test_merge_then_give_up_when_still_short(self):
@@ -103,21 +111,22 @@ class TestAllocExtend(CustomTestCase):
         self.assertIsNone(out)
         merge.assert_called_once()
 
-    def test_large_request_uses_naive_kernel(self):
+    def test_large_request_uses_npu_kernel(self):
         allocator = _allocator(size=1600)
-        with patch.object(
-            mod, "alloc_extend_naive", wraps=mod.alloc_extend_naive
-        ) as naive:
-            out = allocator.alloc_extend(
-                prefix_lens=torch.tensor([0]),
-                prefix_lens_cpu=torch.tensor([0]),
-                seq_lens=torch.tensor([3]),
-                seq_lens_cpu=torch.tensor([3]),
-                last_loc=torch.tensor([-1]),
-                extend_num_tokens=3,
-                num_new_pages=250,
-            )
-        naive.assert_called_once()
+        out = allocator.alloc_extend(
+            prefix_lens=torch.tensor([0]),
+            prefix_lens_cpu=torch.tensor([0]),
+            seq_lens=torch.tensor([3]),
+            seq_lens_cpu=torch.tensor([3]),
+            last_loc=torch.tensor([-1]),
+            extend_num_tokens=3,
+            num_new_pages=250,
+        )
+        self.alloc_extend_indices.assert_called_once()
+        self.assertEqual(self.alloc_extend_indices.call_args.args[-1], 3)
+        self.assertEqual(
+            self.alloc_extend_indices.call_args.kwargs, {"num_new_pages": 250}
+        )
         self.assertIsNotNone(out)
         self.assertEqual(out.dtype, torch.int32)
         self.assertEqual(out.shape, (3,))
