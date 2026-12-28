@@ -3071,6 +3071,22 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
                 dist.all_to_all_single(
                     torch.empty_like(send), send, group=sp.ulysses_group
                 )
+            # Same for the VAE decode group: its first collective is the
+            # window exchange after denoising, when a full device has no room
+            # left for the ~41 MiB HCCL asks for a communicator.
+            from sglang.multimodal_gen.runtime.distributed import (
+                get_decode_parallel_group_coordinator,
+            )
+            from sglang.multimodal_gen.runtime.models.vaes.common import (
+                has_decode_parallel_world,
+            )
+
+            if has_decode_parallel_world():
+                decode_group = get_decode_parallel_group_coordinator()
+                dist.all_reduce(
+                    torch.zeros(1, device=decode_group.device, dtype=torch.int32),
+                    group=decode_group.device_group,
+                )
         quantization = (
             _magi2_quantization(server_args, component_name)
             if current_platform.is_npu()
