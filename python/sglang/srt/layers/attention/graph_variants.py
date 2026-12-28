@@ -109,6 +109,10 @@ def create_attention_graph_variants(
 
 DSV41_CANDIDATE_FILTERED = "candidate_filtered"
 DSV41_CANDIDATE_UNFILTERED = "candidate_unfiltered"
+DSV41_EARLY_VERIFY_VARIANTS = frozenset(
+    {DSV41_CANDIDATE_UNFILTERED, DSV41_CANDIDATE_FILTERED}
+)
+DSV41_UNKNOWN_MAX_SEQ_LEN = 1 << 62
 
 
 @dataclass(frozen=True)
@@ -122,6 +126,11 @@ class Dsv41CandidateGraphVariants:
     verify_extra_tokens: int = 0
 
     def select(self, forward_batch: ForwardBatch) -> str:
+        dp_max_seq_len = forward_batch.dp_graph_max_seq_len
+        if dp_max_seq_len is not None:
+            # Under attention DP every rank, idle or busy, replays the variant of
+            # the ranks' common bound (dp_attn.py), never below its own lengths.
+            return self.select_for_max_seq_len(dp_max_seq_len)
         lengths = getattr(forward_batch, "seq_lens_cpu", None)
         max_seq_len = None
         if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
