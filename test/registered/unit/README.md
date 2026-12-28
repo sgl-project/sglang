@@ -27,8 +27,9 @@ file in the same subsystem rather than creating a new file.
    from sglang.test.ci.ci_register import register_cpu_ci
    register_cpu_ci(est_time=5, suite="base-a-test-cpu")
    ```
-   Niche-hardware tests (`unit/npu/`, `unit/hardware_backend/{musa,mlu,mlx}/`)
-   must register on their own backend suite, not `base-a-test-cpu`.
+   Hardware-specific tests (AMD/ROCm/HIP/AITER/Gluon/Quark, Ascend NPU, Intel
+   XPU, MLU, MUSA, SAIL, MPS) must register on their own backend suite, never
+   `base-a-test-cpu` (and never dual-register with `base-a-test-cpu`).
 4. Run locally:
    ```bash
    pytest test/registered/unit/ -v            # all unit tests
@@ -36,6 +37,11 @@ file in the same subsystem rather than creating a new file.
    ```
 
 ## Examples
+
+Clean, real-constructor, zero-mock examples in this tree:
+
+- `test/registered/unit/elastic_ep/test_fan_out_straggler.py`
+- `test/registered/unit/constrained/test_llguidance_accept_token.py`
 
 ### Basic unit test
 
@@ -84,11 +90,12 @@ from sglang.srt.managers.scheduler import Scheduler
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 ```
 
-The same pattern (`sys.meta_path` finder) can be applied to other GPU-only packages.
 See `maybe_stub_sgl_kernel()` in `python/sglang/test/test_utils.py` for the
-implementation. Do not directly mutate `sys.modules` at module level — pytest
-imports all test files before running any, so such mutations pollute the entire
-process. If you must stub, use `patch.dict("sys.modules", ...)` with proper cleanup.
+implementation. Do not mutate `sys.modules` directly or inject fake GPU/vendor
+packages (`deep_gemm`, `aiter`, `torch_npu`, `flashinfer`) via
+`patch.dict("sys.modules", ...)` or `monkeypatch.setitem(sys.modules, ...)` to
+force hardware-specific code to run on CPU CI; test hardware paths on their
+target hardware suite or E2E instead.
 
 ## Rules
 

@@ -25,9 +25,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
 )
-from sglang.srt.managers.scheduler_components.request_receiver import (
-    SchedulerRequestReceiver,
-)
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -55,8 +52,6 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
     def _new_scheduler(self) -> Scheduler:
         enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
-        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
         scheduler.pause_state = PauseState()
         scheduler.pause_state.pause()
         self.enterContext(

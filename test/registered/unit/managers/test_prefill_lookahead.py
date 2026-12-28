@@ -680,7 +680,6 @@ class _ScriptedAdder(PrefillAdder):
 
     verdicts = {}
     offered = []
-    rejection_hook_reqs = []
     chunked_req_waits_in_pass = False
 
     def __init__(self, *args, **kwargs):
@@ -696,10 +695,6 @@ class _ScriptedAdder(PrefillAdder):
 
     def charge_head_prefix_pin(self, tokens):
         self.charged.append(tokens)
-
-    def batch_is_full_after_no_token(self, req):
-        type(self).rejection_hook_reqs.append(req.rid)
-        return True
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match=None):
         type(self).offered.append(req.rid)
@@ -723,10 +718,23 @@ class _ScanHarness:
     """
 
     def __init__(
-        self, rids, *, max_candidates, aging_passes=20, headroom_fn=None, cache
+        self,
+        rids,
+        *,
+        max_candidates,
+        aging_passes=20,
+        headroom_fn=None,
+        cache,
+        freed_for_retry=(),
     ):
         self.cache = cache
         self.queue = [_Req(rid) for rid in rids]
+        # Requests whose refusal frees capacity, as the scheduler learns from
+        # `uocr_runtime.on_no_token`.
+        self.freed_for_retry = set(freed_for_retry)
+        # The pass runs against a decode batch that still holds rows.
+        self.running_batch_empty = False
+        self.no_token_verdicts = []
         self.state = PrefillLookaheadState(
             max_candidates=max_candidates, aging_passes=aging_passes
         )
@@ -742,9 +750,19 @@ class _ScanHarness:
         """Run one admission pass; returns (offered, admitted, batch_is_full)."""
         _ScriptedAdder.verdicts = verdicts
         _ScriptedAdder.offered = []
-        _ScriptedAdder.rejection_hook_reqs = []
+        self.no_token_verdicts = []
         adder = _ScriptedAdder()
         lookahead = AdmissionLookaheadPass(self.state, self.lock, adder)
+
+        def batch_is_full_after_no_token(req) -> bool:
+            """The scheduler's verdict on a refused request, as this scan sees it:
+            running work must finish before another admission attempt, unless a
+            cache freed capacity for that request."""
+            self.no_token_verdicts.append(req.rid)
+            if req.rid in self.freed_for_retry:
+                return False
+            return bool(adder.can_run_list) or not self.running_batch_empty
+
         if self.lock is not None and self.lock.held:
             # The lock outlives a pass; its request may have left the queue.
             self.lock.reconcile({req.rid for req in self.queue})
@@ -782,7 +800,7 @@ class _ScanHarness:
                 is_candidate=is_candidate,
             )
             if is_no_token and not lookahead.active:
-                batch_is_full = adder.batch_is_full_after_no_token(req)
+                batch_is_full = batch_is_full_after_no_token(req)
             if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE and not is_candidate:
                 unschedulable.append(req)
                 continue
@@ -792,7 +810,7 @@ class _ScanHarness:
         if lookahead.needs_head:
             lookahead.head_not_offered()
         if lookahead.active:
-            batch_is_full = adder.batch_is_full_after_no_token(lookahead.blocked_req)
+            batch_is_full = batch_is_full_after_no_token(lookahead.blocked_req)
         for req in unschedulable:
             self.aborted.append(req.rid)
             self.queue.remove(req)
@@ -812,7 +830,6 @@ class TestAdmissionLoopLookahead(CustomTestCase):
     def setUp(self):
         _ScriptedAdder.verdicts = {}
         _ScriptedAdder.offered = []
-        _ScriptedAdder.rejection_hook_reqs = []
         _ScriptedAdder.chunked_req_waits_in_pass = False
         self.cache = FakeTreeCache()
         self.cache.buffer_pipeline = None
@@ -837,11 +854,23 @@ class TestAdmissionLoopLookahead(CustomTestCase):
         self.assertEqual(admitted, ["c2"])
         self.assertEqual(self.cache.inc_calls, ["node-head"])
         self.assertEqual(h.lock.rid, "head")
-        # The rejection hook runs once per pass, for the blocked head.
-        self.assertEqual(_ScriptedAdder.rejection_hook_reqs, ["head"])
+        # The no-token verdict is taken once per pass, for the blocked head.
+        self.assertEqual(h.no_token_verdicts, ["head"])
         self.assertTrue(batch_is_full)
         self.assertEqual(h.metrics["admitted"], 1)
         self.assertEqual(h.metrics["denied"], 2)
+
+    def test_capacity_freed_for_the_blocked_head_keeps_the_batch_open(self):
+        # A cache that frees memory for the refused head is asked when it is
+        # refused; the scan's admissions must not bury that answer.
+        h = self._harness(
+            ["head", "c1", "c2"], max_candidates=3, freed_for_retry={"head"}
+        )
+        offered, admitted, batch_is_full = h.run_pass({"c1": AddReqResult.CONTINUE})
+        self.assertEqual(offered, ["head", "c1", "c2"])
+        self.assertEqual(admitted, ["c1"])
+        self.assertEqual(h.no_token_verdicts, ["head"])
+        self.assertFalse(batch_is_full)
 
     def test_scan_bound_counts_admitted_candidates(self):
         h = self._harness(["head", "c1", "c2", "c3"], max_candidates=2)
@@ -854,7 +883,7 @@ class TestAdmissionLoopLookahead(CustomTestCase):
         )
         self.assertEqual(offered, ["head", "c1", "c2"])
         self.assertEqual(admitted, ["c1", "c2"])
-        self.assertEqual(_ScriptedAdder.rejection_hook_reqs, ["head"])
+        self.assertEqual(h.no_token_verdicts, ["head"])
 
     def test_unschedulable_candidate_stays_queued(self):
         # The verdict was taken with the head's pin held, so it is not final.

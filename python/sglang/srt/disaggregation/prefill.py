@@ -1653,9 +1653,18 @@ class SchedulerDisaggregationPrefillMixin:
                             self._apply_war_barrier()
                             war_barrier_pending = False
                         if pump_hicache:
+                            before_prefetch = len(self.tree_cache.ongoing_prefetch)
                             self._process_hicache_events(
                                 should_retry_storage_prefetch=False
                             )
+                            if (
+                                self.enable_continuous_input_polling
+                                and skip_batch_creation
+                                and self.waiting_queue
+                                and len(self.tree_cache.ongoing_prefetch)
+                                < before_prefetch
+                            ):
+                                skip_batch_creation = False
                         self._yield_gil_if_needed()
                         continue
                 # Process the oldest batch result.
@@ -2798,7 +2807,11 @@ class SchedulerDisaggregationPrefillMixin:
         # decode bootstrap path; a yielded request has no bootstrap to delay, and
         # publishing backs its KV up to L3 so the retry fetches it back instead
         # of recomputing it once the device copy is evicted.
-        checkpoint_kv_cache(req, self.tree_cache)
+        if isinstance(self.tree_cache, UnifiedRadixCache):
+            with self.tree_cache.keeping_checkpoint_window():
+                checkpoint_kv_cache(req, self.tree_cache)
+        else:
+            checkpoint_kv_cache(req, self.tree_cache)
         # The cached prefix is evictable once the KV is released. Its length
         # (capped at what a retry can match) seeds the retry's storage baseline,
         # so an evicted prefix is looked up in L3 once before it is recomputed.
