@@ -623,36 +623,35 @@ class TestUnifiedRadixCacheHiCacheGauges(CustomTestCase):
         self.assertEqual(_gauges(registry)[:3], (1, 0, 2))
 
     def test_sampling_is_throttled_to_once_a_second(self):
-        cache, _ = _make_cache()
+        cache, registry = _make_cache()
+        cache.ongoing_write_through = {1: object()}
         cache._update_hicache_gauges()
+        self.assertEqual(_gauges(registry)[0], 1)
 
-        with mock.patch.object(
-            cache.storage_metrics_collector, "set_hicache_gauges"
-        ) as set_gauges:
-            # Inside the window the state is not even sampled.
-            cache.ongoing_backup = {1: object()}
-            cache._update_hicache_gauges()
-            set_gauges.assert_not_called()
+        # Inside the window a changed state is neither sampled nor published:
+        # the recorded sample is untouched and the gauge keeps its value.
+        sampled = cache._hicache_gauge_last_state
+        cache.ongoing_write_through = {1: object(), 2: object(), 3: object()}
+        cache._update_hicache_gauges()
+        self.assertEqual(cache._hicache_gauge_last_state, sampled)
+        self.assertEqual(_gauges(registry)[0], 1)
 
-            cache._hicache_gauge_last_ts -= 2.0
-            cache._update_hicache_gauges()
-            set_gauges.assert_called_once()
-
-            # Past the window with an unchanged state: sampled, not published.
-            cache._hicache_gauge_last_ts -= 2.0
-            cache._update_hicache_gauges()
-            set_gauges.assert_called_once()
+        # Past the window the new state is sampled and published.
+        cache._hicache_gauge_last_ts -= 2.0
+        cache._update_hicache_gauges()
+        self.assertEqual(_gauges(registry)[0], 3)
 
     def test_throttled_tick_takes_no_queue_locks(self):
         cache, _ = _make_cache()
         cache._update_hicache_gauges()
+        sampled = cache._hicache_gauge_last_state
 
-        cache.cache_controller.backup_queue = mock.Mock()
-        cache.cache_controller.ack_backup_queue = mock.Mock()
+        # A throttled tick returns before reading the queue depths: swap the
+        # queues for bare objects with no qsize(), so any read would raise.
+        cache.cache_controller.backup_queue = object()
+        cache.cache_controller.ack_backup_queue = object()
         cache._update_hicache_gauges()
-
-        cache.cache_controller.backup_queue.qsize.assert_not_called()
-        cache.cache_controller.ack_backup_queue.qsize.assert_not_called()
+        self.assertEqual(cache._hicache_gauge_last_state, sampled)
 
     def test_dead_worker_publishes_before_raising(self):
         cache, registry = _make_cache()
