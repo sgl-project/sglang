@@ -41,6 +41,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_musa,
     is_xpu,
 )
@@ -64,6 +65,7 @@ _is_cpu = is_cpu()
 _use_aiter = use_aiter()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
+_is_mlu = is_mlu()
 
 
 if _is_cuda:
@@ -99,7 +101,7 @@ elif _is_musa:
 
 # Try to import vllm_ops for non-CUDA/HIP/XPU platforms
 _has_vllm_ops = False
-if not _is_cuda and not _is_hip and not _is_xpu:
+if not _is_cuda and not _is_hip and not _is_xpu and not _is_mlu:
     try:
         from vllm import _custom_ops as vllm_ops
 
@@ -502,7 +504,7 @@ def swiglu_no_interleaved_with_alpha_and_limit(x, gemm1_alpha, gemm1_limit):
 
 @functools.lru_cache()
 def _moe_support_tma():
-    return support_tensor_descriptor()
+    return not _is_mlu and support_tensor_descriptor()
 
 
 def tuned_moe_configs_use_tma(w2: torch.Tensor) -> bool:
@@ -821,6 +823,31 @@ def _fused_moe_kernel_sequence(
             topk_ids,
         )
 
+    # The fused FP8 tail activation quantizes GEMM2's input (a2), so it must
+    # match GEMM2's K block (down_block_shape), not GEMM1's block_shape.
+    down_block_shape = w2_block_shape or block_shape
+    # Count routed rows before TMA padding so padding cannot promote decode
+    # batches into the prefill path.
+    fuse_clamped_fp8 = (
+        swiglu_limit == 10.0
+        and _is_cuda
+        and is_gated
+        and activation == "silu"
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and not fuse_swiglu_interleaved
+        and not filter_expert
+        and hooks is None
+        and not is_batch_invariant_mode_enabled()
+        and hidden_states.dtype == torch.bfloat16
+        and use_fp8_w8a8
+        and w2.dtype == torch.float8_e4m3fn
+        and down_block_shape is not None
+        and tuple(down_block_shape) == (128, 128)
+        and a2_scale is None
+        and N == 1024
+        and 8192 <= num_tokens * topk <= 294912
+    )
     use_native_fused_fp8_tail = (
         not is_batch_invariant_mode_enabled()
         and not fuse_swiglu_interleaved
@@ -830,9 +857,9 @@ def _fused_moe_kernel_sequence(
         and _is_cuda
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and use_fp8_w8a8
-        and block_shape is not None
-        and len(block_shape) == 2
-        and block_shape[1] == 128
+        and down_block_shape is not None
+        and len(down_block_shape) == 2
+        and down_block_shape[1] == 128
         and a2_scale is None
         and swiglu_limit is None
         and hooks is None
@@ -842,7 +869,7 @@ def _fused_moe_kernel_sequence(
     if not fuse_swiglu_interleaved:
         intermediate_cache2 = (
             None
-            if use_native_fused_fp8_tail
+            if use_native_fused_fp8_tail or fuse_clamped_fp8
             else torch.empty(
                 (total_tokens, N // 2),
                 device=hidden_states.device,
@@ -890,10 +917,33 @@ def _fused_moe_kernel_sequence(
                     gemm1_alpha,
                     gemm1_limit,
                 )
+        elif fuse_clamped_fp8:
+            from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+                silu_and_mul_contig_post_quant,
+            )
+
+            # GEMM2 consumes prequantized rows with one FP32 scale per group.
+            width = N // 2
+            group_size = down_block_shape[1]
+            intermediate_cache2 = intermediate_cache1.new_empty(
+                (total_tokens, width), dtype=torch.float8_e4m3fn
+            )
+            a2_scale = intermediate_cache1.new_empty(
+                (total_tokens, width // group_size), dtype=torch.float32
+            )
+            silu_and_mul_contig_post_quant(
+                intermediate_cache1,
+                intermediate_cache2,
+                a2_scale,
+                group_size,
+                swiglu_limit=swiglu_limit,
+                round_to_bf16=True,
+                rows_per_cta=4,
+            )
         elif use_native_fused_fp8_tail:
             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
                 intermediate_cache1.view(-1, N),
-                block_shape[1],
+                down_block_shape[1],
                 expert_ids=(
                     (expert_ids if down_moe_use_tma else topk_ids.view(-1))
                     if filter_expert
@@ -958,6 +1008,10 @@ def _fused_moe_kernel_sequence(
             )
         elif _is_musa:
             intermediate_cache2 = _silu_and_mul_musa(intermediate_cache1.view(-1, N))
+        elif _is_mlu:
+            gate, up = intermediate_cache1.chunk(2, dim=-1)
+            torch.mul(F.silu(gate), up, out=intermediate_cache2)
+            del gate, up, gemm1_out
         else:
             if _has_vllm_ops:
                 vllm_ops.silu_and_mul(
@@ -1023,12 +1077,6 @@ def _fused_moe_kernel_sequence(
 
     del intermediate_cache1
 
-    intermediate_cache3 = torch.empty(
-        (num_tokens, topk, w2.shape[1]),
-        device=hidden_states.device,
-        dtype=hidden_states.dtype,
-    )
-
     # LoRA hooks force the second kernel to write to intermediate_cache3 so
     # hooks.after_down can inspect/modify it before reduction. Non-unit routed
     # scaling also needs the intermediate because the reduction applies it.
@@ -1036,13 +1084,21 @@ def _fused_moe_kernel_sequence(
         not no_combine
         and (topk != 1 or hooks or routed_scaling_factor not in (None, 1.0))
     )
+    if _is_mlu and not no_combine and not _use_intermediate:
+        # GEMM2 writes directly to the output. Combine only needs its top-1 shape.
+        intermediate_cache3 = out_hidden_states.unsqueeze(1)
+    else:
+        intermediate_cache3 = torch.empty(
+            (num_tokens, topk, w2.shape[1]),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
 
     out_slice = None
     if use_fused_moe_sum_all_reduce:
         out_slice = out_hidden_states
         out_slice.zero_()
 
-    down_block_shape = w2_block_shape or block_shape
     if (
         _is_cuda
         and down_moe_use_tma
@@ -1207,6 +1263,16 @@ def moe_combine_topk(
                 out_hidden_states,
                 routed_scaling_factor,
             )
+    elif (
+        _is_mlu and topk == 1 and routed_scaling_factor == 1.0 and not _use_intermediate
+    ):
+        pass  # GEMM2 wrote directly into out_hidden_states.
+    elif (
+        _is_mlu
+        and routed_scaling_factor == 1.0
+        and intermediate_cache3.dtype == torch.bfloat16
+    ):
+        torch.sum(intermediate_cache3, dim=1, out=out_hidden_states)
     else:
         if _has_vllm_ops:
             vllm_ops.moe_sum(
@@ -1415,7 +1481,9 @@ def fused_moe(
     if _is_xpu and not get_moe_runner_backend().is_triton():
         topk_weight, topk_ids, _ = topk_output
         topk_weight, topk_ids = route_dropped_experts_to_local(
-            topk_weights=topk_weight, topk_ids=topk_ids
+            topk_weights=topk_weight,
+            topk_ids=topk_ids,
+            moe_runner_config=moe_runner_config,
         )
         from sgl_kernel import fused_experts as sgl_fused_experts
 
@@ -1438,7 +1506,11 @@ def fused_moe(
             # These were previously dropped, which silently computed a plain
             # silu*up for GPT-OSS-style experts instead of the clamped
             # gate*sigmoid(gate*alpha)*(up+1) the config asks for.
-            activation=moe_runner_config.activation,
+            activation=(
+                "gelu"
+                if moe_runner_config.activation == "gelu_tanh"
+                else moe_runner_config.activation
+            ),
             routed_scaling_factor=moe_runner_config.routed_scaling_factor,
             gemm1_alpha=moe_runner_config.gemm1_alpha,
             gemm1_limit=moe_runner_config.gemm1_clamp_limit,
