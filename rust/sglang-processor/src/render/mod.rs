@@ -29,10 +29,10 @@ pub use self::media::{
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
-    MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_beam,
-    is_glm53, is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, render_beam,
-    render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3, render_qwen38,
-    render_step3p5, takes_content_parts,
+    GLM53_IMAGE_TOKEN, MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort,
+    encode_tools_to_typescript, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
+    preserve_messages, render_beam, render_deepseek_v4, render_glm53, render_kimi_k3,
+    render_minimax_m3, render_qwen38, render_step3p5, takes_content_parts,
 };
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
@@ -126,6 +126,8 @@ pub enum ChatFormatter {
     Glm53 {
         formatter: PromptFormatter,
         message_context: String,
+        /// Whether the checkpoint template emits `<|image|>` placeholders for image parts.
+        has_image_placeholder: bool,
         response_template_parser: bool,
         content_parts: Option<bool>,
     },
@@ -336,7 +338,7 @@ impl ChatFormatter {
                 formatter,
                 message_context,
                 ..
-            } => render_glm53(formatter, message_context, &request, default_kwargs).map(text),
+            } => render_glm53(formatter, message_context, &request, default_kwargs, None).map(text),
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
                 formatter,
@@ -402,6 +404,13 @@ impl ChatFormatter {
     /// for formatters that decline media.
     pub fn media_placeholders(&self) -> MediaPlaceholders {
         match self {
+            ChatFormatter::Glm53 {
+                has_image_placeholder: true,
+                ..
+            } => MediaPlaceholders {
+                image: Some(GLM53_IMAGE_TOKEN),
+                ..MediaPlaceholders::default()
+            },
             ChatFormatter::MiniMaxM3 {
                 content_parts: Some(true),
                 ..
@@ -423,30 +432,50 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<MediaPrompt, TemplateError> {
-        let ChatFormatter::MiniMaxM3 {
-            formatter,
-            content_parts,
-            message_context,
-            ..
-        } = self
-        else {
+        if !matches!(
+            self,
+            ChatFormatter::Glm53 {
+                has_image_placeholder: true,
+                ..
+            } | ChatFormatter::MiniMaxM3 { .. }
+        ) {
             return Err(TemplateError::from(RenderError::Declined(
                 "this formatter's media".into(),
             )));
-        };
+        }
         reject_input_ids_for_render(&request)?;
         if let Some(messages) = request["messages"].as_array() {
             self::models::validate_tools_only(&request, messages, false)?;
         }
         let mut media = Vec::new();
-        let (prompt, prefix) = render_minimax_m3(
-            formatter,
-            *content_parts,
-            message_context,
-            &request,
-            default_kwargs,
-            Some(&mut media),
-        )?;
+        let (prompt, prefix) = match self {
+            ChatFormatter::Glm53 {
+                formatter,
+                has_image_placeholder: true,
+                message_context,
+                ..
+            } => render_glm53(
+                formatter,
+                message_context,
+                &request,
+                default_kwargs,
+                Some(&mut media),
+            )?,
+            ChatFormatter::MiniMaxM3 {
+                formatter,
+                content_parts,
+                message_context,
+                ..
+            } => render_minimax_m3(
+                formatter,
+                *content_parts,
+                message_context,
+                &request,
+                default_kwargs,
+                Some(&mut media),
+            )?,
+            _ => unreachable!(),
+        };
         validate_parser_continuation(self.has_response_template_parser() && !prefix.is_empty())?;
         Ok(MediaPrompt {
             prompt: RenderedPrompt::text(prompt),
