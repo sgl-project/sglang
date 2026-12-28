@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+
 from sglang.kernels.ops.attention.flash_attention_v4 import (
     flash_attn_with_kvcache,
     is_flash_attention_v4_available,
@@ -17,6 +18,7 @@ from sglang.srt.beam_search.paged_kv import (
     GRPagedKVState,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.gr_paged_attention import (
     batched_decode_case,
@@ -661,6 +663,9 @@ class TestCuTeGRPagedAttention(CustomTestCase):
     def test_context_checkpoint_waits_for_current_decode_reader(self):
         from sglang.srt.mem_cache.common import checkpoint_kv_cache
 
+        self.enterContext(
+            get_context().override_server_args(page_size=16, enable_gr=True)
+        )
         schedule, forward = torch.cuda.Stream(), torch.cuda.Stream()
         with torch.cuda.stream(schedule):
             state = GRPagedKVState(64, 4, 1, 16)
