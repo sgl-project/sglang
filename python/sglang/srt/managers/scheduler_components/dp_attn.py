@@ -186,6 +186,9 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    # Upper bound of the longest sequence this rank's decode step attends, before
+    # DSpark verify tokens (0 without one); see _local_decode_graph_max_seq_len.
+    decode_graph_max_seq_len: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -201,6 +204,9 @@ class MLPSyncBatchInfo:
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
     global_attention_pairs: list[int] = None
+    # Longest decode sequence of the step over the attention-DP ranks; None when
+    # no gather across ranks ran.
+    global_decode_graph_max_seq_len: Optional[int] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -227,6 +233,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                self.decode_graph_max_seq_len,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -254,6 +261,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                0,  # decode_graph_max_seq_len: an absent slot holds no sequence.
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -270,6 +278,8 @@ class MLPSyncBatchInfo:
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
+        # Sole rank: no peer to agree with, so no shared bound is published.
+        self.global_decode_graph_max_seq_len = None
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         self.any_full_gc_vote = self.full_gc_vote
@@ -367,6 +377,7 @@ class MLPSyncBatchInfo:
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
         self.any_profiler_decode_hold = bool(global_info_cpu[..., 15].max())
         self.global_extension_words = global_info_cpu[..., 16]
+        self.global_decode_graph_max_seq_len = int(tp0_info_cpu[:, 17].max())
         self.global_rank_num_tokens = global_info_cpu[..., 0]
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
@@ -443,6 +454,11 @@ def _update_gather_batch(
     batch.can_run_dp_prefill_cuda_graph = mlp_sync_info.can_run_prefill_cuda_graph
     batch.dp_prefill_cuda_graph_max_prefix_len = (
         mlp_sync_info.prefill_cuda_graph_max_prefix_len
+    )
+    batch.dp_decode_graph_max_seq_len = (
+        None
+        if skip_global_metadata or mlp_sync_info.num_dp_ranks <= 1
+        else mlp_sync_info.global_decode_graph_max_seq_len
     )
 
 
@@ -610,6 +626,55 @@ def _local_attention_pairs(local_batch: Optional[ScheduleBatch]) -> int:
     if local_batch.forward_mode.is_decode():
         return _decode_total_seq_lens(local_batch)
     return _prefill_attention_pairs(local_batch)
+
+
+# Longer than any servable sequence and exact in the int64 MLP-sync tensor; only
+# compared against length limits, so it selects the variant that serves any length.
+_UNBOUNDED_DECODE_SEQ_LEN = 1 << 62
+
+
+def _local_decode_graph_max_seq_len(
+    local_batch: Optional[ScheduleBatch], spec_algorithm: SpeculativeAlgorithm
+) -> int:
+    """Upper bound of the longest sequence this rank's decode step attends, read on
+    the host, before the DSpark verify tokens that the candidate selector adds
+    itself (verify_extra_tokens).
+
+    Idle, absent and prebuilt ranks send 0. A DSpark batch whose host lengths are
+    missing (speculative merges can drop them) uses the request-lifetime bound the
+    verify selector falls back to. A busy rank with no host bound sends an
+    unbounded value, so every rank takes the fallback variant.
+    """
+    if (
+        local_batch is None
+        or local_batch.forward_mode.is_idle()
+        or local_batch.forward_mode.is_prebuilt()
+        or local_batch.batch_size() == 0
+    ):
+        return 0
+    if not local_batch.forward_mode.is_decode():
+        return 0
+    is_dspark = spec_algorithm.is_dspark()
+    lengths = local_batch.seq_lens_cpu
+    if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
+        longest = int(lengths.max())
+        if is_dspark:
+            # The compact verify path hands the selector committed lengths plus
+            # each request's verify length (at most the verify width), and the
+            # selector then adds the verify width again.
+            longest += int(get_spec().speculative_num_draft_tokens or 0)
+        return longest
+    if is_dspark:
+        from sglang.srt.speculative.dspark_components.dspark_verify import (
+            candidate_request_length_bound,
+        )
+
+        bound = candidate_request_length_bound(
+            local_batch.reqs, int(get_spec().speculative_num_draft_tokens or 0)
+        )
+        if bound is not None:
+            return int(bound)
+    return _UNBOUNDED_DECODE_SEQ_LEN
 
 
 class DPSyncWaitCarry:
@@ -900,6 +965,9 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        decode_graph_max_seq_len=_local_decode_graph_max_seq_len(
+            local_batch, model_runner.spec_algorithm
+        ),
     )
 
     if num_dp_ranks == 1:

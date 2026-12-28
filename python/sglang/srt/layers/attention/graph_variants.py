@@ -122,6 +122,19 @@ class Dsv41CandidateGraphVariants:
     verify_extra_tokens: int = 0
 
     def select(self, forward_batch: ForwardBatch) -> str:
+        dp_max_seq_len = getattr(forward_batch, "dp_decode_graph_max_seq_len", None)
+        forward_mode = getattr(forward_batch, "forward_mode", None)
+        if (
+            dp_max_seq_len is not None
+            and forward_mode is not None
+            and (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
+        ):
+            # Under DP attention the ranks replay their graphs in lockstep and
+            # collectives captured in them pair up across ranks, so every rank
+            # selects from the longest sequence the MLP sync agreed on. An idle
+            # rank has no lengths (or all-ones dummy verify lengths) and would
+            # otherwise pick a different variant from its busy peers.
+            return self.select_for_max_seq_len(int(dp_max_seq_len))
         lengths = getattr(forward_batch, "seq_lens_cpu", None)
         max_seq_len = None
         if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
