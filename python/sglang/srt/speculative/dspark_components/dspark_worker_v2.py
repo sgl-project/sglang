@@ -55,8 +55,9 @@ from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
 from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
     build_block_pos_offsets,
-    build_draft_tp_worker,
+    build_draft_model_runner,
     make_draft_block_spec_info,
     make_draft_sampler_capture_hook,
 )
@@ -234,7 +235,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         gpu_id: int,
         nccl_port: int,
         target_worker: TpModelWorker,
-        draft_worker_cls: type[TpModelWorker] = TpModelWorker,
     ):
         super().__init__()
 
@@ -244,7 +244,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.model_runner = target_worker.model_runner
         self.page_size = get_schedule().page_size
         self.device = target_worker.device
-        self._draft_worker = None
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
@@ -334,7 +333,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._target_tp_rank = get_parallel().tp_rank
         load_group = get_pp_stage_load_group()
         with draft_pp_context(), self._draft_context(), quarot_scope:
-            bundle = build_draft_tp_worker(
+            self.draft_model_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
@@ -343,13 +342,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 attention_backend_override=(
                     DSV4_DRAFT_ATTENTION_BACKEND if self._draft_is_moe else None
                 ),
-                draft_worker_cls=draft_worker_cls,
-                random_seed=target_worker.random_seed,
                 load_group=load_group,
             )
-        self._draft_worker = bundle.draft_worker
-        self.draft_model_runner = bundle.draft_model_runner
-        self.draft_model = bundle.draft_model
+        self.draft_model = self.draft_model_runner.model
         self._draft_sampler = None
         self._draft_sampler_buffers = None
 
@@ -401,7 +396,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "Initialized DSpark draft runner. attention_backend=%s, model=%s, "
                 "gamma=%s, verify_num_draft_tokens=%s, query_token_num=%s, "
                 "sample_from_anchor=%s, mask_token_id=%s, markov_head=%s",
-                bundle.resolved_attention_backend,
+                self.draft_model_runner.draft_attention_backend,
                 self.draft_model.__class__.__name__,
                 self.gamma,
                 self.verify_num_draft_tokens,
@@ -791,7 +786,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     ):
         if not self._hosts_draft:
             return
-        self._draft_worker.alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_model_runner,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -850,7 +846,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     "Use SGLANG_RAGGED_VERIFY_MODE=static or disable decode graphs."
                 )
         with draft_pp_context(), self._draft_context():
-            self._draft_worker.init_attention_backends()
+            self.draft_model_runner.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
@@ -921,7 +917,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
-            self._draft_worker.init_cuda_graphs(
+            self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
 

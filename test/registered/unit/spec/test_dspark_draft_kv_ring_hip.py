@@ -263,16 +263,13 @@ def _draft_worker(*, backend=None):
         markov_head=None,
         confidence_head=None,
     )
-    bundle = SimpleNamespace(
-        draft_worker=SimpleNamespace(init_attention_backends=lambda: None),
-        draft_model_runner=SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=draft_config),
-            device="cpu",
-            attn_backend=backend,
-            model=draft,
-        ),
-        draft_model=draft,
-        resolved_attention_backend="triton",
+    draft_runner = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=draft_config),
+        device="cpu",
+        attn_backend=backend,
+        model=draft,
+        draft_attention_backend="triton",
+        init_attention_backends=lambda: None,
     )
     group = SimpleNamespace(world_size=1, rank_in_group=0, is_last_rank=True)
     with (
@@ -303,7 +300,9 @@ def _draft_worker(*, backend=None):
         ),
         patch.object(dspark_worker_v2, "get_pp_stage_load_group", return_value=group),
         patch.object(dspark_worker_v2, "get_dp_tp_group", return_value=group),
-        patch.object(dspark_worker_v2, "build_draft_tp_worker", return_value=bundle),
+        patch.object(
+            dspark_worker_v2, "build_draft_model_runner", return_value=draft_runner
+        ),
     ):
         yield dspark_worker_v2.DSparkWorkerV2(
             server_args=args,
@@ -490,8 +489,12 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
                 "maybe_build_dspark_draft_kv_ring",
                 lambda **kwargs: ring,
             ),
+            patch.object(
+                dspark_worker_v2,
+                "alloc_draft_runner_memory_pool",
+                lambda *args, **kwargs: None,
+            ),
         ):
-            worker._draft_worker.alloc_memory_pool = lambda **kwargs: None
             worker.model_runner.req_to_token_pool = SimpleNamespace(
                 req_to_token=torch.zeros(4, 1)
             )
