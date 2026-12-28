@@ -183,3 +183,8 @@ def test_cache_dit_is_refused(args):
     with pytest.raises(ValueError, match="Cache-DiT"):
         run(args, enable_cache_dit=True, **rollout_fields("sde"))
 
+
+def test_the_half_size_is_a_tier_of_its_own():
+    params = Magi2BaseSamplingParams(target={"resolution": "270p"})
+    assert (params.width, params.height) == (448, 256)
+    assert Magi2BaseSamplingParams(width=448, height=256).width == 448

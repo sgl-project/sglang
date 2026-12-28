@@ -191,6 +191,11 @@ MAGI2_BASE_SIZES = {
         "1:1": (720, 720),
         "21:9": (1120, 480),
     },
+    # Half of 540p, below what the model is served at: for rollouts, where a clip's cost counts most.
+    "270p": {
+        "16:9": (448, 256),
+        "9:16": (256, 448),
+    },
 }
 
 
