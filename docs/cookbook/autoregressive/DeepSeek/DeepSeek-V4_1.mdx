@@ -200,8 +200,9 @@ Overriding them is the most common cause of a disappointing measurement: it leav
 ### B300 (SM103) Aggregated Tuning
 
 - **CUDA MXFP4 decode MoE.** `SGLANG_USE_CUDA_MXFP4_DECODE_MOE=1` (default off) enables SM100/SM103 CUDA MXFP4 decode MoE kernels for supported shapes with SiTU or limited SwiGLU, no expert bias, and MXFP8 activations; other layers fall back to FlashInfer.
-- **TP4.** Pass `--dsv4-attn-backend flashmla --enable-megakernel --cuda-graph-backend-prefill breakable` with `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` (B300 TP2 and TP4 cells also set `SGLANG_USE_CUDA_MXFP4_DECODE_MOE=1`).
-- **DEP4.** Pass `--attn-dp-size 4 --expert-parallel-size 4` behind `sgl-router`:
+- **TP4.** Pass `--dsv4-attn-backend flashmla --enable-megakernel --cuda-graph-backend-prefill breakable --chunked-prefill-size 16384 --engram-config '{"placement":"cpu"}'` with `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` and `SGLANG_SPEC_TP_SYNC=rng,-dspark-accept-sample` (on 148-SM B300, include `sm148` in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`). High-concurrency TP4 cells also set `SGLANG_USE_CUDA_MXFP4_DECODE_MOE=1` and `SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1`. Size `--cuda-graph-max-bs-decode` and `--swa-prefix-tails` to the concurrency level (`16`–`64` and `512`–`8192`).
+- **TP2.** Pass `--dsv4-attn-backend trtllm --cuda-graph-backend-prefill breakable --chunked-prefill-size 16384 --swa-prefix-tails 5120 --mem-fraction-static 0.86 --engram-config '{"placement":"cpu"}'` with `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` and `SGLANG_USE_CUDA_MXFP4_DECODE_MOE=1`.
+- **DEP4.** Pass `--tensor-parallel-size 4 --attn-dp-size 4 --expert-parallel-size 4 --enable-dp-lm-head --enable-dp-attention-local-control-broadcast --moe-a2a-backend megamoe --dsv4-attn-backend flashmla_mega --cuda-graph-backend-prefill disabled --enable-encoder-swa-bounded-replay --engram-config '{"placement":"cpu"}'` with `NCCL_CUMEM_ENABLE=1`, `SGLANG_OPT_DEEPGEMM_MEGA_GATE=1`, `SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1`, `SGLANG_OPT_ENGRAM_EXTEND_HASH=1`, and `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK` (`16384` for `65536` node chunks, `32768` for `131072`). Put the worker behind the in-tree Rust `sgl-router`:
 
   ```bash
   sgl-router \
@@ -213,10 +214,11 @@ Overriding them is the most common cause of a disappointing measurement: it leav
     --no-tokenizer \
     --request-timeout-secs 14400 \
     --stream-idle-timeout-secs 14400 \
-    --stale-request-timeout-secs 14400
+    --stale-request-timeout-secs 14400 \
+    --session-idle-secs 14400
   ```
 
-  For legacy sticky routing, replace `--policy session_aware --session-id-header x-correlation-id` with `--chat-routing legacy --policy sticky --routing-key-header x-correlation-id --sticky-fallback-policy load_based`.
+  For legacy sticky routing (used with `--schedule-policy shortest-prefill-first` at high concurrency), replace `--policy session_aware --session-id-header x-correlation-id --session-idle-secs 14400` with `--chat-routing legacy --policy sticky --routing-key-header x-correlation-id --sticky-fallback-policy load_based`.
 
 ### RTX PRO 6000 (SM120)
 
