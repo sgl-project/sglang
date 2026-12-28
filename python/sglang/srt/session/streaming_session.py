@@ -1,384 +1,538 @@
 from __future__ import annotations
 
 import logging
+import math
+from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-import torch
+import msgspec
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.mem_cache.base_prefix_cache import (
-    BasePrefixCache,
-    DecLockRefParams,
-    DecLockRefResult,
-    EvictParams,
-    EvictResult,
-    IncLockRefResult,
-    InitLoadBackParams,
     MatchPrefixParams,
     MatchResult,
+    TreeLock,
 )
-from sglang.srt.utils.common import ceil_align, is_npu
+from sglang.srt.mem_cache.common import (
+    drop_inflight_sampled_tail,
+    trims_inflight_sampled_tail,
+)
+from sglang.srt.mem_cache.kv.advance import tracking_at_park, tracking_up_to
+from sglang.srt.mem_cache.kv.state_storage import ResumePoint
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.runtime_context import get_spec
+from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.device import is_npu
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import DocReuse
 
 
 logger = logging.getLogger(__name__)
 
 
 class _VirtualNode:
-    """Sentinel node for streaming session requests.
-
-    Passed to inc_lock_ref / dec_lock_ref so the cache can distinguish
-    streaming-session locks (no-op) from real radix-tree locks (forwarded).
-    """
+    """Lock target for session-owned KV; locking it is a no-op."""
 
     pass
 
 
+class ParkedPrefix(msgspec.Struct, frozen=True, eq=False):
+    """Identity of one park. Trimming KV cannot rewind the working state."""
+
+    working_depth: int | None = None
+
+
 @dataclass
 class SessionSlot:
-    """Holds KV state between streaming session turns."""
+    """The session outlives its KV row and prefix lock on abort or retraction."""
 
     virtual_node: _VirtualNode = field(default_factory=_VirtualNode)
 
     # KV pool state
     kv: ReqKvInfo = field(default_factory=ReqKvInfo)
 
-    # First req's radix tree node (for dec_lock_ref on session close)
-    last_node: Any = None
-    # Receipt of the first request's tree lock on last_node.
-    lock_receipt: DecLockRefParams = field(default_factory=DecLockRefParams)
-    # Whether the first request already released its SWA lock.
-    swa_prefix_lock_released: bool = False
+    # Tree lock on the session's tree-owned prefix.
+    lock: Optional[TreeLock] = None
+    # Reallocating a row must not make later turns eligible to publish history.
+    publishes_prompt: bool = False
+    tree_namespace: Optional[tuple] = None
+    # An active row, including a transfer destination, has no parked prefix.
+    parked: Optional[ParkedPrefix] = None
+    attention_eviction: bool = False
+    prefix_alignment: int = 1
 
-    def save_from_req(self, req: Req, is_first: bool):
-        """Save KV state from a finishing request into this slot."""
-        kv = req.detach_kv()
-        if is_first:
-            self.last_node = req.last_node
-            self.lock_receipt = req.lock_receipt
-            self.swa_prefix_lock_released = req.swa_prefix_lock_released
-            # The slot takes over the request's KV record.
-            self.kv = kv
-        else:
-            # Later turns run on the slot's record (see restore_to_req).
-            assert kv is self.kv
+    def checkpoints_into_tree(self, req: Req) -> bool:
+        return self.publishes_prompt or req.shares_history
 
-        req.swa_branching_seqlen = None
 
-    def restore_to_req(self, req: Req):
-        """Restore KV state from this slot into an incoming request."""
-        req.kv = self.kv
-        req.lock_receipt = self.lock_receipt
-        req.swa_prefix_lock_released = self.swa_prefix_lock_released
+class SessionCut(msgspec.Struct, frozen=True):
+    """Last private match, independent of the reported prefix or a row loan."""
 
-        # NOTE: the slot keeps sharing the record it just handed out. During
-        # chunked prefill, a request may be rejected by
-        # the scheduler (e.g. budget exhausted) and retried in the next cycle.
-        # Each retry calls match_prefix -> restore_to_req again, so the slot
-        # must remain intact for idempotent restoration.
+    parked: ParkedPrefix
+    prefix_len: int
+
+    def resolve(self, session: StreamingSession, req: Req) -> SessionSlot | None:
+        slot = session.find_parked_slot(req)
+        return slot if slot is not None and slot.parked is self.parked else None
+
+    def returned_tokens(
+        self, slot: SessionSlot, page: int, window: str | None = None
+    ) -> int:
+        """Whole private pages on the same parked row, excluding window holes."""
+        if slot.parked is not self.parked:
+            return 0
+        kv = slot.kv
+        start = ceil_align(self.prefix_len, page)
+        end = ceil_align(kv.kv_allocated_len, page)
+        if window is None:
+            return max(0, end - start)
+        lo = max(start, kv.window_dead_lo(page))
+        hi = min(end, kv.get_evicted_seqlen(window))
+        return max(0, end - start - max(0, ceil_align(hi, page) - lo))
+
+
+class SessionMatch(msgspec.Struct, kw_only=True):
+    """A private hit with a trial view of the row for one admission decision."""
+
+    session: StreamingSession
+    slot: SessionSlot
+    cut: SessionCut
+    req: Req
+    previous: ReqKvInfo
+    shares_history: bool
+    trial: ReqKvInfo
+
+    def validate(self) -> None:
+        if (
+            self.cut.resolve(self.session, self.req) is not self.slot
+            or self.req.session_cut is not self.cut
+            or (
+                self.req.prefix_len != 0
+                and (
+                    self.req.last_node is not self.slot.virtual_node
+                    or self.req.prefix_len != self.cut.prefix_len
+                )
+            )
+            or self.req.kv is not self.trial
+        ):
+            raise RuntimeError("Streaming match changed during admission")
+
+    def discard(self) -> None:
+        self.req.kv = self.previous
+        self.req.shares_history = self.shares_history
+
+    def consume(self) -> None:
+        self.validate()
+        # The final reported prefix may be forced to zero after lending the
+        # row. Only the private match determines which tail becomes free.
+        old = self.slot.kv
+        self.session._free_kv_aligned(old, self.cut.prefix_len, old.kv_allocated_len)
+        self.slot.kv = self.trial
+        self.session._cut_tracking(self.req, self.cut.prefix_len)
+        self.slot.parked = None
+        self.req.session_cut = None
+
+    def checkpoints_into_tree(self) -> bool:
+        return self.slot.checkpoints_into_tree(self.req)
+
+    def returned_tokens(self, page: int, window: str | None = None) -> int:
+        return self.cut.returned_tokens(self.slot, page, window)
+
+
+def is_virtual_node(node: Any) -> bool:
+    """A slot's stand-in node: locking it is a no-op."""
+    return isinstance(node, _VirtualNode)
+
+
+def tree_namespace(req: Req) -> tuple:
+    """What a request's radix keys are scoped by besides their tokens, read off
+    `RadixKey.from_req` so it follows the keys the tree stores."""
+    key = RadixKey.from_req(req, array("q"))
+    return (key.extra_key, key.cache_salt, key.media_identity)
 
 
 def _is_streaming(req: Optional[Req]) -> bool:
     return req is not None and req.session is not None and req.session.streaming
 
 
-class StreamingSession(BasePrefixCache):
-    """Adds streaming-session KV save/restore on top of any BasePrefixCache.
+def _notify_slot_released(session: Any) -> None:
+    notify = getattr(session, "on_streaming_slot_released", None)
+    if notify is not None:
+        notify()
 
-    Works both as an external wrapper (``StreamingSession(RadixCache(...))``)
-    and in embedded composition (``StreamingSession(inner=self)``). For the
-    embedded case, the composing cache must pre-check dispatch conditions
-    (``_is_streaming`` / ``find_active_slot`` / ``has_slot``) so the internal
-    fall-through to ``self.inner.xxx`` never fires -- otherwise it recurses.
+
+class StreamingSession:
+    """Streaming-session KV records, owned by ``UnifiedRadixCache``.
+
+    A turn can borrow a retained record or start a new one. The cache
+    calls the ``try_*`` methods before its shared tree operations.
     """
 
-    def __init__(self, inner: BasePrefixCache):
-        self.inner = inner
+    # Set by UnifiedRadixCache.enable_uocr_doc_reuse for Unlimited-OCR v2.
+    uocr_doc_reuse: Optional[DocReuse] = None
+
+    def __init__(self, cache: UnifiedRadixCache):
+        self.cache = cache
         self.slots: Dict[str, SessionSlot] = {}
-
-    # -- Forward PrefixCacheTrait properties to inner cache --
-
-    @property
-    def req_to_token_pool(self):
-        return self.inner.req_to_token_pool
-
-    @req_to_token_pool.setter
-    def req_to_token_pool(self, value):
-        self.inner.req_to_token_pool = value
-
-    @property
-    def token_to_kv_pool_allocator(self):
-        return self.inner.token_to_kv_pool_allocator
-
-    @token_to_kv_pool_allocator.setter
-    def token_to_kv_pool_allocator(self, value):
-        self.inner.token_to_kv_pool_allocator = value
-
-    @property
-    def page_size(self):
-        return self.inner.page_size
-
-    @page_size.setter
-    def page_size(self, value):
-        self.inner.page_size = value
-
-    @property
-    def disable(self):
-        return self.inner.disable
-
-    @disable.setter
-    def disable(self, value):
-        self.inner.disable = value
-
-    @property
-    def metrics_collector(self):
-        return self.inner.metrics_collector
-
-    @metrics_collector.setter
-    def metrics_collector(self, value):
-        self.inner.metrics_collector = value
-
-    # -- Condition helpers (used by embedded-mode callers for pre-dispatch) --
-
-    def has_slot(self, session_id: str) -> bool:
-        return session_id in self.slots
 
     def any_holding_kv(self) -> bool:
         return any(s.kv.holds_kv for s in self.slots.values())
 
-    # -- Try-handle entries for composition (see class docstring) --
+    # -- Try-handle entries (see class docstring) --
 
-    def try_inc_lock_ref(self, node: Any) -> Optional[IncLockRefResult]:
-        """No-op lock if ``node`` is a session-internal sentinel; returns
-        None to tell the caller to run its raw tree lock path."""
-        if isinstance(node, _VirtualNode):
-            return IncLockRefResult()
-        return None
-
-    def try_dec_lock_ref(
-        self, node: Any, params: Optional[DecLockRefParams] = None
-    ) -> Optional[DecLockRefResult]:
-        if isinstance(node, _VirtualNode):
-            return DecLockRefResult()
-        return None
-
-    def find_active_slot(self, req: Req) -> Optional[SessionSlot]:
-        """Returns an active slot for this req, or None.
-
-        Side effect: if req is pre-aborted (to_finish set, e.g. input too
-        long), detach it from the session so cache_finished_req treats it
-        as a normal req. The slot stays intact for the next request.
-        """
-        if not _is_streaming(req):
+    def find_active_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
+        """A pre-aborted request leaves the previous turn's record untouched."""
+        if not _is_streaming(req) or isinstance(req.to_finish, FINISH_ABORT):
             return None
         slot = self.slots.get(req.session.session_id)
-        if slot is None or not slot.kv.holds_kv:
-            return None
-        if req.to_finish is not None:
-            req.session.abort_req()
-            req.session = None
-            return None
-        return slot
+        return slot if slot is not None and slot.kv.holds_kv else None
 
-    # -- BasePrefixCache abstract methods --
+    def find_parked_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
+        """A row between turns, excluding live borrowers."""
+        slot = self.find_active_slot(req)
+        return slot if slot is not None and slot.parked is not None else None
 
-    def reset(self):
-        self.slots.clear()
-        self.inner.reset()
-
-    # -- Streaming entries: contract with embedded composers (e.g.
-    # UnifiedRadixCache) is a uniform "try_handle_*" pattern. Each method
-    # executes the streaming body if applicable and signals whether the
-    # caller still needs to run its raw path.
+    def will_lend_record(self, req: Optional[Req]) -> bool:
+        return (
+            self.find_parked_slot(req) is not None
+            or self.borrowed_slot(req) is not None
+        )
 
     def try_match_prefix(self, params: MatchPrefixParams) -> Optional[MatchResult]:
-        """Returns a MatchResult iff the request hits an active session slot;
-        otherwise None (caller falls back to its raw match)."""
+        """Probe, provisionally borrow or directly bind the matched row."""
+        if self.uocr_doc_reuse is not None:
+            reuse = self.uocr_doc_reuse.try_match_prefix(params)
+            if reuse is not None:
+                return reuse
         slot = self.find_active_slot(params.req)
         if slot is None:
             return None
-
-        req = params.req
-
-        # [NPU] When aligned context < page_size, release the slot's KV and
-        # fall back to radix cache (full prefill). Once context >= page_size,
-        # streaming session kicks in with page-aligned KV reuse.
-        if is_npu() and self.page_size > 1:
-            expected_prefix_len = min(slot.kv.kv_committed_len, len(params.key))
-            aligned_prefix_len = (
-                expected_prefix_len // self.page_size
-            ) * self.page_size
+        if slot.parked is None:
+            # Only the decode owner can rematch a live transfer destination.
             if (
-                aligned_prefix_len < slot.kv.cache_protected_len
-                or aligned_prefix_len == 0
+                params.is_probe
+                or params.match_scope is not None
+                or params.req.kv is not slot.kv
             ):
-                # Release KV to avoid leak and fallback to full prefill.
-                # req remains unassigned, so alloc_for_extend treats it as new.
-                self.release_session(req.session.session_id)
                 return None
-
-        slot.restore_to_req(req)
-
-        # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
-        # already applied). min handles retract retry where committed_len
-        # can exceed len(token_ids) by 1.
-        prefix_len = min(req.kv.kv_committed_len, len(params.key))
-
-        # Streaming sessions are append-only (session_controller rollback
-        # ensures req_nodes always points to the last successful req).
-        assert prefix_len >= slot.kv.cache_protected_len, (
-            f"streaming session prefix shrank: {prefix_len=} < "
-            f"{slot.kv.cache_protected_len=}"
-        )
-
-        # NPU requires page-aligned KV reuse; a rewind below the SWA eviction
-        # cursor must also land on a page boundary -- free_kv_row_segments
-        # splits dead/alive at the cursor, and a mid-page cut frees a page twice.
-        if self.page_size > 1 and (is_npu() or req.kv.swa_evicted_seqlen > prefix_len):
-            prefix_len = (prefix_len // self.page_size) * self.page_size
-            req.kv.kv_committed_len = min(req.kv.kv_committed_len, prefix_len)
-
-        # Free orphaned tail: alloc_for_extend will overwrite
-        # req_to_token[prefix_len:] with new indices. The range
-        # [prefix_len, kv_allocated_len) has stale indices from the
-        # previous turn's decode (e.g. alloc-commit gap on retract,
-        # or speculative draft tokens).
-        self._free_tail(req.kv, prefix_len)
-
-        device_indices = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, :prefix_len
-        ].to(dtype=torch.int64)
-
+            # A live transfer cannot rewind to an earlier checkpoint.
+            if len(params.key) < slot.kv.kv_committed_len:
+                return None
+            return MatchResult(
+                device_prefix_len=slot.kv.kv_committed_len,
+                last_device_node=slot.virtual_node,
+                last_host_node=slot.virtual_node,
+                best_match_node=slot.virtual_node,
+                cache_protected_len=slot.kv.cache_protected_len,
+            )
+        point = self.resume_point(slot, params.req, len(params.key))
+        if point is None:
+            if not params.is_probe:
+                self.release_session(params.req.session.session_id)
+                _notify_slot_released(params.req.session)
+            return None
+        if point.depth < slot.kv.cache_protected_len:
+            raise RuntimeError("Streaming prefix would release a protected page")
+        req = params.req
+        if params.is_probe or params.match_scope is not None:
+            # Preemption needs the cut even after a rejected match returns the row.
+            req.session_cut = SessionCut(slot.parked, point.depth)
+        if not params.is_probe:
+            if params.match_scope is None:
+                # Direct decode preallocation precedes the row's take(). It
+                # can retry with this same row until a transfer binds it.
+                req.kv = slot.kv
+                slot.parked = None
+                self._cut_tracking(req, point.depth)
+                self._free_tail(slot.kv, point.depth)
+            else:
+                trial = slot.kv.for_admission()
+                trial.truncate(point.depth)
+                params.match_scope.session_match = SessionMatch(
+                    session=self,
+                    slot=slot,
+                    cut=req.session_cut,
+                    req=req,
+                    previous=req.kv,
+                    shares_history=req.shares_history,
+                    trial=trial,
+                )
+                req.kv = trial
+            req.shares_history = (
+                req.shares_history and tree_namespace(req) == slot.tree_namespace
+            )
+            if point.position is not None and params.cow_mamba:
+                # Copy on the forward stream after admission.
+                req.kv.mamba_cow_src_index = (
+                    req.kv.mamba_ping_pong_track_buffer[point.position]
+                    .unsqueeze(0)
+                    .clone()
+                )
         return MatchResult(
-            device_indices=device_indices,
+            device_prefix_len=point.depth,
             last_device_node=slot.virtual_node,
             last_host_node=slot.virtual_node,
             best_match_node=slot.virtual_node,
             cache_protected_len=slot.kv.cache_protected_len,
         )
 
-    def try_cache_finished_req(
-        self, req: Req, is_insert: bool = True, **kwargs
-    ) -> bool:
-        """Handles a streaming-session finish (save slot / mid-abort nuke).
-        Returns True if handled; False means caller runs its raw path."""
+    def validate_eviction_resume(self, req: Req) -> None:
+        """Reject an impossible continuation at input validation, before scheduling."""
+        slot = self.find_parked_slot(req)
+        if slot is None:
+            if req.session.eviction_state.physical_tokens:
+                raise ValueError(
+                    f"Attention eviction lost its retained state at depth "
+                    f"{req.eviction_request.previous_committed_len}. Close this session."
+                )
+            return
+        self.resume_point(slot, req, len(req.origin_input_ids) - 1)
+
+    def _alignment(self, req: Req) -> int:
+        page = self.cache.page_size if is_npu() else 1
+        return math.lcm(req.prefix_match_alignment, page)
+
+    def resume_point(
+        self, slot: SessionSlot, req: Req, key_limit: int
+    ) -> Optional[ResumePoint]:
+        """Choose the deepest readable prefix without changing the parked row."""
+        kv = slot.kv
+        end = min(kv.kv_committed_len, kv.kv_allocated_len, key_limit)
+        alignment = self._alignment(req)
+        if req.eviction_request is not None:
+            # Eviction keeps the full recurrent history even with an empty KV tail.
+            expected = req.eviction_request.previous_committed_len
+            if end != kv.kv_committed_len or end != expected or end % alignment:
+                raise ValueError(
+                    f"Attention eviction cannot rewind its KV prefix at depth {expected}."
+                )
+            if (
+                not kv.holds_mamba
+                or kv.mamba_needs_clear
+                or kv.mamba_cow_src_index is not None
+                or kv.restore_done_event is not None
+            ):
+                raise ValueError(
+                    f"Attention eviction lost its recurrent state at depth {expected}."
+                )
+            if not self.cache.session_windows_cover(kv, slot.lock, end):
+                raise ValueError(
+                    f"Attention eviction lost window coverage at depth {expected}."
+                )
+            return ResumePoint(end)
+
+        return self._readable_prefix(slot, end, alignment, slot.parked.working_depth)
+
+    def _readable_prefix(
+        self, slot: SessionSlot, end: int, alignment: int, working_depth: int | None
+    ) -> Optional[ResumePoint]:
+        kv = slot.kv
+        page = self.cache.page_size
+        if kv.restore_done_event is not None or (
+            kv.cache_protected_len and slot.lock is None
+        ):
+            return None
+
+        def covered(depth: int) -> bool:
+            # Below an eviction cursor the partial page would be freed twice.
+            return (
+                max(1, kv.cache_protected_len) <= depth <= end
+                and depth % alignment == 0
+                and (depth >= kv.max_evicted_seqlen or depth % page == 0)
+                and self.cache.session_windows_cover(kv, slot.lock, depth)
+            )
+
+        if not kv.holds_mamba:
+            if self.cache.supports_mamba():
+                return None
+            depth = end // alignment * alignment
+            if depth < kv.max_evicted_seqlen:
+                alignment = math.lcm(alignment, page)
+                depth = end // alignment * alignment
+            return ResumePoint(depth) if covered(depth) else None
+
+        state = self.cache.token_to_kv_pool_allocator.state
+        sources = state.resume_points(self.cache.req_to_token_pool, kv, working_depth)
+        # max keeps the first equal key, so a working state beats a copy.
+        return max(
+            (s for s in sources if covered(s.depth)),
+            key=lambda s: s.depth,
+            default=None,
+        )
+
+    def try_cache_finished_req(self, req: Req) -> bool:
+        """Park a successful turn. Return a failed or yielded loan for release."""
+        if (
+            self.uocr_doc_reuse is not None
+            and self.uocr_doc_reuse.on_cache_finished_req(req)
+        ):
+            return True
         if not _is_streaming(req):
             return False
 
-        from sglang.srt.managers.schedule_batch import FINISH_ABORT
-
-        session_id = req.session.session_id
-        slot = self.slots.get(session_id)
-        is_first = slot is None
-
-        # Mid-processing abort only. Pre-aborted reqs have session=None
-        # (set in find_active_slot) and never reach here.
-        # Nuke all KV via release_session, delete slot. Token IDs stay
-        # in req_nodes (finish_req was never called -> last successful
-        # req). Next request re-prefills from scratch.
-        if isinstance(req.finished_reason, FINISH_ABORT):
-            kv = req.detach_kv()
-            if slot is None:
-                # First-request mid-processing abort: create ephemeral
-                # slot from req state so release_session handles cleanup;
-                # the detached record carries the mamba refs for
-                # _free_slot_mamba, and last_node lets release_session
-                # dec_lock_ref the tree lock.
-                slot = SessionSlot(
-                    kv=kv,
-                    last_node=req.last_node,
-                    lock_receipt=req.lock_receipt,
-                    swa_prefix_lock_released=req.swa_prefix_lock_released,
-                )
-                self.slots[session_id] = slot
-            else:
-                assert kv is slot.kv
-            self.release_session(session_id)
-            req.session.abort_req()
-            return True
-
-        if is_first:
-            slot = SessionSlot()
-            self.slots[session_id] = slot
+        slot = self.borrowed_slot(req)
+        if slot is None:
+            # An invalid append may have run its one-token abort stub.
+            assert isinstance(req.finished_reason, FINISH_ABORT) or isinstance(
+                req.to_finish, FINISH_ABORT
+            )
+            return False
+        if req.finished_reason is None or isinstance(req.finished_reason, FINISH_ABORT):
+            # Retraction returns private pages and the lock like an abort, but
+            # keeps the logical turn and any backup on the request for retry.
+            del self.slots[req.session.session_id]
+            slot.parked = None
+            req.lock, slot.lock = slot.lock, None
+            _notify_slot_released(req.session)
+            return False
 
         finished_len = (
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )
         target = len(req.origin_input_ids) + finished_len
-        self._trim_overshoot(req, finished_len)
+        if req.eviction_request is not None:
+            if req.kv.kv_committed_len > target:
+                raise RuntimeError(
+                    "Recurrent state consumed tokens beyond the completed request."
+                )
+            req.eviction_request.validate_input(
+                req.origin_input_ids, req.multimodal_inputs
+            )
+        kv_end = None
+        if trims_inflight_sampled_tail(self.cache):
+            # As release_kv_cache: the next turn prefills the stop token.
+            kv_end = drop_inflight_sampled_tail(req, req.kv.kv_committed_len)
+        # Decode commits at launch. Verify may consume drafts past the stop.
+        working_depth = (
+            req.kv.kv_committed_len
+            if req.kv.holds_mamba
+            and req.eviction_request is None
+            and get_spec().speculative_algorithm is None
+            and (
+                req.decode_batch_idx == 0
+                or self.cache.token_to_kv_pool_allocator.state.can_resume_after_decode
+            )
+            else None
+        )
+        self._trim_overshoot(req, finished_len, kv_end=kv_end)
 
-        slot.save_from_req(req, is_first=is_first)
-        # Inherit the authoritative finished length on the slot, not the lagging
-        # req clock (under overlap + honest committed the clock lags the in-flight
-        # verify by ~1, which would short-change inheritance). Clamp to allocated
-        # to keep committed <= allocated for prepare_for_decode.
-        slot.kv.kv_committed_len = min(target, slot.kv.kv_allocated_len)
+        slot.publishes_prompt = False
+        # The request clock can lag an overlapping verify. DFLASH also samples
+        # a final bonus token that neither KV nor recurrent state has consumed.
+        commit_target = target - int(
+            req.eviction_request is not None and req.spec_verify_ct > 0
+        )
+        slot.kv.commit_finished(commit_target)
+        if req.eviction_request is not None:
+            retained_len, did_evict = req.session.eviction_state.finish(
+                req.eviction_request,
+                input_ids=req.origin_input_ids,
+                output_ids=req.output_ids,
+                consumed_len=slot.kv.kv_committed_len,
+            )
+            self._free_tail(slot.kv, retained_len)
+            if did_evict:
+                self._trim_evicted_media(req, retained_len)
+                if (
+                    on_trim := getattr(req.session, "on_media_trimmed", None)
+                ) is not None:
+                    on_trim(req.multimodal_inputs)
 
-        # Update req_nodes to this successfully finished request.
-        req.session.finish_req(req)
+        # No future key can reuse KV beyond the last readable state.
+        if req.eviction_request is None and slot.kv.holds_mamba:
+            point = self._readable_prefix(
+                slot, slot.kv.kv_committed_len, self._alignment(req), working_depth
+            )
+            if point is None:
+                req.detach_kv()
+                req.swa_branching_seqlen = None
+                self.release_session(req.session.session_id)
+                _notify_slot_released(req.session)
+                return True
+            self._free_tail(slot.kv, point.depth)
+
+        tracking = tracking_at_park(self.cache.req_to_token_pool, slot.kv)
+        if tracking is not None:
+            self._storage().advance(req, tracking=tracking)
+        req.detach_kv()
+        req.swa_branching_seqlen = None
+        self._storage().park_row(slot)
+        if slot.kv.holds_kv:
+            slot.parked = ParkedPrefix(working_depth)
 
         return True
 
-    def try_cache_unfinished_req(
-        self, req: Req, chunked: bool = False, **kwargs
-    ) -> bool:
-        """Handles a streaming-session mid-flight cache op:
-          - chunked prefill: snapshot current KV as prefix, skip radix
-          - subsequent turn: skip radix (slot already holds KV)
-        Returns False for first-turn non-chunked (caller must run raw radix
-        insert to set up the initial tree lock)."""
-        if not _is_streaming(req):
+    def checkpoints_into_tree(self, req: Req) -> bool:
+        """Whether a checkpoint of ``req`` inserts into the tree: always outside
+        a streaming turn, and in a turn only while its slot publishes the first
+        prompt (`try_checkpoint`) or the turn shares its history. Reads only;
+        callers may ask ahead."""
+        slot = self.borrowed_slot(req)
+        return slot is None or slot.checkpoints_into_tree(req)
+
+    def try_checkpoint(self, req: Req, *, up_to: int, **kwargs) -> bool:
+        # A turn publishes nothing of its own, except the first prompt: the slot
+        # publishes it for other requests to share, and its lock follows the insert.
+        slot = self.borrowed_slot(req)
+        if slot is None:
             return False
-        if chunked:
-            kv_indices = self.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, : req.extend_range.end
-            ]
-            req.prefix_indices = kv_indices.to(dtype=torch.int64, copy=True)
-            return True
-        if req.session.session_id in self.slots:
-            return True
-        return False
+        if self.checkpoints_into_tree(req):
+            req.lock, slot.lock = slot.lock, None
+            self.cache.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+            self._lock_to_slot(req, slot)
+        return True
 
-    # -- BasePrefixCache abstract methods: thin adapters over try_handle_* --
+    # -- Record ownership --
 
-    def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
-        result = self.try_match_prefix(params)
-        if result is not None:
-            return result
-        return self.inner.match_prefix(params)
-
-    def cache_finished_req(self, req: Req, is_insert: bool = True, **kwargs):
-        if self.try_cache_finished_req(req, is_insert=is_insert, **kwargs):
+    def take(self, req: Req) -> None:
+        """Unpark a borrowed row or give the session the newly allocated row and lock."""
+        if not _is_streaming(req):
             return
-        self.inner.cache_finished_req(req, is_insert=is_insert, **kwargs)
-
-    def cache_unfinished_req(self, req: Req, **kwargs):
-        if self.try_cache_unfinished_req(req, **kwargs):
+        slot = self.borrowed_slot(req)
+        if slot is not None:
+            # An allocated loan stays active until retirement, even on abort.
+            self._storage().unpark_row(slot)
+            slot.parked = None
             return
-        self.inner.cache_unfinished_req(req, **kwargs)
+        if isinstance(req.to_finish, FINISH_ABORT):
+            return
+        session_id = req.session.session_id
+        assert session_id not in self.slots, f"{session_id=} already has a slot"
+        history = req.session.history_namespace
+        namespace = tree_namespace(req)
+        if history is not None and namespace != history:
+            req.shares_history = False
+            namespace = None
+        # Reallocating a lost row never grants a later turn permission to
+        # publish private history. A first-turn replay can include output too.
+        slot = SessionSlot(
+            kv=req.kv,
+            publishes_prompt=(
+                history is None and req.eviction_request is None and not req.output_ids
+            ),
+            tree_namespace=namespace,
+            attention_eviction=(req.eviction_request is not None),
+            prefix_alignment=getattr(req, "prefix_match_alignment", 1),
+        )
+        if req.eviction_request is not None and req.kv.cache_protected_len != 0:
+            raise RuntimeError(
+                "An attention-eviction session must own its entire KV prefix."
+            )
+        self._lock_to_slot(req, slot)
+        self.slots[session_id] = slot
 
-    def evict(self, params: EvictParams) -> EvictResult:
-        return self.inner.evict(params)
-
-    def evict_for_alloc(self, params: EvictParams) -> EvictResult:
-        return self.inner.evict_for_alloc(params)
-
-    def inc_lock_ref(self, node: Any) -> IncLockRefResult:
-        result = self.try_inc_lock_ref(node)
-        if result is not None:
-            return result
-        return self.inner.inc_lock_ref(node)
-
-    def dec_lock_ref(
-        self, node: Any, params: Optional[DecLockRefParams] = None
-    ) -> DecLockRefResult:
-        result = self.try_dec_lock_ref(node, params)
-        if result is not None:
-            return result
-        return self.inner.dec_lock_ref(node, params)
+    def borrowed_slot(self, req: Req) -> Optional[SessionSlot]:
+        """The slot whose record the request runs on, if any."""
+        if not _is_streaming(req):
+            return None
+        slot = self.slots.get(req.session.session_id)
+        return slot if slot is not None and slot.kv is req.kv else None
 
     # -- Session lifecycle --
 
@@ -386,8 +540,8 @@ class StreamingSession(BasePrefixCache):
         slot = self.slots.pop(session_id, None)
         if slot is None:
             return
+        slot.parked = None
         protected_len = slot.kv.cache_protected_len
-        lock_node = slot.last_node
         tokens_freed = (
             max(0, slot.kv.kv_allocated_len - protected_len) if slot.kv.holds_kv else 0
         )
@@ -395,224 +549,143 @@ class StreamingSession(BasePrefixCache):
             "Session KV released: %s (%d tokens freed)", session_id, tokens_freed
         )
 
-        if lock_node is not None:
-            # skip_swa is an SWA-cache extension kwarg; a slot can only have
-            # early-released when the inner cache supports SWA locks.
-            skip = {"skip_swa": True} if slot.swa_prefix_lock_released else {}
-            self.inner.dec_lock_ref(lock_node, slot.lock_receipt, **skip)
+        self.cache.unlock(slot.lock)
 
         if slot.kv.holds_kv:
-            self.free_kv_row(slot.kv, [(protected_len, slot.kv.kv_allocated_len)])
-            self.req_to_token_pool.free(slot)
+            self.cache.free_kv_row(slot.kv, [(protected_len, slot.kv.kv_allocated_len)])
+            kv_storage_of(
+                self.cache.req_to_token_pool, self.cache.token_to_kv_pool_allocator
+            ).release_row(slot)
 
         self._free_slot_mamba(slot)
 
-    def release_radix_session(self, session_id: str) -> None:
-        self.inner.release_radix_session(session_id)
-
-    def session_held_tokens(self, active_pool_idxs: Optional[set] = None) -> int:
-        """Total KV tokens held by session slots, not tracked by the tree.
-
-        Excludes slots whose KV is currently owned by an owning request --
-        those tokens are counted via uncached_size in the busy mem check.
-        A slot's pool_idx being in active_pool_idxs indicates a req owns it.
-        """
-        total = 0
-        for slot in self.slots.values():
-            in_batch = (
-                active_pool_idxs is not None
-                and slot.kv.req_pool_idx in active_pool_idxs
-            )
-            if slot.kv.holds_kv and not in_batch:
-                allocated = ceil_align(slot.kv.kv_allocated_len, self.page_size)
-                total += allocated - slot.kv.cache_protected_len
-        return total
-
-    def session_held_full_tokens(self, active_pool_idxs: Optional[set] = None) -> int:
-        """An alias to align the naming style of SWA"""
-        return self.session_held_tokens(active_pool_idxs)
-
-    def session_held_swa_tokens(self, active_pool_idxs: Optional[set] = None) -> int:
-        """Total SWA tokens held by session slots, not tracked by the tree."""
-        total = 0
-        for slot in self.slots.values():
-            in_batch = (
-                active_pool_idxs is not None
-                and slot.kv.req_pool_idx in active_pool_idxs
-            )
-            if slot.kv.holds_kv and not in_batch:
-                allocated = ceil_align(slot.kv.kv_allocated_len, self.page_size)
-                total += allocated - max(
-                    slot.kv.cache_protected_len, slot.kv.swa_evicted_seqlen
-                )
-        return total
-
-    def session_held_req_count(self, active_pool_idxs: Optional[set] = None) -> int:
-        """Number of req pool slots held by session slots."""
-
-        def _owned(s):
-            in_batch = (
-                active_pool_idxs is not None and s.kv.req_pool_idx in active_pool_idxs
-            )
-            return s.kv.holds_kv and not in_batch
-
-        return sum(_owned(s) for s in self.slots.values())
-
-    def session_held_mamba_slots(self, active_pool_idxs: Optional[set] = None) -> int:
-        """Total mamba_pool entries held by session slots (mamba_pool_idx +
-        mamba_ping_pong_track_buffer). Excludes slots whose owning req is
-        currently in the batch -- those slots are counted via the normal
-        alloc/free paths (same convention as the sibling ``session_held_*``
-        accessors).
-        """
-        total = 0
-        for slot in self.slots.values():
-            in_batch = (
-                active_pool_idxs is not None
-                and slot.kv.req_pool_idx in active_pool_idxs
-            )
-            if in_batch:
-                continue
-            if slot.kv.holds_mamba:
-                total += slot.kv.mamba_pool_idx.numel()
-            if slot.kv.mamba_ping_pong_track_buffer is not None:
-                total += slot.kv.mamba_ping_pong_track_buffer.numel()
-        return total
-
     def _free_slot_mamba(self, slot: SessionSlot) -> None:
         """Return a session slot's mamba pool state to the allocator."""
-        mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
+        mamba_allocator = self.cache.token_to_kv_pool_allocator.state_slots
         if mamba_allocator is None:
             return
         if slot.kv.holds_mamba:
             mamba_allocator.free(slot.kv.mamba_pool_idx.unsqueeze(0))
             slot.kv.mamba_pool_idx = None
         if slot.kv.mamba_ping_pong_track_buffer is not None:
-            mamba_allocator.free(slot.kv.mamba_ping_pong_track_buffer)
+            buffer = slot.kv.mamba_ping_pong_track_buffer
+            for position, empty in enumerate(slot.kv.mamba_ping_pong_empty):
+                if not empty:
+                    mamba_allocator.free(buffer[position : position + 1])
             slot.kv.mamba_ping_pong_track_buffer = None
+            slot.kv.mamba_ping_pong_empty = None
 
     # -- Internal helpers (streaming body bits) --
 
-    def _free_tail(self, kv: ReqKvInfo, prefix_len: int) -> None:
-        """match_prefix path: free orphaned KV in [prefix_len, kv_allocated_len)
-        before alloc_for_extend overwrites it. The gap appears when spec
-        decoding pushes allocated above committed, or when retract retry's
-        logit-reserve pulls prefix_len below committed.
-        """
-        self._free_kv_aligned(kv, prefix_len, kv.kv_allocated_len)
-        kv.kv_allocated_len = prefix_len
-        kv.kv_committed_len = min(kv.kv_committed_len, prefix_len)
-        kv.swa_evicted_seqlen = min(kv.swa_evicted_seqlen, prefix_len)
+    @staticmethod
+    def _trim_evicted_media(req: Req, retained_len: int) -> None:
+        """Drop media payloads whose entire token span was evicted."""
+        mm = req.multimodal_inputs
+        if mm is None:
+            return
+        kept = []
+        for item in mm.mm_items:
+            if item.offsets and all(end < retained_len for _, end in item.offsets):
+                kept.append(item)
+            else:
+                item.release_transport_proxies()
+                item.feature = None
+        mm.mm_items = kept
+        mm.mrope_positions = None
+        mm.mrope_position_delta = None
+        mm.mrope_position_delta_repeated_cache = None
+        mm.mrope_position_delta_device_cache = None
+        if not kept:
+            req.multimodal_inputs = None
+        # recompute token counts from retained media on the next turn
+        req.mm_token_counts_ready = False
 
-    def _trim_overshoot(self, req: Req, finished_len: int) -> None:
-        """Trim slot KV to finished_len boundary. Spec v2 may overshoot
-        max_new_tokens (verify round commits M+1 at a time); next turn's
-        input is output_ids[:finished_len], so positions past that must
-        be released to avoid token/KV mismatch.
-        """
+    def _storage(self):
+        return kv_storage_of(
+            self.cache.req_to_token_pool, self.cache.token_to_kv_pool_allocator
+        )
+
+    def _lock_to_slot(self, req: Req, slot: SessionSlot) -> None:
+        slot.lock, req.lock = req.lock, None
+        req.last_node = slot.virtual_node
+
+    def reusable_prefix_len(self, session_id: str) -> int:
+        slot = self.slots.get(session_id)
+        if slot is None or not slot.kv.holds_kv or slot.parked is None:
+            return 0
+        return self._safe_committed_mm_prefix_len(slot)
+
+    def _safe_committed_mm_prefix_len(self, slot: SessionSlot) -> int:
+        """Lower bound on the prefix length the next turn is guaranteed to reuse
+        from this parked slot without re-encoding historical media."""
+        kv = slot.kv
+        end = min(kv.kv_committed_len, kv.kv_allocated_len)
+        if not kv.holds_kv or slot.parked is None or end <= 0:
+            return 0
+        page = self.cache.page_size
+        alignment = math.lcm(slot.prefix_alignment, page if is_npu() else 1)
+        if slot.attention_eviction:
+            if (
+                end % alignment != 0
+                or not kv.holds_mamba
+                or kv.mamba_needs_clear
+                or kv.mamba_cow_src_index is not None
+                or kv.restore_done_event is not None
+                or not self.cache.session_windows_cover(kv, slot.lock, end)
+            ):
+                return 0
+            safe_len = end
+        else:
+            point = self._readable_prefix(
+                slot, end, alignment, slot.parked.working_depth
+            )
+            if point is None:
+                return 0
+            safe_len = point.depth
+        if page > 1:
+            floor_align = math.lcm(slot.prefix_alignment, page)
+            safe_len = (safe_len // floor_align) * floor_align
+            if (
+                is_npu() or slot.prefix_alignment > 1
+            ) and safe_len < kv.cache_protected_len:
+                return 0
+        return safe_len
+
+    def _cut_tracking(self, req: Req, depth: int) -> None:
+        if req.kv.mamba_ping_pong_track_buffer is not None:
+            self._storage().advance(
+                req,
+                tracking=tracking_up_to(self.cache.req_to_token_pool, req.kv, depth),
+            )
+
+    def _free_tail(self, kv: ReqKvInfo, prefix_len: int) -> None:
+        """Release the unused tail before the next extend overwrites its indices."""
+        self._free_kv_aligned(kv, prefix_len, kv.kv_allocated_len)
+        kv.truncate(prefix_len)
+
+    def _trim_overshoot(
+        self, req: Req, finished_len: int, kv_end: Optional[int] = None
+    ) -> None:
+        """Spec v2 can commit past max_new_tokens; the next turn's input is
+        output_ids[:finished_len], so release the KV past it, or past
+        ``kv_end`` if that is earlier."""
         target = len(req.origin_input_ids) + finished_len
-        if self.page_size > 1 and req.kv.swa_evicted_seqlen > target:
+        if kv_end is not None:
+            target = min(target, kv_end)
+        if self.cache.page_size > 1 and req.kv.max_evicted_seqlen > target:
             # Same hazard as the match-path rewind: the cursor must stay
             # page-aligned; the partial page is re-prefilled next turn.
-            target = (target // self.page_size) * self.page_size
+            target = (target // self.cache.page_size) * self.cache.page_size
         self._free_kv_aligned(req.kv, target, req.kv.kv_allocated_len)
-        req.kv.kv_allocated_len = min(req.kv.kv_allocated_len, target)
-        req.kv.kv_committed_len = min(req.kv.kv_committed_len, target)
-        req.kv.swa_evicted_seqlen = min(req.kv.swa_evicted_seqlen, target)
+        req.kv.truncate(target)
         req.output_ids = req.output_ids[:finished_len]
 
     def _free_kv_aligned(self, kv: ReqKvInfo, target: int, end: int) -> None:
-        """Free the record's kv row over [ceil_align(target), end). Page-aligned
-        because PagedTokenToKVPoolAllocator.free returns whole pages
-        (free_index // page_size), so partial-page free would corrupt pages
-        still holding committed tokens. The range [target, ceil_align(target))
-        stays attached until release_session frees the whole page.
-        """
-        if end <= target:
-            return
+        """Free [ceil_align(target), end): paged free returns whole pages, so
+        the partial page stays until release_session."""
         start = target
-        if self.page_size > 1:
-            start = ceil_align(start, self.page_size)
-        self.free_kv_row(kv, [(start, end)])
-
-    # -- Pass-through methods --
-
-    def evictable_size(self):
-        return self.inner.evictable_size()
-
-    def full_evictable_size(self):
-        return self.inner.full_evictable_size()
-
-    def swa_evictable_size(self):
-        return self.inner.swa_evictable_size()
-
-    def protected_size(self):
-        return self.inner.protected_size()
-
-    def full_protected_size(self):
-        return self.inner.full_protected_size()
-
-    def swa_protected_size(self):
-        return self.inner.swa_protected_size()
-
-    def total_size(self):
-        return self.inner.total_size()
-
-    def pretty_print(self):
-        return self.inner.pretty_print()
-
-    def init_load_back(self, params: InitLoadBackParams):
-        return self.inner.init_load_back(params)
-
-    def pop_prefetch_loaded_span(self, req_id: str) -> tuple[int, Optional[int]]:
-        return self.inner.pop_prefetch_loaded_span(req_id)
-
-    def finish_storage_prefetch_admission(
-        self, req_id: str, fulfilled_tokens: int, reason: Optional[str]
-    ) -> None:
-        self.inner.finish_storage_prefetch_admission(req_id, fulfilled_tokens, reason)
-
-    def discard_storage_prefetch_accounting(self, req_id: str) -> None:
-        self.inner.discard_storage_prefetch_accounting(req_id)
-
-    def ready_to_load_host_cache(self):
-        return self.inner.ready_to_load_host_cache()
-
-    def check_hicache_events(self):
-        return self.inner.check_hicache_events()
-
-    def take_events(self):
-        return self.inner.take_events()
-
-    def supports_swa(self):
-        return self.inner.supports_swa()
-
-    def supports_mamba(self):
-        return self.inner.supports_mamba()
-
-    def supports_streaming_session(self) -> bool:
-        return True
-
-    def is_chunk_cache(self):
-        return self.inner.is_chunk_cache()
-
-    def is_tree_cache(self):
-        return self.inner.is_tree_cache()
-
-    def available_and_evictable_str(self):
-        return self.inner.available_and_evictable_str()
-
-    def init_metrics_collector(self):
-        return self.inner.init_metrics_collector()
-
-    def sanity_check(self):
-        # Skip inner sanity check when sessions hold tree locks, because
-        # the check asserts all nodes are unlocked during idle.
-        if self.any_holding_kv():
+        if self.cache.page_size > 1:
+            start = ceil_align(start, self.cache.page_size)
+        if end <= start:
             return
-        self.inner.sanity_check()
-
-    # Forward attribute access for cache-specific methods (e.g.
-    # sliding_window_size, all_values_flatten, etc.)
-    def __getattr__(self, name):
-        return getattr(self.inner, name)
+        self.cache.free_kv_row(kv, [(start, end)])

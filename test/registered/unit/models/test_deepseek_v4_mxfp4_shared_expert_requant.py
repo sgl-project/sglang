@@ -6,7 +6,7 @@ from sglang.srt.layers.quantization.fp8_utils import quantize_block_fp8_weight_t
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _E2M1_LUT = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -64,9 +64,7 @@ class TestQuantizeBlockFp8WeightToMxfp4(CustomTestCase):
         self.assertEqual(as_u8[0, 0].item(), 0x01 | (0x0D << 4))
         # byte 1 = code(6.0) | code(1.5) << 4
         self.assertEqual(as_u8[0, 1].item(), 0x07 | (0x03 << 4))
-        # Zero padding is not asserted byte-exactly: the quantizer encodes 0.0
-        # as -0.0 (code 8), which the kernel decodes back to zero. Check the
-        # padding dequantizes to zero without pinning its sign bit.
+        # Zero padding dequantizes to zero; its sign bit is not part of the contract.
         deq = _dequant_mxfp4(packed, scales)
         self.assertTrue((deq[0, 4:] == 0).all())
 

@@ -25,7 +25,7 @@ DSV4_FLASH_MODEL = "sgl-project/DeepSeek-V4-Flash-FP8"
 DSV4_DSPARK_MODEL = "deepseek-ai/DeepSeek-V4-Flash-DSpark"
 DSV4_FLASH_LAUNCH_TIMEOUT = 3600
 
-register_cuda_ci(est_time=1865, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=1100, stage="extra-b", runner_config="4-gpu-h100")
 
 
 def _assert_dsv4_decode_cached_tokens(result, history_len, output_len, label):
@@ -35,10 +35,9 @@ def _assert_dsv4_decode_cached_tokens(result, history_len, output_len, label):
     assert actual >= lower, f"{label}: expected cached_tokens>={lower}, got {actual}"
 
 
-class TestUnifiedDeepSeekV4FlashHiCache(UnifiedRadixTreeTestMixin, CustomTestCase):
+class DSV4FlashHiCacheMixin(UnifiedRadixTreeTestMixin):
     """DeepSeek V4 Flash FP8 + HiCache + UnifiedRadixCache."""
 
-    tree_core_backend = "python"
     tp_size = 4
     pp_size = 1
     hicache_io_backend = "direct"
@@ -67,7 +66,7 @@ class TestUnifiedDeepSeekV4FlashHiCache(UnifiedRadixTreeTestMixin, CustomTestCas
             args += ["--pp-size", str(cls.pp_size)]
         args += [
             "--attention-backend",
-            "compressed",
+            "dsv4",
             "--page-size",
             "256",
             "--chunked-prefill-size",
@@ -114,9 +113,7 @@ class TestUnifiedDeepSeekV4FlashHiCache(UnifiedRadixTreeTestMixin, CustomTestCas
         terminate_and_kill_process_tree(cls.process, wait_timeout=60)
 
 
-class TestUnifiedDeepSeekV4FlashHiCachePageFirstDirect(
-    TestUnifiedDeepSeekV4FlashHiCache
-):
+class DSV4FlashHiCachePageFirstDirectMixin(DSV4FlashHiCacheMixin):
     """DeepSeek V4 Flash HiCache layout check: page_first_direct + direct."""
 
     hicache_io_backend = "kernel"
@@ -126,10 +123,9 @@ class TestUnifiedDeepSeekV4FlashHiCachePageFirstDirect(
 # ─── DeepSeek V4 Flash + HiCache L3 (file backend) ──────────────────────
 
 
-class TestUnifiedDeepSeekV4FlashHiCacheL3(AccuracyTwoPassMixin, CustomTestCase):
+class DSV4FlashHiCacheL3Mixin(AccuracyTwoPassMixin):
     """DeepSeek V4 Flash FP8 + HiCache L3 (file backend) + UnifiedRadixCache."""
 
-    tree_core_backend = "python"
     l3_prefetch_page_size = 256
     l3_prefetch_prompt_pages = 4
     max_running_requests = 4
@@ -148,7 +144,7 @@ class TestUnifiedDeepSeekV4FlashHiCacheL3(AccuracyTwoPassMixin, CustomTestCase):
                 "--tp-size",
                 "4",
                 "--attention-backend",
-                "compressed",
+                "dsv4",
                 "--page-size",
                 "256",
                 "--chunked-prefill-size",
@@ -188,10 +184,9 @@ class TestUnifiedDeepSeekV4FlashHiCacheL3(AccuracyTwoPassMixin, CustomTestCase):
             shutil.rmtree(cls.hicache_dir, ignore_errors=True)
 
 
-class TestUnifiedDeepSeekV4FlashEagleHiCacheL3(AccuracyTwoPassMixin, CustomTestCase):
+class DSV4FlashEagleHiCacheL3Mixin(AccuracyTwoPassMixin):
     """DeepSeek V4 Flash EAGLE + HiCache L3 should load from storage."""
 
-    tree_core_backend = "python"
     page_size = 256
     l3_prefetch_page_size = 256
     l3_prefetch_prompt_pages = 4
@@ -215,7 +210,7 @@ class TestUnifiedDeepSeekV4FlashEagleHiCacheL3(AccuracyTwoPassMixin, CustomTestC
                 "--tp-size",
                 "4",
                 "--attention-backend",
-                "compressed",
+                "dsv4",
                 "--page-size",
                 str(cls.page_size),
                 "--chunked-prefill-size",
@@ -337,9 +332,7 @@ class TestUnifiedDeepSeekV4FlashEagleHiCacheL3(AccuracyTwoPassMixin, CustomTestC
         self.assertEqual(cached_details.get("storage_backend"), "HiCacheFile")
 
 
-class TestUnifiedDeepSeekV4FlashDSparkHiCacheL3(
-    TestUnifiedDeepSeekV4FlashEagleHiCacheL3
-):
+class DSV4FlashDSparkHiCacheL3Mixin(DSV4FlashEagleHiCacheL3Mixin):
     """DeepSeek V4 Flash DSpark + HiCache L3 should load from storage."""
 
     @classmethod
@@ -356,7 +349,7 @@ class TestUnifiedDeepSeekV4FlashDSparkHiCacheL3(
                 "--tp-size",
                 "4",
                 "--attention-backend",
-                "compressed",
+                "dsv4",
                 "--page-size",
                 str(cls.page_size),
                 "--chunked-prefill-size",
@@ -396,28 +389,32 @@ class TestUnifiedDeepSeekV4FlashDSparkHiCacheL3(
         )
 
 
-class TestRustUnifiedDeepSeekV4FlashHiCache(TestUnifiedDeepSeekV4FlashHiCache):
+# The launch bases above carry no tree core; each test class picks one. The
+# Python-core twins run nightly in test_unified_radix_cache_kl_dsv4_python_core.py.
+
+
+class TestRustUnifiedDeepSeekV4FlashHiCache(DSV4FlashHiCacheMixin, CustomTestCase):
     tree_core_backend = "rust"
 
 
 class TestRustUnifiedDeepSeekV4FlashHiCachePageFirstDirect(
-    TestUnifiedDeepSeekV4FlashHiCachePageFirstDirect
+    DSV4FlashHiCachePageFirstDirectMixin, CustomTestCase
 ):
     tree_core_backend = "rust"
 
 
-class TestRustUnifiedDeepSeekV4FlashHiCacheL3(TestUnifiedDeepSeekV4FlashHiCacheL3):
+class TestRustUnifiedDeepSeekV4FlashHiCacheL3(DSV4FlashHiCacheL3Mixin, CustomTestCase):
     tree_core_backend = "rust"
 
 
 class TestRustUnifiedDeepSeekV4FlashEagleHiCacheL3(
-    TestUnifiedDeepSeekV4FlashEagleHiCacheL3
+    DSV4FlashEagleHiCacheL3Mixin, CustomTestCase
 ):
     tree_core_backend = "rust"
 
 
 class TestRustUnifiedDeepSeekV4FlashDSparkHiCacheL3(
-    TestUnifiedDeepSeekV4FlashDSparkHiCacheL3
+    DSV4FlashDSparkHiCacheL3Mixin, CustomTestCase
 ):
     tree_core_backend = "rust"
 

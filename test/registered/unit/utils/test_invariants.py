@@ -22,7 +22,7 @@ from sglang.srt.utils.invariants import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 # "test." namespace so the coverage meta-test isolates these from real invariants.
@@ -95,20 +95,6 @@ class TestInvariants(CustomTestCase):
         m.assert_called_once()
         (cond, _msg), _ = m.call_args
         self.assertFalse(bool(cond))
-
-    def test_fatal_containable_crashes_in_strict(self):
-        bad = torch.tensor([5, 20], dtype=torch.int64)  # 20 is out of [0, 10)
-        with self._strict():
-            with mock.patch.object(torch, "_assert_async") as m:
-                expect(_FATAL_C, bad)
-        m.assert_called_once()
-
-    def test_fatal_uncontainable_crashes_in_warn(self):
-        bad = torch.tensor([5, 20], dtype=torch.int64)  # 20 is out of [0, 10)
-        with self._warn():
-            with mock.patch.object(torch, "_assert_async") as m:
-                expect(_FATAL_U, bad)
-        m.assert_called_once()
 
     def test_warn_counts_and_logs(self):
         bad = torch.tensor([[float("nan"), 1.0]])

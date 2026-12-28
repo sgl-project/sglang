@@ -25,6 +25,9 @@ def _worker() -> int:
         init_distributed_environment,
         initialize_model_parallel,
     )
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        use_tensor_parallel_group,
+    )
     from sglang.multimodal_gen.runtime.models.encoders.base import (
         EncoderTensorParallelMixin,
     )
@@ -51,14 +54,14 @@ def _worker() -> int:
         def __init__(self):
             super().__init__()
             self.bind_encoder_tp_group(get_world_group())
-            self.proj = RowParallelLinear(
-                input_size=8,
-                output_size=6,
-                bias=False,
-                tp_rank=rank,
-                tp_size=world_size,
-                params_dtype=torch.float32,
-            )
+            with use_tensor_parallel_group(get_world_group()):
+                self.proj = RowParallelLinear(
+                    input_size=8,
+                    output_size=6,
+                    bias=False,
+                    parallel_group="tp",
+                    params_dtype=torch.float32,
+                )
 
         def forward(self, inputs: torch.Tensor) -> torch.Tensor:
             local_inputs = inputs.chunk(world_size, dim=-1)[rank].contiguous()
@@ -107,9 +110,9 @@ class TestEncoderFoldSrtLinearTwoGpu(CustomTestCase):
             text=True,
             timeout=600,
         )
-        print(proc.stdout[-4000:])
+        print(proc.stdout if proc.returncode else proc.stdout[-4000:])
         if proc.returncode != 0:
-            print(proc.stderr[-4000:], file=sys.stderr)
+            print(proc.stderr, file=sys.stderr)
         self.assertEqual(proc.returncode, 0, "folded SRT linear output diverged")
         self.assertIn("ENCODER_FOLD_SRT_LINEAR_PARITY PASS", proc.stdout)
 

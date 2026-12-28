@@ -11,16 +11,16 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.int8 import (
     ComfyInt8EmbeddingMethod,
     is_comfy_int8_embedding,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a8 import (
+    KitchenW4A8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a8 import (
-    KitchenW4A8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
@@ -149,9 +149,6 @@ class KitchenW4A8Config(QuantizationConfig):
             int(marker.get("group_size", 16)),
             int(marker.get("convrot_groupsize", 256)),
         )
-
-    def get_scaled_act_names(self) -> list[str]:
-        return []
 
     def quantizes_embedding(self, prefix: str) -> bool:
         return is_comfy_int8_embedding(self.layer_markers.get(prefix))

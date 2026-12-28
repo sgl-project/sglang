@@ -40,14 +40,15 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
-    BaseCudaGraphBackend,
+from sglang.srt.model_executor.runner_backend.base_graph_backend import (
+    BaseGraphBackend,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     enable_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -86,7 +87,7 @@ def _toggle_fused_ops(
             _toggle_fused_ops(sub, reverse=reverse, num_tokens=num_tokens)
 
 
-class TcPiecewiseCudaGraphBackend(BaseCudaGraphBackend):
+class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
     """torch.compile-driven piecewise capture; attention metadata
     recomputed at replay outside the compiled callable's sub-graphs.
     """
@@ -95,7 +96,7 @@ class TcPiecewiseCudaGraphBackend(BaseCudaGraphBackend):
         model_runner = cuda_graph_runner.model_runner
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
-        self._tp_group = model_runner.tp_group
+        self._tp_group = get_parallel().tp_group
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._compile_config: CompilationConfig = self.build_compilation_config(
             model_runner.server_args
@@ -268,6 +269,7 @@ class TcPiecewiseCudaGraphBackend(BaseCudaGraphBackend):
         )
 
     def cleanup(self) -> None:
+        sync_graph_pool_reader_events()
         self._compiled_fn = None
         self._compile_config = None
         self._language_model = None

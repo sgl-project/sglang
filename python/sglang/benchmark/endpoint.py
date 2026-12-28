@@ -8,7 +8,7 @@ import dataclasses
 import multiprocessing
 import os
 import time
-from typing import Callable, Optional
+from typing import Optional
 
 import msgspec
 import msgspec.structs
@@ -40,24 +40,21 @@ def server_is_up(base_url: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
         return False
 
 
-def _launch_server_target(launch_server_func: Callable, server_args: ServerArgs):
+def _launch_server_target(server_args: ServerArgs):
     try:
-        launch_server_func(server_args)
-    except Exception as e:
-        raise e
+        launch_server(server_args)
     finally:
         kill_process_tree(os.getpid(), include_parent=False)
 
 
-def launch_or_reuse_server(launch_server_func: Callable, server_args: ServerArgs):
-    # Resolve in the parent, before the fork. The pipeline probes the device
-    # (the default attention backend reads the CUDA capability), and a forked
-    # child cannot re-initialize CUDA once this process has.
+def launch_or_reuse_server(server_args: ServerArgs):
+    # Resolving probes the device: the default attention backend reads the CUDA
+    # capability, and XPU reads mem_get_info. This process owns a live context after.
     server_args.resolve_once()
 
     base_url = resolve_base_url("", server_args.host, server_args.port)
 
-    # Reuse an already-running server instead of forking a second one onto the
+    # Reuse an already-running server instead of launching a second one onto the
     # occupied port, where it would orphan, compete for the GPU, and OOM.
     if server_is_up(base_url, timeout=5):
         print(
@@ -66,12 +63,11 @@ def launch_or_reuse_server(launch_server_func: Callable, server_args: ServerArgs
         )
         return None, base_url
 
-    proc = multiprocessing.Process(
+    # Spawn, not the platform default: a fork inherits the context resolve_once()
+    # initialized above, and CUDA/XPU cannot be re-initialized in a forked child.
+    proc = multiprocessing.get_context("spawn").Process(
         target=_launch_server_target,
-        args=(
-            launch_server_func,
-            server_args,
-        ),
+        args=(server_args,),
     )
     proc.start()
 
@@ -99,7 +95,8 @@ class BenchEndpoint:
     """
 
     base_url: str
-    _proc: Optional[multiprocessing.Process] = None
+    # SpawnProcess is a sibling of multiprocessing.Process, not a subclass.
+    _proc: Optional[multiprocessing.process.BaseProcess] = None
 
     def close(self) -> None:
         if self._proc is not None:
@@ -109,12 +106,11 @@ class BenchEndpoint:
 
 def acquire_endpoint(
     server_args: ServerArgs,
-    base_url: str = "",
-    launch_server_func: Callable = launch_server,
+    base_url: Optional[str] = None,
 ) -> BenchEndpoint:
     """Resolve the benchmark target -- the single launch-vs-connect decision.
 
-    base_url given: connect to it (server_args is ignored). base_url empty:
+    base_url given: connect to it (server_args is ignored). base_url unset:
     launch a server from server_args. Caller must close() the result.
     """
     if base_url:
@@ -130,5 +126,5 @@ def acquire_endpoint(
             )
         return BenchEndpoint(base_url=base_url)
 
-    proc, url = launch_or_reuse_server(launch_server_func, server_args)
+    proc, url = launch_or_reuse_server(server_args)
     return BenchEndpoint(base_url=url, _proc=proc)

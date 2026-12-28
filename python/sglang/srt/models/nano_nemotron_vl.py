@@ -16,6 +16,7 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/nano_nemotron_vl.py
 
 import logging
+from array import array
 from collections import deque
 from typing import Iterable
 
@@ -26,23 +27,21 @@ from sglang.srt.configs.nano_nemotron_vl import NemotronH_Nano_VL_V2_Config
 from sglang.srt.layers.activation import ReLU2
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternTokenPairs,
     general_mm_embed_routine,
+    pad_mm_token_pairs,
+    pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_h import NemotronHForCausalLM
 from sglang.srt.models.parakeet import ProjectedParakeet
 from sglang.srt.models.radio import RadioModel
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.evs import EVS, EVSConfig
-from sglang.srt.utils import add_prefix
+from sglang.srt.multimodal.modality import Modality
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +56,20 @@ class NemotronH_Nano_VL_V2(EVS):
         },
     )
 
+    supported_lora_modules = NemotronHForCausalLM.supported_lora_modules
+
     @staticmethod
     def create_evs_config(config: NemotronH_Nano_VL_V2_Config):
         return EVSConfig(video_pruning_rate=config.video_pruning_rate)
+
+    def should_apply_lora(self, module_name: str) -> bool:
+        return module_name.startswith("language_model.")
+
+    def get_hidden_dim(self, module_name, layer_idx):
+        return self.language_model.get_hidden_dim(module_name, layer_idx)
+
+    def get_stacked_multiply(self, module_name):
+        return self.language_model.get_stacked_multiply(module_name)
 
     def __init__(
         self,
@@ -116,43 +126,46 @@ class NemotronH_Nano_VL_V2(EVS):
 
         self.config = config
 
-    def pad_input_ids(self, input_ids: list[int], mm_inputs: MultimodalInputs):
-        im_start_id: int = mm_inputs.im_start_id
-        im_end_id: int = mm_inputs.im_end_id
+    @property
+    def routed_experts_weights_of_layer(self):
+        return self.language_model.routed_experts_weights_of_layer
 
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        return NemotronHForCausalLM.get_model_config_for_expert_location(
+            config.llm_config
+        )
+
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         visual_items = [item for item in mm_inputs.mm_items if not item.is_audio()]
         audio_items = [item for item in mm_inputs.mm_items if item.is_audio()]
 
         all_data_offsets = []
 
         if visual_items:
+            # Literal boundary tokens in text must not change which spans are images.
             mm_inputs.mm_items = visual_items
-            helper = MultiModalityDataPaddingPatternTokenPairs(
-                [(im_start_id, im_end_id)]
+            input_ids = pad_mm_tokens(input_ids, mm_inputs)
+            all_data_offsets.extend(
+                start - 1 for item in visual_items for start, _ in item.offsets
             )
-            input_ids = helper.pad_input_tokens(input_ids, mm_inputs)
-            all_data_offsets.extend(mm_inputs.data_offsets)
 
         audio_start_id = getattr(mm_inputs, "audio_start_id", None)
         audio_end_id = getattr(mm_inputs, "audio_end_id", None)
         if audio_items and audio_start_id is not None and audio_end_id is not None:
             mm_inputs.mm_items = audio_items
-            helper = MultiModalityDataPaddingPatternTokenPairs(
-                [(audio_start_id, audio_end_id)]
+            input_ids = pad_mm_token_pairs(
+                input_ids, mm_inputs, data_token_pairs=[(audio_start_id, audio_end_id)]
             )
-            input_ids = helper.pad_input_tokens(input_ids, mm_inputs)
             all_data_offsets.extend(mm_inputs.data_offsets)
 
         mm_inputs.mm_items = visual_items + audio_items
         mm_inputs.data_offsets = all_data_offsets
 
-        if audio_items:
-            for item in visual_items:
-                if (
-                    item.is_video()
-                    and "pre_chunked_input_ids" in item.model_specific_data
-                ):
-                    item.set("pre_chunked_input_ids", input_ids)
+        # EVS rebuilds input_ids from this, so other spans must keep their pad values.
+        for item in visual_items:
+            if item.is_video() and "pre_chunked_input_ids" in item.model_specific_data:
+                item.set("pre_chunked_input_ids", input_ids)
 
         return input_ids
 
@@ -232,6 +245,19 @@ class NemotronH_Nano_VL_V2(EVS):
     def get_input_embeddings(self):
         return self.language_model.get_input_embeddings()
 
+    def precompile_kernels_after_loading(self) -> None:
+        # Encoder-only workers never run the language model, so they skip it.
+        if self.config.encoder_only:
+            return
+        # The loader only looks for this hook on the top-level model.
+        self.language_model.precompile_kernels_after_loading()
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if self.config.encoder_only:
+            return
+        # Warmup also only looks for this hook on the top-level model.
+        self.language_model.prepare_before_cuda_graph_capture(model_runner)
+
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         self.language_model.set_dflash_layers_to_capture(layer_ids)
 
@@ -282,10 +308,17 @@ class NemotronH_Nano_VL_V2(EVS):
         Returns:
             video_features (`torch.Tensor`): Video feature tensor of shape `(num_videos, video_length, embed_dim)`).
         """
-        pixel_values = torch.cat([item.feature for item in items])
         if getattr(self.config, "video_temporal_patch_size", 1) > 1:
-            num_frames = pixel_values.shape[0]
-            return self.extract_video_feature_temporal(pixel_values, num_frames)
+            return torch.cat(
+                [
+                    self.extract_video_feature_temporal(video, video.shape[0]).flatten(
+                        0, 1
+                    )
+                    for item in items
+                    for video in item.feature.split(item.frames_per_video)
+                ]
+            )
+        pixel_values = torch.cat([item.feature for item in items])
         video_features = self.extract_feature(pixel_values)
         return video_features
 
@@ -299,16 +332,29 @@ class NemotronH_Nano_VL_V2(EVS):
         """
         assert self.sound_encoder is not None
 
-        all_features = []
-        all_masks = []
-        all_num_clips = []
-        for item in items:
-            all_features.append(item.feature)
-            all_masks.append(item.feature_attention_mask)
-            all_num_clips.append(item.audio_num_clips)
+        # Parakeet pads clips within each request. Across requests the time
+        # dimension can differ, so batch only items with matching frame counts.
+        groups: dict[int, list[int]] = {}
+        for index, item in enumerate(items):
+            groups.setdefault(item.feature.shape[1], []).append(index)
 
-        input_audio_features = torch.cat(all_features, dim=0)
-        feature_attention_mask = torch.cat(all_masks, dim=0)
+        if len(groups) == 1:
+            return torch.cat(self._encode_audio_group(items), dim=0)
+
+        # The scheduler splits the flat result in the original cache-miss order.
+        outputs = {}
+        for indices in groups.values():
+            encoded = self._encode_audio_group([items[i] for i in indices])
+            outputs.update(zip(indices, encoded, strict=True))
+        return torch.cat([outputs[i] for i in range(len(items))], dim=0)
+
+    def _encode_audio_group(
+        self, items: list[MultimodalDataItem]
+    ) -> list[torch.Tensor]:
+        input_audio_features = torch.cat([item.feature for item in items], dim=0)
+        feature_attention_mask = torch.cat(
+            [item.feature_attention_mask for item in items], dim=0
+        )
 
         target_device = next(self.sound_encoder.parameters()).device
         input_audio_features = input_audio_features.to(
@@ -327,7 +373,8 @@ class NemotronH_Nano_VL_V2(EVS):
 
         grouped_embeds = []
         clip_offset = 0
-        for num_clips in all_num_clips:
+        for item in items:
+            num_clips = item.audio_num_clips
             embeds = []
             for clip_idx in range(clip_offset, clip_offset + num_clips):
                 valid_len = valid_output_lens[clip_idx]
@@ -335,7 +382,7 @@ class NemotronH_Nano_VL_V2(EVS):
             grouped_embeds.append(torch.cat(embeds, dim=0))
             clip_offset += num_clips
 
-        return torch.cat(grouped_embeds, dim=0)
+        return grouped_embeds
 
     @torch.no_grad()
     def forward(
@@ -422,6 +469,9 @@ class NemotronH_Omni_Reasoning_V3(NemotronH_Nano_VL_V2):
             if (config.llm_config.num_nextn_predict_layers or 0) > 0
             else None
         )
+
+    def prepare_for_forward(self, forward_batch: ForwardBatch) -> None:
+        self.language_model.prepare_for_forward(forward_batch)
 
     @property
     def lm_head(self):

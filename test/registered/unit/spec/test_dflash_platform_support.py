@@ -1,51 +1,46 @@
 import sys
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from sglang.srt.arg_groups.speculative_hook import _handle_dflash
+from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
+from sglang.srt.platforms.device_mixin import PlatformEnum
+from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-def test_dflash_rejects_platform_without_capability():
-    cfg = SimpleNamespace(device="custom")
-
-    with (
-        patch(
-            "sglang.srt.arg_groups.speculative_hook.resolving_view",
-            return_value=cfg,
-        ),
-        patch(
-            "sglang.srt.arg_groups.speculative_hook.current_platform.supports_dflash",
-            return_value=False,
-        ),
-        pytest.raises(ValueError, match="not supported on custom"),
-    ):
-        _handle_dflash(SimpleNamespace())
+class CustomPlatform(SRTPlatform):
+    _enum = PlatformEnum.OOT
+    device_name = "custom"
 
 
-def test_dflash_accepts_platform_with_capability():
-    cfg = SimpleNamespace(
-        device="custom",
-        enable_dp_attention=False,
-        pp_size=1,
-        speculative_draft_model_path=None,
+class DFlashPlatform(CustomPlatform):
+    def supports_dflash(self):
+        return True
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected_error"),
+    [
+        (CustomPlatform(), "DFLASH speculative decoding is not supported"),
+        (DFlashPlatform(), "DFLASH speculative decoding requires setting"),
+    ],
+)
+def test_dflash_platform_validation(platform, expected_error):
+    # Only an opted-in platform should reach draft-model validation.
+    args = ServerArgs(
+        model_path="dummy",
+        device=platform.device_name,
+        speculative_algorithm="DFLASH",
+        attn_dp_size=1,
     )
-
     with (
-        patch(
-            "sglang.srt.arg_groups.speculative_hook.resolving_view",
-            return_value=cfg,
-        ),
-        patch(
-            "sglang.srt.arg_groups.speculative_hook.current_platform.supports_dflash",
-            return_value=True,
-        ),
-        pytest.raises(ValueError, match="requires setting"),
+        patch("sglang.srt.arg_groups.speculative_hook.current_platform", platform),
+        pytest.raises(ValueError, match=expected_error),
     ):
-        _handle_dflash(SimpleNamespace())
+        handle_speculative_decoding(args)
 
 
 if __name__ == "__main__":
