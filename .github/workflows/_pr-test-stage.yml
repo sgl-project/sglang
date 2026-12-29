@@ -412,11 +412,23 @@ jobs:
           python3 scripts/ci/cuda/warmup_server.py ${{ inputs.warmup_server_models }}
 
       - name: Download partition model
+        id: partition-model
         if: fromJson(inputs.check_changes).partition_model_sha != ''
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: partition-model
           path: /tmp
+
+      # The artifact expires after a day, and rerunning only failed jobs
+      # doesn't rerun check-changes; fetch the same pinned snapshot instead.
+      - name: Fetch partition model (artifact missing)
+        if: fromJson(inputs.check_changes).partition_model_sha != '' && steps.partition-model.outcome == 'failure'
+        run: |
+          rm -f /tmp/partition-model.json
+          URL="https://raw.githubusercontent.com/sgl-project/sglang-ci-stats/${{ fromJson(inputs.check_changes).partition_model_sha }}/model.json"
+          curl --fail --silent --show-error --max-time 15 --retry 3 --retry-delay 2 \
+            "$URL" -o /tmp/partition-model.json
 
       # Only test_nightly_precision_regression.py reads these; the others are
       # inert wherever it does not run.
