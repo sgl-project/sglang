@@ -167,8 +167,9 @@ _W4A16_W13_ROWS = "gate rows first"
 # Qwen4-35B-A3B at TP1 / TP2 / TP4 (512 / 256 / 128); each entry matches the
 # default output. Entries are keyed by shape, so a checkpoint with the same shape
 # (e.g. Qwen3.5-35B-A3B) uses them too. Qwen4 at TP4 keeps the default for up to
-# 4 tokens, which served faster end to end with NEXTN. Prefill buckets (> 512 tokens) keep
-# block_k <= 128: at block_m=128, block_k=256 exceeds gfx942's 64 KiB LDS.
+# 4 tokens, where tuned tiles did not speed up serving with NEXTN. Prefill buckets
+# (> 512 tokens) keep block_k <= 128: at block_m=128, block_k=256 exceeds gfx942's
+# 64 KiB LDS.
 _GFX942_W4A16_OPT_FLAGS = {
     (128, 6144, 1536): {
         "w13": {
@@ -280,7 +281,7 @@ _GFX942_W4A16_OPT_FLAGS = {
             8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
             32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
             128: dict(block_m=16, block_k=256, num_warps=8, split_k=1),
-            512: dict(num_warps=8, split_k=1),
+            512: {},
             1024: dict(block_m=64, block_n=128, num_warps=4),
             2048: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
             4096: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
