@@ -1153,6 +1153,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.runner is None
             or not is_cuda()
             or get_parallel().tp_size != 1
+            or get_parallel().pp_size == 1
             # An NCCL send holds the schedule stream behind the forward anyway.
             or get_parallel().pp_transport_backend != "copy_engine"
             or not forward_batch.seq_lens.is_cuda
