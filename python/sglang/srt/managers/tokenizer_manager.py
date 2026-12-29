@@ -4103,6 +4103,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             state = self.rid_to_state[tmp_obj.rid]
                             if tmp_obj.return_prompt_token_ids:
                                 state.prompt_token_ids = list(tokenized_obj.input_ids)
+                            self._record_filters_sampling(tokenized_obj)
                         except BaseException:
                             self._cancel_cuda_ipc_features((tokenized_obj,))
                             raise
