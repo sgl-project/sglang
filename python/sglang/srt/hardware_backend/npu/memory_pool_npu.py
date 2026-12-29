@@ -1752,6 +1752,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         ):
             return False
 
+        self._raise_if_native_kv_cache_disabled()
         loc, _, _ = unwrap_write_loc(batch.out_cache_loc)
         self._set_kv_buffer_npu(layer, layer.layer_id, loc, k_nope, k_pe, cp_batch=batch)
         return True

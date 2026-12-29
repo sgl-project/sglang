@@ -1003,32 +1003,104 @@ class TestMLASetKvBuffer(CustomTestCase):
         self.assertIsNotNone(pool.kr_cache_dim)
         self.assertEqual(dst.shape[-1], pool.kv_cache_dim + pool.kr_cache_dim)
 
-    def test_cp_gathers_packed_kv_before_write(self):
-        from sglang.srt.layers.cp import base
-
+    def _cp_pool(self, dtype):
         pool = object.__new__(NPUMLATokenToKVPool)
         pool.dsa_kv_cache_store_c8 = True
         pool.enable_sparsity_driven_kv_offload = False
-        pool.start_layer, pool.kv_cache_dim, pool.dtype = 0, 4, torch.int8
-        pool.k_buffer = torch.empty(1, 2, 4, dtype=pool.dtype)
-        batch = SimpleNamespace(out_cache_loc=torch.tensor([1, 0]))
-        k, pe = torch.zeros(1, 2), torch.zeros(1, 2)
-        rows = torch.arange(8, dtype=torch.uint8).view(2, 4)
-        local = rows[:1].view(pool.dtype)
-        with (
-            patch.object(pool, "_pack_dsa_quant_kv_cache", return_value=local),
-            patch.object(base, "get_cp_strategy") as strategy,
-            patch.object(pool, "_scatter_cache") as write,
-        ):
-            gather = strategy.return_value.gather_kv_cache
-            gather.return_value = rows
-            self.assertTrue(pool.try_store_cp_dsa_kv(_layer(), batch, k, pe))
+        pool.start_layer, pool.dtype = 0, dtype
+        pool.kv_lora_rank, pool.qk_rope_head_dim = 512, 64
+        pool.quant_block_size, pool.kv_cache_dim = 128, 656
+        pool.k_buffer = torch.zeros(1, 66, 656, dtype=dtype)
+        pool.v_buffer = pool.k_buffer
+        return pool
 
-        torch.testing.assert_close(gather.call_args.args[0], rows[:1])
-        write.assert_called_once()
-        _, loc, packed = write.call_args.args
-        torch.testing.assert_close(loc.flatten(), batch.out_cache_loc)
-        torch.testing.assert_close(packed.squeeze(1), rows.view(torch.int8))
+    def test_cp_requires_native_cache_before_gather(self):
+        pool = self._cp_pool(torch.int8)
+        pool.k_buffer = None
+        with self.assertRaisesRegex(RuntimeError, "Native NPU MLA device KV cache"):
+            pool.try_store_cp_dsa_kv(_layer(), SimpleNamespace(), None, None)
+
+    def test_cp_packed_cache_matches_full_sequence(self):
+        from itertools import product
+
+        from sglang.srt.layers.cp import interleave, zigzag
+
+        strategies = (interleave.InterleaveCPStrategy, zigzag.ZigzagCPStrategy)
+        for cls, dtype, size, tokens in product(
+            strategies, (torch.int8, torch.float8_e4m3fn), (2, 4, 8, 16), (32, 33)
+        ):
+            with self.subTest(strategy=cls.name, dtype=dtype, size=size, tokens=tokens):
+                self._check_cp_cache(cls(size), dtype, tokens)
+
+    def _check_cp_cache(self, strategy, dtype, tokens):
+        from sglang.srt.layers.cp import base, interleave, zigzag
+
+        def quant(x, dst_type):
+            scale = x.float().abs().amax(dim=1, keepdim=True).clamp_min(1) / 127
+            return (x.float() / scale).round().to(dst_type), scale
+
+        def scatter(cache, indices, updates):
+            cache.view(torch.uint8)[indices.flatten()] = updates.view(torch.uint8)
+
+        size = strategy.cp_size
+        pool = self._cp_pool(dtype)
+        rng = torch.Generator().manual_seed(61451)
+        kv = torch.randn(tokens, 1, 576, generator=rng).bfloat16()
+        loc = torch.arange(2 * tokens - 1, 0, -2)
+        meta = SimpleNamespace(total_seq_lens=tokens, gather_index=None)
+        if strategy.name == "interleave":
+            shards = [kv[r::size] for r in range(size)]
+        else:
+            chunks = kv.tensor_split(2 * size)
+            pairs = [(r, 2 * size - 1 - r) for r in range(size)]
+            shards = [torch.cat([chunks[i], chunks[j]]) for i, j in pairs]
+            ids = [i for pair in pairs for i in pair]
+            meta.reverse_split_len = [len(chunks[i]) for i in ids]
+            meta.cp_reverse_index = [ids.index(i) for i in range(2 * size)]
+
+        lengths = list(map(len, shards))
+        width = max(lengths) + tokens % 2
+        meta.per_rank_logical_token = lengths
+        meta.per_rank_actual_token = [width] * size
+        batch = SimpleNamespace(attn_cp_metadata=meta, out_cache_loc=loc)
+
+        # Simulate peers, but use the actual packed collective input for the last rank.
+        def gather(out, local):
+            self.assertEqual(local.dtype, torch.uint8)
+            blocks = out.view(size, -1, 656).zero_()
+            for block, shard in zip(blocks, shards[:-1]):
+                packed = pool._pack_dsa_quant_kv_cache(*shard.split([512, 64], dim=-1))
+                block[: len(shard)].copy_(packed.view(torch.uint8))
+            blocks[-1].copy_(local)
+
+        group = SimpleNamespace(all_gather_into_tensor=gather)
+        parallel = SimpleNamespace(attn_cp_rank=size - 1, attn_cp_group=group)
+        with (
+            patch.object(pool_mod, "dynamic_quant", quant, create=True),
+            patch.object(pool, "_scatter_cache", side_effect=scatter) as write,
+            patch.object(base, "get_cp_strategy", return_value=strategy),
+            patch.object(base, "get_parallel", return_value=parallel),
+            patch.object(interleave, "get_parallel", return_value=parallel),
+            patch.object(zigzag, "get_parallel", return_value=parallel),
+            patch.object(
+                interleave, "use_symmetric_memory", return_value=nullcontext()
+            ),
+            patch.object(interleave, "is_allocation_symmetric", return_value=False),
+            patch.object(interleave, "attn_cp_all_gather_into_tensor", gather),
+        ):
+            pool.set_kv_buffer(_layer(), loc, *kv.split([512, 64], dim=-1))
+            expected = pool.k_buffer.view(torch.uint8).clone()
+            pool.k_buffer.zero_()
+            write.reset_mock()
+            local = kv.new_full((width, 1, 576), 42)
+            local[: lengths[-1]].copy_(shards[-1])
+            self.assertTrue(
+                pool.try_store_cp_dsa_kv(
+                    _layer(), batch, *local.split([512, 64], dim=-1)
+                )
+            )
+            write.assert_called_once()
+            torch.testing.assert_close(pool.k_buffer.view(torch.uint8), expected)
 
     def test_fp8_pack_write(self):
         kv_lora_rank = 128
