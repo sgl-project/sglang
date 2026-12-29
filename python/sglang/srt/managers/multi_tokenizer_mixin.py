@@ -247,6 +247,7 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "customized_info",
         "dp_ranks",
         "tensor_embeddings",
+        "array_embeddings",
     }
 )
 _NOT_SPLIT_FIELDS = frozenset(

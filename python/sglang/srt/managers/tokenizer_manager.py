@@ -5036,6 +5036,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     and recv_obj.tensor_embeddings[i] is not None
                 ):
                     embedding = recv_obj.tensor_embeddings[i]
+                elif (
+                    recv_obj.array_embeddings is not None
+                    and recv_obj.array_embeddings[i] is not None
+                ):
+                    embedding = recv_obj.array_embeddings[i]
+                    if not (
+                        isinstance(state.obj, EmbeddingReqInput)
+                        and (state.obj.encoding_format or "").lower() == "numpy"
+                    ):
+                        embedding = embedding.tolist()
                 out_dict = {
                     "embedding": embedding,
                     "meta_info": meta_info,

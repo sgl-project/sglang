@@ -1094,12 +1094,10 @@ async def encode_request(obj: EmbeddingReqInput, request: Request):
     """Handle an embedding request."""
     try:
         _refuse_decision_layout(obj)
-        ret = await _global_state.tokenizer_manager.generate_request(
-            obj, request
-        ).__anext__()
-        return ret
+        ret = await _generate_native_embeddings(obj, request)
     except ValueError as e:
         return _create_error_response(e)
+    return _native_embedding_response(ret)
 
 
 @app.api_route("/classify", methods=["POST", "PUT"])
@@ -1107,12 +1105,41 @@ async def classify_request(obj: EmbeddingReqInput, request: Request):
     """Handle a reward model request. Now the arguments and return values are the same as embedding models."""
     try:
         _refuse_decision_layout(obj)
-        ret = await _global_state.tokenizer_manager.generate_request(
-            obj, request
-        ).__anext__()
-        return ret
+        ret = await _generate_native_embeddings(obj, request)
     except ValueError as e:
         return _create_error_response(e)
+    return _native_embedding_response(ret)
+
+
+async def _generate_native_embeddings(obj: EmbeddingReqInput, request: Request):
+    if obj.encoding_format is None or obj.encoding_format.lower() == "float":
+        obj.encoding_format = "numpy"
+    return await _global_state.tokenizer_manager.generate_request(
+        obj, request
+    ).__anext__()
+
+
+def _native_embedding_response(ret: Union[Dict, List[Dict]]) -> Any:
+    """Serialize dense embeddings in one pass, skipping FastAPI's jsonable_encoder
+    walk over every value. Other results are left to FastAPI."""
+    items = ret if isinstance(ret, list) else [ret]
+    one_pass = True
+    for item in items:
+        embedding = item.get("embedding")
+        if not isinstance(embedding, np.ndarray) or "pooled_hidden_state" in item:
+            one_pass = False
+        elif not np.isfinite(embedding).all():
+            # As json.dumps(allow_nan=False) does. orjson would write null.
+            raise ValueError("Out of range float values are not JSON compliant")
+    for item in items:
+        if isinstance(item.get("embedding"), np.ndarray):
+            # float64 prints the same digits as the list of Python floats.
+            item["embedding"] = (
+                item["embedding"].astype(np.float64, order="C")
+                if one_pass
+                else item["embedding"].tolist()
+            )
+    return orjson_response(ret) if one_pass else ret
 
 
 def _refuse_decision_layout(obj: EmbeddingReqInput) -> None:

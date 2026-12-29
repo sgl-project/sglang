@@ -15,6 +15,7 @@ from typing import (
     Optional,
 )
 
+import numpy as np
 import torch
 import zmq
 
@@ -393,6 +394,8 @@ class SchedulerOutputStreamer:
         request_stats = []
         tensor_embeddings = []
         has_tensor_embeddings = False
+        array_embeddings = []
+        has_array_embeddings = False
         phs_list = []
         has_phs = False
         for req in reqs:
@@ -404,10 +407,17 @@ class SchedulerOutputStreamer:
                 if isinstance(req.embedding, torch.Tensor):
                     embeddings.append([])
                     tensor_embeddings.append(req.embedding)
+                    array_embeddings.append(None)
                     has_tensor_embeddings = True
+                elif isinstance(req.embedding, np.ndarray):
+                    embeddings.append([])
+                    tensor_embeddings.append(None)
+                    array_embeddings.append(req.embedding)
+                    has_array_embeddings = True
                 else:
                     embeddings.append(req.embedding)
                     tensor_embeddings.append(None)
+                    array_embeddings.append(None)
                 request_stats.append(self.build_request_stats(req))
 
                 phs = req.pooled_hidden_state
@@ -450,6 +460,7 @@ class SchedulerOutputStreamer:
                 tensor_embeddings=(
                     tensor_embeddings if has_tensor_embeddings else None
                 ),
+                array_embeddings=array_embeddings if has_array_embeddings else None,
                 pooled_hidden_states=stacked_phs,
             )
         )

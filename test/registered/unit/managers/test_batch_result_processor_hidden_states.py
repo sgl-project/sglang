@@ -135,7 +135,7 @@ class TestPrefillEmbeddingResults(CustomTestCase):
         discarded.update_finish_state.assert_called_once_with(0)
         release.assert_any_call(discarded, processor.tree_cache, checkpoint=False)
         torch.testing.assert_close(tensor_req.embedding, torch.tensor([3.0, 4.0]))
-        self.assertEqual(float_req.embedding, [5.0, 6.0])
+        self.assertEqual(list(float_req.embedding), [5.0, 6.0])
         for req, hidden_state in ((tensor_req, [8.0]), (float_req, [9.0])):
             torch.testing.assert_close(
                 req.pooled_hidden_state, torch.tensor(hidden_state)
