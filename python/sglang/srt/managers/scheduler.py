@@ -641,6 +641,7 @@ class Scheduler(
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
+    step_trace = None
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # Class-level default so stub schedulers built via __new__ skip the GC freeze.
     gc_controller: Optional[GCController] = None
@@ -894,11 +895,36 @@ class Scheduler(
         self.init_internal_state()
 
         self.init_rank_consensus_checker()
+        self.init_step_trace()
 
         if self.tp_worker.model_runner.live_scale is not None:
             self.tp_worker.model_runner.live_scale.finish_joiner()
         self.is_initializing = False
         self.init_startup_timing_summary()
+
+    def init_step_trace(self):
+        if path := get_observability().engine_step_trace:
+            from sglang.srt.debug_utils.engine_step_trace import StepTrace, trace_config
+
+            if self.disaggregation_mode != DisaggregationMode.NULL:
+                raise ValueError(
+                    "Step tracing does not support disaggregated prefill/decode"
+                )
+            if self.is_mixed_chunk:
+                raise ValueError("Step tracing does not support --enable-mixed-chunk")
+            if self.dllm_config is not None:
+                raise ValueError("Step tracing does not support diffusion LLMs (dLLM)")
+            parallel = get_parallel()
+            if (
+                parallel.max_world_size != 1
+                or parallel.dp_size != 1
+                or not self.spec_algorithm.is_none()
+                or not self.is_generation
+            ):
+                raise ValueError(
+                    "Step tracing requires single-GPU, non-speculative generation"
+                )
+            self.step_trace = StepTrace(path, trace_config(self))
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
@@ -2458,6 +2484,8 @@ class Scheduler(
         return result_dict
 
     def release_host_resources(self) -> None:
+        if self.step_trace is not None:
+            self.step_trace.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
@@ -4185,6 +4213,8 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        if self.step_trace is not None:
+            self.step_trace.request(recv_req, has_lora=recv_req.lora_id is not None)
         with ExitStack() as mm_cleanup:
             if isinstance(
                 recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
@@ -6386,14 +6416,9 @@ class Scheduler(
         )
         return new_batch, running_batch
 
-    def _build_prefill_batch(
-        self,
-        *,
-        adder: PrefillAdder,
-        running_batch: ScheduleBatch,
-        batch_chunked_req: Optional[Req],
+    def _prepare_prefill_batch(
+        self, can_run_list: List[Req], batch_chunked_req: Optional[Req]
     ) -> ScheduleBatch:
-        can_run_list = adder.can_run_list
         new_batch = ScheduleBatch.init_new(
             can_run_list,
             self.req_to_token_pool,
@@ -6424,6 +6449,16 @@ class Scheduler(
             prefill_aware=self.tp_worker.model_runner.prefill_aware_swa,
             use_prompt_len=_is_npu,
         )
+        return new_batch
+
+    def _build_prefill_batch(
+        self,
+        *,
+        adder: PrefillAdder,
+        running_batch: ScheduleBatch,
+        batch_chunked_req: Optional[Req],
+    ) -> ScheduleBatch:
+        new_batch = self._prepare_prefill_batch(adder.can_run_list, batch_chunked_req)
 
         # Record prefill stats for logging after forward.
         new_batch.prefill_stats = PrefillStats.from_adder(
@@ -6890,6 +6925,8 @@ class Scheduler(
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
         launch = self._on_step_launch(batch)
+        if self.step_trace is not None:
+            self.step_trace.start(batch)
 
         if self.forward_sleep_time is not None:
             logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")
@@ -7406,6 +7443,8 @@ class Scheduler(
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
+        if self.step_trace is not None:
+            self.step_trace.finish(batch, result.graph_size)
         self._on_step_processed(batch, result)
 
         # Submit this batch's queued host backups before the next scheduler step.

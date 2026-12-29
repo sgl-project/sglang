@@ -210,8 +210,13 @@ class Observability(msgspec.Struct):
     ] = 0
 
     # -------------------------------------------------------------------------
-    # Debug tensor dumps
+    # Step traces and tensor dumps
     # -------------------------------------------------------------------------
+    engine_step_trace: A[
+        Optional[str],
+        "Write request tokens, step inputs and results to a new private JSONL file. "
+        "For single-GPU debugging only. The file contains sensitive data.",
+    ] = None
     debug_tensor_dump_output_folder: A[
         Optional[str],
         "The output folder for dumping tensors. In Eagle mode, tensor outputs from draft and target models are stored in separate subdirectories ('draft' and 'target').",
