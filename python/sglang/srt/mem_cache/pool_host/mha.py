@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     ShmHostTensorAllocator,
     _cuda_host_unregister,
+    alloc_with_pin_memory,
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
@@ -1118,7 +1119,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         except Exception:
             # Base free-list setup and device pointer creation follow registration.
             if self.kv_buffer is not None:
-                self._release_host_buffer()
+                self.destroy()
             raise
 
     @property
@@ -1135,7 +1136,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             super()._allocate_host_buffer()
             self._post_init_host_buffers()
         except Exception:
-            self._release_host_buffer()
+            self.destroy()
             raise
 
     def _post_init_host_buffers(self) -> None:
@@ -1164,7 +1165,12 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             self.allocator.close()
 
     def destroy(self):
-        self._release_host_buffer()
+        # Scheduler shutdown must continue even if releasing this pool fails.
+        try:
+            self._release_host_buffer()
+        except (RuntimeError, OSError):
+            logger.warning("Failed to release K-only host memory", exc_info=True)
+            return
         super().destroy()
 
     def get_size_per_token(self):
@@ -1189,6 +1195,16 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
         alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
+        if self._transfer_device.type == "npu":
+            from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+                AclHostMemoryBackend,
+                get_host_memory_backend,
+            )
+
+            # K-only has no AIV transfer. Process-wide ACL registrations can
+            # point to stale pages when a rebuild reuses the same host address.
+            if isinstance(get_host_memory_backend(), AclHostMemoryBackend):
+                alloc_func = alloc_with_pin_memory
         return alloc_func(
             dims,
             dtype=self.dtype,

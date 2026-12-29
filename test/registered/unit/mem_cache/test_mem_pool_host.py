@@ -310,6 +310,28 @@ class TestHostKVCache(CustomTestCase):
         group.free(indices, pool=PoolName.INDEXER)
         self.assertEqual(host.available_size(), capacity)
 
+    def test_index_k_npu_backing_avoids_process_wide_acl_registration(self):
+        from sglang.srt.mem_cache.pool_host import npu_host_memory as hm
+
+        _, host = self._make_index_k_pools("layer_first")
+        self.addCleanup(host.destroy)
+        host._transfer_device = SimpleNamespace(type="npu")
+        acl = hm.AclHostMemoryBackend()
+        with (
+            unittest.mock.patch.object(hm, "_backend", acl),
+            unittest.mock.patch.object(acl, "alloc") as alloc,
+        ):
+            buffer = host.init_kv_buffer()
+            alloc.assert_not_called()
+            self.assertEqual(buffer.shape, host.k_buffer.shape)
+
+        memfabric = hm.MemfabricHostMemoryBackend()
+        with (
+            unittest.mock.patch.object(hm, "_backend", memfabric),
+            unittest.mock.patch.object(memfabric, "alloc") as alloc,
+        ):
+            self.assertIs(host.init_kv_buffer(), alloc.return_value)
+
     def test_index_k_registered_backing_reallocation_and_retry(self):
         """A failed unregister must keep the old backing available for retry."""
         from sglang.srt.mem_cache.pool_host import mha
@@ -339,6 +361,8 @@ class TestHostKVCache(CustomTestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "unregister"):
                 host._allocate_host_buffer()
+            with self.assertLogs(level="WARNING"):
+                host.destroy()
             self.assertEqual(registered, {host.k_buffer.data_ptr()})
             runtime.cudaHostUnregister = unregister
             host._allocate_host_buffer()
