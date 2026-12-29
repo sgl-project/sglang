@@ -432,34 +432,36 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
     def test_pd_sparse_requests_share_the_token_pool(self):
         self._check_sparse_running_limit("decode", 3)
 
-    def test_pd_sparse_prompt_limit_reserves_receive_pages(self):
-        from sglang.srt.managers.tp_worker import TpModelWorker
-        from sglang.srt.managers.utils import get_input_length_error
+    def test_pd_sparse_receive_must_fit_the_shared_pool(self):
+        from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 
-        runner = _make_model_runner(self, num_layers=4, use_mla_backend=True)
-        _configure_dsa_model(runner)
-        runner.model_config.context_len = 1 << 20
-        runner.logical_max_total_num_tokens = 750080
-        runner.effective_logical_max_total_num_tokens = 750080
-        runner.token_to_kv_pool.sparse_kv_budget_plan = object()
-        worker = SimpleNamespace(
-            model_runner=runner,
-            model_config=runner.model_config,
-            device="npu",
-            random_seed=42,
-            dllm_algorithm=None,
+        _publish_config(self, disable_radix_cache=True)
+        allocator = SimpleNamespace(
+            page_size=128,
+            state=None,
+            request_allocators=(),
+            window_pool_names=lambda: (),
+            prealloc_ceiling_fits=lambda demand: None,
         )
-        with get_context().override_server_args(
-            disaggregation_mode="decode", num_reserved_decode_tokens=513, page_size=128
-        ):
-            limit = TpModelWorker.get_worker_info(worker)[5]
-            self.assertEqual(limit, 749440)
-            self.assertIsNone(get_input_length_error(limit, limit, is_multimodal=False))
-            self.assertIsNotNone(
-                get_input_length_error(limit + 1, limit, is_multimodal=False)
-            )
-            runner.token_to_kv_pool.sparse_kv_budget_plan = None
-            self.assertGreater(TpModelWorker.get_worker_info(worker)[5], limit)
+        req = SimpleNamespace(rid="cold", origin_input_ids=range(749440), output_ids=[])
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                prealloc = DecodePreallocator(
+                    None,
+                    allocator,
+                    reserve=513,
+                    bind_window_tails=False,
+                    require_full_preallocation=shared,
+                )
+                req.origin_input_ids = range(749440)
+                self.assertIsNone(prealloc.ceiling_error(req, capacity=750080))
+                # One more token needs another page and exceeds the pool by one.
+                req.origin_input_ids = range(749441)
+                error = prealloc.ceiling_error(req, capacity=750080)
+                if shared:
+                    self.assertIn("750081 > 750080", error)
+                else:
+                    self.assertIsNone(error)
 
     def test_mixed_sparse_best_effort_sets_the_running_limit(self):
         self._check_sparse_running_limit("null", 0)
@@ -517,7 +519,6 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
             disaggregation_decode_extra_slots=extra_rows,
             page_size=page_size,
             max_running_requests=max_running_requests,
-            num_reserved_decode_tokens=8192,
             speculative_algorithm="EAGLE",
             speculative_num_steps=2,
             speculative_num_draft_tokens=3,
@@ -573,6 +574,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
             pd_cases = (
                 (pd_available, None, 4),
                 (pd_available, aligned_context_len, 4),
+                (pd_available, 10 * aligned_context_len, 4),
                 (pd_available, 3 * aligned_context_len - 1, 4),
             )
             for available, cap, bs in pd_cases if mode == "decode" else mixed_cases:
@@ -638,10 +640,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 ),
                 (request_bytes + fixed_slot_map_bytes, None, "Not enough memory"),
             )
-            pd_errors = (
-                (request_bytes, None, "Not enough HBM"),
-                (pd_available, 10 * aligned_context_len, "Not enough HBM"),
-            )
+            pd_errors = ((request_bytes, None, "Not enough memory"),)
             for available, cap, error in (
                 pd_errors if mode == "decode" else mixed_errors
             ):

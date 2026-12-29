@@ -64,7 +64,6 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
     get_device,
-    get_disagg,
     get_exec,
     get_model,
     get_parallel,
@@ -631,19 +630,6 @@ class TpModelWorker(BaseTpWorker):
             single_token_read=single_token_read,
             kv_page_overhead=kv_page_overhead,
         )
-        if (
-            self.device == "npu"
-            and get_disagg().disaggregation_mode == "decode"
-            and getattr(
-                self.model_runner.token_to_kv_pool, "sparse_kv_budget_plan", None
-            )
-            is not None
-        ):
-            # A cold PD receive must fit the page-rounded prompt and reserve
-            # even when the shared pool is smaller than the model window.
-            page = get_schedule().page_size
-            usable = kv_capacity - get_disagg().num_reserved_decode_tokens
-            max_req_input_len = min(max_req_input_len, usable // page * page)
         if (
             is_beam_classifier
             and isinstance(allocator, SWATokenToKVPoolAllocator)

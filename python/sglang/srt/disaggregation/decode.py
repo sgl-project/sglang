@@ -692,6 +692,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             num_reserved_decode_tokens,
             tree_cache=tree_cache,
             full_counters=worker.is_hybrid_swa,
+            require_full_preallocation=(
+                _is_npu and worker.model_runner.fused_sparse_kv_manager is not None
+            ),
             logical_capacity=(
                 (lambda: worker.model_runner.max_token_pool_size)
                 if scheduler.enable_hisparse

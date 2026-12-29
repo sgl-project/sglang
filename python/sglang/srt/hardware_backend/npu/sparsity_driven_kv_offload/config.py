@@ -347,7 +347,7 @@ def get_sparse_kv_budget(
     else:
         # BF16 CopySFA accepts 1..64 or 128 query heads per KV head.
         copy_sfa_query_heads = 128 if 64 < query_heads < 128 else query_heads
-    plan = resolve_sparse_kv_budget(
+    return resolve_sparse_kv_budget(
         model_config=model_config,
         page_size=page_size,
         request_rows=request_rows,
@@ -361,15 +361,8 @@ def get_sparse_kv_budget(
         prefill_workspace_tokens=prefill_rows * aligned_context,
         max_query_width=max_query_width,
         copy_sfa_query_heads=copy_sfa_query_heads,
+        decode_cell_size=index_k_and_draft_bytes_per_token if is_decode else 0,
     )
-    if is_decode:
-        plan.reserve_decode_pool(
-            available_bytes=available_bytes,
-            max_total_tokens=schedule.max_total_tokens,
-            num_reserved_decode_tokens=disagg.num_reserved_decode_tokens,
-            index_k_and_draft_bytes_per_token=index_k_and_draft_bytes_per_token,
-        )
-    return plan
 
 
 def get_sparse_kv_max_query_width() -> int:

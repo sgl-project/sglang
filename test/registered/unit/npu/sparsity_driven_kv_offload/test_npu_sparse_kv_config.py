@@ -153,7 +153,6 @@ def pd_budget(monkeypatch):
     disagg = SimpleNamespace(
         disaggregation_mode="decode",
         disaggregation_decode_extra_slots=0,
-        num_reserved_decode_tokens=512,
     )
     monkeypatch.setattr(config, "get_schedule", lambda: schedule)
     monkeypatch.setattr(config, "get_disagg", lambda: disagg)
@@ -200,22 +199,11 @@ def test_shared_budget_is_decode_only(pd_budget):
     assert make_plan().resident_rows == 2
 
 
-@pytest.mark.parametrize("reserve,minimum", [(0, 128), (512, 640), (513, 768)])
-def test_pd_shared_budget_requires_one_page_and_reserve(pd_budget, reserve, minimum):
-    schedule, disagg, make_plan = pd_budget
-    disagg.num_reserved_decode_tokens = reserve
-    schedule.max_total_tokens = minimum
-    assert make_plan().resident_rows == 6
-    schedule.max_total_tokens -= 1
-    with pytest.raises(ValueError, match="one page"):
-        make_plan()
-
-
 def test_pd_shared_budget_includes_metadata_and_pool_padding(pd_budget):
     schedule, disagg, make_plan = pd_budget
     disagg.disaggregation_decode_extra_slots = 2
     plan = make_plan()
-    required = (
+    expected = (
         sum(
             spec.nbytes
             for buffers in (
@@ -225,19 +213,13 @@ def test_pd_shared_budget_includes_metadata_and_pool_padding(pd_budget):
             )
             for spec in buffers.values()
         )
-        + (schedule.max_total_tokens + schedule.page_size) * 512
+        + schedule.page_size * 512
     )
-    assert make_plan(available_bytes=required).resident_rows == 6
-    with pytest.raises(RuntimeError, match="Not enough HBM"):
-        make_plan(available_bytes=required - 1)
+    assert plan.managed_hbm_bytes == expected
 
 
 def test_pd_shared_budget_auto_tokens_and_request_limit(pd_budget):
-    schedule, disagg, make_plan = pd_budget
-    disagg.num_reserved_decode_tokens = -1
-    with pytest.raises(ValueError, match="num_reserved_decode_tokens"):
-        make_plan()
-    disagg.num_reserved_decode_tokens = 512
+    schedule, _, make_plan = pd_budget
     schedule.max_total_tokens = None
     assert make_plan().resident_rows == 6
     schedule.max_running_requests = None

@@ -294,7 +294,6 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                     return_value=SimpleNamespace(
                         disaggregation_mode=mode,
                         disaggregation_decode_extra_slots=3,
-                        num_reserved_decode_tokens=512,
                     ),
                 ),
                 patch(
