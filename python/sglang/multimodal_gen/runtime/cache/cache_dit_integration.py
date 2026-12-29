@@ -6,8 +6,9 @@ This module provides helper functions to enable cache-dit acceleration
 on transformer modules in SGLang's modular pipeline architecture.
 """
 
+import importlib
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -83,6 +84,9 @@ def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Modul
     """Remove Cache-DiT hooks so subsequent requests use the native forward."""
 
     logger.info("Disabling cache-dit on %s", type(transformer).__name__)
+    extension = _cache_extension(transformer)
+    if extension is not None:
+        extension.on_disable(transformer)
     patch = getattr(transformer, "_adaptive_rdt_original_set_Bn_buffer", None)
     if patch is not None:
         manager, original_set_buffer = patch
@@ -137,6 +141,15 @@ def _patch_cache_dit_similarity():
             and controller.current_scale is not None
             and torch.is_tensor(controller.B)
         ):
+            if t1.device.type == "npu":
+                if threshold <= 0.0 or t1.shape != t2.shape:
+                    return False
+                vote = (controller.B < controller.rdt).to(torch.int32)
+                if controller.tp_sp_group is not None:
+                    dist.all_reduce(
+                        vote, op=dist.ReduceOp.MIN, group=controller.tp_sp_group
+                    )
+                return bool(vote.item())
             return (controller.B < controller.rdt).item()
 
         if not parallelized:
@@ -191,23 +204,36 @@ def _patch_cache_dit_similarity():
             return diff < threshold
 
         # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L591-L619
+        npu = t1.device.type == "npu"
+        dtype = torch.float32 if npu else None
         condition_thresh = self.get_important_condition_threshold()
         if condition_thresh > 0.0:
             raw_diff = (t1 - t2).abs()
-            token_m_df = raw_diff.mean(dim=-1)
-            token_m_t1 = t1.abs().mean(dim=-1)
+            token_m_df = raw_diff.mean(dim=-1, dtype=dtype)
+            token_m_t1 = t1.abs().mean(dim=-1, dtype=dtype)
             token_diff = token_m_df / token_m_t1
             condition = token_diff > condition_thresh
             if condition.sum() > 0:
                 condition = condition.unsqueeze(-1).expand_as(raw_diff)
-                mean_diff = raw_diff[condition].mean()
-                mean_t1 = t1[condition].abs().mean()
+                mean_diff = raw_diff[condition].mean(dtype=dtype)
+                mean_t1 = t1[condition].abs().mean(dtype=dtype)
             else:
-                mean_diff = (t1 - t2).abs().mean()
-                mean_t1 = t1.abs().mean()
+                mean_diff = (t1 - t2).abs().mean(dtype=dtype)
+                mean_t1 = t1.abs().mean(dtype=dtype)
         else:
-            mean_diff = (t1 - t2).abs().mean()
-            mean_t1 = t1.abs().mean()
+            mean_diff = (t1 - t2).abs().mean(dtype=dtype)
+            mean_t1 = t1.abs().mean(dtype=dtype)
+
+        if npu:
+            # Use SUM on HCCL. The world-size divisor cancels in the ratio.
+            stats = torch.stack((mean_diff, mean_t1))
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=target_group)
+            ratio = torch.where((stats == 0).all(), 0.0, stats[0] / stats[1])
+            # Even a small disagreement must not split the collective sequence.
+            vote = (ratio < threshold).to(torch.int32)
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=target_group)
+            self.add_residual_diff(ratio.item())
+            return bool(vote.item())
 
         # Use a single contiguous float32 SUM all_reduce instead of two AVG calls:
         # 1) ReduceOp.SUM is portable across NCCL, HCCL (Ascend NPU), and Gloo.
@@ -399,13 +425,14 @@ def get_scm_mask(
 
 # Keys accepted in SamplingParams.cache_dit_params; "secondary" nests the
 # DBCache knobs for the second transformer of dual-DiT models.
-CACHE_DIT_REQUEST_KNOB_KEYS = frozenset(
+_DB_CACHE_KEYS = frozenset(
     {
         "Fn_compute_blocks",
         "Bn_compute_blocks",
         "max_warmup_steps",
         "residual_diff_threshold",
         "max_continuous_cached_steps",
+        "enable_adaptive_rdt",
         "enable_taylorseer",
         "taylorseer_order",
         "enable_dmd",
@@ -415,6 +442,17 @@ CACHE_DIT_REQUEST_KNOB_KEYS = frozenset(
         "dmd_svd_precision",
     }
 )
+_MODALITY_KEYS = frozenset(
+    {
+        "modality_audio_calibrator",
+        "modality_audio_alpha1",
+        "modality_audio_beta2",
+        "modality_audio_schedule_shift",
+        "modality_text_calibrator",
+        "audio_never_skip",
+    }
+)
+CACHE_DIT_REQUEST_KNOB_KEYS = _DB_CACHE_KEYS | _MODALITY_KEYS
 CACHE_DIT_REQUEST_SCM_KEYS = frozenset(
     {
         "scm_preset",
@@ -428,7 +466,20 @@ CACHE_DIT_REQUEST_PARAM_KEYS = (
 )
 
 
-def resolve_cache_dit_request_overrides(raw: dict | None) -> dict:
+def _check_modality_options(options: dict, transformer=None) -> None:
+    unsupported = [
+        key
+        for key in sorted(_MODALITY_KEYS.intersection(options))
+        if options[key] != getattr(CacheDitConfig, key)
+        and not (key.endswith("_calibrator") and options[key] == "same")
+    ]
+    if unsupported and (transformer is None or _cache_extension(transformer) is None):
+        raise ValueError(
+            f"Cache-DiT options {unsupported} require a modality-aware transformer."
+        )
+
+
+def resolve_cache_dit_request_overrides(raw: dict | None, *, transformer=None) -> dict:
     """Validate cache_dit_params and return a copy; unknown keys fail the request."""
     if raw is None:
         return {}
@@ -455,6 +506,17 @@ def resolve_cache_dit_request_overrides(raw: dict | None) -> dict:
                 f"Valid keys: {sorted(CACHE_DIT_REQUEST_KNOB_KEYS)}."
             )
         overrides["secondary"] = dict(secondary)
+        if transformer is not None:
+            _check_modality_options(secondary)
+    if overrides.get("enable_adaptive_rdt") or (
+        secondary is not None and secondary.get("enable_adaptive_rdt")
+    ):
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if not current_platform.is_npu():
+            raise ValueError("enable_adaptive_rdt is only supported on Ascend")
+    if transformer is not None:
+        _check_modality_options(overrides, transformer)
     return overrides
 
 
@@ -518,6 +580,7 @@ class CacheDitConfig:
     #   https://arxiv.org/pdf/2503.06923
     # - FoCa: Forecast then Calibrate: Feature Caching as ODE for Efficient
     #   Diffusion Transformers, https://arxiv.org/pdf/2508.16211
+    enable_adaptive_rdt: bool = False
     enable_taylorseer: bool = False
     taylorseer_order: int = 1
     # DMD calibrator (mutually exclusive with TaylorSeer). DMD forecasts the Bn
@@ -531,6 +594,18 @@ class CacheDitConfig:
     # SCM fields (generated by _maybe_enable_cache_dit from env configuration)
     steps_computation_mask: Optional[List[int]] = None
     steps_computation_policy: str = "dynamic"
+    # Optional modality-aware residual calibration for joint multimodal DiTs
+    # (e.g. Magi2BaseDiT: video=0, audio=1, text=2). When None or "same", all
+    # tokens share the standard cache-dit calibrator unchanged.
+    modality_audio_calibrator: Optional[str] = None
+    modality_audio_alpha1: float = 1.0
+    modality_audio_beta2: float = 0.5
+    modality_audio_schedule_shift: float = 3.0
+    modality_text_calibrator: Optional[str] = None
+    # Asymmetric video-skip / audio-compute mode for Magi2BaseDiT: on cached
+    # steps, video tokens skip middle blocks via TaylorSeer while audio+text
+    # tokens execute all middle blocks against cached post-RoPE video KV.
+    audio_never_skip: bool = False
 
 
 @dataclass(frozen=True)
@@ -574,6 +649,9 @@ DUAL_TRANSFORMER_BLOCK_ADAPTER_SPECS: dict[str, DualTransformerBlockAdapterSpec]
 class CustomBlockAdapterSpec:
     blocks_attr: str
     forward_pattern: ForwardPattern
+    # Module with the model's own cache hooks: ``prepare`` (before the mount),
+    # ``on_mount``, ``on_refresh`` and ``on_disable``.
+    extension: str | None = None
 
 
 # Custom BlockAdapter metadata for models absent from cache-dit's registry.
@@ -612,7 +690,29 @@ _CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
         blocks_attr="blocks",
         forward_pattern=ForwardPattern.Pattern_3,
     ),
+    "Magi2BaseDiT": CustomBlockAdapterSpec(
+        blocks_attr="blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+        extension="sglang.multimodal_gen.runtime.cache.magi2_cache",
+    ),
 }
+
+
+def _cache_extension(transformer: torch.nn.Module) -> Any:
+    for cls in type(transformer).__mro__:
+        spec = _CUSTOM_BLOCK_ADAPTER_SPECS.get(cls.__name__)
+        if spec is not None:
+            return importlib.import_module(spec.extension) if spec.extension else None
+    return None
+
+
+def _get_context_manager(transformer: torch.nn.Module) -> Any:
+    """The mounted Cache-DiT context manager, or None."""
+    manager = getattr(transformer, "_context_manager", None)
+    if manager is None:
+        adapter = getattr(transformer, "_sglang_cache_dit_adapter", None)
+        manager = getattr(getattr(adapter, "pipe", None), "_context_manager", None)
+    return manager
 
 
 def _build_custom_block_adapter(
@@ -739,6 +839,11 @@ def enable_cache_on_transformer(
 
     _assert_calibrator_exclusive(config, label=model_name)
     _assert_dmd_supported(config, label=model_name)
+    extension = _cache_extension(transformer)
+    if extension is not None:
+        sp_group = extension.prepare(transformer, config, sp_group)
+    else:
+        _check_modality_options(vars(config))
 
     if config.num_inference_steps is None:
         raise ValueError(
@@ -751,7 +856,9 @@ def enable_cache_on_transformer(
         transformer, has_separate_cfg=has_separate_cfg
     )
     # TODO: Remove the temporary Adaptive RDT flag once threshold tuning is stable.
-    adaptive_rdt = config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
+    adaptive_rdt = config.enable_taylorseer and (
+        config.enable_adaptive_rdt or envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
+    )
     if adaptive_rdt:
         blocks = getattr(transformer, "blocks", None)
         if (
@@ -917,19 +1024,19 @@ def enable_cache_on_transformer(
         manager.set_Bn_buffer = patched_set_Bn_buffer
     _mark_transformer_parallelized(transformer, parallelism_config)
 
-    context_manager = getattr(transformer, "_context_manager", None)
+    context_manager = _get_context_manager(transformer)
     _attach_sglang_parallel_groups(context_manager, sp_group, tp_group)
-    if context_manager is not None and hasattr(transformer, "_adaptive_rdt"):
-        controller.tp_sp_group = (
-            context_manager._sglang_tp_sp_group or sp_group or tp_group
-        )
-
-    if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
-        if context_manager is not None:
-            # The DiT group spans the CFG ranks (and any TP ranks within them).
+    if context_manager is not None:
+        if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
+            # Batched CFG needs one decision across the DiT group.
             context_manager._sglang_tp_sp_group = get_dit_group()
-            if hasattr(transformer, "_adaptive_rdt"):
-                controller.tp_sp_group = context_manager._sglang_tp_sp_group
+        if adaptive_rdt:
+            controller.tp_sp_group = (
+                context_manager._sglang_tp_sp_group or sp_group or tp_group
+            )
+
+    if extension is not None and context_manager is not None:
+        extension.on_mount(transformer, context_manager, config, model_name)
 
     return transformer
 
@@ -967,6 +1074,8 @@ def enable_cache_on_dual_transformer(
     if not primary_config.enabled:
         return transformer, transformer_2
 
+    _check_modality_options(vars(primary_config))
+    _check_modality_options(vars(secondary_config))
     _assert_calibrator_exclusive(primary_config, label="primary")
     _assert_calibrator_exclusive(secondary_config, label="secondary")
     _assert_dmd_supported(primary_config, label="primary")
@@ -1134,9 +1243,7 @@ def enable_cache_on_dual_transformer(
     _mark_transformer_parallelized(transformer_2, parallelism_config)
 
     for t in (transformer, transformer_2):
-        _attach_sglang_parallel_groups(
-            getattr(t, "_context_manager", None), sp_group, tp_group
-        )
+        _attach_sglang_parallel_groups(_get_context_manager(t), sp_group, tp_group)
 
     return transformer, transformer_2
 
@@ -1166,6 +1273,15 @@ def refresh_context_on_transformer(
         ),
         verbose=verbose,
     )
+    extension = _cache_extension(transformer)
+    if extension is not None:
+        extension.on_refresh(
+            transformer,
+            _get_context_manager(transformer),
+            num_inference_steps=num_inference_steps,
+            steps_computation_mask=steps_computation_mask,
+            steps_computation_policy=policy,
+        )
     controller = getattr(transformer, "_adaptive_rdt", None)
     if controller is not None:
         controller.reset()
