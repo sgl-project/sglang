@@ -123,8 +123,16 @@ class LoadBalanceMethod(Enum):
 def _node_round_robin_order(num_ranks: int, nnodes: int) -> list[int]:
     """Visit each node once before advancing to its next attention DP rank."""
     per_node = num_ranks // nnodes
+    # Starting every group on node zero pins alternating long requests to
+    # one node. Rotate by the sum of the local rank's base-nnodes digits.
+    starts = [0] * per_node
+    for local in range(1, per_node):
+        prefix, digit = divmod(local, nnodes)
+        starts[local] = (starts[prefix] + digit) % nnodes
     return [
-        node * per_node + local for local in range(per_node) for node in range(nnodes)
+        ((start + step) % nnodes) * per_node + local
+        for local, start in enumerate(starts)
+        for step in range(nnodes)
     ]
 
 

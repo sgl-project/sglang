@@ -596,8 +596,8 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
 
 class TestRoundRobinScheduler(CustomTestCase):
     def test_node_round_robin_covers_nodes_then_local_ranks(self):
-        """Short bursts reach every node and a complete cycle visits each
-        worker once, including after a worker rejoins."""
+        """Each group reaches every node, rotating which node goes first.
+        A full cycle visits each worker once, even after a worker rejoins."""
         ctl = _make_controller(num_dp_ranks=6)
         ctl._node_order = _node_round_robin_order(6, nnodes=3)
         received = []
@@ -611,13 +611,22 @@ class TestRoundRobinScheduler(CustomTestCase):
         for rank, worker in enumerate(ctl.workers):
             worker.send_pyobj.side_effect = lambda req, r=rank, **kw: received.append(r)
 
-        self.assertEqual(dispatch(6), [0, 2, 4, 1, 3, 5])
+        self.assertEqual(dispatch(6), [0, 2, 4, 3, 5, 1])
         ctl._draining_slots.add(2)
         self.assertEqual(dispatch(5), [0, 1, 3, 4, 5])
         ctl._draining_slots.clear()
         self.assertEqual(dispatch(3), [0, 2, 4])
         self.assertEqual(ctl.round_robin_counter, 3)
         self.assertEqual(ctl._active_workers, list(range(6)))
+
+    def test_periodic_requests_span_both_nodes(self):
+        """Every second or fourth arrival must use both nodes equally."""
+        order = _node_round_robin_order(16, nnodes=2)
+        self.assertEqual(sorted(order), list(range(16)))
+        for stride in (2, 4, 8):
+            for offset in range(stride):
+                ranks = order[offset::stride]
+                self.assertEqual(sum(rank < 8 for rank in ranks), len(ranks) // 2)
 
     def test_routed_dp_rank_bypasses_counter(self):
         """External dp-rank routing must not advance the counter."""
