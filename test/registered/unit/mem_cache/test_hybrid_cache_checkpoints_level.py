@@ -16,6 +16,9 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
@@ -146,7 +149,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                             tree_cache=cache,
                             token_to_kv_pool_allocator=allocator,
                             running_batch=None,
-                            new_token_ratio=1.0,
+                            estimator=DecodeTokenEstimator.fixed(1.0),
                             rem_input_tokens=64,
                             rem_chunk_tokens=chunk_limit,
                         )
