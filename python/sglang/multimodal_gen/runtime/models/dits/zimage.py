@@ -65,6 +65,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.utils import is_device_stream_capturing
 
 try:
     from nunchaku.models.attention import NunchakuFeedForward  # type: ignore[import]
@@ -433,6 +434,14 @@ class ZImageAttention(nn.Module):
             dropout_rate=0,
             softmax_scale=None,
             causal=False,
+            capture_dense_attention=(
+                "cudnn"
+                if _is_cuda
+                and quant_config is None
+                and current_platform.get_device_capability() == (10, 3)
+                and get_world_size() == 1
+                else False
+            ),
         )
 
         self.rotary_emb = RotaryEmbedding(
@@ -610,7 +619,7 @@ class ZImageAttention(nn.Module):
                 not torch.is_grad_enabled()
                 and not torch.compiler.is_compiling()
                 and not is_in_breakable_cuda_graph()
-                and not torch.cuda.is_current_stream_capturing()
+                and not is_device_stream_capturing(q.device)
             )
             q, k, v = (
                 self._pad_heads(
@@ -1877,7 +1886,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
             or is_in_breakable_cuda_graph()
-            or torch.cuda.is_current_stream_capturing()
+            or is_device_stream_capturing(x[0].device)
             or kwargs.get("_use_caption_valid_mask", False)
         ):
             raise ValueError("Unpadded SP requires dense eager Ulysses inference")
@@ -2012,7 +2021,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and not is_in_breakable_cuda_graph()
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_device_stream_capturing(x.device)
         )
         image_local_len = x.shape[1]
         if not shard_unified:
