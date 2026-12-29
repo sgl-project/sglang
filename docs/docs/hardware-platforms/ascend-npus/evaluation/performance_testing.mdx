@@ -1,10 +1,9 @@
 ---
 title: "Performance Testing"
-metatags:
-  description: "Performance testing for SGLang on Ascend NPUs for text generation, multimodal, and embedding models in both online and offline serving modes."
+description: "Benchmark text generation, image inputs, and embeddings on Ascend NPUs and measure throughput with a running SGLang server."
 ---
 
-This page walks through performance testing your SGLang deployment on Ascend NPUs. We cover three model types — text generation (`Qwen/Qwen2.5-7B-Instruct`), multimodal vision (`Qwen/Qwen2.5-VL-7B-Instruct`), and embedding (`Qwen/Qwen3-Embedding-8B`) — in both online and offline serving modes. You can use [EvalScope](https://evalscope.readthedocs.io/en/latest/), [AISBench Documentation](https://ais-bench-benchmark.readthedocs.io/en/latest/), or SGLang's built-in benchmarking tools.
+This page walks through performance testing your SGLang deployment on Ascend NPUs. We cover three model types — text generation (`Qwen/Qwen2.5-7B-Instruct`), multimodal vision (`Qwen/Qwen2.5-VL-7B-Instruct`), and embedding (`Qwen/Qwen3-Embedding-8B`). You can use [EvalScope](https://evalscope.readthedocs.io/en/latest/), [AISBench Documentation](https://ais-bench-benchmark.readthedocs.io/en/latest/), or SGLang's built-in benchmarking tools.
 
 <Note>The benchmark output examples in this guide are for illustration only. Actual performance depends on your hardware, model version, SGLang version, and deployment configuration. Always run benchmarks on your own hardware to obtain accurate performance data.</Note>
 
@@ -47,7 +46,7 @@ sglang serve --model-path Qwen/Qwen3-Embedding-8B --is-embedding
 
 ### 1.2 Install benchmarking tools
 
-`bench_serving` and `bench_offline_throughput` are built into SGLang and require no extra installation. For Evalscope and AISBench, set up each in its own virtual environment:
+`server_traffic` comes with SGLang. For Evalscope and AISBench, set up each in its own virtual environment.
 
 <Tabs>
   <Tab title="Evalscope">
@@ -298,14 +297,14 @@ actual results depend on your hardware and configuration):
 
 <Note>See the [AISBench Documentation](https://ais-bench-benchmark.readthedocs.io/en/latest/) for details.</Note>
 
-### 2.3 Using bench_serving
+### 2.3 Using server_traffic
 
-SGLang's built-in `bench_serving` requires no extra installation. Make sure the server is running at `http://127.0.0.1:30000` before running the benchmark.
+Start the text generation server at `http://127.0.0.1:30000` before running the benchmark.
 
-<Note>Run `python -m sglang.benchmark.serving --help` for all backends, datasets, and advanced options.</Note>
+<Note>Run `python -m sglang.benchmark.server_traffic --help` for all backends, datasets, and advanced options.</Note>
 
 ```shell Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang-oai \
   --base-url http://127.0.0.1:30000 \
   --model Qwen/Qwen2.5-7B-Instruct \
@@ -324,7 +323,7 @@ python -m sglang.benchmark.serving \
 2. If downloading still fails, manually download the dataset file `ShareGPT_V3_unfiltered_cleaned_split.json` locally, upload it to your server, then specify the file directory via `--dataset-path` to run offline.
 </Note>
 
-<Tip>Set `--random-range-ratio 1` for fixed input/output lengths (recommended for consistent comparisons) or `0` (default) for uniform distribution. Add `--request-rate` to control the request rate. Run `python -m sglang.benchmark.serving --help` for all backends, datasets, and advanced options.</Tip>
+<Tip>Set `--random-range-ratio 1` for fixed input/output lengths (recommended for consistent comparisons) or `0` (default) for uniform distribution. Add `--request-rate` to control the request rate. Run `python -m sglang.benchmark.server_traffic --help` for all backends, datasets, and advanced options.</Tip>
 
 Example output (for illustration only — actual results depend on your hardware and configuration):
 
@@ -370,7 +369,7 @@ Max ITL (ms):                            2229.30
 
 #### SGLang Serving Benchmark Result — Complete Reference
 
-The output format is **hardcoded in `serving.py`**. All formatting decisions — including column widths, alignment, and decimal precision — are statically defined in the source and cannot be changed via command-line arguments.
+`server_traffic.py` and `result_table.py` define the output layout. The CLI does not expose formatting options.
 
 ##### Test Configuration
 
@@ -616,14 +615,14 @@ Example output (for illustration only — actual results depend on your hardware
 
 <Note>See the [AISBench Documentation](https://ais-bench-benchmark.readthedocs.io/en/latest/) for details.</Note>
 
-### 3.3 Using bench_serving (image dataset)
+### 3.3 Using server_traffic (image dataset)
 
-Set `--dataset-name image` for image datasets. `bench_serving` will generate random prompts with image inputs. Make sure the server is running at `http://127.0.0.1:30000` before running the benchmark.
+Set `--dataset-name image` for image datasets. `server_traffic` will generate random prompts with image inputs. Make sure the server is running at `http://127.0.0.1:30000` before running the benchmark.
 
-<Note>Run `python -m sglang.benchmark.serving --help` for the full list of image-related flags.</Note>
+<Note>Run `python -m sglang.benchmark.server_traffic --help` for the full list of image-related flags.</Note>
 
 ```shell Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --base-url http://127.0.0.1:30000 \
   --model Qwen/Qwen2.5-VL-7B-Instruct \
@@ -684,7 +683,7 @@ Max ITL (ms):                            11309.91
 
 Test `Qwen/Qwen3-Embedding-8B` on the embedding API endpoint.
 
-<Note>Before running any benchmark in this section, make sure the SGLang embedding server is running with `--is-embedding` at `http://127.0.0.1:30000`. See [Start SGLang server](#1-1-start-sglang-server) and use the Embedding tab for the launch command. AISBench does not support embedding endpoints — use `bench_serving` or Evalscope instead.</Note>
+<Note>Before running any benchmark in this section, make sure the SGLang embedding server is running with `--is-embedding` at `http://127.0.0.1:30000`. See [Start SGLang server](#1-1-start-sglang-server) and use the Embedding tab for the launch command. AISBench does not support embedding endpoints — use `server_traffic` or Evalscope instead.</Note>
 
 ### 4.1 Using Evalscope
 
@@ -707,14 +706,14 @@ evalscope perf \
 
 <Tip>If the model has already been downloaded, you can point `--tokenizer-path` to the local model path instead of the model id.</Tip>
 
-<Note>Evalscope's embedding performance testing support may vary by version. If the `perf` command does not accept the embeddings endpoint, use [`bench_serving` with `--backend sglang-embedding`](#4-2-using-bench_serving-embedding-backend) as the primary option.</Note>
+<Note>Evalscope's embedding performance testing support may vary by version. If the `perf` command does not accept the embeddings endpoint, use [`server_traffic` with `--backend sglang-embedding`](#4-2-using-server_traffic-embedding-backend) as the primary option.</Note>
 
-### 4.2 Using bench_serving (embedding backend)
+### 4.2 Using server_traffic (embedding backend)
 
-`bench_serving` is built into SGLang. Use `--backend sglang-embedding` to target the `/v1/embeddings` endpoint. Make sure the server is running with `--is-embedding` at `http://127.0.0.1:30000`.
+Use `--backend sglang-embedding` to target the `/v1/embeddings` endpoint on the running server at `http://127.0.0.1:30000`.
 
 ```shell Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang-embedding \
   --base-url http://127.0.0.1:30000 \
   --model Qwen/Qwen3-Embedding-8B \
@@ -753,30 +752,30 @@ P99 E2E Latency (ms):                    1445.94
 
 ## 5. Offline Performance Testing
 
-SGLang's `Engine` API runs inference in-process, without an HTTP server, letting you measure maximum throughput. `bench_offline_throughput` is built into SGLang and requires no extra installation or running server.
+Start the [text generation server](#1-1-start-sglang-server) at `http://127.0.0.1:30000`. This test sends requests over HTTP and includes serving overhead.
 
-<Note>`bench_offline_throughput` currently only supports text-generation (LLM) benchmarks. Multimodal and embedding models are not supported.</Note>
-
-### 5.1 Using bench_offline_throughput
-
-`bench_offline_throughput` uses the `Engine` API internally and measures pure inference throughput without HTTP overhead:
+Set `--request-rate inf` and omit `--max-concurrency` to submit the full workload without client-side pacing or a concurrency limit. The server scheduler still controls batching.
 
 ```shell Command
-python -m sglang.benchmark.offline_throughput \
-  --model-path Qwen/Qwen2.5-7B-Instruct \
+python -m sglang.benchmark.server_traffic \
+  --backend sglang-oai \
+  --base-url http://127.0.0.1:30000 \
+  --model Qwen/Qwen2.5-7B-Instruct \
   --dataset-name random \
   --random-input-len 1024 \
   --random-output-len 512 \
-  --num-prompts 500
+  --random-range-ratio 1 \
+  --num-prompts 500 \
+  --request-rate inf
 ```
 
 <Note>`--dataset-name random` samples token IDs from the ShareGPT dataset; the first run downloads ShareGPT from Hugging Face automatically. Set `export HF_ENDPOINT=https://hf-mirror.com` if network is not available.</Note>
 
-<Tip>`--dataset-name random` with `--random-input-len` and `--random-output-len` gives you full control over input/output token counts. Fixed-length random data eliminates variance from real datasets, making throughput comparisons across runs deterministic and reliable.</Tip>
+<Tip>Use `--random-range-ratio 1` to fix the sampled input and output lengths when comparing runs.</Tip>
 
 ## See also
 
-- `python -m sglang.benchmark.serving --help` — built-in benchmark options for `bench_serving`
+- [Server Traffic Benchmark Guide](/docs/developer_guide/server_traffic)
 - [Ascend NPU Quickstart](/docs/hardware-platforms/ascend-npus/getting-started/quick_start) — environment setup for Ascend NPUs
 - [Evalscope Performance Testing Guide](https://evalscope.readthedocs.io/en/latest/user_guides/stress_test/quick_start.html) — full Evalscope documentation
 - [AISBench Documentation](https://ais-bench-benchmark.readthedocs.io/en/latest/) — full AISBench documentation
