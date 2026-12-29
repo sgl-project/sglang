@@ -965,6 +965,11 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
         self.language_model.set_dflash_layers_to_capture(layer_ids)
 
+    def get_pp_proxy_dspark_hidden_size(self) -> int:
+        if self.language_model is None:
+            return 0
+        return self.language_model.get_pp_proxy_dspark_hidden_size()
+
     def get_input_embeddings(self):
         if not hasattr(self.language_model, "get_input_embeddings"):
             raise AttributeError(

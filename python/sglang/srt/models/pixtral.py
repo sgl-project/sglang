@@ -300,6 +300,14 @@ class PixtralForConditionalGeneration(nn.Module):
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         self.language_model.set_dflash_layers_to_capture(layer_ids)
 
+    def get_pp_proxy_dspark_hidden_size(self) -> int:
+        # The GQA backbone does not relay captures across PP stages.
+        if isinstance(
+            self.language_model, (MistralLarge3ForCausalLM, MistralLarge4ForCausalLM)
+        ):
+            return self.language_model.get_pp_proxy_dspark_hidden_size()
+        return 0
+
     @property
     def capture_aux_hidden_states(self) -> bool:
         return self.language_model.capture_aux_hidden_states
