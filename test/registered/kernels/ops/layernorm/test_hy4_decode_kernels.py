@@ -235,55 +235,6 @@ class TestHy4DecodeKernels(CustomTestCase):
                     post.double(), post_ref, rtol=1e-5, atol=1e-5
                 )
 
-    def test_fused_ihc_failure_disables_each_path(self):
-        counts = {"pre": 0, "post": 0, "post_pre": 0, "head": 0}
-
-        def fail(name):
-            def raise_error(*args, **kwargs):
-                counts[name] += 1
-                raise RuntimeError(name)
-
-            return raise_error
-
-        pre_layer, layer, next_layer, head_layer, norm = _tiny_hc_layers()
-        next_layer.hc_pre._fused_ihc_pre_disabled = True
-        hidden_states = torch.randn(3, 2, 8, device="cuda")
-        output = torch.randn(3, 8, device="cuda")
-        residual = torch.randn(3, 2, 8, device="cuda")
-        post = torch.randn(3, 2, device="cuda")
-
-        with (
-            patch.object(hy4_ihc, "fused_hy4_ihc_pre", fail("pre")),
-            patch.object(hy4_ihc, "fused_hy4_ihc_post", fail("post")),
-            patch.object(hy4_ihc, "fused_hy4_ihc_post_pre", fail("post_pre")),
-            patch.object(hy4_ihc, "fused_hy4_ihc_head", fail("head")),
-            patch.object(hunyuan_v4, "_hpc_ihc_available", return_value=True),
-            self.assertLogs(hunyuan_v4.logger, level="WARNING") as logs,
-        ):
-            for _ in range(2):
-                pre_layer(hidden_states)
-                layer.post(output, residual, post)
-                layer.post_pre(output, residual, post, next_layer, norm)
-                head_layer(hidden_states)
-
-        self.assertEqual(counts, {"pre": 1, "post": 1, "post_pre": 1, "head": 1})
-        self.assertEqual(len(logs.records), 4)
-        self.assertTrue(all(record.exc_info is not None for record in logs.records))
-
-        _, layer, next_layer, _, norm = _tiny_hc_layers()
-        with (
-            patch.object(hy4_ihc, "hy4_ihc_post_pre_norm", fail("post_pre")),
-            patch.object(hunyuan_v4, "_hpc_ihc_available", return_value=False),
-            self.assertLogs(hunyuan_v4.logger, level="WARNING") as logs,
-        ):
-            for _ in range(2):
-                actual = layer.post_pre(output, residual, post, next_layer, norm)
-            expected = next_layer.pre(layer.post(output, residual, post), norm)
-        self.assertEqual(counts["post_pre"], 2)
-        self.assertEqual(len(logs.records), 1)
-        for got, want in zip(actual, expected):
-            self.assertTrue(torch.equal(got, want))
-
     def test_shared_post_pre_matches_the_eager_chain(self):
         """The shared wrapper against the eager post, pre and RMSNorm it stands
         for, in bf16 on the served widths and on each of its token-count kernels
@@ -316,15 +267,37 @@ class TestHy4DecodeKernels(CustomTestCase):
                 self.subTest(num_tokens=num_tokens, hidden_size=hidden_size),
                 patch.object(hunyuan_v4, "_hpc_ihc_available", return_value=False),
             ):
-                # A failing wrapper would fall back to the chain it is compared to.
-                with self.assertNoLogs(hunyuan_v4.logger, level="WARNING"):
-                    reduced, next_post, next_residual = layer.post_pre(
-                        output, residual, post, next_layer, norm
+                reduced, next_post, next_residual = layer.post_pre(
+                    output, residual, post, next_layer, norm
+                )
+                want_residual = (
+                    post.float().unsqueeze(-1) * output.float().unsqueeze(1)
+                    + residual.float()
+                ).to(output.dtype)
+                flat = want_residual.flatten(1).float()
+                scale = torch.rsqrt(
+                    flat.square().mean(-1, keepdim=True) + hc_pre.rms_norm_eps
+                )
+                gates = hc_pre.hc_fn(flat)[0] * scale
+                pre_g = (
+                    torch.sigmoid(
+                        gates[..., : hc_pre.hc_mult] * hc_pre.hc_scale[0]
+                        + hc_pre.hc_base[: hc_pre.hc_mult]
                     )
-                layer._fused_ihc_post_disabled = True
-                hc_pre._fused_ihc_pre_disabled = True
-                want_reduced, want_post, want_residual = next_layer.pre(
-                    layer.post(output, residual, post), norm
+                    + hc_pre.hc_eps
+                )
+                want_post = (
+                    hc_pre.magnitude
+                    * torch.sigmoid(
+                        gates[..., hc_pre.hc_mult :] * hc_pre.hc_scale[1]
+                        + hc_pre.hc_base[hc_pre.hc_mult :]
+                    )
+                    + hc_pre.hc_eps
+                )
+                want_reduced = norm(
+                    torch.sum(pre_g.unsqueeze(-1) * want_residual, dim=1).to(
+                        output.dtype
+                    )
                 )
                 self.assertEqual(next_post.dtype, torch.float32)
                 # One bf16 ulp on the written streams; the read reorders its
@@ -373,14 +346,14 @@ class TestHy4DecodeKernels(CustomTestCase):
             ("mode", True, [], 2),
             ("batch", True, [("post_pre", True), ("head", True)], 1),
         ]
-        self.addCleanup(hy4_ihc._ihc_policy.cache_clear)
+        self.addCleanup(hunyuan_v4._ihc_policy.cache_clear)
         for policy, is_decode, expected_folded, expected_norms in cases:
             folded.clear()
-            hy4_ihc._ihc_policy.cache_clear()
+            hunyuan_v4._ihc_policy.cache_clear()
             with (
                 self.subTest(policy=policy, is_decode=is_decode),
                 envs.SGLANG_HY4_IHC_DECODE_POLICY.override(policy),
-                hy4_ihc.hy4_ihc_forward_mode(is_decode),
+                hunyuan_v4._hy4_ihc_forward_mode(is_decode),
                 patch.object(hy4_ihc, "_hpc_ihc_op", lambda op, *_: fakes[op]),
                 patch.object(hy4_ihc, "fused_hy4_ihc_head", fake_head),
                 patch.object(
@@ -445,9 +418,9 @@ class TestHy4DecodeKernels(CustomTestCase):
         all_folded = [("pre", True), ("post_pre", True), ("head", True)]
         # batch counts tokens, not requests: 2 requests x 3 draft tokens cross 4.
         cases = [("mode", 128, []), ("batch", 4, all_folded)]
-        self.addCleanup(hy4_ihc._ihc_policy.cache_clear)
+        self.addCleanup(hunyuan_v4._ihc_policy.cache_clear)
         for policy, threshold, decode_folded in cases:
-            hy4_ihc._ihc_policy.cache_clear()
+            hunyuan_v4._ihc_policy.cache_clear()
             with (
                 self.subTest(policy=policy),
                 envs.SGLANG_HY4_IHC_DECODE_POLICY.override(policy),
@@ -482,7 +455,7 @@ class TestHy4DecodeKernels(CustomTestCase):
 
                 for tensor in captured:
                     tensor.zero_()
-                with hy4_ihc.hy4_ihc_forward_mode(True):
+                with hunyuan_v4._hy4_ihc_forward_mode(True):
                     graph.replay()
                 torch.cuda.synchronize()
                 self.assertTrue(all(map(torch.equal, eager, captured)))

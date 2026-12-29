@@ -685,16 +685,48 @@ def hy4_ihc_single_pass(
     residual is returned as the new residual."""
     if out_norm_weight is not None and output is None:
         raise ValueError("the output RMSNorm needs the block output")
-    residual = residual.contiguous()
-    hc_fn = hc_fn.contiguous()
+    assert residual.ndim == 3 and residual.is_contiguous(), residual.shape
     T, hc, hidden = residual.shape
     assert hc == HC_MULT and hidden == HIDDEN_SIZE, residual.shape
     assert residual.dtype == torch.bfloat16, residual.dtype
-    assert hc_fn.dtype == torch.float32 and hc_fn.shape == (2 * hc, hc * hidden)
+    assert (
+        hc_fn.is_contiguous()
+        and hc_fn.dtype == torch.float32
+        and hc_fn.shape == (2 * hc, hc * hidden)
+    )
+    assert (
+        hc_scale.is_contiguous()
+        and hc_scale.dtype == torch.float32
+        and hc_scale.shape == (2,)
+    )
+    assert (
+        hc_base.is_contiguous()
+        and hc_base.dtype == torch.float32
+        and hc_base.shape == (2 * hc,)
+    )
+    assert (
+        rms_weight.is_contiguous()
+        and rms_weight.dtype == torch.bfloat16
+        and rms_weight.shape == (hidden,)
+    )
     if output is not None:
-        assert output.dtype == torch.bfloat16, output.dtype
-        output = output.contiguous()
-        post = post.contiguous()
+        assert (
+            output.is_contiguous()
+            and output.dtype == torch.bfloat16
+            and output.shape == (T, hidden)
+        )
+        assert (
+            post is not None
+            and post.is_contiguous()
+            and post.dtype == torch.float32
+            and post.shape == (T, hc)
+        )
+        if out_norm_weight is not None:
+            assert (
+                out_norm_weight.is_contiguous()
+                and out_norm_weight.dtype == torch.bfloat16
+                and out_norm_weight.shape == (hidden,)
+            )
     if T == 0:
         return _outputs(output, residual)
     kwargs = dict(

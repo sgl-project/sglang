@@ -3,7 +3,7 @@
 from sglang.kernels import spec
 from sglang.kernels.fused_op import register_cuda_fused_op
 from sglang.kernels.registry import register_op
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.kernels.spec import KernelBackend
 
 # Triton / TileLang kernels migrated from srt/layers top-level strays
 # (RFC #29630, Phase 2.5); registered for inventory.
@@ -46,14 +46,16 @@ register_op(
 )
 register_op("layernorm.rmsnorm_fanout", KernelBackend.CUTE_DSL, spec.CUDA_SM10X)
 
-# One dispatcher: the generic two-launch kernels, the SM90 single-pass kernels
-# (hy4_ihc_single_pass) with single_pass=True, and the thread-block-cluster kernel
-# (hy4_ihc_cluster) for small token counts with cluster=True.
+# One dispatcher: the generic two-launch kernels, the exact-3072 JIT kernels
+# (ihc_exact_3072) on SM90/SM100/SM103 for (hc_mult=4, hidden=3072, bf16), the
+# SM90 single-pass kernels (hy4_ihc_single_pass) with single_pass=True, and the
+# thread-block-cluster kernel (hy4_ihc_cluster) for small token counts with
+# cluster=True.
 register_op("layernorm.hy4_ihc_post_pre_norm", KernelBackend.TRITON, module="hy4_ihc")
 register_op(
     "layernorm.hy4_ihc_post_pre_norm",
     KernelBackend.JIT,
-    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 3))}),
+    capabilities=spec.CUDA_SM90_ONLY | spec.CUDA_SM100_OR_SM103,
     target="sglang.kernels.ops.layernorm.hy4_ihc_cluster:hy4_ihc_cluster",
 )
 
