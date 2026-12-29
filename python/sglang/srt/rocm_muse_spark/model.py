@@ -130,6 +130,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_prepared,
 )
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.utils.device import is_gfx942_supported
 
 logger = logging.getLogger(__name__)
 
@@ -454,6 +455,11 @@ _EXPERT_PLACEMENT = (
 )
 # gfx950 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the compact A4 verify blocks.
 _GFX950_EXPERT_PLACEMENT = envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT.get()
+# gfx942 MXFP4 experts at TP = EP: one re-placement, from the SP prefill rows.
+_GFX942_EXPERT_PLACEMENT = (
+    envs.SGLANG_ROCM_MUSE_GFX942_EXPERT_PLACEMENT.get()
+    and envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
+)
 # Decode: the attention output's norm-gate can run inside tlx.ops.paged_attention_decode's reduce.
 _TLX_PAGED_DECODE_NORM_GATE = envs.SGLANG_USE_TLX_PAGED_DECODE.get()
 if _TLX_PAGED_DECODE_NORM_GATE:
@@ -2723,6 +2729,24 @@ class MuseSparkTextForCausalLM(nn.Module):
                         "Muse MXFP4 experts: gfx950 expert placement on (%d layers)",
                         len(placed),
                     )
+        elif _GFX942_EXPERT_PLACEMENT and is_gfx942_supported():
+            placed = [
+                moe
+                for moe in moe_layers
+                if moe.mxfp4_checkpoint
+                and moe.ep_size > 1
+                and moe.tp_size == moe.ep_size
+            ]
+            for moe in placed:
+                moe.expert_load = torch.zeros(
+                    moe.num_experts, dtype=torch.int32, device=moe.expert_bias.device
+                )
+            if placed:
+                self.expert_placement = ExpertPlacement(placed, prefill_only=True)
+                logger.info(
+                    "Muse MXFP4 experts: gfx942 expert placement on (%d layers)",
+                    len(placed),
+                )
         for moe in moe_layers:
             for proj in (moe.pre_expert_proj, moe.post_expert_proj):
                 if proj is not None:

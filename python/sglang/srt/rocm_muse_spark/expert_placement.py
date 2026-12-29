@@ -22,6 +22,9 @@ gfx950 (``verify_blocks``; MXFP4 experts at TP = EP, off by default): a rank's c
 expert blocks, which the routing launch adds to ``expert_load_verify`` (each rank its own experts). The verify load
 is re-placed after ``min_verify_rows`` rows whether or not an SP prefill ran, jointly with the prefill rows when there
 are any; those are counted up to the first placement only and then follow their experts.
+
+gfx942 (``prefill_only``; MXFP4 experts at TP = EP, off by default): one placement from the SP prefill rows. Decode
+steps count nothing, and once the experts are placed neither does the prefill.
 """
 
 from __future__ import annotations
@@ -219,17 +222,20 @@ def _renumber_router(moe, src: list[int]) -> None:
 class ExpertPlacement:
     """Counts SP prefill tokens across forwards and re-places the experts once, then once more from the prefill and
     verify-SP loads together after ``MIN_VERIFY_ROWS`` verify rows. ``verify_blocks``: the gfx950 form (module
-    docstring), re-placing on the counted expert blocks after ``min_verify_rows`` target-verify rows."""
+    docstring), re-placing on the counted expert blocks after ``min_verify_rows`` target-verify rows. ``prefill_only``:
+    the gfx942 form, done after the first placement."""
 
     def __init__(
         self,
         moe_layers,
         verify_blocks: bool = False,
         min_verify_rows: int = MIN_VERIFY_ROWS,
+        prefill_only: bool = False,
     ):
         self.moes = [m for m in moe_layers if m.expert_load is not None]
         self.verify_blocks = verify_blocks
         self.min_verify_rows = min_verify_rows
+        self.prefill_only = prefill_only
         self.tokens = 0
         self.verify_rows = 0
         self.verify_steps = 0
@@ -309,6 +315,10 @@ class ExpertPlacement:
         if self.tokens >= MIN_TOKENS:
             self.placed = True
             self.rebalance()
+            if self.prefill_only:
+                self.done = True
+                for moe in self.moes:
+                    moe.expert_load = None
 
     def _zero_counts(self) -> None:
         for moe, prefill in zip(self.moes, self._prefill):
