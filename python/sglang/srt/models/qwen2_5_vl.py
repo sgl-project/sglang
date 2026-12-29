@@ -58,6 +58,10 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -77,6 +81,7 @@ from sglang.srt.models.utils import (
     vision_window_index,
 )
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
 from sglang.srt.multimodal.vision_geometry_cache import (
     BoundedVisionGeometryCache,
     tensor_version_token,
@@ -680,15 +685,20 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
-            "attn.qkv": "attn.qkv_proj",
+            ".attn.qkv.": ".attn.qkv_proj.",
         },
         orig_to_new_prefix={
+            "attn.qkv.": "attn.qkv_proj.",
             # mapping for new names in checkpoint saved after transformers v4.52
             "model.language_model.": "language_model.model.",
             "model.visual.": "visual.",
             # mapping for original checkpoint
             "lm_head.": "language_model.lm_head.",
             "model.": "language_model.model.",
+        },
+        orig_to_new_suffix={
+            ".attn.qkv": ".attn.qkv_proj",
+            "attn.qkv": "attn.qkv_proj",
         },
     )
 
@@ -731,12 +741,16 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
         if should_skip_vision_tower(config):
             self.visual = None
         else:
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                allow_serialized_fp8=True,
+                pass_through_other=True,
+                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+            )
             self.visual = Qwen2_5_VisionTransformer(
                 config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-                # NOTE: Qwen2_5-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
-                # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
-                quant_config=quant_config,
+                quant_config=vision_quant_config,
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
                 max_position_embeddings=self.config.max_position_embeddings,
@@ -765,8 +779,8 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
         # in qwen-vl, last dim is the same
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+        pixel_values = materialize_pixel_features(
+            items, device=self.visual.device, dtype=self.visual.dtype
         )
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
 
