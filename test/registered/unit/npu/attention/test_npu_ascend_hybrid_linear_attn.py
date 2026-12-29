@@ -263,6 +263,28 @@ class TestAscendMambaBackendInitAndReplay(CustomTestCase):
             torch.tensor([0, 2, 4, 6], dtype=torch.int32),
         )
 
+    def test_replay_padding_without_cpu_lengths(self):
+        """Padded rows must have zero query length and no live cache index."""
+        backend = self._build_backend(torch.tensor([0, 10, 20, 30], dtype=torch.int32))
+        for mode, padding, lengths in (
+            (ForwardMode.DECODE, 2, [1, 0, 0]),
+            (ForwardMode.TARGET_VERIFY, 2, [2, 0, 0]),
+            (ForwardMode.IDLE, 3, [0, 0, 0]),
+        ):
+            with self.subTest(mode=mode):
+                meta = backend._replay_metadata(
+                    bs=3,
+                    req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int32),
+                    forward_mode=mode,
+                    spec_info=SimpleNamespace(draft_token_num=2, topk=1),
+                    seq_lens_cpu=None,
+                    num_padding=padding,
+                )
+                self.assertEqual(meta.query_start_loc.diff().tolist(), lengths)
+                self.assertEqual(
+                    meta.mamba_cache_indices[-padding:].tolist(), [0] * padding
+                )
+
     def test_replay_metadata_decode_verify_tree_and_errors(self):
         mamba_map = torch.tensor([0, 10, 20, 30], dtype=torch.int32)
         backend = self._build_backend(mamba_map)
