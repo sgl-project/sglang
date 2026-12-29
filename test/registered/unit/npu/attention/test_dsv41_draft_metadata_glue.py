@@ -117,14 +117,7 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
             num_reqs=3,
         )
         floor = torch.tensor([0, 68, 3, 0], dtype=torch.int32).repeat_interleave(_BLOCK)
-        raw_loc = torch.tensor([16, 17, 18, 19, 32, 33, 34, 35, 0, 21, 22, 23])
         ratios = (1, 2)
-        ratio_rows = []
-        for ratio in ratios:
-            size = min(_TOKENS, _TOKENS // ratio + _BS)
-            ratio_rows.append(
-                (ratio, _zeros(size, dtype=torch.int64), _zeros(size), ratio > 1)
-            )
 
         plan = _plan(
             sparse_width=_WINDOW + _BLOCK,
@@ -134,11 +127,8 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
             win_lengths=_zeros(_TOKENS, 1),
             cmp_lengths=tuple(_zeros(_TOKENS, 1) for _ in ratios),
             ratios=ratios,
-            ratio_rows=tuple(ratio_rows),
         )
-        build_draft_metadata(
-            plan=plan, **inputs, floor=floor.to("npu"), raw_out_loc=raw_loc.to("npu")
-        )
+        build_draft_metadata(plan=plan, **inputs, floor=floor.to("npu"))
         _check_swa(plan, **inputs)
 
         pos = inputs["positions"].cpu()
@@ -157,25 +147,9 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
             plan.win_lengths.cpu(), valid.sum(1, keepdim=True).int()
         )
 
-        loc = torch.full_like(pos, -1)
-        loc[: raw_loc.numel()] = raw_loc
-        for (ratio, pos_dst, loc_dst, _), lengths in zip(ratio_rows, plan.cmp_lengths):
+        for ratio, lengths in zip(ratios, plan.cmp_lengths):
             count = ((pos + 1) // ratio).clamp_max(plan.index_topk)
             torch.testing.assert_close(lengths.cpu(), (count * live).int()[:, None])
-            keep = live & (loc >= _PAGE_SIZE)
-            if ratio == 1:
-                expected_pos = pos.masked_fill(~keep, 0)
-                expected_loc = loc.masked_fill(~keep, -1)
-            else:
-                # C2 packs completed pairs in token order and fills the unused tail.
-                keep &= (pos + 1) % ratio == 0
-                expected_pos = torch.zeros_like(pos_dst, device="cpu")
-                expected_loc = torch.full_like(loc_dst, -1, device="cpu")
-                n = int(keep.sum())
-                expected_pos[:n] = pos[keep] // ratio * ratio
-                expected_loc[:n] = loc[keep] // ratio
-            torch.testing.assert_close(pos_dst.cpu(), expected_pos)
-            torch.testing.assert_close(loc_dst.cpu(), expected_loc.int())
 
     def test_matches_torch_reference_swa_only_and_npu_graph_replay(self):
         inputs = _inputs(

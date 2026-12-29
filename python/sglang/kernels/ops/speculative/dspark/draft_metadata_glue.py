@@ -5,14 +5,12 @@ out-of-graph metadata prep for the DSpark draft worker once per verify step.
 Its eager PyTorch form issues dozens of small aten ops (window indices/lengths,
 compressed top-k lengths, ring-wrapped draft sparse positions, ring SWA slots,
 ring page table, and shared sequence scalars) before the attention dispatch
-metadata op.  These kernels collapse that chain into a single per-row launch
-(plus one stable-compaction launch per low ratio when present), reproducing the
-eager arithmetic element for element.
+metadata op.  This kernel collapses that chain into a single per-row launch,
+reproducing the eager arithmetic element for element.
 
 The eager builders (``_dsv41_fill_window_buffers``, ``_dsv41_fill_cmp_lengths``,
-``_dsv41_fill_ratio_rows``, ``_build_dspark_sparse_metadata``,
-``_draft_ring_page_table``, and ``_refresh_graph_seq_metadata``) remain the
-reference and the fallback.
+``_build_dspark_sparse_metadata``, ``_draft_ring_page_table``, and
+``_refresh_graph_seq_metadata``) remain the reference and the fallback.
 """
 
 from __future__ import annotations
@@ -46,7 +44,6 @@ class DraftMetadataPlan(msgspec.Struct, frozen=True):
     win_lengths: Optional[torch.Tensor] = None
     cmp_lengths: Tuple[torch.Tensor, ...] = ()
     ratios: Tuple[int, ...] = ()
-    ratio_rows: Tuple[Tuple[int, torch.Tensor, torch.Tensor, bool], ...] = ()
 
 
 @triton.jit
@@ -173,50 +170,6 @@ def _draft_row_meta_kernel(
         tl.store(PageTable + request * PAGE_STRIDE + q, pt, pt_mask)
 
 
-@triton.jit
-def _ratio_rows_kernel(
-    Positions,
-    RawOutLoc,
-    LiveLens,
-    PosDst,
-    LocDst,
-    M,
-    N,
-    DST,
-    N_P2: tl.constexpr,
-    DST_P2: tl.constexpr,
-    WIDTH: tl.constexpr,
-    RATIO,
-    PAGE_SIZE: tl.constexpr,
-    SKIP: tl.constexpr,
-    COMPACT: tl.constexpr,
-):
-    idx = tl.arange(0, N_P2)
-    valid = idx < N
-    pos = tl.load(Positions + idx, mask=valid, other=0).to(tl.int64)
-    loc = tl.load(RawOutLoc + idx, mask=valid & (idx < M), other=0).to(tl.int64)
-    live = tl.load(LiveLens + (idx // WIDTH), mask=valid, other=0) > 0
-    if COMPACT:
-        # Stable compaction without cumsum: rank[i] is the number of kept
-        # elements strictly before i, so kept values land in their nonzero()
-        # order and every destination is unique.  N is the draft block's token
-        # count (small), so the O(N^2) rank matrix is cheap.
-        keep = valid & ((pos % RATIO) == (RATIO - 1)) & (loc >= PAGE_SIZE) & live
-        before = idx[None, :] < idx[:, None]
-        rank = tl.sum((keep[None, :] & before).to(tl.int32), axis=1)
-        doffs = tl.arange(0, DST_P2)
-        tl.store(PosDst + doffs, tl.zeros((DST_P2,), tl.int64), doffs < DST)
-        tl.store(LocDst + doffs, tl.full((DST_P2,), SKIP, tl.int32), doffs < DST)
-        in_bounds = keep & (rank < DST)
-        tl.store(PosDst + rank, (pos // RATIO) * RATIO, in_bounds)
-        tl.store(LocDst + rank, (loc // RATIO).to(tl.int32), in_bounds)
-    else:
-        # Ratio 1 is token-indexed: mask in place, no compaction.
-        keep = valid & (loc >= PAGE_SIZE) & live
-        tl.store(PosDst + idx, tl.where(keep, pos, 0), valid)
-        tl.store(LocDst + idx, tl.where(keep, loc, SKIP).to(tl.int32), valid)
-
-
 def build_draft_metadata(
     *,
     plan: DraftMetadataPlan,
@@ -227,7 +180,6 @@ def build_draft_metadata(
     num_reqs: int,
     valid_from: Optional[torch.Tensor] = None,
     floor: Optional[torch.Tensor] = None,
-    raw_out_loc: Optional[torch.Tensor] = None,
 ) -> None:
     """Fill every draft-glue buffer bound in ``plan`` in place."""
     t = int(positions.numel())
@@ -303,29 +255,3 @@ def build_draft_metadata(
         triton.next_power_of_2(page_cols),
         num_warps=4,
     )
-
-    if not plan.ratio_rows or raw_out_loc is None:
-        return
-    out_loc_count = min(int(raw_out_loc.numel()), t)
-    for ratio, pos_dst, loc_dst, compact in plan.ratio_rows:
-        dst = int(pos_dst.numel())
-        if dst == 0:
-            continue
-        _ratio_rows_kernel[(1,)](
-            positions,
-            raw_out_loc,
-            seq_lens,
-            pos_dst,
-            loc_dst,
-            out_loc_count,
-            t,
-            dst,
-            triton.next_power_of_2(t),
-            triton.next_power_of_2(dst),
-            int(plan.draft_width),
-            int(ratio),
-            int(plan.page_size),
-            -1,
-            bool(compact),
-            num_warps=1,
-        )

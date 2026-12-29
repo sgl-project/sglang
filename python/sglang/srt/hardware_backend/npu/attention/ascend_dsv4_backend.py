@@ -4392,15 +4392,6 @@ class DeepseekV4AscendAttnBackend(
                 getattr(metadata, f"dsv41_cmp_topk_length_c{ratio}") for ratio in ratios
             ),
             ratios=ratios,
-            ratio_rows=tuple(
-                (
-                    ratio,
-                    getattr(metadata, f"positions_cmp_padding_c{ratio}"),
-                    getattr(metadata, f"c{ratio}_loc"),
-                    ratio > 1,
-                )
-                for ratio in ratios
-            ),
         )
 
     def _copy_page_table_into_graph(self, key: str, src: torch.Tensor) -> None:
@@ -5279,11 +5270,6 @@ class DeepseekV4AscendAttnBackend(
             int(ctx.bs) if getattr(ctx, "is_capturing_glue", False) else int(ctx.raw_bs)
         )
         final_lens = ctx.final_seq_lens_cpu.to(device=ctx.device, dtype=torch.int32)
-        raw_out_loc = (
-            fb.out_cache_loc.reshape(-1).to(torch.int64)
-            if plan.ratio_rows and fb.out_cache_loc is not None
-            else None
-        )
         try:
             from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
                 build_draft_metadata,
@@ -5298,7 +5284,6 @@ class DeepseekV4AscendAttnBackend(
                 num_reqs=num_reqs,
                 valid_from=getattr(self.token_to_kv_pool, "swa_valid_from", None),
                 floor=getattr(fm, "dsv41_win_floor", None),
-                raw_out_loc=raw_out_loc,
             )
         except Exception:
             if _dsv41_is_capturing():
