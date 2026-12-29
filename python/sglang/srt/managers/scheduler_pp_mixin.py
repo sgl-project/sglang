@@ -245,7 +245,6 @@ class SchedulerPPMixin:
     _pp_kv_source_layers: Optional[List[int]] = None
     pp_comm_stream = None
     pp_comm_stream_ctx = nullcontext()
-    _pp_single_gpu_cuda = False
     _pp_stage_capacity_initialized: bool = False
     # Class-level default for SchedulerPPMixin stand-ins that skip Scheduler.__init__.
     gracefully_exit: bool = False
@@ -1209,13 +1208,6 @@ class SchedulerPPMixin:
             if self.pp_comm_stream is not None:
                 self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
 
-        # Multi-GPU stages keep PP traffic ordered against the forward's TP collectives.
-        self._pp_single_gpu_cuda = (
-            self.pp_comm_stream is None
-            and is_cuda()
-            and str(self.device).startswith("cuda")
-            and get_parallel().tp_size == 1
-        )
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
         ] = defaultdict(deque)
@@ -2335,10 +2327,11 @@ class SchedulerPPMixin:
             if target is not None:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
                 if self.mb_metadata[next_first_rank_mb_id].pd_local_result:
-                    # Local consumption waits for q_event on the copy stream.
-                    if not self._pp_single_gpu_cuda:
-                        with self.pp_comm_stream_ctx:
-                            self.device_module.current_stream().wait_event(q_event)
+                    # This stage processes them itself; nothing to send. Keep the
+                    # send's wait: the next proxy receive and its TP all-gather must
+                    # not run beside this forward's TP all-reduces (hangs on ROCm).
+                    with self.pp_comm_stream_ctx:
+                        self.device_module.current_stream().wait_event(q_event)
                     self._pp_local_outputs[next_first_rank_mb_id] = (
                         q_event,
                         pp_outputs_to_send,
