@@ -1311,7 +1311,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             rows_per_request=rows_per_request,
         )
 
-    def _should_skip_logits_computation(self, forward_batch: ForwardBatch) -> bool:
+    def _should_skip_logits_computation(
+        self, forward_batch: ForwardBatch, return_indices: bool = True
+    ) -> bool:
         # topk_transform selects every valid page slot when kv_len <= index_topk;
         # logits are unnecessary in that case.
         fb = forward_batch
@@ -1319,13 +1321,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill/extend.
         if fb.forward_mode.is_extend_without_speculative():
             # Rows this rank does not own, which is what the select-all top-k
-            # below misplaces, only reach a prefill through a cached prefix.
-            prefix_lens = fb.extend_prefix_lens_cpu
-            cached_prefix = prefix_lens is not None and any(prefix_lens)
-            if dsa_shards_index_k() and cached_prefix:
-                # the k-only path's select-all top-k misplaces rows once a request
-                # has a cached prefix; the gathered index-K path handles short rows
-                return False
+            # below misplaces, only reach a prefill through a cached prefix. A
+            # caller wanting no indices returns before that top-k, so dense MHA
+            # keeps the k-only path.
+            if return_indices and dsa_shards_index_k():
+                prefix_lens = fb.extend_prefix_lens_cpu
+                if prefix_lens is not None and any(prefix_lens):
+                    # the gathered index-K path handles short rows instead
+                    return False
             if fb.seq_lens_cpu is None or fb.seq_lens_cpu.numel() == 0:
                 return False
             return int(fb.seq_lens_cpu.max().item()) <= self.index_topk
@@ -3335,7 +3338,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         skip_logits_computation = False
         if not in_piecewise_or_breakable_cuda_graph:
             skip_logits_computation = self._should_skip_logits_computation(
-                forward_batch
+                forward_batch, return_indices
             )
 
         # Optimization: fast path when skipping topk computation
