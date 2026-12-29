@@ -27,8 +27,9 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
 
-# Breakable prefill graphs on gfx942 (MI300X / MI325X), by token count. An eager prefill
-# this short costs more launch time on the host than GPU time.
+# Token counts of the breakable prefill graphs on gfx942 (MI300X / MI325X). An eager prefill
+# this short spends more time launching kernels on the host than running them; longer
+# prefills stay eager.
 MUSE_SPARK_GFX942_PREFILL_GRAPH_TOKENS = (
     4, 8, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256,
 )  # fmt: skip
@@ -111,9 +112,12 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
 
 
-def _prefill_graph_unset(cfg: Any) -> bool:
-    """No graph flag is given and the parallelism is the validated one. A backend set
-    here counts as explicit, so the graph compatibility rules do not check it."""
+def _use_gfx942_prefill_graph_default(cfg: Any) -> bool:
+    """True only for the validated gfx942 Muse Spark recipe (TP4/EP4, single node, no
+    prefill-graph flag). Setting a prefill backend here counts as explicit, so the graph
+    compatibility and disaggregation-role rules never re-check it; every opt-out they would
+    otherwise apply (decode role, attention-DP, DCP/CP, DWDP, LoRA, two-batch overlap) is
+    therefore gated here instead."""
     return (
         not cfg.cuda_graph_config
         and not cfg.disable_cuda_graph
@@ -121,10 +125,17 @@ def _prefill_graph_unset(cfg: Any) -> bool:
         and cfg.cuda_graph_backend_prefill is None
         and cfg.cuda_graph_max_bs_prefill is None
         and cfg.cuda_graph_bs_prefill is None
+        and cfg.cuda_graph_max_seq_len_prefill is None
+        and cfg.cuda_graph_prefill_max_context is None
         and cfg.tp_size == cfg.ep_size == 4
         and cfg.pp_size == cfg.dp_size == 1
+        and cfg.attn_dp_size == 1
+        and cfg.dcp_size == cfg.attn_cp_size == 1
+        and cfg.dwdp_size <= 1
+        and not cfg.enable_prefill_cp
+        and cfg.disaggregation_mode != "decode"
         and not cfg.enable_two_batch_overlap
-        and not cfg.enable_lora
+        and not (cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths))
     )
 
 
@@ -160,7 +171,7 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
             and cfg.ep_size > 1
             and cfg.ep_size == cfg.tp_size
         )
-    if platform.is_gfx942 and _prefill_graph_unset(cfg):
+    if platform.is_gfx942 and _use_gfx942_prefill_graph_default(cfg):
         defaults["cuda_graph_backend_prefill"] = Backend.BREAKABLE
         defaults["cuda_graph_bs_prefill"] = list(MUSE_SPARK_GFX942_PREFILL_GRAPH_TOKENS)
     if cfg.speculative_algorithm == "DFLASH" and cfg.speculative_draft_model_path:

@@ -753,6 +753,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         for backend, fa4, text_only, no_embeds in (
             (Backend.FULL, True, False, False),
             (Backend.FULL, False, False, False),
+            (Backend.FULL, False, False, True),
             (Backend.BREAKABLE, True, False, False),
             (Backend.BREAKABLE, False, True, False),
             (Backend.BREAKABLE, False, False, True),

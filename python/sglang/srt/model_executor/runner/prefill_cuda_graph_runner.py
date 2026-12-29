@@ -458,8 +458,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     """
 
     _use_draft_input_embeds = False
-    # The captured body takes no embeddings: it embeds the token ids, so a replay
-    # would drop the images of a multimodal batch.
+    # True when the captured forward's signature names no input_embeds parameter, so
+    # capture embeds the token ids directly and a replay would drop a multimodal batch's
+    # images. Keeps such batches eager regardless of the backend.
     _body_ignores_input_embeds = False
     _fa4_prefill = False
     _backend_can_run_prefill_cuda_graph = None
