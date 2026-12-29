@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_forward
 from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -160,6 +160,42 @@ class TestFusedTopkFallback(CustomTestCase):
             num_token_non_padded=None,
             expert_location_dispatch_info=None,
         )
+
+
+class TestMegaMoEForward(CustomTestCase):
+    def test_shared_scale_and_padding(self):
+        cfg = _cfg(scoring_func="sigmoid", routed_scaling_factor=2.5)
+        x = torch.tensor([[2.0], [float("nan")]])
+        ids = torch.tensor([[1, 2], [2, 0]], dtype=torch.int32)
+        recorder = MagicMock()
+
+        def gate(*, routed_scaling_factor, **kwargs):
+            weights = torch.tensor([[0.25, 0.75], [0.5, 0.5]])
+            return weights * routed_scaling_factor, ids, None
+
+        for already_scaled in (False, True):
+            cfg.apply_routed_scaling_factor_on_output = already_scaled
+            with (
+                get_context().override_server_args(
+                    expert_distribution_recorder_mode="stat",
+                ),
+                get_forward().scoped(npu_mega_moe_shared_args={}),
+                patch.object(npu_topk, "moe_gating_top_k", gate),
+                patch.object(npu_topk, "capture_routed_experts_if_allowed"),
+                patch.object(
+                    npu_topk,
+                    "get_global_expert_distribution_recorder",
+                    return_value=recorder,
+                ),
+            ):
+                result = npu_topk.fused_topk_npu(
+                    x, torch.zeros(2, 3), cfg, num_token_non_padded=torch.tensor(1)
+                )
+            self.assertIsNone(get_forward().npu_mega_moe_shared_args)
+            self.assertTrue(torch.equal(result.topk_ids, ids))
+            self.assertEqual(result.topk_weights.tolist(), [[0.625, 1.875], [0.0, 0.0]])
+            recorded = recorder.on_select_experts.call_args.kwargs["topk_ids"]
+            self.assertEqual(recorded.tolist(), [[1, 2], [-1, -1]])
 
 
 class TestFinalizeTopk(CustomTestCase):
