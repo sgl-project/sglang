@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Token-major MXFP4 index scoring for eager V4.1 prefill on Ascend 950."""
+"""Token-major MXFP4 index scoring for V4.1 prefill on Ascend 950."""
 
 from typing import NamedTuple
 
@@ -29,6 +29,27 @@ class _Plan(NamedTuple):
     width: int
     chunk: int
 
+    @classmethod
+    def build(cls, pages, starts, ends, lengths, max_keys):
+        # DeepSelect requires a 1024-byte row pitch. C1 sparse scores never
+        # exceed the dense width as the candidate count is capped below.
+        width = (max_keys + 511) // 512 * 512
+        chunk = min(8192, _LOGITS_BYTES // (2 * width) // 8 * 8) if width else 0
+        return cls(pages, starts, ends, lengths, width, chunk)
+
+    @classmethod
+    def for_graph(cls, state, ratio, page_size):
+        # One request per graph. Only the capacity is known during capture.
+        table = state.index_page_tables[ratio][0]
+        capacity = table.numel() * page_size
+        offsets = torch.arange(
+            0, capacity, page_size, dtype=torch.int32, device=table.device
+        )
+        pages = table.masked_fill(offsets >= state.actual_kv // ratio, 0)
+        visible = (state.positions_token.int() + 1).masked_fill_(~state.live_mask, 0)
+        lengths = visible // ratio
+        return cls.build(pages, torch.zeros_like(lengths), lengths, lengths, capacity)
+
 
 class _Candidates(NamedTuple):
     blocks: torch.Tensor
@@ -47,10 +68,18 @@ class PrefillMQA:
         ]
         self.cu_q = cu_q
         self.cp_owners = None
+        self.reset()
+
+    def reset(self):
         self.plans: dict[int, _Plan] = {}
         self.candidates: dict[int, _Candidates] = {}
         self.cache = None
         self.kv = None
+
+    def for_tail(self, lengths: list[int], cu_q: list[int]):
+        # Dropped queries still belong to the prefix read by the tail.
+        prefix = [n - t for n, t in zip(self.seq_lens, lengths)]
+        return PrefillMQA(prefix, cu_q)
 
     def _plan(self, metadata, pos, ratio, page_size):
         table = getattr(metadata, f"c{ratio}_index_page_table")
@@ -89,11 +118,7 @@ class PrefillMQA:
                 starts = async_h2d_tensor(host, pos.device)
             ends = starts + lengths
 
-        # DeepSelect requires a 1024-byte row pitch. C1 sparse scores never
-        # exceed the dense width as the candidate count is capped below.
-        width = ((max(self.seq_lens) // ratio + 511) // 512) * 512
-        chunk = min(8192, _LOGITS_BYTES // (2 * width) // 8 * 8) if width else 0
-        return _Plan(pages, starts, ends, lengths, width, chunk)
+        return _Plan.build(pages, starts, ends, lengths, max(self.seq_lens) // ratio)
 
     def _select_blocks(self, indexer, plan, span, logits):
         size = indexer.candidate_block_size
@@ -114,14 +139,31 @@ class PrefillMQA:
         )
         return _Candidates(blocks, compact_lens, size, schedule)
 
-    def topk(self, metadata, layer, pos, q, scales, weights, cache, page_size, k):
+    def topk(
+        self,
+        metadata,
+        layer,
+        pos,
+        q,
+        scales,
+        weights,
+        cache,
+        page_size,
+        k,
+        *,
+        graph_state=None,
+    ):
         rows = q.size(0)
         ratio = layer.compress_ratio
         indexer = layer.indexer
         if not rows:
             return q.new_empty((0, k), dtype=torch.int32)
         if ratio not in self.plans:
-            self.plans[ratio] = self._plan(metadata, pos, ratio, page_size)
+            self.plans[ratio] = (
+                _Plan.for_graph(graph_state, ratio, page_size)
+                if graph_state is not None
+                else self._plan(metadata, pos, ratio, page_size)
+            )
         plan = self.plans[ratio]
         if not plan.width:
             # No completed pair in this C2 batch.

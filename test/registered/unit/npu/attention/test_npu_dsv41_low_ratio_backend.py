@@ -3410,8 +3410,6 @@ def _v41_kernel_metadata():
         "win_metadata": torch.zeros(48, dtype=torch.int32),
         "c1a_metadata": torch.zeros(48, dtype=torch.int32),
         "c2a_metadata": torch.zeros(48, dtype=torch.int32),
-        "c1a_qli_metadata": torch.zeros(1024, dtype=torch.int32),
-        "c2a_qli_metadata": torch.zeros(1024, dtype=torch.int32),
     }
 
 
@@ -3826,7 +3824,7 @@ class TestV41PrefillCapability(unittest.TestCase):
 class TestV41PrefillAdmission(unittest.TestCase):
     def test_mixed_and_over_context_batches_are_rejected(self):
         backend = _low_ratio_backend()
-        backend.max_context_len = 10
+        backend.max_kv_len = 10
         mixed = SimpleNamespace(
             forward_mode=SimpleNamespace(is_mixed=lambda: True, is_idle=lambda: False),
             _original_forward_mode=None,

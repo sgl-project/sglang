@@ -1610,6 +1610,7 @@ class LowRatioCompressAscendBackendMixin:
         # pre-RoPE latent -> index K store ahead of this wait.
         if q_lora_ready is not None:
             torch.npu.current_stream().wait_event(q_lora_ready)
+        graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if self._uses_mqa_indexer(forward_batch):
             pool = self.token_to_kv_pool
             q, scales, weights = self._dsv41_index_q(layer, x, q_lora, pos, mqa=True)
@@ -1623,7 +1624,13 @@ class LowRatioCompressAscendBackendMixin:
             )
             prefill = getattr(fm, "dsv41_prefill_mqa", None)
             if prefill is not None:
-                topk = prefill.topk(fm, layer, pos, *inputs)
+                topk = prefill.topk(fm, layer, pos, *inputs, graph_state=graph_state)
+                if (
+                    graph_state is not None
+                    and layer.layer_id == self._dsv41_index_source_layers[-1]
+                ):
+                    # Warmup and capture share metadata, but not gathered K or schedules.
+                    prefill.reset()
             else:
                 from sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa import (
                     paged_index_topk,
@@ -1641,7 +1648,6 @@ class LowRatioCompressAscendBackendMixin:
             topk = self._dsv41_index_qsli_topk(layer, x, q_lora, pos, forward_batch)
         else:
             topk, _ = self._dsv41_index_full_topk(layer, x, q_lora, pos, forward_batch)
-        graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if graph_state is not None:
             # One output per layer; the shared attribute only remembers the
             # last capture-time assignment.  Attention reads this map back by
@@ -3481,7 +3487,7 @@ class DeepseekV4AscendAttnBackend(
             return True
         seq_lens_cpu = forward_batch.seq_lens_cpu
         if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
+            if int(seq_lens_cpu.max()) > self.max_kv_len:
                 return False
         return True
 
@@ -3492,7 +3498,7 @@ class DeepseekV4AscendAttnBackend(
             return False
         seq_lens_cpu = batch.seq_lens_cpu
         if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
+            if int(seq_lens_cpu.max()) > self.max_kv_len:
                 return False
         return True
 
@@ -5113,7 +5119,14 @@ class DeepseekV4AscendAttnBackend(
         self, forward_batch: ForwardBatch
     ) -> Optional[ForwardMetadata]:
         extend_lens_cpu = forward_batch.extend_seq_lens_cpu
-        seq_lens_cpu = forward_batch.seq_lens_cpu
+        prefill = (
+            self.forward_metadata.dsv41_prefill_mqa
+            if self._dsv4_has_low_ratio and is_npu_arch35()
+            else None
+        )
+        seq_lens_cpu = (
+            prefill.seq_lens if prefill is not None else forward_batch.seq_lens_cpu
+        )
         if extend_lens_cpu is None or seq_lens_cpu is None:
             return None
         if self._decoder_replay:
@@ -5181,6 +5194,10 @@ class DeepseekV4AscendAttnBackend(
                 setattr(tail_metadata, field, getattr(main_fm, field))
 
         self._set_extend_q_lengths(tail_metadata, tail_lens_cpu, device)
+        if prefill is not None:
+            tail_metadata.dsv41_prefill_mqa = prefill.for_tail(
+                tail_lens_cpu, tail_metadata.actual_seq_lengths_q_pa_cpu.tolist()
+            )
         if self.enable_encoder_swa_bounded_replay:
             self.request_window_controller.init_forward(tail_metadata, tail_view)
         else:
@@ -5422,12 +5439,7 @@ class DeepseekV4AscendAttnBackend(
             self._dsv4_has_low_ratio
             and is_npu_arch35()
             and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
-            and not self.low_ratio_prefill_graph
-            and not self.enable_decoder_swa_bounded_replay
-            and not self.enable_encoder_swa_bounded_replay
         ):
-            # Eager MQA sizes its gather from the scheduler's host lengths.
-            # Graph buckets and SWA replay use fixed or remapped query rows.
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_prefill_mqa import (
                 PrefillMQA,
             )
