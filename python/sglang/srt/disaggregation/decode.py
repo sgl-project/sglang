@@ -157,6 +157,8 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
     HybridReqToTokenPool,
     KVCache,
     ReqToTokenPool,
@@ -2504,6 +2506,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    _on_disagg_decode_commit = None
 
     def __init__(
         self,
@@ -2531,6 +2534,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             get_disagg().disaggregation_decode_host_receive_threshold < 1
         )
         self.tree_cache = tree_cache
+        full_pool = tree_cache.token_to_kv_pool_allocator.get_kvcache()
+        if isinstance(full_pool, HybridLinearKVPool):
+            full_pool = full_pool.full_kv_pool
+        tail_cache = (
+            full_pool.request_tail_cache
+            if isinstance(full_pool, DSATokenToKVPool)
+            else None
+        )
+        self._on_disagg_decode_commit = (
+            tail_cache.on_disagg_decode_commit if tail_cache is not None else None
+        )
         self.spec_algorithm = scheduler.spec_algorithm
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
@@ -2634,7 +2648,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             else 0
         )
 
-        if _is_fake_transfer(decode_req.req):
+        is_fake = _is_fake_transfer(decode_req.req)
+        if is_fake:
             pass
         elif actual_room == 0:
             # Should never happen: _poll_with_metadata_gate already confirmed
@@ -2675,6 +2690,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
+        if self._on_disagg_decode_commit is not None:
+            self._on_disagg_decode_commit(
+                slot=decode_req.req.kv.req_pool_idx,
+                seq_len=pre_alloc_fill_len(decode_req.req),
+                is_fake_transfer=is_fake,
+            )
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
@@ -2683,7 +2704,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if resumes_output:
             assert len(decode_req.req.output_ids) > 0, decode_req.req.rid
         else:
-            if _is_fake_transfer(decode_req.req):
+            if is_fake:
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
                 )
@@ -3505,9 +3526,9 @@ class SchedulerDisaggregationDecodeMixin:
         if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
-        if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
+        if self.spec_algorithm.is_ngram() and self.spec_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
-            self.draft_worker.insert_prompt_tails(batch)
+            self.spec_worker.insert_prompt_tails(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
