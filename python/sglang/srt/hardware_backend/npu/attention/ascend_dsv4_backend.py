@@ -192,20 +192,46 @@ def _dsv41_flashmla_failfast() -> None:
     Workers using FlashMLA need flash_mla (the Ascend wheel built from
     DeepInfer's vendor/FlashMLA submodule with
     FLASH_MLA_BUILD_TARGET_PLATFORM=ASCEND) plus tilelang/tile_kernels (the
-    vendored KV operators) are hard requirements.
+    vendored KV operators), and a sgl-kernel-npu build exporting the public
+    V4.1 KV operators. These are hard requirements.
     """
     missing = []
-    for module in ("flash_mla", "tilelang", "tile_kernels"):
-        from importlib.util import find_spec
+    from importlib.util import find_spec
 
+    for module in ("flash_mla", "tilelang", "tile_kernels"):
         if find_spec(module) is None:
             missing.append(module)
+    for module, module_name, symbol in (
+        (
+            npu_attention_ops,
+            "sgl_kernel_npu.operators.attention",
+            "convert_kv_index",
+        ),
+        (
+            npu_cache_ops,
+            "sgl_kernel_npu.operators.mem_cache",
+            "load_paged_kv_cache",
+        ),
+        (
+            npu_cache_ops,
+            "sgl_kernel_npu.operators.mem_cache",
+            "store_kv_cache",
+        ),
+        (
+            npu_cache_ops,
+            "sgl_kernel_npu.operators.mem_cache",
+            "fused_norm_rope_cast_store_kvcache",
+        ),
+    ):
+        if not hasattr(module, symbol):
+            missing.append(f"{module_name}.{symbol}")
     if missing:
         raise ImportError(
             "DeepSeek-V4.1 FlashMLA requires the vendored DeepInfer KV operators. Missing "
-            f"module(s): {', '.join(missing)}. Install the flash_mla Ascend "
-            "wheel (built from DeepInfer's vendor/FlashMLA submodule) and the "
-            "tilelang / tile_kernels packages."  # noqa: E501
+            f"module(s)/symbol(s): {', '.join(missing)}. Install the flash_mla Ascend "
+            "wheel (built from DeepInfer's vendor/FlashMLA submodule), the "
+            "tilelang / tile_kernels packages, and a compatible sgl-kernel-npu "
+            "build."  # noqa: E501
         )
 
 
@@ -1701,19 +1727,26 @@ class LowRatioCompressAscendBackendMixin:
         if work.dtype != torch.int32 or not work.is_contiguous():
             work = work.to(torch.int32).contiguous()
         width = work.shape[-1]
-        if t == bs:
+        mode = getattr(forward_batch, "forward_mode", None)
+        cu_q = getattr(fm, "actual_seq_lengths_q_pa", None)
+        if t == bs and mode is not None and mode.is_decode():
             idx = work.view(bs, 1, width)
             tables = page_table
         elif (
             t % bs == 0
-            and forward_batch.forward_mode.is_target_verify()
+            and mode is not None
+            and mode.is_target_verify()
             and self._dspark_ragged_verify_layout(forward_batch) is None
         ):
             idx = work.view(bs, t // bs, width)
             tables = page_table
             lengths = lengths.view(bs, t // bs)
         else:
-            cu_q = fm.actual_seq_lengths_q_pa
+            if cu_q is None:
+                raise RuntimeError(
+                    "DeepSeek-V4.1 FlashMLA physicalization needs "
+                    f"actual_seq_lengths_q_pa to map {t} query rows onto {bs} requests"
+                )
             req_rows = torch.bucketize(
                 torch.arange(t, device=work.device),
                 cu_q[1:].to(device=work.device, dtype=torch.int64),
@@ -2464,29 +2497,28 @@ class LowRatioCompressAscendBackendMixin:
         rows = int(local.shape[0])
         bs = int(page_table.shape[0])
         device = local.device
-        if rows == bs:
-            req_rows = torch.arange(rows, dtype=torch.int64, device=device)
+        cu_q = getattr(fm, "actual_seq_lengths_q_pa", None)
+        if cu_q is not None and int(cu_q.numel()) > 1:
+            # Packed query rows (prefill, fixed-width verify, or ragged verify,
+            # including compact replay padded to one row per capture slot).
+            # ``cu_q`` names each row's request table row even when
+            # ``rows == bs``.
+            req_rows = torch.bucketize(
+                torch.arange(rows, dtype=torch.int64, device=device),
+                cu_q[1:].to(device=device, dtype=torch.int64),
+                right=True,
+            )
+        elif bs > 0 and rows % bs == 0:
+            req_rows = torch.div(
+                torch.arange(rows, dtype=torch.int64, device=device),
+                rows // bs,
+                rounding_mode="floor",
+            )
         else:
-            cu_q = getattr(fm, "actual_seq_lengths_q_pa", None)
-            if cu_q is not None and int(cu_q.numel()) > 1:
-                # Packed query rows (fixed-width or ragged verify): the cu_q
-                # indptr names each row's request table row.
-                req_rows = torch.bucketize(
-                    torch.arange(rows, dtype=torch.int64, device=device),
-                    cu_q[1:].to(device=device, dtype=torch.int64),
-                    right=True,
-                )
-            elif bs > 0 and rows % bs == 0:
-                req_rows = torch.div(
-                    torch.arange(rows, dtype=torch.int64, device=device),
-                    rows // bs,
-                    rounding_mode="floor",
-                )
-            else:
-                raise RuntimeError(
-                    "window indices need cu_seqlens_q or a uniform width to "
-                    f"resolve {rows} rows over {bs} requests"
-                )
+            raise RuntimeError(
+                "window indices need cu_seqlens_q or a uniform width to "
+                f"resolve {rows} rows over {bs} requests"
+            )
         tables = page_table.index_select(0, req_rows.clamp_max(bs - 1))
         safe = local.clamp_min(0)
         pages = tables.gather(1, torch.div(safe, page, rounding_mode="floor"))
@@ -2831,10 +2863,12 @@ class LowRatioCompressAscendBackendMixin:
         section gathers the layer's segment pool rows that QLI's physicalized
         top-k selected, deduplicated through a pool-wide mark buffer, and the
         combined index concatenates both sides (cmp entries offset past the
-        window section, -1 holes kept). One gathered buffer is shared by the
-        whole share-KV segment: only the window section is rewritten per
-        layer, the compressed section and the combined index are built once
-        per source. The gather is eager-only (data-dependent shapes).
+        window section, -1 holes kept). The combined buffer and index are
+        cached by source layer for the whole share-KV segment: only the window
+        prefix is rewritten per layer, while the compressed section and
+        combined index are built once per source. Only the active source per
+        compress ratio is retained. The gather is eager-only (data-dependent
+        shapes).
         """
         from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter import (
             dedup_slots,
@@ -2856,9 +2890,7 @@ class LowRatioCompressAscendBackendMixin:
         win_size = int(layout.size)
         win_cache = pool.get_swa_buffer(layer.layer_id).view(torch.uint8)
         page = int(win_cache.shape[1])
-        cmp_gather = None
-        cmp_remapped = None
-        cmp_size = 0
+        win_index = fm.dsv41_win_sparse_indices[:t]
         if compress_ratio > 0:
             topk = getattr(fm, f"c{compress_ratio}_topk_indices", None)
             if topk is None:
@@ -2869,11 +2901,20 @@ class LowRatioCompressAscendBackendMixin:
                 )
             item = pool.layer_mapping[layer.layer_id]
             key = (int(compress_ratio), int(item.compress_layer_id))
-            cached = self._dsv41_prefill_gather.get(key)
-            if cached is not None and cached["topk"] is topk:
-                cmp_gather = cached["kv"]
-                cmp_remapped = cached["index"]
-                cmp_size = int(cmp_gather.shape[0])
+            gather_cache = self._dsv41_prefill_gather
+            # Share-KV layers see each ratio's sources in monotonically
+            # increasing layer order. Drop superseded sources before building
+            # the next one so only the active source per ratio stays resident.
+            for old_key in tuple(gather_cache):
+                if old_key[0] == key[0] and old_key != key:
+                    del gather_cache[old_key]
+            cached = gather_cache.get(key)
+            if cached is not None and cached["topk"] is not topk:
+                del gather_cache[key]
+                cached = None
+            if cached is not None:
+                kv = cached["kv"]
+                kv_index = cached["index"]
             else:
                 cmp_cache = pool.get_compress_buffer(
                     layer.layer_id, False
@@ -2881,8 +2922,8 @@ class LowRatioCompressAscendBackendMixin:
                 cmp_rows = int(cmp_cache.shape[0]) * int(cmp_cache.shape[1])
                 unique, cmp_remapped = dedup_slots(topk[:t], cmp_rows)
                 cmp_size = int(unique.numel())
-                cmp_gather = torch.empty(
-                    (cmp_size, 1, attention_q.shape[-1]),
+                kv = torch.empty(
+                    (win_size + cmp_size, 1, attention_q.shape[-1]),
                     dtype=torch.bfloat16,
                     device=attention_q.device,
                 )
@@ -2894,20 +2935,34 @@ class LowRatioCompressAscendBackendMixin:
                         cmp_cache,
                         segments,
                         cmp_size,
-                        out=cmp_gather.view(cmp_size, -1),
+                        out=kv[win_size:].view(cmp_size, -1),
                     )
-                self._dsv41_prefill_gather[key] = {
+                if cmp_size:
+                    cmp_index = torch.where(
+                        cmp_remapped[:t] >= 0,
+                        cmp_remapped[:t] + win_size,
+                        cmp_remapped[:t],
+                    )
+                    kv_index = torch.cat(
+                        (win_index.reshape(t, -1), cmp_index), dim=-1
+                    ).contiguous()
+                else:
+                    kv_index = win_index.reshape(t, -1).contiguous()
+                gather_cache[key] = {
                     "topk": topk,
-                    "kv": cmp_gather,
-                    "index": cmp_remapped,
+                    "kv": kv,
+                    "index": kv_index,
                 }
-        kv = torch.empty(
-            (win_size + cmp_size, 1, attention_q.shape[-1]),
-            dtype=torch.bfloat16,
-            device=attention_q.device,
-        )
+        else:
+            kv = torch.empty(
+                (win_size, 1, attention_q.shape[-1]),
+                dtype=torch.bfloat16,
+                device=attention_q.device,
+            )
+            kv_index = win_index.reshape(t, -1).contiguous()
         # Window section: the whole staged [0, size) prefix, one segment per
-        # page (the last page is partial).
+        # page (the last page is partial). Rewrite it every layer; compressed
+        # rows in the cached tail are left untouched.
         win_pages = -(-win_size // page)
         win_arange = torch.arange(
             win_pages, dtype=torch.int64, device=kv.device
@@ -2927,20 +2982,6 @@ class LowRatioCompressAscendBackendMixin:
         npu_cache_ops.load_paged_kv_cache(
             win_cache, win_segments, win_size, out=kv[:win_size].view(win_size, -1)
         )
-        if cmp_size:
-            kv[win_size:].copy_(cmp_gather)
-        win_index = fm.dsv41_win_sparse_indices[:t]
-        if cmp_size:
-            cmp_index = torch.where(
-                cmp_remapped[:t] >= 0,
-                cmp_remapped[:t] + win_size,
-                cmp_remapped[:t],
-            )
-            kv_index = torch.cat(
-                (win_index.reshape(t, -1), cmp_index), dim=-1
-            ).contiguous()
-        else:
-            kv_index = win_index.reshape(t, -1).contiguous()
         out = dsv41_flashmla_sparse_prefill(
             attention_q,
             kv,
@@ -3671,8 +3712,8 @@ class DeepseekV4AscendAttnBackend(
                         "with the ops_transformer bundle for CANN 9.2.0. "
                         f"Failed to import an A3 operator: {exc}"
                     ) from exc
-        # FlashMLA prefill gather state: one gathered segment cache per source
-        # layer, reset every forward.
+        # FlashMLA prefill gather state: one combined KV buffer + index cache
+        # per active source layer, reset every forward.
         self._dsv41_prefill_gather = {}
         self._dsv4_sliding_window_size = (
             cfg.sliding_window_size if cfg.sliding_window_size is not None else 128
@@ -3811,6 +3852,9 @@ class DeepseekV4AscendAttnBackend(
         The caller has already rejected non-arch35 devices; this method owns
         the remaining topology and candidate-spec constraints.
         """
+        if self.use_dsv41_flashmla:
+            # The FlashMLA prefill gather has data-dependent shapes.
+            return False
         if (
             self.enable_encoder_swa_bounded_replay
             or self.enable_decoder_swa_bounded_replay

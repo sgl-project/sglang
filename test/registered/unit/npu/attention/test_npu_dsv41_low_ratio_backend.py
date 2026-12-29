@@ -1019,6 +1019,19 @@ class TestWindowIndices(CustomTestCase):
             )
             self.assertEqual(physical[:, 0].tolist(), expected)
 
+    def test_compact_verify_padded_to_bs_uses_cu_q_row_owners(self):
+        """Compact verify padded to bs maps each query row through cu_q, not
+        its own request slot."""
+        backend = _low_ratio_backend(window=4)
+        page_table = torch.tensor([[7, 0], [11, 0], [0, 0], [0, 0]], dtype=torch.int32)
+        fm = SimpleNamespace(
+            actual_seq_lengths_q_pa=torch.tensor([0, 3, 4, 4, 4], dtype=torch.int32)
+        )
+        physical = backend._dsv41_resolve_window_indices(
+            torch.full((4,), 5, dtype=torch.int32), page_table, fm=fm
+        )
+        self.assertEqual(physical[:, 0].tolist(), [901, 901, 901, 1413])
+
     def test_dummy_history_skips_empty_groups(self):
         window = self._request_window(torch.float8_e4m3fn)
         layout = window.build_extend_layout(
@@ -2071,6 +2084,110 @@ class TestLowRatioAttentionBody(CustomTestCase):
         self.assertEqual((kw["layout_q"], kw["layout_kv"]), ("TND", "PA_BBND"))
 
 
+class TestV41FlashmlaPrefillGatherCache(CustomTestCase):
+    """Share-KV FlashMLA prefill layers reuse one combined KV buffer and index
+    per active source; only the current source per ratio stays cached."""
+
+    def test_share_kv_consumer_reuses_buffer_and_evicts_by_ratio(self):
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_flashmla_adapter
+
+        backend = _low_ratio_backend(window=4)
+        swa_buffer = torch.zeros((1, 4, 1, 512), dtype=torch.uint8)
+        cmp_buffer = torch.zeros((2, 4, 1, 288), dtype=torch.uint8)
+        win_indices = torch.arange(16, dtype=torch.int32).view(2, 1, 8) % 8
+        fm = SimpleNamespace(
+            request_window_layout=SimpleNamespace(size=8),
+            dsv41_win_sparse_indices=win_indices,
+            dsv41_win_topk_length=torch.ones((2, 1), dtype=torch.int32),
+            dsv41_cmp_topk_length_c2=torch.ones((2, 1), dtype=torch.int32),
+            dsv41_cmp_topk_length_c1=torch.ones((2, 1), dtype=torch.int32),
+            c2_topk_indices=torch.tensor(
+                [[0, 1, -1, -1], [2, 2, -1, -1]], dtype=torch.int32
+            ),
+            c1_topk_indices=torch.tensor(
+                [[0, -1, -1, -1], [3, -1, -1, -1]], dtype=torch.int32
+            ),
+        )
+        backend.forward_metadata = fm
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=lambda lid: swa_buffer,
+            get_compress_buffer=lambda lid, compressed: cmp_buffer,
+            layer_mapping={
+                3: SimpleNamespace(compress_layer_id=0),
+                4: SimpleNamespace(compress_layer_id=0),
+                5: SimpleNamespace(compress_layer_id=0),
+                6: SimpleNamespace(compress_layer_id=1),
+            },
+        )
+        backend._dsv41_prefill_gather = {}
+        loads, sparse_calls, window_fill = [], [], [0]
+
+        def fake_load(cache, segments, count, out=None):
+            is_window = cache.data_ptr() == swa_buffer.data_ptr()
+            if is_window:
+                window_fill[0] += 1
+            loads.append((is_window, int(segments.shape[0]), int(count)))
+            if out is not None:
+                out.fill_(window_fill[0] if is_window else 7.0)
+
+        def fake_sparse(q, kv, kv_index, *, sinks, softmax_scale):
+            sparse_calls.append(
+                (kv.data_ptr(), kv_index.data_ptr(), kv.clone(), kv_index.clone())
+            )
+            return torch.zeros(q.shape[0], 64, 512)
+
+        q = torch.zeros((2, 64, 512), dtype=torch.bfloat16)
+
+        def layer(lid):
+            return SimpleNamespace(layer_id=lid, scaling=0.1)
+
+        batch = SimpleNamespace()
+        with (
+            patch.object(
+                dsv4_backend,
+                "npu_cache_ops",
+                SimpleNamespace(load_paged_kv_cache=fake_load),
+            ),
+            patch.object(
+                dsv41_flashmla_adapter,
+                "dsv41_flashmla_sparse_prefill",
+                fake_sparse,
+            ),
+        ):
+            backend._dsv41_flashmla_prefill(q, layer(3), batch, None, 2)
+            self.assertEqual(set(backend._dsv41_prefill_gather), {(2, 0)})
+            kv_ptr, index_ptr, kv, index = sparse_calls[0]
+            self.assertEqual(tuple(kv.shape), (11, 1, 512))
+            self.assertEqual(tuple(index.shape), (2, 12))
+            self.assertTrue(torch.equal(index[:, :8], win_indices[:2, 0]))
+            self.assertEqual(index[:, 8:].tolist(), [[8, 9, -1, -1], [10, 10, -1, -1]])
+            self.assertTrue(torch.all(kv[:8] == 1))
+            self.assertTrue(torch.all(kv[8:] == 7))
+            self.assertEqual(loads, [(False, 1, 3), (True, 2, 8)])
+
+            # A share-KV consumer reuses the buffer and index, rewriting only
+            # the window prefix.
+            backend._dsv41_flashmla_prefill(q, layer(4), batch, None, 2)
+            self.assertEqual(sparse_calls[1][:2], (kv_ptr, index_ptr))
+            self.assertTrue(torch.all(sparse_calls[1][2][:8] == 2))
+            self.assertTrue(torch.all(sparse_calls[1][2][8:] == 7))
+            self.assertEqual(loads[2:], [(True, 2, 8)])
+
+            backend._dsv41_flashmla_prefill(q, layer(5), batch, None, 1)
+            self.assertEqual(set(backend._dsv41_prefill_gather), {(2, 0), (1, 0)})
+            backend._dsv41_flashmla_prefill(q, layer(6), batch, None, 2)
+            self.assertEqual(set(backend._dsv41_prefill_gather), {(1, 0), (2, 1)})
+
+            # No compressed rows keeps a window-only buffer and index width.
+            fm.c2_topk_indices = torch.full((2, 4), -1, dtype=torch.int32)
+            backend._dsv41_flashmla_prefill(q, layer(6), batch, None, 2)
+            _, _, kv, index = sparse_calls[-1]
+            self.assertEqual(tuple(kv.shape), (8, 1, 512))
+            self.assertEqual(tuple(index.shape), (2, 8))
+            self.assertTrue(torch.equal(index, win_indices[:2].reshape(2, -1)))
+            self.assertEqual(loads[-1], (True, 2, 8))
+
+
 class TestCompressedRowIdentity(CustomTestCase):
     """One flat row addresses the compressed KV pool and the indexer-K pool alike.
 
@@ -2195,6 +2312,37 @@ class TestCompressedRowIdentity(CustomTestCase):
         # Request 1 owns rows 1..4; ghost rows 5..7 clamp to its table row.
         self.assertEqual(seen["tables"][1:5].tolist(), [[9, 11]] * 4)
         self.assertEqual(seen["tables"][5:].tolist(), [[9, 11]] * 3)
+
+    def test_compact_verify_padded_physicalization_uses_cu_q_row_owners(self):
+        """A compact verify padded to bs maps each query row through cu_q, not
+        its own request slot."""
+        backend = _low_ratio_backend()
+        backend._is_dspark_algorithm = True
+        backend.forward_metadata = SimpleNamespace(
+            dsv41_cmp_topk_length_c2=torch.ones((4, 1), dtype=torch.int32),
+            c2_page_table=torch.tensor(
+                [[7, 9], [11, 13], [0, 0], [0, 0]], dtype=torch.int32
+            ),
+            actual_seq_lengths_q_pa=torch.tensor([0, 3, 4, 4, 4], dtype=torch.int32),
+        )
+        batch = SimpleNamespace(
+            batch_size=4,
+            forward_mode=_Mode("target_verify"),
+            ragged_verify_layout=SimpleNamespace(bs=4, cap=1),
+        )
+        tables = {}
+
+        def capture(idx, block_size, context_lens, table):
+            tables["value"] = table.clone()
+
+        with patch.object(dsv4_backend.npu_attention_ops, "convert_kv_index", capture):
+            backend._dsv41_physicalize_cmp_indices(
+                torch.zeros((4, 1), dtype=torch.int32), 2, batch
+            )
+        self.assertEqual(
+            tables["value"].tolist(),
+            [[7, 9], [7, 9], [7, 9], [11, 13]],
+        )
 
 
 class TestIndexStepGuards(CustomTestCase):
@@ -3889,6 +4037,44 @@ class TestV41DispatchMetadata(unittest.TestCase):
         )
 
 
+class TestV41FlashmlaFailfast(CustomTestCase):
+    def test_each_missing_v41_kv_symbol_is_named(self):
+        modules = {
+            "npu_attention_ops": (
+                "sgl_kernel_npu.operators.attention",
+                ("convert_kv_index",),
+            ),
+            "npu_cache_ops": (
+                "sgl_kernel_npu.operators.mem_cache",
+                (
+                    "load_paged_kv_cache",
+                    "store_kv_cache",
+                    "fused_norm_rope_cast_store_kvcache",
+                ),
+            ),
+        }
+        for attr, (module_name, symbols) in modules.items():
+            for symbol in symbols:
+                with self.subTest(symbol=symbol):
+                    patched = {
+                        name: SimpleNamespace(
+                            **{
+                                s: object()
+                                for s in names
+                                if not (name == attr and s == symbol)
+                            }
+                        )
+                        for name, (_, names) in modules.items()
+                    }
+                    with (
+                        patch("importlib.util.find_spec", return_value=object()),
+                        patch.multiple(dsv4_backend, **patched),
+                    ):
+                        with self.assertRaises(ImportError) as ctx:
+                            dsv4_backend._dsv41_flashmla_failfast()
+                    self.assertIn(f"{module_name}.{symbol}", str(ctx.exception))
+
+
 class TestV41PrefillCapability(unittest.TestCase):
     """The contract gate is one switch for metadata, source and attention."""
 
@@ -3932,6 +4118,12 @@ class TestV41PrefillCapability(unittest.TestCase):
             self.assertTrue(
                 self._backend(ratios=(4, 128))._supports_dsv4_prefill_graph_capture()
             )
+
+    def test_flashmla_prefill_gather_keeps_v41_eager(self):
+        backend = self._backend()
+        backend.use_dsv41_flashmla = True
+        with self._patch():
+            self.assertFalse(backend._supports_dsv4_prefill_graph_capture())
 
     def test_metadata_protocol_is_selected_by_generation(self):
         self.assertIs(

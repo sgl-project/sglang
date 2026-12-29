@@ -12,6 +12,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
 )
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
 from sglang.srt.arg_groups import deepseek_v4_hook
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
@@ -42,6 +43,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     override_platform,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -420,6 +422,62 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
         # The arch of the launching host says nothing about a CUDA platform.
         self.assertTrue(
             self._validate(platform="cuda", a2a="megamoe", replay=None, gfx1250=True)
+        )
+
+
+class TestEncoderReplayMandatoryOnA5(CustomTestCase):
+    """A5 enables encoder SWA bounded replay by default and rejects disabling it;
+    other platforms keep the opt-in fallback."""
+
+    def _validate(self, *, encoder=None, platform="npu"):
+        kwargs = {}
+        if encoder is not None:
+            kwargs["enable_encoder_swa_bounded_replay"] = encoder
+        server_args = ServerArgs(model_path="dummy", **kwargs)
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41")
+        )
+        with (
+            override_platform(
+                is_cuda=platform == "cuda",
+                is_hip=platform == "rocm",
+                is_npu=platform == "npu",
+                is_musa=False,
+            ),
+            patch.object(
+                deepseek_v4_hook,
+                "_is_npu_arch35",
+                return_value=platform == "npu",
+            ),
+            patch.object(
+                deepseek_v4_hook, "model_config_of", return_value=model_config
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
+                return_value=False,
+            ),
+        ):
+            deepseek_v4_hook.validate_deepseek_v41_features(server_args)
+        return server_args
+
+    def test_a5_enables_encoder_replay_when_unset(self):
+        server_args = self._validate()
+        self.assertIsNone(server_args.enable_encoder_swa_bounded_replay)
+        self.assertTrue(
+            resolution_result(server_args, "enable_encoder_swa_bounded_replay")
+        )
+
+    def test_a5_rejects_explicit_disable(self):
+        with self.assertRaisesRegex(
+            ValueError,
+            "Ascend 950 requires --enable-encoder-swa-bounded-replay",
+        ):
+            self._validate(encoder=False)
+
+    def test_other_platforms_keep_the_opt_in_fallback(self):
+        server_args = self._validate(platform="cuda")
+        self.assertFalse(
+            resolution_result(server_args, "enable_encoder_swa_bounded_replay")
         )
 
 

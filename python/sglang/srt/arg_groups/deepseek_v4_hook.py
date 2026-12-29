@@ -371,6 +371,20 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
+    if _is_npu_arch35():
+        # A5 prefill always runs the request-window layout; the paged SWA path
+        # has no FlashMLA gather fallback. Keep the feature mandatory there.
+        if cfg.enable_encoder_swa_bounded_replay is False:
+            raise ValueError(
+                "DeepSeek-V4.1 on Ascend 950 requires --enable-encoder-swa-bounded-replay; "
+                "disabling it is not supported."
+            )
+        if cfg.enable_encoder_swa_bounded_replay is None:
+            declare_resolution(
+                server_args,
+                "validate_deepseek_v41_features",
+                enable_encoder_swa_bounded_replay=True,
+            )
     if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend
