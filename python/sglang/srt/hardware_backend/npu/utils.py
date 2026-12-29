@@ -548,9 +548,14 @@ def _nz_expert_window(dst: torch.Tensor) -> torch.Tensor:
 
 
 def _load_cpu_bf16_nz_experts(
-    dst: torch.Tensor, src: torch.Tensor, shard_dim: int
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    shard_dim: int,
+    *,
+    is_w13: bool = False,
 ) -> None:
     import torch_npu
+    from sgl_kernel_npu.operators.data_move import format_cast
 
     full = torch_npu._C._tensor_construct_from_storage(dst.untyped_storage())
     count = dst.size(0) if dst.ndim == 3 else 1
@@ -574,6 +579,16 @@ def _load_cpu_bf16_nz_experts(
     ):
         raise ValueError("Ascend NZ weight slice crosses an expert boundary")
 
+    # A full w2 expert is overwritten completely, padding included.
+    # w13 loads gate and up separately, so it must keep the other half.
+    replaces_expert = (
+        not is_w13
+        and row == 0
+        and col == 0
+        and rows == full.size(1)
+        and cols == full.size(2)
+    )
+
     # Gate and up projections can be loaded by different threads into the same
     # expert. Enqueue each read-modify-write together on the same device stream.
     current = torch.npu.current_stream(dst.device)
@@ -584,14 +599,20 @@ def _load_cpu_bf16_nz_experts(
         try:
             for i in range(count):
                 block = _nz_expert_blocks(full, first + i, first + i + 1)
-                nd = torch_npu.npu_format_cast(block, NPUACLFormat.ACL_FORMAT_ND)
-                target = nd[:, row : row + rows, col : col + cols]
+                if replaces_expert:
+                    nd = torch.empty(
+                        block.shape, dtype=block.dtype, device=block.device
+                    )
+                    target = nd
+                else:
+                    nd = format_cast(block, NPUACLFormat.ACL_FORMAT_ND.value)
+                    target = nd[:, row : row + rows, col : col + cols]
                 if dst.ndim == 2:
                     _load_moe_slice(target[0], src, shard_dim)
                 else:
                     _load_moe_slice(target, src[i : i + 1], shard_dim)
                 block.copy_(
-                    torch_npu.npu_format_cast(nd, NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
+                    format_cast(nd, NPUACLFormat.ACL_FORMAT_FRACTAL_NZ.value)
                 )
         finally:
             if current != stream:
@@ -617,7 +638,7 @@ def load_moe_weight(
     ):
         # Direct host copies into an NZ view can overwrite other expert blocks.
         # Keep the live parameter in NZ and use ND scratch for one expert at a time.
-        _load_cpu_bf16_nz_experts(dst, src, shard_dim)
+        _load_cpu_bf16_nz_experts(dst, src, shard_dim, is_w13=is_w13)
         return
 
     _load_moe_slice(dst, src, shard_dim, is_w13=is_w13)
