@@ -64,6 +64,8 @@ class W4a16Experts(msgspec.Struct, frozen=True):
     sigmoid: torch.Tensor
     kernels: _Kernels
     inter: int
+    # AITER's preshuffled layout, not triton_kernels': ``grouped`` reads this one alone.
+    preshuffled: bool
     # The tensors that own the bytes behind the addresses.
     owners: tuple
 
@@ -83,7 +85,9 @@ def _sigmoid_table(device) -> torch.Tensor:
     return _sigmoid[device]
 
 
-def _build(*, alpha: float, limit: float, inter: int, device) -> _Kernels:
+def _build(
+    *, alpha: float, limit: float, inter: int, preshuffled: bool, device
+) -> _Kernels:
     import flydsl.compiler as flyc
 
     from . import combine, down, gate_up, prep
@@ -97,11 +101,15 @@ def _build(*, alpha: float, limit: float, inter: int, device) -> _Kernels:
     kernels = _Kernels(
         prep=flyc.compile(prep.build_prep(inter), z, z, z, z, z, 0, stream),
         gate_up=flyc.compile(
-            gate_up.build_gate_up(alpha=alpha, limit=limit, inter=inter),
+            gate_up.build_gate_up(
+                alpha=alpha, limit=limit, inter=inter, preshuffled=preshuffled
+            ),
             *([z] * 6),
             stream,
         ),
-        down=flyc.compile(down.build_down(inter), *([z] * 7), stream),
+        down=flyc.compile(
+            down.build_down(inter, preshuffled=preshuffled), *([z] * 7), stream
+        ),
         sum=flyc.compile(combine.build_sum(), z, z, z, z, 0, stream),
     )
     torch.cuda.synchronize(device)
@@ -110,12 +118,18 @@ def _build(*, alpha: float, limit: float, inter: int, device) -> _Kernels:
 
 # The kernels of this SwiGLU and width on this device, built once a process;
 # None when they cannot be had here, which is reported once and not retried.
-def _compile(*, alpha: float, limit: float, inter: int, device) -> Optional[_Kernels]:
-    key = (alpha, limit, inter, device)
+def _compile(
+    *, alpha: float, limit: float, inter: int, preshuffled: bool, device
+) -> Optional[_Kernels]:
+    key = (alpha, limit, inter, preshuffled, device)
     if key not in _compiled:
         try:
             _compiled[key] = _build(
-                alpha=alpha, limit=limit, inter=inter, device=device
+                alpha=alpha,
+                limit=limit,
+                inter=inter,
+                preshuffled=preshuffled,
+                device=device,
             )
         except ImportError as e:  # an environment without FlyDSL, or an older AITER
             logger.info(
@@ -207,6 +221,7 @@ def prepare(
     top_k: Optional[int],
     alpha: float,
     limit: float,
+    preshuffle: bool = False,
 ) -> Optional[W4a16Experts]:
     """Check one layer against the coverage and compile the kernels (once a process).
 
@@ -214,7 +229,11 @@ def prepare(
     triton_kernels weights and scales (``.storage.data``): ``[E, K / 2, N]`` and
     ``[E, K / 32, N]`` views of row-major memory. ``w13_rows`` names the order of an
     expert's rows in ``w13``; only ``GATE_ROWS_FIRST`` is covered. Returns None, and
-    logs why, when the layer is not covered or the kernels cannot be built here."""
+    logs why, when the layer is not covered or the kernels cannot be built here.
+
+    With ``preshuffle`` the layer owns a copy of the weights in AITER's preshuffled
+    layout, which ``grouped.grouped_experts_gfx942`` reads too, and the caller can drop
+    the tensors it passed: every batch of the layer then runs from that one copy."""
     reason = _rejection(
         w13=w13,
         s13=s13,
@@ -236,10 +255,16 @@ def prepare(
         alpha=float(alpha),
         limit=float(limit),
         inter=intermediate_size,
+        preshuffled=preshuffle,
         device=w13.device,
     )
     if kernels is None:  # reported where it failed
         return None
+    if preshuffle:
+        from .grouped import preshuffle as to_aiter_layout
+
+        w13, s13 = to_aiter_layout(w13, s13)
+        w2, s2 = to_aiter_layout(w2, s2)
     owners = (w13, s13, w2, s2)
     return W4a16Experts(
         w13=w13.untyped_storage().data_ptr(),
@@ -249,6 +274,7 @@ def prepare(
         sigmoid=_sigmoid_table(w13.device),
         kernels=kernels,
         inter=intermediate_size,
+        preshuffled=preshuffle,
         owners=owners,
     )
 

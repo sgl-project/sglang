@@ -253,6 +253,16 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             seed=2, hidden=cls.COVERED_HIDDEN, intermediate=cls.COVERED_INTERMEDIATE
         )
 
+    # The weights stay in triton_kernels' layout where AITER has no grouped GEMMs.
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942.grouped.covers",
+            return_value=False,
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
     # (scheme, layer) over the covered shape, SwiGLU-OAI unless config says otherwise.
     def _covered(self, **config):
         base = dict(
@@ -408,6 +418,74 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                 out = _run(scheme, layer, **case)
                 self.assertEqual(kernel.call_count, 0)
                 self.assertEqual(out.dtype, case["hidden_states"].dtype)
+
+
+class TestQuarkMxfp4MoeW4A16Preshuffled(TestQuarkMxfp4MoeW4A16SmallBatchKernel):
+    # MiniMax-M3.1 at TP2: AITER's weight layout, no triton_kernels copy.
+    COVERED_INTERMEDIATE = 1536
+    LIMIT = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GFX942_PRESHUFFLED_MAX_ROWS
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.grouped = importlib.import_module(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942.grouped"
+        )
+        if not cls.grouped.covers(cls.COVERED_INTERMEDIATE, 1.702):
+            raise unittest.SkipTest("this AITER has no BF16 x MXFP4 grouped GEMMs")
+
+    def setUp(self):
+        CustomTestCase.setUp(self)
+
+    # The same layer on triton_kernels.
+    def _on_triton(self):
+        with mock.patch.object(self.grouped, "covers", return_value=False):
+            scheme, layer = self._covered()
+        scheme._w4a16_experts = None
+        return scheme, layer
+
+    def test_every_batch_runs_from_the_one_preshuffled_copy(self):
+        scheme, layer = self._covered()
+        self.assertTrue(scheme._w4a16_experts.preshuffled)
+        self.assertFalse(hasattr(scheme, "w13_triton_weight"))
+        self.assertFalse(hasattr(layer, "w13_weight"))
+        stock = self._on_triton()
+        for num_tokens in (1, self.LIMIT, self.LIMIT + 1, 300):
+            batch = self._batch(num_tokens)
+            with self.subTest(num_tokens=num_tokens), self._kernel_calls() as kernel:
+                got = _run(scheme, layer, **batch)
+                self.assertEqual(kernel.call_count, int(num_tokens <= self.LIMIT))
+                want = _run(*stock, **batch)
+                error = (got.double() - want.double()).norm() / want.double().norm()
+                self.assertLess(float(error), 1e-2)
+
+    def test_other_ranks_experts_and_padded_rows_add_nothing(self):
+        scheme, layer = self._covered()
+        stock = self._on_triton()
+        for num_tokens in (8, self.LIMIT + 1):
+            batch = self._batch(num_tokens)
+            batch["topk_ids"].view(-1)[::3] = -1
+            batch["topk_ids"][num_tokens // 2 :] = -1
+            batch["topk_weights"][num_tokens // 2 :] = 0.0
+            with self.subTest(num_tokens=num_tokens):
+                got = _run(scheme, layer, **batch).double()
+                want = _run(*stock, **batch).double()
+                self.assertTrue(bool((got[num_tokens // 2 :] == 0).all()))
+                self.assertLess(float((got - want).norm() / want.norm()), 1e-2)
+
+    def test_other_dtypes_come_back_in_their_own(self):
+        scheme, layer = self._covered()
+        batch = self._batch(8)
+        batch["hidden_states"] = batch["hidden_states"].to(torch.float16)
+        self.assertEqual(_run(scheme, layer, **batch).dtype, torch.float16)
+
+    # The base class's cases about the choice between the kernel and triton_kernels.
+    test_only_batches_up_to_the_row_limit_take_the_kernel = None
+    test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them = None
+    test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does = None
+    test_a_batch_the_kernel_does_not_take_stays_on_triton_kernels = None
+    test_a_scheme_has_the_kernel_handle_before_its_weights_are_processed = None
+    test_other_shapes_stay_on_triton_kernels = None
 
 
 if __name__ == "__main__":

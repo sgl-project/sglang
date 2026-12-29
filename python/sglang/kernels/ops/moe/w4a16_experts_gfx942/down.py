@@ -30,7 +30,6 @@ from . import HIDDEN, TOP_K
 from ._isa import (
     _STREAM,
     BLOCKS,
-    CM_NT,
     TAB0,
     TAB_PAIR,
     TAB_SLOT,
@@ -42,7 +41,13 @@ from ._isa import (
     slot_tasks,
     uniform,
 )
-from .mxfp4_bf16 import step_mfma, tables, weight_load
+from .mxfp4_bf16 import (
+    code_tables,
+    preshuffled_weight_load,
+    scale_codes,
+    step_mfma,
+    weight_load,
+)
 
 # 16-row groups of weights in flight beyond the one being multiplied.
 GROUPS_AHEAD = 1
@@ -52,19 +57,19 @@ STEPS_AHEAD = 3
 MAX_INTER_IN_REGISTERS = 768
 
 
-# The row's scale codes: the code of a step in dword step, byte q.
-def _scale_codes(a, row):
+# The row's scale codes of lane group q, a step each.
+def _scale_codes(a, row, q):
     steps = a["steps"]
     codes = []
     for at in range(0, steps, 4):
         n = min(4, steps - at)
-        v = ld_vec(a["s2"], row * steps + at, n, CM_NT)
-        codes += [v[i] for i in range(n)]
+        codes += scale_codes(a["s2"], row, steps, q, at, n, a["preshuffled"])
     return codes
 
 
 def _step_weights(a, row, q, st):
-    return weight_load(a["w2"], row, a["inter"] // 2, q, st)
+    load = preshuffled_weight_load if a["preshuffled"] else weight_load
+    return load(a["w2"], row, a["inter"] // 2, q, st)
 
 
 def _step_acts(a, at, st):
@@ -74,17 +79,12 @@ def _step_acts(a, at, st):
 # The lane's weights of its row for every step, and the row's scale codes.
 def _group_loads(a, row, q):
     return [_step_weights(a, row, q, st) for st in range(a["steps"])], _scale_codes(
-        a, row
+        a, row, q
     )
 
 
 def _zero_accs():
     return [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
-
-
-# The tables of a step's scale code for lane group q.
-def _step_tables(codes, st, q):
-    return tables((fx.Int32(codes[st]) >> (q * 8)) & 0xFF)
 
 
 # A group's f32 results times the columns' gammas, to out.
@@ -112,7 +112,7 @@ def _groups_outside(a, row, at, gamma, cnt, pair, group0, col, q):
         ws, codes = pend[g]
         accs = _zero_accs()
         for st in range_constexpr(steps):
-            accs = step_mfma(accs, ws[st], _step_tables(codes, st, q), xs[st])
+            accs = step_mfma(accs, ws[st], code_tables(codes[st]), xs[st])
         _store_group(a, accs, gamma, cnt, pair, group0 + g, col, q)
 
 
@@ -121,7 +121,7 @@ def _groups_outside(a, row, at, gamma, cnt, pair, group0, col, q):
 def _steps_outside(a, row, at, gamma, cnt, pair, group0, col, q):
     groups, steps = a["groups"], a["steps"]
     rows = [row + 16 * g for g in range(groups)]
-    codes = [_scale_codes(a, r) for r in rows]
+    codes = [_scale_codes(a, r, q) for r in rows]
 
     def loads(st):
         return [_step_weights(a, r, q, st) for r in rows], _step_acts(a, at, st)
@@ -135,7 +135,7 @@ def _steps_outside(a, row, at, gamma, cnt, pair, group0, col, q):
         rocdl.sched_barrier(0)
         ws, xs = pend[st]
         for g in range_constexpr(groups):
-            tab = _step_tables(codes[g], st, q)
+            tab = code_tables(codes[g][st])
             accs[g] = step_mfma(accs[g], ws[g], tab, xs)
     for g in range_constexpr(groups):
         _store_group(a, accs[g], gamma, cnt, pair, group0 + g, col, q)
@@ -176,8 +176,10 @@ def _run(a, bid, tid):
 
 # launch(w2, s2, actp, tab, ids, gam, out, stream) takes addresses;
 # ids int32 and gam f32 are [4 S], out is f32 [4 S, 6144].
-def build_down(inter: int):
-    @flyc.kernel(name="w4a16_experts_gfx942_down", known_block_size=[THREADS, 1, 1])
+def build_down(inter: int, preshuffled: bool = False):
+    name = "w4a16_experts_gfx942_down" + ("_preshuffled" if preshuffled else "")
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(
         w2: Int64,
         s2: Int64,
@@ -197,6 +199,7 @@ def build_down(inter: int):
             "out": out,
         }
         a["inter"], a["tasks"] = inter, slot_tasks(inter)
+        a["preshuffled"] = preshuffled
         a["steps"] = inter // 128  # 128-K steps, and a row's scale bytes / 4
         a["groups"] = HIDDEN // (16 * a["tasks"])  # 16-row groups a task
         _run(a, fx.block_idx.x, fx.thread_idx.x)

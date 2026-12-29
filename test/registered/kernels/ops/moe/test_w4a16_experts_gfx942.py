@@ -14,16 +14,22 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.moe.w4a16_experts_gfx942 import (
     GATE_ROWS_FIRST,
+    grouped,
     prepare,
     w4a16_experts_gfx942,
 )
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=90, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=240, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 # The shapes the kernel covers; the expert count is free up to 128.
 EXPERTS, MAX_EXPERTS, HIDDEN, TOP_K = 8, 128, 6144, 4
 INTERS = (384, 768, 1536)  # MiniMax-M3.1 at TP8, TP4 and TP2
+GROUPED_INTERS = (768, 1536)  # those whose larger batches run in AITER's GEMMs
+# (intermediate columns, whether the weights are in AITER's preshuffled layout)
+SHAPES = [(inter, False) for inter in INTERS] + [
+    (inter, True) for inter in GROUPED_INTERS
+]
 ALPHA, LIMIT = 1.702, 7.0
 _MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 # The order the kernels keep the 8 K of a weight dword in between their launches.
@@ -67,7 +73,12 @@ def _prepare(packed, **changes):
 # Random experts with every E2M1 code pair and E8M0 codes drawn from scale_codes;
 # identity makes expert 0's gate/up product x[:2 * inter], its weight the identity there.
 def _experts(
-    seed: int, inter: int, scale_codes, identity=False, count=EXPERTS
+    seed: int,
+    inter: int,
+    scale_codes,
+    identity=False,
+    count=EXPERTS,
+    preshuffle=False,
 ) -> SimpleNamespace:
     g = torch.Generator(device="cuda").manual_seed(seed)
     choices = torch.tensor(scale_codes, dtype=torch.uint8, device="cuda")
@@ -89,7 +100,7 @@ def _experts(
         # E2M1 code 2 is 1.0 and E8M0 code 127 is 2^0; the low nibble is the even K.
         w13[0, n, n // 2] = (2 << (4 * (n % 2))).to(torch.uint8)
         s13[0] = 127
-    layer = _prepare((w13, s13, w2, s2))
+    layer = _prepare((w13, s13, w2, s2), preshuffle=preshuffle)
     assert layer is not None
     return SimpleNamespace(
         layer=layer, packed=(w13, s13, w2, s2), count=count, inter=inter
@@ -102,29 +113,36 @@ def _values(experts, e: int):
     return _decode(codes=w13, scales=s13)[0], _decode(codes=w2, scales=s2)[0]
 
 
-@pytest.fixture(scope="module", params=INTERS)
+@pytest.fixture(scope="module", params=SHAPES, ids=str)
 def experts(request):
     # Scales that keep a random activation's products near one.
-    return _experts(seed=0, inter=request.param, scale_codes=range(116, 122))
+    inter, preshuffle = request.param
+    return _experts(
+        seed=0, inter=inter, scale_codes=range(116, 122), preshuffle=preshuffle
+    )
 
 
-@pytest.fixture(scope="module", params=INTERS)
+@pytest.fixture(scope="module", params=SHAPES, ids=str)
 def edge_experts(request):
     # Both ends of the range the decode covers (2 .. 252), and both parities.
+    inter, preshuffle = request.param
     return _experts(
         seed=1,
-        inter=request.param,
+        inter=inter,
+        preshuffle=preshuffle,
         scale_codes=(2, 3, 120, 121, 251, 252),
         identity=True,
     )
 
 
-@pytest.fixture(scope="module", params=INTERS)
+@pytest.fixture(scope="module", params=SHAPES, ids=str)
 def all_experts(request):
     # As many experts as the model has: the slot table gives a lane two of them.
+    inter, preshuffle = request.param
     return _experts(
         seed=2,
-        inter=request.param,
+        inter=inter,
+        preshuffle=preshuffle,
         scale_codes=range(116, 122),
         count=MAX_EXPERTS,
     )
@@ -318,7 +336,10 @@ def _assert_block_matches(*, experts, x, ids, weights):
         # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
         assert float((g64 - w64).norm() / w64.norm()) < 1e-3
         same = (got[routed].view(torch.int16) == want[routed].view(torch.int16)).sum()
-        assert int(same) >= 0.96 * got[routed].numel()
+        # A flipped rounding before the down product moves its token's whole output, and
+        # one or two rows do not average that out: 92.4% at the least here.
+        least = 0.96 if x.shape[0] > 2 else 0.9
+        assert int(same) >= least * got[routed].numel()
 
 
 def _rows_of(pattern: str):
@@ -463,6 +484,103 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
         torch.cuda.synchronize()
         eager = w4a16_experts_gfx942(layer=experts.layer, **new)
         assert torch.equal(out.view(torch.int16), eager.view(torch.int16)), step
+
+
+# The layers whose larger batches run in AITER's grouped GEMMs.
+@pytest.fixture(scope="module", params=GROUPED_INTERS)
+def grouped_experts(request):
+    if not grouped.covers(request.param, ALPHA):
+        pytest.skip("this AITER has no BF16 x MXFP4 grouped GEMMs")
+    return _experts(
+        seed=3, inter=request.param, scale_codes=range(116, 122), preshuffle=True
+    )
+
+
+def _grouped(experts, x, ids, weights):
+    return grouped.grouped_experts_gfx942(
+        experts.layer, x, ids, weights, num_experts=experts.count, limit=LIMIT
+    )
+
+
+# The experts in float64 with no rounding on the way: [rows, 6144].
+def _exact(*, experts, x, ids, weights):
+    out = torch.zeros((x.shape[0], HIDDEN), dtype=torch.float64, device="cuda")
+    for e in ids[ids >= 0].unique().tolist():
+        gate_up_weight, down_weight = _values(experts, e)
+        token, j = (ids == e).nonzero(as_tuple=True)
+        gate, up = (x[token].double() @ gate_up_weight.T).chunk(2, dim=1)
+        gate, up = gate.clamp(max=LIMIT), up.clamp(min=-LIMIT, max=LIMIT)
+        act = gate * torch.sigmoid(ALPHA * gate) * (up + 1)
+        rows = (act @ down_weight.T) * weights[token, j].double()[:, None]
+        out.index_add_(0, token, rows)
+    return out
+
+
+# A row count on either side of every tile change.
+@pytest.mark.parametrize("rows", [33, 96, 97, 128, 129, 256, 257, 600, 5000])
+@pytest.mark.parametrize("pattern", ["rand", "same", "padded", "zeros", "other-rank"])
+def test_grouped_batches_match_an_exact_reference(grouped_experts, rows, pattern):
+    ids, weights = _route(rows, "same" if pattern == "same" else "rand", seed=rows)
+    if pattern == "padded":  # as the router marks the rows of a padded batch
+        ids[rows // 2 :] = -1
+        weights[rows // 2 :] = 0.0
+    elif pattern == "zeros":
+        ids[rows // 2 :] = 0
+        weights[rows // 2 :] = 0.0
+    elif pattern == "other-rank":
+        ids.view(-1)[::3] = -1
+    g = torch.Generator().manual_seed(600 + rows)
+    x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
+    batch = dict(x=x, ids=ids, weights=weights)
+    # What the sort drops is never written: leave NaN where the allocator takes it from.
+    stale = torch.full(
+        (TOP_K * rows, HIDDEN), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    del stale
+    got = _grouped(grouped_experts, **batch)
+    want = _exact(experts=grouped_experts, **batch)
+    assert got.dtype == torch.bfloat16 and got.shape == want.shape
+    # BF16 keeps 8 bits: rounding every element to it alone moves the norm by 1.7e-3.
+    # A row routed to other experts moves it by 0.4.
+    error = float((got.double() - want).norm() / want.norm())
+    assert error < 6e-3
+    unrouted = ((ids < 0) | (weights == 0)).all(dim=1)
+    assert bool((got[unrouted] == 0).all())
+
+
+@pytest.mark.parametrize("rows", [65, 300])
+def test_grouped_cuda_graph_replays_are_bit_identical_to_eager(grouped_experts, rows):
+    g = torch.Generator().manual_seed(700 + rows)
+
+    def batch(seed, pattern="rand"):
+        ids, weights = _route(rows, pattern, seed=seed)
+        x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
+        return dict(x=x, ids=ids, weights=weights)
+
+    static = batch(0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _grouped(grouped_experts, **static)
+    for seed, pattern in enumerate(("rand", "same", "split", "rand"), start=1):
+        new = batch(seed, pattern)
+        for name, value in new.items():
+            static[name].copy_(value)
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = _grouped(grouped_experts, **new)
+        assert torch.equal(out.view(torch.int16), eager.view(torch.int16)), seed
+
+
+def test_grouped_batches_past_the_pass_limit_are_cut(grouped_experts, monkeypatch):
+    rows = 200
+    ids, weights = _route(rows, "rand", seed=9)
+    g = torch.Generator().manual_seed(9)
+    x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
+    monkeypatch.setattr(grouped, "MAX_PASS_ROWS", 80)
+    got = _grouped(grouped_experts, x, ids, weights)
+    want = _exact(experts=grouped_experts, x=x, ids=ids, weights=weights)
+    assert got.shape == want.shape
+    assert float((got.double() - want).norm() / want.norm()) < 6e-3
 
 
 @pytest.mark.parametrize(
