@@ -1185,14 +1185,15 @@ impl ChatResponder {
 
     fn stream_frame(&mut self, content: &GenerateResponse) -> Vec<String> {
         let index = u64::from(content.index.unwrap_or(0));
-        let meta = content.meta_info.clone().unwrap_or_default();
-        self.stream.record(index, &meta);
+        let default_meta = GenerateMetaInfo::default();
+        let meta = content.meta_info.as_ref().unwrap_or(&default_meta);
+        self.stream.record(index, meta);
         let (finish_type, matched_stop) = finish_fields(meta.finish_reason.as_ref());
 
         let mut logprobs = None;
         if self.logprobs {
             let prev = self.stream.logprob_counts.get(&index).copied().unwrap_or(0);
-            let total = logprobs_length(&meta, prev, self.settings.incremental_streaming_output);
+            let total = logprobs_length(meta, prev, self.settings.incremental_streaming_output);
             if prev < total {
                 let incremental = self.settings.incremental_streaming_output;
                 let output = meta
@@ -1236,7 +1237,7 @@ impl ChatResponder {
         if let OutputParsing::DeepSeek(deepseek) = &mut self.parsing {
             let incremental = self.settings.incremental_streaming_output;
             let (delta, called) =
-                deepseek.stream(index, content, &meta, finish_type.as_deref(), incremental);
+                deepseek.stream(index, content, meta, finish_type.as_deref(), incremental);
             if called {
                 self.has_tool_calls.insert(index);
             }
