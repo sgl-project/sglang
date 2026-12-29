@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run on the serving host during a separate, warmed P or D diagnostic workload.
+# Default profiler only. Use HTTP if the CLI's /server_info GET needs authentication.
+set +x
 set -euo pipefail
 umask 077
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -118,6 +119,78 @@ class WorkflowTest(unittest.TestCase):
                 "--gpu",
             ],
         )
+
+    def test_profiler_does_not_trace_admin_key(self):
+        """An inherited shell trace must not log the admin key during validation."""
+        env = dict(PATH=os.environ["PATH"], SGLANG_ADMIN_API_KEY="private-test-value")
+        result = subprocess.run(
+            ["bash", "-x", ASSETS / "profile/profile.sh"],
+            env=env,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(env["SGLANG_ADMIN_API_KEY"], result.stdout + result.stderr)
+
+    def test_profile_requests_respect_server_mode(self):
+        """Only V2 selects a stage and only a manual default capture sends stop."""
+        guide = SCRIPTS.parent / "references/performance-tuning.md"
+        http = guide.read_text(encoding="utf-8").split("### Direct HTTP control\n")[1]
+        blocks = re.findall(r"```bash\n(.*?)```", http.split("\n### ")[0], re.S)
+        curl = self.root / "curl"
+        curl.write_text(
+            "#!/bin/bash\n"
+            "IFS= read -r header\n"
+            '[[ $header == "Authorization: Bearer $SGLANG_ADMIN_API_KEY" ]] || exit 1\n'
+            'printf "%s\\\\0" "$@"\n'
+        )
+        curl.chmod(0o755)
+        env = dict(
+            PATH=f"{self.root}:{os.environ['PATH']}",
+            REMOTE_TRIAL='/trial with "quotes"',
+            PORT="30123",
+            SGLANG_ADMIN_API_KEY="test-only",
+        )
+        for impl, mode, phase in [
+            ("default", "auto", "P"),
+            ("default", "manual", "D"),
+            ("v2", "auto", "P"),
+            ("v2", "auto", "D"),
+            ("v2", "manual", "D"),
+        ]:
+            with self.subTest(impl=impl, mode=mode, phase=phase):
+                result = subprocess.run(
+                    ["bash"],
+                    input="\n".join(blocks),
+                    cwd=self.root,
+                    env=dict(env, IMPL=impl, MODE=mode, PHASE=phase),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotIn(
+                    env["SGLANG_ADMIN_API_KEY"], result.stdout + result.stderr
+                )
+                if impl == "v2" and mode == "manual":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.split("\0")
+                urls = [arg for arg in args if arg.startswith("http://")]
+                base = "http://127.0.0.1:30123"
+                expected = [base + "/start_profile"]
+                if mode == "manual":
+                    expected.append(base + "/stop_profile")
+                self.assertEqual(urls, expected)
+                body = json.loads(args[args.index("--data") + 1])
+                destination = f"{env['REMOTE_TRIAL']}/profiles/{phase}"
+                self.assertEqual(body["output_dir"], destination)
+                self.assertEqual(body.get("num_steps"), 5 if mode == "auto" else None)
+                self.assertEqual(body.get("profile_by_stage", False), impl == "v2")
+                stage = "prefill" if phase == "P" else "decode"
+                expected_stages = [stage] if impl == "v2" else None
+                self.assertEqual(body.get("profile_stages"), expected_stages)
 
     def test_aisbench_example_keeps_phases_separate(self):
         p = self.argv(PREFILL)

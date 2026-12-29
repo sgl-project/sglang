@@ -6,16 +6,16 @@ Before S3.5–S5, including resume, check the verified control with PM. Require 
 
 The [service owner](adaptation.md#device-ownership) uses **one** native entry point per window under `direct`. Check the [deployed version](#official-sources), effective server profiler mode, port, locks and space on every target. Provide `SGLANG_ADMIN_API_KEY` securely to the server before launch and to the authorized client. Never print it or include it in argv, logs or evidence.
 
-For each attempt choose a fresh `$REMOTE_TRIAL/profiles/P` or `$REMOTE_TRIAL/profiles/D` visible to the server. Run the matching [AISBench case](measurement.md#aisbench) separately in a traffic shell. Neither profiler generates requests. Preserve the frozen workload and concurrency. Exclude the entire diagnostic run from [formal timing](gates.md#tuning-checks-s3s5).
+Use a fresh `$REMOTE_TRIAL/profiles/P` or `$REMOTE_TRIAL/profiles/D` visible to the server. Run the matching [AISBench case](measurement.md#aisbench) in a separate traffic shell. Neither profiler generates requests. Match the workload and concurrency of that phase’s current control. Exclude all diagnostic traffic from [formal timing](gates.md#tuning-checks-s3s5).
 
-- **P:** Finish compilation and service warmup first. Capture representative prefill chunks. For a short burst, start immediately before the target traffic if needed. Replaying frozen prompts can raise cache hits. Compare new and cached tokens with S3.
-- **D:** Keep native prefix warmup. Trigger during sustained decode in the next pass, before the tail. Check reuse and active rows against S3 using counters or repeated `Decode batch` logs. A fixed delay or stage filter alone can catch warmup.
+- **P** — Finish compilation and warmup first. Trigger just before a short burst or during representative chunks. Check new vs cached tokens against the unprofiled run. Replaying frozen prompts can raise reuse.
+- **D** — Keep native prefix warmup. Trigger during sustained decode in the next pass, before drain. Confirm active rows and reuse with counters or repeated `Decode batch` logs. A fixed delay or stage filter alone can catch warmup.
 
-Choose [fixed steps](#fixed-forward-steps-in-the-serving-environment) or [HTTP](#direct-http-control), then [verify the window and cleanup](#verify-and-analyze). For automatic capture, allow enough subsequent batches on every recipient to trigger closure. If traffic may end too soon, use supported manual control or a verified alternative.
+Check the deployed server's effective `SGLANG_PROFILE_V2` before selecting a request. Allow subsequent eligible batches on **every** recipient. If the window could run out of traffic, prefer supported manual capture or a verified alternative.
 
 ### Fixed forward steps in the serving environment
 
-Use [profile.sh](../assets/profile/profile.sh) for the default profiler when the client shares the server's SGLang environment and output path. Check `python3 -m sglang.profiler --help` and the script's loopback URL. For V2 at this revision use [HTTP](#direct-http-control) to specify one stage.
+Use [profile.sh](../assets/profile/profile.sh) for the default profiler with a shared SGLang environment and output path. Check the deployed `python3 -m sglang.profiler --help` and loopback URL. This CLI first fetches `/server_info` without a header. If a regular API key protects it, even with an admin key set, use [HTTP](#direct-http-control) for profiling and authenticate the information request separately. Keep authentication enabled. Use HTTP for V2 to select one stage.
 
 Keep the script under `$LOCAL_TRIAL/scripts/<full-model-name>/profile/` and [stage the verified copy](state-templates.md#artifact-transfer). From the staged model directory in the container, set `PHASE=P` or `PHASE=D` and run at the trigger.
 
@@ -29,30 +29,37 @@ The script runs `exec python3 -m sglang.profiler` with `--num-steps 5`. The CLI 
 
 ### Direct HTTP control
 
-Use loopback or an authorized loopback tunnel. Prepare the following in a dedicated control shell before traffic. Set `PORT` to the verified local port, `REMOTE_TRIAL` to the absolute trial path **on the server**, `PHASE=P` or `PHASE=D`, `IMPL=default` or `IMPL=v2` from the server's effective `SGLANG_PROFILE_V2` setting, and `MODE=auto` or `MODE=manual`. These client variables only select the request. The explicit `output_dir` overrides the server default `SGLANG_TORCH_PROFILER_DIR`. Ascend maps `GPU` to NPU. Adjust the example step count to available work.
+In a dedicated Bash shell, set the verified loopback or tunnel `PORT`, absolute server-side `REMOTE_TRIAL`, `PHASE=P` or `D` and one row below. The client cannot switch the server implementation. Ascend maps `GPU` to NPU.
+
+| Server | Example selection | Start and stop |
+| --- | --- | --- |
+| Default | `IMPL=default MODE=auto STEPS=5` | Start immediately. Count all forward batches. `PHASE` only labels the directory. |
+| Default | `IMPL=default MODE=manual` | Start immediately. Stop explicitly after the event. |
+| V2 | `IMPL=v2 MODE=auto STEPS=5` | Arm only the selected stage. No manual start or stop. |
+
+Prepare the body before traffic. `output_dir` overrides the server default. On the default implementation `profile_by_stage` can arm both stages even if `profile_stages` names only one. Leave both fields out.
 
 ```bash
 set +x
 set -eo pipefail
 umask 077
 : "${SGLANG_ADMIN_API_KEY:?}" "${PORT:?}" "${REMOTE_TRIAL:?}"
-: "${IMPL:?}" "${MODE:?}" "${PHASE:?}"
-[[ $REMOTE_TRIAL = /* && $PORT =~ ^[0-9]+$ && $PHASE =~ ^(P|D)$ ]] || exit 2
+[[ $REMOTE_TRIAL = /* && $PORT =~ ^[0-9]+$ && ${PHASE:-} =~ ^(P|D)$ ]] || exit 2
 url="http://127.0.0.1:$PORT"
 out="$REMOTE_TRIAL/profiles/$PHASE"
-body=$(MSYS2_ARG_CONV_EXCL='*' python3 -I - "$out" "$IMPL" "$MODE" "$PHASE" "${STEPS:-5}" <<'PY'
+body=$(MSYS2_ARG_CONV_EXCL='*' python3 -I - "$out" "${IMPL:?}/${MODE:?}" "$PHASE" "${STEPS:-5}" <<'PY'
 import json, sys
-out, impl, mode, phase, steps = sys.argv[1:]
+out, mode, phase, steps = sys.argv[1:]
 req = dict(output_dir=out, activities=["CPU", "GPU"],
            record_shapes=True, with_stack=False, merge_profiles=False)
-if impl == "v2" and mode == "auto":
-    req.update(profile_by_stage=True, profile_stages=[{"P": "prefill", "D": "decode"}[phase]])
-elif impl != "default":
-    raise SystemExit("Check IMPL and MODE. V2 requires auto.")
-if mode == "auto" and steps.isdecimal() and int(steps) > 0:
+if mode not in ("default/manual", "default/auto", "v2/auto"):
+    sys.exit("Check IMPL and MODE. V2 requires auto.")
+if mode != "default/manual":
+    if not steps.isdecimal() or int(steps) < 1:
+        sys.exit("STEPS must be a positive integer")
     req["num_steps"] = int(steps)
-elif mode != "manual":
-    raise SystemExit("Check MODE and STEPS")
+if mode == "v2/auto":
+    req.update(profile_by_stage=True, profile_stages=["prefill" if phase == "P" else "decode"])
 print(json.dumps(req))
 PY
 )
@@ -75,7 +82,9 @@ if [[ $IMPL == default && $MODE == manual ]]; then
 fi
 ```
 
-Automatic capture can close on a later batch. V2 can also stop on a stage change and lacks manual stop at this revision. Count complete forwards in the trace. Always [verify](#verify-and-analyze) before reuse.
+Check the deployed stop predicate before a short run. With `num_steps=5` and continuous target batches, the default counter here stops **before batch 6**. V2's `_StageBasedTrigger` starts at zero and tests `> target_count` before each subsequent forward, so it stops **before batch 7**. A stage change can end V2 early. IDLE advances neither its counters nor closure. Check the mapping for mixed or speculative batches. Count complete forwards in the trace.
+
+If traffic ends early, check every recipient for a pending trigger or active capture. Keep diagnostics separate. If safe, supply enough matching diagnostic traffic to finish an automatic window. Never send `/stop_profile` to V2. If closure cannot be verified, preserve the attempt and [reconcile ownership](adaptation.md#device-ownership). Drain and restart only the owned service when authorized, or report the blocker. Recheck health, effective configuration, warmup and cache state before reuse.
 
 ### Verify and analyze
 
@@ -90,7 +99,9 @@ If blocked, record the sanitized command, version, error or missing evidence. Fi
 
 ### Verify served replay
 
-Inspect resolved phase settings in `/server_info`. Follow comparable served forwards through `ModelRunner._forward_raw`. Distinguish deliberate eager execution from fallback. When a graph runner is selected, correlate the actual shape, bucket and host launch with NPU work and graph or segment replay. Check `NPUCudaGraphBackend.replay` where applicable. Breakable graphs may include eager work between segments. Startup capture and eligibility alone cannot prove replay. Report ambiguous paths and the next check. Keep [G3](gates.md#g3-state-graph-speculation) and unprofiled timing separate.
+1. Check the deployed parser first. For integer lists use separate arguments (e.g. `--cuda-graph-bs-decode 4 8`), choosing sizes from actual batches. Compare `/server_info`, **captured** buckets and served batch logs by phase. Alignment can filter requested sizes. Separate deliberate eager prefill from decode fallback. Startup logs alone cannot prove replay.
+2. Reuse [G3](gates.md#g3-state-graph-speculation) evidence. For missing coverage use supported replay logs on a diagnostic copy. Match actual per-rank rows to padded bucket, idle participation and fallback. Correlate with official NPU events for performance attribution. Breakable graphs can include eager work between segments.
+3. Trace ambiguous dispatch through `ModelRunner._forward_raw` and `NPUCudaGraphBackend.replay` where applicable. Test only the unresolved transition. Remove debug logging before formal timing. Reuse prior checks only where the served path still matches.
 
 ## Official sources
 
