@@ -126,6 +126,8 @@ def chunk_gated_delta_rule_cpu(
     head_first,
     use_qk_l2norm_in_kernel,
     initial_state_indices,
+    eps=1e-6,
+    out=None,
 ):
     core_attn_out = torch.ops.sgl_kernel.chunk_gated_delta_rule_cpu(
         q,
@@ -139,6 +141,8 @@ def chunk_gated_delta_rule_cpu(
         head_first,
         use_qk_l2norm_in_kernel,
         initial_state_indices,
+        eps,
+        out,
     )
     last_recurrent_state = initial_state
     h = None  # Todo: add return h support

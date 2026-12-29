@@ -2467,7 +2467,8 @@ at::Tensor chunk_gated_delta_rule_cpu(
     bool head_first,
     bool use_qk_l2norm_in_kernel,
     const at::Tensor& initial_state_indices,
-    double eps = 1e-6) {
+    double eps = 1e-6,
+    const std::optional<at::Tensor>& out = std::nullopt) {
   TORCH_CHECK(!head_first, "chunk_gated_delta_rule_cpu: does not support head first");
 
   int64_t B = query.size(0);
@@ -2499,7 +2500,13 @@ at::Tensor chunk_gated_delta_rule_cpu(
   CHECK_INPUT_SHAPE_DTYPE<false>(initial_state_indices, {num_seqs}, at::kInt);
 
   using scalar_t = at::BFloat16;
-  at::Tensor o = at::empty({B, T, Hv, Dv}, query.options());
+  at::Tensor o;
+  if (out.has_value()) {
+    o = *out;
+    CHECK_INPUT_SHAPE_DTYPE<true>(o, {B, T, Hv, Dv}, query.scalar_type());
+  } else {
+    o = at::empty({B, T, Hv, Dv}, query.options());
+  }
   const int32_t* cu_seqlens_ptr = cu_seqlens.data_ptr<int32_t>();
   const int32_t max_chunks = get_max_seq_chunks<kChunkSize>(cu_seqlens_ptr, num_seqs);
   if (T == 0 || num_seqs == 0 || max_chunks == 0) {
@@ -3183,7 +3190,8 @@ at::Tensor chunk_gated_delta_rule_cpu(
     bool,
     bool,
     const at::Tensor&,
-    double) {
+    double,
+    const std::optional<at::Tensor>&) {
   TORCH_CHECK(false, "chunk_gated_delta_rule_cpu: requires CPU_CAPABILITY_AVX512!");
 }
 
