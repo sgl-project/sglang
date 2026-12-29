@@ -33,10 +33,10 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
-from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
-from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
-    NewTokenRatioTracker,
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -249,7 +249,7 @@ class _LoopScheduler:
                 self.schedule_planner.retire_waiting_members if active else None
             )
         )
-        self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
+        self.decode_token_estimator = DecodeTokenEstimator.from_config()
 
         # What the bound methods read, every optional feature off.
         self.scheduler_stage_metrics = None
@@ -438,7 +438,7 @@ class _LoopScheduler:
             and not len(self.waiting_queue)
             and not self.inflight_steps
         ):
-            self.new_token_ratio_tracker.reset()
+            self.decode_token_estimator.on_idle()
 
     # ---- driving and reading ----
 
@@ -534,7 +534,12 @@ def _decode_batch(*, fits, covered=(), latched=False):
     decode fit check, `covered` the successive answers to whether the SCALA
     quarantine covers the shortfall."""
     reqs = [
-        SimpleNamespace(rid=f"r{i}", origin_input_ids=[1], output_ids=[2])
+        SimpleNamespace(
+            rid=f"r{i}",
+            origin_input_ids=[1],
+            output_ids=[2],
+            sampling_params=SimpleNamespace(max_new_tokens=3),
+        )
         for i in range(2)
     ]
     batch = ScheduleBatch(reqs=reqs, batch_is_full=True, scala_decode_waits=latched)
@@ -546,7 +551,7 @@ def _decode_batch(*, fits, covered=(), latched=False):
     def retract(_request_retirer):
         victim = batch.reqs[-1]
         batch.reqs = batch.reqs[:-1]
-        return [victim], 0.5, []
+        return [victim], []
 
     batch.retract_decode = Mock(side_effect=retract)
     return batch

@@ -54,9 +54,6 @@ from sglang.srt.managers.schedule_batch import (
     retract_victim,
     split_cached_prefix_by_tier,
 )
-from sglang.srt.managers.scheduler_components.decode_token_estimator import (
-    DecodeTokenEstimator,
-)
 from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -74,6 +71,9 @@ from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.observability.req_time_stats import RequestStage
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+        DecodeTokenEstimator,
+    )
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
@@ -219,7 +219,7 @@ class PrefillAdder:
         tree_cache: BasePrefixCache,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
         running_batch: ScheduleBatch,
-        new_token_ratio: float,
+        estimator: DecodeTokenEstimator,
         rem_input_tokens: int,
         rem_chunk_tokens: Optional[int],
         num_mixed_decode_tokens: int = 0,
@@ -249,7 +249,7 @@ class PrefillAdder:
         self.running_batch = running_batch
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
-        self.estimator = DecodeTokenEstimator(new_token_ratio=new_token_ratio)
+        self.estimator = estimator
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
 

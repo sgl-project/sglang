@@ -11,6 +11,9 @@ import torch
 
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
@@ -197,7 +200,7 @@ class TestRadixEvictionQuarantine(CustomTestCase):
                     tree_cache=cache,
                     token_to_kv_pool_allocator=allocator,
                     running_batch=None,
-                    new_token_ratio=1.0,
+                    estimator=DecodeTokenEstimator.fixed(1.0),
                     rem_input_tokens=256,
                     rem_chunk_tokens=None,
                 )

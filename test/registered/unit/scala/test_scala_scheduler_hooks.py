@@ -24,6 +24,9 @@ from sglang.srt.managers.schedule_batch import (
     _decode_fits_or_scala_reclaims,
 )
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -472,7 +475,7 @@ class _DecodeBatch:
         return self.fits
 
     def _retract(self, _request_retirer):
-        return [self.reqs.pop()], 0.5, []
+        return [self.reqs.pop()], []
 
 
 def _decode_scheduler(allocator):
@@ -486,7 +489,12 @@ def _decode_scheduler(allocator):
 class TestUpdateRunningBatch(CustomTestCase):
     def _reqs(self, n):
         return [
-            SimpleNamespace(rid=f"r{i}", origin_input_ids=[1], output_ids=[2])
+            SimpleNamespace(
+                rid=f"r{i}",
+                origin_input_ids=[1],
+                output_ids=[2],
+                sampling_params=SimpleNamespace(max_new_tokens=3),
+            )
             for i in range(n)
         ]
 
@@ -824,7 +832,7 @@ class TestPrefillAdmissionGate(CustomTestCase):
             tree_cache=self._tree_cache(disable=disable),
             token_to_kv_pool_allocator=allocator,
             running_batch=running_batch,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=10000,
             rem_chunk_tokens=None,
         )

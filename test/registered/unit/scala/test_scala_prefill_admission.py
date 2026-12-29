@@ -26,6 +26,9 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -149,7 +152,7 @@ def _scheduler(buckets, *, requires_graph=True, radix=False):
     s.init_chunked_prefill()
     s.maybe_init_scala_prefill_graph()
     s.schedule_planner = SchedulePlanner("fcfs", s.tree_cache, False, False, False)
-    s.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+    s.decode_token_estimator = DecodeTokenEstimator.fixed(1.0)
     s.enable_unified_cache_external_linker = False
     s.enable_hicache_storage = s.enable_hierarchical_cache = s.enable_lmcache = False
     s.enable_priority_scheduling = s.enable_priority_preemption = False

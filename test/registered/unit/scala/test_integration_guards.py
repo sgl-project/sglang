@@ -263,21 +263,14 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         batch.needs_decode_mem_scala_retire = MethodType(
             ScheduleBatch.needs_decode_mem_scala_retire, batch
         )
-        with (
-            patch(
-                "sglang.srt.managers.schedule_batch.decode_retraction_order",
-                return_value=list(range(len(batch.reqs))),
-            ),
-            patch(
-                "sglang.srt.managers.schedule_batch.NewTokenRatioTracker.estimate_new_token_ratio_after_retract",
-                return_value=0.5,
-            ),
+        with patch(
+            "sglang.srt.managers.schedule_batch.decode_retraction_order",
+            return_value=list(range(len(batch.reqs))),
         ):
-            retracted, ratio, aborted = retract_decode(
+            retracted, aborted = retract_decode(
                 batch=batch, request_retirer=Mock(retract=batch.release_req)
             )
         self.assertEqual([req.rid for req in retracted], ["r2"])
-        self.assertEqual(ratio, 0.5)
         self.assertEqual(aborted, [])
         batch.filter_batch.assert_called_once_with(keep_indices=[0, 1])
         self.assertTrue(batch.needs_decode_mem_scala_retire(selected_indices=[0, 1]))
@@ -375,17 +368,11 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         batch.needs_decode_mem_scala_retire = MethodType(
             ScheduleBatch.needs_decode_mem_scala_retire, batch
         )
-        with (
-            patch(
-                "sglang.srt.managers.schedule_batch.decode_retraction_order",
-                return_value=list(range(len(batch.reqs))),
-            ),
-            patch(
-                "sglang.srt.managers.schedule_batch.NewTokenRatioTracker.estimate_new_token_ratio_after_retract",
-                return_value=0.5,
-            ),
+        with patch(
+            "sglang.srt.managers.schedule_batch.decode_retraction_order",
+            return_value=list(range(len(batch.reqs))),
         ):
-            retracted, _, aborted = retract_decode(
+            retracted, aborted = retract_decode(
                 batch=batch, request_retirer=Mock(retract=batch.release_req)
             )
         self.assertEqual([req.rid for req in retracted], ["r1"])
@@ -425,17 +412,11 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         batch.needs_decode_mem_scala_retire = MethodType(
             ScheduleBatch.needs_decode_mem_scala_retire, batch
         )
-        with (
-            patch(
-                "sglang.srt.managers.schedule_batch.decode_retraction_order",
-                return_value=list(range(len(batch.reqs))),
-            ),
-            patch(
-                "sglang.srt.managers.schedule_batch.NewTokenRatioTracker.estimate_new_token_ratio_after_retract",
-                return_value=0.5,
-            ),
+        with patch(
+            "sglang.srt.managers.schedule_batch.decode_retraction_order",
+            return_value=list(range(len(batch.reqs))),
         ):
-            retracted, _, aborted = retract_decode(
+            retracted, aborted = retract_decode(
                 batch=batch, request_retirer=Mock(retract=batch.release_req)
             )
         self.assertEqual([req.rid for req in retracted], ["r2"])
@@ -472,17 +453,11 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         batch.needs_decode_mem_scala_retire = MethodType(
             ScheduleBatch.needs_decode_mem_scala_retire, batch
         )
-        with (
-            patch(
-                "sglang.srt.managers.schedule_batch.decode_retraction_order",
-                return_value=list(range(len(batch.reqs))),
-            ),
-            patch(
-                "sglang.srt.managers.schedule_batch.NewTokenRatioTracker.estimate_new_token_ratio_after_retract",
-                return_value=0.5,
-            ),
+        with patch(
+            "sglang.srt.managers.schedule_batch.decode_retraction_order",
+            return_value=list(range(len(batch.reqs))),
         ):
-            retracted, _, aborted = retract_decode(
+            retracted, aborted = retract_decode(
                 batch=batch, request_retirer=Mock(retract=batch.release_req)
             )
         self.assertEqual(retracted, [])
@@ -492,6 +467,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         batch.release_req.assert_not_called()
 
     def test_retraction_bubble_reopens_full_batch_for_requeued_request(self):
+        from sglang.srt.environ import envs
         from sglang.test.scala.scheduler import DecodeScheduler
 
         retracted = SimpleNamespace(
@@ -503,7 +479,12 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             is_prefill_only = False
 
             def __init__(self):
-                self.reqs = [SimpleNamespace(rid="keep"), retracted]
+                keep = SimpleNamespace(
+                    rid="keep",
+                    output_ids=[1],
+                    sampling_params=SimpleNamespace(max_new_tokens=3),
+                )
+                self.reqs = [keep, retracted]
                 self.retraction_done = False
 
             def batch_size(self):
@@ -524,18 +505,22 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             def retract_decode(self, _request_retirer):
                 self.reqs.pop()
                 self.retraction_done = True
-                return [retracted], 0.5, []
+                return [retracted], []
 
         batch = Batch()
         scheduler = DecodeScheduler(_ScalaAllocator(quarantined=4))
 
-        with patch(
-            "sglang.srt.managers.scheduler.retract_decode",
-            side_effect=lambda batch, request_retirer: batch.retract_decode(
-                request_retirer
+        with (
+            envs.SGLANG_RETRACT_DECODE_STEPS.override(1),
+            patch(
+                "sglang.srt.managers.scheduler.retract_decode",
+                side_effect=lambda batch, request_retirer: batch.retract_decode(
+                    request_retirer
+                ),
             ),
         ):
             self.assertIsNone(scheduler.update_running_batch(batch))
+        self.assertEqual(scheduler.decode_token_estimator.new_token_ratio, 0.5)
         self.assertFalse(batch.batch_is_full)
         scheduler._add_request_to_queue.assert_called_once_with(
             retracted, is_retracted=True

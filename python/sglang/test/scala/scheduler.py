@@ -8,6 +8,9 @@ from unittest.mock import Mock
 
 from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 
 
 class DecodeScheduler(SchedulerDisaggregationDecodeMixin):
@@ -28,7 +31,7 @@ class DecodeScheduler(SchedulerDisaggregationDecodeMixin):
         self.tree_cache = SimpleNamespace(
             token_to_kv_pool_allocator=SimpleNamespace(state_slots=None)
         )
-        self.new_token_ratio_tracker = SimpleNamespace(current=1.0, decay_step=Mock())
+        self.decode_token_estimator = DecodeTokenEstimator.fixed(1.0)
         self.metrics_reporter = SimpleNamespace(
             num_retracted_reqs=0, enable_metrics=False, record_retractions=Mock()
         )
