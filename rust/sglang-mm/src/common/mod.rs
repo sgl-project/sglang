@@ -118,11 +118,40 @@ mod python {
                 "expected HWC RGB array with 3 channels, got {c}"
             )));
         }
+        if h == 0 || w == 0 {
+            return Err(PyValueError::new_err(format!(
+                "input dimensions must be positive, got ({h}, {w})"
+            )));
+        }
+        if out_h
+            .checked_mul(out_w)
+            .and_then(|v| v.checked_mul(3))
+            .is_none()
+        {
+            return Err(PyValueError::new_err(format!(
+                "output byte size overflow for ({out_h}, {out_w}, 3)"
+            )));
+        }
+        if !arr.is_c_contiguous() {
+            return Err(PyValueError::new_err("array must be C-contiguous"));
+        }
         let data = arr
             .as_slice()
             .map_err(|_| PyValueError::new_err("array must be C-contiguous"))?
             .to_vec();
-        let out = py.detach(move || resize::resize_rgb(&data, h, w, out_h, out_w, resample));
+        let out = py
+            .detach(move || {
+                let plan = resize::PreparedRgbResize::try_new(
+                    h,
+                    w,
+                    out_h,
+                    out_w,
+                    resample,
+                    usize::MAX,
+                )?;
+                plan.try_resize_frame_par(&data)
+            })
+            .map_err(PyValueError::new_err)?;
         Ok(out.into_pyarray(py))
     }
 

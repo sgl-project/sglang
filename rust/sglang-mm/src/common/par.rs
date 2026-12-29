@@ -78,6 +78,116 @@ pub fn for_chunks_mut<T: Send>(
     }
 }
 
+/// Apply `f(state, chunk_index, chunk)` over disjoint `chunk_size`-element
+/// windows of `buf`, initializing scratch state `S` via `init` per Rayon
+/// parallel task (via `ParallelIterator::for_each_init`, not strictly once per
+/// OS thread) when `parallel` is enabled, or once inline when disabled.
+#[cfg(feature = "parallel")]
+pub fn for_chunks_mut_init<T, S, Init, F>(
+    buf: &mut [T],
+    chunk_size: usize,
+    init: Init,
+    f: F,
+) where
+    T: Send,
+    Init: Fn() -> S + Send + Sync,
+    F: Fn(&mut S, usize, &mut [T]) + Send + Sync,
+{
+    super::pool().install(|| {
+        buf.par_chunks_mut(chunk_size)
+            .enumerate()
+            .for_each_init(init, |state, (index, chunk)| f(state, index, chunk));
+    });
+}
+
+#[cfg(not(feature = "parallel"))]
+pub fn for_chunks_mut_init<T, S, Init, F>(
+    buf: &mut [T],
+    chunk_size: usize,
+    init: Init,
+    f: F,
+) where
+    T: Send,
+    Init: Fn() -> S + Send + Sync,
+    F: Fn(&mut S, usize, &mut [T]) + Send + Sync,
+{
+    let mut state = init();
+    for (index, chunk) in buf.chunks_mut(chunk_size).enumerate() {
+        f(&mut state, index, chunk);
+    }
+}
+
+/// Apply fallible `f(state, chunk_index, chunk)` over disjoint
+/// `chunk_size`-element windows of `buf`, initializing scratch state `S` via
+/// `init` per Rayon parallel task when `parallel` is enabled, or once inline
+/// when disabled. Short-circuits on the first `Err`.
+#[cfg(feature = "parallel")]
+pub fn try_for_chunks_mut_init<T, S, E, Init, F>(
+    buf: &mut [T],
+    chunk_size: usize,
+    init: Init,
+    f: F,
+) -> Result<(), E>
+where
+    T: Send,
+    E: Send,
+    Init: Fn() -> S + Send + Sync,
+    F: Fn(&mut S, usize, &mut [T]) -> Result<(), E> + Send + Sync,
+{
+    super::pool().install(|| {
+        buf.par_chunks_mut(chunk_size)
+            .enumerate()
+            .try_for_each_init(init, |state, (index, chunk)| f(state, index, chunk))
+    })
+}
+
+#[cfg(not(feature = "parallel"))]
+pub fn try_for_chunks_mut_init<T, S, E, Init, F>(
+    buf: &mut [T],
+    chunk_size: usize,
+    init: Init,
+    f: F,
+) -> Result<(), E>
+where
+    T: Send,
+    E: Send,
+    Init: Fn() -> S + Send + Sync,
+    F: Fn(&mut S, usize, &mut [T]) -> Result<(), E> + Send + Sync,
+{
+    let mut state = init();
+    for (index, chunk) in buf.chunks_mut(chunk_size).enumerate() {
+        f(&mut state, index, chunk)?;
+    }
+    Ok(())
+}
+
+/// Apply fallible `f` to each mutable item in `items`, short-circuiting on the
+/// first error. Useful for writing directly into pre-split disjoint output slices
+/// without allocating a second intermediate batch buffer.
+#[cfg(feature = "parallel")]
+pub fn try_for_each_mut<T, E>(
+    items: &mut [T],
+    f: impl Fn(&mut T) -> Result<(), E> + Send + Sync,
+) -> Result<(), E>
+where
+    T: Send,
+    E: Send,
+{
+    super::pool().install(|| items.par_iter_mut().try_for_each(f))
+}
+
+#[cfg(not(feature = "parallel"))]
+pub fn try_for_each_mut<T, E>(
+    items: &mut [T],
+    f: impl Fn(&mut T) -> Result<(), E> + Send + Sync,
+) -> Result<(), E>
+where
+    T: Send,
+    E: Send,
+{
+    items.iter_mut().try_for_each(f)
+}
+
 /// Run `f` with the CPU pool already entered, so nested [`for_chunks_mut`]
 /// calls inside it reuse this entry instead of injecting a job each. Use it to
 /// wrap a multi-stage leaf (e.g. the two passes of a separable resize) that
