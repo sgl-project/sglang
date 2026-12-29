@@ -857,6 +857,9 @@ class Req(ReqDllmMixin):
 
         # For hisparse
         self.hisparse_staging = False
+        # Finish event of an async side-stream preload into the device buffer;
+        # polled before prebuilt admission and synchronized before freeing slots.
+        self.hisparse_preload_event: Optional[Any] = None
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0

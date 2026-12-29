@@ -125,6 +125,7 @@ class DecodeAdmitCap:
         # Requests the last allowance() let past the cap (guard, health check,
         # or resumed request).
         self._guarded = 0
+        self._under_cap = 0
 
     def front_resumed(self, waiting_queue: IndexedReqList) -> None:
         """Move requests resumed after a retraction to the head of
@@ -154,6 +155,7 @@ class DecodeAdmitCap:
         num_running = sum(1 for req in running_reqs if not req.finished())
         under_cap = max(0, self.k - num_running)
         self._guarded = 0
+        self._under_cap = under_cap
         if len(waiting_queue) <= under_cap or free_slots <= under_cap:
             return free_slots
 
@@ -189,13 +191,15 @@ class DecodeAdmitCap:
     def on_admitted(self, admitted: Sequence[Req]) -> None:
         now = self._clock()
         guarded, self._guarded = self._guarded, 0
+        under_cap, self._under_cap = self._under_cap, 0
         for req in admitted:
             since = self._waiting_since.pop(req.rid, None)
             self._stats.admitted += 1
             if since is not None and now - since > _HELD_MIN_WAIT_S:
                 self._stats.held_admitted += 1
                 self._stats.waits_s.append(now - since)
-        self._stats.guard_admitted += guarded
+        # Only credit guarded exemptions for requests actually admitted past under_cap.
+        self._stats.guard_admitted += min(guarded, max(0, len(admitted) - under_cap))
         self._stats.maybe_log(
             now=now, k=self.k, max_wait_s=self.max_wait_s, emit=self._log_stats
         )
