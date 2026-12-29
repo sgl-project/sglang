@@ -120,8 +120,9 @@ def _online_weight_loader(
         nonlocal loaded_numel
         with lock:
             weight = getattr(layer, f"{name}_weight")
+            # Only per-expert input scales keep every expert, and these are weights.
             if expert_id is not None and not tuple(
-                layer._weight_loader_expert_ids(weight, expert_id)
+                layer._weight_loader_expert_ids(expert_id, require_global_experts=False)
             ):
                 # Nonlocal experts must not allocate or start a reload: with EP
                 # their callbacks can arrive after this rank's weight is quantized.
