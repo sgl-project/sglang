@@ -788,6 +788,8 @@ class FunctionCallParser:
                 )
                 return ("json_schema", json_schema)
         except Exception as e:
+            if self.detector.requires_native_tool_constraint:
+                raise
             logger.error(f"Error getting structure constraint: {e}")
             return None
 
@@ -831,7 +833,6 @@ class FunctionCallParser:
         try:
             from xgrammar import Grammar, StructuralTag
             from xgrammar.structural_tag import (
-                AnyTextFormat,
                 ConstStringFormat,
                 GrammarFormat,
                 JSONSchemaFormat,
@@ -973,17 +974,8 @@ class FunctionCallParser:
                 elements=[SequenceFormat(elements=[ws, answer_format]), tool_fmt]
             )
             if thinking_mode:
-                # Only reachable when reasoning_parser is unset and the prompt
-                # opens inline reasoning (currently Qwen4, which closes with </think>).
                 combined = SequenceFormat(
-                    elements=[
-                        TagFormat(
-                            begin="",
-                            content=AnyTextFormat(excludes=["<think>", "</think>"]),
-                            end="</think>",
-                        ),
-                        combined,
-                    ]
+                    elements=[self.detector.get_inline_reasoning_format(), combined]
                 )
             return ("structural_tag", StructuralTag(format=combined))
         except Exception as e:

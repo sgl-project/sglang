@@ -970,9 +970,7 @@ class TestAnthropicServing(unittest.TestCase):
             (messages.response_format, messages.reasoning_effort),
         )
 
-    def test_assistant_thinking_history_is_rewrapped_for_chat_template(self):
-        """Past-turn thinking blocks get re-emitted via wrap_reasoning_history."""
-        serving = self._serving()
+    def _assistant_with_thinking_history(self, serving):
         request = self._anthropic_request(
             stream=False,
             messages=[
@@ -990,7 +988,12 @@ class TestAnthropicServing(unittest.TestCase):
         chat_request = serving._convert_to_chat_completion_request(request)
         # ``ChatCompletionRequest.messages`` is a list of Pydantic
         # ChatCompletionMessage*Param instances; access via attributes.
-        assistant_msg = next(m for m in chat_request.messages if m.role == "assistant")
+        return next(m for m in chat_request.messages if m.role == "assistant")
+
+    def test_assistant_thinking_history_is_rewrapped_for_chat_template(self):
+        """Past-turn thinking blocks get re-emitted via wrap_reasoning_history."""
+        serving = self._serving()
+        assistant_msg = self._assistant_with_thinking_history(serving)
         content = assistant_msg.content
         # Reasoning history sits in front; the thinking block itself is dropped
         # from the prompt so its text is not duplicated.
@@ -1023,22 +1026,7 @@ class TestAnthropicServing(unittest.TestCase):
                 raise AssertionError("must not rewrap for a native-history encoder")
 
         serving = AnthropicServing(_NativeOpenAI())
-        request = self._anthropic_request(
-            stream=False,
-            messages=[
-                {"role": "user", "content": "hi"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "thinking": "ponder"},
-                        {"type": "text", "text": "hello"},
-                    ],
-                },
-                {"role": "user", "content": "again"},
-            ],
-        )
-        chat_request = serving._convert_to_chat_completion_request(request)
-        assistant_msg = next(m for m in chat_request.messages if m.role == "assistant")
+        assistant_msg = self._assistant_with_thinking_history(serving)
         self.assertEqual(assistant_msg.reasoning_content, "ponder")
         self.assertEqual(assistant_msg.content, "hello")
 

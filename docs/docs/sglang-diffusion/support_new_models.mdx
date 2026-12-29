@@ -618,8 +618,14 @@ def register():
 
 `model_detectors` matches a model path or `model_index.json` `_class_name` when
 the Hugging Face path varies; see `wan.py` or `qwen_image21.py` for real
-examples. The pipeline file is discovered through its `EntryClass`; do not add
-a second pipeline registry unless the existing registry requires it.
+examples.
+
+Native pipeline lookup imports only the module selected by name. Define a
+literal `pipeline_name` on each local class and export it as `EntryClass`
+(or a list of classes for variants). Pre-commit regenerates the index in
+`runtime/pipelines/__init__.py`; stage it with your pipeline. To refresh it
+manually, run `python3 scripts/ci/generate_diffusion_pipeline_index.py` from
+the repository root. Out-of-tree packages use `register_pipeline` as before.
 
 ## Verify the Port
 
