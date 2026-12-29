@@ -3011,7 +3011,7 @@ def fill_gateup_input_triton_kernel(
     topk_ids_ptr,
     topk,
     hidden_size,
-    scale_size,
+    scale_size: tl.constexpr,
     m_max,
     scale_row_stride,
     scale_col_stride,
@@ -3027,6 +3027,11 @@ def fill_gateup_input_triton_kernel(
     src_ptr = input_ptr + src_idx * hidden_size
     if IS_FP8:
         scale_src_ptr = scale_ptr + src_idx * scale_row_stride
+        scale_cols = tl.arange(0, triton.next_power_of_2(scale_size))
+        scale_mask = scale_cols < scale_size
+        in_scale = tl.load(
+            scale_src_ptr + scale_cols * scale_col_stride, mask=scale_mask
+        )
 
     vec = tl.arange(0, BLOCK_SIZE)
     for idx in range(topk):
@@ -3047,22 +3052,12 @@ def fill_gateup_input_triton_kernel(
                     scale_dst_ptr = (
                         gateup_input_scale_ptr + expert * scale_size * m_max + m
                     )
-                    for start_offset in tl.range(0, scale_size, BLOCK_SIZE):
-                        offset = start_offset + vec
-                        mask = offset < scale_size
-                        in_scale = tl.load(
-                            scale_src_ptr + offset * scale_col_stride, mask=mask
-                        )
-                        tl.store(scale_dst_ptr + offset * m_max, in_scale, mask=mask)
+                    tl.store(
+                        scale_dst_ptr + scale_cols * m_max, in_scale, mask=scale_mask
+                    )
                 else:
                     scale_dst_ptr = gateup_input_scale_ptr + dst_idx * scale_size
-                    for start_offset in tl.range(0, scale_size, BLOCK_SIZE):
-                        offset = start_offset + vec
-                        mask = offset < scale_size
-                        in_scale = tl.load(
-                            scale_src_ptr + offset * scale_col_stride, mask=mask
-                        )
-                        tl.store(scale_dst_ptr + offset, in_scale, mask=mask)
+                    tl.store(scale_dst_ptr + scale_cols, in_scale, mask=scale_mask)
 
 
 def moe_ep_deepgemm_preprocess(
