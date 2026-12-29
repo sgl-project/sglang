@@ -28,6 +28,9 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
@@ -618,7 +621,7 @@ class TestFdfoOverlap(CustomTestCase):
             tree_cache=tree_cache,
             token_to_kv_pool_allocator=allocator,
             running_batch=ScheduleBatch(reqs=[]),
-            new_token_ratio=0.7,
+            estimator=DecodeTokenEstimator.fixed(0.7),
             rem_input_tokens=rem_input_tokens,
             rem_chunk_tokens=None,
             num_mixed_decode_tokens=0,

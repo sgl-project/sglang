@@ -146,7 +146,6 @@ def _prepare_preempting_pass(s, adder_class, waiting):
         state_slots=None, pools_share_memory=False
     )
     s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
-    s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
     s.max_prefill_tokens = 1 << 20
     s.is_mixed_chunk = False
     s.priority_scheduling_preemption_threshold = 0
@@ -296,13 +295,9 @@ class TestRunningReqsHooks(CustomTestCase):
         self._assert_preempted_victim_requeued(free_rows=0)
 
     def test_preemption_with_a_free_row_sees_the_prepared_request(self):
-        """With a row free the batch is not full, so a memory shortage itself
-        must preempt, and only once the request's prompt is prepared."""
         self._assert_preempted_victim_requeued(free_rows=1)
 
     def test_a_row_preemption_freed_serves_the_next_candidate(self):
-        """A release may free more rows than its request takes, so the next
-        candidate preempts for a row only if it lacks one itself."""
         asked = []
         rows = {"free": 0}
 
@@ -327,8 +322,6 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertEqual(asked, [1, 0])
 
     def test_a_session_turn_needs_no_free_row_for_its_parked_one(self):
-        """With every row taken, a streaming-session turn runs on the row its
-        session parked, so it must not preempt anyone for a row."""
         for parked in (True, False):
             with self.subTest(parked=parked):
                 asked = []
@@ -372,8 +365,6 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.assertEqual(asked, [int(not parked)])
 
     def test_a_fixed_pool_preempts_for_a_full_batch_before_matching(self):
-        """A fixed pool's adder preempts by token counts as soon as the batch
-        is full; the victim is requeued and the pass goes on to the request."""
         s = _scheduler()
         victim = _req("v")
         running_batch = ScheduleBatch(reqs=[victim])
@@ -408,9 +399,6 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertEqual(list(s.waiting_queue), [waiting, victim])
 
     def test_victims_rejoin_the_queue_once_the_batch_holds_its_memory(self):
-        """Queueing a request may start a prefetch that takes device memory,
-        and what a release freed is promised to the request it was made for:
-        the pass queues the victims after the admitted batch took its memory."""
         s = _scheduler()
         victim = _req("v")
         running_batch = ScheduleBatch(reqs=[victim])
@@ -474,8 +462,6 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertEqual(list(s.prefill_launched_reqs), [waiting])
 
     def test_a_request_no_release_admits_ends_the_pass(self):
-        """With the batch full and no release that admits the matched request,
-        the pass offers no later candidate."""
         s = _scheduler()
         running = _req("r")
         first, second = _waiting_req(), _waiting_req()
@@ -501,10 +487,6 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertEqual(list(s.waiting_queue), [first, second])
 
     def test_rows_short_count_the_requests_that_must_leave(self):
-        """Each leaving request gives one row back, so the count is how many
-        rows the pass is short of once the candidate joins the requests it
-        already admitted: one row for each of those, the beam width for a beam
-        candidate, beside the rows promised to beam members."""
         s = _scheduler()
         s.max_running_requests = 64
         running_bs = 4
@@ -567,9 +549,6 @@ class TestRunningReqsHooks(CustomTestCase):
                     )
 
     def test_a_beam_request_the_free_rows_seat_releases_no_one(self):
-        """The row gate calls the batch full for a beam request that follows
-        an admitted one, pricing both at the beam width. With rows for both,
-        preemption is asked to release no one for a row."""
         asked = []
 
         class _Adder(_DemandAdder):
@@ -634,9 +613,6 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertEqual(list(s.running_reqs), [other])
 
     def test_a_full_unified_pass_builds_an_adder_only_to_preempt(self):
-        """With no free row, only a request that outranks a running one it may
-        preempt by more than the threshold, or a turn that will borrow its
-        parked row, is worth pricing the pool for."""
         for priority, lends, streaming_victim, builds in (
             (5, False, False, False),
             (6, False, False, True),
@@ -699,10 +675,6 @@ class TestRequeuePreempted(CustomTestCase):
         collector.increment_retraction_aborts.assert_not_called()
 
     def test_queue_check_agrees_with_the_queue_limit(self):
-        """Preemption releases only requests the queue takes back, so the check
-        must say yes exactly when `_abort_on_queued_limit` then queues them all,
-        whatever order they come back in, and never yes to a lost request when
-        a preempted one shares a waiting request's rid."""
         priorities = (0, 1, 2)
         cases = itertools.product(
             (1, 2, 3),  # limit
@@ -770,9 +742,6 @@ class TestRequeuePreempted(CustomTestCase):
         self.assertTrue(twin_lost)
 
     def test_a_dllm_pass_requeues_once_its_batch_holds_its_memory(self):
-        """Preempted requests are released already, so even a pass that admits
-        no one queues them; queueing may start a prefetch, so it follows the
-        batch's own allocation."""
         for can_run in ([], [SimpleNamespace(time_stats=Mock())]):
             with self.subTest(admitted=len(can_run)):
                 adder = SimpleNamespace(can_run_list=can_run)

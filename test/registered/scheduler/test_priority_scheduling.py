@@ -278,14 +278,13 @@ class TestPrioritySchedulingMultipleRunningRequests(CustomTestCase):
         Verify correct token offset calculation during preemption.
 
         This test specifically targets the bug where rem_total_token_offset was incorrectly
-        calculated using the incoming request's tokens instead of the preempted request's tokens
+        credited using the incoming request's tokens instead of the preempted request's tokens
         (related to issue #13111 and PR #13201).
 
         THE BUG:
-        In schedule_policy.py line 700, the code was using:
-            self.rem_total_token_offset -= self._get_running_request_total_token_offset(req)
-        Instead of:
-            self.rem_total_token_offset -= self._get_running_request_total_token_offset(running_req)
+        Preemption credited the incoming request's tokens as freed instead of
+        the preempted request's. The admission check now credits the victim's
+        reserved tokens through `PrefillAdder._as_if_released`.
 
         WHY THIS TEST CATCHES THE BUG:
         - Request 1 (preempted): 8000 tokens - This is what SHOULD be freed

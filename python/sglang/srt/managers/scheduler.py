@@ -303,6 +303,9 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
 )
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -356,9 +359,6 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
 )
 from sglang.srt.managers.scheduler_components.mm_request_processor import (
     MultimodalRequestProcessor,
-)
-from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
-    NewTokenRatioTracker,
 )
 from sglang.srt.managers.scheduler_components.output_sender import (
     SchedulerOutputCallback,
@@ -526,7 +526,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import is_confidential_compute, is_npu, is_xpu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -609,6 +609,7 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 
 
 class Scheduler(
@@ -804,7 +805,7 @@ class Scheduler(
         self.init_schedule_planner()
         self.init_prefill_delayer()
         self.init_priority_preemption()
-        self.init_new_token_ratio_tracker()
+        self.init_decode_token_estimator()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -895,6 +896,8 @@ class Scheduler(
 
         self.init_rank_consensus_checker()
 
+        if self.tp_worker.model_runner.live_scale is not None:
+            self.tp_worker.model_runner.live_scale.finish_joiner()
         self.is_initializing = False
         self.init_startup_timing_summary()
 
@@ -1848,8 +1851,8 @@ class Scheduler(
             and not get_schedule().disable_priority_preemption
         )
 
-    def init_new_token_ratio_tracker(self):
-        self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
+    def init_decode_token_estimator(self):
+        self.decode_token_estimator = DecodeTokenEstimator.from_config()
 
     def feed_watchdog(self) -> None:
         """Tell the watchdogs the scheduler is alive while it waits on the host
@@ -2487,14 +2490,15 @@ class Scheduler(
 
         if self.device == "cpu":
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
-        elif (is_cuda() or _is_hip) and self.schedule_stream is not self.forward_stream:
-            # CUDA/HIP streams come from a fixed round-robin pool. Redraw if this
-            # stream aliases forward_stream, which would eliminate scheduler
-            # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
-            # other accelerators (e.g. NPU/XPU) skip the alias check.
+        elif (
+            is_cuda() or _is_hip or _is_xpu
+        ) and self.schedule_stream is not self.forward_stream:
+            # CUDA/HIP and XPU streams come from a fixed round-robin pool. Redraw if
+            # this stream aliases forward_stream, which would eliminate scheduler
+            # overlap. Other accelerators skip the alias check.
             if self._gpu_work_on_forward_stream():
                 self.schedule_stream = self.forward_stream
-            elif self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream:
+            elif self.schedule_stream.stream_id == self.forward_stream.stream_id:
                 self.schedule_stream = allocate_distinct_stream(
                     self.device_module, (self.forward_stream,)
                 )
@@ -2572,6 +2576,11 @@ class Scheduler(
                 self._sched_idled = True
                 self.on_idle()
 
+            # Consume sampling/logprob outputs before capture, even on idle DP ranks.
+            if self.tp_worker.model_runner.live_scale is not None:
+                self.tp_worker.model_runner.live_scale.tick()
+                self._maybe_report_active_ranks()
+
             # Update last_batch
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
@@ -2599,8 +2608,10 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            process_last_batch_early = self.should_process_last_batch_early(
-                self.last_batch
+            last_result_pending = bool(self.inflight_steps)
+            process_last_batch_early = (
+                last_result_pending
+                and self.should_process_last_batch_early(self.last_batch)
             )
             if process_last_batch_early:
                 pop_and_process()
@@ -2631,7 +2642,7 @@ class Scheduler(
 
             # Process the last batch
             if self.last_batch:
-                if not process_last_batch_early:
+                if last_result_pending and not process_last_batch_early:
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -2640,7 +2651,21 @@ class Scheduler(
             # Update last_batch
             self.last_batch = batch
 
+            if get_exec().moe.elastic_ep_backend is not None:
+                live_scale = self.tp_worker.model_runner.live_scale
+                if live_scale is not None and live_scale.agreed_target:
+                    # Preparation votes use WORLD too; queue them behind NIXL work.
+                    self.schedule_stream.wait_stream(self.forward_stream)
+                    live_scale.tick(before_admission=self._drain_overlap_results)
+                    self._maybe_report_active_ranks()
+
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _drain_overlap_results(self):
+        while self.inflight_steps:
+            step = self.inflight_steps.popleft()
+            self.process_batch_result(step.batch, step.result)
+        # Keep last_batch for the next tick's prefill merge and filtering.
 
     def should_process_last_batch_early(
         self, last_batch: Optional[ScheduleBatch]
@@ -4853,9 +4878,9 @@ class Scheduler(
             # Buffer mode host-backups nothing, so match_prefix anchors at
             # root; re-anchor on the deepest device node. The anchor is only
             # read for hash/extra-key context here (never locked), so a device
-            # node serves. Cache mode keeps the is_backuped gate below: its
-            # write-through prefix is contiguous from root, so an unbacked
-            # anchor means a guaranteed storage miss.
+            # node serves. Write-through keeps the is_backuped gate below: its
+            # host prefix is contiguous from root, so an unbacked anchor means
+            # a guaranteed storage miss.
             if (
                 buffer_mode
                 and tree_cache.is_root(last_host_node)
@@ -4866,11 +4891,13 @@ class Scheduler(
             matched_len = req.prefix_len + req.host_hit_length
             req.storage_prefetch_last_match_len = matched_len
 
+            # Write-back keeps a host-only suffix below a device-only anchor, and
+            # another writer (e.g. a P/D decode) may have stored that suffix.
             if (
                 tree_cache.is_backuped(last_host_node)
                 or tree_cache.is_root(last_host_node)
                 or (
-                    buffer_mode
+                    (buffer_mode or tree_cache.is_write_back)
                     and tree_cache.get_last_hash_value(last_host_node) is not None
                 )
             ):
@@ -6143,7 +6170,7 @@ class Scheduler(
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,
-            self.new_token_ratio_tracker.current,
+            self.decode_token_estimator,
             max_prefill_tokens,
             chunked_prefill_size,
             num_mixed_decode_tokens,
@@ -6851,14 +6878,14 @@ class Scheduler(
             if self.decode_offload_manager is not None:
                 self.decode_offload_manager.require_no_pending_offload()
             old_available_tokens = self.token_to_kv_pool_allocator.available_size()
-            old_ratio = self.new_token_ratio_tracker.current
+            old_ratio = self.decode_token_estimator.new_token_ratio
             mamba_allocator = self.tree_cache.token_to_kv_pool_allocator.state_slots
             old_mamba_available = (
                 mamba_allocator.available_size()
                 if mamba_allocator is not None
                 else None
             )
-            retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
+            retracted_reqs, reqs_to_abort = retract_decode(
                 batch=batch, request_retirer=self.request_retirer
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
@@ -6872,7 +6899,7 @@ class Scheduler(
             self.metrics_reporter.record_retractions(
                 retracted_reqs, aborted=reqs_to_abort
             )
-            self.new_token_ratio_tracker.current = new_token_ratio
+            self.decode_token_estimator.on_retract(batch.reqs)
             for req in reqs_to_abort:
                 # retract_decode recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)
@@ -6887,14 +6914,15 @@ class Scheduler(
                 msg_details += f", #mamba_num_gained: {mamba_num_gained}"
             if kv_full:
                 msg_details += (
-                    f", #new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
+                    f", #new_token_ratio: {old_ratio:.4f} -> "
+                    f"{self.decode_token_estimator.new_token_ratio:.4f}"
                 )
             logger.warning(msg_prefix + msg_details)
 
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
         else:
-            self.new_token_ratio_tracker.decay_step()
+            self.decode_token_estimator.on_decode_step()
 
         if batch.batch_size() < initial_bs:
             batch.batch_is_full = False
@@ -7806,7 +7834,7 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
         # reset token ratio
-        self.new_token_ratio_tracker.reset()
+        self.decode_token_estimator.on_idle()
 
         # Fully-idle publish, post-flush so the gauge reflects compacted KV.
         # Forced (immediate) so the busy->idle transition is never delayed.
@@ -8366,7 +8394,7 @@ class Scheduler(
             self._publish_paused_state()
             return
 
-        if get_schedule().launches_before_result and self.last_batch:
+        if get_schedule().launches_before_result and self.inflight_steps:
             if (
                 self.disaggregation_mode == DisaggregationMode.PREFILL
                 and (req := self.chunked_req) is not None

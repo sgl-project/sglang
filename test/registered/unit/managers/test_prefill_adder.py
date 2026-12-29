@@ -24,6 +24,9 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     BlockConstraint,
@@ -245,7 +248,7 @@ class TestPrefillAdder(CustomTestCase):
             tree_cache=self.mock_tree_cache,
             token_to_kv_pool_allocator=self.mock_token_allocator,
             running_batch=running_batch,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=10000,
             rem_chunk_tokens=None,
             num_mixed_decode_tokens=0,
@@ -1278,8 +1281,6 @@ class TestPrefillAdder(CustomTestCase):
         return adder, running_batch
 
     def test_preemption_skips_a_streaming_session_turn(self):
-        """A preempted session turn keeps its row, so releasing one for a full
-        batch would admit a request that then finds no row."""
         turn = self.create_mock_req("turn", priority=0, max_new_tokens=50)
         turn.session = SimpleNamespace(streaming=True)
         self.scheduling_order(schedule_low_priority_values_first=False)
@@ -1317,10 +1318,6 @@ class TestPrefillAdder(CustomTestCase):
         return adder, running_batch, new_req
 
     def test_preemption_checks_the_ignore_eos_decodes_that_stay(self):
-        """With the radix cache off, an ignore-EOS request also needs the
-        decodes that stay to finish. The decode check is a stub that counts
-        the decodes it is shown: preemption shows it those that stay, without
-        the victims, and `add_one_req` then admits on the same answer."""
         for survivor_stays in (False, True):
             with self.subTest(survivor_stays=survivor_stays):
                 running = [self.create_mock_req("low", priority=0, max_new_tokens=16)]
@@ -1345,10 +1342,6 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(adder.can_run_list == [new_req], not survivor_stays)
 
     def test_preemption_tries_each_ignore_eos_victim_set_in_order(self):
-        """A shorter decode that stays can make room when it finishes, so
-        releasing one request may admit where releasing two does not: the
-        search tries every count in order. The decode check is a stub that
-        admits with exactly one decode staying."""
         running = [
             self.create_mock_req(rid, priority=priority, max_new_tokens=16)
             for rid, priority in (("low", 0), ("mid", 1))
@@ -1362,10 +1355,6 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.preempt_list, [running[0]])
 
     def test_ignore_eos_search_ruled_out_when_releasing_all_does_not_fit(self):
-        """A request that no release makes room for costs one check, however
-        many ignore-EOS victims run: the capacity checks without the decode
-        projection already fail with every victim released, so no smaller set
-        is tried."""
         running = [
             self.create_mock_req(f"low{i}", priority=0, max_new_tokens=16)
             for i in range(32)
@@ -1398,9 +1387,6 @@ class TestPrefillAdder(CustomTestCase):
         running_batch.retirer.retract.assert_not_called()
 
     def test_unpreemptable_state_slot_refusal_counts_against_staging(self):
-        """With the batch full `add_one_req` does not run, so a staged
-        checkpoint whose state slot no victim frees is counted against its
-        retry limit here; any other refusal is not."""
         self.scheduling_order(schedule_low_priority_values_first=False)
         for slot_fits in (False, True):
             with self.subTest(refused_for="other" if slot_fits else "state slot"):
@@ -1444,9 +1430,6 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(running_batch.retirer.retract.called, released)
 
     def test_preemption_releases_nothing_the_queue_cannot_take_back(self):
-        """A victim with no room in the waiting queue would end in a 503, so
-        the queue is asked first. A request whose re-prefill would abort is never
-        a victim."""
         for resumable, room in ((True, False), (True, True), (False, True)):
             with self.subTest(resumable=resumable, room=room):
                 low = self.create_mock_req(
@@ -1488,8 +1471,6 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(kwargs["running_batch"], 0)
 
     def test_preemption_releases_nothing_for_a_chunk_of_no_tokens(self):
-        """A chunk limit below the cut alignment runs no chunk, so no one is
-        released for it."""
         for align in (64, 1):
             with self.subTest(align=align):
                 low = self.create_mock_req("low", priority=0, max_new_tokens=16)
@@ -1507,8 +1488,6 @@ class TestPrefillAdder(CustomTestCase):
                 )
 
     def test_preemption_aborts_a_victim_that_cannot_resume(self):
-        """A victim whose release finds no KV backup or rebuild is aborted, not
-        requeued: requeueing it would resume a request whose KV is gone."""
         victim = self.create_mock_req("victim", priority=0, max_new_tokens=50)
         victim.to_finish = None
         self.scheduling_order(schedule_low_priority_values_first=False)
@@ -1700,9 +1679,6 @@ class TestPrefillAdder(CustomTestCase):
     _STATE_POOL = dict(total_bytes=28672, max_num_reqs=3, state_slots=8)
 
     def test_a_release_the_check_accepts_admits_the_request(self):
-        """Whatever the prompt and however many requests must leave for a row,
-        a real release that the check accepted admits the request in the same
-        pass (`_preempt_then_admit`), whole or as a first chunk."""
         for pool in (self._WINDOW_POOL, self._STATE_POOL):
             outcomes = set()
             for min_victims, prompt in itertools.product((0, 1, 2), range(4, 124, 8)):
@@ -1719,9 +1695,6 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertIn(0, {count for count, _ in outcomes})
 
     def test_kv_rows_a_release_would_free_are_not_counted_on(self):
-        """The check credits no KV row of a victim, so a request that only
-        those rows would make room for releases no one, though it would fit
-        once they left."""
         prompt = 80
         adder, batch, retirer = self._really_running([24, 24], **self._WINDOW_POOL)
         req = self._real_req(adder.tree_cache, prompt)
@@ -1734,13 +1707,6 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.can_run_list, [req])
 
     def test_a_requeued_victims_prefetch_takes_nothing_promised_to_the_request(self):
-        """Queueing a request may start a prefetch, which takes device memory
-        at once and keeps it while it runs: here the pages of the victim's own
-        prefix and a state slot. The pool cannot serve that and the request
-        the release was for, whose memory the batch takes after admission. So
-        the victims are queued once the batch holds its memory
-        (`Scheduler.requeue_preempted`), and it is the prefetch that goes
-        short."""
         held = 24
         adder, batch, retirer = self._really_running(
             [held], total_bytes=28672, max_num_reqs=2, state_slots=8
@@ -1810,9 +1776,6 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(list(s.waiting_queue), [victim])
 
     def test_preemption_releases_the_rows_the_batch_is_short_of(self):
-        """With the batch full, releasing one request for memory is not enough
-        when the row gate is short of more rows (rows promised to beam
-        members): preemption releases that many, or no one."""
         for promised, beam_width, released in (
             (0, None, 1),
             (1, None, 2),
@@ -1855,8 +1818,6 @@ class TestPrefillAdder(CustomTestCase):
                 )
 
     def test_victim_search_takes_the_fewest_the_check_and_the_rows_allow(self):
-        """The search returns the shortest leading run of candidates the check
-        accepts, no shorter than the rows needed, and no one when none does."""
         victims = [
             self.create_mock_req(f"v{i}", priority=i, max_new_tokens=4)
             for i in range(5)
@@ -1886,8 +1847,6 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(adder._approved_plan, expected)
 
     def test_victim_search_tries_counts_in_order_under_the_tile_budget(self):
-        """Under the HIP tile budget, releasing more can pick a chunk over the
-        cap, so the one count that fits is found when larger ones do not."""
         victims = [
             self.create_mock_req(f"v{i}", priority=0, max_new_tokens=4)
             for i in range(3)
@@ -1910,8 +1869,6 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(found, victims[:1])
 
     def test_preemption_commits_the_chunk_approved_before_the_release(self):
-        """Extra room the release leaves must not make add_one_req choose a
-        larger chunk that the compute gate then refuses."""
         running = [self.create_mock_req("low", priority=0, max_new_tokens=16)]
         adder, _ = self._shared_preemption_adder(
             running, total_bytes=1 << 20, windows=False
@@ -1948,10 +1905,6 @@ class TestPrefillAdder(CustomTestCase):
         return req
 
     def test_a_load_back_that_fails_after_a_release_recomputes(self):
-        """Victims are released for the request already, so when its host hit
-        does not load back (its reservation fails, or the load declines or
-        fails), it is admitted recomputing the hit in the same pass. A request
-        no one was released for keeps waiting for its load."""
         for failure, preempts in itertools.product(
             ("reserve", "declined", "failed"), (True, False)
         ):
@@ -2004,9 +1957,6 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(bool(released), not has_chunked_req)
 
     def test_preemption_releases_no_one_for_a_prefix_only_a_load_completes(self):
-        """State or window rows on the host are part of the prefix the request
-        matched, and a load only its own run confirms may not run: either way
-        no recompute stands in for the load, so no one is released."""
 
         def state_on_host(adder, req):
             req.mamba_host_hit_length = 1
@@ -2088,7 +2038,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_token_allocator.available_size.return_value = 1000
-        adder = self.create_adder(new_token_ratio=0.3)
+        adder = self.create_adder(estimator=DecodeTokenEstimator.fixed(0.3))
         reqs = []
         for rid, max_new_tokens, ignore_eos in (
             ("first", 10, True),
@@ -2132,7 +2082,8 @@ class TestPrefillAdder(CustomTestCase):
         def admits(available, running, candidate, new_token_ratio):
             self.mock_token_allocator.available_size.return_value = available
             adder = self.create_adder(
-                self.create_running_batch([running]), new_token_ratio=new_token_ratio
+                self.create_running_batch([running]),
+                estimator=DecodeTokenEstimator.fixed(new_token_ratio),
             )
             _add_req(adder, candidate)
             return candidate in adder.can_run_list

@@ -319,7 +319,7 @@ class SchedulerDllmMixin:
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,
-            self.new_token_ratio_tracker.current,
+            self.decode_token_estimator,
             self.max_prefill_tokens,
             self.chunked_prefill_size,
             mixed_tokens,

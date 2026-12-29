@@ -182,7 +182,6 @@ class TestAllPPLoras(CustomTestCase):
             tree_cache=tree_cache,
             token_to_kv_pool_allocator=tree_cache.token_to_kv_pool_allocator,
             req_to_token_pool=SimpleNamespace(),
-            new_token_ratio_tracker=SimpleNamespace(current=1),
             max_prefill_tokens=1,
             chunked_prefill_size=1,
             priority_scheduling_preemption_threshold=0,
