@@ -2301,6 +2301,8 @@ class KVCache(abc.ABC):
     post_capture_active: bool = False
     use_fabric_backend: bool = False
     rows_are_dcp_collapsed: bool = False
+    # Consecutive tokens per DCP rank. Whole-page pools set this to page_size.
+    dcp_interleave: int = 1
 
     @property
     def backing_owner(self):

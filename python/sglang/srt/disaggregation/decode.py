@@ -849,6 +849,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             transfer_backend=self.transfer_backend,
         )
         kv_args.page_size = self.token_to_kv_pool.page_size
+        kv_args.dcp_interleave = self.token_to_kv_pool.dcp_interleave
 
         kv_args.aux_data_ptrs, kv_args.aux_data_lens, kv_args.aux_item_lens = (
             self.metadata_buffers.get_buf_infos()

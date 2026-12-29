@@ -17,6 +17,7 @@ local-index filter, and the LSE base of each MLA backend's partials."""
 
 from typing import NamedTuple, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -60,6 +61,42 @@ def dsa_index_k_page_tokens(page_size: int) -> int:
     if dsa_shards_index_k():
         return page_size * get_parallel().attn_dcp_size
     return page_size
+
+
+class DCPLayout(msgspec.Struct, frozen=True, kw_only=True):
+    """One rank's KV placement. Page size and interleave are in physical tokens."""
+
+    size: int
+    rank: int
+    page_size: int
+    interleave_size: int = 1
+
+    def __post_init__(self):
+        if not 0 <= self.rank < self.size:
+            raise ValueError(f"Invalid DCP rank {self.rank} for size {self.size}")
+        if (
+            self.page_size < 1
+            or self.interleave_size < 1
+            or self.page_size % self.interleave_size
+        ):
+            raise ValueError(
+                f"DCP interleave {self.interleave_size} must divide physical page size {self.page_size}"
+            )
+
+    @property
+    def virtual_page_size(self) -> int:
+        return self.page_size * self.size
+
+    def owner(self, position: int) -> int:
+        return position // self.interleave_size % self.size
+
+    def local_lengths(self, lengths: torch.Tensor) -> torch.Tensor:
+        return get_dcp_lens(
+            lengths, self.size, self.rank, interleave_size=self.interleave_size
+        )
+
+    def local_indices(self, indices: torch.Tensor) -> torch.Tensor:
+        return localize_dcp_indices(indices, self.size, self.rank, self.interleave_size)
 
 
 def get_dcp_lens(

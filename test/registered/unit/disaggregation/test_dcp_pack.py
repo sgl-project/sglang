@@ -22,6 +22,7 @@ from sglang.srt.disaggregation.prefill import (
     _prefetch_last_send_indices,
 )
 from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.layers.dcp.layout import DCPLayout
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
@@ -38,6 +39,22 @@ def _plan(*, src, dst, page_size, dcp_size, dcp_rank, **kwargs):
         dcp_rank=dcp_rank,
         **kwargs,
     )
+
+
+class TestDcpPlacement(CustomTestCase):
+    def test_local_rows_match_length_at_every_prefix(self):
+        """Changing interleave must move row ownership and length boundaries together."""
+        positions = torch.arange(21)
+        for run in (1, 4):
+            for rank in range(3):
+                layout = DCPLayout(size=3, rank=rank, page_size=4, interleave_size=run)
+                owned = positions // run % 3 == rank
+                local = layout.local_indices(positions)
+                self.assertTrue(torch.equal(local >= 0, owned))
+                self.assertTrue(torch.equal(local[owned], torch.arange(owned.sum())))
+                self.assertTrue(
+                    torch.equal(layout.local_lengths(positions + 1), owned.cumsum(0))
+                )
 
 
 class TestDcpCollapsedDraftPlan(CustomTestCase):

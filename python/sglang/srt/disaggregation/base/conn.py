@@ -129,6 +129,7 @@ class KVArgs:
     # sliding-window; 0 sends all pages.
     draft_window_pages: int = 0
     page_size: int
+    dcp_interleave: int = 1
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
     # Per-rank KV heads of a paged draft KV ring; 0 without one.
