@@ -100,6 +100,33 @@ class TestDotsToolDetector(unittest.TestCase):
         )
         self.assertEqual(closing.calls, [])
 
+    def test_string_argument_keeps_whitespace_beyond_template_framing(self):
+        # The template frames each value with one newline on each side;
+        # indentation and a final newline inside are part of the string.
+        tools = [
+            _tool(
+                "edit",
+                {"old_str": {"type": "string"}, "count": {"type": "integer"}},
+            )
+        ]
+        old_str = "    if x:\n        return 1\n"
+        text = (
+            "<dots_function_call>\n"
+            '<invoke name="edit">\n'
+            f'<parameter name="old_str">\n{old_str}\n</parameter>'
+            '<parameter name="count">\n 42 \n</parameter>\n'
+            "</invoke>\n</dots_function_call>"
+        )
+
+        for result in (
+            DotsToolDetector().detect_and_parse(text, tools),
+            DotsToolDetector().parse_streaming_increment(text, tools),
+        ):
+            self.assertEqual(
+                json.loads(result.calls[0].parameters),
+                {"old_str": old_str, "count": 42},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

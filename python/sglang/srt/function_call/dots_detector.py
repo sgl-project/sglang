@@ -73,6 +73,12 @@ class DotsToolDetector(BaseFormatDetector):
                 raise
             return json_repair.loads(value)
 
+    @staticmethod
+    def _is_string_type(param_type: Any) -> bool:
+        if isinstance(param_type, list):
+            param_type = next((item for item in param_type if item != "null"), "string")
+        return str(param_type).lower() in {"string", "str", "text"}
+
     @classmethod
     def _convert_param_value(cls, value: str, param_type: Any) -> Any:
         if value.lower() == "null":
@@ -154,12 +160,19 @@ class DotsToolDetector(BaseFormatDetector):
 
         for parameter in self.parameter_regex.finditer(match.group("body")):
             param_name = self._extract_name(parameter.group("name"))
-            value = parameter.group("value").strip()
+            value = parameter.group("value")
             param_type: Any = "string"
             if param_name in properties:
                 param_type = (
                     self._resolve_param_type(properties[param_name], defs) or "string"
                 )
+            if self._is_string_type(param_type):
+                # The template frames the value with one newline on each
+                # side; any further whitespace belongs to the string.
+                if len(value) >= 2 and value.startswith("\n") and value.endswith("\n"):
+                    value = value[1:-1]
+            else:
+                value = value.strip()
             arguments[param_name] = self._convert_param_value(value, param_type)
 
         return {"name": name, "arguments": arguments}

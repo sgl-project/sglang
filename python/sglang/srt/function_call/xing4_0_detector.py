@@ -145,10 +145,13 @@ def _parse_payload(payload: str, tools: Sequence[Tool]) -> tuple[str, Dict[str, 
 
     for key, value in PARAM_REGEX.findall(params_text):
         arg_key = key.strip()
-        arg_val = value.strip()
-        if not _is_string_type(tool_name, arg_key, tools):
-            arg_val = _deserialize(arg_val)
-        arguments[arg_key] = arg_val
+        # The template writes string values with nothing around them, so
+        # their whitespace is part of the value; trim only before parsing
+        # a non-string.
+        if _is_string_type(tool_name, arg_key, tools):
+            arguments[arg_key] = value
+        else:
+            arguments[arg_key] = _deserialize(value.strip())
 
     return tool_name, arguments
 

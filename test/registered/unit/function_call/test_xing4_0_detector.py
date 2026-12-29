@@ -101,6 +101,20 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
 
         self.assertEqual(json.loads(result.calls[0].parameters), {"city": "123"})
 
+    def test_string_argument_keeps_its_whitespace(self):
+        # The template writes string values with nothing around them, so
+        # leading indentation and a final newline belong to the value.
+        city = "    Paris\n"
+        text = _tag_call("get_weather", [("city", city), ("count", " 42 ")])
+
+        result = Xing4_0Detector().detect_and_parse(text, self.tools)
+        _, streamed = _stream(text, self.tools, chunked=True)
+
+        for calls in (result.calls, streamed):
+            self.assertEqual(
+                json.loads(calls[0].parameters), {"city": city, "count": 42}
+            )
+
     def test_json_format_is_supported(self):
         text = _json_call("get_time", {"timezone": "UTC"})
 
