@@ -169,10 +169,14 @@ def opus_v41_sparse_attention(
     extra_topk_length: Optional[torch.Tensor] = None,
     csr_cache: Optional[dict] = None,
     q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    compress_ratio: Optional[int] = None,
 ) -> torch.Tensor:
     """q [n, h, 512] bf16 over the first topk_length[t] slots of indices[t] in the SWA
     cache, then those of extra_indices[t] in the compressed cache; returns [n, h, 512] bf16.
     csr_cache (one forward's dict) keeps the SWA lists' CSR, which every layer shares.
+    With compress_ratio 1 or 2 it also keeps the compressed lists' CSR, which the V4.1
+    Reuse layers share, under a key led by the ratio, which drop_folded_sparse_indices
+    clears when an index source rewrites them.
     q_rope_freqs=(freqs_real, positions): q's rope tail is not yet rotated; the q quant does it."""
     mla_sparse_prefill_v41 = aiter_mla_sparse_prefill_v41()
 
@@ -201,13 +205,30 @@ def opus_v41_sparse_attention(
     swa_idx, swa_ptr = swa_csr
     if extra_k_cache is not None:
         prefix_values, prefix_scales = _rows(extra_k_cache)
-        prefix_idx, prefix_ptr = dense_to_csr(
-            extra_indices.reshape(n, -1), extra_topk_length
-        )
+        topk_key = None
+        if csr_cache is not None and compress_ratio in (1, 2):
+            topk_key = (
+                compress_ratio,
+                "opus_topk_csr",
+                extra_indices.data_ptr(),
+                tuple(extra_indices.shape),
+                extra_topk_length.data_ptr(),
+            )
+        topk_csr = csr_cache.get(topk_key) if topk_key is not None else None
+        if topk_csr is None:
+            topk_csr = dense_to_csr(extra_indices.reshape(n, -1), extra_topk_length)
+            if topk_key is not None:
+                csr_cache[topk_key] = topk_csr
+        prefix_idx, prefix_ptr = topk_csr
     else:
         prefix_values, prefix_scales = swa_values, swa_scales
         prefix_idx = swa_idx[:1]
-        prefix_ptr = torch.zeros(n + 1, dtype=torch.int32, device=q.device)
+        zero_key = ("opus_empty_prefix_indptr", n)
+        prefix_ptr = csr_cache.get(zero_key) if csr_cache is not None else None
+        if prefix_ptr is None:
+            prefix_ptr = torch.zeros(n + 1, dtype=torch.int32, device=q.device)
+            if csr_cache is not None:
+                csr_cache[zero_key] = prefix_ptr
     return mla_sparse_prefill_v41(
         q8,
         q_scale,
