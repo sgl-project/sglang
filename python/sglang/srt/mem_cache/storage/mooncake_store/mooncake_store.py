@@ -630,6 +630,8 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    direct_tp_suffixes: tuple[str, ...] = ()
+    linker_pool_suffixes: Mapping[PoolName, list[str]] | None = None
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
@@ -1300,12 +1302,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "pp_size": self.pp_size,
             },
         }
-        # MHA keys embed the tp rank, which one scheduler cannot enumerate. MLA keys
-        # only embed the pp stage; merge_l3_layouts joins the stages.
-        if not self.is_mla_backend:
+        # A rank-sharded layout needs every physical key, not just the local rank.
+        if not self.is_mla_backend and (
+            not self.direct_tp_suffixes
+            or any(pool.dcp_sharded for pool in self.registered_pools.values())
+        ):
             layout.update(
                 enabled=False,
-                reason="External L3 lookup requires rank-replicated/MLA pools",
+                reason="External L3 lookup requires a complete set of rank suffixes",
             )
             return layout
 
@@ -1342,9 +1346,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     else PoolHitPolicy.ALL_PAGES
                 )
             )
-            suffixes, _ = self._get_hybrid_page_component_keys(
-                [""], PoolTransfer(name=pool_name)
-            )
+            pool_suffixes = self.direct_tp_suffixes
+            if not pool_suffixes or pool_name in self.pool_suffixes:
+                # The normal key builder already resolves TP-shared objects.
+                pool_suffixes = (None,)
+            suffixes = [
+                key
+                for suffix in pool_suffixes
+                for key in self._get_hybrid_page_component_keys(
+                    [""], PoolTransfer(name=pool_name), pool_suffix=suffix
+                )[0]
+            ]
             entry = {
                 "pool": str(pool_name),
                 "suffixes": suffixes,
@@ -1364,7 +1376,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         draft_pool = self.registered_pools.get(PoolName.DRAFT)
         draft_swa_pool = self.registered_pools.get(PoolName.DRAFT_SWA)
         # These auxiliary pools use TP-rank suffixes even with an MLA primary.
-        if (
+        if not self.direct_tp_suffixes and (
             PoolName.MAMBA in self.registered_pools
             or (
                 draft_pool is not None
@@ -1391,7 +1403,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         transfer: PoolTransfer,
         pool_suffix: Optional[str] = None,
     ) -> Tuple[List[str], int]:
-        # pool_suffix addresses a direct-linker entry on another PP stage.
+        # pool_suffix addresses a rank-keyed direct-linker entry on another PP stage.
+        if pool_suffix is None and self.linker_pool_suffixes is not None:
+            suffixes = self.linker_pool_suffixes[transfer.name]
+            return [f"{key}_{suffix}" for key in page_keys for suffix in suffixes], len(
+                suffixes
+            )
         if self.unified_suffixes is not None:
             # Rank-suffixed sidecar keys would break the topology-free contract.
             raise NotImplementedError(

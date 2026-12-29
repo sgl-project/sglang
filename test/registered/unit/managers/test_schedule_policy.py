@@ -17,6 +17,9 @@ from sglang.srt.managers.schedule_policies.planner import (
     SchedulePlanner,
 )
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
+from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+    ShortestPrefillTiers,
+)
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
@@ -107,14 +110,16 @@ class TestPolicyOrder(_ServerArgsTestCase):
             self.assertCountEqual(map(id, order), map(id, queue))
 
     def test_priority_scheduling_puts_the_chosen_priority_first(self):
-        for policy in ("fcfs", "lof", "lpm"):
+        for policy in ("fcfs", "lof", "lpm", "random", "routing-key"):
             for low_first in (False, True):
                 for n in (8, 200):
                     with self.subTest(policy=policy, low_first=low_first, n=n):
                         planner = _make_planner(
                             policy, priority=True, low_first=low_first
                         )
-                        order = planner.calc_priority(_mixed_queue(n))
+                        order = planner.calc_priority(
+                            _mixed_queue(n), running_reqs=_running()
+                        )
                         priorities = [r.priority for r in order]
                         self.assertEqual(
                             priorities, sorted(priorities, reverse=not low_first)
@@ -217,6 +222,73 @@ class TestSchedulePolicyMediaIdentity(CustomTestCase):
             [req.rid for req in planner.calc_priority(waiting)],
             ["first", "different-image", "other-tenant", "duplicate"],
         )
+
+
+class TestShortestPrefillTiers(_ServerArgsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.planner = _make_planner(
+            "shortest-prefill-first",
+            prefill_chunk_share_min_tokens=4096,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=16384, soft_age_s=120.0, hard_age_s=None
+            ),
+        )
+
+    def make_req(self, rid, uncached, *, entered):
+        req = _make_req(rid, "", list(range(uncached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.prefill_queue_clock = entered
+        return req
+
+    def test_admission_order_across_the_classes(self):
+        now = 1000.0
+        queue = [
+            self.make_req("rest_long", 400000, entered=now - 10),
+            self.make_req("rest_mid", 40000, entered=now - 10),
+            self.make_req("soft_newer", 300000, entered=now - 130),
+            self.make_req("soft_older", 500000, entered=now - 200),
+            self.make_req("small_big", 16384, entered=now - 1),
+            self.make_req("small", 512, entered=now - 1),
+            self.make_req("hard_newer", 20000, entered=now - 250),
+            self.make_req("hard_older", 900000, entered=now - 400),
+        ]
+        with patch.object(self.planner, "_compute_prefix_matches", return_value=set()):
+            order = [
+                r.rid for r in self.planner.calc_priority(queue, consensus_now=now)
+            ]
+        self.assertEqual(
+            order,
+            [
+                "hard_older",
+                "hard_newer",
+                "small",
+                "small_big",
+                "soft_older",
+                "soft_newer",
+                "rest_mid",
+                "rest_long",
+            ],
+        )
+
+    def test_aged_chunk_still_shares_the_pass_with_the_small_class(self):
+        now = 1000.0
+        chunk = self.make_req("chunk", 300000, entered=now - 300)
+        waiting = [
+            self.make_req("small_a", 2000, entered=now),
+            self.make_req("rest", 20000, entered=now),
+            self.make_req("small_b", 3000, entered=now),
+            self.make_req("small_c", 9000, entered=now),
+        ]
+        floor_tokens, allows = self.planner.plan_chunked_req(
+            chunk, waiting, 16384, 64, now=now
+        )
+        self.assertEqual(floor_tokens, 4096)
+        # 2048 + 3008 fit beside the 4096 floor of a 16384 pass; 9024 does not.
+        self.assertTrue(allows(waiting[0], 12288))
+        self.assertFalse(allows(waiting[1], 10240))
+        self.assertTrue(allows(waiting[2], 10240))
+        self.assertFalse(allows(waiting[3], 7232))
 
 
 class TestHrrn(CustomTestCase):
@@ -328,51 +400,65 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         page = 256
         continuation = self.make_req("continuation", 16384)
 
-        def limit(waiting, budget, planner=self.planner, processed_tokens=0):
-            return planner.next_chunk_tokens(
-                continuation, waiting, budget, page, processed_tokens=processed_tokens
+        def plan_chunk(waiting, budget, planner=self.planner, processed_tokens=0):
+            return planner.plan_chunked_req(
+                continuation,
+                waiting,
+                budget,
+                page,
+                processed_tokens=processed_tokens,
             )
 
         for works in ([512, 1024], [257], [3840]):
             with self.subTest(ranked_ahead=works):
                 waiting = [self.make_req(f"r{i}", w) for i, w in enumerate(works)]
-                cap = limit(waiting, 4096)
-                reserved = sum(ceil_div(w, page) * page for w in works)
-                self.assertEqual(cap % page, 0)
-                self.assertGreaterEqual(cap, page)
-                self.assertLessEqual(cap + reserved, 4096)
+                floor_tokens, allows = plan_chunk(waiting, 4096)
+                self.assertIsNotNone(allows)
+                self.assertEqual(floor_tokens, page)
+                rem = 4096 - floor_tokens
+                for req, w in zip(waiting, works):
+                    self.assertTrue(allows(req, rem))
+                    rem -= ceil_div(w, page) * page
         with self.subTest("a budget that is not a page multiple"):
             waiting = [self.make_req("ahead", 1000)]
-            reserved = ceil_div(1000, page) * page
-            cap = limit(waiting, 4100)
-            self.assertEqual(cap % page, 0)
-            self.assertGreaterEqual(cap, page)
-            self.assertLessEqual(cap + reserved, 4100)
+            floor_tokens, allows = plan_chunk(waiting, 4100)
+            self.assertIsNotNone(allows)
+            self.assertEqual(floor_tokens, page)
+            self.assertTrue(allows(waiting[0], 4100 - floor_tokens))
         for name, waiting, budget in [
             ("nothing waits", [], 4096),
-            ("not ranked ahead", [self.make_req("same", 16384)], 4096),
-            ("leaves the chunk no page", [self.make_req("too-large", 4096)], 4096),
             ("budget below two pages", [self.make_req("short", 1)], 256),
         ]:
             with self.subTest(name):
-                self.assertEqual(limit(waiting, budget), budget)
+                floor_tokens, allows = plan_chunk(waiting, budget)
+                self.assertEqual(floor_tokens, budget)
+                self.assertIsNone(allows)
+        for name, req in [
+            ("not ranked ahead", self.make_req("same", 16384)),
+            ("leaves the chunk no page", self.make_req("too-large", 4096)),
+        ]:
+            with self.subTest(name):
+                floor_tokens, allows = plan_chunk([req], 4096)
+                self.assertIsNotNone(allows)
+                self.assertFalse(allows(req, 4096 - floor_tokens))
         with self.subTest("aging ranks the old continuation ahead"):
             aging = _make_planner(
                 "shortest-prefill-first", shortest_prefill_aging_factor=0.5
             )
             fresh_short = self.make_req("fresh_short", 10)
             fresh_short.arrival_processed_tokens = 40000
-            self.assertEqual(
-                limit([fresh_short], 4096, planner=aging, processed_tokens=40000),
-                4096,
+            floor_tokens, allows = plan_chunk(
+                [fresh_short], 4096, planner=aging, processed_tokens=40000
             )
+            self.assertIsNotNone(allows)
+            self.assertFalse(allows(fresh_short, 4096 - floor_tokens))
 
 
 class TestForcedChunkSkip(_ServerArgsTestCase):
     def skips(self, planner, passes):
         chunked = _make_req("chunked", "", list(range(64)))
         return [
-            planner.next_chunk_tokens(chunked, [], 4096, 16, processed_tokens=0) == 0
+            planner.plan_chunked_req(chunked, [], 4096, 16, processed_tokens=0)[0] == 0
             for _ in range(passes)
         ]
 
@@ -405,6 +491,75 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         self.assertEqual(req.num_matched_prefix_tokens, 0)
         req.init_next_round_input(tree_cache)
         self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
+
+
+class TestDfsWeightWithPriority(_ServerArgsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.prefix_a = list(range(100, 164))
+        self.prefix_b = list(range(200, 264))
+        self.tree_cache = RadixCache.create_simulated()
+        for prefix in (self.prefix_a, self.prefix_b):
+            self.tree_cache.insert(
+                InsertParams(key=RadixKey(token_ids=array("q", prefix)))
+            )
+
+    def make_policy(self, *, enable_priority, low_values_first=False):
+        return _make_planner(
+            "dfs-weight",
+            tree_cache=self.tree_cache,
+            priority=enable_priority,
+            low_first=low_values_first,
+        )
+
+    def make_queue(self):
+        # Prefix A holds four requests and B one, so depth-first visits A first.
+        queue = [
+            _make_req("high_b", "", self.prefix_b + [1], priority=10),
+            _make_req("low_a0", "", self.prefix_a + [2], priority=0),
+            _make_req("high_a", "", self.prefix_a + [3], priority=10),
+            _make_req("low_a1", "", self.prefix_a + [4], priority=0),
+            _make_req("low_a2", "", self.prefix_a + [5], priority=0),
+        ]
+        for i, req in enumerate(queue):
+            req.time_stats.wait_queue_entry_time = float(i)
+        return queue
+
+    def sort(self, policy):
+        return [r.rid for r in policy.calc_priority(self.make_queue())]
+
+    def test_priority_outranks_subtree_weight(self):
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=False)),
+            ["low_a0", "high_a", "low_a1", "low_a2", "high_b"],
+        )
+        # Within a priority the depth-first order holds: high_a's subtree is heavier.
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=True)),
+            ["high_a", "high_b", "low_a0", "low_a1", "low_a2"],
+        )
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=True, low_values_first=True)),
+            ["low_a0", "low_a1", "low_a2", "high_a", "high_b"],
+        )
+
+    def test_decode_server_keeps_prealloc_prefix(self):
+        """A PD decode server sorts by priority only; matching would overwrite
+        the prefix_len and last_node set at prealloc or retraction."""
+        policy = self.make_policy(enable_priority=True)
+        queue = self.make_queue()
+        for req in queue:
+            req.prefix_len = 0
+        last_nodes = [req.last_node for req in queue]
+
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            order = policy.calc_priority(queue)
+
+        self.assertEqual(
+            [r.rid for r in order], ["high_b", "high_a", "low_a0", "low_a1", "low_a2"]
+        )
+        self.assertEqual([r.prefix_len for r in queue], [0] * len(queue))
+        self.assertEqual([r.last_node for r in queue], last_nodes)
 
 
 class TestShortestPrefillFirstWithPriority(CustomTestCase):
@@ -469,27 +624,27 @@ class TestShortestPrefillFirstWithPriority(CustomTestCase):
     def test_chunk_limit_reserves_for_higher_priority_only(self):
         policy = self.make_policy()
         # A shorter lower-priority request does not rank ahead of the chunk.
-        self.assertEqual(
-            policy.next_chunk_tokens(
-                self.make_req("high_chunk", 16384, priority=10),
-                [self.make_req("low_short", 512, priority=0)],
-                4096,
-                256,
-                processed_tokens=0,
-            ),
+        low_short = self.make_req("low_short", 512, priority=0)
+        floor_tokens, allows = policy.plan_chunked_req(
+            self.make_req("high_chunk", 16384, priority=10),
+            [low_short],
             4096,
+            256,
+            processed_tokens=0,
         )
+        self.assertIsNotNone(allows)
+        self.assertFalse(allows(low_short, 4096 - floor_tokens))
         # A longer higher-priority request does.
-        self.assertEqual(
-            policy.next_chunk_tokens(
-                self.make_req("low_chunk", 1024, priority=0),
-                [self.make_req("high_long", 2048, priority=10)],
-                4096,
-                256,
-                processed_tokens=0,
-            ),
-            2048,
+        high_long = self.make_req("high_long", 2048, priority=10)
+        floor_tokens, allows = policy.plan_chunked_req(
+            self.make_req("low_chunk", 1024, priority=0),
+            [high_long],
+            4096,
+            256,
+            processed_tokens=0,
         )
+        self.assertIsNotNone(allows)
+        self.assertTrue(allows(high_long, 4096 - floor_tokens))
 
     def test_decode_server_keeps_prealloc_prefix(self):
         """A PD decode server sorts by priority only; matching would overwrite
@@ -602,6 +757,22 @@ class TestLpmWithPriority(_ServerArgsTestCase):
 
 
 class TestInBatchPrefixCaching(_ServerArgsTestCase):
+    def test_host_hits_do_not_deprioritize_cold_requests(self):
+        """A host-only hit must not take the cold group's first slot."""
+        planner = _make_planner("lpm")
+        cache = planner.tree_cache
+        match = cache.match_prefix
+        hits = {"host": 64, "cold": 0, "boundary": 32}
+        queue = [
+            _make_req(rid, "", list(range(32)) + [i] * 40) for i, rid in enumerate(hits)
+        ]
+
+        def host_match(params):
+            return match(params)._replace(host_hit_length=hits[params.req.rid])
+
+        with patch.object(cache, "match_prefix", side_effect=host_match):
+            self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
+
     def test_differential_equivalence_against_simulated_radix_cache(self):
         rng = random.Random(2026)
         t_deprio = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD

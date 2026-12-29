@@ -68,15 +68,31 @@ def _async_d2h_top_logprobs(
 def allocate_distinct_stream(device_module, avoid_streams):
     """Draw a stream that aliases none of ``avoid_streams``.
 
-    CUDA/HIP streams come from a fixed round-robin pool, so a fresh ``Stream()``
-    may hand back one that is already in use.
+    CUDA/HIP and XPU streams come from a fixed round-robin pool, so a fresh
+    ``Stream()`` may hand back one that is already in use. ``stream_id`` names
+    the pool slot on every backend (XPU streams have no ``cuda_stream``).
     """
-    avoid = {stream.cuda_stream for stream in avoid_streams}
+    avoid = {stream.stream_id for stream in avoid_streams}
     for _ in range(65):
         stream = device_module.Stream(priority=0)
-        if stream.cuda_stream not in avoid:
+        if stream.stream_id not in avoid:
             return stream
     raise RuntimeError("Unable to allocate a distinct stream")
+
+
+def create_pp_comm_stream(*, device: str, device_module, avoid_streams):
+    """A dedicated PP communication stream, or None where overlap is unsupported."""
+    if not str(device).startswith(("cuda", "xpu")):
+        logger.warning(
+            f"SGLANG_PP_COMM_OVERLAP is ignored on {device}: PP communication "
+            "overlap runs only on CUDA, ROCm and Intel XPU."
+        )
+        return None
+    stream = allocate_distinct_stream(device_module, avoid_streams)
+    logger.info(
+        f"PP tensor communication overlap enabled on a dedicated {device} stream"
+    )
+    return stream
 
 
 def is_war_barrier_enabled() -> bool:
@@ -111,6 +127,62 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
         for chunk, row in zip(host.split([row.numel() for row in tensors]), tensors)
     )
     return [next(host_rows) if torch.is_tensor(row) else row for row in rows]
+
+
+class PinnedSmallD2HRing:
+    """Reusable pinned host buffers for small per-step async D2H copies.
+
+    Callers must finish reading a step's tensors before its slot wraps after
+    eight steps. The overlap scheduler keeps at most two results in flight.
+    """
+
+    _RING_SIZE = 8
+    _MAX_NUMEL = 4096
+
+    def __init__(self) -> None:
+        self._step_idx = 0
+        self._slots: dict[tuple[str, torch.dtype], list[torch.Tensor]] = {}
+        self._pin_available: dict[str, bool] = {}
+
+    def next_slot(self) -> int:
+        idx = self._step_idx
+        self._step_idx = (idx + 1) & (self._RING_SIZE - 1)
+        return idx
+
+    def copy(
+        self,
+        slot_idx: int,
+        name: str,
+        tensor: torch.Tensor,
+        stream,
+    ) -> torch.Tensor:
+        dev_type = tensor.device.type
+        if dev_type == "cpu":
+            return tensor
+        pin_ok = self._pin_available.get(dev_type)
+        if pin_ok is None:
+            pin_ok = is_pin_memory_available(tensor.device)
+            self._pin_available[dev_type] = pin_ok
+        numel = tensor.numel()
+        if numel > self._MAX_NUMEL or not tensor.is_contiguous() or not pin_ok:
+            return _async_d2h(tensor)
+        key = (name, tensor.dtype)
+        ring = self._slots.get(key)
+        if ring is None:
+            cap = max(numel, 64)
+            ring = [
+                torch.empty((cap,), dtype=tensor.dtype, pin_memory=True)
+                for _ in range(self._RING_SIZE)
+            ]
+            self._slots[key] = ring
+        buf = ring[slot_idx]
+        if buf.numel() < numel:
+            buf = torch.empty((numel,), dtype=tensor.dtype, pin_memory=True)
+            ring[slot_idx] = buf
+        host = buf[:numel].view(tensor.shape)
+        host.copy_(tensor, non_blocking=True)
+        tensor.record_stream(stream)
+        return host
 
 
 class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
@@ -281,7 +353,13 @@ class GenerationBatchResult:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
     @torch.profiler.record_function("copy_result_to_cpu")
-    def copy_to_cpu(self, return_logprob: bool, return_hidden_states: bool = True):
+    def copy_to_cpu(
+        self,
+        return_logprob: bool,
+        return_hidden_states: bool = True,
+        pinned_ring: Optional[PinnedSmallD2HRing] = None,
+        copy_stream=None,
+    ):
         """Copy tensors to CPU in overlap scheduling.
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
@@ -320,16 +398,34 @@ class GenerationBatchResult:
             if self.dllm_output_ready is not None:
                 self.dllm_decision_ready = torch.cuda.Event()
                 self.dllm_decision_ready.record()
-        self.next_token_ids = _async_d2h(self.next_token_ids)
+        if pinned_ring is not None and copy_stream is not None:
+            slot_idx = pinned_ring.next_slot()
+            self.next_token_ids = pinned_ring.copy(
+                slot_idx, "next_token_ids", self.next_token_ids, copy_stream
+            )
+            if self.accept_lens is not None:
+                self.accept_lens = pinned_ring.copy(
+                    slot_idx, "accept_lens", self.accept_lens, copy_stream
+                )
+            if self.block_accept_lens is not None:
+                self.block_accept_lens = pinned_ring.copy(
+                    slot_idx, "block_accept_lens", self.block_accept_lens, copy_stream
+                )
+            if self.cap_lens is not None:
+                self.cap_lens = pinned_ring.copy(
+                    slot_idx, "cap_lens", self.cap_lens, copy_stream
+                )
+        else:
+            self.next_token_ids = _async_d2h(self.next_token_ids)
 
-        if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+            if self.accept_lens is not None:
+                self.accept_lens = _async_d2h(self.accept_lens)
 
-        if self.block_accept_lens is not None:
-            self.block_accept_lens = _async_d2h(self.block_accept_lens)
+            if self.block_accept_lens is not None:
+                self.block_accept_lens = _async_d2h(self.block_accept_lens)
 
-        if self.cap_lens is not None:
-            self.cap_lens = _async_d2h(self.cap_lens)
+            if self.cap_lens is not None:
+                self.cap_lens = _async_d2h(self.cap_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so
@@ -548,6 +644,11 @@ def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
         "input_token_logprobs": result.logits_output.input_token_logprobs,
         "input_top_logprobs_val": result.logits_output.input_top_logprobs_val,
         "input_top_logprobs_idx": result.logits_output.input_top_logprobs_idx,
+        **(
+            {"input_logprob_columns": logits_output.input_logprob_columns}
+            if logits_output.input_logprob_columns is not None
+            else {}
+        ),
         "input_token_ids_logprobs_val": result.logits_output.input_token_ids_logprobs_val,
         "input_token_ids_logprobs_idx": result.logits_output.input_token_ids_logprobs_idx,
     }
@@ -630,6 +731,7 @@ def get_logprob_from_pp_outputs(
         input_token_logprobs=next_pp_outputs["input_token_logprobs"],
         input_top_logprobs_val=next_pp_outputs["input_top_logprobs_val"],
         input_top_logprobs_idx=next_pp_outputs["input_top_logprobs_idx"],
+        input_logprob_columns=next_pp_outputs.tensors.get("input_logprob_columns"),
         input_token_ids_logprobs_val=next_pp_outputs["input_token_ids_logprobs_val"],
         input_token_ids_logprobs_idx=next_pp_outputs["input_token_ids_logprobs_idx"],
     )
