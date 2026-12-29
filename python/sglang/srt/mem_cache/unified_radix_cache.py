@@ -3506,6 +3506,8 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
+        *,
+        load_request_state: bool = True,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
@@ -3520,7 +3522,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # Let each component pre-allocate per-request state for the load-back;
         # the finally below lets components recover it unless the load succeeds.
         preps: dict[ComponentType, PrepareLoadBackResult] = {
-            comp.component_type: comp.prepare_load_back(node_id, req=req)
+            comp.component_type: comp.prepare_load_back(
+                node_id, req=req, load_request_state=load_request_state
+            )
             for comp in self._components_tuple
         }
         success = False
@@ -3532,11 +3536,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,
+                load_request_state=load_request_state,
             )
             return success
         finally:
             for comp in self._components_tuple:
-                comp.finalize_load_back(req, preps[comp.component_type], success)
+                comp.finalize_load_back(
+                    req,
+                    preps[comp.component_type],
+                    success,
+                    load_request_state=load_request_state,
+                )
 
     def _load_back_transfers(
         self,
@@ -3547,9 +3557,12 @@ class UnifiedRadixCache(BasePrefixCache):
         result: IncLockRefResult,
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
+        load_request_state: bool = True,
     ) -> bool:
         # Build the KV + per-component aux transfers.
-        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
+        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(
+            node_id, req=req, load_request_state=load_request_state
+        )
         kv_tokens = len(kv_xfer.host_indices)
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
@@ -6139,7 +6152,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 and not self.tree_core.is_full_device_evicted(best_match_node_id)
             ):
                 return None
-            if self.load_back(best_match_node_id, mem_quota, req=req):
+            if self.load_back(
+                best_match_node_id,
+                mem_quota,
+                req=req,
+                load_request_state=params.load_request_state,
+            ):
                 req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id

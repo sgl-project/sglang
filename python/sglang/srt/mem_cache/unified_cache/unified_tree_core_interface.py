@@ -732,9 +732,16 @@ class UnifiedTreeCoreInterface(ABC):
 
     @abstractmethod
     def build_load_back_spec(
-        self, node_id: NodeId, req: Optional[Req] = None
+        self,
+        node_id: NodeId,
+        req: Optional[Req] = None,
+        *,
+        load_request_state: bool = True,
     ) -> tuple[PoolTransfer, dict[ComponentType, list[PoolTransfer]]]:
-        """Build the H->D load-back KV transfer plus per-component aux transfers."""
+        """Build the H->D load-back KV transfer plus per-component aux transfers.
+
+        ``load_request_state`` False keeps the request's own state slot out of
+        the spec: another writer owns it."""
         ...
 
     @abstractmethod

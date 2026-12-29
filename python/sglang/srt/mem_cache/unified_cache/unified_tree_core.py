@@ -3038,11 +3038,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
 
     def build_load_back_spec(
-        self, node_id: NodeId, req: Optional[Req] = None
+        self,
+        node_id: NodeId,
+        req: Optional[Req] = None,
+        *,
+        load_request_state: bool = True,
     ) -> tuple[PoolTransfer, dict[ComponentType, list[PoolTransfer]]]:
         """Build the H->D load-back KV transfer plus per-component aux transfers."""
         # Component hooks take primitives, not Req: extract its fields here.
-        mamba_pool_idx = req.kv.mamba_pool_idx if req is not None else None
+        # Without load_request_state the request's slot stays out of the spec,
+        # so the restore brings back the cache's copy alone.
+        mamba_pool_idx = (
+            req.kv.mamba_pool_idx if req is not None and load_request_state else None
+        )
         node = self.node_by_id(node_id)
         kv_xfer = self.components_by_type[BASE_COMPONENT_TYPE].build_hicache_transfers(
             node, CacheTransferPhase.LOAD_BACK

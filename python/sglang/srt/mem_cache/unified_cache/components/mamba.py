@@ -1418,9 +1418,11 @@ class MambaComponent(TreeComponent):
         node_id: NodeId,
         *,
         req: Optional[Req] = None,
+        load_request_state: bool = True,
     ) -> PrepareLoadBackResult:
         if (
             req is None
+            or not load_request_state
             or req.kv.holds_mamba
             or not self.tree_core.component_has_host_value_only(
                 node_id, self.component_type
@@ -1442,9 +1444,19 @@ class MambaComponent(TreeComponent):
         return dst
 
     def finalize_load_back(
-        self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
+        self,
+        req: Optional[Req],
+        prep: PrepareLoadBackResult,
+        success: bool,
+        *,
+        load_request_state: bool = True,
     ) -> None:
         if req is None:
+            return
+        if not load_request_state:
+            # Another writer owns the request's state slot: the load-back
+            # restored the cache's copy alone, so neither the replay cursor nor
+            # a deferred CoW may be retargeted at that slot.
             return
         if success:
             # A host checkpoint may have filled a slot kept from an earlier

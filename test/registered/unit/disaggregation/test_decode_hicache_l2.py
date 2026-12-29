@@ -120,6 +120,16 @@ class _Queue(DecodeHiCachePreallocMixin, DecodeHiCacheTransferMixin):
         self._take_whole_promised_prefix()
 
 
+class _ProbeCache(UnifiedRadixCache):
+    """Records the state-write permission the queue asks a load-back for."""
+
+    load_request_state_asked = None
+
+    def init_load_back(self, params):
+        self.load_request_state_asked = params.load_request_state
+        return super().init_load_back(params)
+
+
 class TestDecodeHiCacheL2(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -132,7 +142,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
         self.pool = ReqToTokenPool(
             size=8, row_width=1024, device="cpu", enable_memory_saver=False
         )
-        self.cache = UnifiedRadixCache(
+        self.cache = _ProbeCache(
             CacheInitParams(
                 disable=False,
                 # _backup builds actions by hand, which the Rust core does not expose.
@@ -304,6 +314,22 @@ class TestDecodeHiCacheL2(CustomTestCase):
         for dr in (loader, follower):
             self.queue._commit_hicache_local_restore_to_req(dr)
             self.cache.unlock(dr.req.lock)
+        self.cache.sanity_check()
+
+    def test_the_restore_leaves_the_request_state_to_the_peer(self):
+        """Prefill writes this request's recurrent state slot, so the load-back
+        the queue asks for restores the cache's copy alone."""
+        self._host_prefix()
+        dr = self._request(0)
+
+        self.queue._process_hicache_local_restores([dr])
+
+        self.assertFalse(self.cache.load_request_state_asked)
+        self._complete()
+        self.queue._process_hicache_local_restores([dr])
+        self.queue._commit_hicache_local_restore_to_req(dr)
+        self.assertEqual(dr.req.prefix_len, 256)
+        self.cache.unlock(dr.req.lock)
         self.cache.sanity_check()
 
     def test_a_short_host_tail_is_restored_not_refused(self):

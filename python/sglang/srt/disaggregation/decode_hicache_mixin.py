@@ -267,6 +267,10 @@ class DecodeHiCacheTransferMixin:
                     best_match_node=rematch.best_match_node,
                     host_hit_length=rematch.host_hit_length,
                     req=dr.req,
+                    # Prefill writes this request's state slot and nothing
+                    # orders the two writes, so the restore takes the cache's
+                    # copy of the prefix checkpoint and leaves the slot alone.
+                    load_request_state=False,
                 )
             )
         finally:
