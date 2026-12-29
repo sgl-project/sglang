@@ -1,7 +1,9 @@
 """The prefill bf16x3 router kernel fits the LDS of every ROCm target it launches on:
 compiled offline for gfx942 (64 KB) and gfx950 (160 KB), no GPU needed."""
 
+import inspect
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,7 +12,6 @@ from triton.backends import backends
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from sglang.kernels.ops.gemm import inkling2_linear as linear
 from sglang.kernels.ops.gemm import router_gemm_fp32 as router
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -26,12 +27,15 @@ DEVICE = torch.device("cuda", 0)
 
 @pytest.fixture
 def arch(monkeypatch, request):
-    monkeypatch.setattr(linear, "_is_hip", True)
-    monkeypatch.setattr(
-        linear,
-        "lds_layout",
-        lambda device: (LDS_BYTES[request.param], request.param == "gfx942"),
-    )
+    monkeypatch.delenv("TRITON_HIP_USE_ASYNC_COPY", raising=False)
+    # Fake the device below lds_layout, in whichever module defines the helper.
+    helper = inspect.getmodule(router.fit_num_stages)
+    monkeypatch.setattr(helper, "_is_hip", True)
+    monkeypatch.setattr(helper, "lds_layout", helper.lds_layout.__wrapped__)
+    props = {"max_shared_mem": LDS_BYTES[request.param], "arch": request.param}
+    utils = SimpleNamespace(get_device_properties=lambda device: props)
+    driver = SimpleNamespace(active=SimpleNamespace(utils=utils))
+    monkeypatch.setattr(triton.runtime, "driver", driver)
     return request.param
 
 
