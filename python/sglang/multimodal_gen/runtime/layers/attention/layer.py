@@ -360,6 +360,23 @@ def blocked_mask_from_sdpa_mask(mask: torch.Tensor) -> torch.Tensor:
     return mask != 0
 
 
+def sdpa_bool_mask(blocked: torch.Tensor, *, device: torch.device) -> torch.Tensor:
+    """Turn a True-blocks mask into the boolean mask SDPA attends under.
+
+    SDPA is markedly slower given a float additive mask than a boolean one at
+    the same shape, and a binary mask loses nothing in the conversion. Query
+    rows that block every key come out zero-filled rather than carrying the
+    uniform average a large-but-finite additive mask yields, so only use this
+    where those rows are dropped or ignored downstream.
+    """
+    mask = (~blocked).to(device=device)
+    if mask.dim() == 2:
+        return mask[:, None, None, :]
+    if mask.dim() == 3:
+        return mask[:, None, :, :]
+    return mask
+
+
 def build_varlen_mask_meta(
     key_mask: torch.Tensor,
 ) -> dict:
@@ -961,12 +978,13 @@ class LocalAttention(nn.Module):
                 raise NotImplementedError(
                     "Skip Softmax does not support LocalAttention masks."
                 )
-            if mask_is_binary:
+            blocked = blocked_mask_from_sdpa_mask(attn_mask) if mask_is_binary else None
+            if blocked is not None:
                 fused_output = self.attn_impl.forward_masked(
                     q,
                     k,
                     v,
-                    blocked_mask=blocked_mask_from_sdpa_mask(attn_mask),
+                    blocked_mask=blocked,
                     attn_metadata=ctx_attn_metadata,
                 )
                 if fused_output is not None:
@@ -974,7 +992,11 @@ class LocalAttention(nn.Module):
             q_ = q.transpose(1, 2)
             k_ = k.transpose(1, 2)
             v_ = v.transpose(1, 2)
-            mask = prepare_sdpa_mask(attn_mask, dtype=q_.dtype, device=q_.device)
+            mask = (
+                sdpa_bool_mask(blocked, device=q_.device)
+                if blocked is not None
+                else prepare_sdpa_mask(attn_mask, dtype=q_.dtype, device=q_.device)
+            )
 
             if q_.shape[1] != k_.shape[1] and not native_masked_gqa:
                 repeat_factor = q_.shape[1] // k_.shape[1]
