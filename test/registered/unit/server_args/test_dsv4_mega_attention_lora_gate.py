@@ -16,6 +16,11 @@ from unittest.mock import patch
 import msgspec
 
 from sglang.srt.arg_groups import deepseek_v4_hook
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -45,6 +50,43 @@ def _auto_backend(**fields):
         ),
     ):
         return deepseek_v4_hook._default_dsv4_attention_backend(sa)
+
+
+class TestRoutedExpertsCaptureReplayGate(unittest.TestCase):
+    def test_routed_experts_capture_disables_and_rejects_swa_bounded_replay(self):
+        """Decoder replay trims rows and encoder replay prepends them, while
+        routed-experts capture and forcing cover the full extend."""
+        graph = CudaGraphConfig(prefill=PhaseConfig(backend=Backend.DISABLED))
+        with (
+            patch(f"{_ENV_GATE}.is_unified_kv_triton", return_value=False),
+            patch.object(deepseek_v4_hook, "get_platform") as platform,
+        ):
+            platform.return_value = SimpleNamespace(is_cuda=True, is_hip=False)
+            for capture in (False, True):
+                sa = _v41_args(
+                    cuda_graph_config=graph,
+                    enable_return_routed_experts=capture,
+                )
+                deepseek_v4_hook.validate_deepseek_v41_features(sa)
+                view = deepseek_v4_hook.resolving_view(sa)
+                self.assertEqual(view.enable_decoder_swa_bounded_replay, not capture)
+                self.assertFalse(view.enable_encoder_swa_bounded_replay)
+
+            for mode in ("decoder", "encoder"):
+                sa = _v41_args(
+                    cuda_graph_config=graph,
+                    enable_return_routed_experts=True,
+                    enable_decoder_swa_bounded_replay=mode == "decoder",
+                    enable_encoder_swa_bounded_replay=mode == "encoder",
+                )
+                with (
+                    self.subTest(mode=mode),
+                    self.assertRaisesRegex(
+                        ValueError,
+                        f"--enable-{mode}-swa-bounded-replay.*routed-experts capture",
+                    ),
+                ):
+                    deepseek_v4_hook.validate_deepseek_v41_features(sa)
 
 
 class TestMegaAttentionLoraGate(unittest.TestCase):
