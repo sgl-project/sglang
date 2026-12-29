@@ -427,8 +427,8 @@ class ReqState:
     text: str = ""
     text_chunks: List[str] = dataclasses.field(default_factory=list)
 
-    # Whether responses carry the sampling fields; read for every streamed row,
-    # so it is decided once from the request's flags, which never change.
+    # Whether the request sets either sampling flag; read for every streamed
+    # row, so it is decided once.
     sampling_output_requested: bool = dataclasses.field(init=False, default=False)
 
     def __post_init__(self):

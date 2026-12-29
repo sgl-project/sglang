@@ -80,6 +80,7 @@ def request(history=(), *, rid=None, **params):
         vocab_size=None,
         penalty_index=None,
         return_logprob=False,
+        return_sampling_logprobs=False,
         return_sampling_mask=False,
         custom_logit_processor=None,
         input_embeds=None,

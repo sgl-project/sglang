@@ -714,6 +714,8 @@ class SpecGrammarKit:
 
 class SpecSamplingMaskKit:
     def test_sampling_mask(self):
+        returns_logprobs = [True, True, False, True]
+        returns_mask = [True, True, True, False]
         response = requests.post(
             self.base_url + "/generate",
             json={
@@ -735,8 +737,8 @@ class SpecSamplingMaskKit:
                 ]
                 * 2,
                 "return_logprob": True,
-                "return_sampling_logprobs": True,
-                "return_sampling_mask": True,
+                "return_sampling_logprobs": returns_logprobs,
+                "return_sampling_mask": returns_mask,
             },
             # SAIL JIT uses sailify and mixed-architecture compilation, which takes
             # longer; extend the request timeout on SAIL.
@@ -748,15 +750,27 @@ class SpecSamplingMaskKit:
         for request_idx, output in enumerate(outputs):
             output_ids = output["output_ids"]
             meta_info = output["meta_info"]
-            mask_rows = meta_info["output_sampling_mask_logprobs"]
-            logprobs = meta_info["output_token_sampling_logprobs"]
+            logprobs = meta_info.get("output_token_sampling_logprobs")
+            mask_rows = meta_info.get("output_sampling_mask_logprobs")
             self.assertEqual(len(output_ids), 7)
+            self.assertEqual(logprobs is not None, returns_logprobs[request_idx])
+            self.assertEqual(mask_rows is not None, returns_mask[request_idx])
+            if logprobs is not None:
+                self.assertEqual(len(logprobs), len(output_ids))
+                self.assertTrue(all(math.isfinite(value) for value in logprobs))
+            if mask_rows is None:
+                continue
             self.assertEqual(len(mask_rows), len(output_ids))
-            self.assertEqual(len(logprobs), len(output_ids))
-            for output_id, mask_row, logprob in zip(output_ids, mask_rows, logprobs):
+            for token_idx, (output_id, mask_row) in enumerate(
+                zip(output_ids, mask_rows)
+            ):
                 support = {token_id: value for value, token_id in mask_row}
                 self.assertEqual(len(support), len(mask_row))
-                self.assertAlmostEqual(support[output_id], logprob, places=5)
+                self.assertIn(output_id, support)
+                if logprobs is not None:
+                    self.assertAlmostEqual(
+                        support[output_id], logprobs[token_idx], places=5
+                    )
                 self.assertTrue(all(math.isfinite(value) for value in support.values()))
                 self.assertAlmostEqual(
                     sum(math.exp(value) for value in support.values()), 1.0, places=5
