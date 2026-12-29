@@ -117,6 +117,7 @@ class TestReqKvLengthMethods(CustomTestCase):
             mamba_last_track_seqlen=8,
             mamba_prev_track_seqlen=4,
             mamba_needs_clear=True,
+            mamba_linker_prefix_len=8,
         )
         kv.set_evicted_seqlen(ComponentType.SWA, 6)
         reset = {
@@ -132,6 +133,7 @@ class TestReqKvLengthMethods(CustomTestCase):
             "mamba_prev_track_seqlen",
             "mamba_cow_src_index",
             "mamba_needs_clear",
+            "mamba_linker_prefix_len",
         }
         fresh = ReqKvInfo()
         before = {f.name: getattr(kv, f.name) for f in dataclasses.fields(kv)}
