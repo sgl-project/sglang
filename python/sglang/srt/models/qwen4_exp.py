@@ -3,9 +3,10 @@
 import math
 import os
 import re
+import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import cached_property, partial
+from functools import partial
 from typing import Any, Iterable, Optional, Set, Tuple, Union
 
 import msgspec
@@ -125,6 +126,7 @@ from sglang.srt.models.qwen3_5 import (
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_forward,
     get_memory,
     get_model,
@@ -1344,24 +1346,12 @@ class Qwen4ExpPLELayer(nn.Module):
             bias=False,
         )
         nn.init.zeros_(self.conv1d.weight)
-        self._offload_embedding = bool(config.ple_offload_embedding)
-        if get_parallel().pp_size == 1:
-            self._prefetch_stream = self._make_prefetch_stream()
+        self._prefetch_stream = (
+            torch.get_device_module().Stream() if config.ple_offload_embedding else None
+        )
         self._graph_prefetch_buffers = {}
         self._eager_prefetch_buffer = None
         self._prefetch_state = None
-
-    def _make_prefetch_stream(self) -> Optional[torch.Stream]:
-        return torch.get_device_module().Stream() if self._offload_embedding else None
-
-    @cached_property
-    def _prefetch_stream(self) -> Optional[torch.Stream]:
-        # With a pipeline, read first by a forward, once the PP transport is settled. A
-        # gather on its own stream waits there for the previous forward, which the PP copy
-        # engine avoids.
-        if get_parallel().pp_transport_backend == "copy_engine":
-            return None
-        return self._make_prefetch_stream()
 
     def _apply_ple_norm(self, norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
         y = norm(x.flatten(-2, -1))
@@ -1611,20 +1601,28 @@ class Qwen4ExpPLELayer(nn.Module):
         output_view = prefetched.view(lookup_tokens, self.ple_embedding.ngram_heads, -1)
         offloaded_embedding = self.ple_embedding.ngram_embedding
 
-        stream = self._prefetch_stream
-        stream.wait_stream(torch.get_device_module().current_stream())
-        lookup_ids.record_stream(stream)
+        current_stream = torch.get_device_module().current_stream()
+        if (
+            get_parallel().pp_size > 1
+            and _get_ple_forward_mode(forward_batch) == ForwardMode.EXTEND
+        ):
+            # A PP stage queues several prefills; a side stream would wait behind them all.
+            stream = current_stream
+        else:
+            stream = self._prefetch_stream
+            stream.wait_stream(current_stream)
+            lookup_ids.record_stream(stream)
         with torch.get_device_module().stream(stream):
             offloaded_embedding.gather(lookup_ids, out=output_view)
-        self._prefetch_state = prefetched, semantic_tokens, physical_tokens
+        self._prefetch_state = prefetched, semantic_tokens, physical_tokens, stream
 
     def _consume_prefetched_embeddings(
         self, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         if self._prefetch_state is None:
             raise RuntimeError("PLE prefetch state is missing")
-        embeddings, semantic_tokens, physical_tokens = self._prefetch_state
-        torch.get_device_module().current_stream().wait_stream(self._prefetch_stream)
+        embeddings, semantic_tokens, physical_tokens, stream = self._prefetch_state
+        torch.get_device_module().current_stream().wait_stream(stream)
         embeddings = self.ple_embedding.ngram_embedding.reduce(embeddings)
         embeddings = embeddings * self.ple_embedding.ngram_embedding.weight_scale
         embeddings = self.ple_embedding._finish_embedding_lookup(
@@ -1639,7 +1637,7 @@ class Qwen4ExpPLELayer(nn.Module):
     def drop_prefetch(self) -> None:
         if self._prefetch_state is not None:
             torch.get_device_module().current_stream().wait_stream(
-                self._prefetch_stream
+                self._prefetch_state[-1]
             )
             self._prefetch_state = None
 
@@ -2507,6 +2505,25 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         self.layers[self.start_layer].attn_hyper_connection.prewarm_fused_hc()
         if self.pp_group.is_last_rank:
             self.hyper_connection_mixer.prewarm_fused_hc()
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        super().prepare_before_cuda_graph_capture(model_runner)
+        if get_disagg().disaggregation_mode == "decode":
+            return
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            if isinstance(layer, Qwen4ExpAttentionDecoderLayer) and layer.is_qsa:
+                # Every layer runs the same kernels.
+                start = time.perf_counter()
+                model_runner.attn_backend.resolve(
+                    ForwardMode.EXTEND
+                ).precompile_prefill_kernels(
+                    layer.attn, layer.indexer, model_runner.dtype
+                )
+                logger.info(
+                    "Precompiled Qwen4 prefill kernels in %.1f s",
+                    time.perf_counter() - start,
+                )
+                break
 
     def forward(
         self,

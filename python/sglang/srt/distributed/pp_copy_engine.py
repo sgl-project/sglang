@@ -15,11 +15,7 @@ Copies run on copy engines (cuMemcpyDtoDAsync) and a wait is a stream memory ope
 so a receive posted early holds no SM while the forward runs, unlike an NCCL receive
 kernel. A neighbour's flag is written as NCCL's copy-engine collectives do it: a fenced
 write to a word of this rank's own memory, then a copy of that word.
-No stream but the forward's holds compute work that waits for a forward: on Hopper such
-work can add over 1 us to the launch of each of the running forward's kernels. A copy
-within the GPU is compute work, so a send goes behind its forward on the same stream; a
-receive only waits, copies between GPUs and writes flags. The exception is the NCCL send
-of the last stage's outputs, for a batch whose outputs go around the ring.
+Staging on the forward stream orders the copy before graph outputs are reused.
 The metadata of every message (keys, shapes, dtypes, offsets) travels on the PP group's
 CPU channel, in send order.
 """
@@ -251,9 +247,7 @@ class PPCopyEngineTransport:
     def send(
         self, tensors: Sequence[Tuple[str, torch.Tensor]]
     ) -> Optional[CopyEngineDescriptor]:
-        """Stage the last forward's `tensors` for the next rank, before anything later
-        on the forward stream reuses them. Returns the descriptor to send on the CPU
-        channel, or None when they do not fit."""
+        """Stage on the producing stream, or return None if the message does not fit."""
         entries, end = plan_layout(tensors)
         if end > self._staging_bytes:
             return None
@@ -318,7 +312,7 @@ class PPCopyEngineTransport:
         return out, done
 
 
-def connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
+def _connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
     """Create the PP ring's NCCL pair communicators now: NCCL creates one on first use
     and blocks the host until the peer joins, which a fallback would otherwise do
     mid-run, while the ring's gloo sends may wait on this host. One global pair order
@@ -456,6 +450,9 @@ def set_up_pp_copy_engine(
     refusal = _vote(cpu_group, refusal)
     if refusal is not None:
         return None, refusal
+    _connect_nccl_neighbours(
+        group=device_group, rank=rank, world_size=world_size, device=device
+    )
     transport, refusal = _check_ring(
         staging=staging,
         flags=flags,

@@ -211,7 +211,6 @@ def _local_batch(reqs=None, **overrides):
     fields = dict(
         forward_mode=ForwardMode.EXTEND,
         reqs=[_local_req()] if reqs is None else reqs,
-        chunked_req=None,
         pp_linker_load=False,
         return_logprob=False,
         spec_info=object(),

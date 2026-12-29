@@ -28,7 +28,10 @@ from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
@@ -69,12 +72,14 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
+    get_parallel,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
@@ -710,6 +715,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_retained_recurrent_state: bool = True
     # TritonGDNKernel binds the XPU kernels on XPU.
     request_scratch_refused_on_xpu: bool = True
+
+    def _snapshot_prefill_shared_reads(
+        self, forward_batch: ForwardBatch
+    ) -> SharedReadEnds:
+        # Int8 checkpointing can copy a tracking slot while the forward writes it.
+        if (
+            not isinstance(self.token_to_kv_pool, QSATokenToKVPool)
+            or not is_cuda()
+            or get_parallel().tp_size != 1
+            or get_exec().mamba.enable_int8_mamba_checkpoint
+        ):
+            return SharedReadEnds.UNKNOWN
+        # Eager metadata already resolved both working and tracking slots.
+        return SharedReadEnds.PRE_REPLAY
 
     def _arena_verify_indices(
         self,

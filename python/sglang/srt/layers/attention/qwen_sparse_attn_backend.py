@@ -18,7 +18,10 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -36,8 +39,10 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.mqa import precompile_qsa_mqa_prefill_relative
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
+    precompile_sparse_gqa_paged_prefill,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_fa3_page_table_triton,
     qwen_sparse_fp4_kv_gather_paged_triton,
@@ -65,8 +70,15 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
+    is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -1135,6 +1147,37 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         self.forward_metadata = metadata
 
+    def _can_use_prefill_snapshot(self, forward_batch) -> bool:
+        metadata = self.forward_metadata
+        if (
+            self.runner is None
+            or not is_cuda()
+            or get_parallel().tp_size != 1
+            or not forward_batch.seq_lens.is_cuda
+            or forward_batch.logical_forward_mode != ForwardMode.EXTEND
+            or forward_batch.eager_mixed_as_extend
+            or is_in_breakable_cuda_graph()
+            or is_in_tc_piecewise_cuda_graph()
+            or metadata is None
+            or metadata.is_cuda_graph
+        ):
+            return False
+
+        # Paged prefill falls back to the live table if the copied rows are too short.
+        lengths = metadata.indexer_metadata.prefill_sequence_lengths_cpu
+        table = metadata.token_slot_table
+        return (
+            lengths is not None
+            and table.device == forward_batch.seq_lens.device
+            and table.shape[0] >= len(forward_batch.seq_lens_cpu)
+            and table.shape[1] >= max(lengths, default=1)
+        )
+
+    def _snapshot_prefill_shared_reads(self, forward_batch) -> SharedReadEnds:
+        if self._can_use_prefill_snapshot(forward_batch):
+            return SharedReadEnds.PRE_REPLAY
+        return SharedReadEnds.UNKNOWN
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch,
@@ -1917,6 +1960,33 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return self._finish_output(output, q.dtype, output_gate)
 
+    def precompile_prefill_kernels(self, attn, indexer, q_dtype) -> None:
+        """Compile the variants that start-up batches miss: they reach only some
+        key-split levels of the scorer and, without a prefix, no paged prefill."""
+        precompile_qsa_mqa_prefill_relative(
+            indexer.index_n_heads,
+            indexer.index_head_dim,
+            self.token_to_kv_pool.qsa_compressed_dtype,
+            self.device,
+        )
+        if self._fp4_kv(attn.layer_id) is None:
+            kv = self.token_to_kv_pool.layer_router.read(attn.layer_id)
+            # The offsets' type is a compile key: int64 from a cumsum, int32 from
+            # prefill CP.
+            offsets_dtypes = [torch.int64]
+            if get_parallel().attn_cp_size > 1:
+                offsets_dtypes.append(torch.int32)
+            for offsets_dtype in offsets_dtypes:
+                precompile_sparse_gqa_paged_prefill(
+                    kv.key(),
+                    kv.value(),
+                    attn.tp_q_head_num,
+                    attn.head_dim,
+                    indexer.token_topk + indexer.compress_ratio - 1,
+                    q_dtype,
+                    offsets_dtype,
+                )
+
     def _forward_extend(
         self,
         q: torch.Tensor,
@@ -2149,14 +2219,21 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
-        req_to_token = self.req_to_token_pool.req_to_token
         req_indices = forward_batch.req_pool_indices
-        if self._kv_shard_pool is not None:
-            # The getters return the KV-shard scratch; address it by batch row.
-            req_to_token = self._resolve_metadata(forward_batch).kv_shard_slot_table
+        if self._kv_shard_pool is not None or self._can_use_prefill_snapshot(
+            forward_batch
+        ):
+            # Both the shard scratch and the eager snapshot use batch-local rows.
+            req_to_token = (
+                self._resolve_metadata(forward_batch).kv_shard_slot_table
+                if self._kv_shard_pool is not None
+                else metadata.token_slot_table
+            )
             req_indices = torch.arange(
                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
             )
+        else:
+            req_to_token = self.req_to_token_pool.req_to_token
         if fp4_kv is None:
             k_cache = pool.layer_router.read(layer.layer_id).key()
             v_cache = pool.layer_router.read(layer.layer_id).value()

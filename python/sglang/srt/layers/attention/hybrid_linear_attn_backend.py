@@ -1939,6 +1939,21 @@ class HybridLinearAttnBackend(AttentionBackend):
             b.shared_read_ends(fm) for b in self.attn_backend_list
         )
 
+    def _snapshot_prefill_shared_reads(
+        self, forward_batch: ForwardBatch
+    ) -> SharedReadEnds:
+        linear_end = self.linear_attn_backend._snapshot_prefill_shared_reads(
+            forward_batch
+        )
+        if linear_end is SharedReadEnds.UNKNOWN:
+            return linear_end
+        return SharedReadEnds.max_of(
+            (
+                linear_end,
+                self.full_attn_backend._snapshot_prefill_shared_reads(forward_batch),
+            )
+        )
+
     def get_decode_graph_variants(
         self, capture_forward_mode: ForwardMode, captured_req_width: int
     ) -> Optional[AttentionGraphVariants]:

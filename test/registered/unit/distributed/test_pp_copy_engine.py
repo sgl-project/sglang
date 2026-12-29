@@ -34,12 +34,10 @@ class _Stream:
 
 
 class _Event:
-    def __init__(self, done=False):
-        self.recorded_on = None
-        self.done = done
+    def __init__(self):
+        self.done = False
 
     def record(self, stream):
-        self.recorded_on = stream
         stream.ops.append(("record", self))
 
 
@@ -81,8 +79,6 @@ def _run(streams):
                     op[0] == "wait"
                     and (_flag(op[1]).value - op[2]) % (1 << 32) >= 1 << 31
                 ):
-                    break
-                if op[0] == "wait_event" and not op[1].done:
                     break
                 if op[0] == "copy":
                     ctypes.memmove(op[1], op[2], op[3])
@@ -262,9 +258,7 @@ def _scheduler(transport, inbound=()):
 
 class TestCopyEngineScheduling(CustomTestCase):
     def test_next_forward_waits_for_no_event_of_a_staged_graph_output(self):
-        """A replayed graph overwrites its output buffers. They are staged on the
-        forward stream, so the next forward needs no event; one that waits until the
-        next stage pulled the message would stall every forward."""
+        """Staging must finish before graph replay reuses the same output buffers."""
         transport = _Transport()
         scheduler, sent = _scheduler(transport)
         # Device tensors (meta: no data is touched); CPU tensors stay in the metadata.
@@ -277,6 +271,7 @@ class TestCopyEngineScheduling(CustomTestCase):
             can_run_cuda_graph=True,
         )
         scheduler._pp_send_proxy_to_next_stage(result)
+        self.assertFalse(scheduler.send_proxy_requires_forward_fence)
         scheduler._pp_commit_proxy_send_work()
         self.assertIsNone(scheduler.pp_send_done_event)
         self.assertEqual(transport.sent, [["hidden_states", "residual"]])
@@ -289,13 +284,18 @@ class TestCopyEngineScheduling(CustomTestCase):
         staged, or the next graph replay overwrites what NCCL still reads."""
         transport = _Transport(staged=False)
         scheduler, sent = _scheduler(transport)
-        scheduler._pp_send_dict_to_next_stage(
-            {"hidden_states": torch.ones(2, device="meta")}, msg_type="proxy"
+        scheduler._pp_send_proxy_to_next_stage(
+            SimpleNamespace(
+                pp_hidden_states_proxy_tensors=SimpleNamespace(
+                    tensors={"hidden_states": torch.ones(2, device="meta")}
+                ),
+                can_run_cuda_graph=True,
+            )
         )
         self.assertEqual(transport.sent, [["hidden_states"]])
         self.assertNotIn(pp_mod._COPY_ENGINE_KEY, sent[0])
         self.assertIsInstance(sent[0]["hidden_states"], torch.Tensor)
-        self.assertFalse(scheduler._pp_proxy_staged)
+        self.assertTrue(scheduler.send_proxy_requires_forward_fence)
 
     def test_proxies_are_pulled_when_received_while_outputs_stay_on_nccl(self):
         """Pulls must follow send order even when a proxy waits in the inbox for its

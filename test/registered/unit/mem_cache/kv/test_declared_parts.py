@@ -534,7 +534,9 @@ class TestDeclaredParts(CustomTestCase):
         cfg._unified_plan = None
         cfg._unified_sized = None
         cfg.is_draft_worker = False
-        cfg.spec_aux_config = SimpleNamespace(draft_kv_num_layers=1)
+        cfg.draft_runners = (
+            SimpleNamespace(layer_info=SimpleNamespace(num_effective_layers=1)),
+        )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         cfg.spec_algorithm = SpeculativeAlgorithm.DSPARK
@@ -582,7 +584,7 @@ class TestDeclaredParts(CustomTestCase):
                 cfg._unified_config_from_budget(1 << 20)
             self.assertIsNone(cfg._unified_plan)
             # No-KV speculation must not be rejected merely for lacking placement.
-            cfg.spec_aux_config.draft_kv_num_layers = 0
+            cfg.draft_runners = ()
             self.assertGreater(
                 cfg._unified_config_from_budget(1 << 20).max_total_num_tokens, 0
             )
