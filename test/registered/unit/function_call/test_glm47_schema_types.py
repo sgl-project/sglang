@@ -261,6 +261,17 @@ class TestGlm47SchemaTypes(CustomTestCase):
                 {"value": raw},
             )
 
+    def test_non_finite_numbers_stay_text(self):
+        """Non-finite numeric literals must not serialize as NaN/Infinity."""
+        schema = {"properties": {"value": {"type": "number"}}}
+        for raw in ("1e999", "-1e999", "NaN", "Infinity", "-Infinity"):
+            self.check_arguments(schema, {"value": raw}, {"value": raw})
+        self.check_arguments(
+            {"properties": {"value": {"type": "integer"}}},
+            {"value": "1e999"},
+            {"value": "1e999"},
+        )
+
     def test_numeric_prefix_does_not_commit_to_invalid_json(self):
         tools = [
             Tool(
