@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import torch
@@ -26,6 +26,7 @@ class LocalizedMoeWeights:
     sm_count: int
     prims_ts_shards: Optional[tuple[list[torch.Tensor], ...]] = None
     prims_ts_resources: Any = None
+    _weight_ptrs: Optional[tuple[int, int]] = field(default=None, repr=False)
 
     def trtllm_kwargs(self, num_tokens: int) -> dict[str, Any]:
         """FlashInfer TRT-LLM localized-MoE arguments when this call runs localized."""
@@ -41,9 +42,7 @@ class LocalizedMoeWeights:
             localized_sm_count=self.sm_count,
         )
 
-    def reload_scales(
-        self, w13_scale: torch.Tensor, w2_scale: torch.Tensor
-    ) -> None:
+    def reload_scales(self, w13_scale: torch.Tensor, w2_scale: torch.Tensor) -> None:
         """Copy refreshed block scales in place so captured CUDA graph addresses stay valid."""
         for scale, key in (
             (w13_scale, "gemm1_weights_scale"),
@@ -120,6 +119,14 @@ def localize_moe_weights(
     if (w13_scale is None) != (w2_scale is None):
         raise ValueError("w13_scale and w2_scale must be both provided or both None.")
     if existing is not None:
+        if (
+            existing._weight_ptrs is not None
+            and (w13.data_ptr(), w2.data_ptr()) != existing._weight_ptrs
+        ):
+            raise ValueError(
+                "localize_moe_weights(..., existing=...) requires w13 and w2 "
+                "to be updated in place so localized shards stay aliased."
+            )
         if w13_scale is not None and w2_scale is not None:
             existing.reload_scales(w13_scale, w2_scale)
         return existing
@@ -186,4 +193,5 @@ def localize_moe_weights(
         sm_count=sm_count,
         prims_ts_shards=prims_ts_shards,
         prims_ts_resources=prims_ts_resources,
+        _weight_ptrs=(w13.data_ptr(), w2.data_ptr()),
     )

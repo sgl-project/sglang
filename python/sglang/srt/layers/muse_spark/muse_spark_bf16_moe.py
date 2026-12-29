@@ -386,7 +386,6 @@ class MuseSpark1xBf16Experts(nn.Module):
                 self.gate_up_proj,
                 self.down_proj,
                 use_prims_ts=True,
-                existing=self.localized_moe,
             )
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -478,7 +477,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         localized shards instead of the full weights."""
         from flashinfer.fused_moe import prims_ts_bf16_moe_partitioned
 
-        assert self.localized_moe is not None and self.localized_moe.prims_ts_shards is not None
+        assert (
+            self.localized_moe is not None
+            and self.localized_moe.prims_ts_shards is not None
+        )
         w13_shards, w2_shards = self.localized_moe.prims_ts_shards
         topk_ids, expert_weights = (
             topk_ids if isinstance(topk_ids, tuple) else (topk_ids, None)

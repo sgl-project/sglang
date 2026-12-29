@@ -740,7 +740,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         localized shards instead of the full weights."""
         from flashinfer.fused_moe import prims_ts_fp4_block_scale_moe_partitioned
 
-        assert self.localized_moe is not None and self.localized_moe.prims_ts_shards is not None
+        assert (
+            self.localized_moe is not None
+            and self.localized_moe.prims_ts_shards is not None
+        )
         topk_ids, topk_weights = (
             topk_ids if isinstance(topk_ids, tuple) else (topk_ids, None)
         )

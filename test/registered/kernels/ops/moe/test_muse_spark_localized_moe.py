@@ -194,6 +194,16 @@ def test_reload_keeps_addresses_and_graphs():
     assert torch.equal(captured, _moe(fresh, static))
 
 
+def test_reload_rejects_rebound_weight():
+    torch.manual_seed(2)
+    layer, _ = _layer()
+    _localize_layer(layer)
+    assert layer.localized_moe is not None
+    layer.gate_up_proj.data = layer.gate_up_proj.data.clone()
+    with pytest.raises(ValueError, match="updated in place"):
+        _localize_layer(layer)
+
+
 def test_env_disable_skips_localization(monkeypatch):
     monkeypatch.setenv("SGLANG_OPT_MOE_LOCALITY_DOMAIN", "0")
     layer, _ = _layer()
