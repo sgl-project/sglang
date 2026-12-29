@@ -2510,6 +2510,35 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
             assert TopKOutputChecker.format_is_bypassed(topk_output)
             topk_config = topk_output.topk_config
 
+            draft_moe = _nextn_draft_moe(
+                hidden_states, topk_output, quant_info, runner_config
+            )
+            if draft_moe is not None:
+                # Routing + gate_up + down in one launch at M = 1 (NextN draft decode, TP8 shard)
+                result = draft_moe(
+                    hidden_states,
+                    topk_output.router_logits,
+                    topk_config.correction_bias,
+                    quant_info.gemm1_weights,
+                    quant_info.gemm2_weights,
+                    scale=float(runner_config.routed_scaling_factor),
+                    limit=float(runner_config.swiglu_limit),
+                    wout_dtype=torch.bfloat16,
+                )
+                if defer_finalize:
+                    final_hidden_states = _make_deferred_finalize_output(
+                        result, top_k=topk_config.top_k
+                    )
+                else:
+                    from sglang.kernels.ops.moe.moe_finalize_fuse_shared import (
+                        moe_finalize_fuse_shared,
+                    )
+
+                    final_hidden_states = moe_finalize_fuse_shared(
+                        result[0], result[2], result[1], None, topk_config.top_k
+                    )[:, : hidden_states.shape[1]]
+                return StandardCombineInput(hidden_states=final_hidden_states)
+
             # Call the fused kernel
             final_hidden_states = trtllm_bf16_moe(
                 routing_logits=topk_output.router_logits,
@@ -2537,6 +2566,48 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 )
 
     return StandardCombineInput(hidden_states=final_hidden_states)
+
+
+def _nextn_draft_moe(hidden_states, topk_output, quant_info, runner_config):
+    """The one-launch M = 1 kernel for the GLM-5 NextN draft BF16 MoE on a TP8 shard
+    (SGLANG_OPT_NEXTN_DRAFT_MOE_ONE_LAUNCH), or None where it does not apply."""
+    if not envs.SGLANG_OPT_NEXTN_DRAFT_MOE_ONE_LAUNCH.get():
+        return None
+    from sglang.srt.layers.moe.utils import RoutingMethodType
+
+    cfg = topk_output.topk_config
+    bias = cfg.correction_bias
+    limit = getattr(runner_config, "swiglu_limit", None)
+    logits = topk_output.router_logits
+    if not (
+        hidden_states.shape[0] == 1
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.shape[1] == 4096
+        and hidden_states.is_contiguous()
+        and runner_config.intermediate_size_per_partition == 256
+        and quant_info.global_num_experts == 288
+        and runner_config.num_local_experts == 288
+        and quant_info.local_expert_offset == 0
+        and cfg.top_k == 8
+        and cfg.num_expert_group in (None, 1)
+        and cfg.topk_group in (None, 1)
+        and runner_config.routing_method_type == RoutingMethodType.DeepSeekV3
+        and runner_config.routed_scaling_factor is not None
+        and bias is not None
+        and bias.dtype in (torch.float32, torch.bfloat16)
+        and limit is not None
+        and float(limit) == 10.0
+        and quant_info.gemm1_clamp_limit is not None
+        and quant_info.gemm1_weights.is_contiguous()
+        and quant_info.gemm2_weights.is_contiguous()
+        and logits is not None
+        and logits.dtype == torch.float32
+        and logits.is_contiguous()
+    ):
+        return None
+    from sglang.kernels.ops.moe.nextn_draft_moe import get_nextn_draft_moe
+
+    return get_nextn_draft_moe(hidden_states.device)
 
 
 @register_fused_func("none", "flashinfer_trtllm")
