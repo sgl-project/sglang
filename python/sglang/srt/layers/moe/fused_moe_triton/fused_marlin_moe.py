@@ -803,6 +803,8 @@ def fused_marlin_moe(
             and intermediate_cache3.is_contiguous()
             and output.is_contiguous()
             and intermediate_cache3.shape[-1] % 8 == 0
+            # moe_topk_sum grids over (ceil(K / 8 / threads), M) and gridDim.y stops at 65,535.
+            and M <= 65535
         ):
             from sglang.kernels.ops.moe.moe_topk_sum import moe_topk_sum
 
