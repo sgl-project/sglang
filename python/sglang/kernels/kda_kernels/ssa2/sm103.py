@@ -2548,7 +2548,6 @@ def _axes_project_persistent(
     NTILES: tl.constexpr,
     UT_OFF: tl.constexpr,
     VV_OFF: tl.constexpr,
-    ROT_OFF: tl.constexpr,
     AX_OFF: tl.constexpr,
     PCTA: tl.constexpr,
     SR: tl.constexpr,
@@ -2567,7 +2566,7 @@ def _axes_project_persistent(
     d = tl.arange(0, 128)
     e = tl.arange(0, 8)
     j = tl.arange(0, 8)
-    r = tl.load(Rot + ROT_OFF + head * 64 + e[:, None] * SR + (7 - j)[None, :] * SC)
+    r = tl.load(Rot + head * 64 + e[:, None] * SR + (7 - j)[None, :] * SC)
     u = tl.load(Fit + UT_OFF + head * 1024 + d[:, None] + e[None, :] * 128)
     qaxis = tl.dot(u, r, input_precision="ieee")
     pivot_row = tl.argmax(tl.abs(qaxis), 0)
@@ -3143,7 +3142,6 @@ class Runner:
                     project_grid,
                     ut_off,
                     vv_off,
-                    0,
                     axes_off,
                     pcta,
                     rot.stride(1),

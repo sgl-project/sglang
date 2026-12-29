@@ -441,16 +441,15 @@ sglang generate \
   --seed 42 --save-output
 ```
 
-The video benchmarks ran on eight RTX 6000D GPUs with driver 580.95.05,
-Python 3.12.16, PyTorch 2.14.1+cu130, CUDA 13.0 and Triton 3.8.0. The
-SM120 SSA2 video runs used FlashInfer 0.7.4 with a CAKE extension that
-returns FP32 log-sum-exp values. The separate attention replay used stock
-FlashInfer 0.7.8. SSA2 uses CuTe DSL by default on SM120, which returns the
-required log-sum-exp values without the local CAKE extension.
+The eight-GPU SM120 video evaluation used Python 3.12.16, PyTorch 2.14.1+cu130,
+CUDA 13.0, Triton 3.8.0 and stock FlashInfer 0.7.8. Its CuTe DSL backend
+returns the FP32 log-sum-exp values needed to merge the attention outputs.
 
 Both guidance branches use dense attention for the first ten denoising steps.
 On subsequent steps SSA2 fits a shared pair of Ritz projections for each local
-head, then sorts individual queries and keys within windows of 512 video tokens.
+head, then sorts individual queries and keys independently within consecutive
+windows of 512 video tokens. Values follow the key order. The window limits
+reordering only. Each query block can select key blocks across the whole video.
 Each query block of 64 scores key blocks of 64 using four groups of 16 on each
 side. Blocks are selected by score alone, with ties resolved by lower block index.
 At 57,344 video tokens and 75% sparsity, each query block selects 224 of 896
