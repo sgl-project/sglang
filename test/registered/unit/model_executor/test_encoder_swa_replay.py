@@ -241,6 +241,7 @@ class TestFoldedExtendRows(CustomTestCase):
         fb = SimpleNamespace(
             mm_inputs=folded.batch.multimodal_inputs,
             rids=None,
+            cache_salts=None,
             extend_prefix_lens_cpu=folded.batch.prefix_lens,
             extend_seq_lens_cpu=folded.batch.extend_lens,
             mm_input_embeds=None,

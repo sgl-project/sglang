@@ -262,6 +262,7 @@ def _case_later_pipeline_stage():
         forward_mode=ForwardMode.EXTEND,
         contains_mm_inputs=lambda: True,
         mm_inputs=[mm_a, None, mm_b],
+        cache_salts=None,
     )
     language_model = SimpleNamespace(
         get_input_embeddings=_embedding,

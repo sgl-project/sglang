@@ -54,7 +54,8 @@ def _scoped_mm_cache_key(item_key: bytes, cache_salt: Optional[str]) -> Hashable
     cache_salt = cache_salt or None
     if cache_salt is None:
         return item_key
-    return (cache_salt, item_key)
+    # bind a fixed 32-byte digest so arbitrary-length salts stay bounded in cache maps
+    return (structured_digest(("mm-cache-salt-v1", cache_salt)), item_key)
 
 
 def get_embedding_chunk(

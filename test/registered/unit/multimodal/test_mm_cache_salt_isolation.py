@@ -37,6 +37,8 @@ from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.model_executor.forward_batch_info import _mm_prefill_cache_salts
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import EarlyEmbeddings
 from sglang.srt.multimodal.cache import (
     MultimodalPreprocessCache,
@@ -385,6 +387,17 @@ class TestLayer2PairedShmCacheSaltIsolation(unittest.TestCase):
             for s in salts
         ]
         self.assertEqual(len(set(keys)), len(salts))
+
+        # huge 128 KiB salt must bind a fixed 32-byte digest rather than copying raw bytes
+        huge_salt = "x" * (128 * 1024)
+        k_huge = make_feature_cache_key(
+            ident, FIELD_FEATURE, (4, 8), torch.float32, cache_salt=huge_salt
+        )
+        self.assertEqual(len(k_huge), len(k_none) + 33)
+        scoped_huge = mm_schedule._scoped_mm_cache_key(ident, huge_salt)
+        self.assertIsInstance(scoped_huge, tuple)
+        self.assertEqual(len(scoped_huge[0]), 32)
+        self.assertEqual(scoped_huge[1], ident)
 
     def test_paired_shm_sender_and_receiver_isolate_tenants(self):
         with tempfile.TemporaryDirectory(prefix="sgl_mm_salt_shm_") as shm_dir:
@@ -862,6 +875,38 @@ class TestEntrypointAndEPDCacheSaltPropagation(unittest.IsolatedAsyncioTestCase)
         )
 
         # embed_mm_inputs forwards cache_salts to isolate same-batch ViT dedup
+        # _mm_prefill_cache_salts skips req walks outside MM prefill
+        class _PoisonReq:
+            @property
+            def _user_cache_salt(self):
+                raise AssertionError(
+                    "decode/text-only batches must not read cache_salt"
+                )
+
+        for mode, mm_inputs in (
+            (ForwardMode.DECODE, None),
+            (ForwardMode.DECODE, [MultimodalInputs(mm_items=[])]),
+            (ForwardMode.TARGET_VERIFY, [MultimodalInputs(mm_items=[])]),
+            (ForwardMode.EXTEND, None),
+            (ForwardMode.EXTEND, [None]),
+        ):
+            with self.subTest(mode=mode, has_mm=bool(mm_inputs and any(mm_inputs))):
+                batch = SimpleNamespace(
+                    forward_mode=mode,
+                    multimodal_inputs=mm_inputs,
+                    reqs=[_PoisonReq()],
+                )
+                self.assertIsNone(_mm_prefill_cache_salts(batch))
+
+        mm_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            multimodal_inputs=[MultimodalInputs(mm_items=[]), None],
+            reqs=[
+                SimpleNamespace(_user_cache_salt="tenant-a"),
+                SimpleNamespace(_user_cache_salt=None),
+            ],
+        )
+        self.assertEqual(_mm_prefill_cache_salts(mm_batch), ["tenant-a", None])
         ident = (101).to_bytes(32, "big")
         mm_schedule.init_mm_embedding_cache(1 << 20)
         self.addCleanup(mm_schedule.clear_mm_embedding_cache)
@@ -946,6 +991,65 @@ class TestEntrypointAndEPDCacheSaltPropagation(unittest.IsolatedAsyncioTestCase)
             )
         self.assertEqual(captured_payloads[0]["cache_salt"], "tenant-a")
         self.assertNotIn("cache_salt", captured_payloads[1])
+
+        # MMReceiverGrpc.encode fails closed on salted requests
+        fake_grpc = SimpleNamespace(
+            encode_urls=["http://127.0.0.1:9999"], host="127.0.0.1"
+        )
+        with self.assertRaisesRegex(NotImplementedError, "cache_salt"):
+            await enc_receiver.MMReceiverGrpc.encode(
+                fake_grpc, "r-g1", mm_data, 1234, "encode", cache_salt="tenant-a"
+            )
+
+        # All direct encoder dispatch paths forward cache_salt via encode_request
+        dispatched: list[tuple[str | None, Modality]] = []
+
+        async def _fake_encode_request(req, modality):
+            dispatched.append((req.get("cache_salt"), modality))
+            return (0, 0, 0, None, None)
+
+        direct_enc = SimpleNamespace(
+            encode_request=_fake_encode_request,
+            encode_dispatch_lock=asyncio.Lock(),
+            transfer_backend="mooncake",
+            req_states={},
+        )
+        salted_req = {
+            "req_id": "r-vid",
+            "modality": "VIDEO",
+            "mm_items": ["http://example.com/v.mp4"],
+            "num_parts": 1,
+            "part_idx": 0,
+            "cache_salt": "tenant-v",
+        }
+        await enc_runtime._run_dispatched_encode(direct_enc, salted_req, Modality.VIDEO)
+        sched = SimpleNamespace(encoder=direct_enc, send_sockets=[])
+        fut = asyncio.get_running_loop().create_future()
+        pending = SimpleNamespace(future=fut, request=salted_req, submit_time=0.0)
+        await enc_runtime.EncoderScheduler._dispatch_per_request(
+            sched, [pending], Modality.VIDEO
+        )
+
+        async def _fake_publish(*a, **kw):
+            return None
+
+        with (
+            patch.object(enc_runtime, "sock_send"),
+            patch.object(enc_runtime.server_module, "encoder_metrics_collector", None),
+            patch.object(enc_runtime, "_record_pipeline_result"),
+            patch.object(
+                enc_runtime.server_module,
+                "meta_registry",
+                SimpleNamespace(publish=_fake_publish),
+            ),
+        ):
+            await enc_runtime.execute_encode_pipeline(
+                direct_enc, None, dict(salted_req), send_sockets=None
+            )
+            await enc_runtime.execute_encode_pipeline(
+                direct_enc, None, dict(salted_req), send_sockets=[SimpleNamespace()]
+            )
+        self.assertEqual(dispatched, [("tenant-v", Modality.VIDEO)] * 4)
 
         # MMEncoder._prepare_encode_context scopes global cache str_mm_hashes per salt
         raw_hash = b"\xab" * 32

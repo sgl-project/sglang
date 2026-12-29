@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import errno
 import fcntl
+import hashlib
 import logging
 import math
 import mmap
@@ -101,8 +102,9 @@ def make_feature_cache_key(
     cache_salt = cache_salt or None
     if cache_salt is None:
         return base
-    salt_bytes = cache_salt.encode("utf-8")
-    return b"".join((base, b"\x00", struct.pack(">Q", len(salt_bytes)), salt_bytes))
+    # bind a fixed 32-byte digest so arbitrary-length salts cannot bloat _seen keys
+    salt_digest = hashlib.sha256(cache_salt.encode("utf-8")).digest()
+    return b"".join((base, b"\x00", salt_digest))
 
 
 def _parse_shm_name(name: str) -> tuple[Optional[int], bool]:

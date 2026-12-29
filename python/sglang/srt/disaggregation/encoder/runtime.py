@@ -382,14 +382,7 @@ class EncoderScheduler:
                     )
                 for sock in self.send_sockets:
                     sock_send(sock, req)
-                result = await self.encoder.encode(
-                    mm_items=req["mm_items"],
-                    modality=modality,
-                    req_id=req["req_id"],
-                    num_parts=req["num_parts"],
-                    part_idx=req["part_idx"],
-                    hashes=req.get("hashes"),
-                )
+                result = await self.encoder.encode_request(req, modality)
                 if not p.future.done():
                     p.future.set_result(result)
             except Exception as e:
@@ -1216,16 +1209,7 @@ async def _run_dispatched_encode(
     enc: MMEncoder, request: dict, modality: Modality
 ) -> Tuple:
     """Finish TP encode collectives before propagating caller cancellation."""
-    encode_task = asyncio.create_task(
-        enc.encode(
-            mm_items=request["mm_items"],
-            modality=modality,
-            req_id=request["req_id"],
-            num_parts=request["num_parts"],
-            part_idx=request["part_idx"],
-            hashes=request.get("hashes"),
-        )
-    )
+    encode_task = asyncio.create_task(enc.encode_request(request, modality))
     return await await_task_completion_on_cancel(
         encode_task, f"Encoder request {request['req_id']}"
     )
@@ -1277,14 +1261,7 @@ async def execute_encode_pipeline(
                     sock_send(socket, request)
                 result = await _run_dispatched_encode(enc, request, modality)
         else:
-            result = await enc.encode(
-                mm_items=request["mm_items"],
-                modality=modality,
-                req_id=request["req_id"],
-                num_parts=request["num_parts"],
-                part_idx=request["part_idx"],
-                hashes=request.get("hashes"),
-            )
+            result = await enc.encode_request(request, modality)
     except asyncio.CancelledError:
         error_msg = "encoder request cancelled"
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})

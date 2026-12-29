@@ -535,6 +535,18 @@ def mamba_track_aligned_len(track_seqlen, prefix_len, chunk_size: int):
     return (track_seqlen - prefix_len) // chunk_size * chunk_size
 
 
+def _mm_prefill_cache_salts(batch: ScheduleBatch) -> Optional[List[Optional[str]]]:
+    """collect caller cache_salt only for multimodal prefill batches"""
+    if (
+        batch.forward_mode.is_decode()
+        or batch.forward_mode.is_target_verify()
+        or not batch.multimodal_inputs
+        or not any(m is not None for m in batch.multimodal_inputs)
+    ):
+        return None
+    return [req._user_cache_salt for req in batch.reqs]
+
+
 @dataclass
 class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     """Store all inputs of a forward pass."""
@@ -1237,7 +1249,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
-            cache_salts=[req._user_cache_salt for req in batch.reqs],
+            cache_salts=_mm_prefill_cache_salts(batch),
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None

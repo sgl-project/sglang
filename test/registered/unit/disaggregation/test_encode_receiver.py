@@ -872,6 +872,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
             contains_mm_inputs=lambda: True,
             mm_inputs=[mm_inputs1],
             rids=[rid],
+            cache_salts=None,
             extend_prefix_lens_cpu=[0],
             extend_seq_lens_cpu=[64],
         )

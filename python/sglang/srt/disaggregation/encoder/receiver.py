@@ -3011,6 +3011,12 @@ class MMReceiverGrpc(MMReceiverBase):
         # time_stats_json is not sent: the gRPC EncodeRequest has no field for it.
         if not mm_data:
             return
+        if cache_salt:
+            raise NotImplementedError(
+                "gRPC encoder receiver does not support cache_salt; "
+                "use HTTP mode (SGLANG_ENCODER_MM_RECEIVER_MODE=http) "
+                "for salted requests"
+            )
 
         effective_urls = encode_urls if encode_urls is not None else self.encode_urls
 

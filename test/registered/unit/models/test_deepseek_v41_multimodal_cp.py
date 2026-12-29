@@ -266,6 +266,7 @@ class TestDSV41MultimodalCP(CustomTestCase):
         original = ids.clone()
         batch = NS(
             rids=None,
+            cache_salts=None,
             mm_inputs=[MultimodalInputs(mm_items=[])],
             extend_prefix_lens_cpu=[0],
             extend_seq_lens_cpu=[3],
