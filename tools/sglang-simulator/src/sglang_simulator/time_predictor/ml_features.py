@@ -1,6 +1,7 @@
 """Shared feature contract for ML latency prediction and offline training."""
 
 import math
+from bisect import bisect_left
 from collections.abc import Sequence
 from typing import Optional
 
@@ -168,33 +169,48 @@ def extract_ml_features_for_schema(
 
 
 STEP_FEATURE_NAMES = (
-    *ML_FEATURE_NAMES,
-    "attn_dp_size",
-    "active_ranks",
+    "sum_extend",
     "max_rank_tokens",
-    "max_rank_attn_flops",
-    "max_rank_batch_size",
+    "sum_attn_work",
+    "max_rank_attn_work",
+    "batch_size",
+    "is_decode",
 )
 
 
 def extract_step_features(
     rank_lengths: Sequence[tuple[Sequence[int], Sequence[int]]],
     *,
-    is_decode: bool | None = None,
+    is_decode: bool,
+    cuda_graph_bs: Sequence[int] = (),
 ) -> list[float]:
-    """Global token work for the shared MoE plus the busiest attention replica."""
-    extend, past = [], []
-    tokens, flops, sizes = [], [], []
+    """Shared MoE work and the busiest attention replica of a native DP step."""
+    total = peak = batch_size = 0
+    attn = peak_attn = 0.0
+    replay = bool(cuda_graph_bs)
     for exts, pasts in rank_lengths:
-        extend.extend(exts)
-        past.extend(pasts)
-        tokens.append(sum(exts))
-        flops.append(sum(e * (p + e / 2) for e, p in zip(exts, pasts, strict=True)))
-        sizes.append(len(exts))
-    return extract_ml_features(extend, past, is_decode=is_decode) + [
-        len(sizes),
-        sum(size > 0 for size in sizes),
-        max(tokens),
-        max(flops),
-        max(sizes),
-    ]
+        batch_size += len(exts)
+        # Native DECODE traces count each request once. Simulation may put
+        # the speculative verification width in each request's extend length.
+        count = len(exts) if is_decode else sum(exts)
+        total += count
+        peak = max(peak, count)
+        if is_decode:
+            # Count cached tokens once per request, independent of draft width.
+            work = sum(pasts)
+        else:
+            work = sum(e * (p + e / 2) for e, p in zip(exts, pasts, strict=True))
+            # Prefill votes before DP padding. Idle ranks and chunks below
+            # the first bucket are exempt from the 2x padding limit.
+            if replay and count >= cuda_graph_bs[0]:
+                idx = bisect_left(cuda_graph_bs, count)
+                replay = idx < len(cuda_graph_bs) and cuda_graph_bs[idx] <= 2 * count
+        attn += work
+        peak_attn = max(peak_attn, work)
+    if not batch_size:
+        raise ValueError("cannot extract features from an empty DP step")
+    # Only the busiest rank's count is bucketed, in requests for Decode
+    # and new tokens for Prefill.
+    if replay and peak <= cuda_graph_bs[-1]:
+        peak = cuda_graph_bs[bisect_left(cuda_graph_bs, peak)]
+    return [total, peak, attn, peak_attn, batch_size, int(is_decode)]

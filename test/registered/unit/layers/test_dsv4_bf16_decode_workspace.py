@@ -13,8 +13,8 @@ from sglang.srt.layers.attention.dsv4.bf16_decode import (
     bf16_sparse_decode,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.kv_cache_configurator import DSV4PoolConfigurator
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
-from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 from sglang.srt.runtime_context import get_exec
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.pool_configurator_fixtures import make_model_runner

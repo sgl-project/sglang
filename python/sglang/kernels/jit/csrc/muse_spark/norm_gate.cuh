@@ -66,7 +66,9 @@ template <
     bool kHasGate,
     bool kSingleGroup,
     bool kExact,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kEarlyTrigger = false,
+    bool kGateReady = false>
 // Worth ~5%; unconstrained, ptxas buys registers this kernel does not need.
 __global__ __launch_bounds__(
     kWarpsPerBlock* device::kWarpThreads,
@@ -103,9 +105,20 @@ __global__ __launch_bounds__(
   }
   const auto gate_row = kHasGate ? (static_cast<const T*>(params.gate) + gate_head_offset) : 0;
 
-  PDLWaitPrimary<kUsePDL>();
-
   Storage wv, gv, yv;
+  // Pre-wait loads: weight is static; gate is hoisted only when the caller
+  // confirms its producer is >=2 kernels back (kGateReady) on single-token CTAs.
+  if constexpr (kHasNorm && kHasWeight) {
+    wv.load(assume_global(params.weight), lane);
+  }
+  if constexpr (kHasGate && kExact && kGateReady) {
+    gv.load(assume_global(gate_row + blockIdx.y * params.gate_stride_token), lane);
+  }
+
+  PDLWaitPrimary<kUsePDL>();
+  if constexpr (kEarlyTrigger) {
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   for (uint32_t token = blockIdx.y; kExact ? token == blockIdx.y : token < params.num_tokens; token += gridDim.y) {
     Storage xv;
@@ -120,19 +133,17 @@ __global__ __launch_bounds__(
         sum_of_squares = fmaf(v.y, v.y, sum_of_squares);
       }
     }
-    if constexpr (kHasGate) {
+    if constexpr (kHasGate && (!kExact || !kGateReady)) {
       gv.load(assume_global(gate_row + token * params.gate_stride_token), lane);
     }
-    // ---- PDL: Trigger next kernel here to increase overlap
-    PDLTriggerSecondary<kUsePDL>();
+    // ---- PDL: Trigger next kernel here for larger batches to avoid contention
+    if constexpr (!kEarlyTrigger) {
+      PDLTriggerSecondary<kUsePDL>();
+    }
     float rstd = 0.0f;
     if constexpr (kHasNorm) {
       sum_of_squares = warp::reduce_sum<kThreadsPerRow>(sum_of_squares);
       rstd = math::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + params.eps);
-
-      if constexpr (kHasWeight) {
-        wv.load(assume_global(params.weight), lane);
-      }
     }
 #pragma unroll
     for (int32_t p = 0; p < kPack; ++p) {
@@ -231,43 +242,65 @@ struct NormGateKernel {
   };
   static_assert(kChoices[0][0].vec_bytes != 0, "no norm_gate config covers this head_dim");
 
+  static constexpr uint32_t kEarlyTriggerMaxTokens = 64;
+
   template <NormGateConfig kCfg, bool kExact>
-  static void launch(const NormGateParams& params, DLDevice device) {
+  static void launch(const NormGateParams& params, DLDevice device, bool gate_ready) {
     using Trait = NormGateTrait<T, kHeadDim, kCfg.vec_bytes>;
     constexpr uint32_t kRowsPerBlock = Trait::kRowsPerWarp * kCfg.warps_per_block;
-    constexpr auto kernel = norm_gate_kernel<
-        T,
-        kHeadDim,
-        kCfg.vec_bytes,
-        kCfg.warps_per_block,
-        kHasNorm,
-        kHasWeight,
-        kHasGate,
-        kSingleGroup,
-        kExact,
-        kUsePDL>;
     // gridDim.y is capped by the hardware limit; the non-exact kernel strides over tokens.
     const uint32_t grid_x = host::div_ceil(kNumHeads, kRowsPerBlock);
     const uint32_t grid_y = std::min(params.num_tokens, kMaxGridY);
-    host::LaunchKernel(dim3(grid_x, grid_y), kCfg.warps_per_block * device::kWarpThreads, device)
-        .enable_pdl(kUsePDL)(kernel, params);
+    const auto launch_kernel = [&]<bool kEarlyTrigger, bool kGateReady>() {
+      constexpr auto kernel = norm_gate_kernel<
+          T,
+          kHeadDim,
+          kCfg.vec_bytes,
+          kCfg.warps_per_block,
+          kHasNorm,
+          kHasWeight,
+          kHasGate,
+          kSingleGroup,
+          kExact,
+          kUsePDL,
+          kEarlyTrigger,
+          kGateReady>;
+      host::LaunchKernel(dim3(grid_x, grid_y), kCfg.warps_per_block * device::kWarpThreads, device)
+          .enable_pdl(kUsePDL)(kernel, params);
+    };
+    const auto dispatch_ready = [&]<bool kEarlyTrigger>() {
+      if constexpr (kUsePDL && kHasGate && kExact) {
+        if (gate_ready) {
+          launch_kernel.template operator()<kEarlyTrigger, true>();
+          return;
+        }
+      }
+      launch_kernel.template operator()<kEarlyTrigger, false>();
+    };
+    if constexpr (kUsePDL) {
+      if (params.num_tokens <= kEarlyTriggerMaxTokens) {
+        dispatch_ready.template operator()<true>();
+        return;
+      }
+    }
+    dispatch_ready.template operator()<false>();
   }
 
   template <int kDesired, bool kVec32>
-  static void launch_choice(const NormGateParams& params, DLDevice device) {
+  static void launch_choice(const NormGateParams& params, DLDevice device, bool gate_ready) {
     constexpr auto kCfg = kChoices[kDesired][kVec32];
     // One token per block and a grid that never over-covers the head axis: drops
     // the grid-stride backedge, the safe_head clamp and the store predicate.
     if constexpr (kNumHeads % rows_per_block(kCfg, kVec32) == 0) {
-      if (params.num_tokens <= kMaxGridY) return launch<kCfg, true>(params, device);
+      if (params.num_tokens <= kMaxGridY) return launch<kCfg, true>(params, device, gate_ready);
     }
-    launch<kCfg, false>(params, device);
+    launch<kCfg, false>(params, device, gate_ready);
   }
 
   template <int kDesired>
-  static void dispatch_alignment(const NormGateParams& params, DLDevice device, bool vec32_ok) {
-    if (vec32_ok) return launch_choice<kDesired, true>(params, device);
-    launch_choice<kDesired, false>(params, device);
+  static void dispatch_alignment(const NormGateParams& params, DLDevice device, bool vec32_ok, bool gate_ready) {
+    if (vec32_ok) return launch_choice<kDesired, true>(params, device, gate_ready);
+    launch_choice<kDesired, false>(params, device, gate_ready);
   }
 
   static void
@@ -275,7 +308,8 @@ struct NormGateKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> gate,    // [num_tokens, num_groups, group_width]
       const tvm::ffi::Optional<tvm::ffi::TensorView> weight,  // [head_dim]
       const tvm::ffi::TensorView y,                           // [num_tokens * num_heads, head_dim]
-      double eps) {
+      double eps,
+      bool gate_ready) {
     using namespace host;
 
     auto device = SymbolicDevice{};
@@ -345,9 +379,9 @@ struct NormGateKernel {
     // The narrow choices load at most 16B; check that they are aligned to their width.
     CHECK_HOST(address_bits % kChoices[desired][vec32_ok].vec_bytes == 0)
         << "norm_gate: inputs are not aligned to " << kChoices[desired][vec32_ok].vec_bytes << " bytes";
-    if (desired == 0) return dispatch_alignment<0>(params, dl_device, vec32_ok);
-    if (desired == 1) return dispatch_alignment<1>(params, dl_device, vec32_ok);
-    dispatch_alignment<2>(params, dl_device, vec32_ok);
+    if (desired == 0) return dispatch_alignment<0>(params, dl_device, vec32_ok, gate_ready);
+    if (desired == 1) return dispatch_alignment<1>(params, dl_device, vec32_ok, gate_ready);
+    dispatch_alignment<2>(params, dl_device, vec32_ok, gate_ready);
   }
 };
 

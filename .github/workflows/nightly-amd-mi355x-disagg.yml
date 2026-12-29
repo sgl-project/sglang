@@ -188,6 +188,7 @@ jobs:
 
       - name: Clean up prior Slurm jobs from this runner
         continue-on-error: true
+        timeout-minutes: 10
         run: |
           # launch_mi355x.sh names the allocation
           #   mi355x-ci-<RUNNER_NAME>-<GITHUB_RUN_ID>-<config>
@@ -204,15 +205,9 @@ jobs:
           if [ -n "$STALE_JOBS" ]; then
             echo "Cancelling stale jobs for ${RUNNER_NAME}: $STALE_JOBS"
             # Servers are detached (-d on spur) docker containers, so scancel
-            # alone leaves them holding GPU memory. Reap them by name first.
-            for job in $STALE_JOBS; do
-              NODES=$(scontrol show job "$job" 2>/dev/null | tr ' ' '\n' | sed -n 's/^NodeList=//p' | tr ',' '\n' | grep -vx '(null)' || true)
-              for node in $NODES; do
-                ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$node" \
-                  'docker rm -f mi355x_prefill mi355x_decode mi355x_bench' \
-                  >/dev/null 2>&1 || true
-              done
-            done
+            # alone leaves them holding GPU memory. Remove each job's containers
+            # (by spur_job_id label) first.
+            bash scripts/ci/slurm/spur_reap.sh $STALE_JOBS || true
             scancel $STALE_JOBS
           fi
 
@@ -286,6 +281,7 @@ jobs:
       - name: Clean up Slurm jobs on failure/cancel
         if: failure() || cancelled()
         continue-on-error: true
+        timeout-minutes: 10
         run: |
           # Cancel only THIS leg's allocation -- match the full job name
           # mi355x-ci-<RUNNER_NAME>-<GITHUB_RUN_ID>-<config>. GITHUB_RUN_ID +
@@ -295,6 +291,9 @@ jobs:
           ACTIVE_JOBS=$(squeue --noheader --format="%i %200j" | grep -F "$JOB_TAG" | awk '{print $1}' || true)
           if [ -n "$ACTIVE_JOBS" ]; then
             echo "Cancelling jobs for ${JOB_TAG}: $ACTIVE_JOBS"
+            # On cancel/timeout the runner signals only this step's shell, so
+            # launch_mi355x.sh's exit trap never runs; reap its containers here.
+            bash scripts/ci/slurm/spur_reap.sh $ACTIVE_JOBS || true
             scancel $ACTIVE_JOBS
           fi
 

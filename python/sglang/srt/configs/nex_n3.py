@@ -1,9 +1,11 @@
 """Translate NexN3 checkpoint configs to the DeepSeek-V4 runtime's flat schema."""
 
 import math
-from typing import Optional
+from typing import Any
 
 from transformers import DeepseekV3Config
+
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 
 _NEX_N3_ARCHITECTURE = "NexN3ForCausalLM"
 # The architectures values that also select NexN3: null, empty, or the
@@ -396,9 +398,9 @@ def check_nex_n3_compress_rope_type(config: NexN3Config) -> None:
         )
 
 
-def nex_n3_draft_architecture(
-    config: NexN3Config, *, speculative_algorithm: Optional[str]
-) -> str:
+def _configure_nex_n3_draft(model_config: Any) -> None:
+    config = model_config.hf_config
+    speculative_algorithm = model_config.speculative_algorithm
     # The DeepSeek-V4 NextN and DSpark draft layers run Sinkhorn hyper-connections.
     if config.hc_residual_mode == "identity":
         raise ValueError(
@@ -415,7 +417,8 @@ def nex_n3_draft_architecture(
         None,
         "DSPARK",
     ):
-        return "DeepseekV4ForCausalLMDSpark"
+        config.architectures[0] = "DeepseekV4ForCausalLMDSpark"
+        return
     missing = (
         "a DSpark draft head"
         if speculative_algorithm == "DSPARK"
@@ -425,3 +428,6 @@ def nex_n3_draft_architecture(
         f"This NexN3 checkpoint does not bundle {missing}. Provide an explicit "
         "compatible draft model or disable speculative decoding."
     )
+
+
+register_draft_model_config(_NEX_N3_ARCHITECTURE, _configure_nex_n3_draft)

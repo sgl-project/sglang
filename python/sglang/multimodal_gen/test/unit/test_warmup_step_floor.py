@@ -15,8 +15,8 @@ from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import (
     DiffGenerator,
 )
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 
 
 def _req(sampling_params: SamplingParams, steps: int) -> Req:
@@ -116,7 +116,7 @@ def test_bcg_warmup_that_captured_nothing_warns_once():
     scheduler = _bcg_scheduler()
     with (
         patch.object(BaseBreakableCudaGraphRunner, "num_captures", 0),
-        patch("sglang.multimodal_gen.runtime.server_warmup.logger.warning") as warning,
+        patch("sglang.multimodal_gen.runtime.warmup.server.logger.warning") as warning,
     ):
         scheduler._return_item_result((None, _request_warmup_req()), _output())
         scheduler._return_item_result((None, _request_warmup_req()), _output())
@@ -127,7 +127,7 @@ def test_bcg_warmup_that_captured_graphs_stays_quiet():
     scheduler = _bcg_scheduler()
     with (
         patch.object(BaseBreakableCudaGraphRunner, "num_captures", 3),
-        patch("sglang.multimodal_gen.runtime.server_warmup.logger.warning") as warning,
+        patch("sglang.multimodal_gen.runtime.warmup.server.logger.warning") as warning,
     ):
         scheduler._return_item_result((None, _request_warmup_req()), _output())
     assert _bcg_warnings(warning) == []
@@ -137,7 +137,7 @@ def test_no_bcg_capture_check_without_the_flag():
     scheduler = _scheduler()
     with (
         patch.object(BaseBreakableCudaGraphRunner, "num_captures", 0),
-        patch("sglang.multimodal_gen.runtime.server_warmup.logger.warning") as warning,
+        patch("sglang.multimodal_gen.runtime.warmup.server.logger.warning") as warning,
     ):
         scheduler._return_item_result((None, _request_warmup_req()), _output())
     assert _bcg_warnings(warning) == []

@@ -70,10 +70,8 @@ def fake_fwd(
     sm_margin,
     out,
     return_softmax_lse,
-    rel_bias=None,
-    rel_bias_is_sheared=False,
-    bidirectional_block_ids=None,
-    alibi_slopes=None,
+    *_extra_args,
+    **_extra_kwargs,
 ):
     if out is None:
         v_dim = v.shape[-1] if v is not None and v.ndim >= 3 else q.shape[-1]
