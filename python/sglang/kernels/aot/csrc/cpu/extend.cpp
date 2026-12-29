@@ -82,11 +82,10 @@ void extend_attention_kernel_impl(
   // number of blocks along M
   int MB = div_up(max_len_extend, BLOCK_M);
 
-  // For pure causal prefill without prefix/tree_mask/sliding_window, workload grows with mb (triangular).
-  // Standard contiguous splitting over [batches * num_heads * MB] creates severe tail imbalance.
-  // We use Longest-Processing-Time (LPT) greedy assignment to balance work across all threads.
-  const bool use_balanced_schedule = is_causal && !is_cross_attn && !kv_from_cache &&
-      tree_mask == nullptr && sliding_window_size <= 0;
+  // Causal extend work grows with mb; balance tiles by estimated workload,
+  // including when the batch has cached prefixes.
+  const bool use_balanced_schedule =
+      is_causal && !is_cross_attn && !kv_from_cache && tree_mask == nullptr && sliding_window_size <= 0;
   const int num_workers = at::get_num_threads();
   std::vector<std::vector<int>> thread_jobs;
   if (use_balanced_schedule && num_workers > 1 && MB > 1) {
@@ -110,9 +109,8 @@ void extend_attention_kernel_impl(
     }
   }
 
-  const int total_iterations = use_balanced_schedule && num_workers > 1 && MB > 1
-      ? num_workers
-      : batches * num_heads * MB;
+  const int total_iterations =
+      use_balanced_schedule && num_workers > 1 && MB > 1 ? num_workers : batches * num_heads * MB;
 
   // parallel on [batches, num_heads, BM] or balanced worker jobs
   at::parallel_for(0, total_iterations, 0, [&](int begin, int end) {
