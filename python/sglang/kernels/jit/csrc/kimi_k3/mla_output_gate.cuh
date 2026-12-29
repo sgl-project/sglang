@@ -3,8 +3,10 @@
 // with one kernel. sigmoid is computed in fp32 and rounded to bf16 before the
 // multiply, reproducing the unfused pair's double rounding bit-for-bit.
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck
+#include <sgl_kernel/utils.h>   // For CHECK_HOST
 
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/type.cuh>   // For bf16_t, fp32_t, device::cast
@@ -58,26 +60,32 @@ struct MlaOutputGateKernel {
 
   static void run(const tvm::ffi::TensorView x, const tvm::ffi::TensorView gate, const tvm::ffi::TensorView out) {
     using namespace host;
+    constexpr int64_t kVecN = 4;
+    constexpr int64_t kVecAlignBytes = sizeof(device::AlignedVector<bf16_t, kVecN>);
 
     auto N_ = SymbolicSize{"numel"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
 
-    TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(x);
-    TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(gate);
-    TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(out);
+    TensorMatcher({N_})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kVecAlignBytes)
+        .verify(x)
+        .verify(gate)
+        .verify(out);
 
-    const auto N = static_cast<uint32_t>(N_.unwrap());
-    RuntimeCheck(N % 8 == 0, "numel must be divisible by 8");
-    if (N == 0) return;
+    const auto numel = N_.unwrap();
+    CHECK_HOST(numel % kVecN == 0) << numel;
+    if (numel == 0) return;
 
     const auto params = MlaOutputGateParams{
         .x = static_cast<const bf16_t*>(x.data_ptr()),
         .gate = static_cast<const bf16_t*>(gate.data_ptr()),
         .out = static_cast<bf16_t*>(out.data_ptr()),
-        .n_vecs = N / 4,
+        .n_vecs = static_cast<uint32_t>(numel / kVecN),
     };
-    const uint32_t n_blocks = (params.n_vecs + kThreads - 1) / kThreads;
+    const auto n_blocks = div_ceil(params.n_vecs, kThreads);
     LaunchKernel(n_blocks, kThreads, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
 };

@@ -20,6 +20,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
@@ -3202,18 +3203,28 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             self._pre_o_proj_out: Optional[torch.Tensor] = None
             self._return_pre_o_proj = False
             _orig_o_proj_forward = self.o_proj.forward
+            arch = current_arch()
+            _mla_output_gate = None
+            if (
+                (arch.is_sm_at_least(8) or arch.hip is not None)
+                and self.g_proj.params_dtype == torch.bfloat16
+                and self.g_proj.output_size_per_partition % 4 == 0
+            ):
+                from sglang.kernels.ops.elementwise.mla_output_gate import (
+                    kimi_k3_mla_output_gate,
+                )
+
+                _mla_output_gate = kimi_k3_mla_output_gate
 
             def _gated_o_proj_forward(x, *args, **kwargs):
                 gate_input = self._gate_hidden_states
                 self._gate_hidden_states = None
                 if gate_input is not None and not isinstance(x, tuple):
                     gate = self._compute_output_gate(gate_input)
-                    from sglang.kernels.ops.elementwise import mla_output_gate
-
-                    if mla_output_gate.covered(x, gate):
+                    if _mla_output_gate is not None and x.is_cuda:
                         # One kernel for x * sigmoid(gate); double rounding
                         # matches the unfused pair bit-for-bit.
-                        x = mla_output_gate.kimi_k3_mla_output_gate(x, gate)
+                        x = _mla_output_gate(x, gate)
                     else:
                         x = x * torch.sigmoid(gate)
                 elif self._gate_pending_stream is not None:
