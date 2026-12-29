@@ -12,6 +12,9 @@ from sglang.test.pool_configurator_fixtures import (
     configure_dsa_model as _configure_dsa_model,
 )
 from sglang.test.pool_configurator_fixtures import (
+    make_draft_runner as _make_draft_runner,
+)
+from sglang.test.pool_configurator_fixtures import (
     make_model_runner as _make_model_runner,
 )
 from sglang.test.pool_configurator_fixtures import (
@@ -120,7 +123,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_standalone.return_value = False
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
 
         with (
             get_context().override_server_args(
@@ -250,7 +253,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
         with (
             get_context().override_server_args(
                 attention_backend="ascend",
@@ -353,7 +356,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
 
         cases = (
             # requested, attention-DP, outer DP, PD extras, expected rows
@@ -480,7 +483,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.kv_cache_dtype = torch.bfloat16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (_make_draft_runner(mr, num_layers=1),)
         mr.config_from_budget.side_effect = lambda budget: (
             KVCacheConfigurator.config_from_budget(mr, budget)
         )
