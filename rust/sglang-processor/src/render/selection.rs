@@ -124,10 +124,17 @@ pub fn select_chat_formatter(
         Ok((mut formatter, template_source)) => {
             match &mut formatter {
                 ChatFormatter::HuggingFace {
-                    response_template_parser: flag,
+                    mode,
+                    model_hooks,
+                    response_template_parser,
                     ..
+                } => {
+                    if matches!(mode, super::HuggingFaceMode::Strict(_)) {
+                        model_hooks.configure_template_parser(parser);
+                    }
+                    *response_template_parser = response_template;
                 }
-                | ChatFormatter::Beam {
+                ChatFormatter::Beam {
                     response_template_parser: flag,
                     ..
                 }
