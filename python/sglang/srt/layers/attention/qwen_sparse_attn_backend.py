@@ -1153,6 +1153,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.runner is None
             or not is_cuda()
             or get_parallel().tp_size != 1
+            # A server without a pipeline gains nothing from the early release.
+            or get_parallel().pp_size == 1
             or not forward_batch.seq_lens.is_cuda
             or forward_batch.logical_forward_mode != ForwardMode.EXTEND
             or forward_batch.eager_mixed_as_extend
