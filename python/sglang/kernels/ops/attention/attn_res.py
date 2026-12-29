@@ -20,24 +20,13 @@ def _make_name(*args):
     return "kimi_k3_attn_res_" + "_".join(str(a) for a in args)
 
 
-def _require_sm100(op_name: str) -> None:
-    cuda = current_arch().cuda
-    major, minor = cuda.capability if cuda is not None else (0, 0)
-    if major < 10 or major == 12:
-        raise RuntimeError(
-            f"{op_name} requires SM100+ excluding SM12x; SM{major}{minor} is unsupported"
-        )
-
-
 @cache_once
 def _jit_fused_tma_module(
     chunk_rows: int, occupancy: int, consumer_regs: int
 ) -> Module:
-    """Compile and cache the warp-specialized TMA aggregation kernel (per-row
-    bulk copies into chunk slots; chunk_rows / occupancy / consumer_regs are
-    tuning knobs). The smem ring is frozen at 2 chunk slots and PDL is always
-    on: the kernel targets SM100+ except SM12x."""
-    _require_sm100("attn_res_fused_tma")
+    """Compile and cache the warp-specialized SM10x TMA aggregation kernel."""
+    if not current_arch().is_sm(10):
+        raise RuntimeError("attn_res_fused_tma requires SM10x")
     args = make_cpp_args(
         _DIM,
         _MAX_BANK_ROWS,
@@ -59,7 +48,7 @@ def _jit_fused_tma_module(
         *args,
         cuda_files=["kimi_k3/attn_res/fused_tma.cuh"],
         cuda_wrappers=cuda_wrappers,
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
+        extra_cuda_cflags=["--use_fast_math"],
     )
 
 
@@ -69,8 +58,9 @@ def _jit_fused_lamport_module(
     two_shot: bool,
     cluster_size: int,
 ) -> Module:
-    """Compile and cache the cluster-per-token Lamport-AR + attn_res + RMSNorm kernel."""
-    _require_sm100("attn_res_fused_lamport")
+    """Compile and cache the SM10x cluster-per-token Lamport-AR + attn_res + RMSNorm kernel."""
+    if not current_arch().is_sm(10):
+        raise RuntimeError("attn_res_fused_lamport requires SM10x")
     args = make_cpp_args(
         _DIM,
         _MAX_BANK_ROWS,
@@ -83,7 +73,7 @@ def _jit_fused_lamport_module(
         *args,
         cuda_files=["kimi_k3/attn_res/fused_tma.cuh"],
         cuda_wrappers=[("run", f"AttnResFusedLamportKernel<{args}>::run")],
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
+        extra_cuda_cflags=["--use_fast_math"],
     )
 
 
@@ -142,7 +132,7 @@ def attn_res_fused_tma(
     slots); the 8 consumer warps score and fold one chunk per rendezvous,
     with cw / ow staged in TMEM.
 
-    Restrictions: H == 7168, nvb in [1, 8], SM100a+. The launch config comes
+    Restrictions: H == 7168, nvb in [1, 8], SM10x. The launch config comes
     from _TMA_BEST_CONFIG via _tuning() (each combination compiles its own
     module).
 

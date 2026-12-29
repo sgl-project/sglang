@@ -72,14 +72,24 @@ for _mod, _fn in [
     ("sp_collective", "reduce_scatter_pull"),
     ("sp_collective", "all_gather"),
     ("sp_collective", "all_gather_direct"),
-    ("attn_res_collective", "attn_res_fused_pull_rs"),
-    ("attn_res_collective", "attn_res_fused_direct_ag"),
-    ("attn_res_collective", "attn_res_fused_lamport"),
-    ("attn_res_collective", "attn_res_fused_pull_ar"),
     ("gemm_ag", "gather_add3"),
 ]:
     register_op(f"communication.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
+
+for _fn in (
+    "attn_res_fused_pull_rs",
+    "attn_res_fused_direct_ag",
+    "attn_res_fused_lamport",
+    "attn_res_fused_pull_ar",
+):
+    register_op(
+        f"communication.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_SM10X,
+        module="attn_res_collective",
+    )
+del _fn
 
 register_op(
     "communication.ergo_persistent_experts",

@@ -196,7 +196,7 @@ register_op(
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
-    ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, spec.CUDA_ONLY),
+    ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, spec.CUDA_SM10X),
     ("attn_res_hip", "attn_res_hip", KernelBackend.TRITON, spec.HIP_ONLY),
     (
         "kda_decode_mtp",

@@ -4,13 +4,13 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.attention.attn_res import (
     _MAX_BANK_ROWS,
     _tuning,
     attn_res_fused_tma,
 )
-from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -77,10 +77,10 @@ def _attn_res_reference(prefix, bank_rows, combine_weight, output_weight, eps):
 class TestAttentionResidual(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA is not available")
-        if get_device_sm() < 100:
-            raise unittest.SkipTest("Kimi K3 compute kernels require SM100a+")
+        if not current_arch().is_sm(10):
+            raise unittest.SkipTest(
+                "Kimi K3 TMA attention-residual kernels require SM10x"
+            )
 
     def test_attn_residual_and_prefix_write(self):
         generator = torch.Generator(device="cuda").manual_seed(0)

@@ -553,35 +553,8 @@ def attn_res_all_reduce(
     lease = _attn_res_lamport_lease()
     if lease is None:
         return None
-    dim = attn_res._DIM
-    if (
-        x.dtype != torch.bfloat16
-        or not x.is_contiguous()
-        or x.ndim != 2
-        or x.shape[1] != dim
-        or bank.dtype != torch.bfloat16
-        or not bank.is_contiguous()
-        or bank.ndim != 3
-        or bank.shape[0] != x.shape[0]
-        or bank.shape[2] != dim
-        or cw.dtype != torch.bfloat16
-        or not cw.is_contiguous()
-        or cw.shape != (dim,)
-        or ow.dtype != torch.bfloat16
-        or not ow.is_contiguous()
-        or ow.shape != (dim,)
-        or (
-            residual is not None
-            and (
-                residual.dtype != torch.bfloat16
-                or not residual.is_contiguous()
-                or residual.shape != x.shape
-            )
-        )
-    ):
-        return None
     num_tokens, world_size = x.shape[0], lease.world_size
-    if num_tokens <= 0 or not 1 <= nvb <= min(attn_res._MAX_BANK_ROWS, bank.shape[1]):
+    if num_tokens <= 0 or not 1 <= nvb <= attn_res._MAX_BANK_ROWS:
         return None
     if _use_attn_res_lamport(
         num_tokens,

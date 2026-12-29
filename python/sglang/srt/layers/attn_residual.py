@@ -8,7 +8,7 @@
 #   fast  — warp-specialized TMA kernel: cp.async.bulk producer +
 #           online-softmax consumers over a double-buffered chunk ring, out
 #           norm fused, per-nvb tuned launch config, one persistent CTA per
-#           SM. Taken on SM100+ except SM12x with H=7168.
+#           SM. Taken on SM10x with H=7168.
 #   hip   — single Triton kernel, everything in one launch; taken on ROCm
 #           within its register budget.
 #   fused — Triton 2-kernel pipeline with full H-parallelism; the fallback
@@ -22,35 +22,23 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.utils.common import bind_or_assign
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 
 _is_gfx95 = is_gfx95_supported()
 _BLOCK_H: int = 1024  # H = 7168 = 7 x 1024
 _SCORE_MAX_BLOCK_H: int = 8192  # one _score_kernel block spans H up to this
 _MAX_ROWS: int = 16  # next_pow2(8 + 1), K3 has <= 8 snapshots
 
-_FAST_SUPPORTED = None
 _HIP_SHAPE_GATE = None
 
 
-def _supports_attn_res_tma(capability: tuple[int, int]) -> bool:
-    """Return whether the device is eligible for the TMA fast path."""
-    major, _ = capability
-    return major >= 10 and major != 12
-
-
 def _use_fast(hidden_size: int) -> bool:
-    """The TMA kernel needs SM100+ except SM12x (tcgen05, cp.async.bulk)
-    and its H=7168 template; everything else takes the triton pipeline."""
-    global _FAST_SUPPORTED
-    if not is_cuda():
-        return False
-    if _FAST_SUPPORTED is None:
-        _FAST_SUPPORTED = _supports_attn_res_tma(torch.cuda.get_device_capability())
-    return _FAST_SUPPORTED and hidden_size == 7168
+    """Use the SM10x TMA kernel for its H=7168 template; Triton otherwise."""
+    return hidden_size == 7168 and current_arch().is_sm(10)
 
 
 def _use_hip_fused(hidden_size: int, nvb: int) -> bool:

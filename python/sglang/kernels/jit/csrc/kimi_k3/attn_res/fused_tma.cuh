@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -37,7 +39,7 @@ namespace device::ptx {
 // boundary (issuing from only one warp of the group hangs). N in [24, 256],
 // multiple of 8, per thread; the CTA total must satisfy
 // sum(warp_group_threads * N) <= 64512 (the safe allocatable cap on B100/B300
-// after ~1024 reserved regs). Caller owns the budgeting — there is no
+// after ~1024 reserved regs). Caller owns the budgeting -- there is no
 // compile-time check, since N per warp-group is orthogonal.
 //
 // This pays only for ASYMMETRIC budgets that ptxas cannot infer from the
@@ -211,7 +213,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
     tcgen05::fence_after_thread_sync();
     const auto group = warp_id / (kNumConsumerWarps / kNumGroups);
     const auto tid_in_group = tx % kGroupThreads;
-    // taddr bits 31-16 name the warp's own lane quadrant; ld/st must use it as the base lane (§9.7.18.8.1).
+    // taddr bits 31-16 name the warp's own lane quadrant; ld/st must use it as the base lane (Section 9.7.18.8.1).
     const uint32_t tmem_lane = (warp::broadcast(warp_id, 0) % 4) * 32 << 16;
     const auto tmem_cw = smem->tmem_base + tmem_lane + group * kTmemColsPerGroup;
     const auto tmem_ow = tmem_cw + kNumGroups * kTmemColsPerGroup;
@@ -298,7 +300,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
 
         // Fused bank write: the prefix row (last row of the last chunk) is
         // already in registers; snapshot it to bank row nvb with plain
-        // stores — the .write() copy kernel disappears. Placed after the
+        // stores -- the .write() copy kernel disappears. Placed after the
         // arrive so the slot handoff is not delayed.
         if (params.prefix_dst != nullptr && base_row + an == kNumRows + 1) {
           const uint32_t pr = kNumRows - base_row;
@@ -1071,8 +1073,8 @@ struct AttnResFusedTmaKernel {
       const tvm::ffi::TensorView cw,
       const tvm::ffi::TensorView ow,
       const tvm::ffi::TensorView out,
-      int64_t nvb,
-      double eps,
+      int32_t nvb,
+      float eps,
       bool write_prefix) {
     using namespace host;
 
@@ -1098,13 +1100,11 @@ struct AttnResFusedTmaKernel {
         .verify(cw)
         .verify(ow);
 
-    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
-    const auto NB = static_cast<int64_t>(NB_.unwrap());
+    const auto num_tokens = T_.unwrap();
+    const auto NB = NB_.unwrap();
 
-    CHECK_HOST(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB)
-        << "attn_res_fused_tma: nvb must be in [1, " << kMaxBankRows << "] and <= NB, got nvb=" << nvb << " NB=" << NB;
-    CHECK_HOST(!write_prefix || nvb < NB)
-        << "attn_res_fused_tma: write_prefix targets bank row nvb, needs nvb < NB, got nvb=" << nvb << " NB=" << NB;
+    CHECK_HOST(1 <= nvb && nvb <= static_cast<int32_t>(kMaxBankRows) && nvb <= NB) << nvb << ' ' << NB;
+    CHECK_HOST(!write_prefix || nvb < NB) << nvb << ' ' << NB;
 
     if (num_tokens == 0) return;
 
@@ -1138,7 +1138,7 @@ struct AttnResFusedTmaKernel {
         .num_macros = 0,
         .macro_wave_ends = {},
         .stride_bm = NB * kDim,
-        .eps = static_cast<float>(eps),
+        .eps = eps,
         .num_tokens = static_cast<uint32_t>(num_tokens),
     };
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kTable[nvb], params);
@@ -1153,47 +1153,64 @@ struct AttnResFusedTmaKernel {
       const tvm::ffi::TensorView ow,
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView prefix_out,
-      int64_t nvb,
-      double eps,
+      int32_t nvb,
+      float eps,
       int64_t input_mc_ptr,
-      int64_t max_blocks) {
+      int32_t max_blocks) {
     using namespace host;
     const auto& pull = ref.get()->get_pull_obj();
     auto GT_ = SymbolicSize{"global_tokens"};
     auto T_ = SymbolicSize{"local_tokens"};
-    auto H_ = SymbolicSize{"hidden_size"};
     auto NB_ = SymbolicSize{"num_bank_slots"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).verify(input);
-    TensorMatcher({T_, H_}).with_dtype<bf16_t>().with_device(device).verify(out).verify(prefix_out);
+    TensorMatcher({GT_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(input);
+    TensorMatcher({T_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out)
+        .verify(prefix_out);
     if (residual.has_value()) {
-      TensorMatcher({T_, H_}).with_dtype<bf16_t>().with_device(device).verify(residual.value());
+      TensorMatcher({T_, kDim})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(residual.value());
     }
-    TensorMatcher({T_, NB_, H_}).with_dtype<bf16_t>().with_device(device).verify(bank);
-    TensorMatcher({H_}).with_dtype<bf16_t>().with_device(device).verify(cw).verify(ow);
+    TensorMatcher({T_, NB_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(bank);
+    TensorMatcher({kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(cw)
+        .verify(ow);
 
-    const auto global_tokens = static_cast<int64_t>(GT_.unwrap());
-    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
-    const auto H = static_cast<int64_t>(H_.unwrap());
-    const auto NB = static_cast<int64_t>(NB_.unwrap());
-    RuntimeCheck(pull.world_size > 1, "fused pull RS requires world_size > 1");
-    RuntimeCheck(global_tokens == num_tokens * pull.world_size, "global tokens must equal local tokens * world size");
-    RuntimeCheck(H == kDim, "fused pull RS: H must be ", kDim, ", got ", H);
-    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused pull RS: invalid nvb=", nvb, " NB=", NB);
-    RuntimeCheck(input_mc_ptr != 0, "fused pull RS requires multicast input");
-    RuntimeCheck(pull.mc_semaphore != nullptr, "fused pull RS requires a multicast-capable pull plane");
-    RuntimeCheck(max_blocks > 0, "fused pull RS requires max_blocks > 0");
+    const auto global_tokens = GT_.unwrap();
+    const auto num_tokens = T_.unwrap();
+    const auto NB = NB_.unwrap();
+    CHECK_HOST(pull.world_size > 1) << pull.world_size;
+    CHECK_HOST(global_tokens == num_tokens * pull.world_size)
+        << global_tokens << ' ' << num_tokens << ' ' << pull.world_size;
+    CHECK_HOST(1 <= nvb && nvb <= static_cast<int32_t>(kMaxBankRows) && nvb <= NB) << nvb << ' ' << NB;
+    CHECK_HOST(input_mc_ptr != 0 && static_cast<uintptr_t>(input_mc_ptr) % 16 == 0) << input_mc_ptr;
+    CHECK_HOST(pull.mc_semaphore != nullptr);
+    CHECK_HOST(max_blocks > 0) << max_blocks;
     if (num_tokens == 0) return;
 
-    [[maybe_unused]] static const bool attrs_set = [] {
+    runtime::init_per_device(device.unwrap(), [] {
       for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
-        RuntimeDeviceCheck(
-            cudaFuncSetAttribute(kPullTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        runtime::set_max_dynamic_smem(kPullTable[i], kSmemBytes);
       }
-      return true;
-    }();
+    });
 
     const auto num_sm = runtime::get_sm_count(device.unwrap().device_id);
     const auto grid = std::min<int64_t>(
@@ -1201,7 +1218,7 @@ struct AttnResFusedTmaKernel {
          num_tokens,
          max_blocks,
          static_cast<int64_t>(ref.get()->get_pull_blocks())});
-    const auto local_elems = num_tokens * H;
+    const auto local_elems = num_tokens * kDim;
     const auto params = AttnResTMAParams{
         .prefix_sum = static_cast<const bf16_t*>(prefix_out.data_ptr()),
         .bank = static_cast<const bf16_t*>(bank.data_ptr()),
@@ -1224,8 +1241,8 @@ struct AttnResFusedTmaKernel {
         .num_ar_blocks = 0,
         .num_macros = 0,
         .macro_wave_ends = {},
-        .stride_bm = NB * H,
-        .eps = static_cast<float>(eps),
+        .stride_bm = NB * kDim,
+        .eps = eps,
         .num_tokens = static_cast<uint32_t>(num_tokens),
     };
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kPullTable[nvb], params);
@@ -1238,45 +1255,58 @@ struct AttnResFusedTmaKernel {
       const tvm::ffi::TensorView cw,
       const tvm::ffi::TensorView ow,
       const tvm::ffi::TensorView out,
-      int64_t nvb,
-      double eps,
+      int32_t nvb,
+      float eps,
       int64_t output_mc_ptr,
-      int64_t max_blocks,
+      int32_t max_blocks,
       bool write_prefix) {
     using namespace host;
     const auto& pull = ref.get()->get_pull_obj();
     auto T_ = SymbolicSize{"local_tokens"};
     auto GT_ = SymbolicSize{"global_tokens"};
-    auto H_ = SymbolicSize{"hidden_size"};
     auto NB_ = SymbolicSize{"num_bank_slots"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({T_, H_}).with_dtype<bf16_t>().with_device(device).verify(prefix_sum);
-    TensorMatcher({T_, NB_, H_}).with_dtype<bf16_t>().with_device(device).verify(bank);
-    TensorMatcher({H_}).with_dtype<bf16_t>().with_device(device).verify(cw).verify(ow);
-    TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).verify(out);
+    TensorMatcher({T_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(prefix_sum);
+    TensorMatcher({T_, NB_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(bank);
+    TensorMatcher({kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(cw)
+        .verify(ow);
+    TensorMatcher({GT_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out);
 
-    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
-    const auto global_tokens = static_cast<int64_t>(GT_.unwrap());
-    const auto H = static_cast<int64_t>(H_.unwrap());
-    const auto NB = static_cast<int64_t>(NB_.unwrap());
-    RuntimeCheck(pull.world_size > 1, "fused direct AG requires world_size > 1");
-    RuntimeCheck(global_tokens == num_tokens * pull.world_size, "global tokens must equal local tokens * world size");
-    RuntimeCheck(H == kDim, "fused direct AG: H must be ", kDim, ", got ", H);
-    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused direct AG: invalid nvb=", nvb, " NB=", NB);
-    RuntimeCheck(!write_prefix || nvb < NB, "fused direct AG: write_prefix targets bank row nvb, needs nvb < NB");
-    RuntimeCheck(output_mc_ptr != 0, "fused direct AG requires multicast output");
-    RuntimeCheck(pull.mc_semaphore != nullptr, "fused direct AG requires a multicast-capable pull plane");
-    RuntimeCheck(max_blocks > 0, "fused direct AG requires max_blocks > 0");
+    const auto num_tokens = T_.unwrap();
+    const auto global_tokens = GT_.unwrap();
+    const auto NB = NB_.unwrap();
+    CHECK_HOST(pull.world_size > 1) << pull.world_size;
+    CHECK_HOST(global_tokens == num_tokens * pull.world_size)
+        << global_tokens << ' ' << num_tokens << ' ' << pull.world_size;
+    CHECK_HOST(1 <= nvb && nvb <= static_cast<int32_t>(kMaxBankRows) && nvb <= NB) << nvb << ' ' << NB;
+    CHECK_HOST(!write_prefix || nvb < NB) << nvb << ' ' << NB;
+    CHECK_HOST(output_mc_ptr != 0 && static_cast<uintptr_t>(output_mc_ptr) % 16 == 0) << output_mc_ptr;
+    CHECK_HOST(pull.mc_semaphore != nullptr);
+    CHECK_HOST(max_blocks > 0) << max_blocks;
     if (num_tokens == 0) return;
 
-    [[maybe_unused]] static const bool attrs_set = [] {
+    runtime::init_per_device(device.unwrap(), [] {
       for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
-        RuntimeDeviceCheck(cudaFuncSetAttribute(kAgTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        runtime::set_max_dynamic_smem(kAgTable[i], kSmemBytes);
       }
-      return true;
-    }();
+    });
 
     const auto num_sm = runtime::get_sm_count(device.unwrap().device_id);
     const auto grid = std::min<int64_t>(
@@ -1290,7 +1320,7 @@ struct AttnResFusedTmaKernel {
         .cw = static_cast<const bf16_t*>(cw.data_ptr()),
         .ow = static_cast<const bf16_t*>(ow.data_ptr()),
         .out = static_cast<bf16_t*>(out.data_ptr()),
-        .prefix_dst = write_prefix ? static_cast<bf16_t*>(bank.data_ptr()) + nvb * H : nullptr,
+        .prefix_dst = write_prefix ? static_cast<bf16_t*>(bank.data_ptr()) + nvb * kDim : nullptr,
         .input_mc = nullptr,
         .residual = nullptr,
         .prefix_out = nullptr,
@@ -1305,8 +1335,8 @@ struct AttnResFusedTmaKernel {
         .num_ar_blocks = 0,
         .num_macros = 0,
         .macro_wave_ends = {},
-        .stride_bm = NB * H,
-        .eps = static_cast<float>(eps),
+        .stride_bm = NB * kDim,
+        .eps = eps,
         .num_tokens = static_cast<uint32_t>(num_tokens),
     };
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kAgTable[nvb], params);
@@ -1322,8 +1352,8 @@ struct AttnResFusedTmaKernel {
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView prefix_out,
       const tvm::ffi::TensorView scratch,
-      int64_t nvb,
-      double eps,
+      int32_t nvb,
+      float eps,
       int64_t input_mc_ptr,
       int64_t prefix_mc_ptr) {
     using namespace host;
@@ -1331,63 +1361,73 @@ struct AttnResFusedTmaKernel {
     static constexpr auto kPullArTable = make_pull_ar_table(std::make_index_sequence<kMaxBankRows>{});
     const auto& pull = ref.get()->get_pull_obj();
     auto GT_ = SymbolicSize{"global_tokens"};
-    auto H_ = SymbolicSize{"hidden_size"};
     auto NB_ = SymbolicSize{"num_bank_slots"};
     auto S_ = SymbolicSize{"scratch_len"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(input);
-    TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out).verify(
-        prefix_out);
+    TensorMatcher({GT_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(input);
+    TensorMatcher({GT_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out)
+        .verify(prefix_out);
     if (residual.has_value()) {
-      TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(residual.value());
+      TensorMatcher({GT_, kDim})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(residual.value());
     }
-    TensorMatcher({GT_, NB_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(bank);
-    TensorMatcher({H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(cw).verify(ow);
-    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device).verify(scratch);
+    TensorMatcher({GT_, NB_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(bank);
+    TensorMatcher({kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(cw)
+        .verify(ow);
+    TensorMatcher({S_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(scratch);
 
-    const auto global_tokens = static_cast<int64_t>(GT_.unwrap());
-    const auto H = static_cast<int64_t>(H_.unwrap());
-    const auto NB = static_cast<int64_t>(NB_.unwrap());
-    RuntimeCheck(pull.world_size > 1, "fused pull AR requires world_size > 1");
-    RuntimeCheck(H == kDim, "fused pull AR: H must be ", kDim, ", got ", H);
-    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused pull AR: invalid nvb=", nvb, " NB=", NB);
-    RuntimeCheck(input_mc_ptr != 0 && prefix_mc_ptr != 0, "fused pull AR requires multicast input & prefix ptrs");
-    RuntimeCheck(pull.mc_semaphore != nullptr, "fused pull AR requires a multicast-capable pull plane");
-    RuntimeCheck(static_cast<int64_t>(S_.unwrap()) >= 2, "fused pull AR scratch too small");
+    const auto global_tokens = GT_.unwrap();
+    const auto NB = NB_.unwrap();
+    CHECK_HOST(pull.world_size > 1) << pull.world_size;
+    CHECK_HOST(1 <= nvb && nvb <= static_cast<int32_t>(kMaxBankRows) && nvb <= NB) << nvb << ' ' << NB;
+    CHECK_HOST(input_mc_ptr != 0 && static_cast<uintptr_t>(input_mc_ptr) % 16 == 0) << input_mc_ptr;
+    CHECK_HOST(prefix_mc_ptr != 0 && static_cast<uintptr_t>(prefix_mc_ptr) % 16 == 0) << prefix_mc_ptr;
+    CHECK_HOST(pull.mc_semaphore != nullptr);
+    CHECK_HOST(S_.unwrap() >= 2) << S_.unwrap();
     if (global_tokens == 0) return;
 
     const void* in_ptr = input.data_ptr();
     const void* pref_ptr = prefix_out.data_ptr();
     const void* out_ptr = out.data_ptr();
     const void* res_ptr = residual.has_value() ? residual.value().data_ptr() : nullptr;
-    RuntimeCheck(pref_ptr != res_ptr, "fused pull AR: prefix_out must not alias residual");
-    RuntimeCheck(
-        out_ptr != in_ptr && out_ptr != pref_ptr && out_ptr != res_ptr,
-        "fused pull AR: out must not alias input, prefix_out, or residual");
+    CHECK_HOST(pref_ptr != res_ptr);
+    CHECK_HOST(out_ptr != in_ptr && out_ptr != pref_ptr && out_ptr != res_ptr);
 
     runtime::init_per_device(device.unwrap(), [] {
       for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
         runtime::set_max_dynamic_smem(kPullArTable[i], kSmemBytes);
         const auto blocks_per_sm = runtime::get_blocks_per_sm(kPullArTable[i], kNumThreads, kSmemBytes);
-        RuntimeCheck(
-            blocks_per_sm >= 1u, "fused pull AR requires >= 1 active CTA per SM for co-residency, got ", blocks_per_sm);
+        CHECK_HOST(blocks_per_sm >= 1u) << blocks_per_sm;
       }
     });
 
     const auto num_sm = static_cast<uint32_t>(runtime::get_sm_count(device.unwrap().device_id));
     const auto cap = pull.capacity;
-    RuntimeCheck(
-        num_sm >= kPullArReservedSms + 2u && cap >= 2u,
-        "fused pull AR requires >= ",
-        kPullArReservedSms + 2u,
-        " SMs (for ",
-        kPullArReservedSms,
-        "-SM overlap headroom) and >= 2 pull semaphores, got num_sm=",
-        num_sm,
-        " cap=",
-        cap);
+    CHECK_HOST(num_sm >= kPullArReservedSms + 2u && cap >= 2u) << num_sm << ' ' << cap;
     const uint32_t active_sm = num_sm - kPullArReservedSms;
     const uint32_t req_ar = global_tokens <= 1024 ? kPullArDefaultMaxBlocks : 8u;
     const uint32_t max_ar_for_cap = cap > kPullArMaxMacros ? cap - kPullArMaxMacros : 1u;
@@ -1438,18 +1478,8 @@ struct AttnResFusedTmaKernel {
       macro_ends[1] = num_waves;
     }
     const uint32_t grid = k_ar + k_bank;
-    RuntimeCheck(
-        grid <= active_sm && k_ar + num_macros <= cap,
-        "fused pull AR co-residency/semaphore bound violated: grid=",
-        grid,
-        " active_sm=",
-        active_sm,
-        " k_ar=",
-        k_ar,
-        " num_macros=",
-        num_macros,
-        " cap=",
-        cap);
+    CHECK_HOST(grid <= active_sm && k_ar + num_macros <= cap)
+        << grid << ' ' << active_sm << ' ' << k_ar << ' ' << num_macros << ' ' << cap;
 
     const auto params = AttnResTMAParams{
         .prefix_sum = nullptr,
@@ -1480,8 +1510,8 @@ struct AttnResFusedTmaKernel {
              macro_ends[5],
              macro_ends[6],
              macro_ends[7]},
-        .stride_bm = NB * H,
-        .eps = static_cast<float>(eps),
+        .stride_bm = NB * kDim,
+        .eps = eps,
         .num_tokens = static_cast<uint32_t>(global_tokens),
     };
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kPullArTable[nvb], params);
@@ -1875,6 +1905,9 @@ template <int64_t kDim, uint32_t kMaxBankRows, uint32_t kClusterSize, uint32_t k
 struct AttnResFusedLamportKernel {
   using KernelFn = void (*)(const AttnResLamportParams<kWorldSize>);
   static constexpr uint32_t kNumThreads = kLamportClusterThreads<kDim, kClusterSize>;
+  static_assert(kDim % 8 == 0 && kClusterSize <= 16);
+  static_assert(kWorldSize >= 2 && kWorldSize <= device::distributed::kMaxWorldSize);
+  static_assert(kNumThreads <= 1024 && kNumThreads >= 2 * kMaxBankRows);
 
   template <bool kMc, std::size_t... I>
   static constexpr auto make_table(std::index_sequence<I...>) {
@@ -1896,18 +1929,18 @@ struct AttnResFusedLamportKernel {
       const tvm::ffi::TensorView cw,
       const tvm::ffi::TensorView ow,
       const tvm::ffi::TensorView out,
-      int64_t nvb,
-      double eps) {
+      int32_t nvb,
+      float eps) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
-    RuntimeCheck(push.world_size == kWorldSize, "fused lamport: world_size mismatch");
+    CHECK_HOST(push.world_size == kWorldSize) << push.world_size << ' ' << kWorldSize;
 
     auto T_ = SymbolicSize{"num_tokens"};
     auto NB_ = SymbolicSize{"num_bank_slots"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({T_, kDim})
+    TensorMatcher({T_, kDim})  //
         .with_dtype<bf16_t>()
         .with_device(device)
         .ensure_alignment(16)
@@ -1915,14 +1948,27 @@ struct AttnResFusedLamportKernel {
         .verify(prefix_out)
         .verify(out);
     if (residual.has_value()) {
-      TensorMatcher({T_, kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(residual.value());
+      TensorMatcher({T_, kDim})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(residual.value());
     }
-    TensorMatcher({T_, NB_, kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(bank);
-    TensorMatcher({kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(cw).verify(ow);
+    TensorMatcher({T_, NB_, kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(bank);
+    TensorMatcher({kDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(cw)
+        .verify(ow);
 
-    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
-    const auto NB = static_cast<int64_t>(NB_.unwrap());
-    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused lamport: invalid nvb=", nvb, " NB=", NB);
+    const auto num_tokens = T_.unwrap();
+    const auto NB = NB_.unwrap();
+    CHECK_HOST(1 <= nvb && nvb <= static_cast<int32_t>(kMaxBankRows) && nvb <= NB) << nvb << ' ' << NB;
     if (num_tokens == 0) return;
 
     constexpr uint32_t kRowVecs = kDim / 8;
@@ -1940,7 +1986,7 @@ struct AttnResFusedLamportKernel {
         .ow = static_cast<const bf16_t*>(ow.data_ptr()),
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .stride_bm = NB * kDim,
-        .eps = static_cast<float>(eps),
+        .eps = eps,
         .rank = push.rank,
         .num_tokens = static_cast<uint32_t>(num_tokens),
         .half_vecs = half_vecs,
