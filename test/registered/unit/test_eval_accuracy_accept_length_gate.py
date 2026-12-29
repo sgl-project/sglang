@@ -68,6 +68,14 @@ class TestAcceptLengthGate(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self._check({"avg_spec_accept_length": float("nan")}, threshold=3.8)
 
+    def test_unreadable_server_info_with_threshold_fails(self):
+        requests = eval_accuracy_kit.requests
+        with (
+            patch.object(requests, "get", side_effect=requests.ConnectionError),
+            self.assertRaises(AssertionError),
+        ):
+            eval_accuracy_kit._check_accept_length(_Probe(), "http://localhost:0", 3.8)
+
     def test_below_threshold_fails(self):
         with self.assertRaises(AssertionError):
             self._check({"avg_spec_accept_length": 3.0}, threshold=3.8)

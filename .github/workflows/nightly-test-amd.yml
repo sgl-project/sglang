@@ -2219,7 +2219,10 @@ jobs:
           ENABLE_CACHE_HOST: "1"
 
       - name: Install dependencies
-        run: bash scripts/ci/amd/amd_ci_install_dependency.sh --skip-test-time-deps
+        run: |
+          bash scripts/ci/amd/amd_ci_install_dependency.sh --skip-test-time-deps
+          # The ROCm 10 image may lack triton_kernels, which this checkpoint needs on gfx942.
+          bash scripts/ci/amd/amd_ci_exec.sh bash -c 'python3 -c "import triton_kernels" || pip install --no-deps "git+https://github.com/triton-lang/triton.git@v$(python3 -c "from importlib.metadata import version; print(version(\"triton\").split(\"+\")[0])")#subdirectory=python/triton_kernels"'
 
       - name: Accuracy Test MI30x ROCm (2-GPU MiniMax-M3.1-Flash MXFP4 + DSpark)
         timeout-minutes: 120
