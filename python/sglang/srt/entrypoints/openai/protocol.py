@@ -714,12 +714,20 @@ RerankContent = Union[str, List[RerankContentPart]]
 
 
 # Request messages reuse ToolCall and reach chat templates through model_dump(),
-# so stream chunks drop null delta keys only under this context.
-STREAM_DELTA_CONTEXT = {"stream_delta": True}
+# so stream chunks drop null delta keys only under these contexts.
+# STREAM_DELTA_CONTEXT omits every null delta key (Kimi-K3 wire);
+# TOOL_CALL_DELTA_CONTEXT omits only null tool-call fields, keeping
+# reasoning_content: null for OpenAI SDK clients.
+STREAM_DELTA_CONTEXT = {"stream_delta": True, "omit_null_delta": True}
+TOOL_CALL_DELTA_CONTEXT = {"stream_delta": True}
 
 
 def _is_stream_delta(info: SerializationInfo) -> bool:
     return bool(info.context and info.context.get("stream_delta"))
+
+
+def _omits_null_delta(info: SerializationInfo) -> bool:
+    return bool(info.context and info.context.get("omit_null_delta"))
 
 
 class FunctionResponse(BaseModel):
@@ -1608,7 +1616,7 @@ class DeltaMessage(BaseModel):
         data = handler(self)
         # Without the context, null keys stay: OpenAI SDK clients read
         # reasoning_content as an attribute.
-        if _is_stream_delta(info):
+        if _omits_null_delta(info):
             return {k: v for k, v in data.items() if v is not None}
         if self.hidden_states is None:
             data.pop("hidden_states", None)

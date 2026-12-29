@@ -2910,6 +2910,8 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(chunk["created"], 123)
         tool_calls = chunk["choices"][0]["delta"]["tool_calls"]
         self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(set(tool_calls[0]), {"index", "function"})
+        self.assertEqual(set(tool_calls[0]["function"]), {"arguments"})
         arguments = tool_calls[0]["function"]["arguments"]
         self.assertIn(', "unit": "celsius"}', arguments)
 
@@ -2918,6 +2920,59 @@ class ServingChatTestCase(CustomTestCase):
             result,
             "Should not include finish_reason in completion chunk",
         )
+
+    def test_streaming_tool_call_deltas_omit_null_id_and_name(self):
+        """Continuation deltas carry only index and arguments; the first keeps id/name."""
+        req = _user_request(
+            "Weather in Paris?",
+            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+            stream=True,
+        )
+        first_call = Mock()
+        first_call.tool_index, first_call.name, first_call.parameters = (
+            0,
+            "get_weather",
+            "",
+        )
+        next_call = Mock()
+        next_call.tool_index, next_call.name, next_call.parameters = (
+            0,
+            None,
+            '{"city":',
+        )
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
+        ) as ParserMock:
+            ParserMock.return_value.parse_stream_segments.side_effect = [
+                [("", [first_call, next_call])],
+            ]
+
+            async def collect():
+                gen = self.chat._process_tool_call_stream(
+                    index=0,
+                    delta="irrelevant",
+                    parser_dict={},
+                    content={"meta_info": {"id": "chatcmpl-test"}},
+                    request=req,
+                    has_tool_calls={},
+                    created=123,
+                )
+                return [line async for line in gen]
+
+            lines = get_or_create_event_loop().run_until_complete(collect())
+            deltas = [
+                json.loads(line[len("data: ") :])["choices"][0]["delta"]["tool_calls"][
+                    0
+                ]
+                for line in lines
+            ]
+        self.assertTrue(deltas[0]["id"])
+        self.assertEqual(deltas[0]["type"], "function")
+        self.assertEqual(deltas[0]["function"]["name"], "get_weather")
+        self.assertEqual(set(deltas[1]), {"index", "function"})
+        self.assertEqual(set(deltas[1]["function"]), {"arguments"})
+        self.assertEqual(deltas[1]["index"], 0)
+        self.assertEqual(deltas[1]["function"]["arguments"], '{"city":')
 
     def test_unstreamed_tool_args_skip_a_call_that_never_closed(self):
         mock_parser = Mock()

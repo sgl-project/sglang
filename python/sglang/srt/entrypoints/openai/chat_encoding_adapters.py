@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Un
 
 import msgspec
 
+from sglang.srt.entrypoints.openai.protocol import TOOL_CALL_DELTA_CONTEXT
+
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.protocol import (
         ChatCompletionRequest,
@@ -140,7 +142,7 @@ class ChatWire(Protocol):
 class OpenAIChatWire:
     """OpenAI's shape; stateless, so it is also its own per-response object."""
 
-    serialization_context = None
+    serialization_context = TOOL_CALL_DELTA_CONTEXT
     omit_null_delta = False
     continuous_usage = True
     split_tool_call_opening = False
@@ -417,7 +419,9 @@ def token_output_sse_chunks(
             model=model,
             usage=usage,
         )
-        chunks.append(f"data: {chunk.model_dump_json()}\n\n")
+        chunks.append(
+            f"data: {chunk.model_dump_json(context=TOOL_CALL_DELTA_CONTEXT)}\n\n"
+        )
     if logprobs is not None:
         chunks.append(build_sse_content(logprobs=logprobs, **fields))
     return chunks

@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from sglang.srt.entrypoints.openai.protocol import (
     OPENAI_MAX_N,
+    TOOL_CALL_DELTA_CONTEXT,
     ChatCompletionMessageContentAudioPart,
     ChatCompletionMessageContentAudioURLPart,
     ChatCompletionMessageContentImageURL,
@@ -740,6 +741,53 @@ class TestModelSerialization(CustomTestCase):
             with self.subTest(tool_calls=expected):
                 for payload in self._chat_payloads(tool_calls):
                     self.assertEqual(payload["tool_calls"], expected)
+
+    def test_tool_call_delta_omits_null_id_name_and_type(self):
+        """Continuation chunks carry only index and function.arguments."""
+        call = ToolCall(
+            index=0,
+            function=FunctionResponse(arguments='{"city":'),
+        )
+        data = json.loads(call.model_dump_json(context=TOOL_CALL_DELTA_CONTEXT))
+        self.assertEqual(set(data), {"index", "function"})
+        self.assertEqual(set(data["function"]), {"arguments"})
+        self.assertEqual(data["index"], 0)
+        self.assertEqual(data["function"]["arguments"], '{"city":')
+
+    def test_tool_call_delta_keeps_id_type_and_name_on_first_chunk(self):
+        call = ToolCall(
+            id="call_abc",
+            index=0,
+            type="function",
+            function=FunctionResponse(name="get_weather", arguments=""),
+        )
+        data = json.loads(call.model_dump_json(context=TOOL_CALL_DELTA_CONTEXT))
+        self.assertEqual(data["id"], "call_abc")
+        self.assertEqual(data["type"], "function")
+        self.assertEqual(data["function"]["name"], "get_weather")
+        self.assertEqual(data["function"]["arguments"], "")
+
+    def test_tool_call_delta_keeps_null_reasoning_content_outside_tool_calls(self):
+        call = ToolCall(index=0, function=FunctionResponse(arguments="{}"))
+        delta = json.loads(
+            DeltaMessage(tool_calls=[call]).model_dump_json(
+                context=TOOL_CALL_DELTA_CONTEXT
+            )
+        )
+        self.assertIn("reasoning_content", delta)
+        self.assertIsNone(delta["reasoning_content"])
+        self.assertEqual(set(delta["tool_calls"][0]), {"index", "function"})
+
+    def test_tool_call_without_context_keeps_null_fields(self):
+        call = ToolCall(
+            id=None,
+            index=0,
+            function=FunctionResponse(name=None, arguments="{}"),
+        )
+        data = json.loads(call.model_dump_json())
+        self.assertIsNone(data["id"])
+        self.assertEqual(data["type"], "function")
+        self.assertIsNone(data["function"]["name"])
 
     def test_hidden_states_excluded_when_none(self):
         """Test that None hidden_states are excluded with exclude_none=True"""
