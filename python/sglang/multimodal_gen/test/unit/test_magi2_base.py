@@ -1188,3 +1188,32 @@ def test_public_repo_ids_resolve_to_their_pipelines():
 
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2") == "Magi2BasePipeline"
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
+
+
+@torch.inference_mode()
+def test_chunked_dense_consumes_fused_pre_norm_once():
+    """Chunked _Dense must consume fused pre_norm once before slicing chunks."""
+    from sglang.multimodal_gen.runtime.models.dits import magi2_base
+
+    cfg = _tiny().arch_config
+    dense = magi2_base._Dense(cfg, 3)
+    gen = torch.Generator().manual_seed(7)
+    for p in dense.parameters():
+        p.normal_(0, 0.5, generator=gen)
+
+    x = torch.randn(10, cfg.hidden_size, dtype=torch.bfloat16, generator=gen)
+    ids = torch.tensor([0, 0, 0, 0, 0, 1, 1, 1, 2, 2])
+    unchunked = dense(x, ids)
+
+    dense.chunk_rows = 4
+    chunked = dense(x, ids)
+    x_normed = dense.pre_norm(x, ids)
+    tok = magi2_base._FUSED_PRE_NORM.set((dense.pre_norm, x_normed))
+    try:
+        got = dense(x_normed, ids)
+        assert magi2_base._FUSED_PRE_NORM.get() is None
+    finally:
+        magi2_base._FUSED_PRE_NORM.reset(tok)
+
+    assert torch.equal(got, chunked)
+    torch.testing.assert_close(got, unchunked, rtol=1e-2, atol=1e-2)
