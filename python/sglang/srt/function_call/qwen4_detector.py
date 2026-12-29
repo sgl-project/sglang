@@ -21,6 +21,7 @@ from xgrammar.structural_tag import (
 )
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -452,13 +453,11 @@ def _decode_block(
     block: _Block, tools: Optional[list[Tool]]
 ) -> tuple[dict[str, Any], bool]:
     """The call a closed block describes, and whether its body was repaired."""
-    name_line = block.name_line.removesuffix("\r")
-    name = name_line[:-1].strip() if name_line.endswith(">") else ""
+    name = _call_name(block.name_line)
     if not name:
         raise _malformed("the function line names no function")
     function = _function(name, tools)
-    parameters = function.parameters if function is not None else None
-    root_schema = parameters if isinstance(parameters, dict) else None
+    root_schema = _root_schema(function)
     arguments, repaired = _read_arguments(block.body.replace("\r\n", "\n"), root_schema)
     if (
         function is not None
@@ -470,6 +469,81 @@ def _decode_block(
         # grammar cannot express a constraint or no grammar was installed.
         raise _malformed("the arguments do not match the function's strict schema")
     return {"name": name, "arguments": arguments}, repaired
+
+
+def _call_name(name_line: str) -> str:
+    """The function a call's name line names; empty when it names none."""
+    name_line = name_line.removesuffix("\r")
+    return name_line[:-1].strip() if name_line.endswith(">") else ""
+
+
+def _root_schema(function: Optional[Any]) -> Optional[dict]:
+    parameters = function.parameters if function is not None else None
+    return parameters if isinstance(parameters, dict) else None
+
+
+# Starts of the lines that end a value or open another one; a value line that
+# could still become one of these is not streamed until it is complete.
+_TAG_LINE_STARTS = (_PARAMETER_CLOSE[:-1], _PARAMETER_OPEN)
+
+
+def _could_be_tag_line(text: str) -> bool:
+    return any(t.startswith(text) or text.startswith(t) for t in _TAG_LINE_STARTS)
+
+
+def _streamable_arguments(body: str, root_schema: Optional[dict]) -> Optional[str]:
+    """The longest start of the call's JSON arguments that the body read so far
+    is certain to decode to, or None once the body is one a repair could read
+    differently (the call then streams no further, and its decoding at the
+    closing lines sends the rest).
+
+    Closed parameters are decoded as ``_read_arguments`` decodes them. The
+    open one streams only when its schema admits strings alone, whose value is
+    the raw text: everything but a last line that could still close it.
+    """
+    body = body.replace("\r\n", "\n").removesuffix("\r")
+    properties = get_schema_properties(root_schema)
+    additional = (root_schema or {}).get("additionalProperties")
+    *lines, last = body.split("\n")
+    items: list[str] = []
+    seen: set[str] = set()
+    key: Optional[str] = None
+    value_lines: list[str] = []
+    for line in lines:
+        if key is None:
+            key = _parameter_key(line)
+            if key is not None:
+                if key in seen:
+                    # A repeated key would rewrite a value already sent.
+                    return None
+                seen.add(key)
+                value_lines = []
+            elif line.strip():
+                return None
+            continue
+        if line == _PARAMETER_CLOSE:
+            schema = properties[key] if key in properties else additional
+            value = _decode_value("\n".join(value_lines), schema, root_schema)
+            items.append(
+                f"{json.dumps(key, ensure_ascii=False)}: "
+                f"{json.dumps(value, ensure_ascii=False)}"
+            )
+            key = None
+        elif line.startswith(_TAG_LINE_STARTS):
+            # A misspelled closing line, or another parameter opening inside
+            # this value: the readings that repair it differ.
+            return None
+        else:
+            value_lines.append(line)
+    if key is not None:
+        schema = properties[key] if key in properties else additional
+        if _schema_types(schema, root_schema) == _STRING_ONLY:
+            if last and not _could_be_tag_line(last):
+                value_lines.append(last)
+            # The value so far, without its closing quote.
+            value = json.dumps("\n".join(value_lines), ensure_ascii=False)[:-1]
+            items.append(f"{json.dumps(key, ensure_ascii=False)}: {value}")
+    return "{" + ", ".join(items) if items else ""
 
 
 def _one_of(formats: list[Format]) -> Format:
@@ -932,6 +1006,15 @@ class Qwen4Detector(BaseFormatDetector):
     ``parse_error`` describes it, and ``incomplete_tool_call_indices`` holds
     the index an unfinished call would have had. Serving raises ``parse_error``
     when the model ended the turn itself, and keeps ``length`` otherwise.
+
+    ``SGLANG_QWEN4_STREAM_TOOL_ARGS`` names the functions (comma-separated,
+    ``*`` for all) whose calls are streamed instead: the name once the function
+    line is complete, then the arguments as JSON fragments while string-typed
+    values are written (see ``_streamable_arguments``), then the rest at the
+    closing lines. The fragments join to exactly the arguments of the whole
+    call. A streamed block that then fails to decode, or that the output ends
+    inside, has already sent its name and some arguments, and keeps its index;
+    list only functions for which a partial call is safe to have sent.
     """
 
     def __init__(self):
@@ -945,12 +1028,21 @@ class Qwen4Detector(BaseFormatDetector):
         # Text after a block is dropped while it is only whitespace.
         self._after_block = False
         self._held_space: list[str] = []
+        self._stream_tools = frozenset(
+            name.strip()
+            for name in (envs.SGLANG_QWEN4_STREAM_TOOL_ARGS.get() or "").split(",")
+            if name.strip()
+        )
+        # The block being streamed: [tool index, arguments sent, still streaming].
+        self._open: Optional[list] = None
 
     def has_tool_call(self, text: str) -> bool:
         return TOOL_CALL_OPEN in text
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
         stream = type(self)()
+        # A whole output answers with whole calls.
+        stream._stream_tools = frozenset()
         results = [*stream.parse_streaming_segments(text, tools), stream.finish(tools)]
         self.parse_error = stream.parse_error
         self.incomplete_tool_call_indices = stream.incomplete_tool_call_indices
@@ -974,29 +1066,44 @@ class Qwen4Detector(BaseFormatDetector):
     def _call(self, block: _Block, tools: list[Tool]) -> Optional[ToolCallItem]:
         self._after_block = True
         self._held_space = []
+        opened, self._open = self._open, None
         if block.body is None:
             error = ToolCallParseError(
                 "Incomplete Qwen4 tool call: the output ended inside a "
                 f"{TOOL_CALL_OPEN} block",
                 error_type="incomplete_tool_call",
             )
-            self.incomplete_tool_call_indices.add(self.current_tool_id + 1)
+            self.incomplete_tool_call_indices.add(
+                opened[0] if opened else self.current_tool_id + 1
+            )
         else:
             try:
                 call, repaired = _decode_block(block, tools)
             except ToolCallParseError as exc:
                 error = exc
             else:
-                self.current_tool_id += 1
-                self.repaired_tool_call_count += repaired
-                item = ToolCallItem(
-                    tool_index=self.current_tool_id,
-                    name=call["name"],
-                    parameters=json.dumps(call["arguments"], ensure_ascii=False),
-                )
-                self.prev_tool_call_arr.append(call)
-                self.streamed_args_for_tool.append(item.parameters)
-                return item
+                arguments = json.dumps(call["arguments"], ensure_ascii=False)
+                if opened and not arguments.startswith(opened[1]):
+                    # Unreachable while _streamable_arguments holds; sent
+                    # fragments cannot be taken back, so the call fails whole.
+                    error = _malformed("the streamed arguments do not match the call")
+                else:
+                    self.repaired_tool_call_count += repaired
+                    self.prev_tool_call_arr.append(call)
+                    self.streamed_args_for_tool.append(arguments)
+                    if opened:
+                        rest = arguments[len(opened[1]) :]
+                        return (
+                            ToolCallItem(tool_index=opened[0], parameters=rest)
+                            if rest
+                            else None
+                        )
+                    self.current_tool_id += 1
+                    return ToolCallItem(
+                        tool_index=self.current_tool_id,
+                        name=call["name"],
+                        parameters=arguments,
+                    )
         # Serving logs the error with its request when it raises it.
         logger.debug("%s; the block is dropped", error)
         self.parse_error = self.parse_error or error
@@ -1026,7 +1133,43 @@ class Qwen4Detector(BaseFormatDetector):
     def parse_streaming_segments(
         self, new_text: str, tools: list[Tool]
     ) -> list[StreamingParseResult]:
-        return self._results(self._scanner.feed(new_text), tools)
+        results = self._results(self._scanner.feed(new_text), tools)
+        if self._stream_tools:
+            # The block still open comes after everything this text closed.
+            results[-1].calls.extend(self._open_call_items(tools))
+        return results
+
+    def _open_call_items(self, tools: list[Tool]) -> list[ToolCallItem]:
+        """What the block being read can send now: its name when it starts,
+        then the arguments it is certain to have beyond those already sent."""
+        scanner = self._scanner
+        if scanner._parts is None or scanner._name_line is None:
+            return []
+        items = []
+        name = _call_name(scanner._name_line)
+        if self._open is None:
+            if not name or not (
+                name in self._stream_tools or "*" in self._stream_tools
+            ):
+                # Sent whole at its closing lines, as it always has been.
+                return []
+            self.current_tool_id += 1
+            self._open = [self.current_tool_id, "", True]
+            items.append(
+                ToolCallItem(tool_index=self.current_tool_id, name=name, parameters="")
+            )
+        index, sent, streaming = self._open
+        if not streaming:
+            return items
+        text = _streamable_arguments(
+            "".join(scanner._parts), _root_schema(_function(name, tools))
+        )
+        if text is None or not text.startswith(sent):
+            self._open[2] = False
+        elif len(text) > len(sent):
+            self._open[1] = text
+            items.append(ToolCallItem(tool_index=index, parameters=text[len(sent) :]))
+        return items
 
     def parse_streaming_increment(
         self, new_text: str, tools: list[Tool]
