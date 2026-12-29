@@ -108,6 +108,12 @@ class TestGlm47SchemaTypes(CustomTestCase):
             {"value": '"null"'},
         )
 
+    def test_python_only_literals_are_returned_as_text(self):
+        """A Python complex number cannot be serialized as a JSON argument."""
+        schema = {"type": "object", "properties": {"value": {"type": "number"}}}
+        self.check_arguments(schema, {"value": "1j"})
+        self.check_arguments(schema, {"value": 1000}, {"value": "1_000"})
+
     def test_local_references_and_cycles(self):
         for value, field in [
             (7, {"type": "integer"}),
