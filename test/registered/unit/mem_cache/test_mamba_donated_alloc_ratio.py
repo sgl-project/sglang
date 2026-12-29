@@ -621,11 +621,11 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         with (
             rc.get_context().override_server_args(**args),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.spec_intermediate_bytes_per_req",
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator.spec_intermediate_bytes_per_req",
                 return_value=tuple_bytes_per_req,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.pp_spec_stable_rows_enabled",
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator.pp_spec_stable_rows_enabled",
                 return_value=pp_spec,
             ),
         ):
