@@ -162,6 +162,7 @@ class TestServerTrafficLoraSampling(_BenchmarkRunTestCase):
         self.addCleanup(random.setstate, random.getstate())
         self.addCleanup(np.random.set_state, np.random.get_state())
         cache = Path(self.output_dir.name) / "dataset.pkl"
+        cache.unlink(missing_ok=True)
         runs = []
         for _ in range(2):
             random.seed(42)
