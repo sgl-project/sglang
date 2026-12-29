@@ -147,6 +147,9 @@ from sglang.srt.entrypoints.server_utils import (
     set_uvicorn_logging_configs,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
+from sglang.srt.entrypoints.systemone.nemotron_decision import (
+    NemotronDecisionEncoder,
+)
 from sglang.srt.entrypoints.systemone.protocol import (
     NemotronDecisionRequest,
     NemotronDecisionsRequest,
@@ -425,7 +428,10 @@ async def lifespan(fast_api_app: FastAPI):
     )
     configure_decision_openapi_schemas(
         fast_api_app,
-        fast_api_app.state.systemone_serving.question_encoder is not None,
+        isinstance(
+            fast_api_app.state.systemone_serving.question_encoder,
+            NemotronDecisionEncoder,
+        ),
     )
 
     # Launch tool server
@@ -2225,9 +2231,9 @@ async def v1_decisions_request(
     """Answer typed choice, score, and yes or no questions about an input by scoring single-token answer labels through the scoring API, without generation."""
     serving = raw_request.app.state.openai_serving_decisions
     request_type = (
-        DecisionRequest
-        if serving.question_encoder is None
-        else NemotronDecisionsRequest
+        NemotronDecisionsRequest
+        if isinstance(serving.question_encoder, NemotronDecisionEncoder)
+        else DecisionRequest
     )
     return await serving.handle_request(
         _validate_decision_body(request, request_type), raw_request
@@ -2408,9 +2414,9 @@ async def systemone_decisions(
     """System One compatible decisions, answered by candidate scoring without generation."""
     serving = raw_request.app.state.systemone_serving
     request_type = (
-        SystemOneRequest
-        if serving.question_encoder is None
-        else NemotronDecisionRequest
+        NemotronDecisionRequest
+        if isinstance(serving.question_encoder, NemotronDecisionEncoder)
+        else SystemOneRequest
     )
     return await serving.handle_request(
         _validate_decision_body(request, request_type), raw_request

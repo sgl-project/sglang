@@ -319,6 +319,20 @@ def handle_mem_fraction_static(server_args: Any):
             decision_reserve = nemotron_decision_activation_reserve_mb(
                 model_config, activation_tokens, gpu_mem
             )
+            if (
+                decision_reserve is None
+                and model_config.mobius_decision_config is not None
+            ):
+                from sglang.srt.configs.mobius_decision import (
+                    mobius_decision_activation_reserve_mb,
+                )
+
+                mobius_tokens = max(
+                    activation_tokens, cfg.context_length or model_config.context_len
+                )
+                decision_reserve = mobius_decision_activation_reserve_mb(
+                    model_config, mobius_tokens, gpu_mem
+                )
             reserved_mem += (
                 activation_tokens * 1.5
                 if decision_reserve is None

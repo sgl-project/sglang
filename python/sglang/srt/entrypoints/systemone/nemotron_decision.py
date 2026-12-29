@@ -343,6 +343,15 @@ class NemotronDecisionEncoder:
 
 
 def create_decision_encoder(model_config, tokenizer, max_prompt_tokens):
+    if model_config.mobius_decision_config is not None:
+        from sglang.srt.entrypoints.systemone.mobius import MobiusDecisionEncoder
+
+        return MobiusDecisionEncoder(
+            config=model_config.mobius_decision_config,
+            model_path=model_config.model_path,
+            revision=model_config.revision,
+            max_prompt_tokens=max_prompt_tokens,
+        )
     if tokenizer is None or not is_nemotron_decision(model_config.hf_config):
         return None
     error = nemotron_decision_packing_error(

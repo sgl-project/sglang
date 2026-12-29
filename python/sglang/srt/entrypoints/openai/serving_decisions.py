@@ -170,7 +170,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
             self.question_encoder is not None
             and request.return_prompt_token_ids
             and self.question_encoder.resolve_attention_layout(request.read_kwargs)
-            == "state_sees_no_questions"
+            in ("state_sees_no_questions", "prefix_bidir")
         ):
             return "return_prompt_token_ids cannot replay shared attention through /v1/score"
         version = request.prompt_format_version

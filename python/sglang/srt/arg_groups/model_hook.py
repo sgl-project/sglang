@@ -298,6 +298,49 @@ def handle_model_specific_adjustments(server_args: Any):
             ),
         )
 
+    if model_config.mobius_decision_config is not None:
+        if cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "MOBIUS decision checkpoints do not support speculative decoding."
+            )
+        if cfg.enable_hierarchical_cache:
+            raise ValueError(
+                "MOBIUS decision checkpoints do not support hierarchical cache (HiCache)."
+            )
+        if cfg.disaggregation_mode != "null":
+            raise ValueError(
+                "MOBIUS decision checkpoints do not support PD disaggregation."
+            )
+        # Bidirectional prefix-LM attention cannot be split across prefill chunks,
+        # never enters multi-step decode, and requires the Triton attention backend.
+        from sglang.srt.configs.mobius_decision import (
+            apply_mobius_decision_prefill_defaults,
+        )
+
+        apply_mobius_decision_prefill_defaults(server_args, model_config)
+        prefill_backend = cfg.prefill_attention_backend or cfg.attention_backend
+        mobius_resolutions: dict[str, object] = {
+            "cuda_graph_config": with_phase(
+                with_phase(
+                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                ),
+                Phase.PREFILL,
+                backend=Backend.DISABLED,
+            ),
+        }
+        if prefill_backend is None:
+            mobius_resolutions["attention_backend"] = "triton"
+        elif prefill_backend != "triton":
+            raise ValueError(
+                "MOBIUS decision checkpoints require --attention-backend triton "
+                f"(got {prefill_backend!r})."
+            )
+        declare_resolution(
+            server_args,
+            "_handle_model_specific_adjustments",
+            **mobius_resolutions,
+        )
+
     # Collect the declarative model overrides (registry) on the
     # pristine config and stash them for publish-time flags resolution;
     # server_args is never mutated — mid-resolution readers see the

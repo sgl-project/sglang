@@ -39,6 +39,7 @@ from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
+from sglang.srt.configs.mobius_decision import load_mobius_decision_config
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
@@ -945,6 +946,22 @@ class ModelConfig:
             if is_nemotron_decision(self.hf_config)
             else None
         )
+        self.mobius_decision_config = load_mobius_decision_config(
+            self.model_path,
+            revision,
+            tuple(self.hf_config.architectures or ()),
+            int(self.hf_text_config.num_hidden_layers),
+        )
+        if (
+            self.mobius_decision_config is not None
+            and self.mobius_decision_config.recurrence is not None
+        ):
+            rec = self.mobius_decision_config.recurrence
+            self.hf_text_config.mobius_recurrence_config = {
+                "blocks": [list(b) for b in rec.blocks],
+                "steps": list(rec.steps),
+                "scope": rec.scope,
+            }
         self.decision_config = None
         if self.hf_config.architectures == ["Qwen3_5Model"]:
             self.decision_config = load_decision_config(self.model_path, revision)
