@@ -190,12 +190,17 @@ class HostExpertStore:
             return torch.empty(shape, dtype=dtype, device="cpu")
         return pinned_host(shape, dtype)
 
-    def use_transposed_rows(self, name: str) -> None:
-        """Keep the logical shape but store each matrix in column-major order."""
+    def use_transposed_rows(self, name: str, *, deinterleave: bool = False) -> None:
+        """Store each matrix in column-major order, optionally splitting interleaved gate/up."""
         host = self.host[name]
         physical = host.transpose(1, 2)
         transposed = self._alloc(physical.shape, host.dtype)
-        transposed.copy_(physical)
+        if deinterleave:
+            gate, up = transposed.chunk(2, dim=-1)
+            gate.copy_(physical[..., ::2])
+            up.copy_(physical[..., 1::2])
+        else:
+            transposed.copy_(physical)
         self.host[name] = transposed.transpose(1, 2)
 
     @contextlib.contextmanager

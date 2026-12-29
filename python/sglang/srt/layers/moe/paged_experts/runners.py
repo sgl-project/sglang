@@ -267,14 +267,28 @@ class SglKernelXpuContract(RunnerContract):
     repacks = True
 
     def prepare_store(self, layer, store) -> None:
-        if layer.w13_weight.dtype != torch.float8_e4m3fn:
+        weight_dtype = layer.w13_weight.dtype
+        if weight_dtype not in (torch.float8_e4m3fn, torch.bfloat16):
             return
         from sgl_kernel import prepare_moe_weights
 
-        prepare_moe_weights(layer.w13_weight, layer.w2_weight)
+        config = layer.moe_runner_config
+        prepare_moe_weights(
+            layer.w13_weight,
+            layer.w2_weight,
+            activation=config.activation,
+            gemm1_alpha=config.gemm1_alpha,
+        )
+        deinterleave = (
+            weight_dtype == torch.bfloat16
+            and config.activation == "silu"
+            and config.gemm1_alpha is not None
+        )
         for name in ("w13_weight", "w2_weight"):
             if not getattr(layer, name).is_contiguous():
-                store.use_transposed_rows(name)
+                store.use_transposed_rows(
+                    name, deinterleave=deinterleave and name == "w13_weight"
+                )
 
     def runner_config(self, moe_runner_config, num_slots: int):
         # Combining, with the K slots as all its experts: the FP8 method calls the kernel only
