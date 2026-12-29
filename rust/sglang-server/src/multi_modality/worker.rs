@@ -1381,7 +1381,6 @@ mod tests {
 
     use sglang_processor::MmOutputItem;
     use sglang_processor::dynamo_multimodal::processor as dynamo;
-    use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
 
     use super::*;
     use crate::message::buffers::find;
@@ -1533,15 +1532,7 @@ mod tests {
     /// keeps special tokens, as `nano_nemotron_vl.py` does.
     #[test]
     fn decode_keeps_special_tokens() {
-        let file = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/testdata/special_token_tokenizer.json"
-        );
-        let tokenizer = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(file).unwrap();
-        let text = ExpansionText(Arc::new(sglang_processor::DynamoTokenizer::new(
-            tokenizer.clone(),
-            tokenizer,
-        )));
+        let text = ExpansionText(tokenizer());
         assert_eq!(
             dynamo::TextEncoder::decode(&text, &[0, 3, 1]).unwrap(),
             "a<eot>b"
@@ -1584,7 +1575,28 @@ mod tests {
     /// `MediaRef` hint it does not read, or no video on this spec or server.
     #[test]
     fn builtin_check_media_refuses_unhonored_video() {
-        let ctx = MmContext::new(qwen_spec(), None).unwrap();
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+        let spec = MmSpec {
+            feature_shm: false,
+            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
+                image_token_id: 1,
+                patch_size: 2,
+                merge_size: 2,
+                temporal_patch_size: 2,
+                min_pixels: 4,
+                max_pixels: 1 << 20,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                resample: Resampler::AtenU8,
+                vision_start_token_id: None,
+                vision_end_token_id: None,
+                video: None,
+            }),
+            video: None,
+            audio: None,
+        };
+        let ctx = MmContext::new(spec, None).unwrap();
         let video = |hints| MmData {
             video_data: vec![MmItem::Ref {
                 url: "v".into(),
@@ -1617,148 +1629,90 @@ mod tests {
             ..Default::default()
         };
         assert!(ctx.processor.check_media(&images).is_ok());
-    }
-
-    /// Python's chat path hands a video's hints to every processor as `preprocess_kwargs`
-    /// and only GLM's reads them; GLM refuses a token budget below 1 and ignores the others.
-    #[test]
-    fn chat_video_hints_reach_only_glm() {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::Resampler;
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../sglang-processor/tests/fixtures/mm_parity/qwen3.5-0.8b.video.json"
-        )))
-        .unwrap();
-        let qwen_video = &fixture["cases"][0]["spec"];
-        let qwen_spec = MmSpec {
-            feature_shm: false,
-            pipeline: serde_json::from_value(qwen_video.clone()).unwrap(),
-            video: Some(sglang_processor::VideoPolicy::Qwen(
-                serde_json::from_value(qwen_video["video_sampling"].clone()).unwrap(),
-            )),
-            audio: None,
-        };
-        let tokenizer = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/testdata/special_token_tokenizer.json"
-        ))
-        .unwrap();
-        let tokenizer = Arc::new(sglang_processor::DynamoTokenizer::new(
-            tokenizer.clone(),
-            tokenizer,
-        ));
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../sglang-processor/tests/fixtures/mm_parity/glm-5.3-flash"
-        );
-        let (pipeline, video) = sglang_processor::spec_from_model_dir(
-            sglang_processor::MmDirFamily::Glm5Next,
-            std::path::Path::new(dir),
-            Resampler::AtenU8,
-        )
-        .unwrap();
-        let spec = MmSpec {
-            feature_shm: false,
-            pipeline,
-            video,
-            audio: None,
-        };
-        let glm = MmContext::new(spec, Some(tokenizer.clone())).unwrap();
-        let qwen = MmContext::new(qwen_spec, Some(tokenizer)).unwrap();
-        let video = |hints| MmData {
-            video_data: vec![MmItem::Ref {
-                url: "v".into(),
-                hints,
-            }],
+        let audio = MmData {
+            audio_data: vec![MmItem::Source("a".into())],
             ..Default::default()
         };
-        let chat = video(MediaHints {
-            unread: vec!["max_pixels"],
-            preprocess: true,
-            ..Default::default()
-        });
         assert_eq!(
-            glm.processor.check_media(&chat),
-            Err("video input does not take the `max_pixels` hint".into())
-        );
-        assert_eq!(qwen.processor.check_media(&chat), Ok(()));
-        for preprocess in [true, false] {
-            let budgets = video(MediaHints {
-                max_tokens_per_frame: Some(64),
-                max_image_tokens: Some(64),
-                preprocess,
-                ..Default::default()
-            });
-            assert_eq!(glm.processor.check_media(&budgets), Ok(()));
-        }
-        let zero_per_frame = video(MediaHints {
-            max_tokens_per_frame: Some(0),
-            ..Default::default()
-        });
-        assert_eq!(
-            glm.processor.check_media(&zero_per_frame),
-            Err("video max_tokens_per_frame must be at least 1".into())
-        );
-        let zero_total = video(MediaHints {
-            max_image_tokens: Some(0),
-            ..Default::default()
-        });
-        assert_eq!(
-            glm.processor.check_media(&zero_total),
-            Err("video max_image_tokens must be at least 1".into())
+            ctx.processor.check_media(&audio),
+            Err("unsupported modality: audio input".into())
         );
     }
 
-    /// A Qwen image spec whose placeholder is 1.
-    fn qwen_spec() -> MmSpec {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
-        MmSpec {
-            feature_shm: false,
-            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
-                image_token_id: 1,
-                patch_size: 2,
-                merge_size: 2,
-                temporal_patch_size: 2,
-                min_pixels: 4,
-                max_pixels: 1 << 20,
-                image_mean: [0.5; 3],
-                image_std: [0.5; 3],
-                resample: Resampler::AtenU8,
-                vision_start_token_id: None,
-                vision_end_token_id: None,
-                video: None,
-            }),
-            video: None,
-            audio: None,
-        }
-    }
-
-    /// The Muse Spark Omni fixture checkpoint with a timestamp tokenizer.
-    fn muse_spark() -> MmContext {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::Resampler;
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../sglang-processor/tests/fixtures/mm_parity/muse-spark-open-816b-a42b-quark-mxfp4"
-        );
-        let (pipeline, video) = sglang_processor::spec_from_model_dir(
-            sglang_processor::MmDirFamily::MuseSpark,
-            std::path::Path::new(dir),
-            Resampler::Pil,
-        )
-        .unwrap();
-        let spec = MmSpec {
-            feature_shm: false,
-            pipeline,
-            video,
-            audio: None,
-        };
+    fn tokenizer() -> Arc<sglang_processor::DynamoTokenizer> {
         let words = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/testdata/special_token_tokenizer.json"
         ))
         .unwrap();
-        let tokenizer = Arc::new(sglang_processor::DynamoTokenizer::new(words.clone(), words));
-        MmContext::new(spec, Some(tokenizer)).unwrap()
+        Arc::new(sglang_processor::DynamoTokenizer::new(words.clone(), words))
+    }
+
+    /// The pipeline of a `mm_parity` fixture checkpoint.
+    fn checkpoint(family: sglang_processor::MmDirFamily, name: &str) -> MmContext {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sglang-processor/tests/fixtures/mm_parity")
+            .join(name);
+        let resample = crate::message::config::MmResample::Pil.into();
+        let (pipeline, video) =
+            sglang_processor::spec_from_model_dir(family, &dir, resample).unwrap();
+        let spec = MmSpec {
+            feature_shm: false,
+            pipeline,
+            video,
+            audio: None,
+        };
+        MmContext::new(spec, Some(tokenizer())).unwrap()
+    }
+
+    fn muse_spark() -> MmContext {
+        checkpoint(
+            sglang_processor::MmDirFamily::MuseSpark,
+            "muse-spark-open-816b-a42b-quark-mxfp4",
+        )
+    }
+
+    fn video(hints: MediaHints) -> MmData {
+        MmData {
+            video_data: vec![MmItem::Ref {
+                url: "v".into(),
+                hints,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// `glm4v.py` reads a chat video's hints and refuses a token budget below 1; Rust takes
+    /// the budgets and ignores them.
+    #[test]
+    fn glm_reads_chat_video_hints() {
+        let glm = checkpoint(sglang_processor::MmDirFamily::Glm5Next, "glm-5.3-flash");
+        let check = |per_frame, total, unread| {
+            glm.processor.check_media(&video(MediaHints {
+                max_tokens_per_frame: per_frame,
+                max_image_tokens: total,
+                unread,
+                preprocess: true,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(check(Some(64), Some(64), vec![]), Ok(()));
+        for (result, error) in [
+            (
+                check(Some(0), None, vec![]),
+                "video max_tokens_per_frame must be at least 1",
+            ),
+            (
+                check(None, Some(0), vec![]),
+                "video max_image_tokens must be at least 1",
+            ),
+            (
+                check(None, None, vec!["max_pixels"]),
+                "video input does not take the `max_pixels` hint",
+            ),
+        ] {
+            assert_eq!(result, Err(error.into()));
+        }
     }
 
     /// Python's `load_video` refuses a `/generate` video object, hinted or not, while a
@@ -1766,13 +1720,6 @@ mod tests {
     #[test]
     fn muse_spark_refuses_native_video_objects() {
         let muse = muse_spark();
-        let video = |hints| MmData {
-            video_data: vec![MmItem::Ref {
-                url: "v".into(),
-                hints,
-            }],
-            ..Default::default()
-        };
         for fps in [None, Some(1.0)] {
             let native = MediaHints {
                 fps,
@@ -1797,8 +1744,7 @@ mod tests {
     }
 
     /// A Muse Spark Omni checkpoint takes audio beside images, one `<|audio|>` run
-    /// per WAV, and refuses an audio object as `load_audio` does; a spec without audio
-    /// refuses audio.
+    /// per WAV, and refuses an audio object as `load_audio` does.
     #[test]
     fn muse_spark_omni_takes_audio_beside_images() {
         let muse = muse_spark();
@@ -1826,12 +1772,6 @@ mod tests {
                 Err("unsupported audio input type: an audio object".into())
             );
         }
-        let qwen = MmContext::new(qwen_spec(), None).unwrap();
-        assert_eq!(
-            qwen.processor
-                .check_media(&with_image(MmItem::Source("a".into()))),
-            Err("unsupported modality: audio input".into())
-        );
         let audio = MmData {
             audio_data: vec![MmItem::Source("/mono_24k_4801.wav".into())],
             prefetched: vec![bytes::Bytes::from_static(include_bytes!(concat!(

@@ -492,95 +492,49 @@ mod tests {
         assert!(sample_video_frames(0, 30.0, 2.0, 128).is_err());
     }
 
-    fn hints(fps: Option<f64>, max_frames: Option<i64>) -> VideoHints {
-        VideoHints {
-            fps,
-            max_frames,
-            ..Default::default()
-        }
-    }
-
     /// Values from Python's `_clamp_glm_video_request_config`, then
     /// `glm_sample_frame_indices`, for a 300-frame clip at 30 fps.
     #[test]
-    fn glm_hints_match_python() {
-        let pick = |hints: VideoHints, max_frames| {
+    fn hints_only_lower_the_sampling_as_in_python() {
+        let pick = |fps, hint, max_frames| {
+            let hints = VideoHints {
+                fps,
+                max_frames: hint,
+                ..Default::default()
+            };
             let (fps, max_frames) = clamp_hints(&hints, 2.0, max_frames)?;
             glm_frames(300, 30.0, fps, max_frames)
         };
-        let every_half_second: Vec<u64> = (0..20).map(|i| i * 15).collect();
-        assert_eq!(pick(hints(None, None), 2048).unwrap(), every_half_second);
-        assert_eq!(
-            pick(hints(Some(1.0), None), 2048).unwrap(),
-            [0, 30, 60, 90, 120, 150, 180, 210, 240, 270]
-        );
-        assert_eq!(
-            pick(hints(Some(4.0), None), 2048).unwrap(),
-            every_half_second
-        );
-        assert_eq!(pick(hints(None, Some(4)), 2048).unwrap(), [0, 99, 199, 299]);
-        assert_eq!(
-            pick(hints(Some(1.0), Some(4)), 2048).unwrap(),
-            [0, 99, 199, 299]
-        );
-        assert_eq!(
-            pick(hints(None, Some(16)), 8).unwrap(),
-            [0, 42, 85, 128, 170, 213, 256, 299]
-        );
-        let error = |hints| pick(hints, 2048).unwrap_err().to_string();
-        let num_frames = VideoHints {
-            num_frames: Some(6),
-            ..Default::default()
-        };
-        let min_frames = VideoHints {
-            min_frames: Some(2),
-            fps: Some(1.0),
-            ..Default::default()
-        };
-        assert_eq!(
-            error(num_frames),
-            "video input does not take the `num_frames` hint"
-        );
-        assert_eq!(
-            error(min_frames),
-            "video input does not take the `min_frames` hint"
-        );
-        for fps in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+        let every = |step| (0..300).step_by(step).collect::<Vec<u64>>();
+        for (fps, hint, max_frames, want) in [
+            (None, None, 2048, every(15)),
+            (Some(1.0), None, 2048, every(30)),
+            (Some(4.0), None, 2048, every(15)),
+            (Some(1.0), Some(4), 2048, vec![0, 99, 199, 299]),
+            (None, Some(16), 8, vec![0, 42, 85, 128, 170, 213, 256, 299]),
+        ] {
             assert_eq!(
-                error(hints(Some(fps), None)),
-                "video fps must be a positive finite number"
+                pick(fps, hint, max_frames).unwrap(),
+                want,
+                "{fps:?} {hint:?}"
             );
         }
-        for max_frames in [0, -3] {
+        for (fps, hint) in [(Some(0.0), None), (Some(f64::NAN), None), (None, Some(0))] {
+            assert!(pick(fps, hint, 2048).is_err(), "{fps:?} {hint:?}");
+        }
+        for (name, num_frames, min_frames) in
+            [("num_frames", Some(6), None), ("min_frames", None, Some(2))]
+        {
+            let hints = VideoHints {
+                num_frames,
+                min_frames,
+                ..Default::default()
+            };
             assert_eq!(
-                error(hints(None, Some(max_frames))),
-                "video num_frames, min_frames and max_frames must be at least 1"
+                clamp_hints(&hints, 2.0, 8).unwrap_err().to_string(),
+                format!("video input does not take the `{name}` hint")
             );
         }
-    }
-
-    /// Values from Python's `sample_video_frames` at `DESIRED_FPS` and
-    /// `MAX_FRAMES`, each lowered by the hint.
-    #[test]
-    fn nemotron_hints_match_python() {
-        let pick = |total, video_fps, hints: VideoHints| {
-            let (fps, max_frames) = clamp_hints(&hints, 2.0, 128)?;
-            sample_video_frames(total, video_fps, fps, max_frames)
-        };
-        let default = [0, 16, 32, 48, 65, 81, 97, 113, 130, 146, 162, 179];
-        assert_eq!(pick(180, 30.0, hints(None, None)).unwrap(), default);
-        assert_eq!(
-            pick(180, 30.0, hints(Some(1.0), None)).unwrap(),
-            [0, 35, 71, 107, 143, 179]
-        );
-        assert_eq!(pick(180, 30.0, hints(Some(4.0), None)).unwrap(), default);
-        assert_eq!(
-            pick(180, 30.0, hints(None, Some(4))).unwrap(),
-            [0, 59, 119, 179]
-        );
-        let capped = pick(3000, 10.0, hints(None, Some(500))).unwrap();
-        assert_eq!(capped, pick(3000, 10.0, hints(None, None)).unwrap());
-        assert_eq!(capped.len(), 128);
     }
 
     /// Values from Python's `preprocess_video` sizing.

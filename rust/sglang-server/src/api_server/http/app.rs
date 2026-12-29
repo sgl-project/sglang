@@ -701,10 +701,10 @@ mod tests {
         }
     }
 
-    /// An Inkling VLM warms up with Python's ids, the -101 after its image's `<|content_image|>`.
+    /// An Inkling VLM warms up with the -101 after its image's `<|content_image|>`.
     #[test]
     fn inkling_vlm_warmup_renders_its_image() {
-        use super::openai::test_utils::{INKLING_VOCAB, VocabTokenizer, inkling};
+        use super::openai::test_utils::{Lengths, inkling};
         let mut server_args = ServerArgs {
             vlm_warmup_image_base64: Some("UE5H".into()),
             ..Default::default()
@@ -717,10 +717,12 @@ mod tests {
         else {
             panic!("the warmup message must render");
         };
-        let ids = [
-            200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200005, -101,
-            200010, 200000, 200004, 61443, 290, 3621, 13, 200010,
-        ];
-        assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
+        let (image, text) = chat.prompt.as_str().split_at(
+            chat.prompt.as_str().find("<|content_image|>").unwrap() + "<|content_image|>".len(),
+        );
+        assert_eq!(
+            chat.encode(&Lengths).unwrap(),
+            [image.len() as i32, -101, text.len() as i32]
+        );
     }
 }

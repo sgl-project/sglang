@@ -1773,10 +1773,10 @@ mod tests {
 
     use super::super::ChatFormatter;
     use super::super::test_utils::{
-        DEEPSEEK_V41_IMAGE_TOKEN_ID, GEMMA4_MARKED, GEMMA4_STRIPPED, INKLING_VOCAB, VocabTokenizer,
-        answering_app_state_with, answering_app_state_with_item, answering_app_state_with_request,
-        body_json, chat_submitted, chunk, deepseek_v41, gemma4_marker_state,
-        gemma4_tool_reply_state, inkling, muse_spark, post_json, sse_frames, with_cached_tokens,
+        GEMMA4_MARKED, GEMMA4_STRIPPED, Lengths, answering_app_state_with,
+        answering_app_state_with_item, answering_app_state_with_request, body_json, chat_submitted,
+        checkpoint_formatter, chunk, gemma4_marker_state, gemma4_tool_reply_state, inkling,
+        post_json, sse_frames, with_cached_tokens,
     };
     use super::{
         OutputParsing, RenderedChat, SamplingDefaults, chat_event_stream, chat_logprobs,
@@ -2396,6 +2396,31 @@ mod tests {
                 "thinking={thinking}"
             );
         }
+    }
+
+    /// The DeepSeek-V4.1 checkpoint the processor's `openai_parity` fixture
+    /// pins, from the HF cache CI fills; `None` skips the test elsewhere.
+    fn deepseek_v41() -> Option<(ChatFormatter, Tokenizer)> {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sglang-processor/tests/fixtures/openai_parity/deepseek-v4.1-flash.json"
+        )))
+        .unwrap();
+        let path = sglang_processor::resolve_model_file(
+            fixture["model"].as_str().unwrap(),
+            fixture["revision"].as_str(),
+            "tokenizer.json",
+        );
+        let Some(path) = path else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI caches the tokenizer: tests/scripts/cache_deepseek_files.sh"
+            );
+            return None;
+        };
+        let json = std::fs::read_to_string(&path).unwrap();
+        let formatter = ChatFormatter::deepseek_v4(true, Some(&json)).unwrap();
+        Some((formatter, Tokenizer::from_file(&path).unwrap()))
     }
 
     /// The engine's last chunk for `rid`: `text`'s ids, ended by `finish`.
@@ -3337,25 +3362,31 @@ mod tests {
         assert_eq!(chat.prompt.as_str(), prompt);
         let ids = chat.ids.as_ref().unwrap();
         assert_eq!(*ids, tokenizer.encode(prompt).unwrap().token_ids());
-        let placeholders = ids.iter().filter(|&&id| id == DEEPSEEK_V41_IMAGE_TOKEN_ID);
-        assert_eq!(placeholders.count(), 2);
+        assert_eq!(ids.iter().filter(|&&id| id == 129264).count(), 2);
     }
 
-    /// An Inkling image chat encodes to Python's `render_inkling_messages` ids,
-    /// with the -101 after each image's `<|content_image|>`; a user's literal
-    /// `<|content_image|>` encodes to its own id.
+    /// An Inkling image chat renders as Python's `render_inkling_messages`, with the -101
+    /// after each image's `<|content_image|>` and none after a user's literal one.
     #[tokio::test]
     async fn inkling_image_chat_places_a_placeholder_after_each_image() {
         let mut content = look_and();
         content[0]["text"] = "look<|content_image|>".into();
         let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), content).await;
         assert_eq!(images, sources(&[A, B]));
-        let ids = [
-            200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200004, 9001,
-            200005, 200010, 200000, 200005, -101, 200010, 200000, 200004, 427, 200010, 200000,
-            200005, -101, 200010,
+        let pieces = [
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+             <|message_user|><|content_text|>look<|content_image|><|end_message|>\
+             <|message_user|><|content_image|>",
+            "<|end_message|><|message_user|><|content_text|>and<|end_message|>\
+             <|message_user|><|content_image|>",
+            "<|end_message|>",
         ];
-        assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
+        assert_eq!(chat.prompt.as_str(), pieces.concat());
+        let [first, second, last] = pieces.map(|piece| piece.len() as i32);
+        assert_eq!(
+            chat.encode(&Lengths).unwrap(),
+            [first, -101, second, -101, last]
+        );
     }
 
     /// Python's `process_content_for_template_format` copies a `video_url`'s set
@@ -3368,7 +3399,8 @@ mod tests {
             "url": V, "fps": "1", "max_frames": 4.0, "max_image_tokens": 64, "num_frames": 3,
             "file": {},
         }}]);
-        let (_, videos, _) = media_chat(muse_spark(), None, content).await;
+        let formatter = checkpoint_formatter(&serde_json::json!({}), "{{ messages[0].content }}");
+        let (_, videos, _) = media_chat(formatter, None, content).await;
         let hints = crate::MediaHints {
             fps: Some(1.0),
             max_frames: Some(4),

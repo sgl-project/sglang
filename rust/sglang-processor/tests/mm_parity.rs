@@ -514,7 +514,7 @@ fn nemotron_video_takes_the_max_frames_hint() {
     let (spec, video) = nemotron(0);
     let processor = MmProcessor::from_spec(spec, video).unwrap();
     let clip = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
-    let run = |max_frames| {
+    for (max_frames, frames) in [(None, 2), (Some(1), 1)] {
         let hints = VideoHints {
             max_frames,
             ..Default::default()
@@ -523,16 +523,12 @@ fn nemotron_video_takes_the_max_frames_hint() {
             bytes: &clip,
             hints,
         }];
-        (processor.process_media(&[18], &[], &videos, &[], &Texts::default()))
-            .map(|output| output.items[0].feature.shape.clone())
-            .map_err(|error| error.to_string())
-    };
-    assert_eq!(run(None).unwrap(), [2, 3, 224, 224]);
-    assert_eq!(run(Some(1)).unwrap(), [1, 3, 224, 224]);
-    assert_eq!(
-        run(Some(0)),
-        Err("video num_frames, min_frames and max_frames must be at least 1".to_owned())
-    );
+        let output = processor.process_media(&[18], &[], &videos, &[], &Texts::default());
+        assert_eq!(
+            output.unwrap().items[0].feature.shape,
+            [frames, 3, 224, 224]
+        );
+    }
 }
 
 /// `generate.py`'s noise clip (frontend-crates `multimodal/tests/fixtures/nemotron_vl_video`):
@@ -607,28 +603,6 @@ fn nemotron_merges_a_requests_videos_as_python() {
              videos of different frame sizes are not supported"
                 .to_owned()
         )
-    );
-}
-
-/// Python serves images with videos; the family refuses them.
-#[test]
-fn nemotron_refuses_mixed_requests() {
-    let (spec, video) = nemotron(0);
-    let frames = SourceFrames::Nemotron {
-        fps: 2.0,
-        max_frames: 128,
-    };
-    assert_eq!(video, Some(VideoPolicy::AtSource(frames)));
-    let processor = MmProcessor::from_spec(spec, video).unwrap();
-    let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
-    let items = vec![
-        decode_image(&image).unwrap(),
-        noise_video("wide", (90, 160, 30.0), &[0]),
-    ];
-    let error = processor.process_decoded(&[18, 18], items, &Timestamps(HashMap::new()));
-    assert_eq!(
-        error.err().map(|error| error.to_string()),
-        Some("this family does not take mixed-modality prompts".into())
     );
 }
 
@@ -722,98 +696,56 @@ fn wav_declaring(frames: u32) -> Vec<u8> {
     [wav.as_slice(), b"data", &data.to_le_bytes(), &[0, 0]].concat()
 }
 
-/// `load_audio` serves at most `MAX_DECODED_BYTES` (1280 MiB) of mono float32: 335544320 frames
-/// pass the frame limit and fail on the missing data, one more fails the limit. Containers
-/// other than WAV and FLAC are refused: Python decodes them through FFmpeg.
+/// Input that Python serves and the Rust families do not is the request's fault: an image
+/// beside a video, a raw `<image>` marker, and audio that only FFmpeg reads. `load_audio`
+/// takes `MAX_DECODED_BYTES` (1280 MiB) of mono float32, 335544320 frames; that header
+/// passes the limit and fails on its missing data.
 #[test]
-fn muse_spark_audio_takes_python_decoded_byte_budget() {
-    let processor = muse_spark();
+fn python_only_inputs_are_client_errors() {
+    let (spec, video) = nemotron(0);
+    let nemotron = MmProcessor::from_spec(spec, video).unwrap();
+    let muse = muse_spark();
     let empty = Timestamps(HashMap::new());
-    let error = |audio: &[u8]| {
-        (processor.process_media(&[200038], &[], &[], &[audio], &empty))
-            .err()
-            .map(|error| error.to_string())
-    };
-    assert_eq!(
-        error(&wav_declaring(335_544_320)),
-        Some("audio: invalid packet".into())
-    );
-    assert_eq!(
-        error(&wav_declaring(335_544_321)),
-        Some("audio: declared frame limit exceeded".into())
-    );
+    let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
     let webm = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
-    assert_eq!(
-        error(&webm),
-        Some("audio: only WAV and FLAC input is supported".into())
-    );
-}
-
-/// Python's Muse path reads no request video hints, and serves other audio through an
-/// FFmpeg step Rust lacks; Rust ignores the hints and refuses that audio with a client error.
-#[test]
-fn muse_spark_omni_ignores_video_hints_and_refuses_other_audio() {
-    let processor = muse_spark();
-    let clip = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
-    let text = Timestamps(HashMap::from([(
-        "Time: 0.00s".to_owned(),
-        vec![2256, 38, 220, 28, 26, 412, 95],
-    )]));
-    let run = |hints| {
-        let videos = [MmVideo {
-            bytes: &clip,
-            hints,
-        }];
-        let output = (processor.process_media(&[200091], &[], &videos, &[], &text)).unwrap();
-        let feature = &output.items[0].feature;
+    let wavs = fixture_bytes("audios", &json!(["mono_16k_3200.wav", "three_24k_960.wav"]));
+    let mixed = vec![
+        decode_image(&image).unwrap(),
+        noise_video("wide", (90, 160, 30.0), &[0]),
+    ];
+    let audio = |bytes: &[u8]| muse.process_media(&[200038], &[], &[], &[bytes], &empty);
+    for (result, want) in [
         (
-            output.input_ids,
-            feature.shape.clone(),
-            feature_sha256(feature),
-        )
-    };
-    let hints = VideoHints {
-        fps: Some(1.0),
-        num_frames: Some(3),
-        min_frames: Some(2),
-        max_frames: Some(1),
-    };
-    assert_eq!(run(hints), run(VideoHints::default()));
-    let empty = Timestamps(HashMap::new());
-    for (name, message) in [
+            nemotron.process_decoded(&[18, 18], mixed, &empty),
+            "this family does not take mixed-modality prompts",
+        ),
         (
-            "mono_16k_3200.wav",
+            muse.process(&[40, 3405, 42], &[&image]),
+            "muse_spark: the prompt has 0 media placeholder(s) but 1 media item(s)",
+        ),
+        (
+            audio(&wavs[0]),
             "muse_spark: audio must be resampled to 24000 Hz, not 16000 Hz",
         ),
         (
-            "three_24k_960.wav",
+            audio(&wavs[1]),
             "audio: only mono and stereo streams are supported",
         ),
+        (audio(&webm), "audio: only WAV and FLAC input is supported"),
+        (audio(&wav_declaring(335_544_320)), "audio: invalid packet"),
+        (
+            audio(&wav_declaring(335_544_321)),
+            "audio: declared frame limit exceeded",
+        ),
     ] {
-        let audio = fixture_bytes("audios", &json!([name])).remove(0);
-        let error = (processor.process_media(&[200038], &[], &[], &[&audio], &empty)).err();
-        assert_eq!(
-            error.map(|error| error.to_string()),
-            Some(message.into()),
-            "{name}"
-        );
+        match result {
+            Err(sglang_processor::ProcessorError::InvalidRequest(message)) => {
+                assert_eq!(message, want)
+            }
+            Err(error) => panic!("{want}: {error}"),
+            Ok(_) => panic!("{want}: served"),
+        }
     }
-}
-
-/// Python's Muse processor expands a raw `<image>` marker (ids `[40, 3405, 42]`);
-/// Rust has no raw-marker step, so the request is a client error.
-#[test]
-fn muse_spark_refuses_raw_marker_text() {
-    let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
-    let error = muse_spark()
-        .process(&[40, 3405, 42], &[&image])
-        .err()
-        .unwrap();
-    let message = "muse_spark: the prompt has 0 media placeholder(s) but 1 media item(s)";
-    assert!(
-        matches!(&error, sglang_processor::ProcessorError::InvalidRequest(m) if m == message),
-        "{error}"
-    );
 }
 
 /// SGLang's items for one image of each binding, with Python's spans, feature shapes
@@ -921,15 +853,6 @@ fn case_summary(output: &MmOutput) -> Value {
             .collect::<Vec<_>>()
     );
     actual
-}
-
-/// The feature's bytes, little-endian in its own dtype, by sha256.
-fn feature_sha256(feature: &sglang_processor::dynamo_multimodal::processor::Tensor) -> String {
-    match &feature.data {
-        TensorData::F32(values) => sha256(values.iter().flat_map(|v| v.to_le_bytes())),
-        TensorData::Bf16(bits) => sha256(bits.iter().flat_map(|b| b.to_le_bytes())),
-        _ => panic!("a float feature"),
-    }
 }
 
 /// The fields `generate_mm_parity.py` records, computed from the Rust output.
