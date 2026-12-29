@@ -521,6 +521,7 @@ async def benchmark(
         # Results
         "duration": benchmark_duration,
         "completed": metrics.completed,
+        "failed": len(outputs) - metrics.completed,
         "total_input_tokens": metrics.total_input,
         "total_input_text_tokens": metrics.total_input_text,
         "total_input_vision_tokens": metrics.total_input_vision,

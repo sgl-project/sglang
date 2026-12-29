@@ -425,6 +425,10 @@ pub fn result_json(
         // Results.
         put("duration", serde_json::json!(duration_s));
         put("completed", serde_json::json!(metrics.completed));
+        put(
+            "failed",
+            serde_json::json!(outputs.len() - metrics.completed),
+        );
         put("total_input_tokens", serde_json::json!(metrics.total_input));
         put(
             "total_input_text_tokens",

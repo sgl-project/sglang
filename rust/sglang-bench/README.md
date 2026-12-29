@@ -152,9 +152,10 @@ shape, so a mixed set of runs stays comparable.
 Counted quantities match exactly. Against one mock server with
 `--random-range-ratio 1.0` (which fixes every length, making the two clients'
 different random draws irrelevant), both clients report identical
-`completed`, `total_input_tokens`, `total_output_tokens`,
+`completed`, `failed`, `total_input_tokens`, `total_output_tokens`,
 `total_output_tokens_retokenized` and `accept_length`, and their result files
-have identical key sets.
+have identical key sets. The `failed` count excludes warmup requests and counts
+each unsuccessful measured turn once.
 
 Sampling does not match: the two use different random number generators, so
 the same `--seed` draws different prompts. A run reproduces itself, and
