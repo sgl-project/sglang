@@ -333,6 +333,7 @@ pub fn into_requests(
     // a value Python reads as set is a 400, and one it reads as unset passes:
     // `null`, `false`, an empty processor name, or a batch's list of those.
     let batch = is_batch.then_some(n);
+    let return_sampling_mask = return_sampling_mask.and_then(wire::bool_or_list);
     let unsupported = [
         (
             "custom_logit_processor",
@@ -344,11 +345,9 @@ pub fn into_requests(
         ),
         (
             "return_sampling_mask",
-            is_set(
-                return_sampling_mask.and_then(wire::bool_or_list),
-                batch,
-                |&on| on,
-            ),
+            // Python refuses any list sent with a single prompt, even an empty one.
+            (!is_batch && matches!(return_sampling_mask, Some(OneOrMany::Many(_))))
+                || is_set(return_sampling_mask, batch, |&on| on),
         ),
     ];
     if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
@@ -1910,7 +1909,7 @@ mod tests {
             ),
             (
                 "return_sampling_mask",
-                r#""text": "hi", "return_sampling_mask": [false]"#,
+                r#""text": "hi", "return_sampling_mask": []"#,
             ),
         ] {
             let err = requests(&format!("{{{body}}}")).unwrap_err().to_string();
