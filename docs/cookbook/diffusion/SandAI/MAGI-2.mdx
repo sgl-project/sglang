@@ -12,12 +12,13 @@ highlights: ["482B", "Multi-reference", "720p"]
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
+import { benchmarks } from '/src/snippets/configs/SandAI/magi-2-base-benchmarks.jsx';
 
 ## 1. Quick start
 
 Install SGLang from `main` (see [platform install](#install-sglang-diffusion) and the [diffusion prerequisites](/docs/sglang-diffusion/installation)), set `MODEL_PATH` to an [assembled checkpoint](#prepare-the-checkpoint), and configure a launch command below. Start with a 2-second 720p clip and Cache-DiT off.
 
-<Deployment config={config} />
+<Deployment config={config} benchmarks={benchmarks} />
 
 <a id="install-sglang-diffusion" />
 
@@ -865,4 +866,4 @@ The three-image examples use different inputs across machines. On the B300 examp
 
 A separate four-H200 **HTTP** check took 518.56 s with BF16 and 227.28 s with Sol D2 for a first-frame dialogue clip. This measures submission through completion polling and excludes the file download.
 
-See [MAGI-2 optimization](https://github.com/sgl-project/sglang/blob/6a10b48e052d6288810cdd89620b26d1775bc483/docs/docs/sglang-diffusion/magi2-optimization.mdx) for attention, expert kernels, communication and cache schedules.
+See [MAGI-2 optimization](/docs/sglang-diffusion/magi2-optimization) for attention, expert kernels, communication and cache schedules.
