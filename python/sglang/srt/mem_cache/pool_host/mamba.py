@@ -268,7 +268,7 @@ class MambaPoolHost(HostKVCache):
             logger.warning(
                 "HiCache host KV pool (%d tokens) is smaller than the device pool (%d tokens);"
                 "L2 cache effectiveness is reduced."
-                "Consider increasing --hicache-ratio (or --hicache-size) for higher L2 cache hit rate.",
+                "Consider increasing --hicache-ratio (or --hicache-size, --hicache-mamba-size) for higher L2 cache hit rate.",
                 self.size,
                 device_capacity,
             )
