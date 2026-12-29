@@ -13,12 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from torch import nn
 
 from sglang.kernels.ops.gemm import bf16_fp32
 from sglang.kernels.ops.gemm.bf16_fp32_triton import linear_bf16_fp32_triton
 from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -55,15 +56,6 @@ def _shifted(t, offset):
     view = buf[offset:].view(t.shape)
     view.copy_(t)
     return view
-
-
-def _fp32_output_head():
-    processor = object.__new__(LogitsProcessor)
-    nn.Module.__init__(processor)
-    processor.use_fp32_lm_head = False
-    processor.use_fp32_lm_head_output = True
-    processor.rl_on_policy_target = None
-    return processor
 
 
 class TestLinearBf16Fp32Triton(CustomTestCase):
@@ -124,6 +116,17 @@ class TestLinearBf16Fp32Triton(CustomTestCase):
 
 @patch.object(bf16_fp32, "_linear_bf16_fp32_algo", "triton")
 class TestTritonDispatch(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="test")
+
+    def _fp32_output_head(self, vocab):
+        return LogitsProcessor(
+            SimpleNamespace(vocab_size=vocab, enable_lm_head_output_fp32=True)
+        )
+
     def _calls(self, fn):
         """(result of fn, number of Triton GEMM calls it made)."""
         with patch(
@@ -137,7 +140,7 @@ class TestTritonDispatch(CustomTestCase):
         x, w = _operands(17, 384, 5120)
         states, head = _operands(17, 32320, 5120)
         lm_head = SimpleNamespace(weight=head)
-        processor = _fp32_output_head()
+        processor = self._fp32_output_head(32320)
         for name, fn in (
             ("linear_bf16_fp32", lambda m: bf16_fp32.linear_bf16_fp32(x[:m], w)),
             ("lm_head", lambda m: processor._compute_lm_head(states[:m], lm_head)),
@@ -153,8 +156,8 @@ class TestTritonDispatch(CustomTestCase):
     def test_lm_head_reports_its_split_workspace(self):
         """lm_head_scratch_bytes covers what the Triton LM head allocates beside its
         logits, for the full chunk and for any shorter last chunk."""
-        processor = _fp32_output_head()
         for vocab, splits in ((2048, True), (32320, False)):
+            processor = self._fp32_output_head(vocab)
             states, weight = _operands(1500, vocab, 4096)
             lm_head = SimpleNamespace(weight=weight)
             reserved, per_row = processor.lm_head_scratch_bytes(states, lm_head)
