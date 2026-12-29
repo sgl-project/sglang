@@ -230,17 +230,19 @@ impl ChatFormatter {
         }))
     }
 
-    /// Kimi-K3's native XTML formatter, rendered by `sglang_processor` and
+    /// Kimi-K3/K3.1 native XTML formatter, rendered by `sglang_processor` and
     /// tokenized with the checkpoint's chunked encoding.
     pub fn kimi_native(model_type: Option<&str>, model_id: &str) -> Option<Self> {
-        let model_type = model_type.map(str::to_lowercase);
+        let name = model_name(model_id);
+        let model_type_lower = model_type.map(str::to_lowercase);
         let PromptFormatter::OAI(formatter) =
-            kimi_k3_formatter_for(&model_type, &model_name(model_id), false)?;
+            kimi_k3_formatter_for(&model_type_lower, &name, false)?;
+        let processor = ProcessorFormatter::kimi_k3_for(model_type, &name);
         Some(Self {
             formatter,
             defaults: HashMap::new(),
             bos_token: Some("[BOS]".into()),
-            processor: Some(ProcessorFormatter::KimiK3),
+            processor: Some(processor),
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
@@ -322,7 +324,10 @@ impl ChatFormatter {
     /// Kimi-K3 encodes in the checkpoint's chunks, and its OpenAI layer applies K3's rules
     /// (`chat_encoding_spec`).
     pub fn is_kimi_k3(&self) -> bool {
-        matches!(self.processor, Some(ProcessorFormatter::KimiK3))
+        matches!(
+            self.processor,
+            Some(ProcessorFormatter::KimiK3 | ProcessorFormatter::KimiK31)
+        )
     }
 
     /// MiniMax-M3.1, whose always-adaptive thinking contract the chat route
@@ -335,6 +340,23 @@ impl ChatFormatter {
     /// The `sglang_processor` formatter, for models that render through it.
     pub fn processor(&self) -> Option<&ProcessorFormatter> {
         self.processor.as_ref()
+    }
+
+    pub fn renders_image_chat(&self, tokenizer: &Tokenizer) -> bool {
+        match self.processor.as_ref() {
+            Some(
+                ProcessorFormatter::DeepSeekV4(Some(_)) | ProcessorFormatter::DeepSeekV41(Some(_)),
+            ) => tokenizer
+                .token_to_id("<｜deepseek_image｜>")
+                .ok()
+                .flatten()
+                .is_some(),
+            Some(formatter) => formatter.media_placeholders().image.is_some_and(|tok| {
+                super::MEDIA_TOKENS.contains(&tok)
+                    && tokenizer.token_to_id(tok).ok().flatten().is_some()
+            }),
+            None => false,
+        }
     }
 
     /// Apply the workers' `--default-chat-template-kwargs`; they fill keys the
@@ -443,7 +465,7 @@ impl ChatFormatter {
         let segments = prompt
             .encode_segments()
             .context("a DeepSeek prompt is segmented")?;
-        Ok(tokenizer.encode_segments(&segments)?.token_ids().to_vec())
+        Ok(tokenizer.encode_segments(&segments)?.into_token_ids())
     }
     /// Request kwargs plus the thinking/effort defaults SGLang derives from
     /// `reasoning` / `reasoning_effort` (`protocol.py::normalize_reasoning_inputs`).
@@ -587,14 +609,25 @@ impl ChatFormatter {
         routing: bool,
         mistral_common: bool,
     ) -> Result<Vec<u32>> {
+        self.encode_for_worker_counted(tokenizer, request, routing, mistral_common)
+            .map(|(ids, _)| ids)
+    }
+
+    pub(super) fn encode_for_worker_counted(
+        &self,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Result<(Vec<u32>, usize)> {
         let (ids, images) = self.encode_rendered(tokenizer, request, mistral_common)?;
+        let untagged_len = ids.len();
         if !routing || images.is_empty() {
-            return Ok(ids);
+            return Ok((ids, untagged_len));
         }
-        Ok(super::tag_images(
-            ids,
-            &media_placeholders(tokenizer),
-            &images,
+        Ok((
+            super::tag_images(ids, &media_placeholders(tokenizer), &images),
+            untagged_len,
         ))
     }
 
@@ -629,10 +662,39 @@ impl ChatFormatter {
                 return encoded.context("render chat");
             }
         }
-        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        let (prompt, prefix, images) = match self.processor.as_ref() {
+            Some(formatter)
+                if sglang_processor::has_image_parts(&request["messages"])
+                    && formatter.media_placeholders().image.is_some_and(|tok| {
+                        super::MEDIA_TOKENS.contains(&tok)
+                            && tokenizer.token_to_id(tok).ok().flatten().is_some()
+                    }) =>
+            {
+                let media_prompt = formatter
+                    .render_request_with_media(request.clone(), &self.worker_defaults)
+                    .context("render chat")?;
+                if !media_prompt
+                    .media
+                    .iter()
+                    .all(|item| item.kind == sglang_processor::MediaKind::Image)
+                {
+                    anyhow::bail!("render chat: unsupported media modality");
+                }
+                let images = media_prompt
+                    .media
+                    .into_iter()
+                    .map(|item| item.source)
+                    .collect();
+                (media_prompt.prompt, media_prompt.prefix, images)
+            }
+            _ => {
+                let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+                (prompt, prefix, Vec::new())
+            }
+        };
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
-            Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
+            Some(segments) => tokenizer.encode_segments(&segments)?.into_token_ids(),
             None => super::adapter::encode(tokenizer, prompt.as_str())?,
         };
         if !prefix.is_empty() {
@@ -655,7 +717,7 @@ impl ChatFormatter {
             }
             ids.extend(suffix);
         }
-        Ok((ids, Vec::new()))
+        Ok((ids, images))
     }
 
     /// Use `encode` for token ids to preserve continuation boundaries.
@@ -1423,6 +1485,12 @@ mod tests {
                 "defaults={defaults}, request={req}, prompt={prompt}"
             );
         }
+        let enc_k31 = ChatFormatter::kimi_native(Some("kimi_k31"), "kimi-k3.1").unwrap();
+        assert!(enc_k31.is_kimi_k3());
+        assert!(matches!(
+            enc_k31.processor(),
+            Some(ProcessorFormatter::KimiK31)
+        ));
     }
 
     #[test]

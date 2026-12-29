@@ -133,7 +133,7 @@ class TestLightenWarmupReq:
 
 
 def _record(width: int, height: int, num_frames: int, *, peak_gib: float):
-    from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
         WarmupMemoryRecord,
     )
 

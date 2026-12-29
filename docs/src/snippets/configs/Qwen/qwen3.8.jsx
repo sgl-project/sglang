@@ -106,7 +106,7 @@ export const config = {
   // exactly rather than drawing a range, so runs stay comparable.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.server_traffic \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang-oai \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -304,7 +304,7 @@ export const config = {
                 "SGLANG_DISAGGREGATION_WAITING_TIMEOUT=100000",
                 "SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0",
                 "SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S=3600",
-                "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+                "SGLANG_CUSTOM_MEM_POOL=True",
                 "SGLANG_DISAGG_STAGING_BUFFER=1"] },
         { id: "nixl", label: "NIXL" },
       ],
@@ -932,13 +932,10 @@ export const config = {
       // B300 / NVFP4, DSpark — single-node TP8 with the DSpark draft model. The
       // draft needs its own weights and KV, so mem-fraction drops to 0.80 and
       // --context-length trims the native window to buy that room back.
-      // SGLANG_ENABLE_MOE_DEFERRED_FINALIZE defers the MoE finalize so it fuses
-      // into the CuteDSL AllReduce workspace.
+      // The NVFP4 TRT-LLM runner can defer expert finalization into the
+      // CuTe DSL all-reduce workspace.
       match: { hw: "b300", variant: "default", quant: "nvfp4", strategy: "dspark", nodes: "single" },
       verified: true,
-      env: [
-        "SGLANG_ENABLE_MOE_DEFERRED_FINALIZE=1",
-      ],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
