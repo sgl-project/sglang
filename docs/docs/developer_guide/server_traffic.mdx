@@ -290,6 +290,8 @@ When `--output-file` is set, one JSON object is appended per run. Base fields:
 - `goodput_slos_ms`, `request_goodput`, `slo_attainment`, `slo_attainment_by_metric` when `--goodput` is given
 - `steady_state` when `--steady-state-concurrency-ratio` is given
 
+The `request_rate` field is a number for finite rates, `"inf"` for unlimited rates, and `"trace"` when you use `--use-trace-timestamps`.
+
 With `--output-details`, an extended object also includes arrays:
 
 - `input_lens`, `output_lens`

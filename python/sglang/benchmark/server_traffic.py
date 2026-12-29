@@ -604,10 +604,9 @@ async def benchmark(
 
     # Append results to a JSONL file
     with open(output_file_name, "a") as file:
-        if args.output_details:
-            result_for_dump = result | result_details
-        else:
-            result_for_dump = result
+        result_for_dump = result | (result_details if args.output_details else {})
+        if result_for_dump["request_rate"] == float("inf"):
+            result_for_dump["request_rate"] = "inf"
         file.write(json.dumps(result_for_dump) + "\n")
 
     return result | result_details
