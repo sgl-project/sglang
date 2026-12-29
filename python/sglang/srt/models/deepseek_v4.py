@@ -3221,6 +3221,9 @@ class MQALayer(MqaAttentionBase):
                     **attn_kwargs,
                 )
             o = o[:, tp_slice, :]
+            if _is_npu and q_padded is not None:
+                # In-place inverse RoPE requires a contiguous local head slice.
+                o = o.contiguous()
         o = self._project_wo_a(
             o,
             positions=positions,

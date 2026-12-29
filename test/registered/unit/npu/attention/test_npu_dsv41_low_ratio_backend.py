@@ -857,6 +857,25 @@ class TestWindowIndices(CustomTestCase):
                 with self.assertRaisesRegex(RuntimeError, "workspace too small"):
                     window.activate(SimpleNamespace(size=257))
 
+    def test_tp_prefill_excludes_alignment_padding(self):
+        """Window and compressed lengths must cover only the packed queries."""
+        backend = _low_ratio_backend(window=4)
+        backend._dsv4_q_head_num = 64 // 4
+        batch = _batch(
+            positions=[0, 3, 4, 0],
+            out_cache_loc=[128, 259, 260, 0],
+            seq_lens=[1, 5],
+            batch_size=2,
+        )
+        batch.forward_mode = ForwardMode.EXTEND
+        backend._set_extend_q_lengths(backend.forward_metadata, [1, 2], "cpu")
+
+        indices, lengths = backend._dsv41_window_indices(batch)
+        compressed = backend._dsv41_cmp_topk_length(batch, ratio=2)
+        self.assertEqual(indices.shape, (3, 1, 4))
+        self.assertEqual(lengths[:, 0].tolist(), [1, 4, 4])
+        self.assertEqual(compressed[:, 0].tolist(), [0, 2, 2])
+
     def test_causal_window_is_left_clamped_and_none_padded(self):
         backend = _low_ratio_backend(window=4)
         batch = _batch(

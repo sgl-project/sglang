@@ -1373,6 +1373,9 @@ class LowRatioCompressAscendBackendMixin:
     step, because ``indexer_prologue_k`` projects the index K from that latent.
     """
 
+    # Ascend 950 MQSMLA consumes the padded Q and sink width, not the TP shard.
+    _MQSMLA_Q_HEADS = 64
+
     # Instance value when the V4.1 prefill-graph contract is active; this class
     # default keeps sources at an eager break.  ``_low_ratio_sources_break``
     # reads it only inside a breakable graph scope.
@@ -2194,6 +2197,11 @@ class LowRatioCompressAscendBackendMixin:
             forward_batch, t, getattr(fm, "actual_seq_lengths_kv", None)
         )
 
+    def _dsv41_query_positions(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        positions = forward_batch.positions.reshape(-1)
+        rows = self._dsv41_query_row_count(forward_batch)
+        return positions if rows is None else positions[:rows]
+
     def _dsv41_window_indices(self, forward_batch: ForwardBatch):
         """Explicit causal sliding-window indices + lengths for the window side.
 
@@ -2201,8 +2209,6 @@ class LowRatioCompressAscendBackendMixin:
         stable buffers because the captured graph holds their addresses.
         """
         fm = self.forward_metadata
-        positions = forward_batch.positions.reshape(-1)
-        t = int(positions.numel())
         topk = int(self._dsv4_sliding_window_size)
         indices = getattr(fm, "dsv41_win_sparse_indices", None)
         lengths = getattr(fm, "dsv41_win_topk_length", None)
@@ -2225,6 +2231,8 @@ class LowRatioCompressAscendBackendMixin:
                     )
                 )
             return indices, lengths
+        positions = self._dsv41_query_positions(forward_batch)
+        t = int(positions.numel())
         if indices is None or indices.shape[0] != t:
             indices = torch.empty(
                 (t, 1, topk), dtype=torch.int32, device=positions.device
@@ -2289,10 +2297,7 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_cmp_topk_length(self, forward_batch: ForwardBatch, ratio: int):
         """Per-query valid compressed top-k length, ``min((p+1)//ratio, index_topk)``."""
         fm = self.forward_metadata
-        positions = forward_batch.positions.reshape(-1)
-        rows = self._dsv41_query_row_count(forward_batch)
-        if rows is not None:
-            positions = positions[:rows]
+        positions = self._dsv41_query_positions(forward_batch)
         t = int(positions.numel())
         buf = getattr(fm, f"dsv41_cmp_topk_length_c{ratio}", None)
         if buf is None or buf.shape[0] != t:
@@ -2379,7 +2384,6 @@ class LowRatioCompressAscendBackendMixin:
         kernels read one schedule shape (`[1024]` int32) for every live T.
         """
         ds41 = _ds41_ops()
-        head_num = int(self._dsv4_q_head_num)
         # The DSV4 pool exposes qk_nope/qk_rope head dims but no ``head_dim``
         # attribute (an AttributeError); take the width from the backend config.
         head_dim = int(self._dsv4_head_dim)
@@ -2395,7 +2399,7 @@ class LowRatioCompressAscendBackendMixin:
                 ori_topk_length=win_lengths,
                 cmp_topk_length=cmp_lengths,
                 cu_seqlens_q=cu_seqlens_q,
-                num_heads_q=head_num,
+                num_heads_q=self._MQSMLA_Q_HEADS,
                 num_heads_kv=1,
                 head_dim=head_dim,
                 quant_mode=1,
@@ -2420,16 +2424,23 @@ class LowRatioCompressAscendBackendMixin:
             width = int(forward_batch.spec_info.draft_token_num)
             return int(forward_batch.batch_size) * width
         if mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
-            if not is_a5:
-                local_lens = getattr(self.forward_metadata, "dsv41_cp_kv_lens", None)
+            fm = self.forward_metadata
+            if is_a5:
+                layout = getattr(fm, "request_window_layout", None)
+                if layout is not None:
+                    return int(layout.pos.numel())
+                # Prefill graphs mask unused rows in a fixed-size bucket.
+                if (
+                    self._dsv4_q_head_num == self._MQSMLA_Q_HEADS
+                    or getattr(fm, "dsv4_prefill_graph_state", None) is not None
+                ):
+                    return None
+            else:
+                local_lens = getattr(fm, "dsv41_cp_kv_lens", None)
                 if local_lens is not None:
                     return local_lens.numel()
-                # Eager prefill: packed TND rows must end at cu_q[-1], even when
-                # MLP sync padded the token axis for attention TP.
-                return int(self.forward_metadata.actual_seq_lengths_q_pa_cpu[-1])
-            layout = getattr(self.forward_metadata, "request_window_layout", None)
-            if layout is not None:
-                return int(layout.pos.numel())
+            # MLP sync can pad eager TP rows past the last packed query.
+            return int(fm.actual_seq_lengths_q_pa_cpu[-1])
         return None
 
     def _dsv41_a3_kv_lengths(self, forward_batch, *, metadata=None):
@@ -2558,7 +2569,7 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_q=None,
             sinks=self._dsv41_attention_sinks(
-                attn_sink, q.device, int(self._dsv4_q_head_num)
+                attn_sink, q.device, self._MQSMLA_Q_HEADS
             ),
             metadata=metadata,
             quant_mode=1,
@@ -2954,7 +2965,7 @@ class LowRatioCompressAscendBackendMixin:
                 ori_topk_length=metadata.dsv41_win_topk_length,
                 cmp_topk_length=probe_cmp_lengths,
                 cu_seqlens_q=cu_seqlens_q,
-                num_heads_q=int(self._dsv4_q_head_num),
+                num_heads_q=self._MQSMLA_Q_HEADS,
                 num_heads_kv=1,
                 head_dim=int(self._dsv4_head_dim),
                 quant_mode=1,
@@ -3334,12 +3345,14 @@ class DeepseekV4AscendAttnBackend(
             )
         if self._dsv4_has_low_ratio:
             if is_npu_arch35():
-                # MQSMLA fixes N1 = 64 and does not shard query heads over TP.
-                assert self._dsv4_q_head_num == 64, (
-                    "DeepSeek-V4.1 on NPU needs all 64 query heads on every rank "
-                    f"(got {self._dsv4_q_head_num}): check num_attention_heads and "
-                    "the attention TP size."
-                )
+                if self._MQSMLA_Q_HEADS not in (
+                    cfg.num_attention_heads,
+                    self._dsv4_q_head_num,
+                ):
+                    raise ValueError(
+                        f"Ascend 950 MQSMLA requires {self._MQSMLA_Q_HEADS} query heads, "
+                        f"got {cfg.num_attention_heads} total and {self._dsv4_q_head_num} per rank."
+                    )
             else:
                 try:
                     _dsv41_a3_ops()
