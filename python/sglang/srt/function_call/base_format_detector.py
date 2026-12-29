@@ -2,7 +2,7 @@ import json
 import logging
 import re
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Union
 
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
@@ -39,6 +39,8 @@ class BaseFormatDetector(ABC):
 
     # A missing or overridden native tag would break a requested constraint.
     requires_native_tool_constraint = False
+    # Single-token closers must survive stop-token trimming for the parser.
+    tool_close_literals: Sequence[str] = ()
 
     def __init__(self):
         # Streaming state management

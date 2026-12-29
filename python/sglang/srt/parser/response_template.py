@@ -1075,25 +1075,24 @@ def _starts_message(template: ResponseTemplate, prefix: str) -> bool:
 def tool_close_tokens(
     tool_call_parser: str | None, tokenizer: Any | None
 ) -> dict[int, str]:
-    """Single-token tool-call closers of a response-template tool parser, by id.
+    """Single-token tool-call closers of a tool parser, by id.
 
     Detokenization keeps these when they stop generation, so a tool call that
     reaches end of stream without its closer was cut off."""
     from sglang.srt.function_call.function_call_parser import FunctionCallParser
 
     detector_class = FunctionCallParser.ToolCallParserEnum.get(tool_call_parser)
-    if (
-        tokenizer is None
-        or detector_class is None
-        or not issubclass(detector_class, ResponseTemplateToolDetector)
-    ):
+    if tokenizer is None or detector_class is None:
         return {}
-    try:
-        detector = detector_class(tokenizer=tokenizer)
-    except ValueError:
-        return {}
+    if issubclass(detector_class, ResponseTemplateToolDetector):
+        try:
+            literals = detector_class(tokenizer=tokenizer).tool_close_literals
+        except ValueError:
+            return {}
+    else:
+        literals = detector_class.tool_close_literals
     closers = {}
-    for literal in detector.tool_close_literals:
+    for literal in literals:
         ids = tokenizer.encode(literal, add_special_tokens=False)
         if len(ids) == 1:
             closers[ids[0]] = literal

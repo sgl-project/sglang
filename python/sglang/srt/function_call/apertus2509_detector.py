@@ -28,10 +28,12 @@ class Apertus2509Detector(BaseFormatDetector):
     - This is distinct from the OpenAI-style {"name": "...", "arguments": {...}} objects
     """
 
+    suffix = "<|tools_suffix|>"
+    tool_close_literals = (suffix,)
+
     def __init__(self):
         super().__init__()
         self.bot = "<|tools_prefix|>["
-        self.suffix = "<|tools_suffix|>"
         self._in_tools_block: bool = False
 
     def has_tool_call(self, text: str) -> bool:
@@ -202,7 +204,7 @@ class Apertus2509Detector(BaseFormatDetector):
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
             begin='<|tools_prefix|>[{"' + name + '": ',
-            end="}]<|tools_suffix|>",
+            end="}]" + self.suffix,
             trigger="<|tools_prefix|>",
         )
 

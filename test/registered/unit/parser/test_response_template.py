@@ -30,6 +30,7 @@ from sglang.srt.parser.response_template import (
     GRAMMAR_FROM_START,
     ResponseTemplateReasoningDetector,
     ResponseTemplateToolDetector,
+    tool_close_tokens,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -391,6 +392,22 @@ def _assistant_detector(template):
 
 
 class TestResponseTemplateAdapters(CustomTestCase):
+    def test_static_and_template_tool_close_tokens(self):
+        """Only single-token closers of the active parser can be stop tokens."""
+        vocab = {"<|tools_suffix|>": [72], "<tool_call|>": [98]}
+        tokenizer = SimpleNamespace(
+            response_template=GEMMA4_RESPONSE_TEMPLATE,
+            encode=lambda text, **_: vocab[text],
+        )
+        self.assertEqual(
+            tool_close_tokens("apertus2509", tokenizer), {72: "<|tools_suffix|>"}
+        )
+        self.assertEqual(
+            tool_close_tokens("response_template", tokenizer), {98: "<tool_call|>"}
+        )
+        vocab["<|tools_suffix|>"] = [71, 72]
+        self.assertEqual(tool_close_tokens("apertus2509", tokenizer), {})
+
     def test_reasoning_close_pattern_exposes_consumed_and_lookahead_markers(self):
         """Qwen3.6-27B consumes </think> but gives <tool_call> to the tool parser."""
         vocab = {"</think>": 248069, "<tool_call>": 248058}
