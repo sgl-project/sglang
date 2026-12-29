@@ -79,6 +79,12 @@ class SchedulerInternalStateController:
         state["startup_time"] = scheduler.startup_time
         state["effective_max_running_requests_per_dp"] = scheduler.max_running_requests
         state["last_gen_throughput"] = scheduler.metrics_reporter.last_gen_throughput
+        if get_exec().moe.enable_paged_experts:
+            from sglang.srt.layers.moe.paged_experts.prefetch import active_snapshot
+
+            paging = active_snapshot()
+            if paging is not None:
+                state["paged_experts"] = paging
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler

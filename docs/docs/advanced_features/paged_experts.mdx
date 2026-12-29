@@ -442,3 +442,41 @@ Prompt and greedy decode logprobs are compared with the unpaged server under
   identical unpaged NVFP4 servers differ by up to about 1 nat). Accuracy is unchanged: on GSM8K
   (200 questions), gpt-oss-20b MXFP4 scores 0.96–0.97 paged (16 of 32 experts resident) and
   0.975 unpaged.
+
+## Ascend Eager Prefetch
+
+On Ascend A2/A3, paged experts run through the shared `PagedExpertsMoEMethod`
+and `AscendRunnerContract` (with `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1`).
+An explicit host-driven `AscendEagerPrefetchBackend` plugs into the shared
+`EagerExecutor` via the backend-neutral `PrefetchBackend` hook
+(`sglang/srt/layers/moe/paged_experts/prefetch.py`), while keeping
+`GraphPrefetchBackend` / `GraphPrefetchDescriptor` separate for future
+graph-capturable prefetching.
+
+```bash
+export SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1
+export SGLANG_NPU_PAGED_EXPERTS_MB=8640
+export SGLANG_NPU_PAGED_EXPERTS_STAGING_SLOTS=4
+export SGLANG_NPU_PAGED_EXPERTS_PREFETCH_MAX=4
+export SGLANG_NPU_PAGED_EXPERTS_PREFETCH=1  # 0 for on-demand baseline
+python -m sglang.launch_server --model-path "$MODEL_PATH" --device npu \
+  --tp 1 --dtype bfloat16 --load-format safetensors \
+  --enable-paged-experts --paged-experts-num-resident 16 \
+  --cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled \
+  --disable-shared-experts-fusion --context-length 4096 --max-total-tokens 4096
+```
+
+- **Predictors:** `SGLANG_NPU_PAGED_EXPERTS_PREDICTOR` selects `inline` (default;
+  packs next-layer gate candidates into the existing per-layer routing D2H sync),
+  `gate` (background worker with automatic on-demand fallback on error), or
+  `history` (transition table). Confidence filtering is controlled by
+  `SGLANG_NPU_PAGED_EXPERTS_PREFETCH_MARGIN`.
+- **Budget & metrics:** `SGLANG_NPU_PAGED_EXPERTS_MB` enforces a hard HBM cap
+  (resident + staging slots), with `fixed_layer_budget(device, total_bytes, num_layers, *, heat=None, load=None)`
+  as the multi-device extension point. Counters (`demand_hit_rate`,
+  `prefetch_accuracy`, `h2d_bytes`, `d2d_bytes`, `useless_prefetches`,
+  `exposed_wait_ms`, `expert_hbm_bytes`) are exposed under `GET /server_info` at
+  `internal_states[0].paged_experts`.
+- **Tests:**
+  - `python test/registered/ascend/test_ascend_paging.py -v`
+  - `python test/registered/ascend/test_paged_moe.py -v`
