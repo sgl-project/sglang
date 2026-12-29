@@ -160,7 +160,14 @@ class NemotronDecisionEncoder:
                 return f"question {name!r} needs 2–{limit} options or levels"
         return None
 
-    def encode(self, state, question, chat_template_kwargs, *, prefix_cache=None):
+    def encode(
+        self,
+        state,
+        question,
+        chat_template_kwargs,
+        *,
+        prefix_cache: _RequestCache | None = None,
+    ):
         if chat_template_kwargs:
             raise ValueError(
                 "Nemotron Decision's trained prompt takes no chat_template_kwargs"
@@ -305,14 +312,13 @@ class NemotronDecisionEncoder:
     def _state_prefix(self, state):
         return self._json_content(dict(state=state))[:-1] + self.state_end_token + ", "
 
-    def _encode_content(self, content, *, prefix_cache=None):
-        if isinstance(prefix_cache, _RequestCache):
+    def _encode_content(self, content, *, prefix_cache: _RequestCache | None = None):
+        if prefix_cache is None:
+            state_prefix = self._state_prefix(content["state"])
+        else:
             if prefix_cache.state_prefix is None:
                 prefix_cache.state_prefix = self._state_prefix(content["state"])
             state_prefix = prefix_cache.state_prefix
-            prefix_cache = prefix_cache.prefix_ids
-        else:
-            state_prefix = self._state_prefix(content["state"])
         question = self._json_content(
             {key: value for key, value in content.items() if key != "state"}
         )[1:]
@@ -329,7 +335,7 @@ class NemotronDecisionEncoder:
         if rendered.count(self.state_end_token) != 1:
             return self.tokenizer.encode(rendered, add_special_tokens=False)
         prefix, separator, suffix = rendered.partition(self.state_end_token)
-        cached = prefix_cache.get(prefix) if separator else None
+        cached = prefix_cache.prefix_ids.get(prefix) if separator else None
         if cached is not None:
             # Include the added token so its whitespace rules stay the same.
             tail = self.tokenizer.encode(separator + suffix, add_special_tokens=False)
@@ -338,7 +344,7 @@ class NemotronDecisionEncoder:
         ids = self.tokenizer.encode(rendered, add_special_tokens=False)
         if separator and ids.count(self.state_end_token_id) == 1:
             boundary = ids.index(self.state_end_token_id) + 1
-            prefix_cache[prefix] = ids[:boundary]
+            prefix_cache.prefix_ids[prefix] = ids[:boundary]
         return ids
 
     def _check_prompt(self, ids):

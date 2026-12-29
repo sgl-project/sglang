@@ -23,7 +23,10 @@ from sglang.srt.configs.nemotron_decision import (
     load_nemotron_decision_config,
     nemotron_decision_attention_layout,
 )
-from sglang.srt.entrypoints.systemone.nemotron_decision import NemotronDecisionEncoder
+from sglang.srt.entrypoints.systemone.nemotron_decision import (
+    NemotronDecisionEncoder,
+    _RequestCache,
+)
 from sglang.srt.runtime_context import get_context, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -84,7 +87,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
 
     def _assert_cached_content_matches_full_encoding(self, encoder, contents):
         expected = [encoder._encode_content(content) for content in contents]
-        cache = {}
+        cache = _RequestCache()
         actual = [
             encoder._encode_content(content, prefix_cache=cache) for content in contents
         ]
