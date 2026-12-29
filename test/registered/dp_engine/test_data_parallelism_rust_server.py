@@ -1,26 +1,30 @@
-"""Weight updates sent at once to both DP listeners of a dp=2 Rust server
+"""Weight updates sent at once to both listeners of an attention-DP Rust server
 (SGLANG_RUST_SERVER=1) must both finish, and the server must still serve
 generations afterwards. Each listener used to hold its own update lock while
 waiting for the other's, so neither update returned and admission stayed
-closed (sgl-project/sglang#51333)."""
+closed (sgl-project/sglang#51333).
+
+Attention DP, not plain ``--dp``: only its listeners are each other's peers, so
+only there does an update cross from one listener to another."""
 
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     ADMIN_LAUNCH_ARGS_FOR_TEST,
-    DEFAULT_MODEL_NAME_FOR_TEST,
+    DEFAULT_MLA_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     admin_post,
     is_rust_server_built,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
+from sglang.utils import wait_for_http_ready
 
 register_cuda_ci(est_time=120, stage="base-b", runner_config="2-gpu-large")
 
@@ -35,22 +39,42 @@ UPDATE_TIMEOUT_S = 300
 class TestDataParallelismRustServer(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.model = DEFAULT_MODEL_NAME_FOR_TEST
+        cls.model = DEFAULT_MLA_MODEL_NAME_FOR_TEST
         cls.base_url = DEFAULT_URL_FOR_TEST
         host, port = cls.base_url.rsplit(":", 1)
-        # Plain DP: DP rank k's listener binds --port + k.
+        # On one node, attention-DP rank k's listener binds --port + k.
         cls.listener_urls = [f"{host}:{int(port) + rank}" for rank in range(DP_SIZE)]
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=["--dp", DP_SIZE, *ADMIN_LAUNCH_ARGS_FOR_TEST],
+            other_args=[
+                "--trust-remote-code",
+                "--tp",
+                DP_SIZE,
+                "--attn-dp-size",
+                DP_SIZE,
+                *ADMIN_LAUNCH_ARGS_FOR_TEST,
+            ],
             env={"SGLANG_RUST_SERVER": "1"},
         )
+        # The launch waits for rank 0's listener only; each rank warms up alone.
+        for url in cls.listener_urls[1:]:
+            wait_for_http_ready(
+                url + "/health_generate",
+                timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+                process=cls.process,
+            )
+        # An update fails if a rank is still finishing a probe's batch;
+        # this flush waits until every rank is idle.
+        admin_post(
+            cls.base_url + "/flush_cache", params={"timeout": 30}, timeout=60
+        ).raise_for_status()
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        if hasattr(cls, "process") and cls.process:
+            terminate_and_kill_process_tree(cls.process)
 
     def test_concurrent_updates_on_every_listener_finish(self):
         def update(url):
