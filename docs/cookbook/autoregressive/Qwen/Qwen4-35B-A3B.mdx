@@ -203,7 +203,7 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 
 On a 96 GB RTX PRO 6000 Blackwell, keep all NVFP4 experts and the FP8 PLE embedding table on the GPU (`--no-ple-offload-embedding`, `--mem-fraction-static 0.85`, `--chunked-prefill-size 8192`). All three NVFP4 strategies (**None**, **MTP**, and **DFlash2**) and **FP8 + DFlash2** use FlashInfer GDN (`--linear-attn-prefill-backend flashinfer`, `--linear-attn-decode-backend flashinfer`), `--qsa-indexer-dtype fp8_e4m3`, radix cache enabled, and full decode CUDA graphs; both DFlash2 cells enable `--speculative-use-block-verification`.
 
-On SM12x, `--moe-runner-backend auto` runs ModelOpt NVFP4 routed experts on `flashinfer_cutlass` (W4A4). The **None** and **MTP** recipes pass `--moe-runner-backend marlin` (NVFP4 weights, BF16 activations), which delivers the highest single-request and DFlash2 decode throughput (320.3 tok/s at `temp=0.6` `c=1`, 1,167.8 tok/s at `c=8`, and 1,757.2 tok/s at `c=32` on ShareGPT with NVFP4 + DFlash2). For long-prompt TTFT (-9 to 10% at 8K input) or high-concurrency NEXTN (`c=32`), use `--moe-runner-backend flashinfer_cutlass` instead.
+On SM12x, `--moe-runner-backend auto` runs ModelOpt NVFP4 routed experts on `flashinfer_cutlass` (W4A4). The RTX PRO 6000 recipes pass `--moe-runner-backend marlin` (NVFP4 weights, BF16 activations), which delivers the highest single-request and DFlash2 decode throughput (320.3 tok/s at `temp=0.6` `c=1`, 1,167.8 tok/s at `c=8`, and 1,757.2 tok/s at `c=32` on ShareGPT with NVFP4 + DFlash2). For long-prompt TTFT (-9 to 10% at 8K input) or high-concurrency NEXTN (`c=32`), use `--moe-runner-backend flashinfer_cutlass` instead.
 
 <a id="nvfp4-on-rtx-5090" />
 
