@@ -432,37 +432,6 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
     def test_pd_sparse_requests_share_the_token_pool(self):
         self._check_sparse_running_limit("decode", 3)
 
-    def test_pd_sparse_receive_must_fit_the_shared_pool(self):
-        from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
-
-        _publish_config(self, disable_radix_cache=True)
-        allocator = SimpleNamespace(
-            page_size=128,
-            state=None,
-            request_allocators=(),
-            window_pool_names=lambda: (),
-            prealloc_ceiling_fits=lambda demand: None,
-        )
-        req = SimpleNamespace(rid="cold", origin_input_ids=range(749440), output_ids=[])
-        for shared in (False, True):
-            with self.subTest(shared=shared):
-                prealloc = DecodePreallocator(
-                    None,
-                    allocator,
-                    reserve=513,
-                    bind_window_tails=False,
-                    require_full_preallocation=shared,
-                )
-                req.origin_input_ids = range(749440)
-                self.assertIsNone(prealloc.ceiling_error(req, capacity=750080))
-                # One more token needs another page and exceeds the pool by one.
-                req.origin_input_ids = range(749441)
-                error = prealloc.ceiling_error(req, capacity=750080)
-                if shared:
-                    self.assertIn("750081 > 750080", error)
-                else:
-                    self.assertIsNone(error)
-
     def test_mixed_sparse_best_effort_sets_the_running_limit(self):
         self._check_sparse_running_limit("null", 0)
 

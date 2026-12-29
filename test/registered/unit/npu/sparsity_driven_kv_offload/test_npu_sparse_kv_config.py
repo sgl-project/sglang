@@ -227,6 +227,58 @@ def test_pd_shared_budget_auto_tokens_and_request_limit(pd_budget):
         make_plan()
 
 
+@pytest.mark.parametrize("mode", ["native", "null", "decode"])
+def test_pd_sparse_receive_must_fit_the_shared_pool(pd_budget, mode):
+    import torch
+
+    from sglang.srt.hardware_backend.npu.allocator_npu import (
+        NPUPagedTokenToKVPoolAllocator,
+    )
+    from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
+    from sglang.srt.runtime_context import get_context
+    from sglang.test.ascend.sparse_kv_offload.fixtures import (
+        IndexPool,
+        bind_budget,
+        make_index_key,
+    )
+
+    schedule, disagg, make_plan = pd_budget
+    if mode == "null":
+        disagg.disaggregation_mode = "null"
+        schedule.max_total_tokens = 1318400
+    capacity, page = schedule.max_total_tokens, schedule.page_size
+    pool = IndexPool(make_index_key(capacity // page + 1, device="meta"), num_layers=2)
+    if mode != "native":
+        bind_budget(make_plan(), pool)
+
+    allocator = NPUPagedTokenToKVPoolAllocator(
+        size=capacity,
+        page_size=page,
+        dtype=torch.bfloat16,
+        device="cpu",
+        kvcache=pool,
+        need_sort=True,
+    )
+    with get_context().override_server_args(disable_radix_cache=True):
+        prealloc = DecodePreallocator(
+            None, allocator, reserve=513, bind_window_tails=False
+        )
+        limit = capacity - 5 * page
+        req = SimpleNamespace(rid="cold", origin_input_ids=range(limit), output_ids=[])
+        # Temporary pressure must not turn a request into a permanent rejection.
+        allocator.alloc(page)
+        assert prealloc.ceiling_error(req, capacity=capacity) is None
+        # The next page plus reserve exceeds the usable pool by one token.
+        req.origin_input_ids = range(limit + 1)
+        error = prealloc.ceiling_error(req, capacity=capacity)
+        if mode == "decode":
+            assert error is not None and str(capacity + 1) in error
+        else:
+            assert error is None
+            req.origin_input_ids = range(capacity + 1)
+            assert prealloc.ceiling_error(req, capacity=capacity) is not None
+
+
 def test_fused_draft_bypasses_target_validation(monkeypatch):
     def fail_if_target_validation_runs():
         raise AssertionError("draft worker must bypass target validation")

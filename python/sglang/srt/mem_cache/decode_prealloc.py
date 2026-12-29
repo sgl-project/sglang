@@ -119,7 +119,6 @@ class DecodePreallocator:
         bind_window_tails: bool,
         tree_cache: Optional[BasePrefixCache] = None,
         full_counters: bool = False,
-        require_full_preallocation: bool = False,
         hisparse: Optional[HiSparseCoordinator] = None,
         logical_capacity: Optional[Callable[[], int]] = None,
     ):
@@ -129,7 +128,6 @@ class DecodePreallocator:
         self.bind_window_tails = bind_window_tails
         self.tree_cache = tree_cache
         self.full_counters = full_counters
-        self.require_full_preallocation = require_full_preallocation
         self.hisparse = hisparse
         self.logical_capacity = logical_capacity
 
@@ -242,11 +240,8 @@ class DecodePreallocator:
             # A host-backed logical pool can outgrow its device buffers.
             if self.logical_capacity is not None:
                 capacity = self.logical_capacity()
-            # A cold receive into a shared sparse pool must fit even when
-            # the aligned prompt and decode reserve exceed the raw input.
-            length = (
-                full if self.require_full_preallocation else pre_alloc_fill_len(req)
-            )
+            # Fixed pools compare raw input length, but charge reserved window pages.
+            length = pre_alloc_fill_len(req)
             if length > capacity:
                 return f"Request {req.rid} exceeds the maximum number of tokens: {length} > {capacity}"
             if self.bind_window_tails:

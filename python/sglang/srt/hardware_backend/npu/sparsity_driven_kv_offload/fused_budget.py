@@ -79,7 +79,7 @@ class BudgetPlan:
         prefill_workspace_tokens: int = 0,
         resident_rows: int | None = None,
         uses_fp8_kv: bool = False,
-        decode_cell_size: int = 0,
+        decode_cell_size: int | None = None,
     ) -> None:
         resident_rows = request_rows if resident_rows is None else resident_rows
         if not 1 <= resident_rows <= request_rows:
@@ -205,8 +205,9 @@ class BudgetPlan:
         self.host_kv_spec = None
         # The shared decode pool pays for its metadata and one padding page
         # before the pool configurator converts the remaining HBM to tokens.
+        self.shared_decode_pool = decode_cell_size is not None
         self.decode_overhead_bytes = 0
-        if decode_cell_size:
+        if decode_cell_size is not None:
             self.decode_overhead_bytes = (
                 self.resident_buffers["short_resident_end"].nbytes
                 + self.manager_buffers["planner_hbm_block_table"].nbytes
@@ -331,7 +332,7 @@ def resolve_sparse_kv_budget(
     max_query_width: int = 1,
     prefill_workspace_tokens: int = 0,
     resident_rows: int | None = None,
-    decode_cell_size: int = 0,
+    decode_cell_size: int | None = None,
 ) -> BudgetPlan:
     """Resolve and validate native persistent allocations before pool sizing."""
     kv_lora_rank = model_config.kv_lora_rank
