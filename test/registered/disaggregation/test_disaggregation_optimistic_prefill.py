@@ -5,7 +5,9 @@ import time
 import unittest
 import uuid
 from array import array
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -48,6 +50,7 @@ from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
+    assert_process_healthy,
 )
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import DEFAULT_MODEL_NAME_FOR_TEST, CustomTestCase
@@ -76,7 +79,7 @@ def rid_that_forces_retry(prefix: str) -> str:
 class OptimisticPrefillRetryCounterMixin:
     def _get_counter_total(self, family_name: str) -> float:
         """Sum of a prefill-side Prometheus counter across its label sets."""
-        response = requests.get(f"{self.prefill_url}/metrics")
+        response = requests.get(f"{self.prefill_url}/metrics", timeout=10)
         response.raise_for_status()
         total = 0.0
         for family in text_string_to_metric_families(response.text):
@@ -179,24 +182,40 @@ class TestOptimisticPrefill(
         )
 
 
-class TestOptimisticPrefillFailure(PDDisaggregationServerBase):
+def _generate(url, *, input_ids, rid):
+    response = requests.post(
+        url + "/generate",
+        json={
+            "rid": rid,
+            "input_ids": input_ids,
+            "sampling_params": {
+                "temperature": 0,
+                "max_new_tokens": 8,
+                "ignore_eos": True,
+            },
+        },
+        timeout=120,
+    )
+    response.raise_for_status()
+    result = response.json()
+    assert len(result["output_ids"]) == 8, result
+    return result
+
+
+class TestOptimisticPrefillFailure(
+    OptimisticPrefillRetryCounterMixin, PDDisaggregationServerBase
+):
+    launch_module = "sglang.test.disaggregation_failure_server"
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        # enable optimistic prefill retry sampling and disagg failure prob
-        cls._force_retry_ctx = (
-            envs.SGLANG_TEST_FORCE_OPTIMISTIC_PREFILL_RETRY_PROB.override(
-                FORCE_RETRY_PROB
-            )
-        )
-        cls._force_retry_ctx.__enter__()
-        cls._disagg_failure_ctx = envs.SGLANG_TEST_DISAGG_FAILURE_PROB.override(
-            FORCE_RETRY_PROB
-        )
-        cls._disagg_failure_ctx.__enter__()
-
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.failure_flag = Path(tmp.name) / "inject"
+        control = ["--failure-flag", str(cls.failure_flag)]
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST
-        cls.extra_prefill_args = [
+        cls.extra_prefill_args = control + [
             "--optimistic-prefill-attempts",
             "3",
             "--chunked-prefill-size",
@@ -206,56 +225,62 @@ class TestOptimisticPrefillFailure(PDDisaggregationServerBase):
             "write_through",
             "--enable-metrics",
             "--enable-request-time-stats-logging",
-            "--load-format",
-            "dummy",
         ]
-        cls.launch_all()
-
-    @classmethod
-    def tearDownClass(cls):
-        try:
-            super().tearDownClass()
-        finally:
-            if getattr(cls, "_force_retry_ctx", None):
-                cls._force_retry_ctx.__exit__(None, None, None)
-            if getattr(cls, "_disagg_failure_ctx", None):
-                cls._disagg_failure_ctx.__exit__(None, None, None)
+        cls.extra_decode_args = control
+        with (
+            envs.SGLANG_TEST_FORCE_OPTIMISTIC_PREFILL_RETRY_PROB.override(
+                FORCE_RETRY_PROB
+            ),
+            envs.SGLANG_TEST_DISAGG_FAILURE_PROB.override(FORCE_RETRY_PROB),
+        ):
+            cls.launch_all()
 
     def test_survive_requests(self):
-        # send many small requests to ensure the engine survives injected failures
-        n = 100
-        with ThreadPoolExecutor(max_workers=32) as executor:
-            futures = []
-            for i in range(n):
-                rid = f"survive-{i}-{uuid.uuid4().hex}"
-                futures.append(
-                    executor.submit(
-                        requests.post,
-                        self.lb_url + "/generate",
-                        json={
-                            "rid": rid,
-                            "text": "Hello world",
-                            "sampling_params": {"temperature": 0, "max_new_tokens": 4},
-                        },
-                        timeout=30,
-                    )
-                )
-            for future in as_completed(futures):
-                try:
-                    _ = future.result()
-                except Exception:
-                    pass
-        time.sleep(1)  # trigger memory check
+        prompt = list(range(1000, 1513))
+        baseline = _generate(self.lb_url, input_ids=prompt, rid="before-faults")
+
+        def send(i):
+            response = requests.post(
+                self.lb_url + "/generate",
+                json={
+                    "rid": f"survive-{i}-{uuid.uuid4().hex}",
+                    "text": "Hello world",
+                    "sampling_params": {"temperature": 0, "max_new_tokens": 4},
+                },
+                timeout=30,
+            )
+            return response.status_code
+
+        def failure_count():
+            return self._get_counter_total(
+                "sglang:num_bootstrap_failed_reqs"
+            ) + self._get_counter_total("sglang:num_transfer_failed_reqs")
+
+        before = failure_count()
+        self.failure_flag.touch()
+        try:
+            with ThreadPoolExecutor(max_workers=32) as executor:
+                statuses = Counter(executor.map(send, range(100)))
+        finally:
+            self.failure_flag.unlink()
+        print(f"Injected response status counts: {statuses}")
+        self.assertTrue(any(500 <= code < 600 for code in statuses), statuses)
+        self.assertGreater(failure_count(), before)
+        assert_process_healthy(self, "router", self.process_lb, self.lb_url)
+        assert_process_healthy(
+            self, "prefill", self.process_prefill, self.prefill_url, "/health_generate"
+        )
+        assert_process_healthy(
+            self, "decode", self.process_decode, self.decode_url, "/health_generate"
+        )
+        recovered = _generate(self.lb_url, input_ids=prompt, rid="after-faults")
+        self.assertEqual(recovered["output_ids"], baseline["output_ids"])
 
 
 class TestOptimisticPrefillL3BufferWriteThrough(
     OptimisticPrefillRetryCounterMixin, PDDisaggregationServerBase
 ):
-    """Optimistic prefill with buffer-only L3 (write-through, file backend).
-
-    Small prefill and decode pools keep yielded prefixes evictable while their
-    retries wait for decode, so retries that recover the prefix from L3 run
-    under real load; the gsm8k score is the correctness check."""
+    """Optimistic prefill with buffer-only L3 (write-through, file backend)."""
 
     # 32 layers x K/V x 16 fragmented pages produce at most 1024 transfer blocks,
     # keeping each synchronous batch within the TCP fallback admission budget.
@@ -313,6 +338,56 @@ class TestOptimisticPrefillL3BufferWriteThrough(
             os.environ.pop("SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR", None)
             shutil.rmtree(cls.hicache_dir, ignore_errors=True)
 
+    def _flush_prefill(self):
+        # Drop the device tree but keep the file backend and its persisted KV.
+        response = requests.post(
+            self.prefill_url + "/flush_cache?timeout=30", timeout=40
+        )
+        response.raise_for_status()
+
+    def test_l3_prefix_reuse(self):
+        # One uncached token beyond a page-aligned prefix above the 256-token threshold.
+        prefix_len = 1024
+        prompt = list(range(1000, 1000 + prefix_len + 1))
+        self._flush_prefill()
+        # CI can retry this method on the same server and file backend.
+        requests.post(
+            self.prefill_url + "/hicache/storage-backend/clear", timeout=30
+        ).raise_for_status()
+        before = self._get_counter_total("sglang:backuped_tokens")
+        cold = self.assert_retry_counter_increases(
+            lambda: _generate(
+                self.lb_url, input_ids=prompt, rid=rid_that_forces_retry("cold-")
+            )
+        )
+        self.assertEqual(cold["meta_info"]["cached_tokens"], 0)
+        deadline = time.monotonic() + 60
+        while self._get_counter_total("sglang:backuped_tokens") - before < prefix_len:
+            self.assertLess(time.monotonic(), deadline, "L3 backup did not finish")
+            time.sleep(0.2)
+
+        self._flush_prefill()
+        hits_before = self._get_counter_total("sglang:storage_prefetch_hit_tokens")
+        reads_before = self._get_counter_total("sglang:prefetched_tokens")
+        restored = self.assert_retry_counter_increases(
+            lambda: _generate(
+                self.lb_url, input_ids=prompt, rid=rid_that_forces_retry("restore-")
+            )
+        )
+        hits = (
+            self._get_counter_total("sglang:storage_prefetch_hit_tokens") - hits_before
+        )
+        reads = self._get_counter_total("sglang:prefetched_tokens") - reads_before
+        details = restored["meta_info"]["cached_tokens_details"]
+        print(f"L3 query hits={hits}, prefetched={reads}, cache sources={details}")
+        self.assertGreaterEqual(hits, prefix_len)
+        self.assertGreaterEqual(reads, prefix_len)
+        self.assertIsNotNone(details)
+        self.assertEqual(details["storage"], prefix_len)
+        self.assertEqual(details["device"], 0)
+        self.assertEqual(details["host"], 0)
+        self.assertEqual(restored["output_ids"], cold["output_ids"])
+
     def test_gsm8k(self):
         args = SimpleNamespace(
             base_url=f"http://{self.base_host}:{self.lb_port}",
@@ -321,15 +396,11 @@ class TestOptimisticPrefillL3BufferWriteThrough(
             num_examples=200,
             num_threads=128,
         )
+        before = self._get_counter_total("sglang:backuped_tokens")
         metrics = self.assert_retry_counter_increases(lambda: run_sgl_eval(args))
         print(f"Evaluation metrics: {metrics}")
         self.assertGreater(metrics["score"], 0.62)
-        # Write-through published prefixes to L3; report what retries fetched back.
-        self.assertGreater(self._get_counter_total("sglang:backuped_tokens"), 0)
-        print(
-            "L3 prefetch hit tokens: "
-            f"{self._get_counter_total('sglang:storage_prefetch_hit_tokens')}"
-        )
+        self.assertGreater(self._get_counter_total("sglang:backuped_tokens"), before)
         time.sleep(1)  # trigger memory check
 
 
