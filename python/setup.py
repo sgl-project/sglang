@@ -12,22 +12,16 @@ Cargo.toml declares
 is built as a PyO3 extension module at that import path. Adding a new extension
 crate therefore needs no pyproject changes — declare the metadata in the crate.
 
-Two filters can narrow the discovered set:
-
-- [tool.sglang] rust-extensions in the active pyproject.toml: a list of
-  case-insensitive substrings of the target module. Platform pyprojects use
-  this to build a subset (e.g. pyproject_other.toml builds none).
-- SGLANG_BUILD_RUST_EXTS env var, applied at build time on top of the above:
-  unset or "all" builds everything, "none" builds nothing, and a
-  comma-separated list matches substrings, e.g. "server" matches
-  "sglang.srt.rust_extensions._server". It is read directly from os.environ
-  instead of sglang.srt.environ, which is not importable until the package is
-  built.
+The SGLANG_BUILD_RUST_EXTS env var can narrow the discovered set at build time:
+unset or "all" builds everything, "none" builds nothing, and a comma-separated
+list matches substrings, e.g. "server" matches
+"sglang.srt.rust_extensions._server". It is read directly from os.environ
+instead of sglang.srt.environ, which is not importable until the package is
+built.
 """
 
 import json
 import os
-import re
 import runpy
 import shutil
 import subprocess
@@ -110,7 +104,7 @@ def _cargo_workspace_metadata():
     return document
 
 
-def _match_by_substring(declared, tokens, source):
+def _match_by_substring(declared, tokens):
     """Match tokens as case-insensitive substrings of extension names."""
     matched = set()
     unmatched = []
@@ -123,7 +117,7 @@ def _match_by_substring(declared, tokens, source):
     if unmatched:
         declared_names = sorted(ext.name for ext in declared)
         raise ValueError(
-            f"{source} matched no discovered Rust extension for: {unmatched}; "
+            f"{_BUILD_RUST_EXTS_ENV} matched no discovered Rust extension for: {unmatched}; "
             f"discovered extensions are {declared_names}"
         )
     return [ext for ext in declared if ext.name in matched]
@@ -148,9 +142,7 @@ def _discovered_rust_extensions():
             features=sglang_meta.get("features"),
             cargo_manifest_args=["--locked"],
         )
-        # Preserve Cargo metadata until the selected extension is actually
-        # built. Alternate platform pyprojects filter the Rust TreeCore extension
-        # out before this point and therefore do not need torch as a build dependency.
+        # Preserve Cargo metadata until the selected extension is actually built.
         extension._sglang_metadata = sglang_meta
         extension._sglang_manifest_path = package["manifest_path"]
         extensions.append(extension)
@@ -161,25 +153,6 @@ def _discovered_rust_extensions():
             f"{_BUILD_RUST_EXTS_ENV}=none to build without Rust extensions"
         )
     return extensions
-
-
-# Deliberately not a TOML parser (keeps setup.py stdlib-only): the allowlist
-# must be written as a single line, e.g. rust-extensions = ["server"].
-_ALLOWLIST_RE = re.compile(r"^rust-extensions\s*=\s*\[([^\]]*)\]", re.MULTILINE)
-
-
-def _pyproject_rust_extensions(declared):
-    """Apply the active pyproject's [tool.sglang] rust-extensions allowlist."""
-    pyproject_text = (_PYTHON_DIR / "pyproject.toml").read_text(encoding="utf-8")
-    match = _ALLOWLIST_RE.search(pyproject_text)
-    if match is None:
-        return declared
-    tokens = re.findall(r'"([^"]*)"', match.group(1))
-    return _match_by_substring(
-        declared=declared,
-        tokens=[token.lower() for token in tokens],
-        source="[tool.sglang] rust-extensions",
-    )
 
 
 def _selected_rust_extensions(declared):
@@ -202,9 +175,7 @@ def _selected_rust_extensions(declared):
             f"{_BUILD_RUST_EXTS_ENV}={raw!r} has an empty item; unset it or use "
             "'all', 'none', or a comma-separated list of extension names"
         )
-    return _match_by_substring(
-        declared=declared, tokens=tokens, source=_BUILD_RUST_EXTS_ENV
-    )
+    return _match_by_substring(declared=declared, tokens=tokens)
 
 
 def _declared_rust_extensions():
@@ -212,7 +183,7 @@ def _declared_rust_extensions():
     # (e.g. from an sdist) still work.
     if (os.environ.get(_BUILD_RUST_EXTS_ENV) or "").strip().lower() == "none":
         return []
-    return _pyproject_rust_extensions(_discovered_rust_extensions())
+    return _discovered_rust_extensions()
 
 
 class Sdist(sdist):

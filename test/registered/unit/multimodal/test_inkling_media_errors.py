@@ -89,8 +89,6 @@ class TestResolveMediaItemIsClientError(CustomTestCase):
 
 
 class TestEncodeImageBytesIsClientError(CustomTestCase):
-    """_encode_image_bytes() (image_processing.py) -- plain-Python image decode path."""
-
     def _encode(self, image_bytes: bytes):
         return _encode_image_bytes(
             image_bytes,
@@ -109,8 +107,6 @@ class TestEncodeImageBytesIsClientError(CustomTestCase):
 
 
 class TestLoadImageBytesIsClientError(CustomTestCase):
-    """_load_image_bytes() (image_processing.py)."""
-
     def test_missing_local_path_raises_value_error(self):
         with self.assertRaises(ValueError) as ctx:
             _load_image_bytes("/nonexistent/path/that/does/not/exist.png")

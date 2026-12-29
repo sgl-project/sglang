@@ -27,8 +27,7 @@ for module in rust_extensions/_server mem_cache/rust_tree_core/mem_cache{,_inspe
         printf 'have:\n%s\nwant:\n%s\n' "${suffixes}" "${expected_suffixes}"
         exit 1
     fi
-    mkdir -p "rust-ext-staging/${module%/*}"
-    cp "${found[@]}" "rust-ext-staging/${module%/*}/"
+    install -Dt "rust-ext-staging/${module%/*}" "${found[@]}"
     built+=("${found[@]}")
 done
 max_allowed="${MAX_GLIBC:-}"

@@ -1163,14 +1163,9 @@ print(f"sglang resolves to {spec.origin}")
 
 # Import, not find_spec: the finders locate an extension without dlopening it,
 # so a .so that cannot load passes find_spec and only fails inside some suite.
-import importlib
 if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
-    name = "sglang.srt.rust_extensions._server"
-    try:
-        importlib.import_module(name)
-    except Exception as exc:
-        raise SystemExit(f"{name} is present but does not load: {exc!r}")
-    print(f"{name} loads")
+    import sglang.srt.rust_extensions._server
+    print("sglang.srt.rust_extensions._server loads")
 '
 
     mark_step_done "${FUNCNAME[0]}"

@@ -424,7 +424,6 @@ mod tests {
         assert!(err.contains("not a regular file"), "{err}");
     }
 
-    /// A request budget over the 64 MiB fetch cap admits already-resident inline media.
     #[test]
     fn inline_base64_uses_the_supplied_request_budget() {
         let encoded = "A".repeat((MAX_FETCH_BYTES / 3 * 4 + 8) as usize);
