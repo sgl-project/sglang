@@ -54,6 +54,9 @@ def _inputs(h, m, num_slots=1 << 16, high_slots=False, seed=0):
 
 def _reference(q, kv, idx):
     rows = kv[idx.clamp(min=0).long(), 0].float()  # [M, TOPK, D]
+    # Built from valid rows only, so the reference never depends on the slot a
+    # padded index clamps to.
+    rows = rows * (idx >= 0)[..., None]
     s = torch.einsum("mhd,mkd->mhk", q.float(), rows) * SM_SCALE
     s = s.masked_fill((idx < 0)[:, None, :], float("-inf"))
     p = torch.nan_to_num(torch.softmax(s, dim=-1))
@@ -201,6 +204,30 @@ def test_repeated_runs_are_bitwise_equal(h, m):
         assert torch.equal(gluon_sparse_mla_decode(q, kv, idx, SM_SCALE), first)
 
 
+@pytest.mark.parametrize(
+    "h,m", sorted(_TUNED_ROUTES) + [(8, 1), (8, 7), (8, 64), (16, 1), (16, 120)]
+)
+def test_dummy_slot_contents_stay_out_of_the_output(h, m):
+    """Padded tokens write their KV to cache slot 0, so it can hold fp8 NaN.
+
+    A padded index must not fetch that row. Masking the scores is not enough:
+    the V product still multiplies the fetched row by a zero probability, and
+    0 * NaN poisons the whole accumulator, including the dimensions the valid
+    lanes contribute to. Covered for partially and fully masked rows.
+    """
+    q, kv, idx = _inputs(h, m)
+    idx[:, 1024:] = -1  # half of every row padded
+    idx[idx == 0] = 1  # no row may legitimately select the dummy slot
+    if m > 2:
+        idx[2] = -1  # one fully masked row
+    clean = gluon_sparse_mla_decode(q, kv, idx, SM_SCALE).clone()
+    assert torch.isfinite(clean.float()).all() and clean.any()
+    kv[0].view(torch.uint8).fill_(0x7F)  # fp8 e4m3 NaN
+    poisoned = gluon_sparse_mla_decode(q, kv, idx, SM_SCALE)
+    assert torch.isfinite(poisoned.float()).all()
+    assert torch.equal(poisoned, clean)
+
+
 def test_supported_rejects_what_the_kernels_do_not_implement():
     q, kv, idx = _inputs(8, 6)
     assert gluon_sparse_mla_decode_supported(q, kv, idx)
@@ -212,6 +239,8 @@ def test_supported_rejects_what_the_kernels_do_not_implement():
         (q, kv, idx.long()),
         (q, kv, idx[:, :1024]),
         (q[:5], kv, idx),
+        # A padded index addresses row 1, so a one-row pool is out of range.
+        (q, kv[:1], idx),
     )
     for args in bad:
         assert not gluon_sparse_mla_decode_supported(*args)

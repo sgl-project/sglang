@@ -52,8 +52,13 @@ def _gen_offsets(
     rk = gl.load(base + nK)
     rt = gl.load(base + nT)
     rs = gl.load(base + nS)
-    o_k = gl.maximum(rk, 0).to(gl.uint32) * KV_DIM
-    o_t = gl.maximum(rt, 0).to(gl.uint32) * KV_DIM
+    # A padded index (-1) clamps to slot 1, the first allocatable row, not to
+    # slot 0. Slot 0 is where padded tokens write their dummy KV, so it can
+    # hold a non-finite value, and the value product multiplies the fetched
+    # row by a zero probability rather than skipping it. Every producer below
+    # clamps the same way.
+    o_k = gl.where(rk >= 0, rk, 1).to(gl.uint32) * KV_DIM
+    o_t = gl.where(rt >= 0, rt, 1).to(gl.uint32) * KV_DIM
     v = (rs >= 0) & (kt < NT)
     return (o_k, o_t, v)
 
@@ -427,13 +432,13 @@ def _sparse_mla_split_k_ov_kernel(
     skt_w = skt._reinterpret(gl.float8e4nv, [BK2, D_TAIL], idl)
     kvr = ()
     for qi in gl.static_range(4, 4):
-        o_q = gl.maximum(s_kq[qi], 0).to(gl.uint32) * KV_DIM
+        o_q = gl.where(s_kq[qi] >= 0, s_kq[qi], 1).to(gl.uint32) * KV_DIM
         kvr = kvr + (
             gl.load(kv_ptr + o_q[:, None] + dk[None, :], cache_modifier=".cg"),
         )
     if PRO & 2:
         dta = gl.arange(0, D_TAIL, layout=gl.SliceLayout(0, bla))
-        o_ta = gl.maximum(s_ta, 0).to(gl.uint32) * KV_DIM
+        o_ta = gl.where(s_ta >= 0, s_ta, 1).to(gl.uint32) * KV_DIM
         offt = o_ta[:, None] + (D_V + (dta[None, :] ^ (nTa % 4 * 16)[:, None])).to(
             gl.uint32
         )
@@ -441,14 +446,14 @@ def _sparse_mla_split_k_ov_kernel(
         async_copy.global_load_to_shared(skt_w, kv_ptr + offt, cache_modifier=".cg")
     swq = (dk[None, :] ^ (nKq % 16 * 16)[:, None]).to(gl.uint32)
     for qi in gl.static_range(4):
-        o_q = gl.maximum(s_kq[qi], 0).to(gl.uint32) * KV_DIM
+        o_q = gl.where(s_kq[qi] >= 0, s_kq[qi], 1).to(gl.uint32) * KV_DIM
         offk = gl.max_contiguous(gl.multiple_of(o_q[:, None] + swq, [1, 16]), [1, 16])
         async_copy.global_load_to_shared(
             skv_w.slice(qi * BQ, BQ, 0), kv_ptr + offk, cache_modifier=".cg"
         )
     if PRO & 2 == 0:
         dta = gl.arange(0, D_TAIL, layout=gl.SliceLayout(0, bla))
-        o_ta = gl.maximum(s_ta, 0).to(gl.uint32) * KV_DIM
+        o_ta = gl.where(s_ta >= 0, s_ta, 1).to(gl.uint32) * KV_DIM
         offt = o_ta[:, None] + (D_V + (dta[None, :] ^ (nTa % 4 * 16)[:, None])).to(
             gl.uint32
         )
@@ -683,18 +688,18 @@ def _sparse_mla_split_k_sb3_kernel(
     dta = gl.arange(0, D_TAIL, layout=gl.SliceLayout(0, bla))
     kvr = ()
     for qi in gl.static_range(1, 4):
-        o_q = gl.maximum(s_kq[qi], 0).to(gl.uint32) * KV_DIM
+        o_q = gl.where(s_kq[qi] >= 0, s_kq[qi], 1).to(gl.uint32) * KV_DIM
         kvr = kvr + (
             gl.load(kv_ptr + o_q[:, None] + dk[None, :], cache_modifier=".cg"),
         )
     swq = (dk[None, :] ^ (nKq % 16 * 16)[:, None]).to(gl.uint32)
     for qi in gl.static_range(1):
-        o_q = gl.maximum(s_kq[qi], 0).to(gl.uint32) * KV_DIM
+        o_q = gl.where(s_kq[qi] >= 0, s_kq[qi], 1).to(gl.uint32) * KV_DIM
         offk = gl.max_contiguous(gl.multiple_of(o_q[:, None] + swq, [1, 16]), [1, 16])
         async_copy.global_load_to_shared(
             skv_w.slice(qi * BQ, BQ, 0), kv_ptr + offk, cache_modifier=".cg"
         )
-    o_tj = gl.maximum(s_tj, 0).to(gl.uint32) * KV_DIM
+    o_tj = gl.where(s_tj >= 0, s_tj, 1).to(gl.uint32) * KV_DIM
     offt = o_tj[:, None] + (D_V + (dta[None, :] ^ (nTj % 4 * 16)[:, None])).to(
         gl.uint32
     )
@@ -864,8 +869,10 @@ def _mt_offsets(
     nS = gl.arange(0, BK, layout=gl.SliceLayout(0, ms))
     oq = ()
     for qi in gl.static_range(4):
-        oq = oq + (gl.maximum(gl.load(base + qi * BQ + nKq), 0).to(gl.uint32) * KV_DIM,)
-    o_t = gl.maximum(gl.load(base + nT), 0).to(gl.uint32) * KV_DIM
+        s_q = gl.load(base + qi * BQ + nKq)
+        oq = oq + (gl.where(s_q >= 0, s_q, 1).to(gl.uint32) * KV_DIM,)
+    s_t = gl.load(base + nT)
+    o_t = gl.where(s_t >= 0, s_t, 1).to(gl.uint32) * KV_DIM
     v = gl.load(base + nS) >= 0
     if RAGGED:
         v = v & (kt < NT)
@@ -1312,7 +1319,8 @@ def gluon_sparse_mla_decode_supported(
         and kv.dtype == torch.float8_e4m3fn
         and kv.shape[-1] == _KV_DIM
         and kv.stride(0) == _KV_DIM
-        # Row offsets are formed in uint32.
+        # A padded index addresses row 1, and row offsets are formed in uint32.
+        and 2 <= kv.shape[0]
         and kv.shape[0] * _KV_DIM < (1 << 32)
         and indices.dtype == torch.int32
         and tuple(indices.shape) == (m, _TOPK)
