@@ -227,24 +227,27 @@ class TestVerifySharedKV(CustomTestCase):
     def test_windowed_verify_matches_the_extend_kernel(self):
         """Windowed verify must match the extend kernel at the M3.1 draft's window;
         prefix lists are pre-windowed by the backend, at most one window long."""
-        for prefix_lens, window, h_q, h_kv in (
-            ((300, 4095), 4095, 16, 1),
+        for prefix_lens, window, h_q, h_kv, l_ext in (
+            ((300, 4095), 4095, 16, 1, 7),
             # The short window hides 0-6 of 16 keys per query, so an off-by-one shows.
-            ((16, 13), 16, 16, 1),
+            ((16, 13), 16, 16, 1, 7),
             # Past 16 requests the combine merges several draft rows per program.
-            ((300, 4095) * 9, 4095, 16, 1),
+            ((300, 4095) * 9, 4095, 16, 1, 7),
+            # The narrowest and the widest draft block gfx942 takes.
+            ((300, 4095) * 9, 4095, 16, 1, 1),
+            ((300, 4095), 4095, 16, 1, 8),
             # One TP2 and one TP8 rank.
-            ((300, 4095), 4095, 32, 2),
-            ((300, 4095), 4095, 8, 1),
+            ((300, 4095), 4095, 32, 2, 7),
+            ((300, 4095), 4095, 8, 1, 7),
         ):
-            with self.subTest(window=window, h_q=h_q, bs=len(prefix_lens)):
+            with self.subTest(window=window, h_q=h_q, bs=len(prefix_lens), l_ext=l_ext):
                 self._run_parity(
                     head_dim=128,
                     v_head_dim=128,
                     h_q=h_q,
                     h_kv=h_kv,
                     is_causal=False,
-                    l_ext=7,
+                    l_ext=l_ext,
                     prefix_lens=prefix_lens,
                     sliding_window_size=window,
                 )
@@ -416,17 +419,26 @@ class TestVerifySharedKV(CustomTestCase):
             # gfx942 takes the MiniMax-M3.1 draft alone.
             m31_draft = SimpleNamespace(hf_config=SimpleNamespace())
             kimi = model_config("KimiK3ForConditionalGeneration")
-            for is_gfx942, is_m31, config, topk, use_mla, expected in (
-                (True, True, m31_draft, 1, False, True),
-                (True, True, m31_draft, 2, False, False),
-                (True, True, m31_draft, 1, True, False),
-                (True, False, kimi, 1, True, False),
-                (True, False, qwen, 1, False, False),
-                (False, True, m31_draft, 1, False, False),
+            for is_gfx942, is_m31, config, topk, use_mla, window, rows, expected in (
+                (True, True, m31_draft, 1, False, 4095, 7, True),
+                (True, True, m31_draft, 1, False, 4095, 8, True),
+                (True, True, m31_draft, 1, False, 4095, 9, False),
+                (True, True, m31_draft, 1, False, None, 7, False),
+                (True, True, m31_draft, 1, False, -1, 7, False),
+                (True, True, m31_draft, 2, False, 4095, 7, False),
+                (True, True, m31_draft, 1, True, 4095, 7, False),
+                (True, False, kimi, 1, True, 4095, 7, False),
+                (True, False, qwen, 1, False, 4095, 7, False),
+                (False, True, m31_draft, 1, False, 4095, 7, False),
             ):
                 with (
                     self.subTest(
-                        is_gfx942=is_gfx942, is_m31=is_m31, topk=topk, use_mla=use_mla
+                        is_gfx942=is_gfx942,
+                        is_m31=is_m31,
+                        topk=topk,
+                        use_mla=use_mla,
+                        window=window,
+                        rows=rows,
                     ),
                     patch(f"{_BACKEND}._is_gfx942", is_gfx942),
                     # _hip exists only on ROCm builds
@@ -439,7 +451,9 @@ class TestVerifySharedKV(CustomTestCase):
                     ),
                 ):
                     self.assertEqual(
-                        _should_use_verify_shared_kv(config, topk, use_mla, False),
+                        _should_use_verify_shared_kv(
+                            config, topk, use_mla, False, window, rows
+                        ),
                         expected,
                     )
 

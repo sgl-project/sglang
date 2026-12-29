@@ -104,14 +104,27 @@ def _mla_decode_kv_splits_cap(
     return max(base_max_kv_splits, min(sm_cap, ctx_cap))
 
 
-def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv):
+# Draft rows per request the windowed verify kernel is tested with on gfx942.
+_GFX942_WINDOW_VERIFY_MAX_ROWS = 8
+
+
+def _should_use_verify_shared_kv(
+    model_config,
+    topk,
+    use_mla,
+    use_verify_splitkv,
+    sliding_window_size=None,
+    num_draft_rows=0,
+):
     if topk != 1:
         return False
     if not is_gfx95_supported():
-        # gfx942: measured on the MiniMax-M3.1 draft only
+        # gfx942: measured on the MiniMax-M3.1 draft's sliding window only
         return (
             _is_gfx942
             and not use_mla
+            and (sliding_window_size or 0) > 0
+            and num_draft_rows <= _GFX942_WINDOW_VERIFY_MAX_ROWS
             and _hip.is_minimax_m31_dspark_draft(model_config.hf_config)
         )
     if use_mla:
@@ -342,6 +355,8 @@ class TritonAttnBackend(AttentionBackend):
             self.topk,
             self.use_mla,
             self.use_verify_splitkv,
+            self.sliding_window_size,
+            self.target_verify_num_tokens_per_req,
         )
         # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
         # SWA verify kernel + one-launch verify metadata.
