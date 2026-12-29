@@ -1,5 +1,7 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize/DType/Device
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil, pointer::offset
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil, pointer::offset
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE, PDL helpers
 #include <sgl_kernel/vec.cuh>    // For AlignedVector
@@ -93,8 +95,8 @@ __global__ void store_kv_index_kernel(const __grid_constant__ StoreKVIndexParams
 }
 
 // idx_v / idx_v_cache may be dummies (== idx_k / idx_k_cache) when the layer
-// has no index value; the caller signals "no V" via heads_per_token == 2*hkv+1
-// so the index-V branch is never taken.
+// has no index value; has_index_v=false sets num_total_heads=2*hkv+1 so the
+// index-V branch is never taken.
 template <int64_t kHeadBytes, bool kCastFp8, bool kUsePDL>
 void store_kv_index(
     tvm::ffi::TensorView k,
@@ -106,43 +108,59 @@ void store_kv_index(
     tvm::ffi::TensorView idx_v,
     tvm::ffi::TensorView idx_v_cache,
     tvm::ffi::TensorView indices,
-    int64_t num_kv_heads,
-    int64_t heads_per_token) {
+    int32_t num_kv_heads,
+    bool has_index_v) {
   using namespace host;
+  using Trait = StoreTrait<kHeadBytes, kCastFp8, kUsePDL>;
+  constexpr int64_t kInputAlign = alignof(typename Trait::vec_t);
+  constexpr int64_t kCacheAlign = kCastFp8 ? 8 : kInputAlign;
+
+  CHECK_HOST(num_kv_heads > 0) << num_kv_heads;
+
   auto B = SymbolicSize{"batch"};
   auto Mrow = SymbolicSize{"main_row"};  // num_kv_heads * head_dim
   auto Drow = SymbolicSize{"idx_row"};   // head_dim
+  auto MainSlots = SymbolicSize{"main_slots"};
+  auto IdxSlots = SymbolicSize{"idx_slots"};
   auto dtype = SymbolicDType{};
   auto cache_dtype = SymbolicDType{};
   auto indice_dtype = SymbolicDType{};
   auto device = SymbolicDevice{};
   device.set_options<kDLGPU>();
 
-  // All cache/source tensors share the same store dtype (fast-path precondition).
-  TensorMatcher({B, Mrow})  //
-      .with_strides({-1, 1})
-      .with_dtype(dtype)
-      .with_device(device)
-      .verify(k)
-      .verify(v);
-  TensorMatcher({-1, Mrow})  //
-      .with_strides({-1, 1})
-      .with_dtype(cache_dtype)
-      .with_device(device)
-      .verify(k_cache)
-      .verify(v_cache);
-  TensorMatcher({B, Drow})  //
-      .with_strides({-1, 1})
-      .with_dtype(dtype)
-      .with_device(device)
-      .verify(idx_k)
-      .verify(idx_v);
-  TensorMatcher({-1, Drow})  //
-      .with_strides({-1, 1})
-      .with_dtype(cache_dtype)
-      .with_device(device)
-      .verify(idx_k_cache)
-      .verify(idx_v_cache);
+  // Separate matchers keep outer row strides independent across k/v and caches.
+  for (const auto& t : {k, v}) {
+    TensorMatcher({B, Mrow})  //
+        .with_strides({-1, 1})
+        .with_dtype(dtype)
+        .with_device(device)
+        .ensure_alignment(kInputAlign)
+        .verify(t);
+  }
+  for (const auto& t : {k_cache, v_cache}) {
+    TensorMatcher({MainSlots, Mrow})  //
+        .with_strides({-1, 1})
+        .with_dtype(cache_dtype)
+        .with_device(device)
+        .ensure_alignment(kCacheAlign)
+        .verify(t);
+  }
+  for (const auto& t : {idx_k, idx_v}) {
+    TensorMatcher({B, Drow})  //
+        .with_strides({-1, 1})
+        .with_dtype(dtype)
+        .with_device(device)
+        .ensure_alignment(kInputAlign)
+        .verify(t);
+  }
+  for (const auto& t : {idx_k_cache, idx_v_cache}) {
+    TensorMatcher({IdxSlots, Drow})  //
+        .with_strides({-1, 1})
+        .with_dtype(cache_dtype)
+        .with_device(device)
+        .ensure_alignment(kCacheAlign)
+        .verify(t);
+  }
   TensorMatcher({B})  //
       .with_dtype<int32_t, int64_t>(indice_dtype)
       .with_device(device)
@@ -150,13 +168,25 @@ void store_kv_index(
 
   const int64_t dsize = dtype_bytes(dtype.unwrap());
   const int64_t csize = dtype_bytes(cache_dtype.unwrap());
+  const auto drow = Drow.unwrap();
+  const auto mrow = Mrow.unwrap();
   if constexpr (kCastFp8) {
-    RuntimeCheck(dtype.is_type<bf16_t>() && cache_dtype.is_type<fp8_e4m3_t>());
+    CHECK_HOST(dtype.is_type<bf16_t>() && cache_dtype.is_type<fp8_e4m3_t>());
   } else {
-    RuntimeCheck(dtype.unwrap() == cache_dtype.unwrap());
+    CHECK_HOST(dtype.unwrap() == cache_dtype.unwrap());
   }
-  RuntimeCheck(kHeadBytes == Drow.unwrap() * csize);
-  RuntimeCheck(Mrow.unwrap() == num_kv_heads * Drow.unwrap());
+  CHECK_HOST(kHeadBytes == drow * csize) << kHeadBytes << ' ' << drow * csize;
+  CHECK_HOST(mrow == num_kv_heads * drow) << mrow << ' ' << num_kv_heads << ' ' << drow;
+
+  const auto batch_size = B.unwrap();
+  if (batch_size == 0) return;
+
+  CHECK_HOST(MainSlots.unwrap() > 0 && IdxSlots.unwrap() > 0);
+
+  constexpr uint32_t kBlockSize = 256u;
+  const auto heads_per_token = 2 * num_kv_heads + 1 + (has_index_v ? 1 : 0);
+  const auto total_jobs = batch_size * heads_per_token;
+  const auto num_blocks = div_ceil(total_jobs * Trait::kWorkerSize, kBlockSize);
 
   const auto params = StoreKVIndexParams{
       .input_ptrs = {k.data_ptr(), v.data_ptr(), idx_k.data_ptr(), idx_v.data_ptr()},
@@ -178,17 +208,13 @@ void store_kv_index(
           },
       .num_k_heads = static_cast<uint32_t>(num_kv_heads),
       .num_total_heads = static_cast<uint32_t>(heads_per_token),
-      .total_jobs = static_cast<uint32_t>(B.unwrap() * heads_per_token),
+      .total_jobs = static_cast<uint32_t>(total_jobs),
   };
-  if (params.total_jobs == 0) return;
 
-  using Trait = StoreTrait<kHeadBytes, kCastFp8, kUsePDL>;
-  constexpr uint32_t kBlockSize = 256u;
-  const uint32_t num_blocks = div_ceil(params.total_jobs * Trait::kWorkerSize, kBlockSize);
   const auto kernel = indice_dtype.is_type<int32_t>()  //
                           ? store_kv_index_kernel<Trait, int32_t>
                           : store_kv_index_kernel<Trait, int64_t>;
-  LaunchKernel(num_blocks, kBlockSize, device.unwrap())  //
+  LaunchKernel(static_cast<uint32_t>(num_blocks), kBlockSize, device.unwrap())  //
       .enable_pdl(kUsePDL)(kernel, params);
 }
 

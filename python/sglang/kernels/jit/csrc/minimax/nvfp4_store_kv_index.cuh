@@ -1,5 +1,7 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize/DType/Device
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil, pointer::offset
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil, pointer::offset
 
 #include <sgl_kernel/math.cuh>   // For fast_mod_div_u32_t, math::abs/max
 #include <sgl_kernel/type.cuh>   // For bf16x2_t, fp32x2_t, cast
@@ -303,13 +305,14 @@ void nvfp4_store_kv_index(
     tvm::ffi::TensorView idx_k_scale,
     tvm::ffi::TensorView indices,
     tvm::ffi::TensorView global_scale,
-    int64_t page_size) {
+    int32_t page_size) {
   using namespace host;
+  CHECK_HOST(page_size > 0) << page_size;
+
   auto T = SymbolicSize{"tokens"};
   auto H = SymbolicSize{"kv_heads"};
   auto P = SymbolicSize{"pages"};
   auto R = SymbolicSize{"page_size"};
-  auto in_dtype = SymbolicDType{};
   auto indice_dtype = SymbolicDType{};
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
@@ -318,53 +321,49 @@ void nvfp4_store_kv_index(
   constexpr int64_t kScaleBytes = kHeadDim / kNvfp4BlockSize;
 
   // The reference quantizer is BF16-only on this path; FP16 stays on the eager
-  // route until it has its own bit-exact acceptance.
-  TensorMatcher({T, H, kHeadDim})  //
-      .with_strides({-1, -1, 1})
-      .with_dtype<bf16_t>(in_dtype)
-      .with_device(device)
-      .verify(k)
-      .verify(v);
+  // route until it has its own bit-exact acceptance. Separate matchers keep
+  // outer strides independent across k/v and across cache buffers.
+  for (const auto& t : {k, v}) {
+    TensorMatcher({T, H, kHeadDim})  //
+        .with_strides({-1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(t);
+  }
   TensorMatcher({T, kHeadDim})  //
       .with_strides({-1, 1})
-      .with_dtype<bf16_t>(in_dtype)
+      .with_dtype<bf16_t>()
       .with_device(device)
       .verify(idx_k);
 
   // Cache views may sit inside wider per-page rows; only each token row must be packed.
-  TensorMatcher({P, H, R, kPayloadBytes})  //
-      .with_strides({-1, -1, kPayloadBytes, 1})
-      .with_dtype<uint8_t>()
-      .with_device(device)
-      .verify(k_payload)
-      .verify(v_payload);
-  TensorMatcher({P, H, R, kScaleBytes})  //
-      .with_strides({-1, -1, kScaleBytes, 1})
-      .with_dtype<uint8_t>()
-      .with_device(device)
-      .verify(k_scale)
-      .verify(v_scale);
+  // Payload blocks are written as one 64-bit store (kNvfp4BlockBytes = 8B aligned).
+  for (const auto& t : {k_payload, v_payload}) {
+    TensorMatcher({P, H, R, kPayloadBytes})  //
+        .with_strides({-1, -1, kPayloadBytes, 1})
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .ensure_alignment(kNvfp4BlockBytes)
+        .verify(t);
+  }
+  for (const auto& t : {k_scale, v_scale}) {
+    TensorMatcher({P, H, R, kScaleBytes})  //
+        .with_strides({-1, -1, kScaleBytes, 1})
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .verify(t);
+  }
   TensorMatcher({P, R, kPayloadBytes})  //
       .with_strides({-1, kPayloadBytes, 1})
       .with_dtype<uint8_t>()
       .with_device(device)
+      .ensure_alignment(kNvfp4BlockBytes)
       .verify(idx_k_payload);
   TensorMatcher({P, R, kScaleBytes})  //
       .with_strides({-1, kScaleBytes, 1})
       .with_dtype<uint8_t>()
       .with_device(device)
       .verify(idx_k_scale);
-  // Payload blocks are written as one 64-bit store.
-  for (const auto& payload : {k_payload, v_payload}) {
-    CHECK_HOST(payload.stride(0) % kNvfp4BlockBytes == 0 && payload.stride(1) % kNvfp4BlockBytes == 0)
-        << "main payload page and head strides must be multiples of " << kNvfp4BlockBytes;
-  }
-  CHECK_HOST(idx_k_payload.stride(0) % kNvfp4BlockBytes == 0)
-      << "index payload page stride must be a multiple of " << kNvfp4BlockBytes;
-  for (const auto& payload : {k_payload, v_payload, idx_k_payload}) {
-    CHECK_HOST(reinterpret_cast<uintptr_t>(payload.data_ptr()) % kNvfp4BlockBytes == 0)
-        << "payload base must be " << kNvfp4BlockBytes << "-byte aligned";
-  }
 
   TensorMatcher({T})  //
       .with_dtype<int32_t, int64_t>(indice_dtype)
@@ -375,13 +374,17 @@ void nvfp4_store_kv_index(
       .with_device(device)
       .verify(global_scale);
 
-  CHECK_HOST(R.unwrap() == page_size) << "page size " << page_size << " does not match the cache row count "
-                                      << R.unwrap();
+  CHECK_HOST(R.unwrap() == page_size) << page_size << ' ' << R.unwrap();
   CHECK_HOST(P.unwrap() * page_size < (1LL << 31)) << "total cache slots must fit in signed 32-bit range";
 
-  const int64_t num_tokens = T.unwrap();
-  const int64_t num_kv_heads = H.unwrap();
-  const int64_t num_total_heads = 2 * num_kv_heads + 1;
+  const auto num_tokens = T.unwrap();
+  const auto num_kv_heads = H.unwrap();
+  CHECK_HOST(num_kv_heads > 0) << num_kv_heads;
+  if (num_tokens == 0) return;
+
+  CHECK_HOST(P.unwrap() > 0);
+
+  const auto num_total_heads = 2 * num_kv_heads + 1;
 
   auto params = Nvfp4StoreParams{};
   params.in_ptrs[kMainK] = k.data_ptr();
@@ -425,7 +428,6 @@ void nvfp4_store_kv_index(
   params.total_heads_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(num_total_heads));
   params.page_size_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(page_size));
   params.total_jobs = static_cast<uint32_t>(num_tokens * num_total_heads);
-  if (params.total_jobs == 0) return;
 
   constexpr uintptr_t kVecAlignBytes = device::kMaxVecBytes;
   constexpr int64_t kVecAlignElems = static_cast<int64_t>(kVecAlignBytes / sizeof(bf16_t));
