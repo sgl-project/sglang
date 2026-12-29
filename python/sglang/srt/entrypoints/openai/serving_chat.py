@@ -5704,7 +5704,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 stop_token_ids=stop_token_ids,
             )
 
-        history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+        # Only Kimi-K2 numbers calls from history. Count once if this chunk
+        # opens any calls, never for text or argument deltas.
+        history_count = None if self.tool_call_parser == "kimi_k2" else 0
         for normal_text, calls in segments:
             # Yield normal text
             if normal_text:
@@ -5748,10 +5750,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 # Tool call ID should be generated only once per tool call
                 if call_item.name:
-                    # First chunk: include ID and function name
-                    tool_call_id = self._process_tool_call_id(
-                        call_item, history_tool_calls_cnt
-                    )
+                    if history_count is None:
+                        history_count = self._get_history_tool_calls_cnt(request)
+                    tool_call_id = self._process_tool_call_id(call_item, history_count)
                     function_name = call_item.name
                 else:
                     # Subsequent chunks: null ID and name for argument deltas
