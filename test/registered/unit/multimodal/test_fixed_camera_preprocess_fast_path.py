@@ -703,14 +703,22 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                         g_out = asyncio.run(
                             g_proc.process_mm_data_async([sample], one_prompt, r)
                         )
+                        grid = g_out.mm_items[0].model_specific_data["image_grid_thw"][
+                            0
+                        ]
+                        if apply_exif:
+                            self.assertGreater(int(grid[1]), int(grid[2]))
+                        else:
+                            self.assertLess(int(grid[1]), int(grid[2]))
                         self.assertTrue(
                             torch.equal(
                                 c_out.mm_items[0].model_specific_data["image_grid_thw"],
                                 g_out.mm_items[0].model_specific_data["image_grid_thw"],
                             )
                         )
-                        if input_kind == "pil" or apply_exif:
-                            # apply_exif=True falls back JPEG to PIL+exif_transpose on both
+                        if input_kind == "pil" or not apply_exif:
+                            # apply_exif=False decodes JPEG via PIL on both CPU and CUDA;
+                            # apply_exif=True uses torchcodec nvJPEG on CUDA vs PIL on CPU
                             self.assertTrue(
                                 torch.equal(
                                     c_out.mm_items[0].feature.cpu(),
