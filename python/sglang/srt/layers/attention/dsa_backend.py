@@ -9,6 +9,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Tuple,
     TypeAlias,
     Union,
@@ -527,6 +528,12 @@ class DSAMetadata:
     token_to_batch_idx: Optional[torch.Tensor] = None
     # Prefill CP (interleave): the rows are this rank's token shard.
     prefill_cp_sharded: bool = False
+    # Global fresh-KV row spans [start, end) owned by this CP rank's bs_idx
+    # when bs_idx is a proper subset of the batch; None when full-batch or non-CP.
+    cp_local_kv_spans: Optional[Tuple[Tuple[int, int], ...]] = None
+    # Prebuilt 1D row-index map for gapped multi-span cold CP batches so each
+    # layer compacts fresh KV in O(1) device launches instead of O(spans).
+    cp_local_kv_indices: Optional[torch.Tensor] = None
 
     pooled_index_kpool: int = 1
     pooled_cache_seqlens_int32: Optional[torch.Tensor] = None
@@ -535,6 +542,77 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+
+
+def _build_cp_local_kv_spans(
+    global_extend_lens: Sequence[int],
+    bs_idx_cpu: Sequence[int],
+) -> Optional[Tuple[Tuple[int, int], ...]]:
+    """Merged global fresh-KV row spans matching a CP rank's ``bs_idx`` subset.
+
+    Returns ``None`` when the rank owns every request in the batch so cold-cache
+    RAGGED attention can consume the global fresh KV buffer without slicing.
+    """
+    if len(bs_idx_cpu) == len(global_extend_lens):
+        return None
+    starts: list[int] = []
+    cur = 0
+    for length in global_extend_lens:
+        starts.append(cur)
+        cur += int(length)
+    spans: list[tuple[int, int]] = []
+    for req_idx in bs_idx_cpu:
+        s = starts[req_idx]
+        e = s + int(global_extend_lens[req_idx])
+        if e == s:
+            continue
+        if spans and spans[-1][1] == s:
+            spans[-1] = (spans[-1][0], e)
+        else:
+            spans.append((s, e))
+    return tuple(spans)
+
+
+def _build_cp_local_kv_indices(
+    spans: Tuple[Tuple[int, int], ...],
+    device: torch.device,
+) -> torch.Tensor:
+    """Build a 1D row index tensor once per batch for O(1)-launch per-layer gather."""
+    if len(spans) == 0:
+        return torch.empty(0, dtype=torch.long, device=device)
+    cpu_idx = torch.cat([torch.arange(s, e, dtype=torch.long) for s, e in spans])
+    return cpu_idx.to(device, non_blocking=True)
+
+
+def _prepare_cp_cold_ragged_kv_bf16(
+    k: torch.Tensor,
+    k_rope: torch.Tensor,
+    spans: Optional[Tuple[Tuple[int, int], ...]],
+    indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Pack fresh BF16 KV into one contiguous ``[rows, 1, nope + rope]`` tensor.
+
+    Single-span subsets slice ``k``/``k_rope`` with zero copy before ``_cat``.
+    Gapped multi-span subsets gather in O(1) kernel launches into one output
+    buffer using prebuilt ``indices`` (avoiding both 2x temp allocation and
+    O(spans) per-layer copies).
+    """
+    if spans is None:
+        return _cat([k, k_rope], dim=-1)
+    if len(spans) == 1:
+        s, e = spans[0]
+        return _cat([k[s:e], k_rope[s:e]], dim=-1)
+    nope = k.shape[-1]
+    rope = k_rope.shape[-1]
+    if len(spans) == 0:
+        return k.new_empty((0, k.shape[1], nope + rope))
+    if indices is None:
+        indices = _build_cp_local_kv_indices(spans, k.device)
+    out = k.new_empty((indices.numel(), k.shape[1], nope + rope))
+    torch.index_select(k, 0, indices, out=out[:, :, :nope])
+    if rope > 0:
+        torch.index_select(k_rope, 0, indices, out=out[:, :, nope:])
+    return out
 
 
 @torch.compile
@@ -1831,6 +1909,9 @@ class DeepseekSparseAttnBackend(
         )
         indexer_logical_page_table = None
 
+        # Initialize cp_local_kv_spans / indices for non-extend modes as well.
+        cp_local_kv_spans = None
+        cp_local_kv_indices = None
         page_table_1_flattened = None
         topk_indices_offset = None
 
@@ -1997,15 +2078,42 @@ class DeepseekSparseAttnBackend(
             )
             forward_batch.using_mha_one_shot_fp8_dequant = mha_dequantize_needed
 
-            # page_table_1_flattened is only used when prefix sharing is enabled:
+            # page_table_1_flattened is needed when prefix sharing is enabled, or
+            # when a CP rank holds a gapped request subset in cold Q8 RAGGED mode
+            # over an unpacked KV pool (bit-identical BF16->FP8 gather into the
+            # persistent FP8 buffer with zero extra BF16 copy).
+            cp_local_kv_spans = (
+                _build_cp_local_kv_spans(forward_batch.extend_seq_lens_cpu, bs_idx_cpu)
+                if bs_idx_cpu is not None
+                else None
+            )
             has_prefix_sharing = any(forward_batch.extend_prefix_lens_cpu)
-            if (
-                has_prefix_sharing
-                and (
-                    topk_transform_method == TopkTransformMethod.RAGGED
-                    or mha_dequantize_needed
+            is_cp_gapped_cold_ragged = (
+                not has_prefix_sharing
+                and topk_transform_method == TopkTransformMethod.RAGGED
+                and cp_local_kv_spans is not None
+                and len(cp_local_kv_spans) > 1
+            )
+            need_cp_gapped_flat = (
+                is_cp_gapped_cold_ragged
+                and self.dsa_prefill_impl == "flashmla_sparse_q8"
+                and not self.dsa_kv_cache_store_fp8
+            )
+            if is_cp_gapped_cold_ragged and not need_cp_gapped_flat:
+                cp_local_kv_indices = _build_cp_local_kv_indices(
+                    cp_local_kv_spans, device
                 )
-            ) or self.dsa_shards_index_k:
+            if (
+                (
+                    has_prefix_sharing
+                    and (
+                        topk_transform_method == TopkTransformMethod.RAGGED
+                        or mha_dequantize_needed
+                    )
+                )
+                or need_cp_gapped_flat
+                or self.dsa_shards_index_k
+            ):
                 page_table_1_flattened = torch.cat(
                     [
                         page_table[i, :kv_len]
@@ -2167,6 +2275,8 @@ class DeepseekSparseAttnBackend(
             indexer_seq_lens=indexer_seq_lens,
             token_to_batch_idx=token_to_batch_idx,
             prefill_cp_sharded=bs_idx_cpu is not None,
+            cp_local_kv_spans=cp_local_kv_spans,
+            cp_local_kv_indices=cp_local_kv_indices,
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_batch.forward_mode, seqlens_expanded
@@ -3296,6 +3406,8 @@ class DeepseekSparseAttnBackend(
                 _has_prefix = any(forward_batch.extend_prefix_lens_cpu) or (
                     not save_kv_cache and self.has_shared_kv_consumers
                 )
+                cp_spans = self.forward_metadata.cp_local_kv_spans
+                cp_indices = self.forward_metadata.cp_local_kv_indices
                 page_table_1 = topk_indices
                 page_table_1_flattened = self.forward_metadata.page_table_1_flattened
                 if (
@@ -3315,9 +3427,19 @@ class DeepseekSparseAttnBackend(
 
                 # flashmla_sparse_q8: FP8 compute on SM90 over a bf16 or fp8_e4m3 KV
                 # cache. The helper fuses the q concat with the bf16->fp8 cast; prefix
-                # batches hand over the paged cache as-is, others pass fresh bf16 KV.
+                # batches (and gapped cold CP subsets on unpacked pools whose KV was
+                # just stored) read directly from the paged cache into the FP8 buffer
+                # with zero extra BF16 copies. Packed FP8 pools stay on fresh BF16 to
+                # avoid a lossy group-128 quant/dequant round-trip.
                 if dsa_impl == "flashmla_sparse_q8":
-                    if _has_prefix:
+                    _use_paged_q8 = _has_prefix or (
+                        save_kv_cache
+                        and not self.dsa_kv_cache_store_fp8
+                        and cp_spans is not None
+                        and len(cp_spans) > 1
+                        and page_table_1_flattened is not None
+                    )
+                    if _use_paged_q8:
                         assert page_table_1_flattened is not None
                         return self._forward_flashmla_sparse_q8kv8(
                             q_nope=q_nope,
@@ -3330,16 +3452,22 @@ class DeepseekSparseAttnBackend(
                             v_head_dim=layer.v_head_dim,
                             layer_id=layer.layer_id,
                         )
-                    if self._q8kv8_kv_cat_fusion:
+                    if self._q8kv8_kv_cat_fusion and (
+                        cp_spans is None or len(cp_spans) == 1
+                    ):
                         # Fused path: no bf16 concat materialization — k and
                         # k_rope are cast-concatenated straight into the fp8
                         # buffer inside the helper.
+                        kv_k, kv_kr = k, k_rope
+                        if cp_spans is not None:
+                            s, e = cp_spans[0]
+                            kv_k, kv_kr = k[s:e], k_rope[s:e]
                         return self._forward_flashmla_sparse_q8kv8(
                             q_nope=q_nope,
                             q_rope=q_rope,
                             kv_bf16=None,
-                            kv_k=k,
-                            kv_k_rope=k_rope,
+                            kv_k=kv_k,
+                            kv_k_rope=kv_kr,
                             paged_kv_cache=None,
                             page_table_1_flattened=None,
                             page_table_1=page_table_1,
@@ -3347,7 +3475,9 @@ class DeepseekSparseAttnBackend(
                             v_head_dim=layer.v_head_dim,
                             layer_id=layer.layer_id,
                         )
-                    kv_cache = _cat([k, k_rope], dim=-1)
+                    kv_cache = _prepare_cp_cold_ragged_kv_bf16(
+                        k, k_rope, cp_spans, cp_indices
+                    )
                     return self._forward_flashmla_sparse_q8kv8(
                         q_nope=q_nope,
                         q_rope=q_rope,
@@ -3369,7 +3499,9 @@ class DeepseekSparseAttnBackend(
                         kv_cache, page_table_1_flattened
                     )
                 else:
-                    kv_cache = _cat([k, k_rope], dim=-1)
+                    kv_cache = _prepare_cp_cold_ragged_kv_bf16(
+                        k, k_rope, cp_spans, cp_indices
+                    )
 
             if dsa_impl == "triton_sparse_mla":
                 if q_rope is not None:
