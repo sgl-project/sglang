@@ -1246,22 +1246,23 @@ class TestVideoPreprocessCache(CustomTestCase):
             await video_started.wait()
             raise ValueError("image fetch failed")
 
-        with (
-            patch.object(proc, "prepare_media_artifacts", side_effect=fake_prepare),
-            self.assertRaisesRegex(ValueError, "image fetch failed"),
-        ):
-            asyncio.run(
-                proc.process_mm_data_async(
+        async def run_and_verify_before_loop_shutdown():
+            with self.assertRaisesRegex(ValueError, "image fetch failed"):
+                await proc.process_mm_data_async(
                     [self.jpeg_a],
                     prompt,
                     GenerateReqInput(
                         text=prompt, image_data=[self.jpeg_a], video_data=[self.mp4_a]
                     ),
                 )
-            )
-        self.assertTrue(video_cancelled)
-        self.assertTrue(video_drained)
-        self.assertFalse(video_preprocessed)
+            # Assert inside the running loop so asyncio.run() teardown cannot
+            # mask an uncancelled or undrained sibling video task.
+            self.assertTrue(video_cancelled)
+            self.assertTrue(video_drained)
+            self.assertFalse(video_preprocessed)
+
+        with patch.object(proc, "prepare_media_artifacts", side_effect=fake_prepare):
+            asyncio.run(run_and_verify_before_loop_shutdown())
 
 
 if __name__ == "__main__":
