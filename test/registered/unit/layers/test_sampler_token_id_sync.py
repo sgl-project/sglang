@@ -2,6 +2,7 @@
 
 import socket
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import torch
@@ -12,14 +13,15 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     CustomTestCase,
     maybe_stub_sgl_kernel,
+    published_topology,
     run_in_child,
 )
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
 from sglang.srt.layers.sampler import Sampler
+from sglang.srt.runtime_context import get_parallel
 
 register_cpu_ci(est_time=32, suite="base-a-test-cpu")
 
@@ -32,32 +34,31 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _sampler(group) -> Sampler:
-    # Only the attribute _sync_token_ids_across_tp reads; the constructor needs a model.
-    s = Sampler.__new__(Sampler)
-    s.tp_sync_group = group
-    return s
-
-
-def _two_rank_worker(rank: int, port: int, results) -> None:
+@contextmanager
+def _two_rank_sampler(rank: int, port: int):
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
     )
+    group = SimpleNamespace(device_group=dist.group.WORLD)
     try:
-        ids = torch.tensor([5, 1, 7]) if rank == 0 else torch.tensor([3, 4, 7])
-        _sampler(dist.group.WORLD)._sync_token_ids_across_tp(ids, _GRAMMAR_BATCH)
-        results[rank] = ids.tolist()
+        with (
+            published_topology(tp_size=2, ranks={"world_rank": rank}),
+            get_parallel().override(tp_group=group),
+        ):
+            yield Sampler()
     finally:
         dist.destroy_process_group()
 
 
+def _two_rank_worker(rank: int, port: int, results) -> None:
+    with _two_rank_sampler(rank, port) as sampler:
+        ids = torch.tensor([5, 1, 7]) if rank == 0 else torch.tensor([3, 4, 7])
+        sampler._sync_token_ids_across_tp(ids, _GRAMMAR_BATCH)
+        results[rank] = ids.tolist()
+
+
 def _diverging_draw_worker(rank: int, port: int, results) -> None:
-    dist.init_process_group(
-        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
-    )
-    try:
-        sampler = _sampler(dist.group.WORLD)
-        sampler.output_logprob_processor = OutputLogprobProcessor()
+    with _two_rank_sampler(rank, port) as sampler:
         logits = torch.tensor([[0.0, 1.0, 2.0] if rank == 0 else [0.0, 2.0, 1.0]])
         output = LogitsProcessorOutput(next_token_logits=logits)
         sampling_info = SimpleNamespace(
@@ -66,13 +67,11 @@ def _diverging_draw_worker(rank: int, port: int, results) -> None:
             sampling_support_logprobs_capture_indices=None,
             grammars=[object()],
         )
-        (token,) = sampler.forward(
+        (token,) = sampler(
             output, sampling_info, True, [0], [None], positions=None
         ).tolist()
         expected = torch.log_softmax(logits, dim=-1)[0, 1].item()
         results[rank] = (token, output.next_token_logprobs.item() == expected)
-    finally:
-        dist.destroy_process_group()
 
 
 class TestSamplerTokenIdSync(CustomTestCase):

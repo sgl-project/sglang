@@ -18,6 +18,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, prepare_abort
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.internal_state import (
@@ -25,6 +26,7 @@ from sglang.srt.managers.scheduler_components.internal_state import (
     UpdateRejected,
 )
 from sglang.srt.runtime_context import get_disagg
+from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
@@ -69,8 +71,11 @@ def _make_scheduler(
     return scheduler
 
 
-def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
+def _handle_request(
+    mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE, **scheduler_fields
+):
     scheduler = _make_scheduler(spec_algorithm=spec_algorithm)
+    vars(scheduler).update(scheduler_fields)
     scheduler._add_request_to_queue = MagicMock()
     scheduler._bind_pp_arrival_prefetch = MagicMock()
     scheduler._finish_generate_request = scheduler._add_request_to_queue
@@ -245,6 +250,38 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         _, add_to_queue, _ = _handle_request(DisaggregationMode.PREFILL, req)
         add_to_queue.assert_called_once()
         self.assertEqual(req.sampling_params.max_new_tokens, 1)
+        self.assertFalse(req.captures_sampling)
+
+    def test_decode_clamped_to_no_output_drops_its_capture(self):
+        """Prefill captured a row for the budget the client asked for; decode's own
+        context limit can leave none."""
+        enter_scope(self, published_topology())
+        req = _sampling_req(
+            {"max_new_tokens": 8, "top_k": 64},
+            logprobs=True,
+            mask=True,
+            bootstrap_host="127.0.0.1",
+        )
+        self.assertTrue(req.captures_sampling)
+        with envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True):
+            _, add_to_queue, _ = _handle_request(
+                DisaggregationMode.DECODE,
+                req,
+                max_new_tokens_limit=None,
+                max_req_len=len(req.origin_input_ids),
+                max_total_num_tokens=128,
+                kv_shard_widening=1,
+                page_size=1,
+                sliding_window_size=None,
+                chunked_prefill_size=None,
+                truncation_align_size=None,
+                token_to_kv_pool_allocator=SimpleNamespace(
+                    max_new_tokens_for_memory=lambda max_new_tokens, **_: max_new_tokens
+                ),
+            )
+        add_to_queue.assert_called_once()
+        self.assertEqual(req.sampling_params.max_new_tokens, 0)
+        self.assertFalse(returns_sampling_output(req))
         self.assertFalse(req.captures_sampling)
 
     def test_aborted_append_needs_no_free_row(self):

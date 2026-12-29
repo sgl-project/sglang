@@ -101,6 +101,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import should_use_dsa_fused_topk
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -5388,15 +5389,17 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             require_reasoning=False,
             _is_reasoning_over=True,
             return_logprob=False,
-            # The scheduler clears the flags of a request with no output budget.
-            return_sampling_logprobs=max_new_tokens > 0,
-            return_sampling_mask=max_new_tokens > 0,
+            return_sampling_logprobs=True,
+            return_sampling_mask=True,
             captures_sampling=captures_sampling,
             sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
             sampling_mask_rows=SamplingMaskRows(),
             time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
             finish_outside_step=aborted.append,
         )
+        if max_new_tokens == 0:
+            # What the scheduler does for a request with no output budget.
+            Req.disable_sampling_capture(req)
 
         queue._commit_transfer_to_req(
             DecodeRequest(
@@ -5520,7 +5523,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 )
             )
             req, aborted = self._commit_sampling_handoff(
-                buffers, captures_sampling=False, max_new_tokens=0
+                buffers, captures_sampling=True, max_new_tokens=0
             )
         self.assertEqual(aborted, [])
         self.assertEqual(req.sampling_mask_rows.take().lengths.tolist(), [])
