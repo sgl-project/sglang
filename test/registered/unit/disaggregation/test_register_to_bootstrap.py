@@ -1,13 +1,18 @@
-"""Unit tests for srt/disaggregation/common/conn — register_to_bootstrap retry logic."""
+"""What a prefill rank registers on its bootstrap server: its topology row, and the DP rank of each room."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+import threading
 import unittest
+from types import MethodType
 from unittest.mock import MagicMock, patch
 
+import requests
+
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import CustomTestCase
@@ -193,6 +198,84 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.kv_cache_dtype_str = "auto"
 
         return mgr
+
+
+class StalledBootstrapServer:
+    """`Session.post` against a server that withholds its replies until released."""
+
+    def __init__(self):
+        self.answer, self.ranks, self.order = threading.Event(), {}, []
+        self.drop_next_connection = False
+
+    def post(self, url, json, timeout):
+        self.answer.wait()
+        if self.drop_next_connection:
+            self.drop_next_connection = False
+            raise requests.ConnectionError("closed while idle")
+        self.order.append(json["bootstrap_room"])
+        if json["bootstrap_room"] == BAD_ROOM:
+            raise requests.ReadTimeout("no reply")
+        self.ranks[json["bootstrap_room"]] = json["dp_rank"]
+        return MagicMock(status_code=200)
+
+
+BAD_ROOM = 13
+
+
+class TestRegisterPrefillDpRank(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(
+            dp_size=2, load_balance_method="total_tokens"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.server = StalledBootstrapServer()
+        patcher = patch("requests.Session.post", self.server.post)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _manager(self, dp_rank):
+        mgr = MagicMock(
+            prefill_dp_rank=dp_rank,
+            sender_trace_module=None,
+            deferred_bootstrap=None,
+            is_dummy_cp_rank=False,
+            _dp_rank_publisher=None,
+            _registered_generation=None,
+            _staging_ctx=None,
+        )
+        for name in ("publish_prefill_dp_rank", "deregister_from_bootstrap"):
+            setattr(mgr, name, MethodType(getattr(CommonKVManager, name), mgr))
+        self.addCleanup(mgr.deregister_from_bootstrap)
+        self.addCleanup(self.server.answer.set)
+        return mgr
+
+    def test_a_stalled_bootstrap_server_does_not_hold_the_scheduler(self):
+        """The scheduler builds senders while the server withholds its replies; every
+        room is registered once it answers, in order, and a failed one stops no other."""
+        mgr = self._manager(dp_rank=1)
+        rooms = [10, BAD_ROOM, 12]
+        senders = [CommonKVSender(mgr, "127.0.0.1:8998", room) for room in rooms]
+        self.assertEqual(self.server.order, [])
+        self.server.answer.set()
+        for sender in senders:
+            sender.clear()
+        self.assertEqual(self.server.order, rooms)
+        self.assertEqual(self.server.ranks, {10: 1, 12: 1})
+
+    def test_a_released_room_is_not_registered_late(self):
+        """A client may cancel and reuse the room; the retry can land on another DP
+        rank, whose registration the first rank must not overwrite."""
+        sender = CommonKVSender(self._manager(dp_rank=0), "127.0.0.1:8998", 10)
+        threading.Timer(0.1, self.server.answer.set).start()
+        sender.clear()
+        self.assertEqual(self.server.ranks, {10: 0})
+
+    def test_a_connection_the_server_closed_while_idle_loses_no_registration(self):
+        self.server.drop_next_connection = True
+        self.server.answer.set()
+        CommonKVSender(self._manager(dp_rank=1), "127.0.0.1:8998", 10).clear()
+        self.assertEqual(self.server.ranks, {10: 1})
 
 
 if __name__ == "__main__":
