@@ -79,7 +79,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import is_non_idle_and_non_empty
+from sglang.srt.models.utils import configure_eagle3_capture, is_non_idle_and_non_empty
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import is_cuda
 
@@ -860,8 +861,8 @@ class BailingMoEForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.word_embeddings.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @torch.no_grad()
     def forward(
@@ -1046,14 +1047,7 @@ class BailingMoEForCausalLM(nn.Module):
         if not self.pp_group.is_last_rank:
             return
 
-        self.capture_aux_hidden_states = True
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
-        else:
-            # Add +1 because in SGLang, for the i-th layer, the auxiliary hidden state
-            # corresponds to the output of layer (i - 1).
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_eagle3_capture(self, layer_ids)
 
 
 class BailingMoeForCausalLM(BailingMoEForCausalLM):

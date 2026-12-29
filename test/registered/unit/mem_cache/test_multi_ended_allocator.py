@@ -1413,22 +1413,8 @@ class TestPagedBand(unittest.TestCase):
     def test_paged_swa_joint_byte_budget(self):
         from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 
-        full_spec = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="up",
-        )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
-            layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="down",
-        )
+        full_spec = _make_mha_spec("full", "up", layer_num=2)
+        swa_spec = _make_mha_spec("swa", "down", layer_num=2)
         n_full_pages, n_swa_pages = 8, 8
         total = (
             n_full_pages * self.PAGE_SIZE * full_spec.entry_bytes()
@@ -1627,22 +1613,8 @@ class TestPagedBand(unittest.TestCase):
     def test_paged_pool_translate_helper_returns_physical_tokens(self):
         from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 
-        full_spec = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="up",
-        )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
-            layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="down",
-        )
+        full_spec = _make_mha_spec("full", "up", layer_num=2)
+        swa_spec = _make_mha_spec("swa", "down", layer_num=2)
         PS = self.PAGE_SIZE
         n_pages = 8
         total = (
@@ -1964,22 +1936,8 @@ class TestWindowChainKernelIdSurface(unittest.TestCase):
     SWA_L = 2
 
     def _build(self):
-        full_spec = MHASubPoolSpec(
-            name="full",
-            layer_num=self.FULL_L,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="up",
-        )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
-            layer_num=self.SWA_L,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="down",
-        )
+        full_spec = _make_mha_spec("full", "up", layer_num=self.FULL_L)
+        swa_spec = _make_mha_spec("swa", "down", layer_num=self.SWA_L)
         n_full, n_swa = 64, 32  # tokens = 16 / 8 pages at PS=4
         total = n_full * full_spec.entry_bytes() + n_swa * swa_spec.entry_bytes()
         pool = arena_of(

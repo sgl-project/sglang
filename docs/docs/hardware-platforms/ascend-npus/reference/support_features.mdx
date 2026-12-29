@@ -13,11 +13,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -131,11 +130,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -213,11 +211,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -271,12 +268,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -360,11 +355,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -562,11 +556,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -604,7 +597,7 @@ click [Server Arguments](../../../advanced_features/server_arguments).
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--attention-context-parallel-size`<br/>`--attn-cp-size`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`1`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Type: int; must be equal to --tp-size</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Type: int; must be equal to <code>{"--tp-size"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
@@ -746,12 +739,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -902,7 +893,7 @@ click [Server Arguments](../../../advanced_features/server_arguments).
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--forward-pass-metrics-worker-id`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>``</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"\"\""}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Type: str</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
@@ -949,11 +940,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -983,11 +973,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1119,11 +1108,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1159,11 +1147,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1205,11 +1192,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1239,12 +1225,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1340,12 +1324,10 @@ click [Server Arguments](../../../advanced_features/server_arguments).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1443,12 +1425,10 @@ replay the active ranks' verify graph instead of forcing an eager fallback.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1556,12 +1536,10 @@ replay the active ranks' verify graph instead of forcing an eager fallback.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1639,12 +1617,10 @@ replay the active ranks' verify graph instead of forcing an eager fallback.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1790,11 +1766,10 @@ The experimental `ascend_ops` backend is available only on Ascend NPUs. `--moe-a
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1848,12 +1823,10 @@ The experimental `ascend_ops` backend is available only on Ascend NPUs. `--moe-a
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1942,12 +1915,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -1977,11 +1948,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2017,11 +1987,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2069,13 +2038,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "14.3%"}} />
-    <col style={{width: "14.3%"}} />
-    <col style={{width: "14.3%"}} />
-    <col style={{width: "14.3%"}} />
-    <col style={{width: "14.3%"}} />
-    <col style={{width: "14.3%"}} />
-    <col style={{width: "14.3%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2429,11 +2395,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2469,11 +2434,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2509,12 +2473,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2586,11 +2548,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2644,12 +2605,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2727,11 +2686,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2809,11 +2767,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2849,12 +2806,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
-    <col style={{width: "16.7%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2874,7 +2829,7 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-quant-communications`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`False`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>bool flag (set to enable)<br/>(When using DeepEP with a quantized model, you must set --deepep-dispatcher-output-dtype)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>bool flag (set to enable)<br/>(When using DeepEP with a quantized model, you must set <code>{"--deepep-dispatcher-output-dtype"}</code>)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
   </tbody>
@@ -2884,11 +2839,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
@@ -2912,11 +2866,10 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
-    <col style={{width: "20.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "16.0%"}} />
+    <col style={{width: "30.0%"}} />
+    <col style={{width: "24.0%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>

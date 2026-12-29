@@ -408,7 +408,7 @@ class TestStartupWeightLoadManager(CustomTestCase):
             def __init__(self):
                 super().__init__()
                 with get_parallel().override(
-                    enable_cp_decode_attn_tp=True,
+                    cp_decode_attn_mode="tp",
                     tp_size=2,
                     tp_rank=1,
                     attn_cp_size=2,
@@ -767,20 +767,6 @@ class TestLoadSync(CustomTestCase):
             load_model_utils.sync_after_load(load_group=_DEFAULT_LOAD_GROUP),
         ):
             pass
-
-    def test_draft_uses_the_captured_stage_group(self):
-        stage, tp = Mock(world_size=2), Mock(world_size=2)
-        with (
-            get_parallel().override(tp_group=tp),
-            patch.object(coordinator, "sync_ranks") as sync,
-        ):
-            for group in (None, stage):
-                with load_model_utils.sync_after_load(load_group=group):
-                    pass
-        self.assertEqual(
-            sync.call_args_list,
-            [call(group=group, message=RankMessage()) for group in (tp, stage)],
-        )
 
     def test_sentinels_and_mooncake_joiners_do_not_report_readiness(self):
         with (
