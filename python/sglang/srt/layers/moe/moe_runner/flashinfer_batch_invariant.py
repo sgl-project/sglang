@@ -674,7 +674,8 @@ class FlashInferBiLayerState:
     ) -> None:
         gated = runner_config.is_gated
         with self._lock:
-            self._pending_post_load = True
+            if gated or self.mode != "bf16":
+                self._pending_post_load = True
             if not self._interleaved:
                 return
             if gated:
@@ -702,8 +703,10 @@ class FlashInferBiLayerState:
             self.restore_before_loading(
                 layer, runner_config, gate_up_interleaved=gate_up_interleaved
             )
-        elif "_parameters" in layer.__dict__ and any(
-            param is p for p in layer._parameters.values()
+        elif (
+            self.mode != "bf16"
+            and "_parameters" in layer.__dict__
+            and any(param is p for p in layer._parameters.values())
         ):
             with self._lock:
                 self._pending_post_load = True
