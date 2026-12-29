@@ -199,8 +199,17 @@ def _scheme(num_experts, hidden, inter, top_k):
     return scheme, layer
 
 
-@pytest.mark.parametrize("rows", [1, 32, 33])
-def test_scheme_serves_up_to_32_rows_of_qwen38_tp4_here(rows):
+@pytest.mark.parametrize(
+    "hidden,inter,routed,max_rows",
+    [
+        (2560, 160, 11, 32),  # Qwen3.8-Flash-Next at TP4, with its shared expert
+        (2048, 128, 8, 32),  # Qwen4-35B-A3B and Qwen3.5-35B-A3B at TP4
+        (2048, 256, 8, 32),  # at TP2
+        (2048, 512, 8, 16),  # at TP1
+    ],
+)
+@pytest.mark.parametrize("rows_of", ["one", "max", "past max"])
+def test_scheme_serves_small_batches_here(hidden, inter, routed, max_rows, rows_of):
     pytest.importorskip("triton_kernels")
     from sglang.kernels.arch import current_arch
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
@@ -209,11 +218,12 @@ def test_scheme_serves_up_to_32_rows_of_qwen38_tp4_here(rows):
     hip = current_arch().hip
     if hip is None or hip.gcn_arch != "gfx942":
         pytest.skip("the scheme takes this path on gfx942 only")
-    num_experts, top_k = 16, 11
-    scheme, layer = _scheme(num_experts, 2560, 160, top_k)
-    assert scheme._w4a16_small_batch
+    num_experts, top_k = 16, routed
+    rows = {"one": 1, "max": max_rows, "past max": max_rows + 1}[rows_of]
+    scheme, layer = _scheme(num_experts, hidden, inter, top_k)
+    assert scheme._w4a16_small_batch_rows == max_rows
     ids, weights = _route(rows, num_experts, top_k, seed=rows)
-    x = (torch.randn(rows, 2560, device="cuda") * 0.5).to(torch.bfloat16)
+    x = (torch.randn(rows, hidden, device="cuda") * 0.5).to(torch.bfloat16)
     dispatch = StandardDispatchOutput(
         hidden_states=x,
         hidden_states_scale=None,
@@ -222,9 +232,9 @@ def test_scheme_serves_up_to_32_rows_of_qwen38_tp4_here(rows):
         ),
     )
     got = scheme.apply_weights(layer, dispatch).hidden_states
-    scheme._w4a16_small_batch = False
+    scheme._w4a16_small_batch_rows = 0
     ref = scheme.apply_weights(layer, dispatch).hidden_states
-    if rows <= 32:
+    if rows <= max_rows:
         err = (got.float() - ref.float()).abs().max() / ref.float().abs().max()
         assert 0 < err < 2e-2, float(err)
     else:

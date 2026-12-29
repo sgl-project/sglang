@@ -155,13 +155,17 @@ _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
 # it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
-# The most rows gfx942 runs in moe.w4a16_small_batch. On MI325X it beat
-# triton_kernels at 1 to 32 rows for Qwen3.8-Flash-Next's experts at TP2 and TP4;
-# at TP2 it is slower from 48 rows.
-_W4A16_SMALL_BATCH_GFX942_MAX_ROWS = 32
-# (hidden, intermediate a rank) of the layers it was measured on: Qwen3.8-Flash-Next
-# at TP4 and TP2.
-_W4A16_SMALL_BATCH_GFX942_SHAPES = ((2560, 160), (2560, 320))
+# (hidden, intermediate a rank) -> the most rows gfx942 runs in moe.w4a16_small_batch,
+# which measured faster than triton_kernels at every batch up to them.
+_W4A16_SMALL_BATCH_GFX942_MAX_ROWS = {
+    # Qwen3.8-Flash-Next at TP4 and TP2, on MI325X
+    (2560, 160): 32,
+    (2560, 320): 32,
+    # Qwen4-35B-A3B and Qwen3.5-35B-A3B at TP4, TP2 and TP1, on MI300X
+    (2048, 128): 32,
+    (2048, 256): 32,
+    (2048, 512): 16,
+}
 # An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
 # its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
 _W4A16_W13_ROWS = "gate rows first"
@@ -350,7 +354,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self.with_bias = False
         # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
         self._w4a16_experts = None
-        self._w4a16_small_batch = False
+        # The most rows moe.w4a16_small_batch takes of this layer; 0 when it is not used.
+        self._w4a16_small_batch_rows = 0
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1533,7 +1538,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows
         )
-        self._w4a16_small_batch = self._use_w4a16_small_batch_gfx942(
+        self._w4a16_small_batch_rows = self._small_batch_rows_gfx942(
             layer, w13_rows=w13_rows
         )
         # The swizzled copies above own the data now; drop the loaded tensors.
@@ -1577,41 +1582,40 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             )
         return experts
 
-    def _use_w4a16_small_batch_gfx942(
-        self, layer: torch.nn.Module, *, w13_rows: str
-    ) -> bool:
+    def _small_batch_rows_gfx942(self, layer: torch.nn.Module, *, w13_rows: str) -> int:
         # The kernels apply unclamped SiLU and read an expert's gate rows before its
         # up rows. Which kernel serves a row depends on the batch size, so
         # deterministic inference keeps triton_kernels.
         hidden_size = 2 * layer.w13_weight.shape[2]  # fp4x2: two K a byte
+        max_rows = _W4A16_SMALL_BATCH_GFX942_MAX_ROWS.get(
+            (hidden_size, self.intermediate_size), 0
+        )
         if (
             _arch != "gfx942"
-            or (hidden_size, self.intermediate_size)
-            not in _W4A16_SMALL_BATCH_GFX942_SHAPES
+            or not max_rows
             or self._w4a16_clamp_limit
             or w13_rows != _W4A16_W13_ROWS
             or batch_invariant_or_deterministic()
         ):
-            return False
+            return 0
         from sglang.kernels.ops.moe.w4a16_small_batch import (
             can_use_w4a16_small_batch,
         )
 
-        use = can_use_w4a16_small_batch(
+        if not can_use_w4a16_small_batch(
             w13=self.w13_triton_weight.storage.data,
             s13=self.w13_precision_config.b_mx_scale.storage.data,
             w2=self.w2_triton_weight.storage.data,
             s2=self.w2_precision_config.b_mx_scale.storage.data,
             hidden_size=hidden_size,
             intermediate_size=self.intermediate_size,
+        ):
+            return 0
+        logger.info_once(
+            f"Quark MXFP4 W4A16 on gfx942: batches of up to {max_rows} rows run in "
+            "moe.w4a16_small_batch."
         )
-        if use:
-            logger.info_once(
-                "Quark MXFP4 W4A16 on gfx942: batches of up to "
-                f"{_W4A16_SMALL_BATCH_GFX942_MAX_ROWS} rows run in "
-                "moe.w4a16_small_batch."
-            )
-        return use
+        return max_rows
 
     def _apply_triton_w4a16(
         self, dispatch_output: StandardDispatchOutput
@@ -1653,11 +1657,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             )
             return StandardCombineInput(hidden_states=out)
 
-        if (
-            self._w4a16_small_batch
-            and num_tokens <= _W4A16_SMALL_BATCH_GFX942_MAX_ROWS
-            and x.dtype == torch.bfloat16
-        ):
+        if num_tokens <= self._w4a16_small_batch_rows and x.dtype == torch.bfloat16:
             from sglang.kernels.ops.moe.w4a16_small_batch import w4a16_small_batch
 
             out = w4a16_small_batch(

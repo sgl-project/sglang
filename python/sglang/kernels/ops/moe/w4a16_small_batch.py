@@ -245,7 +245,7 @@ def w4a16_small_batch(
     out = x.new_empty((num_tokens, hidden))
     if num_tokens == 0:
         return out
-    cfg = _launch_config(num_tokens)
+    cfg = _launch_config(num_tokens, hidden, intermediate_size)
     block_n = cfg["block_n"]
     _gate_up_kernel[(num_tokens * top_k, triton.cdiv(intermediate_size, block_n))](
         x.contiguous(),
@@ -278,9 +278,23 @@ def w4a16_small_batch(
     return out
 
 
-def _launch_config(rows: int) -> dict:
+def _launch_config(rows: int, hidden: int, inter: int) -> dict:
+    # More programs for fewer rows, larger blocks for wider experts.
+    if hidden == 2048:
+        # Fastest on MI300X for Qwen4-35B-A3B's and Qwen3.5-35B-A3B's experts, with
+        # 128, 256 or 512 intermediate columns a rank.
+        if inter > 256:
+            block_h = 4 if rows == 1 else 8 if rows == 2 else 16
+            return dict(block_n=16, warps_a=4, block_h=block_h, warps_b=4)
+        if rows == 1:
+            return dict(block_n=2, warps_a=1, block_h=4, warps_b=1)
+        if rows <= 4:
+            return dict(block_n=8, warps_a=4, block_h=4, warps_b=1)
+        if inter > 128:
+            return dict(block_n=16, warps_a=4, block_h=16, warps_b=2)
+        return dict(block_n=16, warps_a=4, block_h=4, warps_b=1)
     # Fastest on MI325X for Qwen3.8-Flash-Next's experts (hidden 2560, 160 and
-    # 320 intermediate columns a rank): more programs for fewer rows.
+    # 320 intermediate columns a rank).
     if rows == 1:
         return dict(block_n=2, warps_a=8, block_h=2, warps_b=4)
     if rows <= 4:
