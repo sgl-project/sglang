@@ -1055,10 +1055,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         super().init_forward_metadata(forward_batch)
         if forward_batch.forward_mode.is_extend_without_speculative():
             extend_kernel = self.kernel_dispatcher.extend_kernel
-            if (
-                extend_kernel.wants_host_cu_seqlens
-                and forward_batch.extend_seq_lens_cpu is not None
-            ):
+            wants_host_cu = getattr(extend_kernel, "wants_host_cu_seqlens", False)
+            if wants_host_cu and forward_batch.extend_seq_lens_cpu is not None:
                 self.forward_metadata.cu_seqlens_cpu = list(
                     accumulate(
                         (int(x) for x in forward_batch.extend_seq_lens_cpu),
@@ -1066,8 +1064,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     )
                 )
             elif (
-                extend_kernel.wants_int64_query_start_loc
-                or extend_kernel.wants_host_cu_seqlens
+                getattr(extend_kernel, "wants_int64_query_start_loc", False)
+                or wants_host_cu
             ):
                 self.forward_metadata.query_start_loc_i64 = (
                     self.forward_metadata.query_start_loc.to(torch.int64)
