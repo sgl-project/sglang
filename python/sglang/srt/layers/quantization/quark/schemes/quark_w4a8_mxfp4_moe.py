@@ -12,10 +12,14 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import get_moe_weight_sizes
 from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
+from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
+    QuarkW4A4MXFp4MoE,
+)
 from sglang.srt.layers.quantization.utils import all_close_1d
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import (
     is_gfx95_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     round_up,
@@ -41,10 +45,13 @@ _use_aiter = use_aiter()
 # instead. This uses an unpadded, contraction-major weight layout (no aiter
 # shuffle) prepared in ``process_weights_after_loading``.
 _use_gfx1250_w4a8 = _is_hip and is_gfx1250_supported()
+# gfx942 has no FP4 MoE kernel: it runs these checkpoints as W4A16 (BF16 activations,
+# MXFP4 weights) through triton_kernels, as QuarkW4A4MXFp4MoE does there.
+_use_gfx942_w4a16 = _is_hip and is_gfx942_supported()
 # Whether to use the aiter CK/ASM shuffled weight layout (gfx950 etc.). Disabled
-# on gfx1250, which uses the triton moe_gemm_a8w4 layout.
-_use_aiter_shuffle_layout = _use_aiter and not _use_gfx1250_w4a8
-if _use_aiter and not _use_gfx1250_w4a8:
+# on gfx1250 and gfx942, whose triton kernels take the checkpoint's layout.
+_use_aiter_shuffle_layout = _use_aiter and not (_use_gfx1250_w4a8 or _use_gfx942_w4a16)
+if _use_aiter_shuffle_layout:
     from aiter.ops.shuffle import (
         shuffle_scale,
         shuffle_scale_a16w4,
@@ -56,7 +63,9 @@ OCP_MX_BLOCK_SIZE = 32
 
 
 class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
-    """Quark MoE scheme for MXFP4 weights with static FP8 activations."""
+    """Quark MoE scheme for MXFP4 weights with static FP8 activations.
+
+    gfx942 loads the activation scales but does not use them: it runs W4A16."""
 
     # gfx1250 routes inside apply_weights from the raw router logits (aiter
     # routing for gluon/triton, torch top-k for FlyDSL), so the model may bypass TopK.
@@ -96,6 +105,11 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             )
 
         self.with_bias = False
+        self._w4a16 = None
+        if _use_gfx942_w4a16:
+            self._w4a16 = QuarkW4A4MXFp4MoE(
+                weight_config, {"qscheme": "per_group", "is_dynamic": True}
+            )
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -120,6 +134,16 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             )
             hidden_size = round_up(hidden_size, 256)
             self.hidden_pad = hidden_size - layer.hidden_size
+            self.intermediate_pad = (
+                intermediate_size_per_partition_after_pad
+                - layer.intermediate_size_per_partition
+            )
+        elif _use_gfx942_w4a16:
+            # Whole MX blocks a rank, as the loader slices them (gpt-oss at TP4: 736).
+            intermediate_size_per_partition_after_pad = round_up(
+                intermediate_size_per_partition, OCP_MX_BLOCK_SIZE
+            )
+            self.hidden_pad = 0
             self.intermediate_pad = (
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
@@ -373,6 +397,9 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
         if _use_gfx1250_w4a8:
             self._process_weights_gfx1250(layer)
             return
+        if self._w4a16 is not None:
+            self._w4a16.process_weights_after_loading(layer)
+            return
         # Mirror native MXFP4 post-load shuffling. The default
         # `SGLANG_USE_AITER_MOE_GU_ITLV=1` path uses the gate-up-aware
         # a16w4 layout; the `=0` fallback keeps the separated gate/up layout.
@@ -479,6 +506,9 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             # gfx1250 bypasses the MoeRunner and calls aiter's triton
             # moe_gemm_a8w4 directly in ``apply_weights``.
             return
+        if self._w4a16 is not None:
+            self._w4a16.create_moe_runner(layer, moe_runner_config)
+            return
         moe_runner_backend = get_moe_runner_backend()
         if _use_aiter and get_moe_a2a_backend().supports_aiter():
             moe_runner_backend = MoeRunnerBackend.AITER
@@ -576,6 +606,9 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 **weights,
             )
             return StandardCombineInput(hidden_states=output)
+
+        if self._w4a16 is not None:
+            return self._w4a16.apply_weights(layer, dispatch_output)
 
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,

@@ -343,6 +343,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self.with_bias = False
         # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
         self._w4a16_experts = None
+        # Per-expert GEMM biases of the W4A16 path (gpt-oss has them), else None.
+        self._w13_bias = self._w2_bias = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1521,6 +1523,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 )
             )
         self.w13_precision_config, self.w2_precision_config = precision_configs
+        for name in ("w13", "w2"):
+            bias = getattr(layer, f"{name}_weight_bias", None)
+            setattr(self, f"_{name}_bias", None if bias is None else bias.data)
         # Holds the swizzled tensors' addresses: build it again if one is replaced.
         self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows
@@ -1532,12 +1537,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
     def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         cfg = self.moe_runner_config
-        # The kernel has no unclamped SwiGLU and takes top_k routed columns alone;
-        # its sums follow the batch's routing, so deterministic inference skips it.
+        # The kernel has no unclamped SwiGLU and no bias, and takes top_k routed columns
+        # alone; its sums follow the batch's routing, so deterministic inference skips it.
         if (
             _arch != "gfx942"
             or not self._w4a16_clamp_limit
             or cfg.num_fused_shared_experts
+            or self._w13_bias is not None
             or batch_invariant_or_deterministic()
         ):
             return None
@@ -1627,7 +1633,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         gate_up = w13_matmul(
             x,
             self.w13_triton_weight,
-            None,
+            self._w13_bias,
             a_ragged_metadata=ragged,
             gather_indx=gather,
             precision_config=self.w13_precision_config,
@@ -1649,7 +1655,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         out = w2_matmul(
             act,
             self.w2_triton_weight,
-            None,
+            self._w2_bias,
             a_ragged_metadata=ragged,
             scatter_indx=combine,
             gammas=gammas,

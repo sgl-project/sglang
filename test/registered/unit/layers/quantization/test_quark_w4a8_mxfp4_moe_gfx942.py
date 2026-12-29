@@ -1,0 +1,140 @@
+"""Quark MXFP4-weight / FP8-activation MoE (gpt-oss) on gfx942, which runs it as W4A16.
+
+gfx942 has no FP4 MoE kernel, so QuarkW4A8MXFp4MoE hands its experts, with their
+biases, to the triton_kernels path of QuarkW4A4MXFp4MoE. The reference decodes the
+MXFP4 bytes itself and computes in float64.
+"""
+
+import unittest
+
+import torch
+
+from sglang.kernels.arch import current_arch
+from sglang.srt.layers.moe import MoeRunnerConfig
+from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.quantization.quark.schemes import QuarkW4A8MXFp4MoE
+from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd")
+
+EXPERTS, HIDDEN, TOP_K = 8, 2880, 4
+ALPHA, LIMIT = 1.702, 7.0
+_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _is_gfx942() -> bool:
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch == "gfx942"
+
+
+# fp4x2 bytes [E, N, K / 2], the low nibble the even K, and E8M0 codes [E, N, K / 32].
+def _decode(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    nibbles = torch.stack([codes & 0xF, codes >> 4], dim=-1).flatten(-2).long()
+    magnitude = torch.tensor(_MAGNITUDES, dtype=torch.float64, device=codes.device)
+    value = magnitude[nibbles & 7] * torch.where((nibbles & 8) != 0, -1.0, 1.0)
+    return value * torch.exp2(scales.double() - 127).repeat_interleave(32, dim=-1)
+
+
+@unittest.skipUnless(_is_gfx942(), "needs gfx942")
+class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
+    def _layer(self, intermediate: int):
+        scheme = QuarkW4A8MXFp4MoE(
+            weight_config=dict(
+                dtype="fp4",
+                qscheme="per_group",
+                group_size=32,
+                is_dynamic=False,
+                scale_format="e8m0",
+            ),
+            input_config=dict(dtype="fp8_e4m3", qscheme="per_tensor", is_dynamic=False),
+        )
+        layer = torch.nn.Module()
+        layer.hidden_size = HIDDEN
+        layer.intermediate_size_per_partition = intermediate
+        with torch.device("cuda"):
+            scheme.create_weights(
+                layer,
+                num_experts=EXPERTS,
+                hidden_size=HIDDEN,
+                intermediate_size_per_partition=intermediate,
+                params_dtype=torch.bfloat16,
+                with_bias=True,
+            )
+        g = torch.Generator(device="cuda").manual_seed(intermediate)
+        for name in ("w13", "w2"):
+            getattr(layer, f"{name}_weight").random_(0, 256, generator=g)
+            # Scales near the E8M0 bias keep the outputs finite.
+            getattr(layer, f"{name}_weight_scale").random_(116, 121, generator=g)
+            getattr(layer, f"{name}_weight_bias").normal_(generator=g)
+        weights = {
+            name: (
+                _decode(
+                    getattr(layer, f"{name}_weight"),
+                    getattr(layer, f"{name}_weight_scale"),
+                ),
+                getattr(layer, f"{name}_weight_bias").double(),
+            )
+            for name in ("w13", "w2")
+        }
+        scheme.create_moe_runner(
+            layer,
+            MoeRunnerConfig(
+                activation="silu",
+                gemm1_alpha=ALPHA,
+                gemm1_clamp_limit=LIMIT,
+                top_k=TOP_K,
+            ),
+        )
+        scheme.process_weights_after_loading(layer)
+        return scheme, layer, weights
+
+    @staticmethod
+    def _reference(weights, x, topk_ids, topk_weights):
+        (w13, b13), (w2, b2) = weights["w13"], weights["w2"]
+        out = torch.zeros(x.shape, dtype=torch.float64, device=x.device)
+        for e in range(EXPERTS):
+            rows, slots = torch.where(topk_ids == e)
+            if rows.numel() == 0:
+                continue
+            gate, up = (x[rows].double() @ w13[e].T + b13[e]).chunk(2, dim=-1)
+            gate, up = gate.clamp(max=LIMIT), up.clamp(-LIMIT, LIMIT)
+            act = gate * torch.sigmoid(ALPHA * gate) * (up + 1)
+            y = (act @ w2[e].T + b2[e]) * topk_weights[rows, slots].double()[:, None]
+            out.index_add_(0, rows, y)
+        return out
+
+    def test_matches_a_float64_reference_with_biases(self):
+        # gpt-oss-120b's share of an expert at TP1, TP2 and TP4 (720 is not whole
+        # MX blocks: the scheme pads it to 736).
+        for intermediate in (2880, 1440, 720):
+            scheme, layer, weights = self._layer(intermediate)
+            for tokens in (1, 33, 600):
+                with self.subTest(intermediate=intermediate, tokens=tokens):
+                    g = torch.Generator(device="cuda").manual_seed(tokens)
+                    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g)
+                    x = (0.1 * x).to(torch.bfloat16)
+                    order = torch.rand(tokens, EXPERTS, device="cuda", generator=g)
+                    topk_ids = order.argsort(dim=-1)[:, :TOP_K].to(torch.int32)
+                    topk_weights = torch.rand(tokens, TOP_K, device="cuda", generator=g)
+                    out = scheme.apply_weights(
+                        layer,
+                        StandardDispatchOutput(
+                            hidden_states=x,
+                            hidden_states_scale=None,
+                            topk_output=StandardTopKOutput(
+                                topk_weights=topk_weights,
+                                topk_ids=topk_ids,
+                                router_logits=None,
+                            ),
+                        ),
+                    ).hidden_states
+                    want = self._reference(weights, x, topk_ids, topk_weights)
+                    self.assertEqual(out.dtype, torch.bfloat16)
+                    error = (out.double() - want).norm() / want.norm()
+                    self.assertLess(error.item(), 1e-2)
+
+
+if __name__ == "__main__":
+    unittest.main()
