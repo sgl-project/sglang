@@ -25,6 +25,7 @@ def _merge(
     QInt8,
     QScale,
     KMean,
+    Sinks,
     Output,
     N: tl.constexpr,
     SH: tl.constexpr,
@@ -66,9 +67,15 @@ def _merge(
     ls = tl.where(ls == float("inf"), -float("inf"), ls)
     lc = tl.where(lc == float("inf"), -float("inf"), lc)
     peak = tl.maximum(tl.maximum(ls, lm), lc)
+    if Sinks is not None:
+        sink = tl.load(Sinks + head).to(tl.float32)
+        peak = tl.maximum(peak, sink)
     peak = tl.where(peak == -float("inf"), 0.0, peak)
     a, b, c = tl.exp(ls - peak), tl.exp(lm - peak), tl.exp(lc - peak)
-    total = tl.maximum(a + b + c, 1.0e-30)
+    total = a + b + c
+    if Sinks is not None:
+        total += tl.exp(sink - peak)
+    total = tl.maximum(total, 1.0e-30)
     out = sel * (a / total)[:, None]
     out += missed * (b / total)[:, None]
     out += ctx * (c / total)[:, None]
@@ -83,11 +90,12 @@ def ssa2_merge(
     context_lse: torch.Tensor,
     out: torch.Tensor,
     *,
+    sinks: torch.Tensor | None = None,
     centering: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Combine head-major selected values and token-major context into out.
 
-    The dense context already includes the layer's sink. All LSEs are
+    Supply sinks only if the dense context excludes them. All LSEs are
     head-major natural logarithms. Each token has exactly one destination.
     """
     heads, n, dim = selected.shape
@@ -126,6 +134,12 @@ def ssa2_merge(
         )
     ):
         raise ValueError("Invalid SSA2 partition layout")
+    if sinks is not None and (
+        sinks.device != selected.device
+        or sinks.shape != (heads,)
+        or not sinks.is_contiguous()
+    ):
+        raise ValueError("Expected one contiguous sink logit per head")
     qi, qs, km = centering if centering is not None else (None, None, None)
     if centering is not None and (
         any(t.device != selected.device for t in centering)
@@ -148,6 +162,7 @@ def ssa2_merge(
             qi,
             qs,
             km,
+            sinks,
             out,
             n,
             selected.stride(0),

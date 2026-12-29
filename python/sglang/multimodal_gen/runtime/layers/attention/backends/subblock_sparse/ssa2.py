@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Windowed SSA2 over the video prefix of a packed MAGI-2 Preview sequence."""
+"""Windowed SSA2 over the video prefix of a packed sequence."""
 
 from __future__ import annotations
 
@@ -114,6 +114,7 @@ def video_attention(
     valid_tokens: int,
     sparsity: float,
     dense,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """One Ulysses head shard in token-major order, with optional pad rows.
 
@@ -123,22 +124,34 @@ def video_attention(
     """
     from sglang.srt.runtime_context import get_stream
 
+    if sinks is not None:
+        # Keep complete frames for the temporal neighbours. The residual
+        # frames join the dense suffix as both queries and keys.
+        frames, height, width = grid
+        period = 64 // math.gcd(height * width, 64)
+        grid = (frames - frames % period, height, width)
     n = math.prod(grid)
+    q_heads, kv_heads = q.shape[1], k.shape[1]
+    chunk = 8 if sinks is not None else q_heads
+    group = q_heads // kv_heads
     blocks = n // 64
     keep = blocks - math.floor(sparsity * blocks)
     if (
         q.device.type != "cuda"
         or any(t.device != q.device or t.dtype != torch.bfloat16 for t in (q, k, v))
         or q.shape[-1] != 128
-        or q.shape != k.shape
-        or q.shape != v.shape
+        or k.shape != v.shape
+        or q.shape[::2] != k.shape[::2]
+        or q_heads % kv_heads
+        or (sinks is not None and (group != 8 or sinks.shape != (q_heads,)))
+        or (sinks is None and group != 1)
         or not n < valid_tokens <= q.shape[0]
         or n % 64
         or grid[1] * grid[2] % 16
         or not 12 <= keep < blocks
-        or q.shape[1] * blocks * blocks >= 2**31
+        or chunk * blocks * blocks >= 2**31
         or (
-            n * q.shape[1] * 384 >= 2**31
+            n * chunk * 384 >= 2**31
             and torch.cuda.get_device_capability(q.device) != (10, 3)
         )
         or torch.cuda.get_device_capability(q.device)
@@ -153,26 +166,56 @@ def video_attention(
         aux.wait_stream(current)
         for tensor in (q, k, v):
             tensor.record_stream(aux)
-        # Context has a separate softmax denominator, including the sink once.
+        # FlashAttention on Base excludes the sink. Preview includes it.
         with torch.cuda.stream(aux):
             ctx_out = dense.forward(
-                q[None, n:valid_tokens], k[None, :valid_tokens], v[None, :valid_tokens]
+                q[None, n:valid_tokens],
+                k[None, :valid_tokens],
+                v[None, :valid_tokens],
+                return_softmax_lse=sinks is not None,
             )
+            if sinks is not None:
+                from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
+                    apply_attention_sink_and_pad,
+                )
+
+                sinks.record_stream(aux)
+                ctx_out = apply_attention_sink_and_pad(
+                    *ctx_out, sinks, valid_tokens - n
+                )
             ctx, ctx_lse = dense.forward(
                 q[None, :n],
                 k[None, n:valid_tokens],
                 v[None, n:valid_tokens],
                 return_softmax_lse=True,
             )
-        plan = ssa2_prepare(_pack(q[:n], k[:n], v[:n], grid), keep)
-        selected, lse, centering = _selected(plan)
-        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-        current.wait_stream(aux)
-        for tensor in (ctx_out, ctx, ctx_lse):
-            tensor.record_stream(current)
-        ssa2_merge(
-            selected, lse, plan, ctx[0], ctx_lse[0], out[:n], centering=centering
-        )
+        out = torch.empty_like(q, memory_format=torch.contiguous_format)
+        # Pack a single KV group at a time. No replicated KV is exchanged
+        # or materialized outside the packed SSA2 input.
+        for start in range(0, q_heads, chunk):
+            heads = slice(start, start + chunk)
+            kv = slice(start // group, (start + chunk) // group)
+            q_part = q[:n, heads]
+            packed = _pack(
+                q_part, k[:n, kv].expand_as(q_part), v[:n, kv].expand_as(q_part), grid
+            )
+            plan = ssa2_prepare(packed, keep)
+            selected, lse, centering = _selected(plan)
+            if start == 0:
+                current.wait_stream(aux)
+                for tensor in (ctx_out, ctx, ctx_lse):
+                    tensor.record_stream(current)
+            ssa2_merge(
+                selected,
+                lse,
+                plan,
+                ctx[0, :, heads],
+                ctx_lse[0, heads],
+                out[:n, heads],
+                centering=centering,
+                sinks=sinks[heads] if sinks is not None else None,
+            )
+            del packed, plan, selected, lse, centering
         out[n:valid_tokens].copy_(ctx_out[0])
         # Padding is a separate varlen sequence. It must never act as context.
         if valid_tokens < q.shape[0]:

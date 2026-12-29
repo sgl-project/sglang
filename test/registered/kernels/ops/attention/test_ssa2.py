@@ -109,7 +109,6 @@ class TestSSA2(CustomTestCase):
         ls = plan.missed_lse + 0.2
         lc = plan.missed_lse.flip(1) - 0.2
         out = torch.empty((n, h, 128), device="cuda", dtype=torch.bfloat16)
-        ssa2_merge(selected, ls, plan, ctx, lc, out, centering=(q, scale, mean))
         bias = (
             (q[0].float() * mean[0, :, None].float()).sum(-1)
             * scale[0].repeat_interleave(32, 1)
@@ -117,17 +116,28 @@ class TestSSA2(CustomTestCase):
         )
         inv = plan.q_order.argsort(1)
         pos = inv[..., None].expand(-1, -1, 128)
-        w = torch.stack(
-            [(ls + bias).gather(1, inv), plan.missed_lse.gather(1, inv), lc]
-        ).softmax(0)
-        combined = (
-            selected.gather(1, pos) * w[0, :, :, None]
-            + plan.missed.gather(1, pos) * w[1, :, :, None]
-            + ctx.transpose(0, 1) * w[2, :, :, None]
-        )
-        torch.testing.assert_close(
-            out.transpose(0, 1).float(), combined, atol=0.002, rtol=0.005
-        )
+        masses = [(ls + bias).gather(1, inv), plan.missed_lse.gather(1, inv), lc]
+        for sinks in (None, torch.tensor([-2.0, 11.0], device="cuda")):
+            ssa2_merge(
+                selected,
+                ls,
+                plan,
+                ctx,
+                lc,
+                out,
+                centering=(q, scale, mean),
+                sinks=sinks,
+            )
+            logits = masses if sinks is None else [*masses, sinks[:, None].expand(h, n)]
+            w = torch.stack(logits).softmax(0)
+            combined = (
+                selected.gather(1, pos) * w[0, :, :, None]
+                + plan.missed.gather(1, pos) * w[1, :, :, None]
+                + ctx.transpose(0, 1) * w[2, :, :, None]
+            )
+            torch.testing.assert_close(
+                out.transpose(0, 1).float(), combined, atol=0.002, rtol=0.005
+            )
 
 
 if __name__ == "__main__":

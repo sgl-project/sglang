@@ -923,6 +923,15 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             dt_v_all, dt_a_all = sampler.precompute_dts(video.device)
 
         self._maybe_enable_cache_dit(len(times), batch)
+        # Sparse routing is defined only for a single unanchored video prefix.
+        ssa2 = (
+            server_args.pipeline_config.ssa2_config
+            if batch.sampling_params.quality == "high"
+            and not refs
+            and first_frame is None
+            and not rollout
+            else None
+        )
         if sol_anchor_ranges:
             batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)
         batch.extra["_magi2_has_video_ref"] = bool(conditions.get("ref_videos"))
@@ -948,7 +957,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 )
                 bcg_runner = (
                     self._maybe_get_bcg_runner(transformer)
-                    if self._can_use_bcg(
+                    if ssa2 is None
+                    and self._can_use_bcg(
                         transformer,
                         step_plan=step_plan,
                         enable_breakable_cuda_graph=server_args.enable_breakable_cuda_graph,
@@ -964,6 +974,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 )
                 for i in range(len(times)):
                     self.check_cancelled(batch)
+                    if ssa2 is not None and i == ssa2[1]:
+                        batch.extra["_magi2_ssa2"] = (tuple(grid), ssa2[0])
                     x[:v, :channels] = video.flatten(1).T
                     x[audio_start:audio_end] = audio
                     time = features[i].index_select(0, time_ids)
@@ -1017,6 +1029,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     bar.update()
         finally:
             batch.extra.pop("_magi2_sol_anchor_ranges", None)
+            batch.extra.pop("_magi2_ssa2", None)
             _release_denoising_workspaces(self.transformer)
         batch.latents, batch.audio_latents = video, audio
         if rollout:
