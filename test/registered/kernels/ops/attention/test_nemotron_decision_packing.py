@@ -207,6 +207,78 @@ class TestPackedDecisionAttention(CustomTestCase):
     def test_fa4_matches_independent_mask_after_layout_changes(self):
         self._check_independent_mask(PackedDecisionAttention(use_fa4=True))
 
+    def test_fa4_shared_pages_respect_copy_budget_across_replans(self):
+        packed = PackedDecisionAttention(use_fa4=True)
+        layer = _layer(16, 4, 128)
+        kv = torch.empty(0, dtype=torch.bfloat16)
+        layout = [517, 13, 49, 9, 131, 23]
+        batch = SimpleNamespace(
+            decision_layouts=[layout], extend_seq_lens_cpu=[sum(layout)]
+        )
+        # Four full state pages, a partial state page, and six question pages.
+        rows = 11 * 128
+        budget = rows * 2 * 4 * 128 * kv.element_size()
+        for limit, shared in ((budget, True), (budget - 1, False), (budget, True)):
+            with patch.object(
+                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE, "get", return_value=limit
+            ):
+                packed.prepare(batch, torch.arange(sum(layout)))
+                packed._plan_fa4(kv, kv, layer)
+            if not shared:
+                self.assertTrue(all(c.page_table is None for c in packed.fa4_calls))
+                continue
+            (call,) = packed.fa4_calls
+            self.assertEqual(call.key_rows.numel(), rows)
+            self.assertIsNone(call.key_ptr)
+            self.assertEqual(call.seqused_k.tolist(), [517, 530, 566, 526, 648, 540])
+            pages = call.key_rows.view(-1, 128)
+            offset = layout[0]
+            for i, length in enumerate([0, *layout[1:]]):
+                actual = pages[call.page_table[i]].flatten()[: call.seqused_k[i]]
+                expected = list(range(layout[0])) + list(range(offset, offset + length))
+                self.assertEqual(actual.tolist(), expected)
+                offset += length
+
+    @unittest.skipUnless(is_sm100_supported(), "FA4 packed reads require SM100/SM103")
+    def test_fa4_shared_pages_keep_partial_state_and_questions_isolated(self):
+        layouts = [[517, 13, 49, 9, 131, 23], None, [512, 7, 9, 35, 15, 27]]
+        lengths = [sum(layouts[0]), 37, sum(layouts[2])]
+        count = sum(lengths)
+        packed = PackedDecisionAttention(use_fa4=True)
+        batch = SimpleNamespace(decision_layouts=layouts, extend_seq_lens_cpu=lengths)
+        packed.prepare(batch, torch.arange(count + 7, device="cuda"))
+        generator = torch.Generator(device="cuda").manual_seed(60563)
+        q, k, v = _qkv(count + 7, 16, 4, 128, generator)
+        layer = _layer(16, 4, 128)
+        actual = packed.run(q, k, v, layer).view_as(q)
+        self.assertIsNotNone(packed.fa4_calls[0].page_table)
+        self.assertEqual(actual[count:].count_nonzero().item(), 0)
+
+        allowed = torch.zeros(count, count, dtype=torch.bool, device="cuda")
+        offset = 0
+        for layout, length in zip(layouts, lengths):
+            state, *questions = layout or [length]
+            allowed[offset : offset + length, offset : offset + state] = True
+            offset += state
+            for size in questions:
+                allowed[offset : offset + size, offset : offset + size] = True
+                offset += size
+        expected = F.scaled_dot_product_attention(
+            q[:count].float().transpose(0, 1),
+            k[:count].float().repeat_interleave(4, dim=1).transpose(0, 1),
+            v[:count].float().repeat_interleave(4, dim=1).transpose(0, 1),
+            attn_mask=allowed,
+        ).transpose(0, 1)
+        torch.testing.assert_close(
+            actual[:count].float(), expected, atol=0.015, rtol=0.015
+        )
+
+        v[517:530] += 10
+        changed = packed.run(q, k, v, layer).view_as(q)
+        self.assertTrue(torch.equal(actual[:517], changed[:517]))
+        self.assertTrue(torch.equal(actual[530:], changed[530:]))
+        self.assertFalse(torch.equal(actual[517:530], changed[517:530]))
+
     @unittest.skipUnless(is_sm100_supported(), "FA4 packed reads require SM100/SM103")
     def test_deterministic_fa4_keeps_existing_questions_exact(self):
         from sglang.kernels.ops.attention.flash_attention_v4 import (

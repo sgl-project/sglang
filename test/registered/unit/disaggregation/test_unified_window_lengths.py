@@ -10,9 +10,10 @@ import torch
 
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
-    alloc_for_decode_prealloc,
 )
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.decode_allocation import alloc_for_decode_prealloc
+from sglang.srt.mem_cache.hicache_storage import PoolName, SidecarPoolSpec
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
@@ -119,7 +120,8 @@ class _HostPool:
     # Its own allocation: the receive is priced pool by pool.
     shared_allocation_domain = None
 
-    def __init__(self, page_size=_PAGE):
+    def __init__(self, page_size=_PAGE, *, first_page=0):
+        self.first_page = first_page
         self.page_size = page_size
         self.taken = []
 
@@ -128,10 +130,11 @@ class _HostPool:
 
     def alloc(self, n):
         self.taken.append(n)
-        return torch.arange(n, dtype=torch.int64)
+        start = self.first_page * self.page_size
+        return torch.arange(start, start + n, dtype=torch.int64)
 
     def free(self, indices):
-        pass
+        self.taken.remove(len(indices))
 
     def peer_write_indices(self, indices):
         # Not a shared compacting pool: the peer writes the slots as allocated.
@@ -140,7 +143,10 @@ class _HostPool:
 
 def _host_receive_queue(storage, sliding_window_size):
     sub_pools = _window_sub_pools(storage)
-    window_pools = {name: _HostPool() for name in sub_pools}
+    window_pools = {
+        name: _HostPool(first_page=i) for i, name in enumerate(sub_pools, start=1)
+    }
+    lengths = storage.retained_window_lengths()
     queue = SimpleNamespace(
         host_pool=_HostPool(),
         host_reserved_tokens=0,
@@ -150,8 +156,7 @@ def _host_receive_queue(storage, sliding_window_size):
             host_pool_group=SimpleNamespace(get_entry=lambda name: None),
         ),
         host_window_entries=[
-            (name, window_pools[name], 0, window)
-            for name, window in storage.retained_window_lengths().items()
+            (name, window_pools[name], 0, lengths[name]) for name in sub_pools
         ],
         scheduler=SimpleNamespace(
             sliding_window_size=sliding_window_size,
@@ -160,21 +165,48 @@ def _host_receive_queue(storage, sliding_window_size):
         token_to_kv_pool_allocator=SimpleNamespace(page_size=_PAGE),
         _send_kv_metadata=Mock(),
     )
-    queue._host_receive_keeps_reserve = lambda num_tokens, window_num_tokens: (
-        DecodePreallocQueue._host_receive_keeps_reserve(
-            queue, num_tokens, window_num_tokens
-        )
-    )
     return queue, window_pools
 
 
 class TestUnifiedWindowLengths(CustomTestCase):
-    def test_each_window_entry_receives_its_own_tail_on_host(self):
+    def test_failed_host_receive_releases_every_earlier_pool(self):
+        """A later window can run out of slots after earlier pools allocated.
+        No destination can be published or held by the request in that case.
+        """
         storage = _storage()
-        for seq_len in (5, 23, 37, 64):
+        for failed in range(1 + len(_window_sub_pools(storage))):
+            with self.subTest(failed=failed):
+                queue, windows = _host_receive_queue(storage, _TARGET_WINDOW)
+                pools = [
+                    queue.host_pool,
+                    *(entry[1] for entry in queue.host_window_entries),
+                ]
+                pools[failed].alloc = lambda n: None
+                queue.tree_cache.host_pool_group.free = lambda indices, pool: windows[
+                    pool
+                ].free(indices)
+                req = SimpleNamespace(origin_input_ids=[1] * 64, kv=ReqKvInfo())
+                receive = SimpleNamespace(req=req, host_staged=False)
+                self.assertFalse(DecodePreallocQueue._pre_alloc_host(queue, receive))
+                for pool in pools:
+                    self.assertFalse(pool.taken)
+                self.assertIsNone(req.kv.retraction_backup)
+                self.assertFalse(receive.host_staged)
+                queue._send_kv_metadata.assert_not_called()
+
+    def test_each_window_entry_receives_its_own_tail_on_host(self):
+        """Equal-length tails can hide a swap of peer destinations. Each
+        window must receive its own pages even when a sidecar shares full KV."""
+        storage = _storage()
+        for seq_len in (_PAGE, 5, 23, 37, 64):
             with self.subTest(seq_len=seq_len):
                 sent = _prefill_pages(storage, seq_len)
-                queue, _ = _host_receive_queue(storage, _TARGET_WINDOW)
+                queue, windows = _host_receive_queue(storage, _TARGET_WINDOW)
+                queue.tree_cache.sidecar_pool_specs = [
+                    SidecarPoolSpec(
+                        pool_name=PoolName.DRAFT, indices_from_pool=PoolName.KV
+                    )
+                ]
                 req = SimpleNamespace(
                     origin_input_ids=array("q", [1] * seq_len), kv=ReqKvInfo()
                 )
@@ -189,13 +221,11 @@ class TestUnifiedWindowLengths(CustomTestCase):
                         DecodePreallocQueue._pre_alloc_host(queue, decode_req)
                     )
                 state_indices = queue._send_kv_metadata.call_args.args[3]
-                received = {
-                    name: len(pages)
-                    for (name, *_), pages in zip(
-                        queue.host_window_entries, state_indices
-                    )
-                }
-                self.assertEqual(received, sent)
+                expected = [
+                    list(range(pool.first_page, pool.first_page + sent[name]))
+                    for name, pool in windows.items()
+                ]
+                self.assertEqual([pages.tolist() for pages in state_indices], expected)
 
     def test_a_reader_reaching_further_back_widens_what_both_peers_carry(self):
         """A fused draft reading front rows before its window widens the tail

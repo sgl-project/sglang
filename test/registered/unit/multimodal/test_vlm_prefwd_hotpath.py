@@ -656,6 +656,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
             model_path="dummy",
             disable_radix_cache=True,
             mm_preprocess_cache_size_mb=32,
+            mm_preprocess_cache_admission="all",
             mm_process_config={},
             mm_feature_transport="cpu",
             mm_processor_worker_num=1,
