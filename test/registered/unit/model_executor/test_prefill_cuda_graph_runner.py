@@ -750,26 +750,32 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         )
         audio = MultimodalInputs(mm_items=[MultimodalDataItem(modality=Modality.AUDIO)])
         video = MultimodalInputs(mm_items=[MultimodalDataItem(modality=Modality.VIDEO)])
-        for backend, fa4, text_only in (
-            (Backend.FULL, True, False),
-            (Backend.FULL, False, False),
-            (Backend.BREAKABLE, True, False),
-            (Backend.BREAKABLE, False, True),
-            (Backend.TC_PIECEWISE, True, False),
+        for backend, fa4, text_only, no_embeds in (
+            (Backend.FULL, True, False, False),
+            (Backend.FULL, False, False, False),
+            (Backend.BREAKABLE, True, False, False),
+            (Backend.BREAKABLE, False, True, False),
+            (Backend.BREAKABLE, False, False, True),
+            (Backend.TC_PIECEWISE, True, False, False),
         ):
             runner.prefill_backend_name = backend
             runner._is_full_backend = backend == Backend.FULL
             runner._fa4_prefill = fa4
             runner._text_only_bcg = text_only
+            runner._body_ignores_input_embeds = no_embeds
             # Text -> mixed text/image -> text also checks that the fallback
             # is per batch, not a permanent disabling of captured graphs.
             for mm_inputs in (None, [None, image], [None, audio], [None, video], None):
                 with self.subTest(
-                    backend=backend, fa4=fa4, text_only=text_only, mm_inputs=mm_inputs
+                    backend=backend,
+                    fa4=fa4,
+                    text_only=text_only,
+                    no_embeds=no_embeds,
+                    mm_inputs=mm_inputs,
                 ):
                     batch.mm_inputs = mm_inputs
                     expected = not (
-                        (text_only or (backend == Backend.FULL and fa4))
+                        (text_only or no_embeds or (backend == Backend.FULL and fa4))
                         and mm_inputs is not None
                     )
                     self.assertEqual(runner.can_run_graph(batch), expected)

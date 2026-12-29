@@ -245,8 +245,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         with (
             patch.dict(os.environ),
             override_platform(
-                is_cuda=platform != "amd",
-                is_hip=platform == "amd",
+                is_cuda=platform not in ("amd", "gfx942"),
+                is_hip=platform in ("amd", "gfx942"),
+                is_gfx942=platform == "gfx942",
                 is_sm100=platform == "blackwell",
                 is_sm90=platform == "hopper",
                 is_blackwell=platform == "blackwell",
@@ -288,6 +289,27 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     ),
                     ("quark_mxfp4", "triton", 0.72, False),
                 )
+
+    def test_gfx942_short_prefills_replay_graphs_by_default(self):
+        cfg = self.resolve(platform="gfx942", checkpoint="quark_mxfp4")
+        self.assertEqual(cfg.cuda_graph_backend_prefill, "breakable")
+        self.assertEqual(max(cfg.cuda_graph_bs_prefill), 256)
+        for options in (
+            {"platform": "amd"},
+            {"tp_size": 8, "ep_size": 8},
+            {"pp_size": 2},
+            {"disable_cuda_graph": True},
+            {"disable_prefill_cuda_graph": True},
+            {"cuda_graph_max_bs_prefill": 512},
+            {"cuda_graph_config": {"prefill": {"backend": "disabled"}}},
+        ):
+            with self.subTest(options=options):
+                options = {"platform": "gfx942", "checkpoint": "quark_mxfp4"} | options
+                cfg = self.resolve(**options)
+                self.assertIsNone(cfg.cuda_graph_backend_prefill)
+                self.assertIsNone(cfg.cuda_graph_bs_prefill)
+        cfg = self.resolve(platform="gfx942", cuda_graph_backend_prefill="disabled")
+        self.assertEqual(cfg.cuda_graph_backend_prefill, "disabled")
 
     def test_megamoe_conditions_and_opt_out(self):
         self.assertTrue(self.resolve().enable_megamoe_for_layernorm_sp)

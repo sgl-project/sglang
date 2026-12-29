@@ -10,6 +10,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_config
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,12 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
+
+# Breakable prefill graphs on gfx942 (MI300X / MI325X), by token count. An eager prefill
+# this short costs more launch time on the host than GPU time.
+MUSE_SPARK_GFX942_PREFILL_GRAPH_TOKENS = (
+    4, 8, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256,
+)  # fmt: skip
 
 # Hopper (SM90) serving path, applied with SGLANG_MUSE_SPARK_HOPPER_KERNELS on;
 # see "H200 configuration" in docs/cookbook/autoregressive/Meta/MuseSparkOpen.mdx.
@@ -104,6 +111,23 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
 
 
+def _prefill_graph_unset(cfg: Any) -> bool:
+    """No graph flag is given and the parallelism is the validated one. A backend set
+    here counts as explicit, so the graph compatibility rules do not check it."""
+    return (
+        not cfg.cuda_graph_config
+        and not cfg.disable_cuda_graph
+        and not cfg.disable_prefill_cuda_graph
+        and cfg.cuda_graph_backend_prefill is None
+        and cfg.cuda_graph_max_bs_prefill is None
+        and cfg.cuda_graph_bs_prefill is None
+        and cfg.tp_size == cfg.ep_size == 4
+        and cfg.pp_size == cfg.dp_size == 1
+        and not cfg.enable_two_batch_overlap
+        and not cfg.enable_lora
+    )
+
+
 def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
     """Keep the minimal recipe equivalent to explicit, hardware-tuned flags."""
     cfg = resolving_view(server_args)
@@ -136,6 +160,9 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
             and cfg.ep_size > 1
             and cfg.ep_size == cfg.tp_size
         )
+    if platform.is_gfx942 and _prefill_graph_unset(cfg):
+        defaults["cuda_graph_backend_prefill"] = Backend.BREAKABLE
+        defaults["cuda_graph_bs_prefill"] = list(MUSE_SPARK_GFX942_PREFILL_GRAPH_TOKENS)
     if cfg.speculative_algorithm == "DFLASH" and cfg.speculative_draft_model_path:
         draft_config = get_config(
             cfg.speculative_draft_model_path,
