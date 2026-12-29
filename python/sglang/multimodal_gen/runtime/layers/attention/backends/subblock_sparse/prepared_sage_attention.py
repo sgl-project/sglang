@@ -176,9 +176,6 @@ class PreparedSubBlockSageAttention:
         self._softmax_scale = softmax_scale
         self.query_block_mask = query_block_mask
         self._dense = dense
-        self._contiguous_block_indices = (
-            dense and schedule.dense_compute_mode == "cake_contiguous"
-        )
         self.router = SubBlockRouter(n_k=schedule.n_k, n_q=schedule.n_q)
         self._fused_prepost = (
             os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
@@ -273,7 +270,7 @@ class PreparedSubBlockSageAttention:
             packed,
             selection,
             softmax_scale=self._softmax_scale,
-            contiguous_block_indices=self._contiguous_block_indices,
+            contiguous_block_indices=self._dense,
         )
         output = _output_fused if fused else _output_unfused
         output(attn, out, operands)
@@ -306,7 +303,7 @@ def prepared_subblock_sage_attention_forward(
         or not impl._step_enabled()
         or max_seqlen < impl.schedule.min_seq_len
     )
-    if dense and impl.schedule.dense_compute_mode not in ("cake", "cake_contiguous"):
+    if dense and impl.schedule.dense_compute_mode != "cake":
         dense_impl = getattr(impl, "dense_impl", None)
         if not getattr(dense_impl, "quantize_before_a2a", False):
             return None
