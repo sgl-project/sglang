@@ -900,17 +900,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         """Return True when LogitsProcessor will not read extend_input_logprob_token_ids."""
         if not (self.return_logprob and self.is_prefill_only and self.reqs):
             return False
-        has_pool = self.has_token_indices_to_pool
-        if has_pool is None:
-            has_pool = all(r.token_indices_to_pool is not None for r in self.reqs)
-        if has_pool and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
+        if self.has_token_indices_to_pool and check_cuda_graph_backend(
+            Phase.PREFILL, Backend.DISABLED
+        ):
             return True
-        has_mis = self.has_mis_delimiters
-        if has_mis is None:
-            has_mis = get_exec().features.enable_mis and all(
-                r.multi_item_delimiter_indices is not None for r in self.reqs
-            )
-        return has_mis
+        return bool(self.has_mis_delimiters)
 
     def prepare_for_extend(self):
         self.forward_mode = ForwardMode.EXTEND
@@ -975,8 +969,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         has_replace_embeds = False
         input_id_pointer = 0
         input_id_lens = [len(input_id) for input_id in input_ids]
-        self._resolve_prefill_scoring_flags()
-        skip_input_logprob_token_ids = self._should_skip_input_logprob_token_ids()
+        if self.is_prefill_only:
+            self._resolve_prefill_scoring_flags()
+            skip_input_logprob_token_ids = self._should_skip_input_logprob_token_ids()
+        else:
+            skip_input_logprob_token_ids = False
         extend_input_logprob_token_ids = []
         multimodal_inputs = []
 
