@@ -15,27 +15,35 @@ import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
 
 ## 1. Quick start
 
-Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+Install SGLang from `main` (see [platform install](#install-sglang-diffusion) and the [diffusion prerequisites](/docs/sglang-diffusion/installation)), set `MODEL_PATH` to an [assembled checkpoint](#prepare-the-checkpoint), and configure a launch command below. Start with a 2-second 720p clip and Cache-DiT off.
+
+<Deployment config={config} />
+
+<a id="install-sglang-diffusion" />
+
+### Install SGLang Diffusion
+
+On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq.
 
 <Tabs>
 <Tab title="NVIDIA CUDA">
 Use `uv` and a driver compatible with CUDA 13.4. The default BF16 configuration on four B300s streams part of the DiT from host memory. Budget about **1 TiB of host RAM**.
 
-```bash Install directly from PR #62561
+```bash Install SGLang Diffusion from main
+git clone --branch main https://github.com/sgl-project/sglang.git sglang-magi2
+cd sglang-magi2
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@refs/pull/62561/head#subdirectory=python'
+uv pip install -e "python[diffusion]" --prerelease=allow
 export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="AMD ROCm">
-Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Fetch the same PR to build the HIP kernels for MI350X and MI355X.
+Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Build the HIP kernels for MI350X and MI355X.
 
-```bash Build from PR #62561
-git init sglang-magi2
+```bash Build SGLang for ROCm from main
+git clone --branch main https://github.com/sgl-project/sglang.git sglang-magi2
 cd sglang-magi2
-git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62561/head
-git checkout --detach FETCH_HEAD
 python -c 'import torch; assert torch.version.hip, "ROCm PyTorch required"'
 (cd python/sglang/kernels/aot && AMDGPU_TARGET=gfx950 python setup_rocm.py install)
 cp python/pyproject_other.toml python/pyproject.toml
@@ -47,7 +55,7 @@ export MODEL_PATH=/data/MAGI-2
 <Tab title="Ascend 950">
 Set up the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) with compatible versions of PyTorch, `torch_npu`, Triton and `sgl_kernel_npu`. Follow the [MindIE-SD installation guide](https://gitcode.com/Ascend/MindIE-SD) to install the latest version.
 
-Use [PR #62576](https://github.com/sgl-project/sglang/pull/62576) for Ascend. It includes MAGI-2 Base from #62561.
+The Ascend 950 examples use the NPU optimizations in [PR #62576](https://github.com/sgl-project/sglang/pull/62576).
 
 ```bash Use the Ascend checkout in an existing SGLang NPU environment
 git init sglang-magi2-ascend
@@ -62,9 +70,20 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 </Tab>
 </Tabs>
 
-For one H200 or RTX PRO 6000 Blackwell, see the [single-GPU recipe](#single-gpu-bf16-with-flashattention). For multiple GPUs, start with a 2-second 720p clip in BF16 with Cache-DiT off. Then [choose a profile](#three-starting-configurations) for longer clips.
+**Single-GPU memory** is shown as **peak VRAM / peak host RAM** in GiB (NVML / process RSS, including mapped files). See [offline single-GPU commands](#single-gpu-options) for one-shot `sglang generate` examples.
 
-<Deployment config={config} />
+<table>
+  <thead><tr><th>GPU</th><th><a href="https://huggingface.co/RadixArk/MAGI-2-INT4">GPTQ INT4</a></th><th><a href="https://huggingface.co/mesmertech/MAGI-2-NVFP4">NVFP4 W4A4</a></th><th><a href="#single-gpu-options">BF16</a></th></tr></thead>
+  <tbody>
+    <tr><td>RTX PRO 6000 Blackwell (96 GiB)</td><td>44.77 / 285.00 *</td><td>60.68 / 300.27</td><td>—</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>27.64 / 322.55 *</td><td>28.80 / 336.85</td><td>—</td></tr>
+    <tr><td>H200</td><td>65.37 / 285.88</td><td>—</td><td>54.47 / 739.73</td></tr>
+  </tbody>
+</table>
+
+\* [Short checks](#gptq-int4-on-hopper-and-rtx-blackwell) may underestimate peak memory. Other entries cover 720p clips of 5 seconds for INT4 and NVFP4 or 2 seconds for BF16.
+
+**Verified** means the server or request passed an HTTP test. **Offline tested** means inference ran outside the server. **Not Verified** means no matching test.
 
 ## 2. Model capabilities
 
@@ -84,10 +103,26 @@ Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal
 
 Point `MODEL_PATH` at the directory containing `base/` (recognized via `base/model.safetensors.index.json` regardless of directory name). Budget about 1 TB of disk for the assembled weights plus download cache. The Base model and Turbo VAE decoder require separate downloads. Check that you have access to both. Record the Base and decoder revisions separately. The tables below identify the weights used for each run.
 
+For prequantized weights, replace the BF16 Base download with [GPTQ INT4](#gptq-int4-experts) or [NVFP4](#nvfp4-experts-on-blackwell). Use a separate directory for each checkpoint.
+
+<a id="derivative-checkpoints" />
+
+<table>
+  <thead><tr><th>Checkpoint</th><th>Hugging Face repo &amp; pinned revision</th><th>Supported hardware</th><th><code>SGLANG_MAGI2_BASE_TIER</code></th><th>Base disk / 1-GPU host RAM</th><th>Setup</th></tr></thead>
+  <tbody>
+    <tr><td>Official BF16</td><td><a href="https://huggingface.co/sand-ai/MAGI-2"><code>sand-ai/MAGI-2</code></a> (<code>43a3c128</code>)</td><td>4/8× B300/B200, 1/4/8× H200, 4/8× MI355X/MI350X, 8× Ascend 950</td><td>unset (BF16), <code>{"fp8_*"}</code>, <code>{"nvfp4_*"}</code> (4× B300/B200), <code>mxfp4_fast</code> (AMD)</td><td>~960 GiB / ~740–1000 GiB</td><td><a href="#prepare-the-checkpoint">Official BF16</a></td></tr>
+    <tr><td>GPTQ INT4 (V1)</td><td><a href="https://huggingface.co/RadixArk/MAGI-2-INT4"><code>RadixArk/MAGI-2-INT4</code></a> (<code>f40a2bb8</code>, <code>v1/MAGI-2-int4</code>)</td><td>1/2/4/8× H200, 1× RTX PRO 6000, 1/2/4× RTX 5090</td><td><code>gptq_int4</code></td><td>271 GiB / ~285–323 GiB</td><td><a href="#gptq-int4-experts">GPTQ INT4</a></td></tr>
+    <tr><td>Pre-quantized NVFP4</td><td><a href="https://huggingface.co/mesmertech/MAGI-2-NVFP4"><code>mesmertech/MAGI-2-NVFP4</code></a> (<code>95c0f349</code>)</td><td>1× RTX PRO 6000, 1× RTX 5090, 4× B300/B200</td><td><code>nvfp4_cost</code> (recommended), <code>nvfp4_w4a4</code>, <code>nvfp4_w4a16</code></td><td>~243 GiB / ~300–337 GiB</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4</a></td></tr>
+  </tbody>
+</table>
+
 <Accordion title="Assemble the model, text encoder and codecs">
-```bash Download into a dedicated directory
+```bash Official BF16 Base only
 export MODEL_PATH=/data/MAGI-2
 hf download sand-ai/MAGI-2 --local-dir "$MODEL_PATH/base"
+```
+
+```bash Companion components for all checkpoints
 hf download sand-ai/MAGI-2-TurboVAED --local-dir "$MODEL_PATH/turbo_vae"
 hf download Qwen/Qwen3.5-27B --local-dir "$MODEL_PATH/text_encoder"
 hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$MODEL_PATH/vae"
@@ -110,9 +145,9 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$MODEL
 
 Select weights at server startup and set `quality` on each request.
 
-- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. Use it to check a port against the original implementation with identical inputs.
+- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. The unfused MoE path accumulates contributions in expert ID order. Changing the reduction order can change outputs even with the same seed.
 - **`lossless`** uses optimized BF16 kernels. Floating-point rounding can differ. Keep caching off for a dense baseline.
-- **`high`** allows approximate execution. Use it with FP8 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
+- **`high`** allows approximate execution. Use it with FP8, NVFP4, GPTQ INT4 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
 
 <Warning>
 Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video updates and can change the output even on a BF16 server. For speech, listen for missing words, late starts and lip sync. For references, check identity and motion as well as sharpness.
@@ -120,7 +155,7 @@ Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video upd
 
 ## 4. Choose a hardware configuration
 
-Use a single node with one Ulysses rank per device. Set `--num-gpus` and `--ulysses-degree` to the same value. The picker generates the launch command and matching JSON. Start from these configurations for a 720p clip.
+Start with one Ulysses rank per device on a single node. The picker uses this layout by default and generates the launch command and matching JSON. Use the following configurations for a 720p clip.
 
 <table>
   <thead><tr><th>Hardware</th><th>Attention</th><th>BF16 resident layers</th><th>FP8 setting</th><th>FP8 resident layers</th></tr></thead>
@@ -140,38 +175,116 @@ Use a single node with one Ulysses rank per device. Set `--num-gpus` and `--ulys
 - **AMD gfx950** uses AITER. Keep all 40 DiT layers resident with either quantized profile. On four MI355Xs, use `--num-gpus 4 --ulysses-degree 4` and check memory on your inputs. The [eight-GPU timings](#text-to-video-with-audio) apply only to MI355X with eight ranks.
 - **B200 and MI350X** have launch commands but no measured results on this page. Check memory and speed on your own inputs.
 
-### Single-GPU BF16 with FlashAttention
+### Optional tensor parallelism on NVIDIA GPUs
 
-To run MAGI-2 on a single **H200 or RTX PRO 6000 Blackwell**, offload both Qwen and the DiT layer by layer. Keep **0 of 40 DiT layers** resident and prefetch **one layer** at a time. Budget about **1 TiB of host RAM**. On Hopper, SGLang automatically packs BF16 expert weights losslessly.
+Select **BF16 dense**, **Lossless** and **Cache-DiT off**. Under **Resources → Topology**, keep Ring at 1 and set TP × Ulysses to the GPU count. For example, use `--tp-size 2 --ulysses-degree 2` on four GPUs. Keep TP 1 for quantization, Sol, caching or exact comparisons.
 
-The planned INT4 checkpoint targets **less than 300 GB of host RAM** for single-GPU inference.
+On four H200s, the default SP4 took 511 s for a 10-second 720p clip, versus 527 s for TP2 × SP2 and 559 s for TP4 (12, 19 and 17 resident layers respectively).
 
-Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Start with one denoising step to check memory, then set `--num-inference-steps 16` for a full generation.
+### Single-GPU options
 
-```bash Single-GPU memory check (720p, 5 seconds)
-export MODEL_PATH=/data/MAGI-2
+Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). The RTX examples use [community NVFP4 weights](#nvfp4-experts-on-blackwell) with W4A4. For [GPTQ INT4](#gptq-int4-experts), point `MODEL_PATH` at the INT4 checkpoint and change `nvfp4_w4a4` to `gptq_int4`.
+
+<Tabs>
+<Tab title="RTX 5090">
+On **RTX 5090 (32 GiB)**, stream experts from host RAM and offload dense layers one at a time. A [5-second W4A4 clip](#nvfp4-on-blackwell) peaked at **28.80 GiB VRAM** and **336.85 GiB host RSS**.
+
+```bash RTX 5090, 720p, 2 seconds
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 50 --fps 25 \
+  --save-output --prompt "A clockmaker holds up a brass watch. A steady tick is audible."
+```
+</Tab>
+<Tab title="RTX PRO 6000">
+On **RTX PRO 6000 Blackwell (96 GiB)**, keep dense layers on GPU and stream experts from host RAM. A [5-second W4A4 clip](#nvfp4-on-blackwell) peaked at **60.68 GiB VRAM** and **300.27 GiB host RSS**.
+
+```bash RTX PRO 6000 Blackwell, 720p, 2 seconds
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 50 --fps 25 \
+  --save-output --prompt "A clockmaker holds up a brass watch. A steady tick is audible."
+```
+</Tab>
+<Tab title="H200">
+For [GPTQ INT4](#gptq-int4-experts), set `N=1`. For BF16, use the official checkpoint and allow about 1 TiB of host RAM. Loading peaked at 764.58 GiB RSS.
+
+```bash One H200, 720p, 2 seconds
 export CUDA_VISIBLE_DEVICES=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export SGLANG_MAGI2_LOAD_THREADS=8
 export SGLANG_CACHE_DIT_ENABLED=0
 unset SGLANG_MAGI2_BASE_TIER
 
-sglang generate \
-  --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 \
-  --attention-backend fa \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
   --use-fsdp-inference false --warmup-mode off \
   --component-residency all=component-offload \
       text_encoder=layerwise-offload dit=layerwise-offload \
   --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
   --quality lossless --enable-cache-dit false \
-  --seed 42 --guidance-scale 1 --num-inference-steps 1 \
-  --width 1280 --height 720 --num-frames 126 --fps 25 \
+  --seed 42 --guidance-scale 1 --num-inference-steps 16 \
+  --width 1280 --height 720 --num-frames 50 --fps 25 \
   --save-output \
   --prompt "An architect draws a precise line on paper."
 ```
+</Tab>
+</Tabs>
 
-On one H200, the Python pipeline used **54.47 GiB** for 2 seconds (50 frames, 16 steps including decoding) and **65.46 GiB** for the first 6 steps of a 5-second clip (126 frames, before decoding). We sampled peaks with NVML under a 90 GiB PyTorch allocator limit.
+### NVFP4 experts on Blackwell
+
+Use TP 1, `quality="high"` and FlashInfer with CuTe DSL. RTX Blackwell also requires `B12xMoEWrapper`. Choose one Base checkpoint:
+
+- With `sand-ai/MAGI-2`, SGLang quantizes routed experts at load time. Dense projections keep their original precision.
+- With [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4), SGLang reads packed experts directly. Some dense projections also retain quantization error. Replace the Base download with `hf download mesmertech/MAGI-2-NVFP4 --revision 95c0f349df0df9356a58e0f1babaa47ace4782fa --local-dir "$MODEL_PATH/base"`.
+
+All three tiers share weights. Change `SGLANG_MAGI2_BASE_TIER` and restart the server to switch.
+
+- `nvfp4_cost` keeps BF16 activations for the first two steps and all audio and text tokens. Later video tokens use FP4.
+- `nvfp4_w4a4` uses FP4 activations throughout. Check speech quality before deployment.
+- `nvfp4_w4a16` uses BF16 activations throughout. Allow extra workspace and compute for unpacking.
+
+On four B300s or B200s with all 40 layers resident, replace `fp8_experts_fast` with `nvfp4_cost` in the [B300 example](#launch-examples). See [NVFP4 results](#nvfp4-on-blackwell) for speed and quality. For [one RTX GPU](#single-gpu-options), expert weights alone use about 243 GiB of RAM or file cache.
+
+### GPTQ INT4 experts
+
+Use [RadixArk/MAGI-2-INT4 V1](https://huggingface.co/RadixArk/MAGI-2-INT4) on local NVMe (271 GiB). This tier requires prepacked asymmetric INT4 experts with group size 64.
+
+```bash Download and verify the GPTQ INT4 checkpoint
+export INT4_DIR=/data/magi2-gptq
+export MODEL_PATH="$INT4_DIR/v1/MAGI-2-int4"
+hf download RadixArk/MAGI-2-INT4 --revision f40a2bb8c427bf91c435bab9a0bdda5f8ce08f21 \
+  --include 'v1/MAGI-2-int4/base/*' LICENSE NOTICE --local-dir "$INT4_DIR"
+(cd "$MODEL_PATH/base" && sha256sum -c SHA256SUMS)
+hf download sand-ai/MAGI-2 audio_latent_stats.safetensors --local-dir "$MODEL_PATH/base"
+```
+
+Keep this `MODEL_PATH` and download only the [companion components](#prepare-the-checkpoint) to avoid overwriting the GPTQ index. Set `N` to the GPU count.
+
+```bash Two H200s, 5-second clip with automatic placement
+N=2
+PYTORCH_ALLOC_CONF=expandable_segments:True SGLANG_MAGI2_BASE_TIER=gptq_int4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus "$N" --ulysses-degree "$N" --tp-size 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off --disable-conditioning-cache \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 126 --fps 25 \
+  --save-output --prompt 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.'
+```
+
+- **H200** defaults to automatic placement. Four GPUs keep sharded experts resident. One or two GPUs stream them from host memory.
+- **RTX** users can follow the [single-GPU commands](#single-gpu-options). For multiple 5090s, add the same three layerwise offload flags to the command above.
 
 ### Three starting configurations
 
@@ -647,6 +760,54 @@ grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses
 - **Timing** measures the slowest rank from pipeline entry through audio and video decoding. It excludes model loading, HTTP and MP4 encoding. Each row is a single observation following a shorter request. The B300 Sol row uses a repeat (144.47 s on the first request after reloading). Four H200s ran D2 first. Eight H200s ran D4 after D2. Warm each configuration separately before comparing steady-state latency.
 - **Memory** is the highest `torch.cuda.max_memory_allocated()` across ranks. It excludes unused allocator reservations and external buffers. Caching video KV can increase memory use even with smaller weights.
 - **Quality** compares against the same input on the same hardware in BF16 before encoding. PSNR uses global RGB error over all frames. LPIPS uses AlexNet v0.1 on 25 evenly spaced full-resolution frames. PCM cosine compares aligned stereo waveforms. These metrics measure similarity to one output. Listen to the audio and check identity and motion separately.
+</Accordion>
+
+### NVFP4 on Blackwell
+
+For a 5-second clip with audio, S5 cut mixed NVFP4 latency from **75.85 s to 55.02 s**. S5 computes 11 video steps and all 16 audio steps. Other rows compute 16 of each.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Tier</th><th>Time</th><th>Allocated / NVML (GiB per GPU)</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <tbody>
+    <tr><td>4 × B300</td><td>BF16</td><td>89.81 s</td><td>209.21 / 216.53</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>4 × B300</td><td>W4A4</td><td>74.42 s</td><td>109.64 / 114.00</td><td>17.37 dB</td><td>0.4298</td><td>0.9193</td></tr>
+    <tr><td>4 × B300</td><td>Mixed</td><td>75.85 s</td><td>120.13 / 124.97</td><td>18.64 dB</td><td>0.3214</td><td>0.9768</td></tr>
+    <tr><td>4 × B300</td><td>W4A16</td><td>81.76 s</td><td>120.13 / 124.49</td><td>18.78 dB</td><td>0.3172</td><td>0.9841</td></tr>
+    <tr><td>4 × B300</td><td>FP8 + S5</td><td>53.89 s</td><td>169.79 / 177.06</td><td>18.31 dB</td><td>0.3265</td><td>0.9944</td></tr>
+    <tr><td>4 × B300</td><td>Mixed + S5</td><td>55.02 s</td><td>127.27 / 133.59</td><td>18.71 dB</td><td>0.3203</td><td>0.9764</td></tr>
+    <tr><td>1 × RTX PRO 6000</td><td>W4A4</td><td>1809.67 s</td><td>53.08 / 60.68</td><td>16.60 dB</td><td>0.4843</td><td>0.3031</td></tr>
+    <tr><td>1 × RTX 5090</td><td>W4A4</td><td>3322.43 s</td><td>22.35 / 28.80</td><td>14.35 dB</td><td>0.5791</td><td>0.9304</td></tr>
+  </tbody>
+</table>
+
+On the same B300 build with S5, mixed NVFP4 saved **42.53 GiB** of allocated memory per GPU over FP8 and took 1.16 s longer. The table shows a later mixed run with identical raw audio and video.
+
+<Accordion title="NVFP4 measurement details">
+- **B300** used official BF16 weights. NVFP4 quantized experts at load time with 40 resident layers. The earlier BF16 reference kept 30. For a separate three-image request, mixed + S5 took 64.13 s versus 103.89 s for BF16 (136.38 GiB peak NVML, 17.49 dB PSNR, 0.3562 LPIPS, 0.9862 PCM cosine).
+- **RTX** used community weights, resident dense layers on PRO 6000 and layerwise offload on 5090. Check speech timing with W4A4.
+- We timed 126 frames at 720p, 25 fps, seed 17 and FlashAttention, including decoding but excluding loading and file encoding. B300 candidates used the second request and RTX used a short warm-up. Metrics compare all frames and unaligned stereo PCM with B300 BF16.
+</Accordion>
+
+### GPTQ INT4 on Hopper and RTX Blackwell
+
+The [GPTQ example](#gptq-int4-experts) targets 5 seconds at 720p with audio and Cache-DiT off. Times include decoding and exclude loading and MP4 encoding. **≈** marks estimates from short runs. Memory peaks are measured and may rise during full runs.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Time (16 steps)</th><th>Peak allocated / NVML (GiB per GPU)</th></tr></thead>
+  <tbody>
+    <tr><td>1 × H200</td><td>1403.61 s</td><td>62.67 / 65.37</td></tr>
+    <tr><td>2 × H200</td><td>≈ 12 min</td><td>52.04 / 61.29</td></tr>
+    <tr><td>4 × H200</td><td>160.71 s</td><td>104.05 / 111.09</td></tr>
+    <tr><td>1 × RTX 5090</td><td>≈ 48 min</td><td>21.66 / 27.64</td></tr>
+    <tr><td>2 × RTX 5090</td><td>≈ 21 min</td><td>19.14 / 26.24</td></tr>
+    <tr><td>4 × RTX 5090</td><td>≈ 14 min</td><td>14.24 / 21.54</td></tr>
+  </tbody>
+</table>
+
+<Accordion title="GPTQ estimates and short checks">
+We added 14 mean step times to each two-step request. The single RTX 5090 estimate is especially uncertain (146 s and 214 s per step). Only the dual-H200 run used automatic placement.
+
+The RTX PRO 6000 memory check used one step at 896 × 512 and 13 frames. Median latency was 36.08 s over three warm runs with cached text.
 </Accordion>
 
 <a id="sol-mi355x-results" />
