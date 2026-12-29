@@ -109,6 +109,14 @@ class TestLocalityPacking(CustomTestCase):
                 layout, inverse, new_copies = rebalance_experts(
                     *args, EplbAlgorithm.deepseek_locality, previous_layout=previous
                 )
+                # A layer's exchanges must not depend on its neighbors.
+                first, _, _ = rebalance_experts(
+                    counts[:, :1],
+                    *args[1:],
+                    EplbAlgorithm.deepseek_locality,
+                    previous_layout=previous[:1],
+                )
+                self.assertTrue(torch.equal(layout[:1], first))
                 self.assertTrue(torch.equal(new_copies, copies))
                 replicated = (copies > 1).gather(1, base)
                 self.assertTrue(torch.equal(layout[replicated], base[replicated]))

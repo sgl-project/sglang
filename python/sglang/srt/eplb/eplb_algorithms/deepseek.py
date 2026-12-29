@@ -192,24 +192,25 @@ def rebalance_experts_hierarchical(
 def _reduce_migrations(
     previous: np.ndarray, proposed: np.ndarray, weight: np.ndarray, num_gpus: int
 ) -> np.ndarray:
-    """Keep singleton experts local without increasing the layer's peak load.
-
-    Work one layer at a time. Each incoming singleton examines only the slots
-    on its old rank, bounding the candidate table by slots * slots_per_rank.
-    Replicated experts stay in the exact slots chosen by the solver.
-    """
-    slots = np.arange(len(proposed))
-    capacity = len(slots) // num_gpus
+    """Keep singleton experts local without increasing any layer's peak load."""
+    layers, width = proposed.shape
+    capacity = width // num_gpus
+    # Give each layer disjoint expert and rank ranges, so no swap can cross
+    # layers. Each incoming expert examines only its old rank's slots.
+    offset = np.arange(layers)[:, None] * weight.shape[1]
+    old = (previous + offset).ravel()
+    plan = (proposed + offset).ravel()
+    slots = np.arange(plan.size)
     rank = slots // capacity
-    copies = np.bincount(proposed, minlength=len(weight))
-    unique = (copies == 1) & (np.bincount(previous, minlength=len(weight)) == 1)
-    old_slot = np.zeros(len(weight), dtype=np.int64)
-    old_slot[previous] = slots  # Only read for singletons.
-    owner = old_slot[proposed] // capacity
-    incoming = unique[proposed] & (owner != rank)
-    slot_load = weight[proposed] / copies[proposed]
-    load = slot_load.reshape(num_gpus, capacity).sum(axis=1)
-    room = load.max() - load
+    copies = np.bincount(plan, minlength=weight.size)
+    unique = (copies == 1) & (np.bincount(old, minlength=weight.size) == 1)
+    old_slot = np.zeros(weight.size, dtype=np.int64)
+    old_slot[old] = slots  # Only read for singletons.
+    owner = old_slot[plan] // capacity
+    incoming = unique[plan] & (owner != rank)
+    slot_load = weight.ravel()[plan] / copies[plan]
+    load = slot_load.reshape(layers, num_gpus, capacity).sum(axis=2)
+    room = (load.max(axis=1, keepdims=True) - load).ravel()
 
     # Both slots must need a transfer. Swapping x back to its owner saves
     # one transfer, or two if the other slot also returns to its owner.
@@ -217,19 +218,19 @@ def _reduce_migrations(
     y = owner[x, None] * capacity + np.arange(capacity)
     delta = slot_load[x, None] - slot_load[y]
     pairs, columns = np.nonzero(
-        incoming[y]
-        # A reciprocal pair is found from both ends. Consider it only once.
-        & ((owner[y] != rank[x, None]) | (x[:, None] < y))
-        & (delta <= room[owner[x], None])
-        & (-delta <= room[rank[x], None])
+        incoming[y] & (delta <= room[owner[x], None]) & (-delta <= room[rank[x], None])
     )
     left, right = x[pairs], y[pairs, columns]
-    change = delta[pairs, columns]
+    # A reciprocal pair is found from both ends. Consider it only once.
     reciprocal = owner[right] == rank[left]
+    keep = ~reciprocal | (left < right)
+    left, right = left[keep], right[keep]
+    change = slot_load[left] - slot_load[right]
     # Prefer reciprocal swaps, then smaller load changes, then slot order.
-    order = np.lexsort((np.abs(change), ~reciprocal))
-    result = proposed.copy()
-    used = bytearray(len(slots))
+    order = np.lexsort((np.abs(change), ~reciprocal[keep]))
+    result = plan.tolist()
+    headroom = room.tolist()
+    used = bytearray(plan.size)
     for i, j, diff in zip(
         left[order].tolist(), right[order].tolist(), change[order].tolist(), strict=True
     ):
@@ -237,23 +238,24 @@ def _reduce_migrations(
             continue
         # Other swaps may already have consumed this rank's headroom.
         a, b = j // capacity, i // capacity
-        if diff > room[a] or -diff > room[b]:
+        if diff > headroom[a] or -diff > headroom[b]:
             continue
-        room[a] -= diff
-        room[b] += diff
+        headroom[a] -= diff
+        headroom[b] += diff
         result[i], result[j] = result[j], result[i]
         used[i] = used[j] = 1
 
     # Within each rank, reuse the old slot when it too holds a singleton.
     # Each restored slot removes one source and one destination on that rank.
+    result = np.asarray(result)
     movable = unique[result]
     original = old_slot[result]
     local = movable & movable[original] & (original // capacity == rank)
     free = movable.copy()
     free[original[local]] = False
     result[free] = result[movable & ~local]
-    result[original[local]] = previous[original[local]]
-    return result
+    result[original[local]] = old[original[local]]
+    return result.reshape(layers, width) - offset
 
 
 def rebalance_experts(
@@ -297,10 +299,20 @@ def rebalance_experts(
     if previous_layout is not None:
         # Swapped slots are singletons, so phyrank stays zero and the
         # existing inverse-map scatter below uses the new positions.
-        for old, proposed, load in zip(
-            previous_layout.cpu().numpy(), phy2log.numpy(), weight.numpy(), strict=True
-        ):
-            proposed[:] = _reduce_migrations(old, proposed, load, num_gpus)
+        if previous_layout.shape != phy2log.shape:
+            raise ValueError(
+                "Locality packing requires the same number of layers and slots"
+            )
+        old = previous_layout.cpu().numpy()
+        proposed = phy2log.numpy()
+        # Limit temporary pair tables to 64K entries or one layer, whichever is larger.
+        pairs_per_layer = num_replicas * (num_replicas // num_gpus)
+        batch = max(1, 65536 // pairs_per_layer)
+        for start in range(0, num_layers, batch):
+            part = slice(start, start + batch)
+            proposed[part] = _reduce_migrations(
+                old[part], proposed[part], weight[part].numpy(), num_gpus
+            )
     maxlogcnt = logcnt.max().item()
     log2phy: torch.Tensor = torch.full(
         (num_layers, num_logical_experts, maxlogcnt),
