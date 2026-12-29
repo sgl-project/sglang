@@ -35,10 +35,10 @@ from sglang.srt.configs.bailing_hybrid import (
 from sglang.srt.configs.draft_model_config import configure_draft_model
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import ERNIE5_5_ARCHS
-from sglang.srt.configs.model_constants import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
+from sglang.srt.configs.model_constants import INKLING2_ARCHS
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
@@ -1669,7 +1669,9 @@ class ModelConfig:
             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
             self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim
             self.v_head_dim = self.hf_text_config.v_head_dim
-            if _is_dots3_config(self.hf_text_config):
+            from sglang.srt.configs.dots3 import Dots3Config
+
+            if isinstance(self.hf_text_config, Dots3Config):
                 self.swa_kv_lora_rank = self.hf_text_config.swa_kv_lora_rank
                 self.swa_qk_rope_head_dim = self.hf_text_config.swa_qk_rope_head_dim
             else:

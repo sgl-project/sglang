@@ -36,15 +36,28 @@ _INTERLEAVE_MODELS: set[str] = {
 }
 
 
+def _get_mambaish_config():
+    fn = globals().get("mambaish_config")
+    if fn is None:
+        from sglang.srt.configs.hybrid_arch import mambaish_config as fn
+    return fn
+
+
+def __getattr__(name: str) -> Any:
+    if name == "mambaish_config":
+        from sglang.srt.configs.hybrid_arch import mambaish_config
+
+        return mambaish_config
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
     cfg, view = resolving_view(server_args), resolved_view(server_args)
     if not cfg.enable_prefill_cp or view.attn_cp_size <= 1:
         return
     arch = model.hf_config.architectures[0]
     if arch not in _SUPPORTED_MODELS:
-        from sglang.srt.configs.hybrid_arch import mambaish_config
-
-        if mambaish_config(model) is not None:
+        if _get_mambaish_config()(model) is not None:
             raise ValueError(
                 f"Linear-attention prefill CP is not integrated with {arch}."
             )
@@ -140,7 +153,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             "SGLANG_DISAGG_STAGING_BUFFER is not supported with CP-TP group sharing."
         )
 
-    linear_config = mambaish_config(model)
+    linear_config = _get_mambaish_config()(model)
     if arch in ("KimiK3LinearForCausalLM", "KimiK3ForConditionalGeneration"):
         prefill_backend, _ = attention_backends_of(view)
         if prefill_backend not in ("fa3", "fa4"):

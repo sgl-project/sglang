@@ -392,6 +392,13 @@ class _LazyConfigRegistry(Mapping):
     ) -> None:
         self._registered.add(name)
         try:
+            from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+            if name in getattr(CONFIG_MAPPING, "_extra_content", ()):
+                return
+        except ImportError:
+            pass
+        try:
             if exist_ok:
                 AutoConfig.register(name, cls, exist_ok=True)
             else:
@@ -419,7 +426,9 @@ def _install_autoconfig_lazy_hook() -> None:
 
     def _lazy_getitem(self, key):
         if self is CONFIG_MAPPING and isinstance(key, str):
-            if key in _CONFIG_REGISTRY or key in _AUTOCONFIG_ONLY_SPECS:
+            if key not in self._extra_content and (
+                key in _CONFIG_REGISTRY or key in _AUTOCONFIG_ONLY_SPECS
+            ):
                 _CONFIG_REGISTRY.ensure_registered(key)
         return orig_getitem(self, key)
 

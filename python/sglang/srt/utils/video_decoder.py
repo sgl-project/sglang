@@ -13,6 +13,8 @@ _VIDEO_DECODER_CLS = None
 
 
 def _get_backend() -> str:
+    if "_BACKEND" in globals():
+        return globals()["_BACKEND"]
     global _BACKEND_CACHE, _VIDEO_DECODER_CLS
     if _BACKEND_CACHE is None:
         try:
@@ -25,14 +27,21 @@ def _get_backend() -> str:
     return _BACKEND_CACHE
 
 
+def _get_video_decoder_cls():
+    if "VideoDecoder" in globals():
+        return globals()["VideoDecoder"]
+    _get_backend()
+    return _VIDEO_DECODER_CLS
+
+
 def __getattr__(name: str):
     if name == "_BACKEND":
         return _get_backend()
     if name == "VideoDecoder":
-        _get_backend()
-        if _VIDEO_DECODER_CLS is None:
+        cls = _get_video_decoder_cls()
+        if cls is None:
             raise AttributeError(name)
-        return _VIDEO_DECODER_CLS
+        return cls
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -86,14 +95,15 @@ class VideoDecoderWrapper:
                 # so pin the GPU this thread selected.
                 kwargs["device"] = f"cuda:{torch.cuda.current_device()}"
             self._tc_kwargs = kwargs
+            video_decoder_cls = _get_video_decoder_cls()
             try:
-                self._decoder = _VIDEO_DECODER_CLS(source, **kwargs)
+                self._decoder = video_decoder_cls(source, **kwargs)
             except RuntimeError:
                 if "device" in kwargs:
                     logger.warning("CUDA video decoding failed, falling back to CPU.")
                     kwargs.pop("device")
                     self._tc_kwargs = kwargs
-                    self._decoder = _VIDEO_DECODER_CLS(source, **kwargs)
+                    self._decoder = video_decoder_cls(source, **kwargs)
                 else:
                     raise
         else:
@@ -200,8 +210,7 @@ class VideoDecoderWrapper:
         chunks = [list(c) for c in np.array_split(indices, num_threads) if len(c) > 0]
         source = self._source
         kwargs = self._tc_kwargs
-        _get_backend()
-        video_decoder_cls = _VIDEO_DECODER_CLS
+        video_decoder_cls = _get_video_decoder_cls()
 
         def _decode_chunk(chunk):
             d = video_decoder_cls(source, **kwargs)

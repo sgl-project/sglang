@@ -116,6 +116,58 @@ class TestParentLazyImports(unittest.TestCase):
             self.assertIs(QUANTIZATION_METHODS["_test_dummy_quant"], sentinel)
         self.assertNotIn("_test_dummy_quant", QUANTIZATION_METHODS)
 
+    def test_explicit_autoconfig_registration_is_not_overwritten(self):
+        from transformers import AutoConfig, PretrainedConfig
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        from sglang.srt.hf_transformers.common import (
+            _CONFIG_REGISTRY,
+            ensure_config_registered,
+        )
+
+        class _CustomOverrideConfig(PretrainedConfig):
+            model_type = "kimi_k2"
+
+        key = "kimi_k2"
+        had_extra = key in CONFIG_MAPPING._extra_content
+        prev_extra = CONFIG_MAPPING._extra_content.get(key)
+        was_registered = key in _CONFIG_REGISTRY._registered
+        try:
+            _CONFIG_REGISTRY._registered.discard(key)
+            AutoConfig.register(key, _CustomOverrideConfig, exist_ok=True)
+            self.assertIs(CONFIG_MAPPING[key], _CustomOverrideConfig)
+            ensure_config_registered(key)
+            self.assertIs(CONFIG_MAPPING[key], _CustomOverrideConfig)
+        finally:
+            if had_extra:
+                CONFIG_MAPPING._extra_content[key] = prev_extra
+            else:
+                CONFIG_MAPPING._extra_content.pop(key, None)
+            if was_registered:
+                _CONFIG_REGISTRY._registered.add(key)
+            else:
+                _CONFIG_REGISTRY._registered.discard(key)
+
+    def test_video_decoder_backend_patch_overrides_lazy_cache(self):
+        from sglang.srt.utils import video_decoder
+
+        with mock.patch.object(video_decoder, "_BACKEND", "decord"):
+            self.assertEqual(video_decoder._get_backend(), "decord")
+        with mock.patch.multiple(
+            video_decoder,
+            _BACKEND="torchcodec",
+            VideoDecoder=object,
+            create=True,
+        ):
+            self.assertEqual(video_decoder._get_backend(), "torchcodec")
+            self.assertIs(video_decoder._get_video_decoder_cls(), object)
+
+    def test_cp_tp_group_sharing_hook_mambaish_config_patchable(self):
+        from sglang.srt.arg_groups import cp_tp_group_sharing_hook as hook
+
+        with mock.patch.object(hook, "mambaish_config", return_value=None) as patched:
+            self.assertIs(hook.mambaish_config, patched)
+
 
 if __name__ == "__main__":
     unittest.main()
