@@ -181,6 +181,26 @@ def _select_draft_decode_graph_runner_cls(
     )
 
 
+def _resolve_draft_probs_max_bs() -> int:
+    """Rows the shared draft-probs buffer needs, or 0 when nothing writes there.
+
+    Only a captured decode graph takes it, so the decode graph's largest batch
+    bounds it -- not max_running_requests, which it used to inherit from the
+    topk=1 preallocs. A module function, since the shared EAGLE test harness
+    borrows the rebuild below unbound.
+    """
+    # Shared with the graph page tables, and validated on the same hardware;
+    # zero rows here means every draft stacks into its own tensor.
+    if not _is_hip:
+        return 0
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    graph_config = get_exec().graph.cuda_graph_config
+    if graph_config is None or graph_config.decode.backend == Backend.DISABLED:
+        return 0
+    return graph_config.decode.max_bs
+
+
 class EAGLEWorkerV2(BaseSpecWorker):
     # Class defaults keep __new__-based unit-test harnesses and subclasses on stock values.
     draft_lm_head_nvfp4: bool = False
@@ -518,7 +538,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 device=self.device,
             )
         )
-        self._draft_probs_max_bs = self._resolve_draft_probs_max_bs()
+        self._draft_probs_max_bs = _resolve_draft_probs_max_bs()
 
     def _init_dsa_index_share_state(self) -> None:
         # Populate DSA index-share fields from the draft runner's hf_config.
@@ -1085,27 +1105,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return torch.stack(draft_probs_list, dim=1)
         self._draft_probs_aliased = True
         return torch.stack(draft_probs_list, dim=1, out=out[:bs])
-
-    def _resolve_draft_probs_max_bs(self) -> int:
-        """Rows the shared draft-probs buffer needs, or 0 when nothing writes there.
-
-        Only a captured decode graph takes it, so the decode graph's largest batch
-        bounds it -- not max_running_requests, which it used to inherit from the
-        topk=1 preallocs. Resolved alongside those buffers, so a sampled eager round
-        reads one int instead of the graph config, a worker built without them keeps
-        the class default of 0, and an adaptive-spec capture override is picked up on
-        the rebuild it already does.
-        """
-        # Shared with the graph page tables, and validated on the same hardware;
-        # zero rows here means every draft stacks into its own tensor.
-        if not _is_hip:
-            return 0
-        from sglang.srt.model_executor.cuda_graph_config import Backend
-
-        graph_config = get_exec().graph.cuda_graph_config
-        if graph_config is None or graph_config.decode.backend == Backend.DISABLED:
-            return 0
-        return graph_config.decode.max_bs
 
     def _draft_forward_idle(
         self, forward_batch: ForwardBatch, spec_info: EagleDraftInput
