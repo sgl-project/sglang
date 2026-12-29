@@ -70,7 +70,7 @@ def fp8_indexer_exact_topk(
 
     Runs the exact-ReLU candidate indexer + deterministic fp32 candidate top-k,
     then launches a GPU-conditional SM100 Tensor-Core exact fallback for any
-    flagged rows (cap overflow, undersampling, NaN, or >256 pivot ties) without
+    flagged rows (cap overflow, undersampling, NaN, or >1024 pivot ties) without
     synchronizing with the host. Returns ``(out, overflow, bad_count)``.
     """
     device = q_fp8.device
@@ -98,6 +98,7 @@ def fp8_indexer_exact_topk(
         overflow=cands.overflow,
         bad_rows=bad_rows,
         bad_count=bad_count,
+        deterministic=True,
     )
     fp8_indexer_exact_fallback(
         q_fp8,

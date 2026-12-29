@@ -45,6 +45,7 @@ from sglang.srt.observability.request_dump import (
     crash_dump_hostname,
     dumping,
     write_crash_dump,
+    write_rust_request_dump,
 )
 from sglang.srt.observability.startup_time import build_engine_startup_time
 from sglang.srt.runtime_context import (
@@ -718,6 +719,7 @@ class RustServer:
         )
 
         instance._watch_fatal_failure()
+        instance._write_request_dumps()
         # The base server handle: a package's extension handle may wrap it, and
         # only the base server owns the custom-warmup readiness gate.
         instance.warmup_thread = start_rust_server_warmups(
@@ -769,6 +771,38 @@ class RustServer:
         thread = threading.Thread(
             target=watch, name="rust-server-failure-watch", daemon=True
         )
+        thread.start()
+        return thread
+
+    def _write_request_dumps(self) -> threading.Thread:
+        """Write the request dumps ``/configure_logging`` turns on
+        (``dump_requests_folder``), each as it falls due, until the server shuts
+        down. The thread stays out of the scheduler loop's way: it waits and
+        writes without the GIL, on the server's cores."""
+
+        def write() -> None:
+            if self.server_cores is not None:
+                try:
+                    os.sched_setaffinity(0, self.server_cores)
+                except OSError as e:
+                    logger.warning(
+                        "rust server: cannot confine the request dump thread to "
+                        "server cores: %s",
+                        e,
+                    )
+            while (dump := self.server.wait_request_dump()) is not None:
+                num_requests = dump.num_requests
+                try:
+                    filename = write_rust_request_dump(
+                        dump, self.server_args, self._resolved_config()
+                    )
+                    logger.info(f"Dumped {num_requests} requests to {filename}")
+                except Exception:
+                    logger.exception(
+                        f"rust server: failed to dump {num_requests} requests"
+                    )
+
+        thread = threading.Thread(target=write, name="request-dump", daemon=True)
         thread.start()
         return thread
 
@@ -952,19 +986,12 @@ class RustServer:
         unfinished = [rebuilt.record(r, finished=False) for r in snapshot["unfinished"]]
         if not finished and not unfinished:
             return
-        try:
-            resolved_config = get_context().resolved_server_args_dict(
-                self.server_args.resolved_dict()
-            )
-        except Exception as e:
-            logger.error(f"Failed to snapshot the resolved config for the dump: {e!r}")
-            resolved_config = None
         filename = write_crash_dump(
             folder,
             crash_dump_hostname(),
             finished + unfinished,
             server_args=self.server_args,
-            resolved_config=resolved_config,
+            resolved_config=self._resolved_config(),
             watermark_config=self.server_args.watermark_config,
             # Every process that hosts a listener dumps its own requests.
             filename_suffix=f"_{os.getpid()}",
@@ -973,6 +1000,17 @@ class RustServer:
             f"Dumped {len(finished)} finished and {len(unfinished)} unfinished "
             f"requests before crash to {filename}"
         )
+
+    def _resolved_config(self) -> Optional[Dict[str, Any]]:
+        """The config in effect for a dump, or None when it cannot be
+        serialized: a dump is worth having even without it."""
+        try:
+            return get_context().resolved_server_args_dict(
+                self.server_args.resolved_dict()
+            )
+        except Exception as e:
+            logger.error(f"Failed to snapshot the resolved config for the dump: {e!r}")
+            return None
 
     def mm_transport_stats(self) -> Dict[str, int]:
         """Snapshot of the zero-copy accounting at the multimodal hand-off

@@ -289,7 +289,9 @@ def test_fp32_deterministic_and_exact_fallback():
         p = torch.randperm(n, device="cuda", generator=gen)
         perm_s[r, :n], perm_i[r, :n] = scores[r, :n][p], indices[r, :n][p]
     out_p = torch.empty_like(ref)
-    topk_candidates(perm_s, perm_i, count, thr, out_p, out_offsets=off)
+    topk_candidates(
+        perm_s, perm_i, count, thr, out_p, out_offsets=off, deterministic=True
+    )
     assert torch.equal(out_p, ref)
 
     torch.manual_seed(114)

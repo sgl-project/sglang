@@ -45,6 +45,7 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
         ),
         page_size=16,
         tree_cache=None,
+        _mm_processor=None,
         rust_server_tokenizer_path=lambda: "tokenizer",
         tokenizer=None,
         max_total_num_tokens=1024,
@@ -90,6 +91,8 @@ def test_deployment_info_reports_listener_dp_rank(server_args, ranks, expected):
         PlaintextListenerRoutes=SimpleNamespace(All="all", Probe="probe"),
         ModelConfig=MagicMock(return_value="model-config"),
         DefaultSamplingParams=MagicMock(return_value="sampling-defaults"),
+        RequestLogConfig=MagicMock(),
+        RuntimeLoggingConfig=MagicMock(),
         ServerArgs=MagicMock(return_value="server-args"),
     )
     with (
@@ -148,6 +151,7 @@ def test_dp_leaders_reuse_node_local_ports(
         patch.object(rust_server, "_build_server_args"),
         # A mock server would report a startup failure and signal the parent.
         patch.object(rust_server.RustServer, "_watch_fatal_failure"),
+        patch.object(rust_server.RustServer, "_write_request_dumps"),
     ):
         parallel = get_parallel()
         ports = []
@@ -182,6 +186,7 @@ def test_plain_dp_replicas_bind_their_own_ports():
         patch.object(rust_server, "_build_server_args"),
         # A mock server would report a startup failure and signal the parent.
         patch.object(rust_server.RustServer, "_watch_fatal_failure"),
+        patch.object(rust_server.RustServer, "_write_request_dumps"),
     ):
         scheduler = SimpleNamespace(
             server_args=SimpleNamespace(),
@@ -244,6 +249,7 @@ def test_node_listeners_name_every_listener_on_the_node(server_args, leaders):
         patch.object(rust_server, "_build_server_args"),
         # A mock server would report a startup failure and signal the parent.
         patch.object(rust_server.RustServer, "_watch_fatal_failure"),
+        patch.object(rust_server.RustServer, "_write_request_dumps"),
     ):
         parallel = get_parallel()
         reported = []
@@ -308,6 +314,7 @@ def test_node_listener_ports_match_what_each_listener_binds(
         patch.object(rust_server, "_build_server_args"),
         # A mock server would report a startup failure and signal the parent.
         patch.object(rust_server.RustServer, "_watch_fatal_failure"),
+        patch.object(rust_server.RustServer, "_write_request_dumps"),
     ):
         for node_rank, listeners in enumerate(listeners_by_node):
             with get_context().override_server_args(

@@ -5,6 +5,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
+from sglang.srt.utils.device import cpu_has_amx_support, is_cpu
+
+_is_cpu = is_cpu() and cpu_has_amx_support()
+if _is_cpu:
+    import sgl_kernel  # noqa: F401
 
 
 def _infer_dsa_dims(dim_quant: int, tile_size: int = 128) -> tuple[int, int]:
@@ -181,6 +186,11 @@ def dequantize_k_cache_paged_dsa(
     Returns:
         output: [num_tokens, 1, dim_nope + dim_rope], the de-quantized k-cache
     """
+    if _is_cpu:
+        return torch.ops.sgl_kernel.dequantize_k_cache_paged_dsa_cpu(
+            quant_k_cache, page_table_1_flattened, group_size
+        )
+
     dim_quant = quant_k_cache.shape[-1]
     dim_nope, dim_rope = _infer_dsa_dims(dim_quant)
 
