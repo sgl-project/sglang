@@ -177,10 +177,8 @@ class IndexedReqList(ReqList):
     def set_on_leave(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
         self._on_leave = callback
 
-    def _compact(self) -> None:
+    def _retained_items(self) -> List[Any]:
         n = self._num_left
-        if not n:
-            return
         items = self._items
         req_of = self._req_of
         # FCFS usually drains a prefix. The departure count lets us prove
@@ -194,10 +192,13 @@ class IndexedReqList(ReqList):
                 req_of(items[i]).owner_list is self for i in range(n, len(items))
             )
         if left_from_head:
-            self._items = items[n:]
-        else:
-            self._items = [item for item in items if req_of(item).owner_list is self]
-        self._num_left = 0
+            return items[n:]
+        return [item for item in items if req_of(item).owner_list is self]
+
+    def _compact(self) -> None:
+        if self._num_left:
+            self._items = self._retained_items()
+            self._num_left = 0
 
     def _join(self, items: Iterable, *, at: Optional[int] = None) -> None:
         """Add the given items in order: at the back, or before position `at`."""
