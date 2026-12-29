@@ -205,8 +205,11 @@ class _AscendKDAExtendKernel:
                 lower_bound=lower_bound,
             ).contiguous()
             beta = beta.float().sigmoid().contiguous()
-            q = l2norm_fwd(q.contiguous())
-            k = l2norm_fwd(k.contiguous())
+            # l2norm_fwd natively handles last-dim-contiguous strided Q/K views
+            # from mixed_qkv.split(...).unflatten(...).unsqueeze(0), avoiding two
+            # full-tensor .contiguous() copies before normalization.
+            q = l2norm_fwd(q)
+            k = l2norm_fwd(k)
             v = v.contiguous()
         # chunk_kda_fwd accepts one initial state per logical sequence, while
         # SGLang owns a slot-indexed persistent pool. Gather the active slots in

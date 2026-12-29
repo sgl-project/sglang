@@ -10,7 +10,9 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.utils import input_guard
+from sglang.srt.utils import is_npu
 
+_is_npu = is_npu()
 BT_LIST = [8, 16, 32, 64, 128]
 
 
@@ -36,7 +38,7 @@ def l2norm_fwd_kernel1(
     mask = cols < D
     b_x = tl.load(x + cols, mask=mask, other=0.0).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=0)
-    b_rstd = 1 / tl.sqrt(b_var + eps)
+    b_rstd = tl.rsqrt(b_var + eps)
     # tl.store(Rstd + i_t, rstd)
     # Normalize and apply linear transformation
     b_y = b_x * b_rstd
@@ -69,44 +71,132 @@ def l2norm_fwd_kernel(
     p_y = y + o_t[:, None] * D + o_d[None, :]
     b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=1)
-    b_y = b_x / tl.sqrt(b_var + eps)[:, None]
+    b_rstd = tl.rsqrt(b_var + eps)
+    b_y = b_x * b_rstd[:, None]
     tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
+
+
+@triton.jit(do_not_specialize=["N_TOK", "stride_t", "stride_h"])
+def l2norm_fwd_strided_3d_kernel(
+    x,
+    y,
+    eps,
+    N_TOK,
+    stride_t,
+    stride_h,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BT: tl.constexpr,
+    BD: tl.constexpr,
+):
+    """Fused strided [N_TOK, H, D] (stride_d == 1) -> contiguous L2-norm."""
+    i_blk = tl.program_id(0).to(tl.int64)
+    T = N_TOK * H
+    o_row = i_blk * BT + tl.arange(0, BT)
+    o_d = tl.arange(0, BD)
+    m_x = (o_row[:, None] < T) & (o_d[None, :] < D)
+    tok = o_row // H
+    head = o_row % H
+    p_x = (
+        x
+        + tok[:, None].to(tl.int64) * stride_t
+        + head[:, None].to(tl.int64) * stride_h
+        + o_d[None, :]
+    )
+    b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
+    b_var = tl.sum(b_x * b_x, axis=1)
+    b_rstd = tl.rsqrt(b_var + eps)
+    b_y = b_x * b_rstd[:, None]
+    p_y = y + o_row[:, None].to(tl.int64) * D + o_d[None, :]
+    tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
+
+
+def _as_strided_3d_if_supported(x: torch.Tensor) -> Optional[torch.Tensor]:
+    """Return a 3D [N_TOK, H, D] view for last-dim-contiguous strided tensors.
+
+    Handles both 3D [N_TOK, H, D] and 4D+ [1, ..., N_TOK, H, D] views produced
+    by splitting packed QKV projections (e.g. ``mixed_qkv.split(...).unflatten(...).unsqueeze(0)``).
+    """
+    if x.ndim < 3 or x.stride(-1) != 1:
+        return None
+    x3 = x
+    while x3.ndim > 3 and x3.shape[0] == 1:
+        x3 = x3.squeeze(0)
+    if x3.ndim == 3:
+        return x3
+    return None
+
+
+def _select_npu_l2norm_bt(T: int, BD: int, *, strided: bool = False) -> int:
+    # Keep each FP32 tile <= 32 KB (double-buffered <= 64 KB << 192 KB Ascend UB).
+    max_bt = max(16, min(64, 32768 // (BD * 4)))
+    max_bt = 1 << (max_bt.bit_length() - 1)
+    if T >= 2048:
+        return max_bt
+    if strided:
+        return min(32, max_bt)
+    return 16
 
 
 def l2norm_fwd(
     x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None
 ):
     x_shape_og = x.shape
-    x = x.view(-1, x.shape[-1])
-    # allocate output
-    if output_dtype is None:
-        y = torch.empty_like(x)
-    else:
-        y = torch.empty_like(x, dtype=output_dtype)
-    assert y.stride(-1) == 1
-    T, D = x.shape[0], x.shape[-1]
-    # rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
+    D = x_shape_og[-1]
+    out_dtype = x.dtype if output_dtype is None else output_dtype
+    T = x.numel() // D if D > 0 else 0
+    if T == 0:
+        return torch.empty(x_shape_og, dtype=out_dtype, device=x.device)
+
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
     if D > BD:
         raise RuntimeError("This layer doesn't support feature dim >= 64KB.")
 
+    if not x.is_contiguous():
+        x3 = _as_strided_3d_if_supported(x) if D <= 512 else None
+        if x3 is not None:
+            N_tok, H, _ = x3.shape
+            y = torch.empty(x_shape_og, dtype=out_dtype, device=x.device)
+            BT = _select_npu_l2norm_bt(T, BD, strided=True) if _is_npu else 16
+            extra_kwargs = (
+                {"multibuffer": True} if _is_npu else {"num_warps": 8, "num_stages": 3}
+            )
+            l2norm_fwd_strided_3d_kernel[(triton.cdiv(T, BT),)](
+                x3,
+                y,
+                eps,
+                N_TOK=N_tok,
+                stride_t=x3.stride(0),
+                stride_h=x3.stride(1),
+                H=H,
+                D=D,
+                BD=BD,
+                BT=BT,
+                **extra_kwargs,
+            )
+            return y
+        x = x.contiguous()
+
+    x = x.view(-1, D)
+    y = torch.empty_like(x, dtype=out_dtype)
+    assert y.stride(-1) == 1
+
     if D <= 512:
-
-        def grid(meta):
-            return (triton.cdiv(T, meta["BT"]),)
-
-        l2norm_fwd_kernel[grid](
+        BT = _select_npu_l2norm_bt(T, BD, strided=False) if _is_npu else 16
+        extra_kwargs = (
+            {"multibuffer": True} if _is_npu else {"num_warps": 8, "num_stages": 3}
+        )
+        l2norm_fwd_kernel[(triton.cdiv(T, BT),)](
             x,
             y,
             eps,
             T=T,
             D=D,
             BD=BD,
-            BT=16,
-            num_warps=8,
-            num_stages=3,
+            BT=BT,
+            **extra_kwargs,
         )
     else:
         l2norm_fwd_kernel1[(T,)](
