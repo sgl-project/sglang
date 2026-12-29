@@ -1012,11 +1012,16 @@ class TestEntrypointAndEPDCacheSaltPropagation(unittest.IsolatedAsyncioTestCase)
                 self.assertEqual(batch.num_prefill_rows(), 0)
                 self.assertIsNone(_mm_prefill_cache_salts(batch))
 
-        for mm_inputs in (None, [None]):
-            with self.subTest(mm_inputs=mm_inputs):
+        for mode, mm_inputs in (
+            (ForwardMode.EXTEND, None),
+            (ForwardMode.EXTEND, [None]),
+            (ForwardMode.MIXED, None),
+            (ForwardMode.MIXED, [None]),
+        ):
+            with self.subTest(mode=mode, mm_inputs=mm_inputs):
                 batch = ScheduleBatch(
                     reqs=[_PoisonReq()],
-                    forward_mode=ForwardMode.EXTEND,
+                    forward_mode=mode,
                     multimodal_inputs=mm_inputs,
                 )
                 self.assertIsNone(_mm_prefill_cache_salts(batch))
