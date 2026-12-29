@@ -115,6 +115,16 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
                 json.loads(calls[0].parameters), {"city": city, "count": 42}
             )
 
+        # Optional[str] arrives as anyOf string/null; same preservation.
+        tools = _tools()
+        tools[0].function.parameters["properties"]["city"] = {
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        }
+        result = Xing4_0Detector().detect_and_parse(text, tools)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"city": city, "count": 42}
+        )
+
     def test_json_format_is_supported(self):
         text = _json_call("get_time", {"timezone": "UTC"})
 

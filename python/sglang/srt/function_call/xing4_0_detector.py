@@ -56,22 +56,43 @@ def _iter_tool_names(tools: Sequence[Tool]) -> List[str]:
     return sorted(names, key=len, reverse=True)
 
 
+def _schema_is_string(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> bool:
+    # Optional[str] arrives as anyOf [{type: string}, {type: null}] (the
+    # shape Pydantic generates), so resolve through schema compositions
+    # and local refs, skipping the null alternative.
+    if not isinstance(schema, Mapping) or depth > 10:
+        return False
+    arg_type = schema.get("type")
+    if isinstance(arg_type, str):
+        return arg_type == "string"
+    if isinstance(arg_type, Sequence):
+        return "string" in arg_type
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        return _schema_is_string(defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1)
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        alternatives = schema.get(keyword)
+        if not isinstance(alternatives, (list, tuple)):
+            continue
+        for alternative in alternatives:
+            if isinstance(alternative, Mapping) and alternative.get("type") == "null":
+                continue
+            return _schema_is_string(alternative, defs, depth + 1)
+    return False
+
+
 def _is_string_type(tool_name: str, arg_name: str, tools: Sequence[Tool]) -> bool:
     for tool in tools:
         if tool.function.name != tool_name:
             continue
-        properties = _tool_parameters(tool).get("properties", {})
+        parameters = _tool_parameters(tool)
+        properties = parameters.get("properties", {})
         if not isinstance(properties, Mapping):
             return False
-        arg_schema = properties.get(arg_name, {})
-        if not isinstance(arg_schema, Mapping):
-            return False
-        arg_type = arg_schema.get("type")
-        if isinstance(arg_type, str):
-            return arg_type == "string"
-        if isinstance(arg_type, Sequence):
-            return "string" in arg_type
-        return False
+        defs = parameters.get("$defs", {})
+        if not isinstance(defs, Mapping):
+            defs = {}
+        return _schema_is_string(properties.get(arg_name, {}), defs)
     return False
 
 
