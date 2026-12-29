@@ -3215,6 +3215,71 @@ class TestVerifyMetadataGate(CustomTestCase):
         self.assertFalse(hasattr(fm, "c1_loc"))
 
 
+class TestFusedCompressTailModeGate(CustomTestCase):
+    """Plain extend joins decode/verify on the fused compressed-tail path."""
+
+    def _run(self, mode_name):
+        backend = _low_ratio_backend()
+        layer = SimpleNamespace(
+            layer_id=3,
+            compress_ratio=2,
+            freqs_cis=torch.zeros(16, 32),
+            compressor=SimpleNamespace(
+                norm=SimpleNamespace(weight=torch.ones(512), eps=1e-6)
+            ),
+        )
+        n = 3
+        cache = torch.zeros(2, 4, 1, 288, dtype=torch.uint8)
+        backend.forward_metadata = SimpleNamespace(
+            positions_cmp_padding_c2=torch.zeros(n, dtype=torch.int64),
+            c2_loc=torch.zeros(n, dtype=torch.int32),
+        )
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_dsv41_fused_store_args=lambda layer_id: (cache,)
+        )
+        kv = torch.zeros(n, 512, dtype=torch.bfloat16)
+        batch = SimpleNamespace(forward_mode=_Mode(mode_name))
+        fused = MagicMock(return_value="LATENT")
+        table = SimpleNamespace(ensure_half_split=lambda: "COSSIN")
+        rope = ModuleType("sglang.srt.hardware_backend.npu.dsv4.dsv4_rope")
+        rope.Dsv4NpuRoPE = SimpleNamespace(
+            for_freqs=staticmethod(lambda *args, **kwargs: table)
+        )
+        adapter = ModuleType(
+            "sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter"
+        )
+        adapter.fused_compress_tail = fused
+        tilelang = ModuleType("sgl_kernel_npu.operators.utils.tilelang_utils")
+        tilelang.tilelang_arch35_api_ready = lambda: True
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=True),
+            patch.dict(
+                sys.modules,
+                {
+                    "sgl_kernel_npu.operators.utils.tilelang_utils": tilelang,
+                    "sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter": adapter,
+                    "sglang.srt.hardware_backend.npu.dsv4.dsv4_rope": rope,
+                },
+            ),
+        ):
+            out = backend._dsv41_fused_compress_tail(layer, kv, batch, 2)
+        return out, fused, cache
+
+    def test_plain_extend_uses_the_fused_tail(self):
+        for mode_name in ("decode", "target_verify", "extend"):
+            with self.subTest(mode=mode_name):
+                out, fused, cache = self._run(mode_name)
+                self.assertEqual(out, "LATENT")
+                fused.assert_called_once()
+                self.assertIs(fused.call_args.args[6], cache)
+                self.assertEqual(fused.call_args.args[4], "COSSIN")
+
+    def test_draft_extend_stays_excluded(self):
+        out, fused, _ = self._run("draft_extend_v2")
+        self.assertIsNone(out)
+        fused.assert_not_called()
+
+
 class TestQliKvLens(CustomTestCase):
     """QLI/QSLI's ``seqused_k`` is the FINAL KV length.
 

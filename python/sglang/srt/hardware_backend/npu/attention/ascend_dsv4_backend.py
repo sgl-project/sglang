@@ -1564,8 +1564,8 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_fused_compress_tail(self, layer, kv, forward_batch, ratio):
         """Norm + RoPE + FP4 c-pool store in one fused TileLang kernel.
 
-        Replaces the decode/verify tail trio (RMSNorm, compressed-index RoPE
-        and the separate c-pool store) with the public
+        Replaces the decode/verify/extend tail trio (RMSNorm, compressed-index
+        RoPE and the separate c-pool store) with the public
         ``fused_norm_rope_cast_store_kvcache`` operator. Returns the pre-RoPE
         latent like the tail it replaces, or None on any gate miss so the
         unfused tail keeps running.
@@ -1573,7 +1573,11 @@ class LowRatioCompressAscendBackendMixin:
         if self._dsv41_fused_tail_broken or not is_npu_arch35():
             return None
         mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
+        if not (
+            mode.is_decode()
+            or mode.is_target_verify()
+            or mode.is_extend_without_speculative()
+        ):
             return None
         compressor = layer.compressor
         # The fused kernel covers head_dim 512 with a 64-wide interleaved rope
