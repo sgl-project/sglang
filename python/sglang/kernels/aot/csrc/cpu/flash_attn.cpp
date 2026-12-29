@@ -886,8 +886,9 @@ at::Tensor flash_attn_varlen_func(
   int num_threads = at::get_num_threads();
   const int32_t* cu_q_ptr = cu_seqlens_q.data_ptr<int32_t>();
   const int32_t* cu_k_ptr = cu_seqlens_k.data_ptr<int32_t>();
+  TORCH_CHECK(num_heads_kv > 0, "flash_attn_varlen_func: num_heads_kv must be positive.");
+  TORCH_CHECK(num_heads % num_heads_kv == 0, "flash_attn_varlen_func: num_heads must be divisible by num_heads_kv.");
   const int num_groups = num_heads / num_heads_kv;
-  TORCH_CHECK(num_groups * num_heads_kv == num_heads);
 
   // Adaptive L1/L2 tiling: keep per-thread s_i + v_prime well inside L1D/L2
   // while exposing enough (batch * num_heads * MB) tasks to saturate all cores.

@@ -1667,6 +1667,9 @@ void decode_attention_grouped_kernel_impl(
   const bool has_logit_cap = logit_cap > 0;
   float rlogit_cap = has_logit_cap ? 1 / logit_cap : 0.f;
 
+  TORCH_CHECK(num_heads_kv > 0, "decode_attention_cpu: num_heads_kv must be positive.");
+  TORCH_CHECK(num_heads % num_heads_kv == 0, "decode_attention_cpu: num_heads must be divisible by num_heads_kv.");
+
   // partition the heads into blocks for parallel
   const int64_t num_groups = num_heads / num_heads_kv;
   const int64_t num_blocks = div_up(num_groups, BLOCK_H);
