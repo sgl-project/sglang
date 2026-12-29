@@ -8,9 +8,12 @@ import operator
 import warnings
 from dataclasses import replace
 from functools import lru_cache
-from typing import Callable, Literal, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Optional, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.fa4_compact_wide import CompactWide
 
 
 
@@ -732,6 +735,7 @@ def _flash_attn_fwd(
     seqlen_k_per_split: Optional[int] = None,
     disable_scheduler_metadata: bool = False,
     gather_bwd_recompute_p: bool = False,
+    compact_plan: Optional["CompactWide"] = None,
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
 ) -> Tuple[
@@ -1028,6 +1032,62 @@ def _flash_attn_fwd(
     # rule in _get_fwd_config.
     if num_splits < 1 and config is None and qv is None and is_batch_invariant():
         num_splits = 1
+    compact_tasks = compact_total = compact_token_splits = compact_token_cu = None
+    if compact_plan is not None:
+        assert arch // 10 == 9, "SM90 CompactWide requires compute capability 9.x"
+        assert causal and not local, "CompactWide requires causal non-local attention"
+        assert (
+            not use_block_sparsity
+            and not fp8_kv_dequant
+            and not qk_blockscaled
+            and not requires_grad
+            and not is_batch_invariant()
+        ), "CompactWide supports forward-only non-sparse BF16 attention outside batch-invariant mode"
+        assert (
+            qv is None
+            and q is not None
+            and k is not None
+            and q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+            and head_dim == 128
+            and head_dim_v == 128
+            and page_size == 1
+        ), "CompactWide requires BF16 head_dim=128 with page_size=1"
+        assert (
+            cu_seqlens_q is not None
+            and seqused_q is None
+            and cu_seqlens_k is None
+            and seqused_k is not None
+            and score_mod is None
+            and mask_mod is None
+            and softcap is None
+            and aux_tensors is None
+            and aux_scalars is None
+            and learnable_sink is None
+            and not has_descale
+            and lse is None
+            and scheduler_metadata is None
+            and seqlen_k_per_split is None
+            and config is None
+            and pack_gqa is not False
+        ), "CompactWide requires varlen Q + seqused_k without modifiers, sinks, LSE, or custom config"
+        cw_cfg = compact_plan.config
+        assert cw_cfg.supported, f"Unsupported CompactWide config: {cw_cfg}"
+        assert (
+            cw_cfg.num_q_heads == num_head
+            and cw_cfg.num_kv_heads == num_head_kv
+            and host_max_seqlen_q <= cw_cfg.max_q_len
+            and compact_plan.cu is cu_seqlens_q
+            and compact_plan.lengths is seqused_k
+            and 1 <= q.shape[0] <= cw_cfg.max_q_len * batch_size
+        ), "CompactWide buffers or head geometry do not match the forward inputs"
+        compact_tasks, compact_total, _, compact_token_splits, compact_token_cu = (
+            compact_plan.buffers
+        )
+        pack_gqa = True
+        tile_mn = (cw_cfg.tile_m, cw_cfg.tile_n)
+        num_splits = cw_cfg.split_capacity
     auto_splits = config is None and num_splits < 1
     config, inputs = _get_fwd_config(
         config=config, pack_gqa=pack_gqa, arch=arch, num_sms=num_sms, dtype=q_dtype,
@@ -1292,6 +1352,7 @@ def _flash_attn_fwd(
         and use_single_tile_varlen_scheduler
         and batch_size > BIN_BATCH_SEARCH_THRESH
         and qv is None
+        and compact_plan is None
     )
     if (
         use_cu_hint
@@ -1442,6 +1503,9 @@ def _flash_attn_fwd(
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
                         get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
 
+    if compact_plan is not None:
+        compile_key += ("compact_wide",)
+
     if _needs_compile(_flash_attn_fwd.compile_cache, compile_key):
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         (
@@ -1494,7 +1558,12 @@ def _flash_attn_fwd(
 
         cute_aux_tensors = None
         aux_tensor_metadata = None
-        if aux_tensors is not None:
+        if compact_plan is not None:
+            cute_aux_tensors = [
+                to_cute_aux_tensor(compact_tasks),
+                to_cute_aux_tensor(compact_total),
+            ]
+        elif aux_tensors is not None:
             cute_aux_tensors = [to_cute_aux_tensor(buf) for buf in aux_tensors]
 
         (
@@ -1569,6 +1638,7 @@ def _flash_attn_fwd(
                 is_split_kv=is_split_kv,
                 registers=config.registers,
                 fp8_kv_dequant=fp8_kv_dequant,
+                compact_wide=compact_plan is not None,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -1859,7 +1929,12 @@ def _flash_attn_fwd(
                 )
                 if normalized_block_sparse_tensors is not None
                 else None,
-                AuxData(aux_tensors, aux_scalars),
+                AuxData(
+                    [compact_tasks, compact_total]
+                    if compact_plan is not None
+                    else aux_tensors,
+                    aux_scalars,
+                ),
             ])
             if arch // 10 in [10, 11]:
                 call_args.extend([
@@ -1900,11 +1975,18 @@ def _flash_attn_fwd(
             lse_partial.transpose(-1, -2),
             out,
             lse_combine,
-            cu_seqlens_q,
+            compact_token_cu[: q.shape[0] + 1]
+            if compact_plan is not None
+            else cu_seqlens_q,
             seqused_q,
-            num_splits_dynamic_ptr=num_splits_dynamic,
-            virtual_batch_idx=virtual_batch_idx if has_scheduler_metadata else None,
+            num_splits_dynamic_ptr=compact_token_splits[: q.shape[0]]
+            if compact_plan is not None
+            else num_splits_dynamic,
+            virtual_batch_idx=virtual_batch_idx
+            if (has_scheduler_metadata and compact_plan is None)
+            else None,
             _arch=arch,
+            per_token=compact_plan is not None,
         )
         if lse is not None and qv is not None:
             lse.copy_(lse_combine)
@@ -4278,9 +4360,24 @@ def flash_attn_varlen_func(
 def _compile_fwd_combine(
     _arch, dtype, dtype_partial, head_dim, num_head, tile_m, k_block_size, log_max_splits,
     has_cu_seqlens, has_seqused, has_lse, has_virtual_batch_idx,
-    has_num_splits_dynamic, has_semaphore_to_reset, use_pdl=False,
+    has_num_splits_dynamic, has_semaphore_to_reset, per_token=False, use_pdl=False,
 ):
     """Compile fwd combine kernel using cute fake tensors (no real GPU tensors needed)."""
+    if per_token:
+        assert (
+            head_dim == 128
+            and tile_m == 8
+            and k_block_size == 128
+            and has_cu_seqlens
+            and not has_seqused
+            and not has_lse
+            and not has_virtual_batch_idx
+            and has_num_splits_dynamic
+            and not has_semaphore_to_reset
+        ), (
+            "per_token combine requires varlen head_dim=128 with num_splits_dynamic_ptr "
+            "and without lse, seqused, virtual_batch_idx, or semaphore_to_reset"
+        )
     sym = cute.sym_int
     div = 128 // dtype_partial.width  # 16-byte alignment in elements
 
@@ -4293,6 +4390,7 @@ def _compile_fwd_combine(
         k_block_size=k_block_size,
         log_max_splits=log_max_splits,
         use_pdl=use_pdl,
+        per_token=per_token,
     )
     if not fa_combine.can_implement(
         dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
@@ -4368,6 +4466,7 @@ def _flash_attn_fwd_combine(
     semaphore_to_reset: Optional[torch.Tensor] = None,
     *,
     _arch: Optional[int] = None,
+    per_token: bool = False,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -4433,6 +4532,9 @@ def _flash_attn_fwd_combine(
         num_splits_dynamic_ptr is not None,
         semaphore_to_reset is not None,
     )
+    if per_token:
+        assert num_splits_dynamic_ptr is not None
+        compile_key += (True,)
     if _needs_compile(_flash_attn_fwd_combine.compile_cache, compile_key):
         # PDL only where the device implements it. The device is fixed
         # for the life of the process and its JIT cache, so PDL is not part of the compile key.

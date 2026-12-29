@@ -39,6 +39,7 @@ from sglang.kernels.ops.attention.flash_attn.cute.paged_kv import PagedKVManager
 from sglang.kernels.ops.attention.flash_attn.cute.named_barrier import NamedBarrierFwd
 from quack.cute_dsl_utils import ParamsBase
 from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+    CompactTileScheduler,
     TileSchedulerArguments,
     SingleTileScheduler,
     SingleTileLPTScheduler,
@@ -61,12 +62,18 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         is_split_kv: bool = False,
         registers: Sm90Registers,
         fp8_kv_dequant: bool = False,
+        compact_wide: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         # SplitKV: O is (num_splits, ...) fp32 partials and LSE is (num_splits, ...); the
         # caller merges them with the combine kernel.
         self.is_split_kv = is_split_kv
+        self.compact_wide = compact_wide
+        if compact_wide:
+            assert is_split_kv, "compact_wide requires SplitKV"
+            assert not self.has_aux_tensors, "compact_wide cannot be combined with aux_tensors"
+            assert not fp8_kv_dequant, "compact_wide does not support FP8-KV dequant"
         self.num_mma_regs, self.num_producer_regs = registers.mma, registers.producer
         self.intra_wg_overlap = intra_wg_overlap
         self.mma_pv_is_rs = mma_pv_is_rs
@@ -477,6 +484,10 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         )
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
+        if const_expr(self.compact_wide):
+            assert not self.use_block_sparsity, "compact_wide does not support block sparsity"
+            assert aux_data.tensors is not None and len(aux_data.tensors) == 2
+            grid_dim = (aux_data.tensors[0].shape[0], 1, 1)
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(
             softmax_scale, self.score_mod
         )
@@ -727,7 +738,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             window_size_right=window_size_right,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
         )
-        TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
+        if const_expr(self.compact_wide):
+            TileSchedulerCls = partial(
+                CompactTileScheduler.create, aux_data.tensors[0], aux_data.tensors[1]
+            )
+        else:
+            TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
 
         # Cluster wait before starting
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
@@ -807,7 +823,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 AttentionMaskCls,
                 TileSchedulerCls,
                 blocksparse_tensors,
-                aux_data,
+                AuxData() if const_expr(self.compact_wide) else aux_data,
                 sQ_mma,
                 sV,
                 sStage,
@@ -1014,9 +1030,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         self.tile_m, self.tile_hdim, self.check_hdim_oob, self.qhead_per_kvhead
                     )
 
-                n_block_min, n_block_max = block_info.get_n_block_min_max(
-                    seqlen, m_block, split_idx
-                )
+                if const_expr(self.compact_wide):
+                    n_block_min, n_block_max = tile_scheduler.begin, tile_scheduler.end
+                else:
+                    n_block_min, n_block_max = block_info.get_n_block_min_max(
+                        seqlen, m_block, split_idx
+                    )
                 if const_expr(not self.use_block_sparsity) and n_block_min < n_block_max:
                     n_block = n_block_max - 1
                     page_idx = (
@@ -1222,9 +1241,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 ),
                 pipeline_stage=pipeline_stage,
             )
-            n_block_min, n_block_max = block_info.get_n_block_min_max(
-                seqlen, m_block, split_idx
-            )
+            if const_expr(self.compact_wide):
+                n_block_min, n_block_max = tile_scheduler.begin, tile_scheduler.end
+            else:
+                n_block_min, n_block_max = block_info.get_n_block_min_max(
+                    seqlen, m_block, split_idx
+                )
             # Like the BF16 producer (and the consumer in mma), a tile with no K/V
             # blocks loads neither Q nor K/V.
             if n_block_min < n_block_max:
@@ -1564,7 +1586,10 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             )
             process_first_half_block_tile = partial(process_first_half_block, softmax=softmax_tile)
             process_last_half_block_tile = partial(process_last_half_block, softmax=softmax_tile)
-            n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block, split_idx)
+            if const_expr(self.compact_wide):
+                n_block_min, n_block_max = tile_scheduler.begin, tile_scheduler.end
+            else:
+                n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block, split_idx)
             # Sparse always loads Q, even when the KV list is empty.
             q_loaded = const_expr(self.use_block_sparsity) or n_block_min < n_block_max
             if q_loaded:

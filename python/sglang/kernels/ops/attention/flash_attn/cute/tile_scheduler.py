@@ -1749,3 +1749,45 @@ class DynamicPersistentVarlenScheduler:
             obj_list.append(cutlass.new_from_mlir_values(obj, values[:n_items]))
             values = values[n_items:]
         return self.__class__(*obj_list, loc=self._loc)
+
+
+@dataclass
+class CompactTileScheduler(ParamsBase):
+    """Consume one pre-planned (row, head, split, begin, end) tile per CTA."""
+
+    row: Int32
+    head: Int32
+    split: Int32
+    begin: Int32
+    end: Int32
+    valid: cutlass.Boolean
+
+    @staticmethod
+    @cute.jit
+    def create(tasks: cute.Tensor, total: cute.Tensor):
+        t, _, _ = cute.arch.block_idx()
+        valid = t < total[0]
+        row, head, split = Int32(0), Int32(0), Int32(0)
+        begin, end = Int32(0), Int32(0)
+        if valid:
+            row, head, split = tasks[t, 0], tasks[t, 1], tasks[t, 2]
+            begin, end = tasks[t, 4], tasks[t, 5]
+        return CompactTileScheduler(row, head, split, begin, end, valid)
+
+    def initial_work_tile_info(self):
+        return WorkTileInfo((Int32(0), self.head, self.row, self.split), self.valid)
+
+    def advance_to_next_work(self):
+        pass
+
+    def get_current_work(self):
+        # One planned tile per CTA for both the loader and the MMA group.
+        return WorkTileInfo(
+            (Int32(0), self.head, self.row, self.split), cutlass.Boolean(False)
+        )
+
+    def prefetch_next_work(self):
+        pass
+
+    def producer_tail(self):
+        pass

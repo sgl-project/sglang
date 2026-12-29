@@ -60,6 +60,7 @@ pre-sync copy below.
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `pack_gqa.py`, `config.py`, `interface.py` | SM90 split-KV: per-split block range, FP32 partials (`PackGQA.store_O_splitkv` for packed GQA) merged by the combine kernel; explicit splits with block sparsity, `seqlen_k_per_split` or caller-built scheduler metadata are rejected | Upstream SM90 has one split |
 | `flash_fwd_sm90.py`, `config.py`, `interface.py` | SM90 head_dim 512 (two MMA warpgroups along N, 64x64 tile, one K/V stage); automatic split count with a conservative decode policy | Upstream SM90 stops at head_dim 256 and keeps one split |
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `named_barrier.py`, `utils.py`, `interface.py` | SM90 FP8 e4m3 K/V with FP16 / BF16 Q at head_dim 256 / 512: tiles staged in FP8 and cast to FP16 in the kernel | Upstream needs one dtype for q, k, v; SM90 has no FP8 MMA path here |
+| `tile_scheduler.py`, `flash_fwd_sm90.py`, `flash_fwd_combine.py`, `interface.py` | SM90 CompactWide Split-KV: `CompactTileScheduler`, pre-planned `(begin, end)` KV ranges in `FlashAttentionForwardSm90`, and `per_token` direct-grid combine (zero-fill 0-split padded tokens, fast 1-split copy) | Length-aware Split-KV for padded and ragged SM90 target-verify CUDA graphs |
 
 ### Batch-invariant mode
 
@@ -159,6 +160,7 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
   outside the copy raises `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
 - Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
+- Opt-in SM90 CompactWide verify calls pass `compact_plan` (and optional `max_seqlen_k`) through `flash_attn_with_kvcache` / `flash_attn_varlen_func` to the synced SM90 forward without forcing `return_softmax_lse=True`.
 - Relative-bias decode on SM100 / SM103 (major 10), outside batch-invariant mode, leaves
   `pack_gqa` to FA4 for an explicit `pack_gqa=False`: the SwapAB kernel where it accepts the
   call, otherwise the standard kernel, which FA4 may run with packed GQA.
@@ -183,15 +185,16 @@ sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\
 
 | File | Lines + / - |
 |---|---|
-| `interface.py` | 170 / 39 |
-| `flash_fwd_sm90.py` | 842 / 100 |
+| `interface.py` | 279 / 46 |
+| `flash_fwd_sm90.py` | 868 / 101 |
 | `flash_fwd.py` | 76 / 26 |
 | `config.py` | 63 / 7 |
+| `tile_scheduler.py` | 42 / 0 |
+| `flash_fwd_combine.py` | 39 / 7 |
 | `block_sparse_utils.py` | 34 / 2 |
 | `flash_fwd_mla_sm100.py` | 34 / 6 |
 | `pack_gqa.py` | 30 / 0 |
 | `utils.py` | 30 / 0 |
-| `flash_fwd_combine.py` | 9 / 2 |
 | `named_barrier.py` | 9 / 0 |
 | `block_info.py` | 6 / 0 |
 | `flash_fwd_sm100.py` | 4 / 1 |

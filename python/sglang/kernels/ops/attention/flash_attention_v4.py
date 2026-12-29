@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from functools import cache, lru_cache
-from typing import Callable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.fa4_compact_wide import CompactWide
 
 try:
     from sglang.kernels.ops.attention.flash_attn.cute.interface import (
@@ -415,6 +418,7 @@ def flash_attn_varlen_func(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    compact_plan: Optional[CompactWide] = None,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
@@ -426,6 +430,10 @@ def flash_attn_varlen_func(
     # SM12x stays on main's route: the copy's interface serves every SM12x forward with the
     # fa4_sm120 kernels, which the synced interface does not call.
     if _is_sm12x(q.device):
+        if compact_plan is not None:
+            raise ValueError(
+                "FA4: compact_plan is only supported on the SM90 FA4 forward path."
+            )
         from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
             flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
         )
@@ -515,6 +523,10 @@ def flash_attn_varlen_func(
             aux_tensors = [rel_bias]
             rel_bias = None
     if has_block_scales or legacy_rel_bias:
+        if compact_plan is not None:
+            raise ValueError(
+                "FA4: compact_plan cannot be combined with block scales or rel_bias."
+            )
         from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
             flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
         )
@@ -642,6 +654,7 @@ def flash_attn_varlen_func(
         disable_scheduler_metadata=_skip_split_metadata(
             q=q, qv=qv, max_seqlen_q=max_seqlen_q, num_splits=num_splits
         ),
+        compact_plan=compact_plan,
         **out_kwargs,
     )
     # _flash_attn_fwd returns (out, lse, p, row_max, o_lo).
@@ -700,11 +713,17 @@ def flash_attn_with_kvcache(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    max_seqlen_k: Optional[int] = None,
+    compact_plan: Optional[CompactWide] = None,
     **_: object,
 ):
     # SM12x stays on main's route: the copy's interface serves every SM12x forward with the
     # fa4_sm120 kernels, which the synced interface does not call.
     if _is_sm12x(q.device):
+        if compact_plan is not None:
+            raise ValueError(
+                "FA4: compact_plan is only supported on the SM90 FA4 forward path."
+            )
         from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
             flash_attn_with_kvcache as _legacy_flash_attn_with_kvcache,
         )
@@ -774,6 +793,7 @@ def flash_attn_with_kvcache(
         cu_seqlens_q=cu_seqlens_q,
         seqused_k=cache_seqlens,
         max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
         page_table=page_table,
         softmax_scale=softmax_scale,
         causal=causal,
@@ -794,8 +814,9 @@ def flash_attn_with_kvcache(
         rel_bias=rel_bias,
         rel_bias_presheared=rel_bias_presheared,
         rel_bias_prep_cache=rel_bias_prep_cache,
-        return_softmax_lse=True,
+        return_softmax_lse=return_softmax_lse if compact_plan is not None else True,
         out=out,
+        compact_plan=compact_plan,
     )
 
     if return_softmax_lse:
