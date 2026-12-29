@@ -18,7 +18,7 @@ from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec, StateView
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.inkling_common.sconv import ShortConvolution
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -732,7 +732,10 @@ class TestInklingCheckpointIndices(CustomTestCase):
         worker = SimpleNamespace(
             draft_runner=model_runner,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
+            topk=1,
+            hot_token_id=None,
             seed_dsa_topk_from_draft_extend=False,
+            dsa_seed_topk_width=None,
             mtp_model_runner=lambda step: model_runner,
             draft_runtime=STOCK_EAGLE_DRAFT_RUNTIME,
             use_rejection_sampling=False,
@@ -853,6 +856,7 @@ class TestInklingCheckpointIndices(CustomTestCase):
         runner.buffers = buffers
         runner.captured_req_width = 4
         runner.forward_mode = ForwardMode.DRAFT_EXTEND_V2
+        runner.capture_hidden_mode = CaptureHiddenMode.LAST
         runner.extend_seq_lens_cpu = [4] * 4
         runner.require_mlp_tp_gather = False
         runner.require_attn_tp_gather = False
