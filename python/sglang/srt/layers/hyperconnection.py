@@ -827,6 +827,30 @@ class GatedResidual(nn.Module):
             )
         hyper_input_normed = residuals[1]
         if (
+            _is_npu
+            and self._npu_hc_impl == "triton"
+            and partials is None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and (block_output.shape[0], self.hc_count, self.hidden_size)
+            == (64, 4, 2048)
+            and next_norm.weight.dtype == torch.bfloat16
+            and next_norm.weight.is_contiguous()
+        ):
+            from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+            return hc_combine(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+                norm_weight=next_norm.weight,
+                norm_eps=next_norm.variance_epsilon,
+                impl="triton",
+            )
+        if (
             _is_hip
             and partials is None
             and next_norm is not None
