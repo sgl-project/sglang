@@ -105,6 +105,7 @@ from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
+    CLIP_MAX_NEW_TOKEN,
     DecodePreallocQueue,
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
@@ -402,7 +403,6 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
-from sglang.srt.mem_cache.decode_prealloc import binds_window_tails
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -3712,12 +3712,9 @@ class Scheduler(
         # A PD decode binding window tails runs no prefill: each window keeps
         # its tail plus the decode growth its receive admission charges.
         growth_clip = (
-            envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+            CLIP_MAX_NEW_TOKEN
             if self.disaggregation_mode == DisaggregationMode.DECODE
-            and binds_window_tails(
-                self.token_to_kv_pool_allocator.get_kvcache(),
-                self.token_to_kv_pool_allocator,
-            )
+            and self.disagg_decode_prealloc_queue.preallocator.bind_window_tails
             else None
         )
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(

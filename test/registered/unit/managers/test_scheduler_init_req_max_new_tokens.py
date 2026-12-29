@@ -486,15 +486,12 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 get_context().override("test", disaggregation_mode=mode)
                 req = self._new_req(max_new_tokens=32, input_len=size_full // 2 + 60)
                 req.set_finish_with_abort = lambda msg: None
-                with (
-                    patch(
-                        "sglang.srt.managers.scheduler.window_retirement",
-                        return_value=WindowRetirement(size_full, 0, 1),
-                    ),
-                    patch(
-                        "sglang.srt.managers.scheduler.binds_window_tails",
-                        return_value=tails,
-                    ),
+                scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
+                    preallocator=SimpleNamespace(bind_window_tails=tails)
+                )
+                with patch(
+                    "sglang.srt.managers.scheduler.window_retirement",
+                    return_value=WindowRetirement(size_full, 0, 1),
                 ):
                     scheduler.init_req_max_new_tokens(req)
                 self.assertEqual(req.sampling_params.max_new_tokens, expected)
@@ -511,13 +508,12 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         req = self._new_req(max_new_tokens=8192, input_len=size_full // 2)
         aborts = []
         req.set_finish_with_abort = aborts.append
-        with patch(
-            "sglang.srt.managers.scheduler.binds_window_tails", return_value=True
-        ):
-            scheduler.init_req_max_new_tokens(req)
+        scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
+            preallocator=SimpleNamespace(bind_window_tails=True)
+        )
+        scheduler.init_req_max_new_tokens(req)
         self.assertEqual(aborts, [])
-        self.assertGreater(req.sampling_params.max_new_tokens, 0)
-        self.assertLess(req.sampling_params.max_new_tokens, 8192)
+        self.assertEqual(req.sampling_params.max_new_tokens, 76)
 
     def test_pd_prefill_forces_one_handoff_token(self):
         """Bug regression: a PD-prefill request whose memory budget clamps to
