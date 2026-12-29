@@ -3023,10 +3023,15 @@ def _shutdown_schedulers_after_http_workers(
     router: MultiTokenizerRouter,
     subprocess_watchdog: Optional[SubprocessWatchdog],
 ) -> None:
+    from sglang.srt.mem_cache.storage.mooncake_store.segment_donor import (
+        close_active_mm_dram_donor,
+    )
+
     if subprocess_watchdog is not None:
         subprocess_watchdog.stop()
     router.dispatch_to_scheduler(ShutdownReq())
     wait_for_schedulers_to_exit()
+    close_active_mm_dram_donor()
     kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
 
 
@@ -3603,10 +3608,17 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    from sglang.srt.mem_cache.storage.mooncake_store.segment_donor import (
+        start_mm_dram_donor_if_enabled,
+    )
+
     reserved_socket = _reserve_http_socket(server_args)
     reserved_metrics_socket = None
     _limit_tokenizer_intra_op_threads()
+    donor_handle = None
+    keep_donor_alive = False
     try:
+        donor_handle = start_mm_dram_donor_if_enabled(server_args)
         # Launch subprocesses
         (
             tokenizer_manager,
@@ -3624,7 +3636,10 @@ def launch_server(
         reserved_metrics_socket = scheduler_init_result.reserved_metrics_socket
 
         if get_parallel().node_rank >= 1:
-            # _launch_subprocesses already blocked until the schedulers exited.
+            # _launch_subprocesses already blocked until the schedulers exited,
+            # unless SGLANG_BLOCK_NONZERO_RANK_CHILDREN=0 keeps them running
+            # in the caller's process until atexit.
+            keep_donor_alive = not envs.SGLANG_BLOCK_NONZERO_RANK_CHILDREN.get()
             return
 
         if envs.SGLANG_RUST_SERVER.get():
@@ -3683,6 +3698,8 @@ def launch_server(
                 reserved_metrics_socket=reserved_metrics_socket,
             )
     finally:
+        if donor_handle is not None and not keep_donor_alive:
+            donor_handle.close()
         if reserved_socket is not None:
             reserved_socket.close()
         if reserved_metrics_socket is not None:

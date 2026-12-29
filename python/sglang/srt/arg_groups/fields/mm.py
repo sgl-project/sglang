@@ -257,6 +257,24 @@ class Mm(msgspec.Struct):
             choices=["mooncake"],
         ),
     ] = "mooncake"
+    mm_global_cache_mooncake_master: A[
+        Optional[str],
+        "Mooncake master address (host:port) for the multimodal global embedding "
+        "cache and node-level 0-GPU Host DRAM segment donor.",
+    ] = None
+    mm_global_cache_dram_size: A[
+        Optional[str],
+        "Host DRAM quota per local GPU contributed by this SGLang node process to "
+        "the multimodal Mooncake global cache (explicit byte size, e.g. '25gb' on "
+        "an 8-GPU node mounts 200 GiB total, or '192gb' on a 1-GPU --encoder-only "
+        "node; '0' or unset disables; percentages are rejected).",
+    ] = None
+    mm_global_cache_backend_extra_config: A[
+        Optional[str],
+        "Extra backend config (inline JSON or @file) for the multimodal global "
+        "embedding cache and DRAM donor. Allowed keys: protocol, metadata_server, "
+        "ib_device (or device_name), tenant_id.",
+    ] = None
     mm_feature_transport: A[
         Optional[Literal["cpu", "cuda_ipc", "cuda_vmm"]],
         Arg(

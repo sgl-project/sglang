@@ -8,12 +8,13 @@ Usage:
 """
 
 import asyncio
+import contextlib
 import logging
 import multiprocessing as mp
 import traceback
 from concurrent import futures
 from http import HTTPStatus
-from typing import List
+from typing import List, Optional
 
 import grpc
 import zmq
@@ -22,7 +23,10 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from grpc_reflection.v1alpha import reflection
 
 from sglang.encoder.v1 import encoder_pb2, encoder_pb2_grpc
-from sglang.srt.disaggregation.encoder.runtime import validate_encode_request
+from sglang.srt.disaggregation.encoder.runtime import (
+    _stop_worker_processes,
+    validate_encode_request,
+)
 from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     await_task_completion_on_cancel,
@@ -146,16 +150,9 @@ class SGLangEncoderServer(SGLangEncoderServicer):
                 if not embedding_ports:
                     await self.encoder.send_with_url(req_id=request.req_id)
                 else:
-                    tasks = []
-                    for embedding_port in embedding_ports:
-                        tasks.append(
-                            self.encoder.send(
-                                req_id=request.req_id,
-                                prefill_host=request.prefill_host,
-                                embedding_port=embedding_port,
-                            )
-                        )
-                    await asyncio.gather(*tasks)
+                    await self.encoder.send_to_host_ports(
+                        request.req_id, request.prefill_host, embedding_ports
+                    )
                     await self.encoder.release_request(request.req_id)
                 return encoder_pb2.EncodeResponse()
             elif get_disagg().encoder_transfer_backend == "zmq_to_tokenizer":
@@ -164,10 +161,10 @@ class SGLangEncoderServer(SGLangEncoderServicer):
                     context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                     context.set_details("embedding_port is required")
                     return encoder_pb2.EncodeResponse()
-                sent = await self.encoder.send(
-                    req_id=request.req_id,
-                    prefill_host=request.prefill_host,
-                    embedding_port=request.embedding_port[0],
+                sent = await self.encoder.send_to_host_ports(
+                    request.req_id,
+                    request.prefill_host,
+                    [request.embedding_port[0]],
                 )
                 if not sent:
                     context.set_code(grpc.StatusCode.INTERNAL)
@@ -252,71 +249,97 @@ class SGLangEncoderServer(SGLangEncoderServicer):
 
 
 async def serve_grpc_encoder(server_args: ServerArgs):
+    from sglang.srt.mem_cache.storage.mooncake_store.segment_donor import (
+        maybe_launch_mm_dram_donor_async,
+    )
+
     publish(server_args, role="encoder")
-    ctx = mp.get_context("spawn")
-    zmq_ctx = zmq.asyncio.Context(10)
-    ipc_path_prefix = random_uuid()
-    port_args = PortArgs.init_new(server_args)
+    async with maybe_launch_mm_dram_donor_async(server_args):
+        ctx = mp.get_context("spawn")
+        zmq_ctx = zmq.asyncio.Context(10)
+        ipc_path_prefix = random_uuid()
+        port_args = PortArgs.init_new(server_args)
 
-    if get_parallel().dist_init_addr:
-        na = NetworkAddress.parse(get_parallel().dist_init_addr)
-        dist_init_method = na.to_tcp()
-    else:
-        dist_init_method = NetworkAddress(
-            get_serving().host or "127.0.0.1", port_args.nccl_port
-        ).to_tcp()
+        if get_parallel().dist_init_addr:
+            na = NetworkAddress.parse(get_parallel().dist_init_addr)
+            dist_init_method = na.to_tcp()
+        else:
+            dist_init_method = NetworkAddress(
+                get_serving().host or "127.0.0.1", port_args.nccl_port
+            ).to_tcp()
 
-    send_sockets: List[zmq.Socket] = []
-    for rank in range(1, get_parallel().tp_size):
-        schedule_path = f"ipc:///tmp/{ipc_path_prefix}_schedule_{rank}"
-        send_sockets.append(
-            get_zmq_socket(zmq_ctx, zmq.PUSH, schedule_path, bind=False)
-        )
-        ctx.Process(
-            target=launch_encoder,
-            args=(server_args, schedule_path, dist_init_method, rank),
-            daemon=True,
-        ).start()
+        send_sockets: List[zmq.Socket] = []
+        tp_processes: List[mp.Process] = []
+        encoder: Optional[MMEncoder] = None
+        executor = futures.ThreadPoolExecutor(max_workers=10)
+        server = None
+        health_servicer: Optional[EncoderHealthServicer] = None
+        try:
+            for rank in range(1, get_parallel().tp_size):
+                schedule_path = f"ipc:///tmp/{ipc_path_prefix}_schedule_{rank}"
+                send_sockets.append(
+                    get_zmq_socket(zmq_ctx, zmq.PUSH, schedule_path, bind=False)
+                )
+                proc = ctx.Process(
+                    target=launch_encoder,
+                    args=(server_args, schedule_path, dist_init_method, rank),
+                    daemon=True,
+                )
+                proc.start()
+                tp_processes.append(proc)
 
-    encoder = MMEncoder(server_args, dist_init_method=dist_init_method)
+            encoder = MMEncoder(server_args, dist_init_method=dist_init_method)
 
-    server = grpc.aio.server(
-        futures.ThreadPoolExecutor(max_workers=10),
-        options=[
-            ("grpc.max_send_message_length", 1024 * 1024 * 256),
-            ("grpc.max_receive_message_length", 1024 * 1024 * 256),
-        ],
-    )
+            server = grpc.aio.server(
+                executor,
+                options=[
+                    ("grpc.max_send_message_length", 1024 * 1024 * 256),
+                    ("grpc.max_receive_message_length", 1024 * 1024 * 256),
+                ],
+            )
 
-    health_servicer = EncoderHealthServicer()
-    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
+            health_servicer = EncoderHealthServicer()
+            health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
 
-    encoder_servicer = SGLangEncoderServer(
-        encoder=encoder,
-        send_sockets=send_sockets,
-    )
-    add_SGLangEncoderServicer_to_server(encoder_servicer, server)
+            encoder_servicer = SGLangEncoderServer(
+                encoder=encoder,
+                send_sockets=send_sockets,
+            )
+            add_SGLangEncoderServicer_to_server(encoder_servicer, server)
 
-    SERVICE_NAMES = (
-        encoder_pb2.DESCRIPTOR.services_by_name["SglangEncoder"].full_name,
-        "grpc.health.v1.Health",
-        reflection.SERVICE_NAME,
-    )
-    reflection.enable_server_reflection(SERVICE_NAMES, server)
+            SERVICE_NAMES = (
+                encoder_pb2.DESCRIPTOR.services_by_name["SglangEncoder"].full_name,
+                "grpc.health.v1.Health",
+                reflection.SERVICE_NAME,
+            )
+            reflection.enable_server_reflection(SERVICE_NAMES, server)
 
-    listen_addr = NetworkAddress(
-        get_serving().host, get_serving().port
-    ).to_host_port_str()
-    server.add_insecure_port(listen_addr)
+            listen_addr = NetworkAddress(
+                get_serving().host, get_serving().port
+            ).to_host_port_str()
+            server.add_insecure_port(listen_addr)
 
-    await server.start()
-    logger.info(f"gRPC encoder server listening on {listen_addr}")
+            await server.start()
+            logger.info(f"gRPC encoder server listening on {listen_addr}")
 
-    health_servicer.set_serving()
+            health_servicer.set_serving()
 
-    try:
-        await server.wait_for_termination()
-    except KeyboardInterrupt:
-        logger.info("Shutting down gRPC encoder server...")
-        health_servicer.set_not_serving()
-        await server.stop(grace=5)
+            try:
+                await server.wait_for_termination()
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                logger.info("Shutting down gRPC encoder server...")
+        finally:
+            if health_servicer is not None:
+                health_servicer.set_not_serving()
+            if server is not None:
+                with contextlib.suppress(Exception):
+                    await server.stop(grace=5)
+            for sock in send_sockets:
+                with contextlib.suppress(Exception):
+                    sock.close(linger=0)
+            await asyncio.to_thread(_stop_worker_processes, tp_processes)
+            if encoder is not None:
+                await asyncio.to_thread(encoder.close)
+            with contextlib.suppress(Exception):
+                zmq_ctx.destroy(linger=0)
+            executor.shutdown(wait=False, cancel_futures=True)

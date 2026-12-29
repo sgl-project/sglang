@@ -12,14 +12,16 @@ import contextlib
 import logging
 import multiprocessing as mp
 import os
+import signal
 import sys
 import time
 import traceback
 import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import zmq
 import zmq.asyncio
@@ -397,6 +399,39 @@ class EncoderScheduler:
                     p.future.set_exception(e)
 
 
+def _stop_worker_processes(
+    processes: Sequence[Any],
+    *,
+    grace_timeout: float = 3.0,
+    kill_timeout: float = 2.0,
+) -> None:
+    """Terminate worker processes, escalating to SIGKILL and joining before returning."""
+    procs = list(processes or ())
+    if not procs:
+        return
+    for proc in procs:
+        if proc.is_alive():
+            with contextlib.suppress(Exception):
+                proc.terminate()
+    deadline = time.monotonic() + max(0.0, float(grace_timeout))
+    for proc in procs:
+        if proc.is_alive():
+            remaining = max(0.0, deadline - time.monotonic())
+            with contextlib.suppress(Exception):
+                proc.join(timeout=remaining)
+    still_alive = [proc for proc in procs if proc.is_alive()]
+    if still_alive:
+        for proc in still_alive:
+            with contextlib.suppress(Exception):
+                proc.kill()
+        kill_deadline = time.monotonic() + max(0.0, float(kill_timeout))
+        for proc in still_alive:
+            if proc.is_alive():
+                remaining = max(0.0, kill_deadline - time.monotonic())
+                with contextlib.suppress(Exception):
+                    proc.join(timeout=remaining)
+
+
 @dataclass
 class EncoderRuntime:
     """Current non-DP backend runtime.
@@ -409,16 +444,35 @@ class EncoderRuntime:
     encoder: MMEncoder
     scheduler: EncoderScheduler
     send_sockets: List[zmq.Socket]
-    zmq_context: zmq.Context
+    zmq_context: Optional[zmq.Context]
     tp_processes: List[mp.Process]
+    stop_grace_timeout: float = 3.0
+    stop_kill_timeout: float = 2.0
+    _stopped: bool = False
 
     def start(self) -> None:
         self.scheduler.start()
 
     async def stop(self) -> None:
-        # Preserve the existing lifecycle: Uvicorn stops the Scheduler, while
-        # daemon TP followers exit with their parent process.
-        await self.scheduler.stop()
+        if self._stopped:
+            return
+        self._stopped = True
+        if self.scheduler is not None:
+            await self.scheduler.stop()
+        for sock in list(self.send_sockets or ()):
+            with contextlib.suppress(Exception):
+                sock.close(linger=0)
+        await asyncio.to_thread(
+            _stop_worker_processes,
+            self.tp_processes,
+            grace_timeout=self.stop_grace_timeout,
+            kill_timeout=self.stop_kill_timeout,
+        )
+        if self.encoder is not None:
+            await asyncio.to_thread(self.encoder.close)
+        if self.zmq_context is not None:
+            with contextlib.suppress(Exception):
+                self.zmq_context.destroy(linger=0)
 
 
 class DPDispatcher:
@@ -433,12 +487,19 @@ class DPDispatcher:
         worker_processes: List[mp.Process],
         enable_metrics: bool = False,
         labels: Optional[Dict[str, str]] = None,
+        zmq_context: Optional[zmq.asyncio.Context] = None,
+        stop_grace_timeout: float = 3.0,
+        stop_kill_timeout: float = 2.0,
     ):
         self.dp_size = dp_size
         self.dispatch_sockets = dispatch_sockets
         self.release_sockets = release_sockets
         self.result_socket = result_socket
         self.worker_processes = worker_processes
+        self.zmq_context = zmq_context
+        self.stop_grace_timeout = stop_grace_timeout
+        self.stop_kill_timeout = stop_kill_timeout
+        self._stopped = False
         # Key = req_id for encode/broadcast, or a per-control-request key for
         # Mooncake metadata waits, sends, and destination registrations.
         self.pending_futures: List[Dict[str, asyncio.Future]] = [
@@ -504,6 +565,38 @@ class DPDispatcher:
             task = asyncio.create_task(coro)
             self.background_tasks.add(task)
             task.add_done_callback(self.background_tasks.discard)
+
+    async def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        self._fail_all_pending("Encoder DP dispatcher shutting down", "RuntimeError")
+        tasks = list(self.background_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self.background_tasks.clear()
+        await asyncio.to_thread(
+            _stop_worker_processes,
+            self.worker_processes,
+            grace_timeout=self.stop_grace_timeout,
+            kill_timeout=self.stop_kill_timeout,
+        )
+        for sock in list(self.dispatch_sockets or ()):
+            with contextlib.suppress(Exception):
+                sock.close(linger=0)
+        for sock in list(self.release_sockets or ()):
+            with contextlib.suppress(Exception):
+                sock.close(linger=0)
+        if self.result_socket is not None:
+            with contextlib.suppress(Exception):
+                self.result_socket.close(linger=0)
+        if self.zmq_context is not None:
+            with contextlib.suppress(Exception):
+                self.zmq_context.destroy(linger=0)
 
     def _drop_pending_and_mapping(self, rank: int, req_id: str) -> None:
         # dispatch / broadcast failure: no follow-up /send expected.
@@ -1695,6 +1788,10 @@ async def run_dp_worker(
         for task in release_tasks:
             task.cancel()
         await asyncio.gather(*inflight, *release_tasks, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await sched.stop()
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(enc.close)
         ctx.destroy(linger=0)
 
 
@@ -1706,6 +1803,10 @@ def launch_dp_worker(
     release_path: str,
     result_path: str,
 ):
+    def _on_sigterm(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
     publish(server_args, role="encoder")
     try:
         configure_logger(server_args, prefix=f" encode_dp_worker[{dp_rank}]")
@@ -1888,4 +1989,5 @@ def launch_dp_runtime(server_args: ServerArgs) -> DPDispatcher:
         worker_processes,
         enable_metrics=get_observability().enable_metrics,
         labels=labels,
+        zmq_context=async_zmq_ctx,
     )
