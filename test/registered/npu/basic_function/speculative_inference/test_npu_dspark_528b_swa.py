@@ -195,7 +195,9 @@ def test_528b_commit_matches_per_layer_writer_on_replay():
         fill_test_keys()
         graph.replay()
         for a, b in zip(ref.swa_kv_pool.kv_buffer, opt.swa_kv_pool.kv_buffer):
-            torch.testing.assert_close(a.view(torch.uint8), b.view(torch.uint8), rtol=0, atol=0)
+            torch.testing.assert_close(
+                a.view(torch.uint8), b.view(torch.uint8), rtol=0, atol=0
+            )
 
 
 @pytest.mark.parametrize("derive_lengths", [False, True])

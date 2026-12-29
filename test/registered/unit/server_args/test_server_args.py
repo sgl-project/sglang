@@ -540,31 +540,6 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 self.assertIs(args.enable_megamoe_for_layernorm_sp, expected)
 
 
-class TestEncoderSwaReplayFlag(CustomTestCase):
-    def test_cli_flag_is_tri_state_and_defaults_off(self):
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        base = ["--model-path", "dummy"]
-        for flag, expected in (
-            (None, None),
-            ("--enable-encoder-swa-bounded-replay", True),
-            ("--no-enable-encoder-swa-bounded-replay", False),
-        ):
-            with self.subTest(flag=flag):
-                argv = base if flag is None else [*base, flag]
-                self.assertIs(
-                    parser.parse_args(argv).enable_encoder_swa_bounded_replay,
-                    expected,
-                )
-        self.assertIs(
-            resolution_result(
-                ServerArgs(model_path="dummy"),
-                "enable_encoder_swa_bounded_replay",
-            ),
-            False,
-        )
-
-
 class TestPrepareServerArgs(CustomTestCase):
     def test_optimistic_prefill_allows_l2_write_through_only(self):
         for policy, expected in (

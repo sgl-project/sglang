@@ -56,7 +56,9 @@ def _pad_attention_heads(
             f"FlashMLA supports head counts up to {_FLASHMLA_HEAD_CHOICES[-1]}, "
             f"got {num_heads}"
         )
-    padded_heads = next(choice for choice in _FLASHMLA_HEAD_CHOICES if choice > num_heads)
+    padded_heads = next(
+        choice for choice in _FLASHMLA_HEAD_CHOICES if choice > num_heads
+    )
     pad_shape = list(tensor.shape)
     pad_shape[head_dim] = padded_heads - num_heads
     tensor = torch.cat((tensor, tensor.new_zeros(pad_shape)), dim=head_dim)
@@ -186,12 +188,16 @@ def segments_from_sorted(selected: torch.Tensor, page_size: int) -> torch.Tensor
             torch.nonzero(boundary, as_tuple=False).flatten() + 1,
         )
     )
-    ends = torch.cat((starts[1:], torch.full((1,), n, dtype=torch.int64, device=device)))
+    ends = torch.cat(
+        (starts[1:], torch.full((1,), n, dtype=torch.int64, device=device))
+    )
     source = selected[starts]
     offset = source % page_size
-    return torch.stack(
-        (source // page_size, offset, offset + ends - starts, starts), -1
-    ).to(torch.int32).contiguous()
+    return (
+        torch.stack((source // page_size, offset, offset + ends - starts, starts), -1)
+        .to(torch.int32)
+        .contiguous()
+    )
 
 
 def dedup_slots(
@@ -217,10 +223,9 @@ def dedup_slots(
     unique_slots = uniq[keep].to(torch.int32)
     query = safe.clamp_max(sentinel - 1)
     remapped = torch.searchsorted(unique_slots.to(torch.int64), query).to(torch.int32)
-    remapped = torch.where(
-        safe == sentinel, torch.full_like(remapped, -1), remapped
-    )
+    remapped = torch.where(safe == sentinel, torch.full_like(remapped, -1), remapped)
     return unique_slots, remapped.reshape(indices.shape)
+
 
 # ---------------------------------------------------------------------------
 # FlashMLA KV-cache contract and consolidated fused KV writers (A5 V4.1)
@@ -232,6 +237,7 @@ def dedup_slots(
 # with pool state and slot resolution; the actual kernels are the public
 # ``sgl_kernel_npu.operators.mem_cache`` operators.
 # ---------------------------------------------------------------------------
+
 
 def _cache_u8_4d(cache: torch.Tensor) -> torch.Tensor:
     """4-D uint8 ``(pages, block, 1, row_bytes)`` view over a pool/window buffer.
@@ -289,8 +295,7 @@ def _cache_u8_4d(cache: torch.Tensor) -> torch.Tensor:
             (block_stride, row_bytes, row_bytes, 1),
         )
     raise ValueError(
-        "KV cache must be 2-D, 3-D, or 4-D, got "
-        f"shape={tuple(cache_u8.shape)}"
+        f"KV cache must be 2-D, 3-D, or 4-D, got shape={tuple(cache_u8.shape)}"
     )
 
 

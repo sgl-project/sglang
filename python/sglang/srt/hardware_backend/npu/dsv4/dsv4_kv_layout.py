@@ -102,9 +102,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
         data = head // 2 if self.is_compressed else head
         raw = data + -(-head // self.quant_group)
         align = self.row_alignment
-        dtype = (
-            torch.uint8 if self.is_compressed else torch.float8_e4m3fn
-        )
+        dtype = torch.uint8 if self.is_compressed else torch.float8_e4m3fn
         return -(-raw // align) * align, dtype
 
     def page_bytes(self, page_size: int, nope_dim: int, rope_dim: int) -> int:

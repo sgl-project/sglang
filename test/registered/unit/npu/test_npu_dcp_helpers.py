@@ -127,8 +127,8 @@ class TestKvLayout(CustomTestCase):
     def test_quant_mode(self):
         self.assertIsNone(NPUDSV4KVLayout.V4_BF16.quant_mode)
         self.assertIsNone(NPUDSV4KVLayout.V4_FP8.quant_mode)
-        self.assertEqual(NPUDSV4KVLayout.V41_SWA_FP8.quant_mode, "mxfp8_bf16")
-        self.assertEqual(NPUDSV4KVLayout.V41_CMP_FP4.quant_mode, "mxfp4_bf16")
+        self.assertEqual(NPUDSV4KVLayout.V41_SWA_FP8.quant_mode, "mxfp8_e8m0")
+        self.assertEqual(NPUDSV4KVLayout.V41_CMP_FP4.quant_mode, "mxfp4_e8m3")
 
 
 class TestDSV4KVLayoutHelpers(CustomTestCase):

@@ -954,13 +954,9 @@ class TestWindowIndices(CustomTestCase):
 
     def test_paged_swa_physicalizes_indices_through_the_page_table(self):
         backend = _low_ratio_backend(window=4)
-        page_table = torch.tensor(
-            [[10, 3, 9], [7, 5, 8]], dtype=torch.int32
-        )
+        page_table = torch.tensor([[10, 3, 9], [7, 5, 8]], dtype=torch.int32)
         fm = SimpleNamespace(
-            dsv41_win_sparse_indices=torch.full(
-                (2, 1, 4), -99, dtype=torch.int32
-            ),
+            dsv41_win_sparse_indices=torch.full((2, 1, 4), -99, dtype=torch.int32),
             dsv41_win_topk_length=torch.zeros((2, 1), dtype=torch.int32),
             swa_page_table=page_table,
         )
@@ -1969,9 +1965,7 @@ class TestLowRatioAttentionBody(CustomTestCase):
             seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
             batch_size=1,
         )
-        with patch.object(
-            dsv41_flashmla_adapter, "dsv41_flashmla_decode", _decode
-        ):
+        with patch.object(dsv41_flashmla_adapter, "dsv41_flashmla_decode", _decode):
             out = backend._forward_low_ratio_attention(
                 torch.zeros(1, 64, 512), layer, batch, None, ratio
             )
@@ -1997,12 +1991,8 @@ class TestLowRatioAttentionBody(CustomTestCase):
         self.assertEqual(kw["k_cache"].data_ptr(), seen["swa_buffer"].data_ptr())
         # Compressed side: the 288 B pool plus top-k indices and per-row length.
         self.assertEqual(tuple(kw["extra_k_cache"].shape), (1, 2, 1, 288))
-        self.assertEqual(
-            kw["extra_k_cache"].data_ptr(), seen["cmp_buffer"].data_ptr()
-        )
-        self.assertEqual(
-            kw["extra_indices"].data_ptr(), fm.c2_topk_indices.data_ptr()
-        )
+        self.assertEqual(kw["extra_k_cache"].data_ptr(), seen["cmp_buffer"].data_ptr())
+        self.assertEqual(kw["extra_indices"].data_ptr(), fm.c2_topk_indices.data_ptr())
         self.assertEqual(tuple(kw["extra_indices"].shape), (1, 1, 512))
         self.assertEqual(
             kw["extra_topk_length"].data_ptr(),

@@ -70,7 +70,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import add_prefix, e8m0_to_float
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
@@ -111,16 +111,6 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
     """True where the Triton kernels apply (CUDA and gfx950); other ROCm GPUs and CPU
     take the torch paths."""
     return t.is_cuda and (is_cuda() or is_gfx95_supported())
-
-
-def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
-    """e8m0 bytes -> fp32 as 2**(e - 127), the arithmetic of torch's own cast.
-
-    Assemble the float bits directly, as in the fused gather kernel.
-    """
-    exps = raw.to(torch.int32)
-    # E == 0 is 2**-127, a subnormal, not what zero exponent bits bitcast to.
-    return (exps << 23).view(torch.float32).masked_fill(exps == 0, 2.0**-127)
 
 
 def _is_prime(n: int) -> bool:
@@ -1888,10 +1878,10 @@ class EngramEmbedding(nn.Module):
                 # Only the requested rows are dequantized, using graph-safe
                 # INT8/UINT8 gathers and FP32 arithmetic.
                 weight = weight[local]
-                scale = _e8m0_to_float(scale[local])
+                scale = e8m0_to_float(scale[local])
             elif (ops := _get_model_ops()) is not None and ops.needs_fp8_byte_gather():
                 weight = weight.view(torch.uint8)[local].view(torch.float8_e4m3fn)
-                scale = _e8m0_to_float(scale.view(torch.uint8)[local])
+                scale = e8m0_to_float(scale.view(torch.uint8)[local])
             else:
                 weight, scale = weight[local], scale[local]
                 if self.mxfp4:

@@ -1592,19 +1592,18 @@ class LowRatioCompressAscendBackendMixin:
             or rope_dim != 64
         ):
             return None
-        store_args = self.token_to_kv_pool.get_dsv41_fused_store_args(
-            layer.layer_id
-        )
+        store_args = self.token_to_kv_pool.get_dsv41_fused_store_args(layer.layer_id)
         if store_args is None:
             return None
         try:
             from sgl_kernel_npu.operators.utils.tilelang_utils import (
                 tilelang_arch35_api_ready,
             )
+
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter import (
                 fused_compress_tail,
             )
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
         except Exception:
             # tilelang / sgl_kernel_npu unavailable on this build: permanent
             # fallback to the unfused tail.
@@ -1665,7 +1664,12 @@ class LowRatioCompressAscendBackendMixin:
             # Level one: the plain top-k this layer attends with, plus the
             # block candidates later indexer layers rescore inside.
             topk, blocks = self._dsv41_index_full_topk(
-                layer, x, q_lora, pos, forward_batch, candidate=True,
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                candidate=True,
                 index_q_b=index_q_b,
             )
             fm.dsv41_candidate_blocks = blocks
@@ -2731,7 +2735,9 @@ class LowRatioCompressAscendBackendMixin:
         pool = self.token_to_kv_pool
         if not is_npu_arch35():
             metadata = fm.kernel_metadata.get(
-                "win_metadata" if compress_ratio == 0 else f"c{compress_ratio}a_metadata"
+                "win_metadata"
+                if compress_ratio == 0
+                else f"c{compress_ratio}a_metadata"
             )
             if metadata is None:
                 raise RuntimeError(
@@ -2783,9 +2789,7 @@ class LowRatioCompressAscendBackendMixin:
                 q, layer, forward_batch, attn_sink, compress_ratio
             )
         if attn_out.shape[0] < q.shape[0]:
-            attn_out = F.pad(
-                attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])
-            )
+            attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
         return attn_out
 
     def _dsv41_flashmla_decode(
@@ -2830,9 +2834,9 @@ class LowRatioCompressAscendBackendMixin:
                     "must run before this layer."
                 )
             extra_kwargs = dict(
-                extra_k_cache=pool.get_compress_buffer(
-                    layer.layer_id, False
-                ).view(torch.uint8),
+                extra_k_cache=pool.get_compress_buffer(layer.layer_id, False).view(
+                    torch.uint8
+                ),
                 extra_indices=topk[:t].view(-1, 1, topk.shape[-1]),
                 extra_topk_length=getattr(
                     fm, f"dsv41_cmp_topk_length_c{compress_ratio}"
@@ -2920,9 +2924,9 @@ class LowRatioCompressAscendBackendMixin:
                 kv = cached["kv"]
                 kv_index = cached["index"]
             else:
-                cmp_cache = pool.get_compress_buffer(
-                    layer.layer_id, False
-                ).view(torch.uint8)
+                cmp_cache = pool.get_compress_buffer(layer.layer_id, False).view(
+                    torch.uint8
+                )
                 cmp_rows = int(cmp_cache.shape[0]) * int(cmp_cache.shape[1])
                 unique, cmp_remapped = dedup_slots(topk[:t], cmp_rows)
                 cmp_size = int(unique.numel())
@@ -2932,9 +2936,7 @@ class LowRatioCompressAscendBackendMixin:
                     device=attention_q.device,
                 )
                 if cmp_size:
-                    segments = segments_from_sorted(
-                        unique, int(cmp_cache.shape[1])
-                    )
+                    segments = segments_from_sorted(unique, int(cmp_cache.shape[1]))
                     npu_cache_ops.load_paged_kv_cache(
                         cmp_cache,
                         segments,
@@ -2971,18 +2973,22 @@ class LowRatioCompressAscendBackendMixin:
         win_arange = torch.arange(
             win_pages, dtype=torch.int64, device=kv.device
         ).unsqueeze(1)
-        win_segments = torch.cat(
-            (
-                win_arange,
-                torch.zeros_like(win_arange),
-                torch.minimum(
-                    torch.full_like(win_arange, page),
-                    torch.full_like(win_arange, win_size) - win_arange * page,
+        win_segments = (
+            torch.cat(
+                (
+                    win_arange,
+                    torch.zeros_like(win_arange),
+                    torch.minimum(
+                        torch.full_like(win_arange, page),
+                        torch.full_like(win_arange, win_size) - win_arange * page,
+                    ),
+                    win_arange * page,
                 ),
-                win_arange * page,
-            ),
-            dim=1,
-        ).to(torch.int32).contiguous()
+                dim=1,
+            )
+            .to(torch.int32)
+            .contiguous()
+        )
         npu_cache_ops.load_paged_kv_cache(
             win_cache, win_segments, win_size, out=kv[:win_size].view(win_size, -1)
         )

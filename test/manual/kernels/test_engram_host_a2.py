@@ -9,9 +9,10 @@ import torch
 from sglang.srt.arg_groups.engram_config import EngramConfig
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.hardware_backend.npu.dsv4 import engram_host_uva
-from sglang.srt.layers.engram import EngramEmbedding, _e8m0_to_float
+from sglang.srt.layers.engram import EngramEmbedding
 from sglang.srt.layers.offloader import create_offloader
 from sglang.srt.layers.quantization.modelslim.engram import table_dtype
+from sglang.srt.layers.utils.common import e8m0_to_float
 from sglang.srt.managers.scheduler_components.weight_updater import (
     _export_static_state,
     _import_static_state,
@@ -133,7 +134,7 @@ class TestEngramHostNPU(CustomTestCase):
         weight[0, :64] = torch.tensor([-1, 0, 1, -128], dtype=torch.int8).repeat(16)
         scale[0, :2] = torch.tensor([0, 255], dtype=torch.uint8)
         dense = (
-            weight.float() * _e8m0_to_float(scale).repeat_interleave(32, 1)
+            weight.float() * e8m0_to_float(scale).repeat_interleave(32, 1)
         ).bfloat16()
         dense = torch.cat((dense, torch.zeros_like(dense[:1])))
         cpu_ids = torch.tensor([[0, -1, 7, 9], [6, 18, 7, 17]])

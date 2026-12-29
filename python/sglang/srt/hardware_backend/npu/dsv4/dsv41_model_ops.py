@@ -14,37 +14,18 @@ from typing import Optional
 
 import torch
 
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
+    Dsv4NpuRoPE,
+    shared_half_split_table,
+)
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.utils.common import e8m0_to_float
 from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 
 logger = logging.getLogger(__name__)
-
-_V41F_COS_SIN_TABLES: dict[
-    tuple[tuple[tuple[str, object], ...], str], torch.Tensor
-] = {}
-
-
-def _shared_cos_sin_table(rope_kwargs: dict, device: torch.device) -> torch.Tensor:
-    """Interleaved ``[max_pos, rope_dim]`` fp32 table shared across layers.
-
-    ``_setup_qkv_lora`` runs per layer, and ``precompute_cos_sin_table``
-    has no cache of its own -- each layer paid a fresh full-length fp32 copy
-    (~256 MB x 40 layers ~= 10 GB). The table is a pure function of the rope
-    kwargs, so one entry per (kwargs, device) serves every layer with the same
-    RoPE configuration; layers with a distinct compress ratio get their own.
-    """
-    key = (tuple(sorted(rope_kwargs.items())), str(device))
-    table = _V41F_COS_SIN_TABLES.get(key)
-    if table is None:
-        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
-
-        table = precompute_cos_sin_table(**rope_kwargs).to(device)
-        _V41F_COS_SIN_TABLES[key] = table
-    return table
 
 
 def _sf_to_fp32(sf: torch.Tensor) -> torch.Tensor:
@@ -56,7 +37,7 @@ def _sf_to_fp32(sf: torch.Tensor) -> torch.Tensor:
     if sf.dtype == torch.float8_e8m0fnu:
         sf = sf.view(torch.uint8)
     if sf.dtype == torch.uint8:
-        return (sf.to(torch.int32) << 23).view(torch.float32)
+        return e8m0_to_float(sf)
     return sf.to(torch.float32)
 
 
@@ -318,7 +299,7 @@ def _setup_qkv_lora(layer, state: Dsv41ModelState) -> None:
     state.qkv_w = (qkv_w.detach().contiguous(), qkv_scale)
     state.qb_w = (qb_w.detach().contiguous(), qb_scale)
     state.index_q_dim = index_q_dim
-    state.cos_sin = _shared_cos_sin_table(layer.rope_kwargs, qkv_w.device)
+    state.cos_sin = shared_half_split_table(layer.rope_kwargs, qkv_w.device)
     state.use_qkv_lora = True
     logger.info(
         "v41f_qkv_lora enabled: layer=%s fused_qkv=%s index_q_dim=%s",
@@ -405,32 +386,6 @@ def _forward_prepare_v41f_qkv_lora(
             x, forward_batch, layer.layer_id, layer.compressor
         )
     return q
-
-
-def try_prepare_qkv_lora_multi_stream(
-    layer,
-    x_linear,
-    positions: torch.Tensor,
-    forward_batch,
-    attn_backend,
-    q_out: Optional[torch.Tensor],
-) -> Optional[torch.Tensor]:
-    state = getattr(layer, "_dsv41_npu_state", None)
-    if (
-        state is None
-        or not state.use_qkv_lora
-        or not getattr(attn_backend, "use_dsv41_flashmla", False)
-        or not isinstance(x_linear, torch.Tensor)
-        or x_linear.shape[0] == 0
-    ):
-        return None
-    # One fused, ordered call: do not fork the side streams here. A capture
-    # that returns right after a bare ``wait_stream`` leaves those sub streams
-    # with a wait as their last task, and ``aclrtStreamEndCapture`` rejects the
-    # graph ("the last task on the sub stream is not an event record").
-    return _forward_prepare_v41f_qkv_lora(
-        layer, state, x_linear, positions, forward_batch, attn_backend, q_out
-    )
 
 
 def try_prepare_qkv_lora(

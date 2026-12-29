@@ -28,18 +28,77 @@ def _bump_position(freqs, pos):
     )
 
 
+def _clear_rope_caches():
+    r.Dsv4NpuRoPE._instances.clear()
+    r.Dsv4NpuRoPE._keyed_instances.clear()
+    r._HALF_SPLIT_TABLES.clear()
+
+
+_ROPE_KWARGS = dict(
+    dim=4,
+    seqlen=8,
+    original_seq_len=0,
+    base=10000.0,
+    factor=1.0,
+    beta_fast=32,
+    beta_slow=1,
+)
+
+
 class TestForFreqs(CustomTestCase):
     def setUp(self):
-        r.Dsv4NpuRoPE._instances.clear()
+        _clear_rope_caches()
 
     def tearDown(self):
-        r.Dsv4NpuRoPE._instances.clear()
+        _clear_rope_caches()
 
     def test_singleton(self):
         freqs = _freqs()
         first = r.Dsv4NpuRoPE.for_freqs(freqs)
         second = r.Dsv4NpuRoPE.for_freqs(freqs)
         self.assertIs(first, second)
+
+    def test_shared_config_reuses_instance_and_table(self):
+        freqs_a = _freqs(8, 2)
+        freqs_b = _freqs(8, 2)
+        first = r.Dsv4NpuRoPE.for_freqs(freqs_a, rope_kwargs=dict(_ROPE_KWARGS))
+        second = r.Dsv4NpuRoPE.for_freqs(freqs_b, rope_kwargs=dict(_ROPE_KWARGS))
+        self.assertIs(first, second)
+        self.assertIs(r.Dsv4NpuRoPE.for_freqs(freqs_b), first)
+
+        table = first.ensure_half_split()
+        self.assertIs(second.ensure_half_split(), table)
+        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
+
+        expected = precompute_cos_sin_table(**_ROPE_KWARGS)
+        torch.testing.assert_close(table, expected, rtol=0, atol=0)
+        self.assertEqual(table.dtype, torch.float32)
+        self.assertTrue(table.is_contiguous())
+
+    def test_different_config_gets_own_table(self):
+        freqs_a = _freqs(8, 2)
+        freqs_b = _freqs(8, 2)
+        other = dict(_ROPE_KWARGS, base=50000.0)
+        first = r.Dsv4NpuRoPE.for_freqs(freqs_a, rope_kwargs=dict(_ROPE_KWARGS))
+        second = r.Dsv4NpuRoPE.for_freqs(freqs_b, rope_kwargs=other)
+        self.assertIsNot(first, second)
+        first_table = first.ensure_half_split()
+        second_table = second.ensure_half_split()
+        self.assertIsNot(first_table, second_table)
+        self.assertFalse(torch.equal(first_table, second_table))
+
+    def test_attaches_rotary_emb_after_creation(self):
+        freqs = _freqs(8, 2)
+        inst = r.Dsv4NpuRoPE.for_freqs(freqs, rope_kwargs=dict(_ROPE_KWARGS))
+        self.assertIsNone(inst.rotary_emb)
+        table = inst.ensure_half_split()
+
+        owner = torch.nn.Module()
+        same = r.Dsv4NpuRoPE.for_freqs(freqs, owner)
+        self.assertIs(same, inst)
+        self.assertIs(inst.rotary_emb, owner)
+        self.assertIn("_npu_half_split_rope_cache_float32", owner._buffers)
+        self.assertIs(owner._npu_half_split_rope_cache_float32, table)
 
     def test_init_fields(self):
         freqs = _freqs()
@@ -205,14 +264,14 @@ class TestApplyRotaryMulInplace(CustomTestCase):
 
 class TestPrimeAndLookup(CustomTestCase):
     def setUp(self):
-        r.Dsv4NpuRoPE._instances.clear()
+        _clear_rope_caches()
         self.freqs = _freqs(8, 4)
         _bump_position(self.freqs, 0)
         # Pre-build the bf16 tables so the no-build paths can find them.
         r.Dsv4NpuRoPE.for_freqs(self.freqs, None).ensure_tables(torch.bfloat16)
 
     def tearDown(self):
-        r.Dsv4NpuRoPE._instances.clear()
+        _clear_rope_caches()
 
     def test_prime_populates_memo(self):
         attn = [SimpleNamespace(freqs_cis=self.freqs, rotary_emb=None)]

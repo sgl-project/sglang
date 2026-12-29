@@ -1233,6 +1233,8 @@ class MqaAttentionBase(nn.Module):
         freqs_cis = precompute_freqs_cis(**self.rope_kwargs)
         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
         self.freqs_cis: torch.Tensor
+        if _is_npu:
+            Dsv4NpuRoPE.for_freqs(freqs_cis, rope_kwargs=self.rope_kwargs)
 
         # _normalize_q_lora is this base's and on HIP reads the state init_mqa_layer
         # resolves, so every subclass needs it, DSparkAttention included. It runs last
@@ -2154,12 +2156,6 @@ class MQALayer(MqaAttentionBase):
         stream_q = self.alt_streams[1]
 
         x_linear = x_quant if x_quant is not None else x
-        prepared = dsv41_model_ops.try_prepare_qkv_lora_multi_stream(
-            self, x_linear, positions, forward_batch, attn_backend, q_out
-        )
-        if prepared is not None:
-            return prepared
-
         stream_kv.wait_stream(current_stream)
         stream_q.wait_stream(current_stream)
         qkv_a: Optional[torch.Tensor] = None

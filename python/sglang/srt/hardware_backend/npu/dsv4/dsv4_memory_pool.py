@@ -28,17 +28,17 @@ from sgl_kernel_npu.operators.norm import rms_norm
 from typing_extensions import override
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter import (
-    store_flashmla_kv,
-    swa_store_norm_rope,
-    swa_store_quantized,
-)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
     pa_nd_num_pages,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter import (
+    store_flashmla_kv,
+    swa_store_norm_rope,
+    swa_store_quantized,
+)
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4IndexerBufferInfo,
@@ -52,6 +52,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
 )
 from sglang.srt.runtime_context import get_schedule
+
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
     """NPU PA_ND variant of the full / SWA / c4 / c128 single-KV pool.
@@ -1329,9 +1330,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             zip(layer_ids, kvs, kv_weights, eps_list, freqs_cis_list)
         ):
             table = (
-                packed_rope_tables[index]
-                if packed_rope_tables is not None
-                else None
+                packed_rope_tables[index] if packed_rope_tables is not None else None
             )
             if table is None:
                 table = Dsv4NpuRoPE.for_freqs(freqs_cis).ensure_half_split()

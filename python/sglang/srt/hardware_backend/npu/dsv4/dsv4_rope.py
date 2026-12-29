@@ -1,6 +1,7 @@
 """NPU interleaved RoPE cos/sin cache for DeepSeek-V4 on Ascend.
 
-One Dsv4NpuRoPE per freqs_cis (singleton by id). Tables are built once at
+RoPE tables depend only on the RoPE configuration and device; layers with the
+same configuration share one Dsv4NpuRoPE instance. Tables are built once at
 init and registered as buffers on the shared rotary_emb, so model.to() moves
 them and a captured aclgraph sees stable tensors; decode only does index_select.
 
@@ -13,18 +14,52 @@ from typing import Optional
 import torch
 
 
+_HALF_SPLIT_TABLES: dict[
+    tuple[tuple[tuple[str, object], ...], str], torch.Tensor
+] = {}
+
+
+def _rope_config_key(rope_kwargs: dict) -> tuple[tuple[str, object], ...]:
+    return tuple(sorted(rope_kwargs.items()))
+
+
+def shared_half_split_table(rope_kwargs: dict, device: torch.device) -> torch.Tensor:
+    """[max_pos, rope_dim] fp32 [cos | sin] table shared across layers.
+
+    The table is a pure function of the rope kwargs, so one entry per
+    (kwargs, device) serves every layer with the same RoPE configuration;
+    layers with a distinct compress ratio get their own.
+    """
+    key = (_rope_config_key(rope_kwargs), str(device))
+    table = _HALF_SPLIT_TABLES.get(key)
+    if table is None:
+        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
+
+        table = precompute_cos_sin_table(**rope_kwargs).to(device)
+        _HALF_SPLIT_TABLES[key] = table
+    return table
+
+
 class Dsv4NpuRoPE:
     """Interleaved cos/sin tables, layout [c0,c0,c1,c1,...] / [s0,s0,s1,s1,...]."""
 
     # id(freqs_cis) -> instance. freqs_cis is a module buffer, lives with the model.
     _instances: dict[int, "Dsv4NpuRoPE"] = {}
+    # (rope config, device) -> shared instance.
+    _keyed_instances: dict[
+        tuple[tuple[tuple[str, object], ...], str], "Dsv4NpuRoPE"
+    ] = {}
 
     def __init__(
-        self, freqs_cis: torch.Tensor, rotary_emb: Optional[object] = None
+        self,
+        freqs_cis: torch.Tensor,
+        rotary_emb: Optional[object] = None,
+        rope_kwargs: Optional[dict] = None,
     ) -> None:
         self.freqs_cis = freqs_cis
         # cos/sin registered as buffers on this module (None -> fall back to _tables).
         self.rotary_emb = rotary_emb
+        self.rope_kwargs = rope_kwargs
         # Contiguous real/imag halves of complex freqs_cis [max_pos, rope_dim/2];
         # .real/.imag are strided views, materialize once to avoid per-call
         # strided reads.
@@ -38,14 +73,50 @@ class Dsv4NpuRoPE:
 
     @classmethod
     def for_freqs(
-        cls, freqs_cis: torch.Tensor, rotary_emb: Optional[object] = None
+        cls,
+        freqs_cis: torch.Tensor,
+        rotary_emb: Optional[object] = None,
+        *,
+        rope_kwargs: Optional[dict] = None,
     ) -> "Dsv4NpuRoPE":
         # rotary_emb is only used at creation; callers sharing a warmed-up freqs_cis may omit it.
+        if rope_kwargs is not None:
+            key = (_rope_config_key(rope_kwargs), str(freqs_cis.device))
+            inst = cls._keyed_instances.get(key)
+            if inst is not None:
+                if rotary_emb is not None and inst.rotary_emb is None:
+                    inst._attach_rotary_emb(rotary_emb)
+                cls._instances[id(freqs_cis)] = inst
+                return inst
         inst = cls._instances.get(id(freqs_cis))
-        if inst is None or inst.freqs_cis is not freqs_cis:
-            inst = cls(freqs_cis, rotary_emb)
-            cls._instances[id(freqs_cis)] = inst
+        if (
+            inst is not None
+            and inst.rope_kwargs is None
+            and inst.freqs_cis is not freqs_cis
+        ):
+            inst = None
+        if inst is not None:
+            if rotary_emb is not None and inst.rotary_emb is None:
+                inst._attach_rotary_emb(rotary_emb)
+            return inst
+        inst = cls(freqs_cis, rotary_emb, rope_kwargs)
+        cls._instances[id(freqs_cis)] = inst
+        if rope_kwargs is not None:
+            cls._keyed_instances[
+                (_rope_config_key(rope_kwargs), str(freqs_cis.device))
+            ] = inst
         return inst
+
+    def _attach_rotary_emb(self, rotary_emb: object) -> None:
+        self.rotary_emb = rotary_emb
+        for (dtype, _device), (cos, sin) in self._tables.items():
+            cos_name, sin_name = self._buffer_names(dtype)
+            self._register_or_set_buffer(cos_name, cos)
+            self._register_or_set_buffer(sin_name, sin)
+        if self._half_split is not None:
+            self._register_or_set_buffer(
+                "_npu_half_split_rope_cache_float32", self._half_split
+            )
 
     def _contig_real_imag(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._real_imag is None:
@@ -142,8 +213,8 @@ class Dsv4NpuRoPE:
         """
         expected_shape = (self.freqs_cis.shape[0], self.freqs_cis.shape[1] * 2)
 
+        name = "_npu_half_split_rope_cache_float32"
         if self.rotary_emb is not None:
-            name = "_npu_half_split_rope_cache_float32"
             cached = getattr(self.rotary_emb, name, None)
             if (
                 cached is not None
@@ -161,8 +232,11 @@ class Dsv4NpuRoPE:
             ):
                 return cached
 
-        real, imag = self._contig_real_imag()
-        table = torch.cat([real, imag], dim=-1).to(torch.float32).contiguous()
+        if self.rope_kwargs is not None:
+            table = shared_half_split_table(self.rope_kwargs, self.freqs_cis.device)
+        else:
+            real, imag = self._contig_real_imag()
+            table = torch.cat([real, imag], dim=-1).to(torch.float32).contiguous()
         self._half_split = table
         if self.rotary_emb is not None:
             self._register_or_set_buffer(name, table)

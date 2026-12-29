@@ -56,6 +56,16 @@ def strict_contiguous(x: torch.Tensor) -> torch.Tensor:
     return x.clone(memory_format=torch.contiguous_format)
 
 
+def e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
+    """e8m0 bytes -> fp32 as 2**(e - 127), the arithmetic of torch's own cast.
+
+    Assemble the float bits directly, as in the fused gather kernel.
+    """
+    exps = raw.to(torch.int32)
+    # E == 0 is 2**-127, a subnormal, not what zero exponent bits bitcast to.
+    return (exps << 23).view(torch.float32).masked_fill(exps == 0, 2.0**-127)
+
+
 def copy_or_rebind_param(
     module: torch.nn.Module,
     name: str,

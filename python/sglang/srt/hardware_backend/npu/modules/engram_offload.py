@@ -20,7 +20,8 @@ from torch import nn
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import EngramPoolConfig
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
-from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
+from sglang.srt.layers.engram import EngramLayout
+from sglang.srt.layers.utils.common import e8m0_to_float
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -579,5 +580,5 @@ class NpuEngramOffloadBackend:
             .float()
             .unflatten(-1, (-1, FP8_BLOCK_SIZE))
         )
-        scales = _e8m0_to_float(self._scale.view(torch.uint8)[indices]).unsqueeze(-1)
+        scales = e8m0_to_float(self._scale.view(torch.uint8)[indices]).unsqueeze(-1)
         return (rows * scales).flatten(-2).to(torch.bfloat16)

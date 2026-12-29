@@ -12,7 +12,6 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
 )
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
 from sglang.srt.arg_groups import deepseek_v4_hook
-from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
@@ -426,12 +425,16 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
 
 
 class TestEncoderReplayMandatoryOnA5(CustomTestCase):
-    """A5 enables encoder SWA bounded replay by default and rejects disabling it;
-    other platforms keep the opt-in fallback."""
+    """A5 requires encoder SWA bounded replay; other platforms keep the opt-in
+    default."""
 
-    def _validate(self, *, encoder=None, platform="npu"):
-        kwargs = {}
-        if encoder is not None:
+    def _validate(self, *, encoder=False, platform="npu"):
+        kwargs = {
+            "cuda_graph_config": SimpleNamespace(
+                prefill=SimpleNamespace(backend=Backend.DISABLED)
+            )
+        }
+        if encoder:
             kwargs["enable_encoder_swa_bounded_replay"] = encoder
         server_args = ServerArgs(model_path="dummy", **kwargs)
         model_config = SimpleNamespace(
@@ -460,25 +463,20 @@ class TestEncoderReplayMandatoryOnA5(CustomTestCase):
             deepseek_v4_hook.validate_deepseek_v41_features(server_args)
         return server_args
 
-    def test_a5_enables_encoder_replay_when_unset(self):
-        server_args = self._validate()
-        self.assertIsNone(server_args.enable_encoder_swa_bounded_replay)
-        self.assertTrue(
-            resolution_result(server_args, "enable_encoder_swa_bounded_replay")
-        )
-
-    def test_a5_rejects_explicit_disable(self):
+    def test_a5_requires_encoder_replay(self):
         with self.assertRaisesRegex(
             ValueError,
             "Ascend 950 requires --enable-encoder-swa-bounded-replay",
         ):
-            self._validate(encoder=False)
+            self._validate()
 
-    def test_other_platforms_keep_the_opt_in_fallback(self):
+    def test_a5_accepts_explicit_enable(self):
+        server_args = self._validate(encoder=True)
+        self.assertTrue(server_args.enable_encoder_swa_bounded_replay)
+
+    def test_other_platforms_keep_the_opt_in_default(self):
         server_args = self._validate(platform="cuda")
-        self.assertFalse(
-            resolution_result(server_args, "enable_encoder_swa_bounded_replay")
-        )
+        self.assertFalse(server_args.enable_encoder_swa_bounded_replay)
 
 
 class TestDSV4LateLayerTailLowRatioRows(CustomTestCase):

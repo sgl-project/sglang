@@ -4105,9 +4105,7 @@ class TestForwardLowRatioAttention(CustomTestCase):
 
         with (
             patch.object(dsv4, "is_npu_arch35", return_value=True),
-            patch.object(
-                dsv41_flashmla_adapter, "dsv41_flashmla_decode", decode
-            ),
+            patch.object(dsv41_flashmla_adapter, "dsv41_flashmla_decode", decode),
         ):
             return backend._forward_low_ratio_attention(
                 q, SimpleNamespace(layer_id=0, scaling=0.1), fb, None, ratio
@@ -4170,12 +4168,8 @@ class TestForwardLowRatioAttention(CustomTestCase):
         self.assertEqual(out.shape, q.shape)
         kw = seen["kwargs"]
         self.assertIn("extra_k_cache", kw)
-        self.assertEqual(
-            kw["extra_indices"].data_ptr(), fm.c2_topk_indices.data_ptr()
-        )
-        self.assertEqual(
-            kw["extra_topk_length"].tolist(), [1, 1]
-        )
+        self.assertEqual(kw["extra_indices"].data_ptr(), fm.c2_topk_indices.data_ptr())
+        self.assertEqual(kw["extra_topk_length"].tolist(), [1, 1])
 
 
 class _LowRatioStub(LowRatioCompressAscendBackendMixin):
