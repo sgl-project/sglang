@@ -39,7 +39,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
-    get_prefill_raw_num_tokens,
     is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
     note_prefill_attention_break,
@@ -332,8 +331,8 @@ class RadixAttention(nn.Module):
                 result, lse, *_ = result
             if result.data_ptr() != output.data_ptr():
                 output[:n].view(result.shape).copy_(result)
-            raw = get_prefill_raw_num_tokens()
-            raw = attention_output_tokens(forward_batch, raw)
+            # DP padding can already be included in the runner's token count.
+            raw = attention_output_tokens(forward_batch, n)
             _zero_padded_tokens(output, raw)
             if idx_output is not None:
                 _zero_padded_tokens(idx_output, raw)

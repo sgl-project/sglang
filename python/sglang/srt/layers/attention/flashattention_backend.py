@@ -2892,6 +2892,11 @@ class FlashAttentionBackend(AttentionBackend):
                         )
                     else:
                         o = result
+                        if metadata is self.full_cg_prefill_metadata:
+                            # FA leaves the bucket tail unwritten. Per-tensor FP8
+                            # quantization reads it, so use the live query count.
+                            rows = torch.arange(o.shape[0], device=o.device)
+                            o.masked_fill_((rows >= cu_seqlens_q[-1])[:, None, None], 0)
 
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         if return_lse:
