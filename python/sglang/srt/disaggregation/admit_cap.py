@@ -127,16 +127,18 @@ class DecodeAdmitCap:
         # or resumed request).
         self._guarded = 0
 
-    def front_resumed(self, waiting_queue: IndexedReqList) -> None:
+    def front_resumed(self, waiting_queue: IndexedReqList) -> bool:
         """Move requests resumed after a retraction to the head of
         ``waiting_queue``, keeping the order within each group, so that
-        ``allowance`` lets them in ahead of new arrivals."""
+        ``allowance`` lets them in ahead of new arrivals. Return whether any
+        resumed requests are present."""
         if not any(req.retracted_stain for req in waiting_queue):
-            return
+            return False
         waiting_queue.reorder(
             [req for req in waiting_queue if req.retracted_stain]
             + [req for req in waiting_queue if not req.retracted_stain]
         )
+        return True
 
     def allowance(
         self,
@@ -147,24 +149,23 @@ class DecodeAdmitCap:
     ) -> int:
         """How many requests from the head of ``waiting_queue`` may join this
         iteration; ``free_slots`` is max_running_requests minus the running batch."""
-        # A retraction is marked before the request rejoins. On an unchanged
-        # queue the stable partition and first-seen times still hold, but the
-        # clock, running count and rank consensus must advance every pass.
-        indexed = isinstance(waiting_queue, IndexedReqList)
-        refresh = not indexed or self._observed != (
-            waiting_queue,
-            waiting_queue.revision,
+        # First-seen times survive priority sorting. A retraction is marked
+        # before rejoining, so only a membership change can add a resumed
+        # request. While one is present, each sort may undo its promotion.
+        membership = (
+            (waiting_queue, waiting_queue.membership_revision)
+            if isinstance(waiting_queue, IndexedReqList)
+            else None
         )
-        if refresh and indexed:
-            self.front_resumed(waiting_queue)
+        refresh = membership is None or membership != self._observed
+        if refresh and membership is not None and self.front_resumed(membership[0]):
+            membership = None
         now = self._clock()
         if refresh:
             self._waiting_since = {
                 req.rid: self._waiting_since.get(req.rid, now) for req in waiting_queue
             }
-            self._observed = (
-                (waiting_queue, waiting_queue.revision) if indexed else None
-            )
+            self._observed = membership
         num_running = sum(1 for req in running_reqs if not req.finished())
         under_cap = max(0, self.k - num_running)
         self._guarded = 0

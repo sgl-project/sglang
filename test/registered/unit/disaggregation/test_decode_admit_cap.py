@@ -116,6 +116,10 @@ class TestDecodeAdmitCap(CustomTestCase):
         move([_req("replacement")], queue)
         self.assertEqual(allowance(), 0)
         clock.now = 1.0
+        # Priority sorting can put the younger request ahead of the expired one.
+        queue.reorder(queue[::-1])
+        self.assertEqual(allowance(), 0)
+        queue.reorder(queue[::-1])
         self.assertEqual(allowance(), 1)
         clock.now = 1.5
         self.assertEqual(allowance(), 2)
@@ -139,14 +143,16 @@ class TestDecodeAdmitCap(CustomTestCase):
         waiting_queue = IndexedReqList(ListKind.WAITING)
         move([new, resumed], waiting_queue)
 
-        self.assertEqual(
-            cap.allowance(
-                waiting_queue=waiting_queue, running_reqs=[_req("r0")], free_slots=6
-            ),
-            1,
-        )
-
-        self.assertEqual([req.rid for req in waiting_queue], ["resumed", "new"])
+        # A priority sort can move an unadmitted resumed request back again.
+        for _ in range(2):
+            waiting_queue.reorder([new, resumed])
+            self.assertEqual(
+                cap.allowance(
+                    waiting_queue=waiting_queue, running_reqs=[_req("r0")], free_slots=6
+                ),
+                1,
+            )
+            self.assertEqual(list(waiting_queue), [resumed, new])
 
     def test_stats_stay_bounded_on_ranks_that_do_not_log(self):
         clock = _Clock()
