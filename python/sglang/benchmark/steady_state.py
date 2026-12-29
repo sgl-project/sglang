@@ -129,6 +129,13 @@ def _output_tokens_in_window(
         if not output.success or output.latency <= 0:
             continue
 
+        # Boundary tokens count only for requests active during the window.
+        if (
+            output.start_time >= window.end
+            or output.start_time + output.latency <= window.start
+        ):
+            continue
+
         timestamps = _token_timestamps(output)
         timestamps_in_window = [
             timestamp
@@ -190,7 +197,7 @@ def calculate_steady_state_metrics(
 
     successful = [output for output in outputs if output.success and output.latency > 0]
     completed = sum(
-        window.start <= output.start_time + output.latency <= window.end
+        window.start < output.start_time + output.latency <= window.end
         for output in successful
     )
     overlap_duration = sum(
