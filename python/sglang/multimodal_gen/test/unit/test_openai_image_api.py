@@ -17,10 +17,14 @@ from sglang.multimodal_gen.configs.sample.ernie_image import (
 from sglang.multimodal_gen.configs.sample.glmimage import GlmImageSamplingParams
 from sglang.multimodal_gen.configs.sample.ideogram import Ideogram4SamplingParams
 from sglang.multimodal_gen.configs.sample.longcat_image import (
+    LongCatImageEditSamplingParams,
     LongCatImageSamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.ming_image import (
     MingImageLayerSamplingParams,
+)
+from sglang.multimodal_gen.configs.sample.qwenimage import (
+    QwenImageLayeredSamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api
@@ -274,6 +278,8 @@ def test_other_image_extensions_remain_model_specific():
         (Cosmos3SamplingParams, "use_guardrails", False),
         (ErnieImageSamplingParams, "use_pe", False),
         (Ideogram4SamplingParams, "preset", "V4_TURBO_12"),
+        (LongCatImageEditSamplingParams, "enable_prompt_rewrite", True),
+        (QwenImageLayeredSamplingParams, "use_en_prompt", False),
     )
     base_fields = {field.name for field in fields(SamplingParams)}
 

@@ -1,5 +1,5 @@
 """Correctness tests for the prefill DSA candidate top-k (``dsa/litetopk_prefill/topk_candidates_fp32.cuh``
-and ``dsa/litetopk_prefill/topk_candidates_bf16.cuh``, both behind ``topk_candidates``).
+and ``dsa/litetopk_prefill/topk_candidates_bf16.cuh``).
 
 Rows are synthetic candidate slabs: a long score row, a threshold T taken as the
 fp16 floor of the (1 + alpha) k-th largest score, the candidates ``>= T`` in key
@@ -16,7 +16,8 @@ import torch
 
 from sglang.kernels.ops.attention.dsa.litetopk_prefill.topk_candidates import (
     TOPK_CANDIDATES_CAP,
-    topk_candidates,
+    topk_candidates_bf16,
+    topk_candidates_fp32,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -101,7 +102,7 @@ def run_all(scores, indices, count, thr, k, with_offsets=True):
         else None
     )
     out = torch.full((R, k), -7, dtype=torch.int32, device="cuda")
-    topk_candidates(scores, indices, count, thr, out, out_offsets=off)
+    topk_candidates_fp32(scores, indices, count, thr, out, out_offsets=off)
     torch.cuda.synchronize()
     if off is not None:
         out = torch.where(out >= 0, out - off[:, None], out)
@@ -131,7 +132,7 @@ def run_bf16(scores, indices, count, thr, k, with_offsets=True):
         else None
     )
     out = torch.full((R, k), -7, dtype=torch.int32, device="cuda")
-    topk_candidates(sb, indices, count, tb, out, out_offsets=off)
+    topk_candidates_bf16(sb, indices, count, tb, out, out_offsets=off)
     torch.cuda.synchronize()
     if off is not None:
         out = torch.where(out >= 0, out - off[:, None], out)
@@ -270,7 +271,7 @@ def test_fp32_deterministic_and_exact_fallback():
         torch.empty(3, dtype=torch.int32, device="cuda"),
         torch.zeros(1, dtype=torch.int32, device="cuda"),
     )
-    topk_candidates(
+    topk_candidates_fp32(
         scores,
         indices,
         count,
@@ -289,7 +290,7 @@ def test_fp32_deterministic_and_exact_fallback():
         p = torch.randperm(n, device="cuda", generator=gen)
         perm_s[r, :n], perm_i[r, :n] = scores[r, :n][p], indices[r, :n][p]
     out_p = torch.empty_like(ref)
-    topk_candidates(
+    topk_candidates_fp32(
         perm_s, perm_i, count, thr, out_p, out_offsets=off, deterministic=True
     )
     assert torch.equal(out_p, ref)

@@ -15,7 +15,7 @@ import torch
 from .fp4_indexer import fp4_indexer_candidates
 from .fp8_indexer import fp8_indexer_candidates
 from .fp8_indexer_exact_fallback import fp8_indexer_exact_fallback
-from .topk_candidates import topk_candidates
+from .topk_candidates import topk_candidates_bf16, topk_candidates_fp32
 
 
 def fp8_indexer_topk(
@@ -42,7 +42,7 @@ def fp8_indexer_topk(
     if q_fp8.shape[0] == 0:  # e.g. a dummy run: nothing to launch
         return out
     cands = fp8_indexer_candidates(q_fp8, weights, kv_fp8, kv_scale, ks, ke, topk)
-    topk_candidates(
+    topk_candidates_fp32(
         cands.scores,
         cands.indices,
         cands.counts,
@@ -88,7 +88,7 @@ def fp8_indexer_exact_topk(
         q_fp8, weights, kv_fp8, kv_scale, ks, ke, topk, exact_relu=True
     )
     bad_rows = torch.empty((rows,), dtype=torch.int32, device=device)
-    topk_candidates(
+    topk_candidates_fp32(
         cands.scores,
         cands.indices,
         cands.counts,
@@ -126,6 +126,7 @@ def fp4_indexer_topk(
     ke: torch.Tensor,
     topk: int,
     *,
+    max_len: int = 0,
     out_offsets: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -139,13 +140,17 @@ def fp4_indexer_topk(
         out = torch.empty((q_sf.shape[0], topk), dtype=torch.int32, device=q_fp4.device)
     if q_sf.shape[0] == 0:  # e.g. a dummy run: nothing to launch
         return out
-    cands = fp4_indexer_candidates(q_fp4, q_sf, weights, kv_fp4, kv_sf, ks, ke, topk)
-    topk_candidates(
+    cands = fp4_indexer_candidates(
+        q_fp4, q_sf, weights, kv_fp4, kv_sf, ks, ke, topk, max_len=max_len
+    )
+    topk_candidates_bf16(
         cands.scores,
         cands.indices,
         cands.counts,
         cands.thresholds,
         out,
         out_offsets=out_offsets,
+        layout=cands.layout,
+        meta=cands.meta,
     )
     return out
