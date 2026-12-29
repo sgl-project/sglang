@@ -163,6 +163,10 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
     config_class = Gemma4Config
     """Gemma4 multimodal model for conditional generation."""
 
+    # Linear weights are not read or rewritten before process_weights_after_loading
+    # (QuantizationConfig.model_quantize_while_loading).
+    quantize_while_loading = True
+
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
