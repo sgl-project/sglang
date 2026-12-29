@@ -28,6 +28,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_USE_CANN_FLASH_ATTN</code></td>
+      <td>Set to <code>1</code> to enable CANN FlashAttention for eligible non-MLA GQA attention on Ascend NPUs. Enable only with CANN 9.2.x and an <code>sgl-kernel-npu</code> build that provides <code>flash_attn</code> and <code>flash_attn_metadata</code>. Leave this flag disabled on all other CANN releases, including 9.3.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_FLASH_MLA</code></td>
       <td>Enables FlashMLA for target-model MLA attention during DSpark verification, such as Kimi-K3. Applies to eager execution and graph replay. Does not enable FlashMLA on draft workers or ordinary non-speculative decode.</td>
       <td><code>false</code></td>

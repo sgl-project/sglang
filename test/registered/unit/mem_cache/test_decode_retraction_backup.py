@@ -15,7 +15,6 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVManager
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, TransferBackend
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
@@ -43,7 +42,6 @@ from sglang.srt.mem_cache.hicache_draft_plan import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
-from sglang.srt.mem_cache.kv_cache_builder import maybe_register_hicache_draft
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
@@ -53,6 +51,10 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.tree_cache_builder import (
+    configure_retraction_backup_fence,
+    maybe_register_hicache_draft,
+)
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_disagg, get_parallel
@@ -437,15 +439,13 @@ class TestDecodeRetractionBackup(CustomTestCase):
             ),
         )
         # Without overlap the host waits for the copies.
-        scheduler = SimpleNamespace(
-            enable_hierarchical_cache=False,
-            tree_cache=env.cache,
-            tp_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(forward_stream=forward_stream)
-            ),
-        )
         with get_disagg().override(disaggregation_decode_retraction_backup="host_pool"):
-            Scheduler.maybe_init_retraction_backup_fence(scheduler)
+            configure_retraction_backup_fence(
+                tree_cache=env.cache,
+                allocator=env.allocator,
+                forward_stream=forward_stream,
+                enable_hierarchical_cache=False,
+            )
         buffers = (
             *env.target_pool.k_buffer,
             *env.target_pool.v_buffer,
