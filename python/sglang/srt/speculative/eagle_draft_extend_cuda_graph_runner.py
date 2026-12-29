@@ -67,7 +67,7 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 
 if TYPE_CHECKING:
-    from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+    from sglang.srt.speculative.eagle_draft_extend import DraftExtendHost
 
 
 def resolve_draft_extend_seq_len_fill_value(
@@ -133,7 +133,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     def __init__(
         self,
-        eagle_worker: EagleDraftWorker,
+        eagle_worker: DraftExtendHost,
         *,
         draft_extend_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
@@ -177,7 +177,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.deepep_adapter = DeepEPCudaGraphRunnerAdapter()
 
         self.capture_forward_mode = self.forward_mode
-        self.capture_hidden_mode = CaptureHiddenMode.LAST
+        self.capture_hidden_mode = (
+            CaptureHiddenMode.NULL
+            if eagle_worker.speculative_algorithm.is_standalone()
+            else CaptureHiddenMode.LAST
+        )
 
         self.capture_bs, _ = get_batch_sizes_to_capture(model_runner)
 
@@ -226,9 +230,6 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if _hidden_size is not None
                 else None
             )
-            self.seq_len_fill_value = resolve_draft_extend_seq_len_fill_value(
-                self.draft_extend_attn_backend, self.captured_req_width
-            )
             seq_lens = torch.full(
                 (self.max_bs,), self.seq_len_fill_value, dtype=torch.int64
             )
@@ -265,7 +266,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 global_num_tokens_gpu = None
                 global_num_tokens_for_logprob_gpu = None
 
-            hot_token_id = getattr(self.eagle_worker, "hot_token_id", None)
+            hot_token_id = self.eagle_worker.hot_token_id
             if hasattr(
                 self.model_runner.model_config.hf_config, "draft_vocab_size"
             ):  # llama_eagle
@@ -638,7 +639,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             global_dp_buffer_len=global_dp_buffer_len,
             spec_algorithm=self.model_runner.spec_algorithm,
             spec_info=spec_info,
-            capture_hidden_mode=CaptureHiddenMode.LAST,
+            capture_hidden_mode=self.capture_hidden_mode,
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
 
@@ -740,6 +741,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             max_batch_size = (
                 max_num_tokens // self.captured_req_width
                 if self.model_runner.spec_algorithm.is_eagle()
+                or self.model_runner.spec_algorithm.is_standalone()
                 else max_num_tokens
             )
             bs = self._pad_to_bucket(int(max_batch_size), self.capture_bs)
@@ -913,7 +915,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.
             hidden_states=(
-                out.hidden_states[:raw_bs]
+                None
+                if out.hidden_states is None
+                else out.hidden_states[:raw_bs]
                 if self.keep_hidden_in_place
                 else out.hidden_states[:raw_bs].clone()
             ),
