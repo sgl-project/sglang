@@ -460,7 +460,7 @@ DFlash V2 on MI455X (gfx1250) with the A8W4 TDM MoE, the gfx1250 extend and veri
 - **Prefill CUDA graphs.** `--cuda-graph-backend-prefill breakable` with `--cuda-graph-max-bs-prefill 8192` replays prefill batches up to 8192 tokens. Plain prefill batches of 2048 tokens or more also run sequence-parallel (Ulysses attention) across the TP ranks.
 
 ```bash TP4·EP4 (SPX)
-python -m sglang.launch_server \
+sglang serve \
   --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
   --tp-size 4 \
   --ep-size 4 \
@@ -572,7 +572,7 @@ SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS=512:512 \
 SGLANG_TPU_RPA_TRANSPOSED=1 \
 SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 \
 TPU_PREMAPPED_BUFFER_SIZE=4294967296 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
   --served-model-name meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
   --host 0.0.0.0 \
@@ -678,7 +678,7 @@ SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS=512:512 \
 SGLANG_TPU_RPA_TRANSPOSED=1 \
 SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 \
 TPU_PREMAPPED_BUFFER_SIZE=4294967296 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
   --served-model-name meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
   --host 0.0.0.0 \
@@ -1145,7 +1145,7 @@ export MC_FORCE_MNNVL=1
 
 SGLANG_FORCE_FUSED_OP_BACKEND=helion \
 SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=1 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
   --tokenizer-path meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
   --served-model-name external \
