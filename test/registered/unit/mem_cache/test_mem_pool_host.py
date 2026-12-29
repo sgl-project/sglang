@@ -6,6 +6,7 @@ import os
 import threading
 import unittest
 import unittest.mock
+import weakref
 from functools import partial
 from types import SimpleNamespace
 
@@ -86,7 +87,6 @@ class TestHostKVCache(CustomTestCase):
     def test_info_host_does_not_retain_owner_or_rebuild_pointer_tables(self):
         """Host construction preserves physical allocations without retaining pools."""
         import gc
-        import weakref
 
         pool = MHATokenToKVPool(
             size=16,
@@ -259,10 +259,10 @@ class TestHostKVCache(CustomTestCase):
         return index_pool, host
 
     def test_index_k_host_pool_joins_a_host_pool_group(self):
-        layouts = ("layer_first", "page_first", "page_first_direct")
-        for layout in layouts:
+        """A rebuilt index pool must expose the new views and join the free list."""
+        for layout in ("layer_first", "page_first", "page_first_direct"):
             with self.subTest(layout=layout):
-                index_pool, host = self._make_index_k_pools(layout)
+                _, host = self._make_index_k_pools(layout)
                 self.addCleanup(host.destroy)
                 host._allocate_host_buffer()
                 self.assertEqual(host.size, self.host_pool.size)
@@ -287,13 +287,18 @@ class TestHostKVCache(CustomTestCase):
         group = HostPoolGroup(
             [
                 PoolEntry(
-                    PoolName.KV,
-                    self.host_pool,
-                    self.device_pool,
-                    lambda i: i,
+                    name=PoolName.KV,
+                    host_pool=self.host_pool,
+                    device_pool=self.device_pool,
+                    layer_mapper=lambda layer_id: layer_id,
                     is_primary_index_anchor=True,
                 ),
-                PoolEntry(PoolName.INDEXER, host, index_pool, lambda i: i),
+                PoolEntry(
+                    name=PoolName.INDEXER,
+                    host_pool=host,
+                    device_pool=index_pool,
+                    layer_mapper=lambda layer_id: layer_id,
+                ),
             ]
         )
         self.assertFalse(group.can_use_write_back_jit)
@@ -306,6 +311,7 @@ class TestHostKVCache(CustomTestCase):
         self.assertEqual(host.available_size(), capacity)
 
     def test_index_k_registered_backing_reallocation_and_retry(self):
+        """A failed unregister must keep the old backing available for retry."""
         from sglang.srt.mem_cache.pool_host import mha
 
         _, host = self._make_index_k_pools("layer_first")
@@ -322,12 +328,19 @@ class TestHostKVCache(CustomTestCase):
             registered.remove(pointer)  # Fails on a duplicate unregister.
             return 0
 
-        runtime = SimpleNamespace(cudaHostUnregister=unregister)
+        runtime = SimpleNamespace(
+            cudaHostUnregister=lambda pointer: 1,
+            cudaGetErrorString=lambda error: "injected failure",
+        )
         with (
             unittest.mock.patch.object(mha, "_is_cuda", True),
             unittest.mock.patch.dict(mha.ALLOC_MEMORY_FUNCS, {"cpu": allocate}),
             unittest.mock.patch.object(torch.cuda, "cudart", return_value=runtime),
         ):
+            with self.assertRaisesRegex(RuntimeError, "unregister"):
+                host._allocate_host_buffer()
+            self.assertEqual(registered, {host.k_buffer.data_ptr()})
+            runtime.cudaHostUnregister = unregister
             host._allocate_host_buffer()
             self.assertEqual(registered, {host.k_buffer.data_ptr()})
             for failure, replacement in (
@@ -360,11 +373,15 @@ class TestHostKVCache(CustomTestCase):
                     host._allocate_host_buffer()
                     self.assertEqual(registered, {host.k_buffer.data_ptr()})
             host.destroy()
+            host._allocate_host_buffer()
+            self.assertEqual(registered, {host.k_buffer.data_ptr()})
+            host.destroy()
             host.destroy()
             self.assertFalse(registered)
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires Linux FD inspection")
     def test_index_k_shm_reallocation_failure_retry_and_destroy(self):
+        """An exported page must outlive replacement without leaking its mapping."""
         from sglang.srt.mem_cache.pool_host import mha
 
         def shm_fd_count():
@@ -395,36 +412,42 @@ class TestHostKVCache(CustomTestCase):
                 )
                 self.addCleanup(host.destroy)
                 allocator = host.allocator
-                old_mapping, old_inode = allocator.mm, os.fstat(host.fd).st_ino
+                old_mapping = weakref.ref(allocator.mm)
+                old_inode = os.fstat(host.fd).st_ino
                 live = shm_fd_count()
+                page = host.get_data_page(0, flat=False)
+                page.fill_(7)
 
                 host._allocate_host_buffer()
-                self.assertTrue(old_mapping.closed)
+                self.assertFalse(old_mapping().closed)
                 self.assertNotEqual(os.fstat(host.fd).st_ino, old_inode)
-                self.assertEqual(shm_fd_count(), live)
                 check_buffer_fd(host)
+                self.assertTrue(torch.all(page == 7))
+                del page
+                self.assertIsNone(old_mapping())
+                self.assertEqual(shm_fd_count(), live)
 
                 failed_mappings = []
 
                 def fail_pointer_table(*args, **kwargs):
-                    failed_mappings.append(allocator.mm)
+                    failed_mappings.append(weakref.ref(allocator.mm))
                     raise RuntimeError("pointer table")
 
                 with unittest.mock.patch.object(
-                    mha, "make_kernel_ptr_table", side_effect=fail_pointer_table
+                    mha, "make_kernel_ptr_table", fail_pointer_table
                 ):
                     with self.assertRaisesRegex(RuntimeError, "pointer table"):
                         host._allocate_host_buffer()
-                self.assertTrue(failed_mappings[0].closed)
+                self.assertIsNone(failed_mappings[0]())
                 self.assertIsNone(host.fd)
                 self.assertEqual(shm_fd_count(), before)
 
                 host._allocate_host_buffer()
                 check_buffer_fd(host)
-                mapping, fd = allocator.mm, host.fd
+                mapping, fd = weakref.ref(allocator.mm), host.fd
                 host.destroy()
                 host.destroy()
-                self.assertTrue(mapping.closed)
+                self.assertIsNone(mapping())
                 with self.assertRaises(OSError):
                     os.fstat(fd)
                 self.assertEqual(shm_fd_count(), before)

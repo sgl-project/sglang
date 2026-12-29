@@ -93,17 +93,12 @@ class ShmHostTensorAllocator(HostTensorAllocator):
         return tensor
 
     def close(self) -> None:
-        """Close owned mappings and FDs after dropping tensor views."""
-        for index, mm in enumerate(self.mms):
-            if mm is not None:
-                mm.close()
-                self.mms[index] = None
-        for index, fd in enumerate(self.fds):
-            if fd is not None:
-                os.close(fd)
-                self.fds[index] = None
+        # torch.frombuffer keeps the mapping alive until the last view is gone.
+        # Explicit munmap would invalidate outstanding page views and tracebacks.
         self.mms.clear()
-        self.fds.clear()
+        while self.fds:
+            # Linux can reuse the descriptor even when close reports an error.
+            os.close(self.fds.pop())
 
     def __del__(self):
         for fd in getattr(self, "fds", []):
@@ -327,7 +322,8 @@ def _cuda_host_unregister_ranges(
     return failed_ranges
 
 
-def _cuda_host_unregister(buffer: torch.Tensor) -> None:
+def _cuda_host_unregister(buffer: torch.Tensor) -> bool:
+    """Return whether all ranges have been unregistered."""
     cudart = torch.cuda.cudart()
     registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
     if registered_ranges is None:
@@ -336,14 +332,16 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
             (buffer.data_ptr(), buffer.numel() * buffer.element_size())
         ]
     if not registered_ranges:
-        return
+        return True
 
     remaining_ranges = _cuda_host_unregister_ranges(
         cudart, registered_ranges, operation="host-pool destroy"
     )
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
-    if not remaining_ranges:
-        _munlock_host_buffer(buffer)
+    if remaining_ranges:
+        return False
+    _munlock_host_buffer(buffer)
+    return True
 
 
 @lru_cache(maxsize=1)

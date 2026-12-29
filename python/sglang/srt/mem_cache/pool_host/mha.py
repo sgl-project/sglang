@@ -1082,45 +1082,53 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         self.token_stride_size = self.element_dim * self.dtype.itemsize
         self.layout_dim = self.token_stride_size * self.layer_num
 
-        super().__init__(
-            dtype=self.dtype,
-            device_capacity_tokens=anchor_host.device_capacity_tokens,
-            size_per_token=self.get_size_per_token(),
-            # PoolEntry maps model layers onto the compact host axis.
-            start_layer=0,
-            end_layer=self.layer_num - 1,
-            # The anchor capacity overrides ratio and size.
-            host_to_device_ratio=0,
-            host_size=0,
-            host_token_capacity=anchor_host.size,
-            page_size=anchor_host.page_size,
-            layout=layout,
-            pin_memory=pin_memory,
-            device=device,
-            allocator_type=allocator_type,
-            pool_label="index_k",
-        )
-        # Direct IO skips JIT.
-        self.io_backend = io_backend
-        self.can_use_jit = (
-            io_backend == "kernel"
-            and (_is_cuda or _is_hip)
-            and can_use_hicache_jit_kernel(
-                page_size=self.page_size, element_size=self.token_stride_size
+        self.kv_buffer = None
+        try:
+            super().__init__(
+                dtype=self.dtype,
+                device_capacity_tokens=anchor_host.device_capacity_tokens,
+                size_per_token=self.get_size_per_token(),
+                # PoolEntry maps model layers onto the compact host axis.
+                start_layer=0,
+                end_layer=self.layer_num - 1,
+                # The anchor capacity overrides ratio and size.
+                host_to_device_ratio=0,
+                host_size=0,
+                host_token_capacity=anchor_host.size,
+                page_size=anchor_host.page_size,
+                layout=layout,
+                pin_memory=pin_memory,
+                device=device,
+                allocator_type=allocator_type,
+                pool_label="index_k",
             )
-        )
-        self.k_device_ptrs = torch.tensor(
-            [x.data_ptr() for x in self.device_k_buffers],
-            dtype=torch.uint64,
-            device=self._transfer_device,
-        )
+            self.io_backend = io_backend
+            self.can_use_jit = (
+                io_backend == "kernel"
+                and (_is_cuda or _is_hip)
+                and can_use_hicache_jit_kernel(
+                    page_size=self.page_size, element_size=self.token_stride_size
+                )
+            )
+            self.k_device_ptrs = torch.tensor(
+                [x.data_ptr() for x in self.device_k_buffers],
+                dtype=torch.uint64,
+                device=self._transfer_device,
+            )
+        except Exception:
+            # Base free-list setup and device pointer creation follow registration.
+            if self.kv_buffer is not None:
+                self._release_host_buffer()
+            raise
 
     @property
     def k_buffer(self):
         return self.kv_buffer
 
     def _allocate_host_buffer(self) -> None:
-        """Allocate while quiesced. A failed rebuild leaves the pool empty."""
+        """Rebuild while quiesced. Failed unregister keeps the previous backing
+        for retry. Once released, a failed allocation leaves the pool empty.
+        """
         self._release_host_buffer()
         self._destroyed = False
         try:
@@ -1145,14 +1153,13 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         )
 
     def _release_host_buffer(self) -> None:
-        buffer = getattr(self, "kv_buffer", None)
-        if buffer is not None and self.pin_memory and (_is_cuda or _is_hip):
-            _cuda_host_unregister(buffer)
+        if self.kv_buffer is not None and self.pin_memory and (_is_cuda or _is_hip):
+            if not _cuda_host_unregister(self.kv_buffer):
+                raise RuntimeError("Failed to unregister K-only host memory")
         self.k_data_refs = []
         self.k_data_ptrs = None
         self.kv_buffer = None
         self.fd = None
-        del buffer
         if isinstance(self.allocator, ShmHostTensorAllocator):
             self.allocator.close()
 
