@@ -653,8 +653,12 @@ class SoftmaxTemp:
                 temperatures=temperatures,
                 rows_per_request=rows_per_request,
             )
-        # FlashInfer takes float32 only.
-        if _flashinfer_softmax is not None and logits.dtype == torch.float32:
+        # FlashInfer takes float32 only and launches CUDA kernels.
+        if (
+            _flashinfer_softmax is not None
+            and logits.dtype == torch.float32
+            and logits.device.type != "xpu"
+        ):
             return cls.flashinfer(
                 logits=logits,
                 temperatures=temperatures,

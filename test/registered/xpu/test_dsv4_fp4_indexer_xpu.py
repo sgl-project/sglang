@@ -1,16 +1,32 @@
-"""XPU FP4 indexer, full top-k, and candidate-indexer contracts."""
+"""XPU FP4 indexer and candidate-indexer contracts.
+
+The XPU V4.1 prefill indexer under a TP row shard: every rank scores its
+share of the rows and the all-gathered selections equal the replicated run."""
 
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+from sglang.srt.layers.attention.dsv4.v41_indexer import dense_blocks, full_topk
+from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+    DenseBlocksBackend,
+)
+from sglang.srt.layers.attention.dsv4.v41_indexer.full_topk import FullTopKIndexer
+from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
+from sglang.srt.layers.attention.dsv4.v41_indexer.types import (
+    RowShard,
+    request_row_segments,
+)
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_xpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
 pytestmark = pytest.mark.skipif(not is_xpu(), reason="XPU required")
 
@@ -23,123 +39,6 @@ def _selector():
     from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
 
     return TopKSelector(DSATopKBackend.SGL_KERNEL)
-
-
-class TestXpuFullTopK:
-    def setup_method(self):
-        from sglang.srt.layers.attention.dsv4.v41_indexer import full_topk
-
-        self.full_topk = full_topk
-        self.pool = SimpleNamespace(
-            page_size=256,
-            get_index_k_page_size=lambda ratio: 64,
-        )
-        self.indexer = full_topk.FullTopKIndexer(
-            token_to_kv_pool=self.pool,
-            req_to_token=torch.empty((1, 1), dtype=torch.int64),
-            use_deep_gemm_prefill=True,
-            use_deep_gemm_decode=True,
-            selector=_selector(),
-        )
-        self.kernel_calls = []
-
-        def fp4_paged_mqa_logits(q, cache, weights, lengths, tables, *args, **kwargs):
-            q_fp4, q_scales = q
-            self.kernel_calls.append(
-                ("logits", q_fp4.shape, q_scales.shape, lengths.clone(), tables.clone())
-            )
-            return torch.zeros(
-                q_fp4.shape[0] * q_fp4.shape[1], args[1], dtype=torch.float32
-            )
-
-        def topk_transform(logits, lengths, tables, page_out, page_size, raw_out=None):
-            self.kernel_calls.append(
-                ("topk", lengths.clone(), tables.clone(), page_size)
-            )
-            page_out.fill_(0)
-            if raw_out is not None:
-                raw_out.fill_(0)
-
-        self.fake_sgl_kernel = SimpleNamespace(
-            fp4_paged_mqa_logits=fp4_paged_mqa_logits,
-            topk_transform=topk_transform,
-        )
-
-    def test_prefill_uses_xpu_paged_logits_and_page_topk(self):
-        rows = 5
-        query = SimpleNamespace(
-            x=torch.empty((rows, 4)),
-            indexer=object(),
-            q_lora=torch.empty((rows, 3)),
-            freqs_cis=torch.empty((8, 2)),
-            positions=torch.tensor([0, 1, 0, 1, 2]),
-            compress_ratio=1,
-            seq_lens_cpu=[2, 3],
-            rows_per_request=[2, 3],
-            row_shard=None,
-            req_pool_indices=torch.tensor([10, 11]),
-            # The extend page table has one row per query row.
-            kv_page_table=torch.tensor([[0], [0], [1], [1], [1]], dtype=torch.int32),
-            layer_id=0,
-            out_page_indices=torch.full((rows, 4), -1, dtype=torch.int32),
-            out_raw_indices=torch.full((rows, 4), -1, dtype=torch.int32),
-            reset_outputs=lambda: None,
-        )
-        packed = torch.empty((rows, 32, 64), dtype=torch.int8)
-        scales = torch.empty((rows, 32), dtype=torch.int32)
-        weights = torch.empty((rows, 32), dtype=torch.float32)
-        with (
-            patch.object(self.full_topk, "is_xpu", return_value=True),
-            patch.object(
-                self.full_topk,
-                "index_q_and_weights",
-                return_value=(packed, scales, weights),
-            ),
-            patch.object(self.full_topk, "get_index_k_cache", return_value=object()),
-            patch.dict("sys.modules", {"sgl_kernel": self.fake_sgl_kernel}),
-        ):
-            self.indexer.topk_prefill(query)
-
-        logits_calls = [call for call in self.kernel_calls if call[0] == "logits"]
-        topk_calls = [call for call in self.kernel_calls if call[0] == "topk"]
-        assert [call[1][0] for call in logits_calls] == [2, 3]
-        assert [call[1].tolist() for call in topk_calls] == [[1, 2], [1, 2, 3]]
-        assert topk_calls[0][2][0].tolist() == [0, 1, 2, 3]
-        assert topk_calls[1][2][0].tolist() == [4, 5, 6, 7]
-
-    def test_decode_uses_xpu_paged_logits_and_repeats_verify_page_tables(self):
-        rows = 4
-        data = SimpleNamespace(
-            q_fp4=torch.empty((rows, 1, 32, 64), dtype=torch.int8),
-            q_sf=torch.empty((rows, 1, 32), dtype=torch.int32),
-            weights=torch.empty((rows, 32), dtype=torch.float32),
-            k_cache=object(),
-        )
-        page_tables = torch.tensor([[0, 1], [0, 1], [2, 3], [2, 3]], dtype=torch.int32)
-        output = SimpleNamespace(
-            paged_metadata=SimpleNamespace(
-                rows_per_request=2,
-                compressed_seq_lens=torch.tensor([1, 2, 2, 3], dtype=torch.int32),
-                page_table=page_tables,
-                max_compressed_seq_len=3,
-                compressed_page_size=64,
-            ),
-            out_page_indices=torch.full((rows, 4), -1, dtype=torch.int32),
-            reset_outputs=lambda: None,
-        )
-        with (
-            patch.object(self.full_topk, "is_xpu", return_value=True),
-            patch.object(
-                self.full_topk, "get_deep_gemm_decode_data", return_value=data
-            ),
-            patch.dict("sys.modules", {"sgl_kernel": self.fake_sgl_kernel}),
-        ):
-            self.indexer.topk_decode(output)
-
-        logits_call = next(call for call in self.kernel_calls if call[0] == "logits")
-        topk_call = next(call for call in self.kernel_calls if call[0] == "topk")
-        assert logits_call[3].tolist() == [1, 2, 2, 3]
-        assert topk_call[2].tolist() == [[0, 1], [0, 1], [2, 3], [2, 3]]
 
 
 def test_xpu_candidate_prefill_and_decode(monkeypatch):
@@ -325,7 +224,17 @@ def test_xpu_sparse_candidate_consumer_matches_dense(monkeypatch):
         DEVICE, torch.int32
     )
 
-    def sparse_logits(q, cache, weights, lens, tables, ids, size):
+    def sparse_logits(
+        *,
+        q_fp4,
+        kv_cache,
+        weights,
+        seq_lens,
+        block_tables,
+        sparse_block_ids,
+        sparse_block_size,
+    ):
+        lens, ids, size = seq_lens, sparse_block_ids, sparse_block_size
         positions = ids.long()[:, :, None] * size + torch.arange(size, device=DEVICE)
         positions = positions.flatten(1)
         logits = scores.gather(1, positions.clamp(0, width - 1)).to(torch.bfloat16)
@@ -403,6 +312,219 @@ def test_fp4_index_q_layout_matches_consumers():
     # gaussian inputs, and the fused weights must be finite.
     assert q_scale.view(torch.uint8).count_nonzero() > 0
     assert torch.isfinite(weights).all()
+
+
+TOPK = 4
+TOPK_BLOCKS = 3
+POOL = SimpleNamespace(page_size=64, get_index_k_page_size=lambda ratio: 16)
+
+
+class ThreadGroup:
+    """An all-gather across threads that each play one rank."""
+
+    def __init__(self, world: int):
+        self.parts = [None] * world
+        self.barrier = threading.Barrier(world)
+
+    def bind(self, rank: int):
+        group = self
+
+        class Rank:
+            def all_gather_into_tensor(self, out, local):
+                group.parts[rank] = local.clone()
+                group.barrier.wait()
+                out.copy_(torch.cat(group.parts))
+                group.barrier.wait()
+
+        return Rank()
+
+
+def _inputs(rows_per_request, *, shard=None):
+    rows = sum(rows_per_request)
+    x = torch.arange(rows, dtype=torch.float32)[:, None]
+
+    def reset():
+        out_raw.fill_(-1)
+        out_pages.fill_(-1)
+
+    out_raw = torch.full((rows, TOPK), -1, dtype=torch.int32)
+    out_pages = torch.full((rows, TOPK), -1, dtype=torch.int32)
+    return SimpleNamespace(
+        x=x,
+        q_lora=None,
+        freqs_cis=None,
+        indexer=None,
+        positions=torch.arange(rows) * 4 + 3,
+        compress_ratio=4,
+        seq_lens_cpu=[4 * n for n in rows_per_request],
+        rows_per_request=list(rows_per_request),
+        req_pool_indices=torch.arange(len(rows_per_request)),
+        # The extend page table has one row per query row.
+        kv_page_table=torch.repeat_interleave(
+            torch.arange(len(rows_per_request)) * 100, torch.tensor(rows_per_request)
+        )[:, None],
+        layer_id=0,
+        out_raw_indices=out_raw,
+        out_page_indices=out_pages,
+        row_shard=shard,
+        reset_outputs=reset,
+    )
+
+
+def _fake_q(*, indexer, x, q_lora, freqs_cis, positions):
+    return x, x + 0.5, x[:, 0]
+
+
+def _row_selection(q, pages, lengths):
+    """A deterministic stand-in for logits + top-k: depends on every input."""
+    base = q.reshape(q.shape[0], -1)[:, :1].to(torch.int32)
+    return base * 1000 + pages[:, :1].to(torch.int32) + lengths[:, None] * 7
+
+
+def _run_ranks(world, rows_per_request, run):
+    """``run(inputs)`` on every rank with a row shard; the gathered outputs."""
+    group = ThreadGroup(world)
+    results, errors = [None] * world, []
+
+    def rank_main(rank):
+        try:
+            shard = RowShard(
+                group=group.bind(rank), rank=rank, world=world, row_align=2
+            )
+            inputs = _inputs(rows_per_request, shard=shard)
+            results[rank] = (run(inputs), inputs)
+        except BaseException as e:  # surface failures from the threads
+            errors.append(e)
+            group.barrier.abort()
+
+    threads = [threading.Thread(target=rank_main, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    return results
+
+
+class TestRequestRowSegments(CustomTestCase):
+    def test_segments_clip_requests_to_the_share(self):
+        segments = list(request_row_segments([3, 0, 4, 2], slice(2, 7)))
+        self.assertEqual(segments, [(0, 2, 3), (2, 3, 7)])
+
+    def test_empty_share(self):
+        self.assertEqual(list(request_row_segments([3, 4], slice(7, 7))), [])
+
+
+class TestXpuFullTopKRowShard(CustomTestCase):
+    def run_indexer(self, inputs):
+        indexer = FullTopKIndexer(
+            token_to_kv_pool=POOL,
+            req_to_token=None,
+            use_deep_gemm_prefill=False,
+            use_deep_gemm_decode=False,
+            selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+        )
+
+        def fake_topk(
+            *, q_fp4, seq_lens, page_tables, out_page_indices, out_raw_indices, **_
+        ):
+            selection = _row_selection(q_fp4, page_tables, seq_lens).expand(-1, TOPK)
+            out_raw_indices.copy_(selection)
+            out_page_indices.copy_(selection + 1)
+
+        indexer._xpu_logits_and_topk = fake_topk
+        indexer._xpu_topk_prefill(inputs)
+        return inputs.out_raw_indices.clone(), inputs.out_page_indices.clone()
+
+    @patch.object(full_topk, "get_index_k_cache", lambda **kw: None)
+    @patch.object(full_topk, "expand_index_page_table", lambda t, **kw: t)
+    @patch.object(full_topk, "index_q_and_weights", _fake_q)
+    def test_sharded_selections_match_replicated(self):
+        for world, rows_per_request in [(2, [5, 6]), (4, [9, 1, 7]), (4, [3])]:
+            with self.subTest(world=world, rows=rows_per_request):
+                expected = self.run_indexer(_inputs(rows_per_request))
+                for got, _ in _run_ranks(world, rows_per_request, self.run_indexer):
+                    for g, e in zip(got, expected):
+                        self.assertTrue(torch.equal(g, e))
+
+
+class TestXpuDenseBlocksRowShard(CustomTestCase):
+    def backend(self):
+        backend = DenseBlocksBackend(
+            token_to_kv_pool=POOL,
+            req_to_token=None,
+            candidate_topk_blocks=TOPK_BLOCKS,
+            candidate_block_size=8,
+            use_deep_gemm_publish=False,
+            use_deep_gemm_consume=False,
+            selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+        )
+
+        def fake_rows(
+            *,
+            q,
+            lengths,
+            page_table,
+            max_len,
+            out_pages,
+            out_raw,
+            published_blocks,
+            **_,
+        ):
+            pub, po, ro = published_blocks, out_pages, out_raw
+            selection = _row_selection(q, page_table, lengths)
+            if pub is not None:
+                selection = selection + pub[:, :1]
+            ro.copy_(selection.expand(-1, TOPK))
+            po.copy_(selection.expand(-1, TOPK) + 1)
+            if pub is None:
+                width = min(TOPK_BLOCKS, -(-max_len // backend.block_size))
+                return (selection + 2).expand(-1, width)
+            return None
+
+        backend._xpu_paged_rows = fake_rows
+        return backend
+
+    def publish_and_consume(self, inputs):
+        backend = self.backend()
+        published = backend._xpu_prefill_impl(inputs, None)
+        publish_out = inputs.out_raw_indices.clone()
+        backend._xpu_prefill_impl(inputs, published)
+        return (
+            published.blocks.clone(),
+            publish_out,
+            inputs.out_raw_indices.clone(),
+            inputs.out_page_indices.clone(),
+        )
+
+    @patch.object(dense_blocks, "get_index_k_cache", lambda **kw: None)
+    @patch.object(dense_blocks, "expand_index_page_table", lambda t, **kw: t)
+    @patch.object(dense_blocks, "index_q_and_weights", _fake_q)
+    def test_sharded_publish_and_consume_match_replicated(self):
+        for world, rows_per_request in [(2, [5, 6]), (4, [9, 1, 7])]:
+            with self.subTest(world=world, rows=rows_per_request):
+                expected = self.publish_and_consume(_inputs(rows_per_request))
+                for got, _ in _run_ranks(
+                    world, rows_per_request, self.publish_and_consume
+                ):
+                    for g, e in zip(got, expected):
+                        self.assertTrue(torch.equal(g, e))
+
+
+def test_repeat_by_counts_matches_repeat_interleave():
+    """Both XPU branches (repeat_interleave for short runs, searchsorted for long
+    ones) equal repeat_interleave, with empty runs at the start, middle and end."""
+    from sglang.srt.utils.device import repeat_by_counts
+
+    values = torch.arange(10, 15, device=DEVICE)
+    for counts in ([3, 0, 2, 0, 1], [0, 0, 4, 1, 0], [32768, 0, 0, 0, 0], [0] * 5):
+        want = torch.repeat_interleave(values.cpu(), torch.tensor(counts))
+        for size in (sum(counts), None):
+            got = repeat_by_counts(
+                values, torch.tensor(counts, device=DEVICE), output_size=size
+            )
+            assert torch.equal(got.cpu(), want), (counts, size)
 
 
 if __name__ == "__main__":

@@ -1153,11 +1153,11 @@ class TopK(BaseFusedOp):
         # [NOTE] XPU device support for topk kernels
         #   - support 'topk_softmax' and 'topk_sigmoid'
         #   - support up to 8 top-k and 256 experts
-        # The biased sqrtsoftplus / sigmoid kernel (biased_topk_xpu) takes up to
-        # 512 experts and top-k 16, so DSv4's 384-expert router stays on it.
+        # The biased sqrtsoftplus kernel (biased_topk_xpu) takes up to 512 experts
+        # and top-k 16, so DSv4's 384-expert router stays on it.
         cfg = self.topk_config
         biased_kernel_ok = (
-            cfg.scoring_func in ("sqrtsoftplus", "sigmoid")
+            cfg.scoring_func == "sqrtsoftplus"
             and cfg.correction_bias is not None
             and not cfg.use_grouped_topk
             and cfg.top_k <= 16

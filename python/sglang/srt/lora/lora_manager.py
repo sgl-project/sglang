@@ -367,6 +367,14 @@ class LoRAManager:
 
         return self.create_lora_update_result(success=True)
 
+    def _reject_quantized_dsv41_wo_a(self) -> None:
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+        if isinstance(self.base_model, DeepseekV4ForCausalLM) and (
+            self.base_model.wo_a_fp8 or self.base_model.use_xpu_mxfp8_wo_a
+        ):
+            raise ValueError("DeepSeek-V4.1 wo_a LoRA requires a BF16 base projection")
+
     def _validate_replicated_q_targets(self, target_modules):
         # q_proj adapter targets normalize to qkv_proj.
         unsupported = set(target_modules) & {"q_b_proj", "qkv_proj", "kv_b_proj"}
@@ -787,13 +795,8 @@ class LoRAManager:
                     "DeepSeek-V4.1 attention LoRA requires --lora-backend triton_v2 "
                     "without CP or flashmla_mega. Use --dsv4-attn-backend flashmla."
                 )
-            if "self_attn.wo_a" in self.target_modules and (
-                getattr(self.base_model, "wo_a_fp8", False)
-                or getattr(self.base_model, "use_xpu_mxfp8_wo_a", False)
-            ):
-                raise ValueError(
-                    "DeepSeek-V4.1 wo_a LoRA requires a BF16 base projection"
-                )
+            if "self_attn.wo_a" in self.target_modules:
+                self._reject_quantized_dsv41_wo_a()
         self.lora_backend.validate_lora_targets(
             base_model=self.base_model,
             target_modules=self.target_modules,

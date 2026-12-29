@@ -1941,7 +1941,7 @@ def reset_context() -> None:
     Used for test teardown and runtime lifecycle reset.
     """
     if _CONTEXT.flags.xpu.dsv41_kernel_switches_on:
-        from sglang.srt.models.deepseek_common.dsv41_xpu import (
+        from sglang.srt.hardware_backend.xpu.dsv41_xpu import (
             turn_off_kernel_switches,
         )
 

@@ -52,13 +52,13 @@ def moe_mxfp4_input_enabled() -> bool:
 
 
 def cp_fp8_comm_enabled() -> bool:
-    """The FP8 CP MoE combine + reduce-scatter (e4m3 blocks, ~2% relative error),
-    wherever the push reduce-scatter runs (``ccl.fp8_reduce_scatter_enabled``)."""
+    """The FP8 CP MoE combine + reduce-scatter (lossy e4m3 blocks), wherever the
+    push reduce-scatter runs (``ccl.fp8_reduce_scatter_enabled``)."""
     return cp_enabled()
 
 
 def mxfp8_prepacked_linear_enabled() -> bool:
-    """MXFP8 dense linears keep a prepacked weight copy (~5 GB per rank) for
+    """MXFP8 dense linears keep a prepacked weight copy for
     ``sgl_kernel.mxfp8_linear`` where ``mxfp8_linear_supported`` says so."""
     return enabled()
 

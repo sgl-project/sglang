@@ -59,6 +59,7 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 )
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.xpu import dsv41_xpu
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
@@ -85,7 +86,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
-from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -1587,17 +1587,17 @@ class EngramEmbedding(nn.Module):
             num_embeddings, column_bounds, tp_rank, self.tp_size
         )
         self.rows = row_end - self.row_start
+        self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
         # The hash columns whose rows this rank holds, when shard_range split on
         # column boundaries; None for the equal-row split.
-        self.column_shard: Optional[tuple[int, int]] = None
-        n_cols = len(column_bounds) - 1
-        if n_cols % self.tp_size == 0:
-            per_rank = n_cols // self.tp_size
-            self.column_shard = (tp_rank * per_rank, (tp_rank + 1) * per_rank)
+        self.column_shard: Optional[tuple[int, int]] = (
+            None
+            if self._cols_per_rank is None
+            else (tp_rank * self._cols_per_rank, (tp_rank + 1) * self._cols_per_rank)
+        )
         self._sort_host_reads = False
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
-        self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,

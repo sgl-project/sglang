@@ -185,14 +185,20 @@ for _mod, _fn in (
 del _mod, _fn
 
 
-# XPU DeepSeek-V4.1 low-ratio compressor; no XPU capability requirement exists yet.
-for _fn in ("low_ratio_c2_pool_norm", "compress_finish"):
-    register_op(
-        f"attention.{_fn}",
-        KernelBackend.TRITON,
-        target=f"sglang.kernels.ops.attention.dsv4.low_ratio_compress_xpu:{_fn}",
-    )
-del _fn
+# Portable Triton for the DeepSeek-V4.1 XPU paths; the registry has no XPU
+# capability yet (RFC #29630), so these stay unrestricted.
+for _mod, _fn in (
+    ("dsv4.low_ratio_compress_xpu", "low_ratio_c2_pool_norm"),
+    ("dsv4.low_ratio_compress_xpu", "compress_finish"),
+    ("dsv4.store_v41_triton", "store_cache_v41_triton"),
+    ("dsv4.wo_a_xpu", "inv_rope_mxfp8_quantize_grouped"),
+    ("dsv4.dequant_k_cache", "gather_k_cache_rows_v41_fp8"),
+    ("dsv4.candidate_blocks", "write_candidate_selection_xpu"),
+    ("dsv4.candidate_blocks", "sparse_candidate_logits_xpu"),
+    ("dsv4.candidate_blocks", "write_sparse_selection_xpu"),
+):
+    register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
+del _mod, _fn
 
 register_op(
     "attention.native_bf16_rope",

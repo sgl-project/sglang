@@ -659,6 +659,7 @@ def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.
     return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
 
 
+# Measured on XPU: the average run length above which searchsorted wins.
 _SEARCHSORTED_MIN_AVG_RUN = 1024
 
 
@@ -666,10 +667,8 @@ def repeat_by_counts(
     values: torch.Tensor, counts: torch.Tensor, *, output_size: Optional[int] = None
 ) -> torch.Tensor:
     """``torch.repeat_interleave(values, counts, output_size=...)`` along dim 0."""
-    # XPU's tensor-repeats kernel writes each run serially (one request over a
-    # 32K prefill takes ~1.6 ms); a searchsorted over the run ends is
-    # parallel but has a fixed cost of a few more launches, so it only pays off
-    # for long runs (decode-sized runs stay ~6 us faster on repeat_interleave).
+    # XPU's tensor-repeats kernel writes each run serially; the searchsorted
+    # rewrite is parallel but costs more launches, so it serves long runs only.
     if values.device.type != "xpu" or counts.numel() == 0:
         return torch.repeat_interleave(values, counts, output_size=output_size)
     if output_size is None:

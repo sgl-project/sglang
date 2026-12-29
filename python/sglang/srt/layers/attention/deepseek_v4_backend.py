@@ -61,6 +61,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     swa_ring_rows,
 )
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.xpu import dsv41_xpu
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -152,7 +153,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     rebind_eager_tail_moe_counts,
 )
@@ -2065,7 +2065,7 @@ class DeepseekV4AttnBackend(
             # prefill-graph metadata init published; eager uses the exact rows.
             metadata.low_ratio_req_indices = repeat_by_counts(
                 forward_batch.req_pool_indices.to(torch.int64),
-                tail_lens,
+                tail_lens.to(torch.int64),
                 output_size=sum(tail_lens_cpu),
             )
             positions = _tail_rows(
@@ -2085,7 +2085,7 @@ class DeepseekV4AttnBackend(
                 cap = idx_buf.shape[0]
                 req = repeat_by_counts(
                     forward_batch.req_pool_indices.to(torch.int64),
-                    tail_lens,
+                    tail_lens.to(torch.int64),
                     output_size=real_rows,
                 )
                 metadata.low_ratio_req_indices = torch.cat(
@@ -2170,7 +2170,7 @@ class DeepseekV4AttnBackend(
         )
         tail_request_ids = repeat_by_counts(
             torch.arange(forward_batch.batch_size, device=device),
-            tail_lens,
+            tail_lens.to(torch.int64),
             output_size=total,
         )
         local_positions = torch.cat(
@@ -2343,29 +2343,6 @@ class DeepseekV4AttnBackend(
         block_size: int,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> DSV4Metadata:
-        if seq_lens_cpu is None and _is_xpu:
-            # Host-free: seq_lens.tolist() would block the overlap scheduler until
-            # the previous verify finishes; uniform blocks need only start offsets.
-            bs = seq_lens.shape[0]
-            extend_seq_lens_cpu = [block_size] * bs
-            extend_start_loc = torch.arange(
-                0, bs * block_size, block_size, **self.cuda_int32_kwargs
-            )
-            return self.init_forward_metadata_prefill(
-                max_seq_len=self.page_size,
-                req_pool_indices=req_pool_indices,
-                seq_lens=seq_lens + block_size,
-                seq_lens_cpu=None,
-                out_cache_loc=out_cache_loc,
-                num_tokens=block_size * bs,
-                extend_seq_lens=self._draft_block_extend_lens(extend_seq_lens_cpu),
-                extend_seq_lens_cpu=extend_seq_lens_cpu,
-                extend_start_loc=extend_start_loc,
-                need_compress=False,
-                use_prefill_cuda_graph=False,
-                dspark_block_size=block_size,
-                dspark_swa_buffers=dspark_swa_buffers,
-            )
         lengths = compute_uniform_extend_lengths(
             seq_lens=seq_lens,
             seq_lens_cpu=(
@@ -2376,6 +2353,13 @@ class DeepseekV4AttnBackend(
             extend_len=block_size,
         )
         extend_seq_lens = self._draft_block_extend_lens(lengths.extend_seq_lens_cpu)
+        extend_start_loc = lengths.extend_start_loc
+        if seq_lens_cpu is None and _is_xpu:
+            # Host-free: seq_lens.tolist() would block the overlap scheduler until
+            # the previous verify finishes; uniform blocks need only start offsets.
+            extend_start_loc = torch.arange(
+                0, lengths.num_tokens, block_size, **self.cuda_int32_kwargs
+            )
         return self.init_forward_metadata_prefill(
             # DSpark draft blocks are SWA-only, like draft extend. Their full
             # context page table is unused; retain only its 2-D placeholder.
@@ -2387,7 +2371,7 @@ class DeepseekV4AttnBackend(
             num_tokens=lengths.num_tokens,
             extend_seq_lens=extend_seq_lens,
             extend_seq_lens_cpu=lengths.extend_seq_lens_cpu,
-            extend_start_loc=lengths.extend_start_loc,
+            extend_start_loc=extend_start_loc,
             need_compress=False,
             use_prefill_cuda_graph=False,
             dspark_block_size=block_size,
@@ -4190,15 +4174,15 @@ class DeepseekV4AttnBackend(
         state = self.token_to_kv_pool.get_attention_compress_states(layer.layer_id)
         norm = layer.compressor.norm
         latent, group_pos, slots = low_ratio_c2_pool_norm(
-            kv.contiguous() if kv.stride(-1) != 1 else kv,
-            score.contiguous() if score.stride(-1) != 1 else score,
-            req,
-            pos,
-            pad,
-            out_loc,
-            state.kv_score_buffer.kv_score,
-            norm.weight,
-            norm.eps,
+            kv=kv.contiguous() if kv.stride(-1) != 1 else kv,
+            score=score.contiguous() if score.stride(-1) != 1 else score,
+            req=req,
+            pos=pos,
+            pad=pad,
+            out_loc=out_loc,
+            state_kv_score=state.kv_score_buffer.kv_score,
+            norm_weight=norm.weight,
+            eps=norm.eps,
             ring_size=state.ring_size,
         )
         self._low_ratio_write_group(
@@ -4286,13 +4270,13 @@ class DeepseekV4AttnBackend(
 
                 indexer = layer.indexer
                 index_k_norm_rope_pack_store(
-                    indexer.forward_wk(latent),
-                    indexer.k_norm.weight,
-                    indexer.k_norm.eps,
-                    torch.view_as_real(layer.freqs_cis).flatten(-2),
-                    group_pos,
-                    slots,
-                    pool.get_index_k_with_scale_buffer(layer.layer_id),
+                    input=indexer.forward_wk(latent),
+                    norm_weight=indexer.k_norm.weight,
+                    eps=indexer.k_norm.eps,
+                    freqs_cis=torch.view_as_real(layer.freqs_cis).flatten(-2),
+                    positions=group_pos,
+                    loc=slots,
+                    cache=pool.get_index_k_with_scale_buffer(layer.layer_id),
                     ratio=layer.compress_ratio,
                 )
             else:

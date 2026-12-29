@@ -17,26 +17,15 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.dsv4.triton_rounding import (
+    round_half_even,
+    round_to_bf16,
+)
+
 _MXFP8_BLOCK = 32
 _E4M3_MAX = 448.0
 # The sgl-kernel quantizer floors amax / 448 here.
 _SCALE_MIN = 1e-10
-
-
-@triton.jit
-def _round_half_even(v):
-    """Round non-negative fp32 to the nearest integer, ties to even."""
-    r = tl.floor(v + 0.5)
-    tie_to_odd = ((r - v) == 0.5) & ((r - 2.0 * tl.floor(r * 0.5)) == 1.0)
-    return tl.where(tie_to_odd, r - 1.0, r)
-
-
-@triton.jit
-def _round_to_bf16(v):
-    """fp32 -> bf16 -> fp32, round to nearest even on the bits (finite v)."""
-    bits = v.to(tl.int32, bitcast=True)
-    bits = (bits + (((bits >> 16) & 1) + 0x7FFF)) & -65536
-    return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -48,7 +37,7 @@ def _e4m3_codes(mag, negative):
     step_exp = tl.maximum(exp, -6) - 3
     inv_step = ((127 - step_exp) << 23).to(tl.float32, bitcast=True)
     step = ((127 + step_exp) << 23).to(tl.float32, bitcast=True)
-    r = _round_half_even(mag * inv_step) * step
+    r = round_half_even(mag * inv_step) * step
     rbits = r.to(tl.int32, bitcast=True)
     normal = ((((rbits >> 23) & 0xFF) - 120) << 3) | ((rbits >> 20) & 7)
     subnormal = (r * 512.0).to(tl.int32)
@@ -113,7 +102,7 @@ def _inv_rope_mxfp8_quant_kernel(
         x * f_re + partner * f_im,  # re' = re * c + im * s
         x * f_re - partner * f_im,  # im' = im * c - re * s
     )
-    x = tl.where(is_rope, _round_to_bf16(rotated), x)
+    x = tl.where(is_rope, round_to_bf16(rotated), x)
 
     # MXFP8: scale 2 ** ceil(log2(max(amax / 448, 1e-10))) from the fp32 bits.
     amax = tl.max(tl.abs(x), axis=1)
@@ -190,15 +179,15 @@ def inv_rope_mxfp8_quantize_grouped(
         return codes, scales
     grid = (num_tokens, num_groups, heads_per_group // heads_per_program)
     _inv_rope_mxfp8_quant_kernel[grid](
-        o,
-        freqs,
-        positions,
-        codes.view(torch.uint8),
-        scales.view(torch.uint8),
-        o.stride(0),
-        o.stride(1),
-        freqs.stride(0),
-        num_tokens,
+        o_ptr=o,
+        freqs_ptr=freqs,
+        positions_ptr=positions,
+        codes_ptr=codes.view(torch.uint8),
+        scales_ptr=scales.view(torch.uint8),
+        o_token_stride=o.stride(0),
+        o_group_stride=o.stride(1),
+        freqs_row_stride=freqs.stride(0),
+        num_tokens=num_tokens,
         HEADS_PER_GROUP=heads_per_group,
         HEADS_PER_PROGRAM=heads_per_program,
         HEAD_DIM=head_dim,

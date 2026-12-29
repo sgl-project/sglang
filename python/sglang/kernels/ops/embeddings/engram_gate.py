@@ -5,11 +5,12 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
-def _copysign(magnitude, sign):
-    """libdevice.copysign on the bits, so every backend computes it the same way."""
+def _copysign_bits(magnitude, sign):
+    # copysign on the bits, for XPU's Triton.
     m = magnitude.to(tl.int32, bitcast=True) & 0x7FFFFFFF
     s = sign.to(tl.int32, bitcast=True) & -0x80000000
     return (m | s).to(tl.float32, bitcast=True)
@@ -30,6 +31,7 @@ def _engram_gate_kernel(
     CLAMP: tl.constexpr,
     B: tl.constexpr,
     HAS_IDS: tl.constexpr,
+    USE_LIBDEVICE: tl.constexpr,
 ):
     row = tl.program_id(0)
     token = row // HC
@@ -45,7 +47,11 @@ def _engram_gate_kernel(
         tl.sum(key * key, 0) / D + EPS
     )
     dot = tl.sum((x * weight) * key, 0) * rstd * (D**-0.5)
-    gate = tl.sigmoid(_copysign(tl.sqrt(tl.maximum(tl.abs(dot), CLAMP)), dot))
+    magnitude = tl.sqrt(tl.maximum(tl.abs(dot), CLAMP))
+    if USE_LIBDEVICE:
+        gate = tl.sigmoid(libdevice.copysign(magnitude, dot))
+    else:
+        gate = tl.sigmoid(_copysign_bits(magnitude, dot))
     value = tl.load(KV + token * (HC + 1) * D + HC * D + col, mask, 0).to(tl.float32)
     out = x + gate * value
     if HAS_IDS:
@@ -83,19 +89,20 @@ def fused_engram_gate(
     out = torch.empty_like(x)
     if t:
         _engram_gate_kernel[(t * hc,)](
-            x,
-            kv,
-            q_weight,
-            k_weight,
-            input_ids,
-            out,
-            image_token_id,
-            d,
-            hc,
-            eps,
-            clamp_value,
-            triton.next_power_of_2(d),
-            input_ids is not None,
+            X=x,
+            KV=kv,
+            QW=q_weight,
+            KW=k_weight,
+            IDS=input_ids,
+            O=out,
+            IMAGE_ID=image_token_id,
+            D=d,
+            HC=hc,
+            EPS=eps,
+            CLAMP=clamp_value,
+            B=triton.next_power_of_2(d),
+            HAS_IDS=input_ids is not None,
+            USE_LIBDEVICE=x.is_cuda,
             num_warps=4,
             enable_fp_fusion=False,
         )

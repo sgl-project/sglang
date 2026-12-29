@@ -76,7 +76,7 @@ logger = logging.getLogger(__name__)
 
 
 def _capturing(device: torch.device) -> bool:
-    """Whether ``device``'s current stream is mid graph capture (XPU, CUDA, or NPU)."""
+    """Whether ``device``'s current stream is mid graph capture."""
     if device.type == "xpu":
         return torch.xpu.is_current_stream_capturing()
     if device.type == "npu":
@@ -1049,10 +1049,7 @@ class DsparkVerifyEpilogue:
             self.verify_lens_buf[:bs],
             self.inject_gate_buf,
         )
-        if committed_engram and (
-            (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-            or (_is_npu and torch.npu.is_current_stream_capturing())
-        ):
+        if committed_engram and _capturing(candidates.device):
             self.folds_engram_commit = True
         if self._post_fold:
             self._scatter_future_relay(forward_batch.req_pool_indices, bs)

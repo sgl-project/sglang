@@ -118,7 +118,6 @@ def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         and y.dtype == torch.bfloat16
         and _supports_bf16_fp32_output(torch.__version__, torch.version.hip)
     ):
-        # XPU: the fp32-cast fallback below costs ~19x at 32K tokens (11.9 vs 0.62 ms).
         return torch.mm(x, y.t(), out_dtype=torch.float32)
     return torch.mm(x.float(), y.float().t())
 

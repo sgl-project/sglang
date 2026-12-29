@@ -12,11 +12,8 @@ from sglang.srt.arg_groups.engram_config import (
     cols_per_rank,
 )
 from sglang.srt.arg_groups.model_override_base import (
-    ResolvedView,
-    ResolvingConfig,
     attention_backends_of,
     model_config_of,
-    record_of,
     reject_dp_size_under_context_parallel,
     resolved_view,
     resolving_view,
@@ -152,6 +149,7 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
+
     # The kv-cache dtype default moved to the resolution pipeline
     # (arg_groups/overrides.py: _deepseek_v4_kv_cache_dtype), invoked here at
     # its legacy slot.
@@ -290,16 +288,8 @@ def _resolve_v41_cp_text_only(server_args: ServerArgs) -> None:
         "DeepSeek-V4.1 prefill CP on XPU does not run the vision tower; serving text "
         "only (--language-model-only). Multimodal requests are rejected."
     )
+    # model_config_of keys its memo on language_model_only: later hooks rebuild.
     declare_resolution(server_args, "validate_deepseek_v4_cp", language_model_only=True)
-    record = (
-        record_of(server_args)
-        if isinstance(server_args, (ResolvedView, ResolvingConfig))
-        else server_args
-    )
-    # The memoized ModelConfig was built multimodal; later hooks must see the
-    # text-only one. A fixture-supplied config (no build key) is kept as is.
-    if getattr(record, "_model_config_built_from", None) is not None:
-        record._model_config = None
 
 
 def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:

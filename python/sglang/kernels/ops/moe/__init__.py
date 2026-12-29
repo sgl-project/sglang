@@ -27,6 +27,7 @@ for _op, _mod, _caps in (
     register_op(_op, KernelBackend.TRITON, _caps, module=_mod)
 del _op, _mod, _caps
 
+# Portable Triton for the XPU MoE paths; the registry has no XPU capability yet.
 for _fn in ("finish_route_xpu", "map_local_experts_xpu"):
     register_op(
         f"moe.{_fn}",

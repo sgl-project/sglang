@@ -1,8 +1,7 @@
 """Triton store of K rows into a V4.1 fp8 paged FlashMLA cache.
 
-Serves the interleaved ``V41_NEW`` cache on XPU, the arrangement the XPU sparse
-MLA reads; sgl-kernel-xpu's ``fused_store_cache_flashmla`` writes the block-split
-``V41`` only. Bytes match ``quantize_k_cache_v41``: per 32 values one ue8m0 scale
+Serves the V4.1 fp8 caches on XPU: the interleaved ``V41_NEW`` the XPU sparse
+MLA reads, and the block-split ``V41``. Bytes match ``quantize_k_cache_v41``: per 32 values one ue8m0 scale
 ``2 ** ceil(log2(max(amax, 1e-4) / 448))`` and the e4m3 codes of ``x / scale``.
 
 Two inputs:
@@ -23,28 +22,15 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.attention.dsv4.triton_rounding import (
+    round_half_even,
+    round_to_bf16,
+)
 
 _HEAD_DIM = 512
 _TILE = 32
 _NUM_TILES = _HEAD_DIM // _TILE
 _ROPE_DIM = 64
-
-
-@triton.jit
-def _round_half_even(v):
-    """Round non-negative fp32 to the nearest integer, ties to even (torch.round)."""
-    r = tl.floor(v + 0.5)
-    tie_to_odd = ((r - v) == 0.5) & ((r - 2.0 * tl.floor(r * 0.5)) == 1.0)
-    return tl.where(tie_to_odd, r - 1.0, r)
-
-
-@triton.jit
-def _round_to_bf16(v):
-    """fp32 -> bf16 -> fp32 with round-to-nearest-even on the bits (finite v), like
-    ``v.to(torch.bfloat16).float()``, independent of how the backend lowers casts."""
-    bits = v.to(tl.int32, bitcast=True)
-    bits = (bits + (((bits >> 16) & 1) + 0x7FFF)) & -65536
-    return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -56,7 +42,7 @@ def _round_to_e4m3(v):
     exp = ((v.to(tl.int32, bitcast=True) >> 23) & 0xFF) - 127
     step_exp = tl.maximum(exp, -6) - 3
     step = ((step_exp + 127) << 23).to(tl.float32, bitcast=True)
-    return _round_half_even(v / step) * step
+    return round_half_even(v / step) * step
 
 
 @triton.jit
@@ -72,8 +58,8 @@ def _rope_fake_quant_fp4(x, freqs_ptr, ROPE_DIM: tl.constexpr):
     c = tl.load(freqs_ptr + 2 * j, mask=is_rope, other=1.0)
     s = tl.load(freqs_ptr + 2 * j + 1, mask=is_rope, other=0.0)
     # rope_tail: complex multiply in fp32, rounded to bf16; NoPE pairs untouched.
-    re = _round_to_bf16(even * c - odd * s)
-    im = _round_to_bf16(even * s + odd * c)
+    re = round_to_bf16(even * c - odd * s)
+    im = round_to_bf16(even * s + odd * c)
     even = tl.where(is_rope, re, even)
     odd = tl.where(is_rope, im, odd)
     y = tl.reshape(tl.interleave(even, odd), (32, 16))
@@ -87,12 +73,12 @@ def _rope_fake_quant_fp4(x, freqs_ptr, ROPE_DIM: tl.constexpr):
     # round_fp4: e2m1 grid steps 0.5 / 1 / 2 below 2 / 4 / 6, ties to even.
     mag = tl.abs(scaled)
     step = tl.where(mag < 2.0, 0.5, tl.where(mag < 4.0, 1.0, 2.0))
-    q = _round_half_even(tl.div_rn(mag, step)) * step
+    q = round_half_even(tl.div_rn(mag, step)) * step
     # torch.sign: -1 for any negative value, even a subnormal the division may
     # flush to zero, but 0 for -0.0. Read it off the bits.
     y_bits = y.to(tl.int32, bitcast=True)
     q = tl.where((y_bits < 0) & ((y_bits & 0x7FFFFFFF) != 0), -q, q)
-    deq = _round_to_bf16(q * scale[:, None])
+    deq = round_to_bf16(q * scale[:, None])
     return tl.reshape(deq, (512,))
 
 
@@ -197,14 +183,14 @@ def store_cache_v41_triton(
         assert freqs.dtype == torch.float32 and freqs.stride(1) == 1
     data_stride, scale_base, scale_stride = layout.row_addressing(page_size)
     _store_cache_v41_kernel[(num_tokens,)](
-        input,
-        cache_u8.view(torch.float8_e4m3fn),
-        cache_u8,
-        indices,
-        freqs if rope_fq4 else input,  # unused without ROPE_FQ4
-        input.stride(0),
-        freqs.stride(0) if rope_fq4 else 0,
-        cache_u8.shape[0],
+        input_ptr=input,
+        cache_fp8_ptr=cache_u8.view(torch.float8_e4m3fn),
+        cache_u8_ptr=cache_u8,
+        indices_ptr=indices,
+        freqs_ptr=freqs if rope_fq4 else input,  # unused without ROPE_FQ4
+        input_row_stride=input.stride(0),
+        freqs_row_stride=freqs.stride(0) if rope_fq4 else 0,
+        num_pages=cache_u8.shape[0],
         PAGE_SIZE=page_size,
         BYTES_PER_PAGE=cache_u8.stride(0),
         DATA_STRIDE=data_stride,

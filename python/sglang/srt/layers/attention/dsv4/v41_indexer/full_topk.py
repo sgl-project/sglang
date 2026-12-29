@@ -29,6 +29,8 @@ from .scoring import (
     select_decode,
     sharded_dense_prefill_topk,
     write_prefill,
+    xpu_paged_logits,
+    xpu_paged_topk,
     xpu_score_rows_per_chunk,
 )
 from .types import (
@@ -38,6 +40,8 @@ from .types import (
     segment_row_runs,
     shard_row_buffers,
 )
+
+_is_xpu = is_xpu()
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -78,7 +82,7 @@ class FullTopKIndexer:
         )
 
     def topk_prefill(self, inputs: PrefillInputs) -> None:
-        if is_xpu():
+        if _is_xpu:
             self._xpu_topk_prefill(inputs)
         elif self.use_deep_gemm_prefill:
             self._deep_gemm_prefill(inputs)
@@ -86,7 +90,7 @@ class FullTopKIndexer:
             self._torch_prefill(inputs)
 
     def topk_decode(self, inputs: DecodeInputs) -> None:
-        if is_xpu():
+        if _is_xpu:
             self._xpu_topk_decode(inputs)
         elif self.use_deep_gemm_decode:
             self._deep_gemm_decode(inputs)
@@ -95,6 +99,7 @@ class FullTopKIndexer:
 
     def _xpu_logits_and_topk(
         self,
+        *,
         q_fp4: torch.Tensor,
         q_scales: torch.Tensor,
         weights: torch.Tensor,
@@ -106,50 +111,28 @@ class FullTopKIndexer:
         out_page_indices: Optional[torch.Tensor],
         out_raw_indices: Optional[torch.Tensor],
     ) -> None:
-        from sgl_kernel import fp4_paged_mqa_logits, topk_transform
-
         rows_per_chunk = xpu_score_rows_per_chunk(max_seq_len)
         for start in range(0, q_fp4.shape[0], rows_per_chunk):
-            end = min(start + rows_per_chunk, q_fp4.shape[0])
-            seq_lens_chunk = seq_lens[start:end].to(torch.int32).contiguous()
-            page_tables_chunk = page_tables[start:end].to(torch.int32).contiguous()
-            logits = fp4_paged_mqa_logits(
-                (q_fp4[start:end], q_scales[start:end]),
-                k_cache,
-                weights[start:end].to(torch.float32),
-                seq_lens_chunk,
-                page_tables_chunk,
-                None,
-                max_seq_len,
-                clean_logits=False,
-                # topk_transform* reads only positions < seq_lens_chunk.
-                zero_invalid_logits=False,
+            chunk = slice(start, min(start + rows_per_chunk, q_fp4.shape[0]))
+            seq_lens_chunk = seq_lens[chunk].to(torch.int32).contiguous()
+            page_tables_chunk = page_tables[chunk].to(torch.int32).contiguous()
+            xpu_paged_topk(
+                scores=xpu_paged_logits(
+                    q=(q_fp4[chunk], q_scales[chunk]),
+                    cache=k_cache,
+                    weights=weights[chunk],
+                    lengths=seq_lens_chunk,
+                    page_table=page_tables_chunk,
+                    max_len=max_seq_len,
+                ),
+                lengths=seq_lens_chunk,
+                page_table=page_tables_chunk,
+                page_size=page_size,
+                out_pages=(
+                    out_page_indices[chunk] if out_page_indices is not None else None
+                ),
+                out_raw=out_raw_indices[chunk] if out_raw_indices is not None else None,
             )
-            page_out = (
-                out_page_indices[start:end] if out_page_indices is not None else None
-            )
-            raw_out = (
-                out_raw_indices[start:end] if out_raw_indices is not None else None
-            )
-            if page_out is not None:
-                topk_transform(
-                    logits,
-                    seq_lens_chunk,
-                    page_tables_chunk,
-                    page_out,
-                    page_size,
-                    raw_out,
-                )
-            else:
-                from sgl_kernel import topk_transform_ragged
-
-                assert raw_out is not None
-                topk_transform_ragged(
-                    logits,
-                    seq_lens_chunk,
-                    raw_out,
-                    torch.zeros_like(seq_lens_chunk),
-                )
 
     def _xpu_topk_prefill(self, inputs: PrefillInputs) -> None:
         inputs.reset_outputs()
@@ -204,17 +187,17 @@ class FullTopKIndexer:
         ):
             local = slice(offset + start - rows.start, offset + end - rows.start)
             self._xpu_logits_and_topk(
-                q_fp4[start:end].unsqueeze(1),
-                q_scales[start:end].unsqueeze(1),
-                weights[start:end],
-                seq_lens[start:end],
-                k_cache,
+                q_fp4=q_fp4[start:end].unsqueeze(1),
+                q_scales=q_scales[start:end].unsqueeze(1),
+                weights=weights[start:end],
+                seq_lens=seq_lens[start:end],
+                k_cache=k_cache,
                 # The extend page table has one row per query row, not per request.
-                page_tables[start : start + 1].expand(end - start, -1),
-                max_seq_len,
-                page_size,
-                page_out[local] if page_out is not None else None,
-                raw_out[local],
+                page_tables=page_tables[start : start + 1].expand(end - start, -1),
+                max_seq_len=max_seq_len,
+                page_size=page_size,
+                out_page_indices=page_out[local] if page_out is not None else None,
+                out_raw_indices=raw_out[local],
             )
         gather_row_buffers(shard, num_rows, outputs, [page_out, raw_out])
 
@@ -234,16 +217,16 @@ class FullTopKIndexer:
             .contiguous()
         )
         self._xpu_logits_and_topk(
-            q_fp4,
-            q_scales,
-            data.weights,
-            seq_lens,
-            data.k_cache,
-            page_tables,
-            metadata.max_compressed_seq_len,
-            metadata.compressed_page_size,
-            inputs.out_page_indices,
-            None,
+            q_fp4=q_fp4,
+            q_scales=q_scales,
+            weights=data.weights,
+            seq_lens=seq_lens,
+            k_cache=data.k_cache,
+            page_tables=page_tables,
+            max_seq_len=metadata.max_compressed_seq_len,
+            page_size=metadata.compressed_page_size,
+            out_page_indices=inputs.out_page_indices,
+            out_raw_indices=None,
         )
 
     def _deep_gemm_prefill(self, inputs: PrefillInputs) -> None:

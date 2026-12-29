@@ -229,11 +229,11 @@ def gather_k_cache_rows_v41_fp8(
         return out
     tokens_per_program = 4
     _gather_k_cache_rows_kernel[(triton.cdiv(num_tokens, tokens_per_program),)](
-        out,
-        quant_k_cache_u8.reshape(-1),
-        page_table_1_flattened,
-        num_tokens,
-        out.stride(0),
+        out_ptr=out,
+        buf_ptr=quant_k_cache_u8.reshape(-1),
+        token_ids_ptr=page_table_1_flattened,
+        num_tokens=num_tokens,
+        out_stride_0=out.stride(0),
         BYTES_PER_PAGE=bytes_per_page,
         PAGE_SIZE=page_size,
         ROW_BYTES=row_bytes,

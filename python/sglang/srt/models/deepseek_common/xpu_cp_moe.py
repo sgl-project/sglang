@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.hardware_backend.xpu import dsv41_xpu
 from sglang.srt.layers.dp_attention import attn_cp_all_gather_into_tensor
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
-from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:

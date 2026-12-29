@@ -318,7 +318,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         Equal shards hold token t at row t // cp of rank t % cp: the owning rank
         writes its rows into a [len(token_indices), ...] buffer and a sum over the
         CP group replaces the all-gather of the whole sequence."""
-        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        metadata = forward_batch.attn_cp_metadata
         if metadata is None or metadata.gather_index is not None:
             return None
         total = int(metadata.total_seq_lens)

@@ -1202,6 +1202,9 @@ class MqaAttentionBase(nn.Module):
         # XPU without a block-scaled scaled_mm: the MXFP8 scheme keeps a BF16
         # copy (dequantized_weight) that the BF16 absorb GEMM reads.
         self.wo_a_reads_dequantized = False
+        # [groups, K/32, o_lora_rank] e8m0 for the XPU MXFP8 absorb GEMM, built by
+        # DeepseekV4ForCausalLM.post_load_weights.
+        self.wo_a_scale_t: Optional[torch.Tensor] = None
         quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a or self.use_xpu_mxfp8_wo_a
         if wo_a_keeps_quant_config is None:
             keep_source_quant = (
@@ -1265,10 +1268,10 @@ class MqaAttentionBase(nn.Module):
         xpu_bf16_wo_a = self.use_xpu_mxfp8_wo_a and isinstance(
             self.wo_a.quant_method, UnquantizedLinearMethod
         )
-        if quantize_wo_a and not xpu_bf16_wo_a:
-            assert hasattr(self.wo_a, "weight_scale_inv") or hasattr(
-                self.wo_a, "weight_scale"
-            ), "wo_a quant_config must create weight_scale_inv or weight_scale"
+        if quantize_wo_a and not self.use_xpu_mxfp8_wo_a:
+            assert hasattr(self.wo_a, "weight_scale_inv"), (
+                "FP8 quant_config must create weight_scale_inv"
+            )
         if self.use_xpu_mxfp8_wo_a:
             self._resolve_xpu_wo_a(bf16=xpu_bf16_wo_a)
         elif self.use_npu_arch35_mxfp8_wo_a:
@@ -1371,6 +1374,8 @@ class MqaAttentionBase(nn.Module):
             )
         self.use_xpu_mxfp8_wo_a = scheme.use_native
         self.wo_a_reads_dequantized = not scheme.use_native
+        # The absorb GEMM reads wo_a.weight and wo_a_scale_t, never apply_weights.
+        self.wo_a.xpu_builds_derived_weights = False
 
     # Cached per instance, as `accepts_mxfp8_swizzled_input` caches: the mode
     # and its opt-out are read at the first forward and frozen after.
@@ -1446,7 +1451,12 @@ class MqaAttentionBase(nn.Module):
                     meta.q_pad_buffer = buf
                 except (AttributeError, TypeError):
                     pass
-        if meta is not None and torch.get_device_module().is_current_stream_capturing():
+        capturing = (
+            torch.xpu.is_current_stream_capturing()
+            if _is_xpu
+            else torch.cuda.is_current_stream_capturing()
+        )
+        if meta is not None and capturing:
             try:
                 meta.q_pad_captured = True
             except (AttributeError, TypeError):
@@ -5342,7 +5352,7 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _cp_logits_read_last_tokens_only(forward_batch, *, has_aux: bool) -> bool:
     """DeepSeek-V4.1 XPU prefill CP whose logits step reads only each request's last token."""
-    from sglang.srt.models.deepseek_common import dsv41_xpu
+    from sglang.srt.hardware_backend.xpu import dsv41_xpu
 
     return (
         dsv41_xpu.cp_enabled()
@@ -5443,7 +5453,7 @@ class DeepseekV4ForCausalLM(
             if envs.SGLANG_DSV4_DENSE_MXSCALE.get():
                 set_dense_mxscale(True)
         if _is_xpu:
-            from sglang.srt.models.deepseek_common import dsv41_xpu
+            from sglang.srt.hardware_backend.xpu import dsv41_xpu
 
             dsv41_xpu.configure(
                 hf_config=config, enable_prefill_cp=is_dsa_enable_prefill_cp()
@@ -5825,7 +5835,7 @@ class DeepseekV4ForCausalLM(
             aux_hidden_states = None
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
-            stream = torch.get_device_module().current_stream()
+            stream = get_device_module().current_stream()
             last_only = None
             if tail is None and _cp_logits_read_last_tokens_only(
                 forward_batch, has_aux=aux_hidden_states is not None
@@ -5987,10 +5997,23 @@ class DeepseekV4ForCausalLM(
             scale = attn.wo_a.weight_scale.data
             if scale.dtype != torch.float8_e8m0fnu:
                 scale = scale.view(torch.float8_e8m0fnu)
-            attn.wo_a_scale_t = (
-                scale.view(num_groups, o_lora_rank, hidden_size // 32)
-                .transpose(1, 2)
-                .contiguous()
+            scale_t = scale.view(num_groups, o_lora_rank, hidden_size // 32).transpose(
+                1, 2
+            )
+            # Captured XPU graphs keep the old buffer's address and a weight
+            # update does not recapture them: refill it in place.
+            if (
+                attn.wo_a_scale_t is not None
+                and attn.wo_a_scale_t.shape == scale_t.shape
+            ):
+                attn.wo_a_scale_t.copy_(scale_t)
+            else:
+                attn.wo_a_scale_t = scale_t.contiguous()
+            # A direct-format update skips post_load_weights, which rebuilds it.
+            attn._direct_weight_update_error = (
+                "Direct-format weight updates are not supported for the MXFP8 "
+                "DeepSeek-V4 wo_a on XPU: its grouped scale copy is rebuilt only "
+                "by post_load_weights."
             )
 
     def post_load_weights(self, is_nextn=False, weight_names=None):

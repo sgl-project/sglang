@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext, suppress
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.xpu import dsv41_xpu
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -42,7 +43,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.models.deepseek_common.amd.routed_mxfp8_gather import (
     gather_routed_mxfp8,
     gather_routed_mxfp8_varlen,

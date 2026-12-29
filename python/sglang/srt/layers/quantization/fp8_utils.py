@@ -37,6 +37,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.xpu import dsv41_xpu
 from sglang.srt.layers import deep_gemm_wrapper, offloader
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
 from sglang.srt.runtime_context import (
@@ -1355,38 +1356,12 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
 XPU_MXFP8_GROUP_SIZE = 32
 
 
-def _xpu_mxfp8_quantize_torch(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Pure-torch twin of the sgl-kernel quantizer: scale ``2**ceil(log2(amax / 448))``."""
-    m, k = x.shape
-    fp8_info = torch.finfo(torch.float8_e4m3fn)
-    xf = x.to(torch.float32).view(m, k // XPU_MXFP8_GROUP_SIZE, XPU_MXFP8_GROUP_SIZE)
-    amax = xf.abs().amax(dim=-1).clamp_min(1e-10)
-    exp = torch.ceil(torch.log2(amax / fp8_info.max)).clamp(-127, 127)
-    q = (
-        torch.clamp(xf / torch.exp2(exp).unsqueeze(-1), fp8_info.min, fp8_info.max)
-        .to(torch.float8_e4m3fn)
-        .view(m, k)
-    )
-    scale = (exp.to(torch.int32) + 127).to(torch.uint8).view(torch.float8_e8m0fnu)
-    return q, scale
-
-
-# Where the Triton MXFP8 act quant beats SYCL v2 on XPU (M=8192 K=5120: 189 vs
-# 331 us); at K=1280 or decode-sized M the SYCL kernel is faster.
+# Measured crossover where the Triton MXFP8 act quant beats the SYCL v2 one on XPU.
 XPU_MXFP8_TRITON_MIN_M = 2048
 XPU_MXFP8_TRITON_MIN_K = 4096
 
 
-def _dsv41_xpu_enabled() -> bool:
-    # The Triton quant is validated on DeepSeek-V4.1 only; other models keep SYCL.
-    from sglang.srt.models.deepseek_common import dsv41_xpu
-
-    return dsv41_xpu.enabled()
-
-
-# sgl_kernel.mxfp8_linear beats oneDNN _scaled_mm for the DSv4.1 dense linears at
-# 8192 rows (1.4x-3x) and 2048 rows (1.3x summed), is even at 1024 and loses at
-# decode sizes (wo_b at 120 rows: 103 vs 79 us).
+# Measured crossover where sgl_kernel.mxfp8_linear beats oneDNN _scaled_mm on XPU.
 XPU_MXFP8_PREPACKED_LINEAR_MIN_M = 2048
 
 
@@ -1402,18 +1377,16 @@ def xpu_mxfp8_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     if x.dtype not in (torch.bfloat16, torch.float16):
         x = x.to(torch.bfloat16)
     x = x.contiguous()
+    # The Triton quant is validated on DeepSeek-V4.1 only; other models keep SYCL.
     if (
-        _dsv41_xpu_enabled()
+        dsv41_xpu.enabled()
         and m >= XPU_MXFP8_TRITON_MIN_M
         and k >= XPU_MXFP8_TRITON_MIN_K
     ):
         from sgl_kernel.mxfp8_act_quant import mxfp8_quantize
 
         return mxfp8_quantize(x)
-    try:
-        from sgl_kernel import sgl_per_token_group_quant_8bit
-    except ImportError:
-        return _xpu_mxfp8_quantize_torch(x)
+    from sgl_kernel import sgl_per_token_group_quant_8bit
 
     fp8_info = torch.finfo(torch.float8_e4m3fn)
     q = torch.empty(m, k, dtype=torch.float8_e4m3fn, device=x.device)

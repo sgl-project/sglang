@@ -1,9 +1,10 @@
 """The DeepSeek-V4 / V4.1 FlashMLA KV cache paths on XPU.
 
-The V4 / V41 stores are sgl-kernel-xpu's ``fused_store_cache_flashmla`` and
-``fused_k_norm_rope_flashmla``; the interleaved V41_NEW store (the layout the XPU
-sparse MLA reads) of already rotated rows or, for compressed KV, of the un-rotated latent with
-RoPE + FP4 fake quantization in the same launch, and the V4.1 dequant run Triton
+The V4 store and the fused V4 / V41 RMSNorm + RoPE + store are sgl-kernel-xpu's
+``fused_store_cache_flashmla`` and ``fused_k_norm_rope_flashmla``; the V41 and
+interleaved V41_NEW stores (V41_NEW is the layout the XPU sparse MLA reads) of
+already rotated rows or, for compressed KV, of the un-rotated latent with RoPE +
+FP4 fake quantization in the same launch, and the V4.1 dequant run Triton
 kernels on Triton-XPU; they are checked byte for byte against the pure-torch quantizers the
 CUDA tests use. The V41_NEW RMSNorm + RoPE + store is a fused KV insert
 behind sgl-kernel-xpu's ``fused_k_norm_rope_flashmla``, on a build whose FlashMLA

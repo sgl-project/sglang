@@ -20,13 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-
-@triton.jit
-def _round_to_bf16(v):
-    """fp32 -> bf16 -> fp32, round to nearest even on the bits (finite v)."""
-    bits = v.to(tl.int32, bitcast=True)
-    bits = (bits + (((bits >> 16) & 1) + 0x7FFF)) & -65536
-    return bits.to(tl.float32, bitcast=True)
+from sglang.kernels.ops.attention.dsv4.triton_rounding import round_to_bf16
 
 
 @triton.jit
@@ -95,7 +89,7 @@ def _c2_pool_norm_kernel(
     e1 = tl.exp(score - m)
     denom = e0 + e1
     pooled = p_kv * (e0 / denom) + kv * (e1 / denom)
-    x = tl.where(mask, _round_to_bf16(pooled), 0.0)
+    x = tl.where(mask, round_to_bf16(pooled), 0.0)
     _norm_store(x, w_ptr, latent_ptr + row * D, offs, mask, eps, D)
 
     out_loc = tl.load(out_loc_ptr + row)
@@ -148,7 +142,7 @@ def _finish_kernel(
     offs = tl.arange(0, BLOCK_D)
     mask = offs < D
     x = tl.load(x_ptr + row * x_stride + offs, mask=mask, other=0.0).to(tl.float32)
-    x = tl.where(mask, _round_to_bf16(x), 0.0)
+    x = tl.where(mask, round_to_bf16(x), 0.0)
     _norm_store(x, w_ptr, out_ptr + row * D, offs, mask, eps, D)
 
 
@@ -186,38 +180,38 @@ def low_ratio_c2_pool_norm(
     pad_u8 = pad.view(torch.uint8)
     block_d = triton.next_power_of_2(d)
     _c2_pool_norm_kernel[(n,)](
-        kv,
-        score,
-        req,
-        pos,
-        pad_u8,
-        out_loc,
-        state_kv_score,
-        norm_weight,
-        latent,
-        group_pos,
-        slots,
-        kv.stride(0),
-        score.stride(0),
-        state_kv_score.stride(0),
-        state_kv_score.shape[0] - 1,
-        eps,
+        kv_ptr=kv,
+        score_ptr=score,
+        req_ptr=req,
+        pos_ptr=pos,
+        pad_ptr=pad_u8,
+        out_loc_ptr=out_loc,
+        state_ptr=state_kv_score,
+        w_ptr=norm_weight,
+        latent_ptr=latent,
+        group_pos_ptr=group_pos,
+        slots_ptr=slots,
+        kv_stride=kv.stride(0),
+        score_stride=score.stride(0),
+        state_stride=state_kv_score.stride(0),
+        spare_row=state_kv_score.shape[0] - 1,
+        eps=eps,
         RING=ring_size,
         D=d,
         BLOCK_D=block_d,
         num_warps=4,
     )
     _c2_state_write_kernel[(n,)](
-        kv,
-        score,
-        req,
-        pos,
-        pad_u8,
-        state_kv_score,
-        n,
-        kv.stride(0),
-        score.stride(0),
-        state_kv_score.stride(0),
+        kv_ptr=kv,
+        score_ptr=score,
+        req_ptr=req,
+        pos_ptr=pos,
+        pad_ptr=pad_u8,
+        state_ptr=state_kv_score,
+        n=n,
+        kv_stride=kv.stride(0),
+        score_stride=score.stride(0),
+        state_stride=state_kv_score.stride(0),
         RING=ring_size,
         D=d,
         BLOCK_D=block_d,
@@ -233,11 +227,11 @@ def compress_finish(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.
     out = torch.empty((n, d), dtype=torch.bfloat16, device=x.device)
     if n:
         _finish_kernel[(n,)](
-            x,
-            weight,
-            out,
-            x.stride(0),
-            eps,
+            x_ptr=x,
+            w_ptr=weight,
+            out_ptr=out,
+            x_stride=x.stride(0),
+            eps=eps,
             D=d,
             BLOCK_D=triton.next_power_of_2(d),
             num_warps=4,

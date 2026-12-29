@@ -99,7 +99,9 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )
-    return repeat_by_counts(req, forward_batch.extend_seq_lens, output_size=num_tokens)
+    return repeat_by_counts(
+        req, forward_batch.extend_seq_lens.to(torch.int64), output_size=num_tokens
+    )
 
 
 def rope_tail(
@@ -201,7 +203,7 @@ class DeepseekV41Compressor(nn.Module):
                 compress_finish,
             )
 
-            return compress_finish(kv, self.norm.weight, self.norm.eps)
+            return compress_finish(x=kv, weight=self.norm.weight, eps=self.norm.eps)
         return self.norm(kv.to(torch.bfloat16))
 
     @staticmethod

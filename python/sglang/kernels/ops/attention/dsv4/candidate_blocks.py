@@ -188,15 +188,17 @@ def _xpu_candidate_block_scores(
     LOGITS,
     LENGTHS,
     OUTPUT,
-    WIDTH: tl.constexpr,
-    SCORE_ROW_STRIDE: tl.constexpr,
-    SCORE_COL_STRIDE: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,
+    WIDTH,
+    SCORE_ROW_STRIDE,
+    SCORE_COL_STRIDE,
+    NUM_BLOCKS,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_ELEMENTS: tl.constexpr,
     TILE: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    # WIDTH / NUM_BLOCKS follow the batch's longest row: runtime values, so a
+    # new length does not compile a new variant.
+    row = tl.program_id(0).to(tl.int64)
     blocks = tl.program_id(1) * TILE + tl.arange(0, TILE)
     offsets = tl.arange(0, BLOCK_ELEMENTS)
     positions = blocks[:, None] * BLOCK_SIZE + offsets[None, :]
@@ -253,18 +255,20 @@ def select_candidate_block_ids(
             (rows, num_blocks), dtype=torch.float32, device=logits.device
         )
         _xpu_candidate_block_scores[(rows, triton.cdiv(num_blocks, 128))](
-            logits,
-            lengths,
-            block_scores,
-            width,
-            logits.stride(0),
-            logits.stride(1),
-            num_blocks,
-            block_size,
-            triton.next_power_of_2(block_size),
-            128,
+            LOGITS=logits,
+            LENGTHS=lengths,
+            OUTPUT=block_scores,
+            WIDTH=width,
+            SCORE_ROW_STRIDE=logits.stride(0),
+            SCORE_COL_STRIDE=logits.stride(1),
+            NUM_BLOCKS=num_blocks,
+            BLOCK_SIZE=block_size,
+            BLOCK_ELEMENTS=triton.next_power_of_2(block_size),
+            TILE=128,
         )
-        return xpu_topk_among_blocks(block_scores, nblocks, None, count).to(torch.int32)
+        return xpu_topk_among_blocks(
+            scores=block_scores, lengths=nblocks, blocks=None, topk=count
+        ).to(torch.int32)
     padding = -width % block_size
     scores = F.pad(logits, (0, padding), value=-torch.inf) if padding else logits
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
@@ -507,7 +511,9 @@ def topk_among_blocks(
     if scores.device.type == "xpu":
         from sgl_kernel import topk_among_blocks as xpu_topk_among_blocks
 
-        return xpu_topk_among_blocks(scores, lens, blocks, k, block_size)
+        return xpu_topk_among_blocks(
+            scores=scores, lengths=lens, blocks=blocks, topk=k, block_size=block_size
+        )
     rows, width = scores.shape
     n = blocks.shape[1]
     if width == 0 or n == 0:
@@ -552,3 +558,235 @@ def candidate_topk(
     if picked.shape[1] < k:
         picked = F.pad(picked, (0, k - picked.shape[1]), value=-1)
     return picked
+
+
+@triton.jit
+def _write_candidate_selection_kernel(
+    INDICES,
+    PAGE_TABLE,
+    OUT_PAGES,
+    OUT_RAW,
+    TOPK: tl.constexpr,
+    PAGE_STRIDE,
+    PAGE_SIZE: tl.constexpr,
+    OUT_PAGE_ROW_STRIDE,
+    OUT_PAGE_COL_STRIDE,
+    OUT_RAW_ROW_STRIDE,
+    OUT_RAW_COL_STRIDE,
+    WRITE_PAGES: tl.constexpr,
+    WRITE_RAW: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    # The page-table width follows the batch's longest request: a runtime value,
+    # so a new length does not compile a new variant.
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    indices = tl.load(INDICES + row * TOPK + columns, columns < TOPK, -1)
+    if WRITE_PAGES:
+        page = tl.load(
+            PAGE_TABLE + row * PAGE_STRIDE + indices // PAGE_SIZE,
+            (columns < TOPK) & (indices >= 0),
+            0,
+        )
+        slots = page * PAGE_SIZE + indices % PAGE_SIZE
+        tl.store(
+            OUT_PAGES + row * OUT_PAGE_ROW_STRIDE + columns * OUT_PAGE_COL_STRIDE,
+            tl.where(indices >= 0, slots, -1),
+            columns < TOPK,
+        )
+    if WRITE_RAW:
+        tl.store(
+            OUT_RAW + row * OUT_RAW_ROW_STRIDE + columns * OUT_RAW_COL_STRIDE,
+            indices,
+            columns < TOPK,
+        )
+
+
+@triton.jit
+def _sparse_candidate_logits_kernel(
+    SPARSE,
+    LENGTHS,
+    BLOCKS,
+    OUT,
+    OUT_LENGTHS,
+    SPARSE_STRIDE,
+    NUM_BLOCKS,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_SIZE_P2: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    # fp32 copy of the bf16 sparse logits, -inf at every column that is not a token
+    # of the row: entries past the row's valid count or padded with -1 (unwritten or
+    # scoring block 0), and the partial last block's tail (stale index-K slots).
+    row = tl.program_id(0).to(tl.int64)
+    length = tl.load(LENGTHS + row)
+    valid = tl.minimum((length + BLOCK_SIZE - 1) // BLOCK_SIZE, NUM_BLOCKS)
+    if tl.program_id(1) == 0:
+        tl.store(OUT_LENGTHS + row, valid * BLOCK_SIZE)
+    slots = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    in_range = slots < NUM_BLOCKS
+    block = tl.load(BLOCKS + row * NUM_BLOCKS + slots, in_range, -1)
+    offsets = tl.arange(0, BLOCK_SIZE_P2)
+    positions = block[:, None] * BLOCK_SIZE + offsets[None, :]
+    keep = (slots[:, None] < valid) & (block[:, None] >= 0) & (positions < length)
+    columns = slots[:, None] * BLOCK_SIZE + offsets[None, :]
+    in_row = in_range[:, None] & (offsets[None, :] < BLOCK_SIZE)
+    values = tl.load(SPARSE + row * SPARSE_STRIDE + columns, in_row & keep)
+    tl.store(
+        OUT + row * (NUM_BLOCKS * BLOCK_SIZE) + columns,
+        tl.where(keep, values.to(tl.float32), float("-inf")),
+        in_row,
+    )
+
+
+@triton.jit
+def _write_sparse_selection_kernel(
+    COLUMNS,
+    LENGTHS,
+    BLOCKS,
+    PAGE_TABLE,
+    OUT_PAGES,
+    OUT_RAW,
+    TOPK: tl.constexpr,
+    NUM_BLOCKS,
+    BLOCK_SIZE: tl.constexpr,
+    PAGE_STRIDE,
+    PAGE_SIZE: tl.constexpr,
+    OUT_PAGE_ROW_STRIDE,
+    OUT_PAGE_COL_STRIDE,
+    OUT_RAW_ROW_STRIDE,
+    OUT_RAW_COL_STRIDE,
+    WRITE_PAGES: tl.constexpr,
+    WRITE_RAW: tl.constexpr,
+    TOPK_P2: tl.constexpr,
+):
+    # Maps the top-k sparse-logits columns back to request-local positions, drops
+    # the -inf picks a short row makes, and packs the live ones first.
+    row = tl.program_id(0).to(tl.int64)
+    length = tl.load(LENGTHS + row)
+    index = tl.arange(0, TOPK_P2)
+    column = tl.load(COLUMNS + row * TOPK + index, index < TOPK, -1)
+    picked = column >= 0
+    block = tl.load(BLOCKS + row * NUM_BLOCKS + column // BLOCK_SIZE, picked, -1)
+    position = block * BLOCK_SIZE + column % BLOCK_SIZE
+    live = picked & (block >= 0) & (position < length)
+    dest = tl.cumsum(live.to(tl.int32), 0) - 1
+    count = tl.sum(live.to(tl.int32), 0)
+    pad = (index >= count) & (index < TOPK)
+    if WRITE_PAGES:
+        page = tl.load(PAGE_TABLE + row * PAGE_STRIDE + position // PAGE_SIZE, live, 0)
+        pages = OUT_PAGES + row * OUT_PAGE_ROW_STRIDE
+        tl.store(
+            pages + dest * OUT_PAGE_COL_STRIDE,
+            page * PAGE_SIZE + position % PAGE_SIZE,
+            live,
+        )
+        tl.store(pages + index * OUT_PAGE_COL_STRIDE, -1, pad)
+    if WRITE_RAW:
+        raw = OUT_RAW + row * OUT_RAW_ROW_STRIDE
+        tl.store(raw + dest * OUT_RAW_COL_STRIDE, position, live)
+        tl.store(raw + index * OUT_RAW_COL_STRIDE, -1, pad)
+
+
+def _strides(out: Optional[torch.Tensor]) -> Tuple[int, int]:
+    return (out.stride(0), out.stride(1)) if out is not None else (0, 0)
+
+
+def write_candidate_selection_xpu(
+    *,
+    selected: torch.Tensor,
+    page_table: torch.Tensor,
+    page_size: int,
+    out_pages: Optional[torch.Tensor],
+    out_raw: Optional[torch.Tensor],
+) -> None:
+    """Writes ``selected`` ``[rows, topk]`` request-local positions (``-1`` padded)
+    as KV slots through ``page_table`` into ``out_pages`` and as is into ``out_raw``."""
+    rows, topk = selected.shape
+    page_rows, page_cols = _strides(out_pages)
+    raw_rows, raw_cols = _strides(out_raw)
+    tile = 256
+    _write_candidate_selection_kernel[(rows, triton.cdiv(topk, tile))](
+        INDICES=selected,
+        PAGE_TABLE=page_table,
+        OUT_PAGES=out_pages,
+        OUT_RAW=out_raw,
+        TOPK=topk,
+        PAGE_STRIDE=page_table.stride(0),
+        PAGE_SIZE=page_size,
+        OUT_PAGE_ROW_STRIDE=page_rows,
+        OUT_PAGE_COL_STRIDE=page_cols,
+        OUT_RAW_ROW_STRIDE=raw_rows,
+        OUT_RAW_COL_STRIDE=raw_cols,
+        WRITE_PAGES=out_pages is not None,
+        WRITE_RAW=out_raw is not None,
+        TILE=tile,
+    )
+
+
+def sparse_candidate_logits_xpu(
+    *,
+    sparse: torch.Tensor,
+    lengths: torch.Tensor,
+    blocks: torch.Tensor,
+    block_size: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """fp32 ``[rows, num_blocks * block_size]`` logits of the bf16 ``sparse`` ones,
+    ``-inf`` off each row's tokens, and the per-row column count to rank."""
+    rows, num_blocks = blocks.shape
+    logits = torch.empty(
+        (rows, num_blocks * block_size), dtype=torch.float32, device=sparse.device
+    )
+    logits_lengths = torch.empty_like(lengths)
+    tile = 64
+    _sparse_candidate_logits_kernel[(rows, triton.cdiv(num_blocks, tile))](
+        SPARSE=sparse,
+        LENGTHS=lengths,
+        BLOCKS=blocks,
+        OUT=logits,
+        OUT_LENGTHS=logits_lengths,
+        SPARSE_STRIDE=sparse.stride(0),
+        NUM_BLOCKS=num_blocks,
+        BLOCK_SIZE=block_size,
+        BLOCK_SIZE_P2=triton.next_power_of_2(block_size),
+        TILE=tile,
+    )
+    return logits, logits_lengths
+
+
+def write_sparse_selection_xpu(
+    *,
+    columns: torch.Tensor,
+    lengths: torch.Tensor,
+    blocks: torch.Tensor,
+    block_size: int,
+    page_table: torch.Tensor,
+    page_size: int,
+    out_pages: Optional[torch.Tensor],
+    out_raw: Optional[torch.Tensor],
+) -> None:
+    """Maps the top-k ``columns`` of ``sparse_candidate_logits_xpu`` back to
+    request-local positions and writes them like ``write_candidate_selection_xpu``."""
+    rows, topk = columns.shape
+    page_rows, page_cols = _strides(out_pages)
+    raw_rows, raw_cols = _strides(out_raw)
+    _write_sparse_selection_kernel[(rows,)](
+        COLUMNS=columns,
+        LENGTHS=lengths,
+        BLOCKS=blocks,
+        PAGE_TABLE=page_table,
+        OUT_PAGES=out_pages,
+        OUT_RAW=out_raw,
+        TOPK=topk,
+        NUM_BLOCKS=blocks.shape[1],
+        BLOCK_SIZE=block_size,
+        PAGE_STRIDE=page_table.stride(0),
+        PAGE_SIZE=page_size,
+        OUT_PAGE_ROW_STRIDE=page_rows,
+        OUT_PAGE_COL_STRIDE=page_cols,
+        OUT_RAW_ROW_STRIDE=raw_rows,
+        OUT_RAW_COL_STRIDE=raw_cols,
+        WRITE_PAGES=out_pages is not None,
+        WRITE_RAW=out_raw is not None,
+        TOPK_P2=triton.next_power_of_2(topk),
+    )

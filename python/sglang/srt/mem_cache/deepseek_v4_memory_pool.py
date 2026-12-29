@@ -228,7 +228,7 @@ def _xpu_reads_v41_new_cache() -> bool:
 
 def _dsv4_kv_layout_mode() -> str:
     if _is_xpu and not envs.SGLANG_DSV4_KV_LAYOUT.is_set():
-        from sglang.srt.models.deepseek_common import dsv41_xpu
+        from sglang.srt.hardware_backend.xpu import dsv41_xpu
 
         # DeepSeek-V4.1 on XPU: V41_NEW when the sgl-kernel-xpu reads it, else V4.
         if dsv41_xpu.enabled():

@@ -201,15 +201,10 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             from sgl_kernel import fused_experts, is_xe3_arch
 
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
-            from sglang.srt.models.deepseek_common import dsv41_xpu
 
+            # fused_experts skips -1 ids (other EP ranks' experts); mapping them to
+            # expert 0 would make that expert run every dropped row.
             topk_weights, topk_ids, _ = dispatch_output.topk_output
-            # fused_experts skips the -1 ids of other EP ranks' experts; mapping
-            # them to expert 0 makes that expert run every dropped row.
-            if not dsv41_xpu.enabled():
-                topk_weights, topk_ids = route_dropped_experts_to_local(
-                    topk_weights=topk_weights, topk_ids=topk_ids
-                )
             gate_up = layer.w13_weight_packed
             down = layer.w2_weight_packed
             if is_xe3_arch():

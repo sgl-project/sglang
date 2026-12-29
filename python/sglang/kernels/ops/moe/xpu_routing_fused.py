@@ -64,14 +64,14 @@ def finish_route_xpu(
     if num_rows == 0:
         return
     _finish_route_kernel[(num_rows,)](
-        weights,
-        ids,
-        weights_alt if has_alt else weights,
-        ids_alt if has_alt else ids,
-        input_ids if has_alt else ids,
-        num_token_non_padded if has_pad else ids,
-        alt_token_id,
-        top_k,
+        w_ptr=weights,
+        i_ptr=ids,
+        w_alt_ptr=weights_alt if has_alt else weights,
+        i_alt_ptr=ids_alt if has_alt else ids,
+        input_ids_ptr=input_ids if has_alt else ids,
+        num_valid_ptr=num_token_non_padded if has_pad else ids,
+        alt_token_id=alt_token_id,
+        top_k=top_k,
         HAS_ALT=has_alt,
         HAS_PAD=has_pad,
         BLOCK=triton.next_power_of_2(top_k),
@@ -102,6 +102,6 @@ def map_local_experts_xpu(
     if n:
         block = 1024
         _map_local_experts_kernel[(triton.cdiv(n, block),)](
-            ids, local_expert_mapping, out, n, BLOCK=block
+            ids_ptr=ids, map_ptr=local_expert_mapping, out_ptr=out, n=n, BLOCK=block
         )
     return out

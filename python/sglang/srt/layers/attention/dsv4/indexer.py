@@ -60,6 +60,8 @@ from sglang.srt.runtime_context import (
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
+_is_xpu = is_xpu()
+
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.dsv4.compressor_v2 import (
@@ -797,7 +799,7 @@ class C4IndexerBackendMixin:
             weights = weights.squeeze(2)
         if use_fp4_indexer and not use_aiter_fp4:
             weights = weights.float()
-            if is_xpu():
+            if _is_xpu:
                 from sgl_kernel import fp4_paged_mqa_logits
 
                 fn = fp4_paged_mqa_logits
@@ -818,7 +820,7 @@ class C4IndexerBackendMixin:
                 fn = fp8_paged_mqa_logits_torch_sm120
             else:
                 fn = fp8_paged_mqa_logits_torch
-        elif is_xpu():
+        elif _is_xpu:
             from sgl_kernel import fp8_paged_mqa_logits_triton
 
             # TODO: switch from triton to SYCL when OOM is resolved
@@ -1182,7 +1184,7 @@ class C4Indexer(nn.Module):
                 positions,
             )
             return (q_fp4, q_scale), weight
-        if self.use_fp4_indexer and is_xpu():
+        if self.use_fp4_indexer and _is_xpu:
             # Same signature and return layout as the CUDA op below.
             from sgl_kernel import fused_q_indexer_rope_hadamard_fp4_quant
 
