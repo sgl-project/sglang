@@ -189,6 +189,7 @@ class MLPSyncBatchInfo:
     # Upper bound of the longest sequence this rank's decode step attends, before
     # DSpark verify tokens (0 without one); see _local_decode_graph_max_seq_len.
     decode_graph_max_seq_len: int = 0
+    live_scale_target: Optional[int] = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -234,9 +235,10 @@ class MLPSyncBatchInfo:
                 int(self.profiler_decode_hold),
                 self.extension_word,
                 self.decode_graph_max_seq_len,
-                # Read as the last column; new fields go before it.
-                int(departure_pending()),
-            ],
+            ]
+            + ([] if self.live_scale_target is None else [self.live_scale_target])
+            # Departure is always the last column.
+            + [int(departure_pending())],
             device=device,
             dtype=dtype,
         )
@@ -262,8 +264,9 @@ class MLPSyncBatchInfo:
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
                 0,  # decode_graph_max_seq_len: an absent slot holds no sequence.
-                0,  # departure_pending: an absent slot cannot post an mlp_sync.
-            ],
+            ]
+            + ([] if self.live_scale_target is None else [0])
+            + [0],  # departure_pending: an absent slot cannot post an mlp_sync.
             device=device,
             dtype=dtype,
         )
@@ -940,6 +943,7 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
+    live_scale = model_runner.live_scale
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
@@ -968,6 +972,7 @@ def prepare_mlp_sync_batch_raw(
         decode_graph_max_seq_len=_local_decode_graph_max_seq_len(
             local_batch, model_runner.spec_algorithm
         ),
+        live_scale_target=(live_scale.local_control_target() if live_scale else None),
     )
 
     if num_dp_ranks == 1:
@@ -988,6 +993,10 @@ def prepare_mlp_sync_batch_raw(
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
+    if live_scale is not None:
+        if not metadata_ready:
+            raise RuntimeError("Live scale requires synchronized DP batch metadata")
+        live_scale.observe_control_targets(mlp_sync_info.tp0_info_cpu[:, -2].tolist())
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(

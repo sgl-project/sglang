@@ -409,6 +409,7 @@ class TestPropagation(CustomTestCase):
             return dp_attn.prepare_mlp_sync_batch_raw(
                 batch,
                 model_runner=SimpleNamespace(
+                    live_scale=None,
                     prefill_cuda_graph_runner=None,
                     spec_algorithm=SpeculativeAlgorithm.NONE,
                     model_config=object(),
