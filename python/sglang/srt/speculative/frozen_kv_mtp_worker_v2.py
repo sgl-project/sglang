@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
@@ -76,6 +77,7 @@ from sglang.srt.speculative.pp_draft_embedding import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
+    draft_scope,
     get_plan_stream,
     select_top_k_tokens,
     spec_stage_span,
@@ -142,13 +144,13 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        self.draft_runner: ModelRunner = build_draft_model_runner(
-            server_args=server_args,
-            gpu_id=gpu_id,
-            nccl_port=nccl_port,
-            target_model_config=self.target_worker.model_runner.model_config,
-            parallel_layout=self.draft_parallel_layout,
-        )
+        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
+            self.draft_runner: ModelRunner = build_draft_model_runner(
+                server_args=server_args,
+                gpu_id=gpu_id,
+                nccl_port=nccl_port,
+                target_model_config=self.target_worker.model_runner.model_config,
+            )
 
         if hasattr(self.draft_runner.model, "set_embed_and_head"):
             embed, head = resolve_draft_embed_and_head_for_runners(
@@ -204,7 +206,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             self._bind_kv_context()
 
     def init_attention_backends(self):
-        with self.draft_runner.build_scope():
+        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
             self.draft_runner.init_attention_backends()
             self.draft_attn_backend = self._init_draft_attn_backend()
             self.draft_runner.draft_attn_backend = self.draft_attn_backend
@@ -219,7 +221,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self) -> None:
-        with self.draft_runner.build_scope():
+        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
             self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             self._capture_cuda_graphs()
 
@@ -272,25 +274,25 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
 
         return TRTLLMHAAttnBackend(self.draft_runner, skip_prefill=True)
 
+    @in_draft_model_scope
     def _bind_kv_context(self) -> None:
-        with self.draft_runner.model_context():
-            draft_model = self.draft_runner.model
-            if not hasattr(draft_model, "build_frozen_kv_mtp_context") or not hasattr(
-                draft_model, "bind_frozen_kv_context"
-            ):
-                logger.debug(
-                    "Draft model %s does not implement Frozen-KV MTP context hooks; "
-                    "skipping frozen-kv bind.",
-                    type(draft_model).__name__,
-                )
-                return
-
-            ctx = draft_model.build_frozen_kv_mtp_context(
-                target_model=self.target_worker.model_runner.model,
-                target_token_to_kv_pool=self.target_worker.model_runner.token_to_kv_pool,
+        draft_model = self.draft_runner.model
+        if not hasattr(draft_model, "build_frozen_kv_mtp_context") or not hasattr(
+            draft_model, "bind_frozen_kv_context"
+        ):
+            logger.debug(
+                "Draft model %s does not implement Frozen-KV MTP context hooks; "
+                "skipping frozen-kv bind.",
+                type(draft_model).__name__,
             )
-            draft_model.bind_frozen_kv_context(ctx)
-            self.kv_context = ctx
+            return
+
+        ctx = draft_model.build_frozen_kv_mtp_context(
+            target_model=self.target_worker.model_runner.model,
+            target_token_to_kv_pool=self.target_worker.model_runner.token_to_kv_pool,
+        )
+        draft_model.bind_frozen_kv_context(ctx)
+        self.kv_context = ctx
 
     def _frozen_kv_target_view(self, forward_batch: ForwardBatch):
         return frozen_kv_target_view(
@@ -656,7 +658,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
                 on_publish(batch_output.new_seq_lens)
 
             with (
-                self.draft_runner.forward_scope(),
+                draft_scope(self.draft_parallel_layout),
                 spec_stage_span("draft_extend"),
             ):
                 batch_output.next_draft_input = self._draft_extend_for_prefill(
@@ -670,7 +672,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             if batch.spec_info is None:
                 batch.spec_info = self._idle_seed()
             with (
-                self.draft_runner.forward_scope(),
+                draft_scope(self.draft_parallel_layout),
                 spec_stage_span("draft"),
             ):
                 verify_input = self.draft(batch)
@@ -681,7 +683,7 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             with (
-                self.draft_runner.forward_scope(),
+                draft_scope(self.draft_parallel_layout),
                 spec_stage_span("draft_extend"),
             ):
                 self._draft_extend_for_decode(batch, batch_output)

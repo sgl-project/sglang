@@ -272,14 +272,18 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     record("draft_extend", current)
                     return object()
 
+                def draft_context(layout, *, isolate_pp=False):
+                    self.assertFalse(isolate_pp)
+                    self.assertEqual(layout.local_dp, bool(rank % 2))
+                    return contextlib.nullcontext()
+
                 worker = object.__new__(EAGLEWorkerV2)
                 worker.device = "cpu"
                 worker.topk = 1
                 worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
                 worker._target_worker = SimpleNamespace(forward_batch_generation=target)
                 worker.draft_runner = SimpleNamespace(
-                    model_config=SimpleNamespace(vocab_size=32),
-                    forward_scope=contextlib.nullcontext,
+                    model_config=SimpleNamespace(vocab_size=32)
                 )
                 worker.draft_parallel_layout = SimpleNamespace(local_dp=bool(rank % 2))
                 worker.draft = draft
@@ -296,6 +300,12 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     stack.enter_context(
                         patch(
                             f"{WORKER_MODULE}.ScheduleBatch.init_new", return_value=idle
+                        )
+                    )
+                    stack.enter_context(
+                        patch(
+                            f"{WORKER_MODULE}.draft_scope",
+                            side_effect=draft_context,
                         )
                     )
                     stack.enter_context(

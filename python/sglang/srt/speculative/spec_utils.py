@@ -930,9 +930,6 @@ def _warn_float_token_map(source: str, dtype: str) -> None:
 def draft_pp_context():
     # The draft model is one layer and never spans pipeline stages; give it a
     # single-member pp group so it initializes as if pp were off.
-    if get_parallel().pp_size <= 1:
-        yield
-        return
     with patch_pipeline_parallel_group(get_self_pp_group()):
         yield
 

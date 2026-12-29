@@ -17,7 +17,7 @@ from sglang.srt.layers.attention.attention_registry import (
     _check_runner_linear_attn_facts,
 )
 from sglang.srt.layers.attention.linear.selection import LinearAttnPlatformFacts
-from sglang.srt.runtime_context import get_context, get_model
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -83,10 +83,7 @@ class TestDraftBindsTargetState(CustomTestCase):
             )
 
     def _check(self, runner):
-        with (
-            get_model().override(execution_configs=self.table),
-            patch("sglang.srt.utils.is_cuda", return_value=True),
-        ):
+        with patch("sglang.srt.utils.is_cuda", return_value=True):
             _check_runner_linear_attn_facts(runner)
 
     def test_draft_facts_take_the_target_state_dtype(self):

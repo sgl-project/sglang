@@ -277,7 +277,6 @@ from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.sampling.watermarking.interface import WatermarkEngine
 from sglang.srt.sampling.watermarking.runtime import make_watermark_engine
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative import spec_utils
 from sglang.srt.speculative.adaptive_spec_params import (
     resolve_candidate_steps_from_config,
 )
@@ -309,7 +308,6 @@ from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
-    from sglang.srt.configs.draft_parallel import DraftParallelLayout
     from sglang.srt.mem_cache.post_capture_kv_resize import PostCaptureKVResize
 
 _is_npu = is_npu()
@@ -393,19 +391,12 @@ def resolve_draft_attention_backend(
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
 
 
-def _in_build_scope(method):
+def _in_model_scope(method):
+    """Run a ModelRunner phase inside the runner's ``model_context()``."""
+
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        with self.build_scope():
-            return method(self, *args, **kwargs)
-
-    return wrapper
-
-
-def _in_forward_scope(method):
-    @functools.wraps(method)
-    def wrapper(self, *args, **kwargs):
-        with self.forward_scope():
+        with self.model_context():
             return method(self, *args, **kwargs)
 
     return wrapper
@@ -417,9 +408,7 @@ class ModelRunner:
     watermark: Optional[WatermarkEngine] = None
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
-    parallel_layout: Optional[DraftParallelLayout] = None
-    _explicit_execution_config: Optional[ModelExecutionConfig] = None
-    _execution_scope_depth: int = 0
+    execution_config: Optional[ModelExecutionConfig] = None
     canary_manager: Optional[CanaryManager] = None
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
@@ -483,7 +472,6 @@ class ModelRunner:
         draft_model_idx: Optional[int] = None,
         draft_attention_backend: Optional[str] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
-        parallel_layout: Optional[DraftParallelLayout] = None,
         execution_config: Optional[ModelExecutionConfig] = None,
     ):
         # Parse args
@@ -498,9 +486,11 @@ class ModelRunner:
         self.dist_port = nccl_port
         self.server_args = server_args
         self.is_draft_worker = is_draft_worker
-        self.parallel_layout = parallel_layout
-        self._explicit_execution_config = execution_config
-        self._execution_scope_depth = 0
+        self.execution_config = (
+            execution_config
+            if execution_config is not None
+            else model_execution_config(self.model_role)
+        )
         # The process entry published; a draft runner is not one (it must not
         # clobber the target's config), so only the target checks.
         if not is_draft_worker:
@@ -558,15 +548,6 @@ class ModelRunner:
         # Largest captured decode batch size, recorded with the transient.
         self.post_capture_decode_max_bs: Optional[int] = None
 
-        init_scope = (
-            self.build_scope()
-            if self.parallel_layout is not None
-            else contextlib.nullcontext()
-        )
-        with init_scope:
-            self._init_runtime_and_model()
-
-    def _init_runtime_and_model(self) -> None:
         self.init_startup_observability()
 
         self.init_remote_instance_weight_transporter()
@@ -637,7 +618,7 @@ class ModelRunner:
 
         # Update deep gemm configure
         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
-            deep_gemm_wrapper.update_deep_gemm_config(self.gpu_id)
+            deep_gemm_wrapper.update_deep_gemm_config(gpu_id)
 
         # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
@@ -880,7 +861,7 @@ class ModelRunner:
         self.load_model()
         self._prepare_loaded_model()
 
-    @_in_build_scope
+    @_in_model_scope
     def _prepare_loaded_model(self):
         """Everything ``initialize`` does to the model once it is loaded."""
         if self.model_config.is_layer_types_hybrid_swa:
@@ -1403,7 +1384,7 @@ class ModelRunner:
             self.fused_sparse_kv_manager = manager
         return self.fused_sparse_kv_manager
 
-    @_in_build_scope
+    @_in_model_scope
     def init_attention_backends(self):
         """Initialize attention backends only (no cuda graph capture)."""
         # Must be called BEFORE init_decode_cuda_graph() so CUDA graph capture
@@ -1539,7 +1520,7 @@ class ModelRunner:
         self.sampling_prewarm_result = SamplingPrewarmResult()
         return self.sampling_prewarm_result
 
-    @_in_build_scope
+    @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
@@ -1592,7 +1573,7 @@ class ModelRunner:
 
         prebuild_deepep_v2_buffer(model=self.model)
 
-    @_in_build_scope
+    @_in_model_scope
     def init_routed_experts_capturer(self):
         if self.is_draft_worker:
             # Capture is target-only. The draft worker runs in the same process
@@ -1711,16 +1692,13 @@ class ModelRunner:
                 shared_experts = resolve_model_shared_experts(
                     self.model_config, self.load_config
                 )
-            self._unresolved_role_config = ModelExecutionConfig(
+            self.execution_config = ModelExecutionConfig(
                 moe_backends=moe_backends,
                 shared_experts=shared_experts,
                 quantization=self.model_config.quantization,
             )
         try:
-            with (
-                self._load_format_scope(draft_load_format),
-                self.build_scope(),
-            ):
+            with self._load_format_scope(draft_load_format), self.model_context():
                 loaded = load_model_with_memory_saver(
                     model_config=self.model_config,
                     load_config=self.load_config,
@@ -1959,47 +1937,9 @@ class ModelRunner:
         """Select this runner's resolved entry and restore prior values on exit, even on error."""
         return get_model().override(**entry_leaf_values(self.execution_config))
 
-    def build_scope(self):
-        """Select static parallel placement (with PP isolation) and execution config for build/capture."""
-        return self._execution_scope(isolate_pp=True)
-
-    def forward_scope(self):
-        """Select runtime TP and execution config overrides for forward/replay (no PP isolation)."""
-        return self._execution_scope(isolate_pp=False)
-
-    @contextlib.contextmanager
-    def _execution_scope(self, *, isolate_pp: bool):
-        pp_ctx = (
-            spec_utils.draft_pp_context()
-            if isolate_pp and self.parallel_layout is not None
-            else contextlib.nullcontext()
-        )
-        tp_ctx = (
-            spec_utils.draft_tp_context(self.parallel_layout)
-            if self._execution_scope_depth == 0 and self.parallel_layout is not None
-            else contextlib.nullcontext()
-        )
-        with pp_ctx, tp_ctx, self.model_context():
-            self._execution_scope_depth += 1
-            try:
-                yield
-            finally:
-                self._execution_scope_depth -= 1
-
     def weight_update_scope(self):
         """Select this runner's model values for weight restore, loading, and post-processing."""
         return self.model_context()
-
-    # Resolved here, once, only for a runner whose process installed no table
-    # (tools and tests that build a runner without a scheduler).
-    _unresolved_role_config: Optional[ModelExecutionConfig] = None
-
-    @property
-    def execution_config(self) -> Optional[ModelExecutionConfig]:
-        if self._explicit_execution_config is not None:
-            return self._explicit_execution_config
-        entry = model_execution_config(self.model_role)
-        return entry if entry is not None else self._unresolved_role_config
 
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
@@ -2049,7 +1989,7 @@ class ModelRunner:
             )
         )
 
-    @_in_build_scope
+    @_in_model_scope
     def _get_attention_backend(self, init_new_workspace: bool = False):
         return get_attention_backend(
             model_runner=self, init_new_workspace=init_new_workspace
@@ -2087,7 +2027,7 @@ class ModelRunner:
         """Return the model layers used by prefill CUDA graph execution."""
         return compute_attention_and_moe_layers(layer_model)
 
-    @_in_build_scope
+    @_in_model_scope
     def init_decode_cuda_graph(self):
         release_decode_cuda_graph(
             decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
@@ -2153,7 +2093,7 @@ class ModelRunner:
 
         self.init_decode_cuda_graph()
 
-    @_in_build_scope
+    @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
         self.prefill_cuda_graph_runner = None
         self.prefill_cuda_graph_runner = capture_prefill_graph(
@@ -2443,7 +2383,7 @@ class ModelRunner:
         forward_batch.mamba_cow_src_indices = None
         forward_batch.mamba_cow_dst_indices = None
 
-    @_in_forward_scope
+    @_in_model_scope
     def _forward_raw(
         self,
         forward_batch: ForwardBatch,

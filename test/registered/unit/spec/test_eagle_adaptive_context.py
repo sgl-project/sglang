@@ -2,11 +2,10 @@
 
 import contextlib
 import unittest
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.model_executor import graph_memory_usage
-from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_worker_v2 as eagle
 from sglang.srt.speculative import spec_utils
@@ -30,21 +29,8 @@ class TestEagleAdaptiveContext(CustomTestCase):
         worker._override_worker_state = lambda *args, **kwargs: self.scope(
             "worker_state"
         )
+        worker.draft_runner = None
         worker.draft_parallel_layout = SimpleNamespace(tp_group=object())
-        draft_runner = SimpleNamespace(
-            parallel_layout=worker.draft_parallel_layout,
-            execution_config=None,
-            _execution_scope_depth=0,
-            init_cuda_graphs=Mock(),
-            canary_manager=None,
-        )
-        draft_runner.model_context = lambda: self.scope("draft_model")
-        draft_runner._execution_scope = MethodType(
-            ModelRunner._execution_scope, draft_runner
-        )
-        draft_runner.build_scope = MethodType(ModelRunner.build_scope, draft_runner)
-        worker.draft_runner = draft_runner
-        worker._enable_vocab_shard_draft = Mock(return_value=False)
         worker.init_attention_backend = Mock(
             side_effect=lambda: self.record("draft_backend")
         )
@@ -111,6 +97,11 @@ class TestEagleAdaptiveContext(CustomTestCase):
                 "draft_tp_context",
                 side_effect=self.draft_tp_scope,
             ),
+            patch.object(
+                spec_utils,
+                "draft_model_scope",
+                side_effect=lambda: self.scope("draft_model"),
+            ),
             patch.object(eagle, "get_available_gpu_memory", return_value=10.0),
             patch.object(
                 graph_memory_usage, "get_available_gpu_memory", return_value=10.0
@@ -139,21 +130,19 @@ class TestEagleAdaptiveContext(CustomTestCase):
         for separate_tp in (True, False):
             with self.subTest(separate_tp=separate_tp):
                 self.observed.clear()
-                layout = SimpleNamespace(tp_group=object() if separate_tp else None)
-                self.worker.draft_parallel_layout = layout
-                self.worker.draft_runner.parallel_layout = layout
+                self.worker.draft_parallel_layout = SimpleNamespace(
+                    tp_group=object() if separate_tp else None
+                )
                 with self.mocked_runtime():
                     self.worker.init_cuda_graphs()
-                startup_draft_context = (
-                    ("draft_pp",)
+                draft_context = (
+                    ("worker_state", "draft_pp")
                     + (("draft_tp",) if separate_tp else ())
                     + ("draft_model",)
                 )
-                draft_context = ("worker_state", *startup_draft_context)
                 self.assertEqual(
                     self.observed,
                     [
-                        ("draft_graph", startup_draft_context),
                         ("controller", ()),
                         ("draft_backend", draft_context),
                         ("draft_graph", draft_context),
