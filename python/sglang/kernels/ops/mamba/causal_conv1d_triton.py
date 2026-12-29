@@ -28,7 +28,7 @@ PAD_SLOT_ID = -1
 CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
 
-@triton.jit(do_not_specialize=["num_cache_lines"])
+@triton.jit(do_not_specialize=["total_tokens", "num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
