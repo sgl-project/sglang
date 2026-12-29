@@ -133,7 +133,7 @@ def get_is_diffusion_model(model_path: str) -> bool:
         return False
 
 
-def _load_cli_config(extra_argv) -> dict | None:
+def _load_cli_config(extra_argv, *, allow_llm_config: bool = False) -> dict | None:
     """Load a JSON/YAML --config file for the lightweight CLI pre-parse.
 
     Supports both `--config FILE` and `--config=FILE`. Malformed or
@@ -165,10 +165,15 @@ def _load_cli_config(extra_argv) -> dict | None:
     except Exception as exc:
         logger.debug("Failed to pre-parse config from %s: %s", config_path, exc)
         return None
-    return config if isinstance(config, dict) else None
+    if not isinstance(config, dict):
+        return None
+    # ConfigArgumentMerger accepts only --config FILE with a YAML file.
+    if allow_llm_config and "--config" in extra_argv and suffix in (".yaml", ".yml"):
+        config.setdefault("model_path", config.get("model-path"))
+    return config
 
 
-def try_get_model_path(extra_argv) -> str | None:
+def try_get_model_path(extra_argv, *, allow_llm_config: bool = False) -> str | None:
     """Return the model path from CLI arguments or a --config file.
 
     An explicit `--model-path`/`--model` argument takes precedence over the
@@ -188,7 +193,7 @@ def try_get_model_path(extra_argv) -> str | None:
     if model_path is not None:
         return model_path
 
-    config = _load_cli_config(extra_argv)
+    config = _load_cli_config(extra_argv, allow_llm_config=allow_llm_config)
     if config is None:
         return None
     model_path = config.get("model_path")
