@@ -29,9 +29,9 @@ if TYPE_CHECKING:
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    FLUX2_NVFP4_BASE_MODELS,
     FluxPipelineConfig,
     effective_transformer_is_flux1_schnell,
-    FLUX2_NVFP4_BASE_MODELS,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_action import (
     FLUX3_ACTION_HF_PATHS,

@@ -3,8 +3,6 @@ import shlex
 from dataclasses import replace
 from pathlib import Path
 
-import pytest
-
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_FLUX2_FP8_TRANSFORMER,
@@ -819,7 +817,7 @@ else:
             env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
             run_consistency_check=True,
             run_perf_check=True,
-            disabled="reducing CI load;"
+            disabled="reducing CI load;",
         ),
         _make_modelopt_ci_case(
             "ideogram4_nvfp4_t2i",

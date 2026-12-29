@@ -20,6 +20,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2KleinBasePipelineConfig,
     Flux2KleinPipelineConfig,
     Flux2PipelineConfig,
+    FluxPipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     TurboWanT2V1_3B480PConfig,
