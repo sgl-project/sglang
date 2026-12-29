@@ -909,7 +909,7 @@ class DeepseekV2MoE(nn.Module):
             and not is_nextn
             and token_parallel.keeps_local_experts(config, self.layer_id)
         ):
-            self.experts_local = FusedMoE(
+            self.experts_local = get_moe_impl_class(quant_config)(
                 **experts_kwargs
                 | dict(prefix=add_prefix("experts_local", prefix), moe_tp_shard=(1, 0))
             )

@@ -6264,6 +6264,7 @@ class DeepseekV4ForCausalLM(
                 + ", ".join(f"{k}={v}" for k, v in sorted(skipped_by_group.items())),
             )
         unloaded_params = params_dict.keys() - loaded_params
+        token_parallel.check_local_experts_loaded(unloaded_params, loaded_params)
 
         skipped_checking_patterns = [
             "attn_mqa.k_scale",

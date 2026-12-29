@@ -103,3 +103,35 @@ def test_no_copy_under_expert_parallelism(monkeypatch) -> None:
     """With EP a rank's module holds only its slice of the experts, so a local MoE
     would return a partial sum that nothing reduces."""
     assert not _keeps(monkeypatch, 0, moe_tp_size=4, moe_ep_size=2)
+
+
+def _model(local_layers, late_layer_start):
+    layers = [
+        SimpleNamespace(
+            mlp=SimpleNamespace(experts_local=object() if i in local_layers else None)
+        )
+        for i in range(late_layer_start + 4)
+    ]
+    return SimpleNamespace(layers=layers, late_layer_start=late_layer_start)
+
+
+def test_a_copy_outside_the_built_models_region_stops_the_start() -> None:
+    """The copies are placed from the config (max of kv_source_layer_ids) before the
+    model exists, the forward runs them up to the built model's late_layer_start:
+    a copy at or after it would never run and only take memory from the KV pool."""
+    tp._check_local_experts_in_region(_model({0, 5, 19}, late_layer_start=20))
+    with pytest.raises(RuntimeError, match=r"\[20, 21\]"):
+        tp._check_local_experts_in_region(_model({0, 20, 21}, late_layer_start=20))
+
+
+def test_a_copy_left_unloaded_next_to_its_loaded_twin_stops_the_load() -> None:
+    """load_weights only warns about parameters it did not load; an unsharded copy
+    whose sharded twin was loaded would then run on an uninitialized weight or scale."""
+    twin = "model.layers.3.mlp.experts.w13_weight"
+    local = "model.layers.3.mlp.experts_local.w13_weight"
+    scale = "model.layers.3.mlp.experts_local.w13_weight_scale"
+    tp.check_local_experts_loaded(unloaded_params=set(), loaded_params={twin, local})
+    # neither the twin nor the copy: the existing warning covers both alike
+    tp.check_local_experts_loaded(unloaded_params={scale}, loaded_params={twin})
+    with pytest.raises(RuntimeError, match="experts_local.w13_weight"):
+        tp.check_local_experts_loaded(unloaded_params={local}, loaded_params={twin})

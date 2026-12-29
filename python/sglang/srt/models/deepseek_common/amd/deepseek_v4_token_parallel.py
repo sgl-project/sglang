@@ -288,6 +288,7 @@ def check_at_start_up(model) -> None:
     if reason is not None:
         _warn_unused_local_experts(model, reason)
         return
+    _check_local_experts_in_region(model)
     from sglang.srt.runtime_context import get_parallel
 
     try:
@@ -300,6 +301,40 @@ def check_at_start_up(model) -> None:
             "ROCm/aiter#7444 (FlyQuickAllReduce.reduce_scatter, mesh algorithm), "
             "which failed to build or to pass its preflight"
         ) from e
+
+
+def _check_local_experts_in_region(model) -> None:
+    """keeps_local_experts bounds the copies by max(kv_source_layer_ids) from the
+    config, the forward by the built model's late_layer_start: they must agree."""
+    outside = [
+        i
+        for i, layer in enumerate(model.layers)
+        if layer.mlp.experts_local is not None and i >= model.late_layer_start
+    ]
+    if outside:
+        raise RuntimeError(
+            f"layers {outside} hold unsharded experts "
+            "(SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS) at or after "
+            f"late_layer_start={model.late_layer_start}, where token-parallel "
+            "prefill does not run"
+        )
+
+
+def check_local_experts_loaded(unloaded_params, loaded_params) -> None:
+    """The unsharded copy loads next to its sharded twin; a copy left behind would run
+    on an uninitialized weight or scale, which load_weights only warns about."""
+    left_behind = sorted(
+        name
+        for name in unloaded_params
+        if ".mlp.experts_local." in name
+        and name.replace(".mlp.experts_local.", ".mlp.experts.") in loaded_params
+    )
+    if left_behind:
+        raise RuntimeError(
+            "unsharded experts of token-parallel prefill "
+            "(SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS) were not loaded although "
+            f"their sharded twins were: {left_behind}"
+        )
 
 
 def _warn_unused_local_experts(model, reason: str) -> None:
