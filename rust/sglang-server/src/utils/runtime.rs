@@ -131,6 +131,19 @@ impl Runtime {
         self.core.crash_dump_snapshot()
     }
 
+    /// Block until a request dump is due, or until the runtime shuts down and
+    /// none is left to write (`None`).
+    pub(crate) fn wait_request_dump(&self) -> Option<crate::api_server::core::RequestDump> {
+        let waiting = self.core.waiting_request_dumps()?;
+        if let Ok(dump) = waiting.try_recv() {
+            return Some(dump);
+        }
+        flume::Selector::new()
+            .recv(waiting, |dump| dump.ok())
+            .recv(&self.shutdown_rx, |_| None)
+            .wait()
+    }
+
     /// Build the family context from `spec` and spawn `workers`
     /// `mm-worker-{i}` threads into the shutdown join set — late, once Python
     /// has built the mm spec (`Server.start_mm_workers`).
@@ -522,6 +535,28 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         ),
         None => None,
     };
+    let tls_listener = match (cfg.rust_server_args.tls_addr, &cfg.server_args.tls) {
+        (Some(addr), Some(tls)) => {
+            let extractor = cfg
+                .client_identity_extractor
+                .clone()
+                .unwrap_or_else(|| Arc::new(api_server::http::tls::UriSanIdentities));
+            let config = api_server::http::tls::server_config(
+                tls,
+                cfg.server_args.http2.is_some(),
+                extractor,
+            )?;
+            let listener = bind_tcp_listener(addr)
+                .map_err(|e| format!("binding TLS listener on {addr} failed: {e}"))?;
+            Some((listener, config))
+        }
+        (None, None) => None,
+        (addr, _) => {
+            return Err(format!(
+                "the TLS listener address ({addr:?}) and server_args.tls disagree"
+            ));
+        }
+    };
 
     // --- Detokenizer shards (pinned, CPU bound) ---
     {
@@ -644,7 +679,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             metadata: crate::api_server::handlers::CoreMetadata::from(cfg.server_args.as_ref())
                 .with_server_info_state_keys(cfg.server_info_state_keys.clone()),
             metrics,
-            request_log: crate::api_server::core::RequestLog::from_server_args(&cfg.server_args)?,
+            request_log: Some(
+                crate::api_server::core::RequestLogControl::from_server_args(&cfg.server_args)?,
+            ),
             generate_validator: cfg.generate_validator.clone(),
             abort_hook: cfg.abort_hook.clone(),
         },
@@ -690,7 +727,13 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 cfg.server_args.clone(),
                 hicache_manager.clone(),
             );
-            (listener, service)
+            let node_peer_ranks = listener.local_addr().ok().and_then(|addr| {
+                api_server::grpc::health::node_peer_ranks(
+                    &cfg.server_args.deployment_info,
+                    addr.port(),
+                )
+            });
+            (listener, service, node_peer_ranks)
         });
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
@@ -701,6 +744,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 rt.block_on(async move {
                     let http = api_server::http::app::serve(
                         http_listener,
+                        tls_listener,
                         core.clone(),
                         cfg.server_args.clone(),
                         cfg.rust_server_args.metrics_listener,
@@ -713,7 +757,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         hicache_manager,
                         tokenizer.clone(),
                     );
-                    if let Some((listener, service)) = grpc_server {
+                    if let Some((listener, service, node_peer_ranks)) = grpc_server {
                         let kv_event_relay = cfg
                             .server_args
                             .deployment_info
@@ -727,6 +771,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                             api_server::grpc::app::serve(
                                 listener,
                                 service,
+                                node_peer_ranks,
                                 kv_event_relay,
                                 core,
                                 shutdown_rx
@@ -759,7 +804,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 if core_for_close.is_draining() {
                     // The scheduler stops at once rather than at its next idle
                     // wake-up, and the launching process learns the drain ended.
-                    let _ = waker.send(());
+                    waker.wake();
                     if let Some(name) = drain_notify.get() {
                         notify_drained(name);
                     }
@@ -831,6 +876,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         }
     }
 
@@ -1428,6 +1474,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         // Bind is synchronous in `start`, so the port is already accepting.
         let rt = start(cfg, None).expect("start runtime");
@@ -1581,6 +1628,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1765,6 +1813,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1872,6 +1921,143 @@ mod tests {
                         && response.contains(&format!(r#""code":{status}"#)),
                     "{response}"
                 );
+            }
+            rt.request_shutdown();
+        }
+    }
+
+    /// Hold the sole worker or the sole offload permit while exercising the
+    /// actual native HTTP error path. Only the former fills the MM FIFO.
+    #[test]
+    fn mm_capacity_refusals_name_the_resource_on_http_and_in_process() {
+        use crate::{
+            GenerateRequest, MediaError, MmData, MmItem, MmProcessOutput, MmProcessor,
+            OffloadFuture, OffloadRequest, TokenIds,
+        };
+        use std::time::{Duration, Instant};
+
+        const WAIT: Duration = Duration::from_secs(10);
+        struct Gated {
+            offload: bool,
+            started: flume::Sender<()>,
+            release: flume::Receiver<()>,
+        }
+        impl MmProcessor for Gated {
+            fn process(&self, _: TokenIds, _: MmData) -> Result<MmProcessOutput, MediaError> {
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(WAIT).unwrap();
+                Err(MediaError::Client("gate released".into()))
+            }
+
+            fn offload_limit(&self) -> Option<usize> {
+                self.offload.then_some(1)
+            }
+
+            fn offload(&self, _: OffloadRequest<'_>) -> Result<Option<OffloadFuture>, MediaError> {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                Ok(Some(Box::pin(async move {
+                    // Reaching the future proves the worker took its permit.
+                    started.send(()).unwrap();
+                    let _ = tokio::time::timeout(WAIT, release.recv_async()).await;
+                    Err(MediaError::Client("gate released".into()))
+                })))
+            }
+        }
+
+        for (offload, shed, code, message) in [
+            (false, false, 503, "to_scheduler channel full"),
+            (false, true, 429, "mm queue full"),
+            (true, true, 429, "mm offload permits exhausted"),
+            (true, false, 503, "to_scheduler channel full"),
+        ] {
+            let (addr, _) = free_loopback_addrs();
+            let mut cfg = test_config(addr, None);
+            let args = Arc::make_mut(&mut cfg.server_args);
+            args.model_config.is_multimodal = true;
+            args.mm_queue_capacity = 1;
+            args.mm_queue_full_shed = shed;
+            let rt = start(cfg, None).expect("start runtime");
+            let (started, busy) = flume::unbounded();
+            let (unblock, release) = flume::unbounded();
+            rt.start_mm_workers_with_processor(
+                Arc::new(Gated {
+                    offload,
+                    started,
+                    release,
+                }),
+                1,
+                false,
+            );
+            let post = |stream: bool| {
+                send_http(
+                    addr,
+                    "POST",
+                    "/generate",
+                    &format!(
+                        r#"{{"input_ids":[1,2,3],"image_data":"data:image/png;base64,AAAA","stream":{stream}}}"#
+                    ),
+                )
+            };
+            let active = post(false);
+            busy.recv_timeout(WAIT)
+                .expect("first request holds capacity");
+            let queued = (!offload).then(|| {
+                let queued = post(false);
+                let deadline = Instant::now() + WAIT;
+                while !rt.mm_wiring.mm_rx.is_full() {
+                    assert!(Instant::now() < deadline, "MM queue never filled");
+                    std::thread::yield_now();
+                }
+                queued
+            });
+            for stream in [false, true] {
+                let response = read_response(post(stream));
+                let status = if stream { 200 } else { code };
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{response}"
+                );
+                if stream {
+                    assert!(
+                        response.contains("data:") && response.contains("[DONE]"),
+                        "{response}"
+                    );
+                }
+                assert!(
+                    response.contains(&format!(r#""code":{code}"#)),
+                    "{response}"
+                );
+                assert!(
+                    response.contains(&format!(r#""message":"{message}""#)),
+                    "{response}"
+                );
+            }
+            if !offload {
+                let request = GenerateRequest {
+                    input_ids: Some(vec![1, 2, 3]),
+                    mm: Some(Box::new(MmData {
+                        image_data: vec![MmItem::Source("data:image/png;base64,AAAA".into())],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                let error = rt
+                    .mm_wiring
+                    .runtime
+                    .block_on(async {
+                        tokio::time::timeout(WAIT, rt.core.process_multimodal(request))
+                            .await
+                            .unwrap()
+                    })
+                    .err()
+                    .expect("in-process MM also sees the full queue");
+                assert_eq!(error.http_status().as_u16(), code);
+                assert_eq!(error.to_string(), message);
+            }
+            for conn in std::iter::once(active).chain(queued) {
+                unblock.send(()).unwrap();
+                assert!(read_response(conn).contains("gate released"));
             }
             rt.request_shutdown();
         }
@@ -2353,6 +2539,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),
@@ -2764,6 +2951,7 @@ mod tests {
             vec![crate::message::config::RustServerEndpoint {
                 dp_rank: 0,
                 endpoint: format!("http://{http_addr}"),
+                tls_endpoint: None,
                 peer_token: Some("own-token".into()),
             }];
         let cfg = RuntimeConfig {

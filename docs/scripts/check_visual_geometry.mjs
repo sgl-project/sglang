@@ -250,102 +250,47 @@ const run = async () => {
       const page = await ctx.newPage();
       for (const dark of [false, true]) {
         const mode = dark ? "dark" : "light";
-        await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", dark, ".sgd-builder-output");
+        await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", dark, ".sgd-ar-builder");
         await checkNoPageOverflow(page, `Diffusion MiniMax-H3 ${mode} 1440`);
 
-        const outputs = page.locator(".sgd-builder-output");
-        const count = await outputs.count();
-        record(`Diffusion MiniMax-H3 ${mode}: renders Serve and Request outputs`, count >= 2, `count=${count}`);
-
-        for (let i = 0; i < Math.min(2, count); i += 1) {
-          const header = outputs.nth(i).locator(":scope > header");
-          await header.scrollIntoViewIfNeeded();
-          await page.waitForTimeout(80);
-          const pngBuf = await header.screenshot();
-          if (SCREENSHOT_DIR) writeFileSync(join(SCREENSHOT_DIR, `diffusion-header-${i + 1}-${mode}.png`), pngBuf);
-          const png = decodePng(pngBuf);
-
-          // Measure each element's rendered-ink center against header vertical center using its DOM X slice.
-          const slices = await header.evaluate((el) => {
-            const hr = el.getBoundingClientRect();
-            const pick = (sel) => {
-              const node = el.querySelector(sel);
-              if (!node) return null;
-              const r = node.getBoundingClientRect();
-              return { x0: r.left - hr.left, x1: r.right - hr.left, y0: r.top - hr.top, y1: r.bottom - hr.top };
-            };
-            return {
-              h: hr.height,
-              badge: pick(".sgd-builder-output-index"),
-              title: pick(".sgd-builder-output-title strong"),
-              sub: pick(".sgd-builder-output-title span"),
-              status: pick(".sgd-builder-status"),
-              copy: pick(".sgd-builder-copy"),
-            };
-          });
-          // Check badge internal ink centering
-          const badgeBuf = await header.locator(".sgd-builder-output-index").screenshot();
-          const badgeInk = measureInkBounds(decodePng(badgeBuf), { insetX: 6, insetY: 6 });
-          const badgeDeltaCss = badgeInk ? Math.abs(badgeInk.deltaPx) / 2 : 99;
-          record(
-            `Diffusion output #${i + 1} ${mode}: badge digit 2x Retina ink centered`,
-            badgeDeltaCss <= 1.0,
-            `delta=${badgeDeltaCss.toFixed(2)}px CSS (retina=${badgeInk ? badgeInk.deltaPx.toFixed(1) : "none"}px)`,
-          );
-
-          // Check all header regions sit within <= 1.25px CSS of header midline
-          const headerMidRetina = (png.height - 1) / 2;
-          for (const [partName, rect] of Object.entries(slices)) {
-            if (partName === "h" || !rect || rect.x1 <= rect.x0 + 2) continue;
-            const ink = measureInkBounds(png, {
-              insetX: 2,
-              insetY: 6,
-              xStart: Math.max(0, rect.x0 * 2 + 2),
-              xEnd: Math.min(png.width, rect.x1 * 2 - 2),
-            });
-            const deltaCss = ink ? Math.abs(ink.inkCenterY - headerMidRetina) / 2 : 99;
-            record(
-              `Diffusion output #${i + 1} ${mode}: header ${partName} 2x Retina midline`,
-              deltaCss <= 1.25,
-              `delta=${deltaCss.toFixed(2)}px CSS (headerH=${slices.h.toFixed(1)})`,
-            );
-          }
-        }
-
-        // Verify Request <pre> shows 9 full lines cleanly without clipping line 9 or slicing line 10
-        const preMetrics = await outputs.nth(1).locator(".sgd-builder-code > pre").evaluate((el) => {
-          const cs = getComputedStyle(el);
-          const lh = parseFloat(cs.lineHeight);
-          const pt = parseFloat(cs.paddingTop);
-          const inner = el.clientHeight - pt;
-          return { clientHeight: el.clientHeight, lineHeight: lh, inner, visibleLines: inner / lh };
-        });
+        const vendorRows = await page.locator('.sgd-ar-builder [aria-label="Hardware Platform"] .sg-dep-row-label').allTextContents();
         record(
-          `Diffusion Request ${mode}: pre height fits 9 whole lines cleanly (no clipped line 9 or sliced line 10)`,
-          preMetrics.visibleLines >= 8.95 && preMetrics.visibleLines <= 9.2,
-          `visibleLines=${preMetrics.visibleLines.toFixed(2)} (clientH=${preMetrics.clientHeight} lh=${preMetrics.lineHeight.toFixed(2)})`,
+          `Diffusion MiniMax-H3 ${mode}: renders vendor-grouped Hardware Platform rows`,
+          vendorRows.length >= 6 && vendorRows[0] === "BLACKWELL",
+          `vendors=${vendorRows.join(",")}`,
         );
 
-        // Verify Serve tab underline sits flush with tabs bottom border (within <= 1px)
-        const tabFlush = await page.evaluate(() => {
-          const tabs = document.querySelector(".sgd-builder-output-tabs");
-          const active = tabs && tabs.querySelector('button[aria-pressed="true"], button[data-selected="true"]');
-          if (!tabs || !active) return null;
-          const tr = tabs.getBoundingClientRect();
-          const ar = active.getBoundingClientRect();
-          return { gap: Math.abs(tr.bottom - ar.bottom), tabsBottom: tr.bottom, activeBottom: ar.bottom };
+        const cmdHead = page.locator(".sgd-ar-builder .sg-cmd-head").first();
+        await cmdHead.scrollIntoViewIfNeeded();
+        await page.waitForTimeout(80);
+        const cmdHeadBox = await cmdHead.boundingBox();
+        record(
+          `Diffusion MiniMax-H3 ${mode}: renders unified AR Command header with Copy, cURL, Env`,
+          Boolean(cmdHeadBox && cmdHeadBox.height >= 30 && await page.locator(".sgd-ar-builder .sg-cmd-head-actions button").count() === 3),
+          `headH=${cmdHeadBox ? cmdHeadBox.height.toFixed(1) : "none"}`,
+        );
+
+        // Verify cURL modal does not clip the generated request (P0-1)
+        await page.locator(".sgd-ar-builder .sg-cmd-head-actions button", { hasText: "cURL" }).click();
+        await page.waitForSelector(".sgd-ar-builder .sg-modal-box .sg-cmd-pre");
+        await page.waitForTimeout(80);
+        const curlClip = await page.evaluate(() => {
+          const pre = document.querySelector(".sgd-ar-builder .sg-modal-box .sg-cmd-pre");
+          const wrap = pre && pre.parentElement;
+          if (!pre || !wrap) return null;
+          return { hiddenPx: Math.max(0, Math.round(pre.scrollHeight - pre.clientHeight)), wrapH: Math.round(wrap.getBoundingClientRect().height) };
         });
-        if (tabFlush) {
-          record(
-            `Diffusion Serve tabs ${mode}: active underline flush with tab bar bottom`,
-            tabFlush.gap <= 1.0,
-            `gap=${tabFlush.gap.toFixed(2)}px`,
-          );
-        }
-        await saveShot(page.locator(".sgd-command-builder").first(), `diffusion-builder-${mode}.png`);
+        record(
+          `Diffusion MiniMax-H3 ${mode}: cURL modal renders full request without clipping`,
+          Boolean(curlClip && curlClip.hiddenPx <= 1 && curlClip.wrapH >= 150),
+          JSON.stringify(curlClip),
+        );
+        await page.locator(".sgd-ar-builder .sg-modal-close-btn").click();
+        await page.waitForTimeout(200);
+        await saveShot(page.locator(".sgd-ar-builder").first(), `diffusion-builder-${mode}.png`);
       }
 
-      // Live resize check on Diffusion code overflow fade
+      // Live resize check on Diffusion layout
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(250);
       await checkNoPageOverflow(page, "Diffusion MiniMax-H3 dark live-resize 390");
@@ -405,7 +350,7 @@ const run = async () => {
           inViewport: boxR.top >= 0 && boxR.bottom <= window.innerHeight + 1,
           headVisible: Boolean(headR && headR.bottom <= window.innerHeight),
           footVisible: Boolean(footR && footR.bottom <= window.innerHeight + 1),
-          bodyScrollable: Boolean(body && getComputedStyle(body).overflowY === "auto"),
+          bodyScrollable: Boolean(body && /auto|scroll/.test(getComputedStyle(body).overflowY)),
           helperOpacity: opacity,
         };
       });
@@ -557,7 +502,7 @@ const run = async () => {
 
       // Check prose Markdown table header wrapping & Light-mode striping
       const mdTableCheck = await page.evaluate(() => {
-        const tbl = document.querySelector(".prose table:not(.sg-bench-table)");
+        const tbl = document.querySelector(".prose table:not(.sg-bench-table):has(tr > :nth-child(6))");
         if (!tbl) return null;
         const th = tbl.querySelector("thead th");
         const csTbl = getComputedStyle(tbl);
@@ -864,19 +809,61 @@ const run = async () => {
         JSON.stringify(mobSel),
       );
 
-      // Autoregressive Intro Dark Mode: Cookbook <Card> logo backing
+      // Section overviews: every provider mark loads, matches its theme, and has no backing slab
       await page.setViewportSize({ width: 1440, height: 900 });
-      await gotoPage(page, "/cookbook/autoregressive/intro", true, '.card > img[src*="cards/logos/"]');
-      const logoBg = await page.evaluate(() => {
-        const logoImg = document.querySelector('.card > img[src*="cards/logos/"]');
-        return logoImg ? getComputedStyle(logoImg).backgroundColor : null;
-      });
+      for (const section of ["autoregressive", "diffusion"]) {
+        for (const isDark of [false, true]) {
+          await gotoPage(page, `/cookbook/${section}/intro`, isDark, ".sgc-provider .sgc-mark");
+          const marks = await page.evaluate(async () => {
+            const shown = [...document.querySelectorAll(".sgc-provider .sgc-mark img")].filter(
+              (img) => getComputedStyle(img).display !== "none",
+            );
+            await Promise.all(shown.map((img) => img.decode().catch(() => {})));
+            const isBare = (el) => ["rgba(0, 0, 0, 0)", "transparent"].includes(getComputedStyle(el).backgroundColor);
+            return {
+              tiles: document.querySelectorAll(".sgc-provider").length,
+              withMark: shown.length + document.querySelectorAll(".sgc-provider .sgc-mark-initial").length,
+              broken: shown.filter((img) => !img.naturalWidth).map((img) => img.src),
+              wrongTheme: shown
+                .filter((img) => img.classList.contains(
+                  document.documentElement.classList.contains("dark") ? "sgc-mark-light" : "sgc-mark-dark",
+                ))
+                .map((img) => img.src),
+              backed: shown.filter((img) => !isBare(img) || !isBare(img.parentElement)).map((img) => img.src),
+              oversized: shown
+                .filter((img) => img.getBoundingClientRect().height > 32.5 || img.getBoundingClientRect().width > 80.5)
+                .map((img) => img.src),
+            };
+          });
+          record(
+            `${section} overview ${isDark ? "Dark" : "Light"}: one themed, transparent mark per provider`,
+            marks.tiles > 0 && marks.withMark === marks.tiles
+              && !marks.broken.length && !marks.wrongTheme.length && !marks.backed.length && !marks.oversized.length,
+            JSON.stringify(marks),
+          );
+          if (section === "autoregressive" && isDark) {
+            await saveShot(page.locator("#content-area").first(), "intro-dark-logos.png");
+          }
+        }
+      }
+
+      // Provider view: opens in place, and Back returns to the shelf
+      await gotoPage(page, "/cookbook/autoregressive/intro", false, ".sgc-provider");
+      await page.locator(".sgc-provider", { hasText: "Google" }).click();
+      const providerView = await page.evaluate(() => ({
+        search: location.search,
+        heading: document.activeElement?.textContent,
+        vendors: [...new Set([...document.querySelectorAll(".sgc-model-card-vendor")].map((el) => el.textContent.trim()))],
+      }));
+      await page.goBack();
+      await page.waitForSelector(".sgc-provider-shelf", { timeout: 10000 }).catch(() => {});
+      const shelfBack = await page.locator(".sgc-provider-shelf").count();
       record(
-        "Autoregressive Intro Dark: Cookbook card logos have crisp #ffffff tile backing",
-        logoBg === "rgb(255, 255, 255)",
-        `bg=${logoBg}`,
+        "Provider view: filters by vendor, focuses its heading, and Back restores the shelf",
+        providerView.search === "?provider=Google" && providerView.heading === "Google"
+          && providerView.vendors.join() === "Google" && shelfBack === 1,
+        JSON.stringify({ ...providerView, shelfBack }),
       );
-      await saveShot(page.locator("#content-area").first(), "intro-dark-logos.png");
 
       // Cookbook Overview (/cookbook/intro): PopularModels SVG chevrons + 320px & 24px font-scale zero overflow
       await gotoPage(page, "/cookbook/intro", true, 'button[aria-label="Previous model"]');
@@ -1006,55 +993,53 @@ const run = async () => {
         JSON.stringify(zoomModal),
       );
 
-      // Diffusion HunyuanVideo-1.5 mobile choice zero text bleed + MiniMax-H3-Image Seed alignment + Dark strong contrast
+      // Diffusion HunyuanVideo-1.5 mobile choice zero text bleed + MiniMax-H3-Image Seed numeric input + Dark contrast
       await page.setViewportSize({ width: 390, height: 844 });
-      await gotoPage(page, "/cookbook/diffusion/Tencent/HunyuanVideo-1.5", false, ".sgd-command-builder");
-      const srvTab = page.locator(".sgd-builder-scope-tabs button", { hasText: "Server" }).first();
-      if ((await srvTab.count()) > 0) await srvTab.click();
-      await page.waitForTimeout(150);
+      await gotoPage(page, "/cookbook/diffusion/Tencent/HunyuanVideo-1.5", false, ".sgd-ar-builder");
       const choiceBleed = await page.evaluate(() => {
         let maxOverflow = 0;
-        for (const btn of document.querySelectorAll(".sgd-builder-choice")) {
+        for (const btn of document.querySelectorAll(".sgd-ar-builder .sg-command-visualizer-choice")) {
           const ov = btn.scrollWidth - btn.clientWidth;
           if (ov > maxOverflow) maxOverflow = ov;
         }
         return { maxOverflow };
       });
       record(
-        "Diffusion HunyuanVideo-1.5 Mobile 390: subtitle-less choices wrap with zero border bleed",
+        "Diffusion HunyuanVideo-1.5 Mobile 390: choices wrap with zero border bleed",
         choiceBleed.maxOverflow <= 1,
         JSON.stringify(choiceBleed),
       );
 
       await page.setViewportSize({ width: 1440, height: 900 });
-      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3-Image", true, ".sgd-command-builder");
-      const hwStrongColor = await page.evaluate(() => {
-        const el = document.querySelector('.sgd-builder-hardware[data-selected="true"] strong');
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3-Image", true, ".sgd-ar-builder");
+      const hwSelectedColor = await page.evaluate(() => {
+        const el = document.querySelector('.sgd-ar-builder [aria-label="Hardware Platform"] [aria-checked="true"]');
         return el ? getComputedStyle(el).color : null;
       });
       record(
-        "Diffusion Dark: selected hardware <strong> uses crisp #ffffff (>= 4.5:1 contrast)",
-        hwStrongColor === "rgb(255, 255, 255)",
-        `color=${hwStrongColor}`,
+        "Diffusion Dark: selected hardware pill uses crisp #ffffff (>= 4.5:1 contrast)",
+        hwSelectedColor === "rgb(255, 255, 255)",
+        `color=${hwSelectedColor}`,
       );
-      const reqTab = page.locator(".sgd-builder-scope-tabs button", { hasText: "Request" }).first();
-      if ((await reqTab.count()) > 0) await reqTab.click();
-      await page.waitForTimeout(150);
+      await page.locator('.sgd-ar-builder .sg-cmd-head-actions button', { hasText: "cURL" }).click();
+      await page.waitForSelector(".sgd-ar-builder .sg-dep-wide-num-input");
       const seedAlign = await page.evaluate(() => {
-        const field = document.querySelector('.sgd-builder-stepper-field--inline[data-has-unit="false"]');
-        const sec = field && field.closest(".sgd-builder-row-section");
-        const heading = sec && sec.querySelector(".sgd-builder-section-heading");
-        if (!field || !heading) return null;
+        const inp = document.querySelector(".sgd-ar-builder .sg-dep-wide-num-input");
+        const row = inp && inp.closest(".sg-dep-row");
+        const label = row && row.querySelector(".sg-dep-row-label");
+        if (!inp || !label) return null;
         return {
-          headingPadTop: parseFloat(getComputedStyle(heading).paddingTop),
-          deltaY: Math.abs((heading.getBoundingClientRect().top + heading.getBoundingClientRect().height / 2) - (field.getBoundingClientRect().top + field.getBoundingClientRect().height / 2)),
+          width: Math.round(inp.getBoundingClientRect().width),
+          deltaY: +Math.abs((label.getBoundingClientRect().top + label.getBoundingClientRect().height / 2) - (inp.getBoundingClientRect().top + inp.getBoundingClientRect().height / 2)).toFixed(2),
         };
       });
       record(
-        "Diffusion MiniMax-H3-Image: unitless Seed heading aligns cleanly with inline stepper",
-        Boolean(seedAlign && seedAlign.headingPadTop <= 6.5 && seedAlign.deltaY <= 3.0),
+        "Diffusion MiniMax-H3-Image: Seed uses wide numeric input aligned with row label inside cURL modal",
+        Boolean(seedAlign && seedAlign.width >= 116 && seedAlign.deltaY <= 3.0),
         JSON.stringify(seedAlign),
       );
+      await page.locator(".sgd-ar-builder .sg-modal-close-btn").click();
+      await page.waitForTimeout(180);
 
       // Directory mobile select upward flip clears sticky #navbar at 390x600
       await page.setViewportSize({ width: 390, height: 600 });
@@ -1220,31 +1205,28 @@ const run = async () => {
         JSON.stringify(glmStackedRail),
       );
 
-      // Diffusion MiniMax-H3: Status dot/text parity, Expand/Collapse zero width jump, overlay fade right=0
-      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-command-builder");
+      // Diffusion MiniMax-H3: AR-unified Copy stability, aligned Resources label, and clean Server Options disclosure
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-ar-builder");
       const diffR3 = await page.evaluate(() => {
-        const st = document.querySelector(".sgd-builder-status");
-        const dot = st && st.querySelector("span:first-child");
-        const txt = st && st.querySelector("span:last-child");
-        const dr = dot && dot.getBoundingClientRect();
-        const tr = txt && txt.getBoundingClientRect();
-        const req = document.querySelector('.sgd-builder-output[data-output="request"] .sgd-builder-code');
-        const afterRight = req ? getComputedStyle(req, "::after").right : null;
+        const resRow = document.querySelector(".sgd-ar-builder .sg-dep-resources-body")?.closest(".sg-dep-row");
+        const resLbl = resRow && resRow.querySelector(".sg-dep-row-label");
+        const stepper = resRow && resRow.querySelector(".sg-dep-stepper");
+        const lr = resLbl && resLbl.getBoundingClientRect();
+        const sr = stepper && stepper.getBoundingClientRect();
         return {
-          statusDelta: dr && tr ? +Math.abs(((dr.top + dr.bottom) / 2) - ((tr.top + tr.bottom) / 2)).toFixed(2) : 99,
-          hasVbar: req ? req.dataset.hasVbar : null,
-          afterRight,
+          resDelta: lr && sr ? +Math.abs(((lr.top + lr.bottom) / 2) - ((sr.top + sr.bottom) / 2)).toFixed(2) : 99,
+          discH: Math.round(document.querySelector(".sgd-ar-builder .sg-dep-disclosure-pill")?.getBoundingClientRect().height || 0),
         };
       });
-      const diffExpBtn = page.locator(".sgd-builder-output footer button.sgd-builder-text-action").first();
-      const expW0 = (await diffExpBtn.boundingBox()).width;
-      await diffExpBtn.click();
+      const copyBtn = page.locator(".sgd-ar-builder .sg-cmd-head-actions button").first();
+      const copyW0 = (await copyBtn.boundingBox()).width;
+      await copyBtn.click();
       await page.waitForTimeout(80);
-      const expW1 = (await diffExpBtn.boundingBox()).width;
+      const copyW1 = (await copyBtn.boundingBox()).width;
       record(
-        "Diffusion Builder (Round-3): Status dot/text aligned, Expand/Collapse zero jump, overlay right=0",
-        diffR3.statusDelta <= 0.75 && Math.abs(expW1 - expW0) <= 0.5 && (diffR3.hasVbar === "true" || diffR3.afterRight === "0px"),
-        JSON.stringify({ ...diffR3, expandDW: +(expW1 - expW0).toFixed(2) }),
+        "Diffusion Builder (Round-3): Resources label aligned, 28px disclosure, Copy zero width jump",
+        diffR3.resDelta <= 1.5 && diffR3.discH >= 28 && Math.abs(copyW1 - copyW0) <= 0.5,
+        JSON.stringify({ ...diffR3, copyDW: +(copyW1 - copyW0).toFixed(2) }),
       );
 
       // SpecBundle: universal .sg-checkbox-row and clipboard-failure warning state
@@ -1264,8 +1246,601 @@ const run = async () => {
         JSON.stringify({ ...sbR3, copyFailedAttr: sbFailedAttr }),
       );
 
+      // =========================================================================
+      // 11. ROUND-4 SITE-WIDE GATES (Copy page parity, Playground crash, descenders,
+      //     Base-UI scrollbar display, raw tables, KaTeX, Home page, Gemma4 TOC, mobile prose)
+      // =========================================================================
+      // Home page: zero hydration/runtime errors, Copy page split height parity (34px), clean GitHub buttons, zero nested blog img buttons
+      const homeErrors = [];
+      const onHomeError = (err) => homeErrors.push(err.message);
+      page.on("pageerror", onHomeError);
+      await gotoPage(page, "/", false, "#content-area");
+      const homeR4 = await page.evaluate(() => {
+        const copyBtn = document.querySelector("#page-context-menu > #page-context-menu-button");
+        const moreBtn = document.querySelector('#page-context-menu > button:not(#page-context-menu-button)');
+        const cr = copyBtn && copyBtn.getBoundingClientRect();
+        const mr = moreBtn && moreBtn.getBoundingClientRect();
+        const ccs = copyBtn && getComputedStyle(copyBtn);
+        const mcs = moreBtn && getComputedStyle(moreBtn);
+        const copySvg = copyBtn && copyBtn.querySelector("svg");
+        const moreSvg = moreBtn && moreBtn.querySelector("svg");
+        const mid = (el) => {
+          const r = el.getBoundingClientRect();
+          return r.top + r.height / 2;
+        };
+        const iconMidDelta = copySvg && moreSvg ? +Math.abs(mid(copySvg) - mid(moreSvg)).toFixed(2) : 99;
+        const ghBtns = [...document.querySelectorAll(".sg-home-gh-btn")];
+        const ghSvgs = ghBtns.map((b) => {
+          const svg = b.querySelector("svg");
+          const p = svg && svg.querySelector("path");
+          return {
+            sw: svg ? svg.getAttribute("stroke-width") : null,
+            hasPath: Boolean(p && (p.getAttribute("d") || "").length > 20),
+          };
+        });
+        const popCarousel = document.querySelector('.sg-popular-models[role="region"]');
+        const nestedBlogBtns = [...document.querySelectorAll("#content-area a button")].length;
+        return {
+          copyH: cr ? +cr.height.toFixed(1) : 0,
+          moreH: mr ? +mr.height.toFixed(1) : 0,
+          copyRadius: ccs ? ccs.borderTopLeftRadius : null,
+          moreRadius: mcs ? mcs.borderTopRightRadius : null,
+          iconMidDelta,
+          ghBtns: ghBtns.length,
+          ghSvgs,
+          hasCarouselRegion: Boolean(popCarousel),
+          nestedBlogBtns,
+        };
+      });
+      page.off("pageerror", onHomeError);
+      record(
+        "Home & Global Chrome (Round-4/5): Copy page split parity, V5 GitHub buttons, carousel region, zero nested blog buttons",
+        homeErrors.length === 0 &&
+          Math.abs(homeR4.copyH - homeR4.moreH) <= 0.5 &&
+          homeR4.copyRadius === homeR4.moreRadius &&
+          homeR4.iconMidDelta <= 0.5 &&
+          homeR4.ghBtns === 2 &&
+          homeR4.ghSvgs.every((s) => s.sw === "1.15" && s.hasPath) &&
+          homeR4.hasCarouselRegion &&
+          homeR4.nestedBlogBtns === 0,
+        JSON.stringify({ ...homeR4, pageErrors: homeErrors.length }),
+      );
+
+      // Qwen3.8-27B: Mamba code avoids descender clip on default TP1, and Intel XEON/BMG switch keeps Playground mounted
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-27B", false, ".sg-pg-controls");
+      const mambaBefore = await page.evaluate(() => {
+        const code = document.querySelector(".sg-mamba-calc code");
+        const cs = code ? getComputedStyle(code) : null;
+        return { mambaCodeH: code ? Math.round(code.getBoundingClientRect().height) : 0, mambaTrim: cs ? cs.textBoxTrim : null };
+      });
+      const xeonBtn = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /XEON/ }).first();
+      await xeonBtn.click();
+      await page.waitForTimeout(160);
+      const pgAfterXeon = await page.evaluate(() => document.querySelectorAll(".sg-pg-controls").length);
+      const bmgBtn = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /BMG/ }).first();
+      await bmgBtn.click();
+      await page.waitForTimeout(160);
+      const pgAfterBmg = await page.evaluate(() => document.querySelectorAll(".sg-pg-controls").length);
+      record(
+        "Qwen3.8-27B (Round-4): Intel XEON/BMG switch preserves Playground & Mamba code avoids descender clip",
+        pgAfterXeon === 1 && pgAfterBmg === 1 && mambaBefore.mambaCodeH >= 15 && mambaBefore.mambaTrim !== "trim-both",
+        JSON.stringify({ pgAfterXeon, pgAfterBmg, ...mambaBefore }),
+      );
+
+      // SpecBundle Supported Models + Speculative Decoding KaTeX + Base-UI scrollbar display:block
+      await gotoPage(page, "/cookbook/specbundle/supported_models", false, ".prose table");
+      const sbTablesR4 = await page.evaluate(async () => {
+        const pw = document.querySelector("#content-area .prose").getBoundingClientRect().width;
+        const tbl = document.querySelector(".prose table");
+        const tr = tbl && tbl.querySelector("tbody tr");
+        const tofuEmojiCount = ([...document.querySelectorAll(".prose table a")]
+          .filter((a) => (a.textContent || "").includes("\u{1F917}")).length);
+        const hfLinks = [...document.querySelectorAll(".prose table a.sg-hf-link")];
+        const nestedButtons = hfLinks.filter((a) => a.querySelector("button")).length;
+        const beforeBg = hfLinks[0] ? getComputedStyle(hfLinks[0], "::before").backgroundImage : "";
+        const svgResp = await fetch("/images/huggingface-logo.svg");
+        return {
+          pw: Math.round(pw),
+          trW: tr ? Math.round(tr.getBoundingClientRect().width) : 0,
+          trH: tr ? Math.round(tr.getBoundingClientRect().height) : 0,
+          tofuEmojiCount,
+          hfCount: hfLinks.length,
+          nestedButtons,
+          hasBeforeLogo: beforeBg.includes("huggingface-logo.svg"),
+          svgStatus: svgResp.status,
+        };
+      });
+      record(
+        "SpecBundle Supported Models (Round-4): full-width compact tables, zero tofu emoji, official HF logos loaded",
+        sbTablesR4.trW >= sbTablesR4.pw - 2 &&
+          sbTablesR4.trH > 0 &&
+          sbTablesR4.trH <= 52 &&
+          sbTablesR4.tofuEmojiCount === 0 &&
+          sbTablesR4.hfCount === 15 &&
+          sbTablesR4.nestedButtons === 0 &&
+          sbTablesR4.hasBeforeLogo &&
+          sbTablesR4.svgStatus === 200,
+        JSON.stringify(sbTablesR4),
+      );
+
+      await gotoPage(page, "/docs/advanced_features/speculative_decoding", false, "#content-area");
+      const specDecR4 = await page.evaluate(() => {
+        const katexErrs = document.querySelectorAll(".katex-error").length;
+        const sb = document.querySelector(".code-block .base-ui-disable-scrollbar");
+        const wkDisp = sb ? getComputedStyle(sb, "::-webkit-scrollbar").display : null;
+        const sbWidth = sb ? getComputedStyle(sb).scrollbarWidth : null;
+        const emFlags = [...document.querySelectorAll(".prose table td code")].filter((c) => /—[a-z]/.test(c.textContent || "")).length;
+        return { katexErrs, wkDisp, sbWidth, emFlags };
+      });
+      record(
+        "Advanced Features (Round-4): zero KaTeX errors, single Base-UI code scrollbar (native hidden), zero Smartypants --flag corruption",
+        specDecR4.katexErrs === 0 && specDecR4.wkDisp === "none" && specDecR4.sbWidth === "none" && specDecR4.emFlags === 0,
+        JSON.stringify(specDecR4),
+      );
+
+      // Gemma4 TOC anchors unhidden + msprobe Accordion JSON docs restored
+      await gotoPage(page, "/cookbook/autoregressive/Google/Gemma4", false, "#content-area");
+      const gemmaTocR4 = await page.evaluate(() => ({
+        asr: Boolean(document.getElementById("asr")),
+        fleur: Boolean(document.getElementById("fleur-en_us")),
+        logits: Boolean(document.getElementById("5-3-logits-correctness-validation")),
+      }));
+      record(
+        "Gemma4 (Round-4): misplaced </details> fixed so ASR, FLEUR, and Logits headings mount in DOM",
+        gemmaTocR4.asr && gemmaTocR4.fleur && gemmaTocR4.logits,
+        JSON.stringify(gemmaTocR4),
+      );
+
+      await gotoPage(page, "/docs/developer_guide/msprobe_debugging_guide", false, "#content-area");
+      const msprobeR4 = await page.evaluate(() => {
+        const txt = document.getElementById("content-area")?.innerText || "";
+        return { hasL0: txt.includes("L0 dump.json"), hasL1: txt.includes("L1 dump.json") };
+      });
+      record(
+        "msprobe Debugging Guide (Round-4): L0 and L1 dump.json Accordion blocks render",
+        msprobeR4.hasL0 && msprobeR4.hasL1,
+        JSON.stringify(msprobeR4),
+      );
+
+      // Deployment Agentic Long-Context link: single continuous underline across space, descender clearance, zero orphan arrow
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3-Flash", true, "#deployment-configurator");
+      const underlineR4 = await page.evaluate(() => {
+        const btn = [...document.querySelectorAll("button")].find((el) =>
+          (el.textContent || "").includes("Jump to the Agentic Long-Context"),
+        );
+        if (!btn) return { found: false };
+        const outer = btn.children[0];
+        const nowrap = outer && outer.querySelector("span");
+        const svg = btn.querySelector("svg");
+        const csOuter = getComputedStyle(outer);
+        const underlinedSpanCount = [...btn.querySelectorAll("span")].filter(
+          (sp) => getComputedStyle(sp).textDecorationLine.includes("underline"),
+        ).length;
+        const row = btn.closest("div");
+        const origW = row.style.width;
+        let orphanCount = 0;
+        for (let w = 320; w >= 180; w -= 4) {
+          row.style.width = `${w}px`;
+          if (nowrap && svg && svg.getBoundingClientRect().top > nowrap.getBoundingClientRect().bottom - 2) {
+            orphanCount += 1;
+          }
+        }
+        row.style.width = origW;
+        return {
+          found: true,
+          offsetPx: parseFloat(csOuter.textUnderlineOffset),
+          skipInk: csOuter.textDecorationSkipInk,
+          underlinedSpanCount,
+          orphanCount,
+        };
+      });
+      record(
+        "Deployment Footer Link (Round-4): single unbroken underline, descender clearance, zero orphan arrow",
+        underlineR4.found &&
+          underlineR4.offsetPx >= 3.5 &&
+          underlineR4.skipInk === "none" &&
+          underlineR4.underlinedSpanCount === 1 &&
+          underlineR4.orphanCount === 0,
+        JSON.stringify(underlineR4),
+      );
+
+      // Mobile 320px zero horizontal page overflow across previously overflowing docs pages
+      await page.setViewportSize({ width: 320, height: 800 });
+      const mobOverflows = {};
+      for (const route of [
+        "/docs/hardware-platforms/cpu_server",
+        "/docs/references/production_request_trace",
+        "/docs/advanced_features/attention_backend",
+        "/docs/advanced_features/lora",
+        "/cookbook/autoregressive/MiniMax/MiniMax-M2",
+      ]) {
+        await gotoPage(page, route, false, "#content-area");
+        mobOverflows[route] = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      }
+      record(
+        "Mobile 320px Prose Wrapping (Round-4): zero page overflow across cpu_server, req_trace, attention_backend, lora, MiniMax-M2",
+        Object.values(mobOverflows).every((ov) => ov <= 0),
+        JSON.stringify(mobOverflows),
+      );
+
+      // =========================================================================
+      // 12. ROUND-5 CROSS-DOMAIN GATES (Server Arguments col width, zoom 1.5 TOC
+      //     clearance, Diffusion heading wrap, SpecBundle table & mobile nowrap,
+      //     Kimi-K3.1-Pro PD Unified/Decode & unique tabpanel ID, Mamba padding)
+      // =========================================================================
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/docs/advanced_features/server_arguments", false, ".prose table");
+      const saR5 = await page.evaluate(() => {
+        const firstCell = document.querySelector(".prose table tbody td:first-child");
+        const emFlags = [...document.querySelectorAll(".prose table td code")].filter((c) => /—[a-z]/.test(c.textContent || "")).length;
+        return { col0W: firstCell ? Math.round(firstCell.getBoundingClientRect().width) : 0, emFlags };
+      });
+      record(
+        "Server Arguments (Round-5): desktop Col 0 >= 200px (zero mid-word wrap) and zero Smartypants flags",
+        saR5.col0W >= 200 && saR5.emFlags === 0,
+        JSON.stringify(saR5),
+      );
+
+      await gotoPage(page, "/docs/advanced_features/attention_backend", false, ".prose table");
+      const statusIconsLight = await page.evaluate(() => {
+        const ok = document.querySelector(".sg-st-ok");
+        const no = document.querySelector(".sg-st-no");
+        const warn = document.querySelector(".sg-st-warn");
+        const rawEmojis = ([...document.querySelectorAll(".prose table td")]
+          .filter((td) => /[✅❌🚧⚠]/.test(td.textContent || "")).length);
+        const maskOk = ok ? getComputedStyle(ok, "::before").maskImage : "";
+        return {
+          okCount: document.querySelectorAll(".sg-st-ok").length,
+          noCount: document.querySelectorAll(".sg-st-no").length,
+          warnCount: document.querySelectorAll(".sg-st-warn").length,
+          okW: ok ? Math.round(ok.getBoundingClientRect().width) : 0,
+          okColor: ok ? getComputedStyle(ok).color : null,
+          hasMask: maskOk.includes("data:image/svg+xml"),
+          rawEmojis,
+        };
+      });
+      await gotoPage(page, "/docs/advanced_features/attention_backend", true, ".prose table");
+      const statusIconsDarkColor = await page.evaluate(() => {
+        const ok = document.querySelector(".sg-st-ok");
+        return ok ? getComputedStyle(ok).color : null;
+      });
+      record(
+        "Support Matrix Status Icons (Round-5): custom theme-aware SVG icons render in Light/Dark with zero raw emoji",
+        statusIconsLight.okCount > 50 &&
+          statusIconsLight.noCount > 50 &&
+          statusIconsLight.warnCount === 2 &&
+          statusIconsLight.okW === 16 &&
+          statusIconsLight.hasMask &&
+          statusIconsLight.rawEmojis === 0 &&
+          statusIconsLight.okColor !== statusIconsDarkColor,
+        JSON.stringify({ ...statusIconsLight, darkOkColor: statusIconsDarkColor }),
+      );
+      await gotoPage(page, "/docs/advanced_features/attention_backend", false, ".prose table");
+      await page.evaluate(() => {
+        document.documentElement.style.zoom = "1.5";
+      });
+      await page.waitForTimeout(100);
+      const attnZoomR5 = await page.evaluate(() => {
+        const side = document.querySelector("#content-side-layout");
+        const ca = document.querySelector("#content-area");
+        const tocHidden = !side || getComputedStyle(side).display === "none";
+        const caW = ca ? Math.round(ca.getBoundingClientRect().width) : 0;
+        const overflowX = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        document.documentElement.style.zoom = "";
+        return { tocHidden, caW, overflowX };
+      });
+      record(
+        "Attention Backend zoom 1.5 (Round-5): right TOC hides so main content expands without overflow",
+        attnZoomR5.tocHidden && attnZoomR5.caW >= 600 && attnZoomR5.overflowX <= 0,
+        JSON.stringify(attnZoomR5),
+      );
+
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-ar-builder");
+      await page.evaluate(() => {
+        document.documentElement.style.zoom = "1.5";
+      });
+      await page.waitForTimeout(100);
+      const diffZoomR5 = await page.evaluate(() => {
+        const side = document.querySelector("#content-side-layout");
+        const ca = document.querySelector("#content-area");
+        const tocHidden = !side || getComputedStyle(side).display === "none";
+        const caW = ca ? Math.round(ca.getBoundingClientRect().width) : 0;
+        const heading = document.querySelector(".sgd-ar-builder .sg-dep-row-label");
+        const overflow = heading ? heading.scrollWidth - heading.clientWidth : 99;
+        const navTablists = document.querySelectorAll('nav[role="tablist"]').length;
+        document.documentElement.style.zoom = "";
+        return { tocHidden, caW, overflow, navTablists };
+      });
+      record(
+        "Diffusion Builder zoom 1.5 (Round-5): right TOC hides, wide main content, zero label clip and zero <nav role=tablist>",
+        diffZoomR5.tocHidden && diffZoomR5.caW >= 600 && diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0,
+        JSON.stringify(diffZoomR5),
+      );
+
+      await gotoPage(page, "/cookbook/specbundle/supported_models", false, ".prose table");
+      const sbAlignR5 = await page.evaluate(() => {
+        const col2Xs = [...document.querySelectorAll(".prose table thead th:nth-child(2)")].map((th) => th.getBoundingClientRect().left);
+        const drift = col2Xs.length >= 2 ? +(Math.max(...col2Xs) - Math.min(...col2Xs)).toFixed(2) : 99;
+        return { tableCount: col2Xs.length, col2Drift: drift };
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(100);
+      const sbMobR5 = await page.evaluate(() => {
+        const links = [...document.querySelectorAll(".prose a.sg-hf-link")];
+        const maxH = Math.max(0, ...links.map((a) => a.getBoundingClientRect().height));
+        const maxRects = Math.max(0, ...links.map((a) => a.getClientRects().length));
+        return { count: links.length, maxH: +maxH.toFixed(1), maxRects };
+      });
+      record(
+        "SpecBundle Supported Models (Round-5): 7 tables column-aligned (<=1px) and 390px single-line HF links",
+        sbAlignR5.tableCount === 7 && sbAlignR5.col2Drift <= 1 && sbMobR5.count === 15 && sbMobR5.maxH <= 28 && sbMobR5.maxRects <= 1,
+        JSON.stringify({ ...sbAlignR5, ...sbMobR5 }),
+      );
+
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-27B", false, ".sg-mamba-calc");
+      const mambaPadR5 = await page.evaluate(() => {
+        const code = document.querySelector(".sg-mamba-calc code");
+        return { padTop: code ? parseFloat(getComputedStyle(code).paddingTop) : 0 };
+      });
+      record(
+        "Qwen3.8-27B Mamba Calculator 1280px (Round-5): inline padding:0 overridden for scrollbar clearance",
+        mambaPadR5.padTop >= 2.5,
+        JSON.stringify(mambaPadR5),
+      );
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro", false, "#deployment-configurator");
+      const kimiUnifiedR5 = await page.evaluate(() => {
+        const panelIds = document.querySelectorAll("#deployment-configurator-pg-panel").length;
+        const routerCards = [...document.querySelectorAll("#deployment-configurator .sg-command-card-header")]
+          .filter((el) => /PD Router/i.test(el.textContent || "")).length;
+        return { panelIds, routerCards };
+      });
+      const decodeRadio = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /^Decode$/ }).first();
+      await decodeRadio.click();
+      await page.waitForTimeout(160);
+      const kimiDecodeR5 = await page.evaluate(() => {
+        const panelIds = document.querySelectorAll("#deployment-configurator-pg-panel").length;
+        const pg = document.querySelector("[data-sg-playground]");
+        const panel = document.querySelector("#deployment-configurator-pg-panel");
+        const preText = panel?.textContent || "";
+        const highlightedDiffs = panel
+          ? [...panel.querySelectorAll("span, div")].filter((e) => e.style.background || e.style.borderLeft).length
+          : 99;
+        const hasVerified = Boolean(pg && /\bVerified\b/.test(pg.innerText || ""));
+        return {
+          panelIds,
+          hasPort30100: preText.includes("--port 30100"),
+          highlightedDiffs,
+          hasVerified,
+        };
+      });
+      record(
+        "Kimi-K3.1-Pro Playground PD (Round-5): unique tabpanel ID, Unified hides PD Router, Decode has --port 30100 with zero phantom diff",
+        kimiUnifiedR5.panelIds === 1 &&
+          kimiUnifiedR5.routerCards === 0 &&
+          kimiDecodeR5.panelIds === 1 &&
+          kimiDecodeR5.hasPort30100 &&
+          kimiDecodeR5.highlightedDiffs === 0 &&
+          kimiDecodeR5.hasVerified,
+        JSON.stringify({ unified: kimiUnifiedR5, decode: kimiDecodeR5 }),
+      );
+
+      await gotoPage(page, "/cookbook/specbundle/specbundle_usage", false, ".sg-specbundle");
+      const sbA11yR5 = await page.evaluate(() => {
+        const cb = document.querySelector('.sg-specbundle label.sg-checkbox-row > input[type="checkbox"]');
+        const rg = document.querySelector('.sg-specbundle [role="radiogroup"]');
+        const lblId = rg ? rg.getAttribute("aria-labelledby") : null;
+        const trimmedInputs = [...document.querySelectorAll('.sg-specbundle input:not([type="checkbox"]):not([type="radio"])')]
+          .filter((el) => getComputedStyle(el).textBoxTrim === "trim-both").length;
+        return {
+          cbMarginTop: cb ? parseFloat(getComputedStyle(cb).marginTop) : 0,
+          hasRadiogroupLabel: Boolean(lblId && document.getElementById(lblId)),
+          trimmedInputs,
+        };
+      });
+      record(
+        "SpecBundle Usage (Round-5): checkbox optical margin, radiogroup label, and unclipped input descenders/commas",
+        sbA11yR5.cbMarginTop >= 1.0 && sbA11yR5.cbMarginTop <= 1.6 && sbA11yR5.hasRadiogroupLabel && sbA11yR5.trimmedInputs === 0,
+        JSON.stringify(sbA11yR5),
+      );
+
+      await page.setViewportSize({ width: 520, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next", false, ".sg-pg-cmd-title");
+      const pgStackTitleR5 = await page.evaluate(() => {
+        const title = document.querySelector(".sg-pg-cmd-title");
+        const span = title && title.querySelector("span");
+        const card = title && title.closest(".sg-pg-cmd-card");
+        const cmdHead = card && card.querySelector(".sg-cmd-head");
+        const cs = title ? getComputedStyle(title) : null;
+        return {
+          jc: cs ? cs.justifyContent : null,
+          minH: cs ? cs.minHeight : null,
+          leftDelta: span && cmdHead ? +Math.abs(span.getBoundingClientRect().left - cmdHead.getBoundingClientRect().left).toFixed(2) : 99,
+        };
+      });
+      record(
+        "Playground Stacked Command Header (Round-5): left-aligned with card content and zero excess min-height",
+        pgStackTitleR5.jc === "flex-start" && pgStackTitleR5.minH === "0px" && pgStackTitleR5.leftDelta <= 2,
+        JSON.stringify(pgStackTitleR5),
+      );
+
       await ctx.close();
     }
+    // =========================================================================
+    // TOUCH LAYOUT: compact model carousel, builder controls, dialogs, assistant
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+      const page = await ctx.newPage();
+      // Pixels around the center of a control that resolve to the control.
+      await page.addInitScript(() => {
+        window.__hit = (el) => {
+          const q = el.getBoundingClientRect();
+          const cx = q.left + q.width / 2;
+          const cy = q.top + q.height / 2;
+          const own = (x, y) => {
+            const at = document.elementFromPoint(x, y);
+            return Boolean(at) && (at === el || el.contains(at));
+          };
+          const reach = (dx, dy) => {
+            let n = 0;
+            while (n < 40 && own(cx + dx * (n + 1), cy + dy * (n + 1))) n += 1;
+            return n;
+          };
+          return { w: reach(-1, 0) + reach(1, 0) + 1, h: reach(0, -1) + reach(0, 1) + 1 };
+        };
+      });
+      for (const route of ["/", "/cookbook/intro"]) {
+        const isHero = route === "/";
+        const cases = isHero
+          ? [[390, 844, 210], [320, 568, 210], [844, 390, 165], [780, 844, 165], [820, 1180, 165], [1024, 1366, 165]]
+          : [[390, 844, 175], [320, 568, 175], [844, 390, 110], [780, 844, 110], [820, 1180, 110]];
+        for (const [width, height, maxHeight] of cases) {
+          await page.setViewportSize({ width, height });
+          await gotoPage(page, route, false, ".sg-popular-models");
+          const m = await page.evaluate(async () => {
+            const root = document.querySelector(".sg-popular-models");
+            root.scrollIntoView({ block: "center", behavior: "instant" });
+            const box = root.getBoundingClientRect();
+            const prev = root.querySelector('[aria-label="Previous model"]');
+            const next = root.querySelector('[aria-label="Next model"]');
+            const dots = [...root.querySelectorAll('[aria-label^="Show "]')];
+            const heights = new Set();
+            let wrapped = 0;
+            let rows = 0;
+            for (const dot of dots) {
+              dot.click();
+              await new Promise((done) => setTimeout(done, 30));
+              heights.add(Math.round(root.getBoundingClientRect().height));
+            }
+            for (const slide of root.querySelectorAll(".sg-pop-compact")) {
+              const tags = [...slide.querySelectorAll(".sg-pop-tag")];
+              rows = Math.max(rows, new Set(tags.map((t) => Math.round(t.getBoundingClientRect().top))).size);
+              for (const el of [...tags, slide.querySelector(".sg-pop-title")]) {
+                const lines = new Set();
+                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                while (walker.nextNode()) {
+                  const range = document.createRange();
+                  range.selectNodeContents(walker.currentNode);
+                  for (const q of range.getClientRects()) lines.add(Math.round(q.top));
+                }
+                if (lines.size > 1) wrapped += 1;
+              }
+            }
+            const a = prev.getBoundingClientRect();
+            const z = next.getBoundingClientRect();
+            const first = dots[0].getBoundingClientRect();
+            const last = dots[dots.length - 1].getBoundingClientRect();
+            return {
+              height: +box.height.toFixed(1),
+              heights: heights.size,
+              rows,
+              wrapped,
+              insetDelta: +Math.abs((a.left - box.left) - (box.right - z.right)).toFixed(2),
+              dotGapDelta: +Math.abs((first.left - a.right) - (z.left - last.right)).toFixed(2),
+              prevHit: window.__hit(prev),
+              nextHit: window.__hit(next),
+              dotHit: window.__hit(dots[4]),
+              overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            };
+          });
+          const minArrowW = width < 360 ? 36 : 40;
+          record(
+            `Model carousel ${route} ${width}x${height}: compact, equal slides, symmetric controls, touch targets`,
+            m.height <= maxHeight && m.heights === 1 && m.rows <= 2 && m.wrapped === 0 && (width >= 1024 || m.insetDelta <= 1) && m.dotGapDelta <= 1 &&
+              m.prevHit.h >= 43 && m.nextHit.h >= 43 && m.prevHit.w >= minArrowW && m.nextHit.w >= minArrowW && m.dotHit.h >= 43 && m.dotHit.w >= (width < 360 ? 19 : 23) && m.overflow <= 0,
+            JSON.stringify(m),
+          );
+        }
+      }
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await gotoPage(page, "/", false, ".card");
+      const cards = await page.evaluate(() => [...document.querySelectorAll("#content-area .card")].map((card) => {
+        card.scrollIntoView({ block: "center", behavior: "instant" });
+        const q = card.getBoundingClientRect();
+        const hit = document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2);
+        const link = hit && hit.closest("a[href]");
+        return { href: link && link.getAttribute("href"), links: card.closest("a") ? 1 : card.querySelectorAll("a").length };
+      }));
+      record("Home cards: a tap on the card body opens its one link", cards.length >= 4 && cards.every((c) => c.href && c.links === 1), JSON.stringify(cards));
+
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sg-dep-stepper");
+      const builder = await page.evaluate(() => {
+        const at = (el) => (el.scrollIntoView({ block: "center", behavior: "instant" }), window.__hit(el));
+        const field = document.querySelector(".sg-dep-stepper-field");
+        const stepper = field.querySelector(".sg-dep-stepper");
+        const minus = stepper.querySelector("button:first-of-type");
+        const input = stepper.querySelector("input");
+        const plus = stepper.querySelector("button:last-of-type");
+        const mid = (el) => {
+          const q = el.getBoundingClientRect();
+          return q.top + q.height / 2;
+        };
+        const face = (el) => getComputedStyle(el).fontFamily.split(",")[0];
+        return {
+          fieldBorder: getComputedStyle(field).borderTopWidth,
+          inputSize: parseFloat(getComputedStyle(input).fontSize),
+          midDelta: +Math.max(...[minus.querySelector("svg"), plus.querySelector("svg"), field.querySelector(".sg-dep-stepper-label")].map((el) => Math.abs(mid(el) - mid(input)))).toFixed(2),
+          minusHit: at(minus),
+          discHit: at(document.querySelector(".sg-dep-disclosure-pill")),
+          copyHit: at(document.querySelector(".sgd-ar-builder .sg-cmd-head-actions button")),
+          sameFace: face(document.querySelector(".sgd-ar-builder .sg-cmd-pre")) === face(document.querySelector(".code-block pre code")),
+        };
+      });
+      record(
+        "Diffusion builder on touch: frameless stepper field, 16px input, centered glyphs, 44px targets, shared code face",
+        builder.fieldBorder === "0px" && builder.inputSize >= 16 && builder.midDelta <= 1.5 &&
+          builder.minusHit.h >= 44 && builder.discHit.h >= 43 && builder.copyHit.h >= 43 && builder.sameFace,
+        JSON.stringify(builder),
+      );
+
+      // The hosted sheet is absent from the preview, so this stub repeats its box: 85vh of a taller
+      // viewport plus a 48px bleed inside a fixed wrapper.
+      await page.setViewportSize({ width: 390, height: 640 });
+      const sheet = await page.evaluate(() => {
+        const host = document.createElement("div");
+        Object.assign(host.style, {
+          position: "fixed",
+          inset: "0",
+          display: "flex",
+          alignItems: "flex-end",
+          zIndex: "40",
+        });
+        const el = document.createElement("div");
+        el.id = "chat-assistant-sheet";
+        el.setAttribute("aria-hidden", "true");
+        el.style.setProperty("--bleed", "3rem");
+        Object.assign(el.style, {
+          boxSizing: "border-box",
+          width: "100%",
+          height: "calc(717px + var(--bleed))",
+          marginBottom: "calc(-1 * var(--bleed))",
+        });
+        host.appendChild(el);
+        document.body.appendChild(host);
+        const top = el.getBoundingClientRect().top;
+        document.documentElement.style.setProperty("--sg-vv-bottom", "300px");
+        const typing = el.getBoundingClientRect();
+        document.documentElement.style.removeProperty("--sg-vv-bottom");
+        host.remove();
+        return { top, typingTop: typing.top, typingBottom: typing.bottom - 48 };
+      });
+      record(
+        "Assistant sheet: header stays in the visible area with and without the keyboard inset",
+        sheet.top === 12 && sheet.typingTop === 12 && sheet.typingBottom === 340,
+        JSON.stringify(sheet),
+      );
+      await ctx.close();
+    }
+    // Printing: a crash closes the page, so this check stays last
+    const printPage = await browser.newPage();
+    await gotoPage(printPage, "/docs/advanced_features/hicache_design", false, "#pagination");
+    const printed = await printPage.pdf().then((pdf) => pdf.length, (err) => String(err).slice(0, 120));
+    record("Guide page prints", typeof printed === "number", `result=${printed}`);
   } finally {
     await browser.close();
   }
