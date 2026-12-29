@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 import torch
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.arch.cuda_guard import is_cuda_sm_at_least
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -18,8 +17,8 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
     parallel_compile,
 )
-from sglang.kernels.jit.utils.arch import resolve_compile_arch
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import empty_mxfp8_swizzled
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -324,16 +323,8 @@ def can_use_rmsnorm_mxfp8_g32(hidden_size: int, dtype: torch.dtype) -> bool:
         and hidden_size % 128 == 0
         and is_supported_rmsnorm_hidden_size(hidden_size)
         and not is_hip_runtime()
+        and not is_musa_runtime()
     )
-
-
-def empty_mxfp8_g32(
-    m: int, k: int, device: torch.device
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
-    padded_rows = ((m + 127) // 128) * 128
-    sf = torch.empty(padded_rows * (k // 32), dtype=torch.uint8, device=device)
-    return q, sf
 
 
 @debug_kernel_api
@@ -345,7 +336,7 @@ def rmsnorm_mxfp8_g32(
     *,
     skip_bf16_out: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    q, sf = empty_mxfp8_g32(input.size(0), input.size(-1), input.device)
+    q, sf = empty_mxfp8_swizzled(input.size(0), input.size(-1), input.device)
     dispatch = precompile_rmsnorm(
         input.size(-1),
         input.dtype,
@@ -370,7 +361,7 @@ def fused_add_rmsnorm_mxfp8_g32(
     addend: Optional[torch.Tensor] = None,
     skip_bf16_out: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    q, sf = empty_mxfp8_g32(input.size(0), input.size(-1), input.device)
+    q, sf = empty_mxfp8_swizzled(input.size(0), input.size(-1), input.device)
     dispatch = precompile_rmsnorm(
         input.size(-1),
         input.dtype,
@@ -387,11 +378,7 @@ def fused_add_rmsnorm_mxfp8_g32(
 
 
 def can_use_rmsnorm_mega_g32(hidden_size: int, dtype: torch.dtype) -> bool:
-    if (
-        hidden_size < 512
-        or not can_use_rmsnorm_mxfp8_g32(hidden_size, dtype)
-        or is_musa_runtime()
-    ):
+    if hidden_size < 512 or not can_use_rmsnorm_mxfp8_g32(hidden_size, dtype):
         return False
     decode, prefill, _ = _schedule_rmsnorm(hidden_size, dtype.itemsize, True)
     for sched in (decode, prefill):
@@ -460,10 +447,8 @@ def fused_add_rmsnorm_mega_g32(
 
 
 def can_use_dual_rmsnorm_mxfp8_g32(q_dim: int, k_dim: int, dtype: torch.dtype) -> bool:
-    return (
-        can_use_rmsnorm_mxfp8_g32(q_dim, dtype)
-        and is_supported_rmsnorm_hidden_size(k_dim)
-        and not is_musa_runtime()
+    return can_use_rmsnorm_mxfp8_g32(q_dim, dtype) and is_supported_rmsnorm_hidden_size(
+        k_dim
     )
 
 
@@ -512,7 +497,9 @@ def fused_dual_rmsnorm_mxfp8_g32(
     *,
     skip_q_out: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    q_fp8, q_sf = empty_mxfp8_g32(q_input.size(0), q_input.size(-1), q_input.device)
+    q_fp8, q_sf = empty_mxfp8_swizzled(
+        q_input.size(0), q_input.size(-1), q_input.device
+    )
     _jit_dual_rmsnorm_mxfp8_g32_module(
         q_input.size(-1), k_input.size(-1), q_input.dtype, skip_q_out=skip_q_out
     ).run(
@@ -530,39 +517,6 @@ def fused_dual_rmsnorm_mxfp8_g32(
     return q_fp8, q_sf
 
 
-def _dual_rmsnorm_compile_target_compatible(device: torch.device) -> bool:
-    if not is_cuda_sm_at_least(10, device):
-        return False
-    compile_arch = resolve_compile_arch("specific", "dual_rmsnorm")
-    dev_major, dev_minor = torch.cuda.get_device_capability(device)
-    if (compile_arch.major, compile_arch.minor) == (dev_major, dev_minor):
-        return True
-    return (
-        compile_arch.suffix == "f"
-        and compile_arch.major == dev_major
-        and dev_minor >= compile_arch.minor
-    )
-
-
-def _dual_rmsnorm_weight_compatible(
-    weight: torch.Tensor,
-    *,
-    dim: int,
-    dtype: torch.dtype,
-    device: torch.device,
-    vec_bytes: int,
-) -> bool:
-    return (
-        weight.is_cuda
-        and weight.device == device
-        and weight.dtype == dtype
-        and weight.ndim == 1
-        and weight.shape[0] == dim
-        and weight.stride(0) == 1
-        and weight.data_ptr() % vec_bytes == 0
-    )
-
-
 def can_use_dual_rmsnorm(
     q_input: torch.Tensor,
     k_input: torch.Tensor,
@@ -571,11 +525,8 @@ def can_use_dual_rmsnorm(
 ) -> bool:
     if (
         not q_input.is_cuda
-        or not k_input.is_cuda
-        or q_input.device != k_input.device
-        or is_hip_runtime()
-        or is_musa_runtime()
-        or not _dual_rmsnorm_compile_target_compatible(q_input.device)
+        or k_input.device != q_input.device
+        or not current_arch().is_sm_at_least(10)
         or q_input.ndim != 2
         or k_input.ndim != 2
         or q_input.shape[0] <= 0
@@ -611,22 +562,15 @@ def can_use_dual_rmsnorm(
         and (k_input.stride(0) * elem) % vec_bytes == 0
     ):
         return False
-    if q_weight is not None and not _dual_rmsnorm_weight_compatible(
-        q_weight,
-        dim=q_dim,
-        dtype=q_input.dtype,
-        device=q_input.device,
-        vec_bytes=vec_bytes,
-    ):
-        return False
-    if k_weight is not None and not _dual_rmsnorm_weight_compatible(
-        k_weight,
-        dim=k_dim,
-        dtype=k_input.dtype,
-        device=k_input.device,
-        vec_bytes=vec_bytes,
-    ):
-        return False
+    for w, dim in ((q_weight, q_dim), (k_weight, k_dim)):
+        if w is not None and not (
+            w.device == q_input.device
+            and w.dtype == q_input.dtype
+            and w.shape == (dim,)
+            and w.is_contiguous()
+            and w.data_ptr() % vec_bytes == 0
+        ):
+            return False
     return True
 
 

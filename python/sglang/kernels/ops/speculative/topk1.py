@@ -197,28 +197,21 @@ def draft_topk1_commit_tokens(
     draft_token_column: int = 0,
     mrope_positions: torch.Tensor | None = None,
 ):
-    assert tokens.ndim == 1
-    assert tokens.is_contiguous()
-    assert positions.ndim == 1
-    assert positions.is_contiguous()
-    assert positions.shape[0] == tokens.shape[0]
-    assert positions.device == tokens.device
+    bs = tokens.shape[0]
+    assert tokens.ndim == 1 and tokens.is_contiguous()
+    assert positions.shape == (bs,) and positions.is_contiguous()
     write_draft_token = draft_tokens is not None
     if write_draft_token:
-        assert draft_tokens.ndim == 2
-        assert draft_tokens.dtype == torch.long
-        assert draft_tokens.device == tokens.device
-        assert draft_tokens.shape[0] == tokens.shape[0]
-        assert draft_tokens.stride(1) == 1
-        assert 0 <= draft_token_column < draft_tokens.shape[1]
+        assert (
+            draft_tokens.ndim == 2
+            and draft_tokens.shape[0] == bs
+            and draft_tokens.dtype == torch.long
+            and draft_tokens.stride(1) == 1
+            and 0 <= draft_token_column < draft_tokens.shape[1]
+        )
     update_mrope = mrope_positions is not None
     if update_mrope:
-        assert mrope_positions.ndim == 2
-        assert mrope_positions.shape == (3, tokens.shape[0])
-        assert mrope_positions.stride(1) == 1
-        assert mrope_positions.device == tokens.device
-
-    bs = tokens.shape[0]
+        assert mrope_positions.shape == (3, bs) and mrope_positions.stride(1) == 1
     topk_p = torch.empty((bs, 1), dtype=torch.float32, device=tokens.device)
     topk_index = torch.empty((bs, 1), dtype=torch.int64, device=tokens.device)
     if bs == 0:

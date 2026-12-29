@@ -154,8 +154,12 @@ void pack_cp_mxfp8_meta(
   const uint32_t tw_words = static_cast<uint32_t>(tw_bytes / 4);
   const uint32_t ti_words = static_cast<uint32_t>(ti_bytes / 4);
   const uint32_t pk_words = static_cast<uint32_t>(pk_bytes / 4);
-  const uint64_t total_words = num_rows * static_cast<uint64_t>(sf_words + tw_words + ti_words + pk_words);
-  const uint32_t grid = static_cast<uint32_t>((total_words + 255ull) / 256ull);
+  const uint64_t row_words_u64 = static_cast<uint64_t>(sf_words) + tw_words + ti_words + pk_words;
+  CHECK_HOST(row_words_u64 <= 0xFFFFFFFFull);
+  const uint64_t total_words = num_rows * row_words_u64;
+  const uint64_t grid_u64 = (total_words + 255ull) / 256ull;
+  CHECK_HOST(grid_u64 <= 0x7FFFFFFFull) << "pack grid exceeds CUDA gridDim.x limit: " << grid_u64;
+  const uint32_t grid = static_cast<uint32_t>(grid_u64);
   LaunchKernel(grid, 256u, device.unwrap())
       .enable_pdl(kUsePDL)(
           pack_cp_mxfp8_meta_kernel<kUsePDL>,
@@ -223,6 +227,10 @@ void unpack_cp_mxfp8_meta_swizzle(
   const uint32_t tw_words = static_cast<uint32_t>(tw_bytes / 4);
   const uint32_t ti_words = static_cast<uint32_t>(ti_bytes / 4);
   const uint32_t pk_words = static_cast<uint32_t>(pk_bytes / 4);
+  const uint64_t aux_words_u64 = static_cast<uint64_t>(tw_words) + ti_words + pk_words;
+  CHECK_HOST(128ull * aux_words_u64 <= 0xFFFFFF00ull);
+  CHECK_HOST(static_cast<uint64_t>(sf_words) + aux_words_u64 <= 0xFFFFFFFFull);
+  CHECK_HOST(static_cast<uint64_t>(sf_words) + 1ull <= 0x7FFFFFFFull);
   const uint64_t num_row_tiles_u64 = num_rows / 128ull;
   CHECK_HOST(num_row_tiles_u64 <= 65535ull) << "num_row_tiles exceeds CUDA gridDim.y limit: " << num_row_tiles_u64;
   const uint32_t num_row_tiles = static_cast<uint32_t>(num_row_tiles_u64);

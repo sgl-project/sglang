@@ -17,6 +17,8 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
+from .fp8_indexer import _device_index
+
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
@@ -52,12 +54,6 @@ def is_fp4_indexer_supported() -> bool:
 # TODO(DarkSharpness): borrow it from a per-stream zero allocator;
 # a kernel that leaves its scratch zero can share it.
 _SCHED_WORKSPACE: dict[int, torch.Tensor] = {}
-
-
-def _device_index(device: torch.device) -> int:
-    if device.index is not None:
-        return device.index
-    return torch.cuda.current_device() if device.type == "cuda" else -1
 
 
 def _sched_workspace(device: torch.device) -> torch.Tensor:

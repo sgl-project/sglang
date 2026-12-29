@@ -4,12 +4,14 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import empty_mxfp8_swizzled
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -29,6 +31,7 @@ def _jit_silu_mul_mxfp8_module(use_pdl: bool) -> Module:
 def can_use_silu_mul_mxfp8_cuda(hidden: torch.Tensor) -> bool:
     return bool(
         hidden.is_cuda
+        and current_arch().is_sm_at_least(8, 9)
         and hidden.ndim == 2
         and hidden.dtype == torch.bfloat16
         and hidden.stride(-1) == 1
@@ -40,13 +43,7 @@ def can_use_silu_mul_mxfp8_cuda(hidden: torch.Tensor) -> bool:
 
 def silu_mul_mxfp8_cuda(hidden: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     rows, twice = hidden.shape
-    k = twice // 2
-    n_col_blocks = ((k // 32) + 3) // 4
-    padded_rows = ((rows + 127) // 128) * 128
-    q = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=hidden.device)
-    scales = torch.empty(
-        padded_rows * n_col_blocks * 4, dtype=torch.uint8, device=hidden.device
-    )
+    q, scales = empty_mxfp8_swizzled(rows, twice // 2, hidden.device)
     if rows == 0:
         return q, scales
     _jit_silu_mul_mxfp8_module(is_arch_support_pdl()).run(hidden, q, scales)

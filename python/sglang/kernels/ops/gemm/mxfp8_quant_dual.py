@@ -11,6 +11,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import empty_mxfp8_swizzled
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -53,12 +54,7 @@ def mxfp8_quant_dual(
     x: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     m, k = x.shape
-    padded_rows = ((m + 127) // 128) * 128
-    n_col_blocks = k // 128
-    q_out = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    q_out, scales_swizzled = empty_mxfp8_swizzled(m, k, x.device)
     scales_linear = torch.empty((m, k // 32), dtype=torch.uint8, device=x.device)
-    scales_swizzled = torch.empty(
-        padded_rows * n_col_blocks * 4, dtype=torch.uint8, device=x.device
-    )
     _jit_module().run(x, q_out, scales_linear, scales_swizzled)
     return q_out, scales_linear, scales_swizzled

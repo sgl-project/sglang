@@ -33,6 +33,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import empty_mxfp8_swizzled
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -67,10 +68,7 @@ def _module(
 def mxfp8_g32_outputs(
     num_tokens: int, hidden_size: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    q = torch.empty(num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=device)
-    padded_rows = ((num_tokens + 127) // 128) * 128
-    s = torch.empty(padded_rows * (hidden_size // 32), dtype=torch.uint8, device=device)
-    return q, s
+    return empty_mxfp8_swizzled(num_tokens, hidden_size, device)
 
 
 def all_reduce_residual_norm(

@@ -624,7 +624,7 @@ register_op(
 register_op(
     "attention.glm_loop_sparse_mla_decode",
     KernelBackend.JIT,
-    frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}),
+    spec.CUDA_SM100_OR_SM103,
     target="sglang.kernels.ops.attention.glm_loop_fp8_sparse_decode:sparse_mla_decode_fp8",
 )
 for _mod, _fn in (

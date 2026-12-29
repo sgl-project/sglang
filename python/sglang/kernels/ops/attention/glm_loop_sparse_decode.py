@@ -146,10 +146,9 @@ def packed_fp8_decode_supported(
     return True
 
 
-def _decode_config(rows: int, num_heads: int, device=None):
+def _decode_config(rows: int, num_heads: int):
     """``(block_h, num_warps, target_programs)`` of a ``rows`` x ``num_heads`` call."""
-    capability = torch.cuda.get_device_capability(device)
-    if capability[0] == 10 and (rows, num_heads) in _DECODE_CONFIGS:
+    if current_arch().is_sm(10) and (rows, num_heads) in _DECODE_CONFIGS:
         return _DECODE_CONFIGS[rows, num_heads]
     return _BLOCK_H, 4, _TARGET_PROGRAMS
 
@@ -725,7 +724,7 @@ def sparse_mla_decode(
     topk_a = idx_a.shape[1]
     topk_b = 0 if idx_b is None else idx_b.shape[1]
     assert topk_a % _BLOCK_K == 0 and topk_b % _BLOCK_K == 0, (topk_a, topk_b)
-    block_h, num_warps, target = _decode_config(rows, num_heads, q.device)
+    block_h, num_warps, target = _decode_config(rows, num_heads)
     head_blocks = triton.cdiv(num_heads, block_h)
     splits_a = _splits(rows, head_blocks, topk_a, target)
     splits_b = 0
