@@ -595,6 +595,54 @@ mod tests {
             .filter_map(|call| call.arguments.as_deref())
             .collect();
         assert_eq!(arguments, r#"{"x": 42}"#);
+        let order: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(ChatEvent::Delta {
+                    tool_calls: Some(_),
+                    ..
+                }) => Some("call"),
+                Ok(ChatEvent::Delta {
+                    content: Some(text),
+                    ..
+                }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["call", "\n"]);
+    }
+
+    #[test]
+    fn llama_parallel_calls_end_once() {
+        let events = futures::executor::block_on(
+            processor(Some("llama3"), None, 1)
+                .process_stream(stream::iter(vec![
+                    chunk(
+                        0,
+                        r#"<|python_tag|>{"name":"f","parameters":{"x":"};"}}"#,
+                        false,
+                    ),
+                    chunk(0, r#";{"name":"g","parameters":{}}"#, true),
+                ]))
+                .collect::<Vec<_>>(),
+        );
+        let mut order = Vec::new();
+        for event in events {
+            if let ChatEvent::Delta {
+                content,
+                tool_calls,
+                finish_reason,
+                ..
+            } = event.unwrap()
+            {
+                assert!(content.is_none_or(|s| s.is_empty()));
+                order.extend(tool_calls.into_iter().flatten().filter_map(|c| c.name));
+                if finish_reason.is_some() {
+                    order.push("end".to_owned());
+                }
+            }
+        }
+        assert_eq!(order, ["f", "g", "end"]);
     }
 
     #[test]

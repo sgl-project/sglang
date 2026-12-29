@@ -62,7 +62,13 @@ mod tests {
                     .iter()
                     .enumerate()
                     .map(|(i, chunk)| {
-                        let (normal, found) = streaming.parse_stream(chunk, i + 1 == chunks.len());
+                        // The parity fixtures group each increment by type.
+                        let mut normal = String::new();
+                        let mut found = Vec::new();
+                        for (text, calls) in streaming.parse_stream(chunk, i + 1 == chunks.len()) {
+                            normal.push_str(&text);
+                            found.extend(calls);
+                        }
                         json!([normal, calls(found)])
                     })
                     .collect();

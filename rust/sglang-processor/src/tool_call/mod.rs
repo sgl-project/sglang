@@ -22,8 +22,8 @@ pub(crate) trait ToolDetector: Send + Sync {
     fn has_tool_call(&self, text: &str) -> bool;
     /// `FunctionCallParser.parse_non_stream`.
     fn parse_non_stream(&self, text: &str) -> Parsed;
-    /// `parse_stream_chunk`, plus `parse_stream_end` when `flush`.
-    fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed;
+    /// Each segment emits its text before its calls, in generation order.
+    fn parse_stream(&mut self, text: &str, flush: bool) -> Vec<Parsed>;
 }
 
 /// Python's `call_` id: 24 hex digits of a UUID4.

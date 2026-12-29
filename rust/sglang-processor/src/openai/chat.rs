@@ -1284,27 +1284,33 @@ impl ChatResponder {
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
                 tool_detector(&tools.0, &tools.1).expect("checked when lowering")
             });
-            let (normal, calls) = detector.parse_stream(&delta, flush);
+            let segments = detector.parse_stream(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
-            if !normal.is_empty() {
-                let mut chunk =
-                    self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
-                chunk["usage"] = usage.clone();
-                events.push(format!("data: {chunk}\n\n"));
-            }
-            for call in calls {
-                self.has_tool_calls.insert(index);
-                let mut tool_call = self.tool_call(call.tool_index, &call);
-                // Python streams an id and name only for a non-empty name.
-                if call.name.is_empty() {
-                    tool_call["id"] = Value::Null;
-                    tool_call["function"]["name"] = Value::Null;
+            for (normal, calls) in segments {
+                if !normal.is_empty() {
+                    let mut chunk =
+                        self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
+                    chunk["usage"] = usage.clone();
+                    events.push(format!("data: {chunk}\n\n"));
                 }
-                let calls = json!([tool_call]);
-                let mut chunk =
-                    self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
-                chunk["usage"] = usage.clone();
-                events.push(format!("data: {chunk}\n\n"));
+                for call in calls {
+                    self.has_tool_calls.insert(index);
+                    let mut tool_call = self.tool_call(call.tool_index, &call);
+                    // Python streams an id and name only for a non-empty name.
+                    if call.name.is_empty() {
+                        tool_call["id"] = Value::Null;
+                        tool_call["function"]["name"] = Value::Null;
+                    }
+                    let calls = json!([tool_call]);
+                    let mut chunk = self.chunk_json(
+                        index,
+                        self.tool_delta(Value::Null, Some(calls)),
+                        None,
+                        None,
+                    );
+                    chunk["usage"] = usage.clone();
+                    events.push(format!("data: {chunk}\n\n"));
+                }
             }
         } else if !delta.is_empty() {
             let usage = self.chunk_usage(index);

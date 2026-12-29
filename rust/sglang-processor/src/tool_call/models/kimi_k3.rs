@@ -117,14 +117,14 @@ impl ToolDetector for KimiK3Detector {
     }
 
     /// `parse_stream_chunk`, plus `parse_stream_end` when `flush`.
-    fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed {
+    fn parse_stream(&mut self, text: &str, flush: bool) -> Vec<Parsed> {
         let (mut normal, mut calls) = self.parse_streaming_increment(text);
         if flush {
             let (end_normal, end_calls) = self.finish();
             normal.push_str(&end_normal);
             calls.extend(end_calls);
         }
-        (normal, calls)
+        vec![(normal, calls)]
     }
 }
 
