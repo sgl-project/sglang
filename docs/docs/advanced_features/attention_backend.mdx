@@ -157,8 +157,8 @@ The support matrix is split into two parts: MHA (standard attention) and MLA (mu
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /></td>
     </tr>
@@ -378,7 +378,7 @@ A speculative draft uses the target's recurrent state, so its kernels follow the
 
 On compute capability 10.x and newer, FlashInfer linear-attention decode and verify need a `bfloat16` state. An explicit `--linear-attn-decode-backend flashinfer` (or verify backend) is accepted when the effective state dtype above is `bfloat16`, whichever source sets it, and rejected at launch otherwise. The generic automatic default (used by GDN models) is narrower: on SM100, decode (and verify, which follows decode) defaults to FlashInfer only when `--mamba-ssm-dtype bfloat16` is passed and no decode backend is chosen; a `bfloat16` state from the environment variable or the checkpoint keeps the Triton default. The automatic prefill choice described above uses the effective state dtype. Model-specific defaults take precedence: for `KimiLinearForCausalLM`, `KimiK3ForConditionalGeneration` and `KimiK31ForConditionalGeneration`, decode defaults to Triton under the same condition, and with speculative decoding verify defaults to `nv_cutedsl` on SM100 and Triton elsewhere.
 
-ReplaySSM changes both choices: `--enable-linear-replayssm` decodes on Triton (or Helion), so no FlashInfer decode default is applied; `--enable-linear-replayssm-spec` sets the state dtype to `float32` unless `--mamba-ssm-dtype` is given, before any default or check, so on compute capability 10.x and newer an explicit FlashInfer decode or verify with a `bfloat16` checkpoint or environment variable is rejected at launch.
+ReplaySSM changes both choices: `--enable-linear-replayssm` decodes on Triton (or Helion), so no FlashInfer decode default is applied; `--enable-linear-replayssm-spec` sets the state dtype to `float32` unless `--mamba-ssm-dtype` is given, before any default or check, so on compute capability 10.x and newer an explicit FlashInfer decode or verify with a `bfloat16` checkpoint or environment variable is rejected at launch. On KDA models with `--enable-linear-replayssm-spec` and explicit `--mamba-ssm-dtype bfloat16`, FlashInfer verify is still unsupported (an explicit `--linear-attn-verify-backend flashinfer` is rejected, while verify inherited from FlashInfer decode falls back to Triton with FlashInfer decode unchanged).
 
 <Warning>
 GDN models are hybrid: the full-attention layers still require a standard `--attention-backend`. Platform constraints for the full-attention backend on hybrid GDN models:
@@ -515,7 +515,7 @@ You can mix-and-match attention backends for prefill and decode. This is useful 
 
 ```bash Command
 # Example: Prefill with FA4, Decode with TRTLLM MLA (Blackwell)
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/DeepSeek-R1-FP4 \
   --tp 8 \
   --attention-backend trtllm_mla \
@@ -566,10 +566,10 @@ If the `--attention-backend` argument is not specified, SGLang automatically sel
 
 - FlashInfer (Default for Non-Hopper Machines, e.g., A100, A40)
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model meta-llama/Meta-Llama-3.1-8B-Instruct \
   --attention-backend flashinfer
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model deepseek-ai/DeepSeek-V3 \
   --attention-backend flashinfer \
@@ -578,10 +578,10 @@ python3 -m sglang.launch_server \
 
 - FlashAttention 3 (Default for Hopper Machines, e.g., H100, H200, H20)
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model meta-llama/Meta-Llama-3.1-8B-Instruct \
   --attention-backend fa3
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model deepseek-ai/DeepSeek-V3 \
   --trust-remote-code \
@@ -590,10 +590,10 @@ python3 -m sglang.launch_server \
 
 - Triton
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model meta-llama/Meta-Llama-3.1-8B-Instruct \
   --attention-backend triton
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model deepseek-ai/DeepSeek-V3 \
   --attention-backend triton \
@@ -602,12 +602,12 @@ python3 -m sglang.launch_server \
 
 - FlashMLA
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model deepseek-ai/DeepSeek-R1 \
   --attention-backend flashmla \
   --trust-remote-code
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model deepseek-ai/DeepSeek-R1 \
   --attention-backend flashmla \
@@ -617,7 +617,7 @@ python3 -m sglang.launch_server \
 
 - TRTLLM MLA (Optimized for Blackwell Architecture, e.g., B200)
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model deepseek-ai/DeepSeek-R1 \
   --attention-backend trtllm_mla \
@@ -626,7 +626,7 @@ python3 -m sglang.launch_server \
 
 - TRTLLM MLA with FP8 KV Cache (Higher concurrency, lower memory footprint)
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model deepseek-ai/DeepSeek-R1 \
   --attention-backend trtllm_mla \
@@ -636,7 +636,7 @@ python3 -m sglang.launch_server \
 
 - TRTLLM MHA (Optimized for Blackwell Architecture, e.g., B200)
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 4 \
   --model Qwen/Qwen3.5-35B-A3B-FP8 \
   --attention-backend trtllm_mha \
@@ -646,7 +646,7 @@ python3 -m sglang.launch_server \
 - TRTLLM MHA (XQA backend) (Optimized for SM90 and SM120, e.g., H20, H200, 5090)
   Note that TRTLLM XQA backend only works well for pagesize 64.
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 4 \
   --model Qwen/Qwen3.5-35B-A3B-FP8 \
   --decode-attention-backend trtllm_mha \
@@ -655,7 +655,7 @@ python3 -m sglang.launch_server \
 
 - HPC-Ops (MHA kernels from [HPC-Ops](https://github.com/Tencent/hpc-ops) by the Tencent Hunyuan AI Infra team; Hopper (SM90) only, requires installing the `hpc` package from source, page size 64, bf16 or fp8_e4m3 KV cache, head_dim 128, q/kv head group 4 or 8)
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 \
   --attention-backend hpc_ops \
   --page-size 64 \
@@ -665,7 +665,7 @@ python3 -m sglang.launch_server \
 # kernels. This enables the fused QKNorm+RoPE+FP8-quant+StoreKV op, which is
 # currently wired for Hunyuan V3 and requires per-rank (q_heads, kv_heads) of
 # (64, 8) or (8, 1), e.g. --tp 1 or --tp 8 for Hy3.
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model tencent/Hy3-FP8 \
   --attention-backend hpc_ops \
@@ -677,13 +677,13 @@ python3 -m sglang.launch_server \
 - FlashAttention 4 (MHA & MLA)
 ```bash Command
 # FA4 for both prefill and decode on SM90/SM100
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 \
   --attention-backend fa4 \
   --page-size 128 \
   --trust-remote-code
 
-python3 -m sglang.launch_server \
+sglang serve \
   --tp 8 \
   --model deepseek-ai/DeepSeek-R1 \
   --prefill-attention-backend fa4 \
@@ -692,35 +692,35 @@ python3 -m sglang.launch_server \
 
 - Ascend
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model meta-llama/Meta-Llama-3.1-8B-Instruct \
   --attention-backend ascend
 ```
 
 - Intel XPU
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model meta-llama/Meta-Llama-3.1-8B-Instruct \
   --attention-backend intel_xpu
 ```
 
 - Wave
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model meta-llama/Meta-Llama-3.1-8B-Instruct \
   --attention-backend wave
 ```
 
 - FlexAttention
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model meta-llama/Meta-Llama-3.1-8B-Instruct \
   --attention-backend flex_attention
 ```
 
 - Torch Native
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model meta-llama/Meta-Llama-3.1-8B-Instruct \
   --attention-backend torch_native
 ```
