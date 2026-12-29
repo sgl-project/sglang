@@ -243,7 +243,8 @@ class ServerBatchArgs(
             type=str,
             default=cls.fixed_prompt_file,
             help="Use this file's prompt for every request in the batch, "
-            "bypassing --dataset-name.",
+            "bypassing --dataset-name. Its encoded length replaces --input-len "
+            "for the sweep and the raw-token capacity check.",
         )
         parser.add_argument("--parallel-batch", action="store_true")
         parser.add_argument(
@@ -617,6 +618,12 @@ def _encode_fixed_prompt(
     )
 
 
+def _read_fixed_prompt(bench_args: ServerBatchArgs, tokenizer) -> List[int]:
+    tok_inner = getattr(tokenizer, "tokenizer", tokenizer)
+    with open(bench_args.fixed_prompt_file) as f:
+        return _encode_fixed_prompt(tok_inner, f.read(), bench_args.apply_chat_template)
+
+
 def _load_dataset_rows(
     bench_args: ServerBatchArgs,
     batch_size: int,
@@ -697,6 +704,7 @@ def run_one_case(
     admin_api_key: Optional[str] = None,
     listener_urls: Optional[List[str]] = None,
     trace_prefix: Optional[str] = None,
+    fixed_prompt_ids: Optional[List[int]] = None,
 ):
     """Run one batch of `bench_args` against `url`, under the profiler with
     this trace prefix when `trace_prefix` is given. With `listener_urls`
@@ -716,12 +724,10 @@ def run_one_case(
 
     tok_inner = getattr(tokenizer, "tokenizer", tokenizer)
     if bench_args.fixed_prompt_file:
-        with open(bench_args.fixed_prompt_file) as f:
-            prompt_ids = _encode_fixed_prompt(
-                tok_inner, f.read(), bench_args.apply_chat_template
-            )
-        input_ids = [list(prompt_ids) for _ in range(batch_size)]
-        input_len = len(prompt_ids)
+        if fixed_prompt_ids is None:
+            fixed_prompt_ids = _read_fixed_prompt(bench_args, tokenizer)
+        input_ids = [list(fixed_prompt_ids) for _ in range(batch_size)]
+        input_len = len(fixed_prompt_ids)
         image_data = None
     else:
         input_requests = _load_dataset_rows(
@@ -1352,17 +1358,25 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
     results = []
     profile_results = []
     try:
+        fixed_prompt_ids = None
+        input_lens = bench_args.input_len
+        if bench_args.fixed_prompt_file:
+            fixed_prompt_ids = _read_fixed_prompt(bench_args, tokenizer)
+            input_lens = (len(fixed_prompt_ids),)
+
         # Benchmark all cases
         cases = []
         for bs, il, ol in itertools.product(
-            bench_args.batch_size, bench_args.input_len, bench_args.output_len
+            bench_args.batch_size, input_lens, bench_args.output_len
         ):
             kv_footprint_bs = (
                 bs if effective_running_cap is None else min(bs, effective_running_cap)
             )
             if should_skip_due_to_max_running_requests(
                 bs, skip_max_running_requests_threshold
-            ) or should_skip_due_to_token_capacity(
+            ):
+                continue
+            if should_skip_due_to_token_capacity(
                 kv_footprint_bs,
                 il,
                 ol,
@@ -1370,6 +1384,11 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
                 bench_args.input_len_list,
                 num_dp_ranks,
             ):
+                if fixed_prompt_ids is not None:
+                    print(
+                        "The raw-token check counts each fixed prompt in full. "
+                        "Use --skip-token-capacity-check to benchmark prefix sharing."
+                    )
                 continue
             cases.append((bs, il, ol))
             results.append(
@@ -1380,6 +1399,7 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
                     il,
                     ol,
                     tokenizer,
+                    fixed_prompt_ids=fixed_prompt_ids,
                     admin_api_key=server_args.admin_api_key,
                     listener_urls=listener_urls,
                 )
@@ -1397,6 +1417,7 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
                             il,
                             ol,
                             tokenizer,
+                            fixed_prompt_ids=fixed_prompt_ids,
                             admin_api_key=server_args.admin_api_key,
                             listener_urls=listener_urls,
                             trace_prefix=(bench_args.profile_prefix or "")
