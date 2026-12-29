@@ -57,7 +57,9 @@ class LocalDaemonSource(SnapshotSource):
         self.socket_path = load_config.weight_cache_socket
         self._reply = None
 
-    def probe(self, *, model_config, device_config, get_spec, collective):
+    def discover_publication(
+        self, *, model_config, device_config, get_spec, collective
+    ):
         self._reply = None
         method, config = resolve_cache_quantization(model_config)
         check_ipc_quant_support(
@@ -199,7 +201,6 @@ class LocalDaemonSource(SnapshotSource):
         return SnapshotLookupResult(
             manifest,
             VmmTransport(connect=lambda: self._connect_to_daemon(device_config)),
-            agreement_key=VMM_FD_BACKEND.encode(),
         )
 
     def validate_fallback(self, *, spec, device_config):

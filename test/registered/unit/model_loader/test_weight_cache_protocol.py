@@ -668,7 +668,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 _runtime_context(),
             ):
                 daemon = executor.submit(serve_client)
-                reader = source.probe(
+                reader = source.discover_publication(
                     model_config=model_config,
                     device_config=device_config,
                     get_spec=_make_load_spec,
@@ -800,13 +800,17 @@ class TestDaemonProtocolVersion(CustomTestCase):
             self._collective_client() as (loader, group, device),
             tempfile.TemporaryFile() as handle,
         ):
-            reader = LegacyIpcReader(loader.load_config, handle, self.fail, b"legacy")
+            reader = LegacyIpcReader(
+                loader.load_config, handle, self.fail, discovery_key=b"legacy"
+            )
             group.all_gather_object.side_effect = lambda local: [
                 local,
                 RankMessage(error="peer rejected publication"),
             ]
             with (
-                mock.patch.object(loader.sources[0], "probe", return_value=reader),
+                mock.patch.object(
+                    loader.sources[0], "discover_publication", return_value=reader
+                ),
                 self.assertRaisesRegex(RuntimeError, "peer rejected publication"),
             ):
                 loader.load_model(model_config=_model_config(), device_config=device)
@@ -1018,9 +1022,9 @@ class TestDaemonProtocolVersion(CustomTestCase):
         with self._collective_client() as (loader, group, device):
             reader = loader._select_snapshot(
                 group=group, model_config=_model_config(), device_config=device
-            )
+            ).legacy_reader
             self.assertEqual(reader._fetch()["config"], self.daemon.config)
-            # Replay the peer's v1 lookup while this rank sees v2 or a miss.
+            # Replay the peer's v1 discovery while this rank sees v2 or a miss.
             peer = group.all_gather_object.call_args_list[0].args[0]
             group.all_gather_object.side_effect = lambda local: [local, peer]
             self.daemon.publication_id = "v2"
@@ -1225,7 +1229,7 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
                     load_format=LoadFormat.AUTO.value,
                 ):
                     device = torch.device("cpu")
-                    reader = source.probe(
+                    reader = source.discover_publication(
                         model_config=model_config,
                         device_config=SimpleNamespace(device=device),
                         get_spec=lambda: build_load_spec(

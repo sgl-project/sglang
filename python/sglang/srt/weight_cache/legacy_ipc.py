@@ -89,11 +89,11 @@ def start_daemon_liveness_watchdog(
 class LegacyIpcReader:
     """One local daemon hit. No source selection or checkpoint fallback."""
 
-    def __init__(self, load_config, backend, fetch, agreement_key: bytes):
+    def __init__(self, load_config, backend, fetch, discovery_key: bytes):
         self.load_config = load_config
         self._transport_backend = backend
         self._fetch = fetch
-        self.agreement_key = agreement_key
+        self.discovery_key = discovery_key
 
     def close(self):
         """Release a rejected attachment unless model views may have escaped."""

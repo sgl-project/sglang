@@ -49,12 +49,13 @@ which source, if any, is also the publisher.
 Use distinct, rank-independent `backend_id` values for multiple instances of
 the same backend.
 
-1. The leader calls `get_committed_version()` on the current source. Each
-   rank calls `lookup()` for its shard at that exact version. The manifest
-   and reader transport in `SnapshotLookupResult` stay local to the rank.
-   Ranks verify the version and compare the `agreement_key` of every hit
-   before construction or transfer. Put group-wide protocol requirements in
-   the key. Device UUIDs, addresses and handles stay local.
+1. The caller sets source priority by ordering `sources`. The loader tries one
+   source at a time. Each rank calls `discover_publication()` and agrees on
+   the source's discovery key, including any group-wide protocol requirements.
+   For a snapshot, the leader calls `get_committed_version()` and each rank
+   calls `lookup()` for its shard at that version. Ranks compare the selected
+   version and report whether they found their shard. Manifests, transport
+   objects and device handles stay local.
 2. A clean miss on any rank releases all partial hits. The rejected source's
    `validate_fallback()` can veto the next source or raw checkpoint load.
    `max_pending_wait` budgets retries on `Pending` separately for each marker
@@ -358,13 +359,13 @@ case that changes the new input under rule 2 and expects a different spec.
 
 For `IPC_CACHE`, the engine creates
 `WeightSnapshotLoader(load_config, sources=(LocalDaemonSource(load_config),))`.
-The loader owns source order, rank agreement, checkpoint fallback and
-validation. A future peer, ModelExpress or storage adapter can join the same
-list. Only the selected source supplies a reader transport. A publisher can
-remain available for write-back even when a different source wins.
+The engine tries only its local daemon. A future owner can supply a list of
+peer, storage or ModelExpress sources in its preferred order. The loader
+selects the first publication available to all ranks. The publisher can
+write back a validated hit from another source.
 
-Each rank has its own local daemon. The source's optional `probe()` checks
-the socket and protocol when the loader reaches this source. The first
+Each rank has its own local daemon. When the loader reaches this source,
+`discover_publication()` checks the local socket and protocol. The first
 version vote also compares presence, format, backend and publication across
 ranks. In client mode, unanimous absence allows the next source, or the
 original checkpoint loader if the list is exhausted. An absent daemon alone

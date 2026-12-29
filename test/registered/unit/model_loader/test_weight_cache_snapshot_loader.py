@@ -757,23 +757,29 @@ class TestWeightSnapshotLoader(CustomTestCase):
         self.assertEqual(store.get_committed_version(group_tag="group"), "old")
         self.assertEqual(list(store.staged), [("rank", "old")])
 
-    def test_ranks_must_agree_on_the_source_protocol_before_fetch(self):
+    def test_ranks_must_agree_on_discovery_before_lookup(self):
+        group = mock.Mock(rank_in_group=0, world_size=2, ranks=[4, 5])
         reader = _MemoryTransport()
-        loader = _loader(_load_config(), found=(_manifest(), reader))
-        sync = _sync_failing_at(
-            peer_payload=msgspec.msgpack.encode(
-                LookupStatus(found=True, agreement_key=b"other-protocol")
-            ),
-            peer_payload_at=2,
-        )
+        loader = _loader(_load_config(group=group), found=(_manifest(), reader))
+        source = loader.sources[0]
+        source.discover_publication = lambda **kwargs: b"publication-a"
+
+        def gather(message):
+            local = msgspec.msgpack.decode(message.agree, type=PreLoadAgree)
+            self.assertEqual(local.discovery_key, b"publication-a")
+            peer = msgspec.structs.replace(local, discovery_key=b"publication-b")
+            return [message, RankMessage(agree=msgspec.msgpack.encode(peer))]
+
+        group.all_gather_object.side_effect = gather
         with (
-            self._owner_parts(sync_ranks=sync),
             _topology(),
-            mock.patch.object(validator, "check_format"),
-            self.assertRaisesRegex(RuntimeError, "disagree on the source protocol"),
+            mock.patch.object(torch.distributed, "get_backend", return_value="gloo"),
+            mock.patch.object(torch.distributed, "monitored_barrier"),
+            mock.patch.object(source, "lookup", wraps=source.lookup) as lookup,
+            self.assertRaisesRegex(RuntimeError, r"\[rank 5\].*conflicting agreement"),
         ):
             loader.load_model(model_config=_model_config(), device_config=_CPU)
-        self.assertTrue(reader.closed)
+        lookup.assert_not_called()
         self.assertEqual(reader.fetches, 0)
 
     def test_peer_rank_miss_releases_hit_before_store_lookup(self):
