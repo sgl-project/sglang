@@ -197,8 +197,6 @@ def _resolve_draft_probs_max_bs(speculative_num_steps: int) -> int:
     # keeps; see _select_draft_decode_graph_runner_cls.
     if speculative_num_steps <= 1:
         return 0
-    from sglang.srt.model_executor.cuda_graph_config import Backend
-
     graph_config = get_exec().graph.cuda_graph_config
     if graph_config is None or graph_config.decode.backend == Backend.DISABLED:
         return 0
