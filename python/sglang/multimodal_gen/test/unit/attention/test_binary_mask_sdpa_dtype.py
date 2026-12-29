@@ -1,9 +1,10 @@
 """A binary mask must reach SDPA as a boolean, not as an additive float.
 
-SDPA is several times slower given a float additive mask than a boolean one at
-the same shape, while the two agree on every query row that keeps at least one
-key. A regression to the float form would therefore pass every accuracy check
-and every other test here, and surface only as lost throughput.
+On torch_npu, SDPA is markedly slower given a float additive mask than a
+boolean one at the same shape, while the two agree on every query row that
+keeps at least one key. A regression to the float form would therefore pass
+every accuracy check and every other test here, and surface only as lost
+throughput.
 """
 
 import unittest

@@ -363,14 +363,16 @@ def blocked_mask_from_sdpa_mask(mask: torch.Tensor) -> torch.Tensor:
 def sdpa_bool_mask(blocked: torch.Tensor, *, device: torch.device) -> torch.Tensor:
     """Turn a True-blocks mask into the boolean mask SDPA attends under.
 
-    SDPA is markedly slower given a float additive mask than a boolean one at
-    the same shape, and a binary mask loses nothing in the conversion.
+    On torch_npu, SDPA is markedly slower given a float additive mask than a
+    boolean one at the same shape, and a binary mask loses nothing in the
+    conversion.
 
     A query row that blocks every key is the one place the two forms can part,
-    and which way depends on the backend: torch_npu returns the uniform average
-    over V under either, while CPU PyTorch zero-fills the boolean one. Neither
-    yields a NaN. Only use this where such rows are dropped or ignored
-    downstream.
+    and which way depends on the kernel. torch_npu returns the uniform average
+    over V under either, and CUDA's memory-efficient kernel zero-fills under
+    either. CPU PyTorch and CUDA's math kernel return the average for the float
+    mask but zero-fill the boolean one. None yields a NaN. Only use this where
+    such rows are dropped or ignored downstream.
     """
     mask = (~blocked).to(device=device)
     if mask.dim() == 2:

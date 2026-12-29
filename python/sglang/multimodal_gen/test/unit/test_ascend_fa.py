@@ -679,9 +679,9 @@ def test_blocked_mask_conventions_agree_on_one_logical_mask():
 
 
 def test_forward_masked_sends_blocked_mask_without_expanding_gqa(native):
-    """Short queries route too: a denoise step's 50 action tokens against a
-    cached prefix is where the operator measured furthest ahead, so nothing may
-    reintroduce a lower bound on query length.
+    """Short queries route too: a denoise step's 50 action tokens against the
+    cached prefix measured about 1.1x ahead of SDPA, so nothing may reintroduce
+    a lower bound on query length.
     """
     _, _, build, native_float = native
     impl = build(num_kv_heads=2)
@@ -719,7 +719,7 @@ def test_forward_masked_declines_rather_than_dropping_the_mask(native):
 
 @pytest.mark.parametrize("num_kv_heads, routed", [(4, False), (2, True)])
 def test_forward_masked_declines_multi_head_attention(native, num_kv_heads, routed):
-    """The operator wins by skipping the grouped-query head expansion SDPA needs.
+    """What the operator saves is the grouped-query head expansion SDPA needs.
     With one KV head per query head there is nothing to skip and it measured at
     parity, so it declines rather than widening what it touches for no gain. A
     guard that degraded to always-true would cover that case silently.

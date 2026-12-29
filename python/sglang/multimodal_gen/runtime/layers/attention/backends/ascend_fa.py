@@ -361,11 +361,8 @@ class AscendFAImpl(AttentionImpl):
         if self._get_sd_executor(self._resolve_metadata(attn_metadata)) is not None:
             return None
 
-        # Measured on A3 / bf16 against the boolean-mask SDPA fallback, the
-        # operator sits at parity with one KV head per query head, 0.95-1.03x,
-        # so routing there widens what the operator touches and buys nothing.
-        # With grouped-query inputs it won every shape tried, 1.1-1.4x, by
-        # skipping the head expansion SDPA has to materialise.
+        # With one KV head per query head there is no expansion to skip, and the
+        # operator measured at parity with boolean-mask SDPA on A3 (0.95-1.06x).
         num_heads, num_key_value_heads = query.shape[2], key.shape[2]
         if num_heads == num_key_value_heads:
             return None
