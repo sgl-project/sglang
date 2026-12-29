@@ -27,6 +27,9 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
+prepacked_stores = weakref.WeakSet()
+readonly_stores = weakref.WeakSet()
+
 _MADV_WILLNEED = 3
 _libc = None
 if sys.platform == "linux":
@@ -223,7 +226,9 @@ def _pin_in_place(tensor: torch.Tensor) -> bool:
         return False
     try:
         cudart = torch.cuda.cudart()
-        if int(cudart.cudaHostRegister(storage.data_ptr(), nbytes, 0)) != 0:
+        # cudaHostRegisterReadOnly avoids a private copy of every sealed page.
+        flags = 8 if storage in readonly_stores else 0
+        if int(cudart.cudaHostRegister(storage.data_ptr(), nbytes, flags)) != 0:
             return False
     except Exception:
         return False

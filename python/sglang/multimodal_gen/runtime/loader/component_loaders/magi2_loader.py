@@ -1736,6 +1736,7 @@ def _load_cpu_packed_plan(
     ep_group: dist.ProcessGroup | None,
     num_threads: int,
     direct_io: str,
+    verify_packing: bool = False,
 ) -> tuple[int, int, int]:
     """Double-buffer reads, GPU BF16 packing, and optional D2H into CPU parameters."""
     from sglang.kernels.ops.diffusion import magi2_pack_bf16
@@ -1774,6 +1775,12 @@ def _load_cpu_packed_plan(
         return bytes_read, len(direct_files), len(other)
 
     cpu = target_device.type == "cpu"
+    if cpu and shard.ep_size == 2 and not verify_packing:
+        from .magi2_packed_cache import restore
+
+        cached = restore(items, shard.ep_rank, num_threads, _install_packed)
+        if cached is not None:
+            return bytes_read + cached, 0, len(plan)
     device = torch.device("cuda", torch.cuda.current_device()) if cpu else target_device
     capacity = max(item.head_bytes for item in items)
     staging = [_pinned_read_buffer(capacity) for _ in range(2)]
@@ -1835,6 +1842,17 @@ def _load_cpu_packed_plan(
                 if item.spec.source.endswith(".W_gate_up"):
                     weight = torch.stack(weight.chunk(2, dim=1), dim=2).flatten(1, 2)
                 parts = magi2_pack_bf16(weight)
+                if verify_packing:
+                    from sglang.kernels.ops.diffusion import magi2_unpack_bf16
+
+                    restored = magi2_unpack_bf16(*parts, weight.shape)
+                    if not torch.equal(
+                        restored.view(torch.int16), weight.view(torch.int16)
+                    ):
+                        raise ValueError(
+                            f"BF16 round trip failed for {item.spec.source}, head {head}"
+                        )
+                    del restored
                 del weight
                 heads = item.experts.num_heads
                 if head == 0:

@@ -908,6 +908,22 @@ class LayerwiseOffloadManager:
             and nbytes >= mapped_weights._REGISTER_MIN_BYTES
             and all(local.device.type == "cpu" for _, _, local in weights)
         ):
+            storage = weights[0][2].untyped_storage()
+            if (
+                storage in mapped_weights.prepacked_stores
+                and storage.nbytes() == nbytes
+                and all(
+                    t.untyped_storage() is storage
+                    and t.storage_offset() == offsets[name]
+                    for name, _, t in weights
+                )
+            ):
+                buffer = torch.empty(0, dtype=dtype).set_(
+                    storage, 0, (total_numel,), (1,)
+                )
+                if mapped_weights._pin_in_place(buffer):
+                    logger.info("Reused packed storage in place (%d MiB)", nbytes >> 20)
+                    return buffer, True
             storage = mapped_weights._shared_storage(nbytes)
             if storage is not None:
                 buffer = torch.empty(0, dtype=dtype).set_(

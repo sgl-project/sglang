@@ -89,6 +89,40 @@ Look for `Attached Magi2AsymCacheController` in the worker log. If the memory gu
 - **Reference caching.** On a single node, `lossless` and `high` can distribute independent cache misses across ranks. The CPU cache stores reference latents for reuse. `--disable-conditioning-cache` disables reuse but still allows parallel encoding. Measure the first request separately from repeats.
 - **Resident graphs.** `prepare_step_plan()` precomputes modality metadata, RoPE and text projections. `Magi2EulerScheduler.precompute_dts()` prepares Euler deltas. Full-graph replay requires `--enable-breakable-cuda-graph`, resident weights and a non-exact request without Cache-DiT, rollout or Blackwell grouped BF16 MoE. On multi-GPU ROCm, an active SDMA pipeline takes priority over graph capture. Verify replay in the logs before attributing a speedup to graphs.
 
+### Reuse packed BF16 experts across EP2 restarts
+
+On Linux with two NVIDIA GPUs and CPU layerwise offload, you can prepack
+MAGI-2 Base experts once. Use a trusted, private checkpoint directory with
+about 650 GiB of extra disk space. Keep the source files immutable during
+packing and serving. Build both ranks with the same visible GPU order as the server.
+
+```bash
+tool=sglang.multimodal_gen.tools.magi2_ep2_cache
+python -m "$tool" --model-path "$MODEL_PATH" --build-rank 0
+python -m "$tool" --model-path "$MODEL_PATH" --build-rank 1
+```
+
+The parallel CPU loader looks for packs in `base/.packed-ep2-v2`. A missing
+pack sends that rank through the regular BF16 loader. Rerun both commands
+after changing weights. The key uses local device, inode, file size, mtime
+and ctime, so the filesystem must report reliable change timestamps.
+If verification fails, stop the workers and holder, move the cache directory
+aside and rebuild it.
+
+To keep 648 GiB of verified expert data in RAM between worker restarts,
+run the following in a separate terminal and wait for `READY` before starting
+the server. Allow extra RAM for the workers and other model components.
+The test host had 2 TiB.
+
+```bash
+python -m sglang.multimodal_gen.tools.magi2_ep2_cache --model-path "$MODEL_PATH" --hold
+```
+
+Workers need access to the holder's file descriptors through Linux procfs.
+Check for `reused 36/36 expert layers from memfd` on each rank. Without the
+holder the loader reads the disk packs. Stop the holder with Ctrl+C. Its
+pages are released once the last worker using them also exits.
+
 ## Long clips and references
 
 1. Count output and reference tokens separately. Hold resolution and frame rate fixed when comparing memory usage.
