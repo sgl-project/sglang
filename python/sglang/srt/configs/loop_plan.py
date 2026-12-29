@@ -92,8 +92,10 @@ def build_nanbeige_loop_plan(config) -> LoopPlan:
 
 
 def get_full_stack_loop_builder(
-    architectures: Sequence[str],
+    architectures: Sequence[str] | None,
 ) -> Callable[[Any], LoopPlan] | None:
+    if not architectures:
+        return None
     if "IQuestLoopCoderForCausalLM" in architectures:
         return build_iquest_loop_plan
     if (

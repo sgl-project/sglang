@@ -126,7 +126,9 @@ def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> N
             "--return-aux-hidden-state-layer-ids requires target num_hidden_layers "
             "in config."
         )
-    out_of_range = [layer_id for layer_id in layer_ids if layer_id >= num_layers]
+    out_of_range = [
+        layer_id for layer_id in layer_ids if layer_id < 0 or layer_id >= num_layers
+    ]
     if out_of_range:
         raise ValueError(
             f"--return-aux-hidden-state-layer-ids {out_of_range} out of range for a "

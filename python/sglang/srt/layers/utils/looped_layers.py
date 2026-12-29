@@ -191,6 +191,10 @@ def plan_local_windows(
 
     local = []
     for start, end in rule_windows:
+        if start < 0 or start >= end:
+            raise ValueError(
+                f"invalid loop window [{start}, {end}): require 0 <= start < end"
+            )
         if end > num_hidden_layers:
             raise ValueError(
                 f"loop window [{start}, {end}) is past the last of "
