@@ -1208,10 +1208,10 @@ class TestWindowDemandWithoutPrefixSharing(CustomTestCase):
         )
 
     def test_finished_checkpoint_retires_out_of_window_swa_before_insert(self):
-        """A request that finishes before its last chunk is checkpointed (for example
-        max_new_tokens=1 or final decode turn) must still retire out-of-window SWA
-        slots before inserting into the tree so the tree does not retain live SWA KV
-        across the entire span."""
+        """Finished requests (both prefill-only finishes and decoded finishes whose
+        trailing tokens have not yet hit periodic maybe_evict_swa) must retire
+        out-of-window SWA slots before inserting into the tree unless a storage
+        subclass sets _trims_finished_prefill = False."""
         from array import array
 
         from sglang.srt.managers.req import Req
@@ -1232,6 +1232,9 @@ class TestWindowDemandWithoutPrefixSharing(CustomTestCase):
         from sglang.srt.sampling.sampling_params import SamplingParams
         from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
+        class _NoTrimUnifiedRadixCache(UnifiedRadixCache):
+            _trims_finished_prefill = False
+
         page, window, rows, prompt = 4, 8, 256, 64
         setup_allocator_context()
         geometry = MHAGeometry(
@@ -1241,7 +1244,9 @@ class TestWindowDemandWithoutPrefixSharing(CustomTestCase):
             kv_layer_decls(
                 full_layer_ids=(0,),
                 full_geometry=geometry,
-                windows=[WindowLayers(layer_ids=(1,), geometry=geometry, window=window)],
+                windows=[
+                    WindowLayers(layer_ids=(1,), geometry=geometry, window=window)
+                ],
             ),
             page_size=page,
         )
@@ -1257,61 +1262,81 @@ class TestWindowDemandWithoutPrefixSharing(CustomTestCase):
                 alignment=1,
             ),
         )
-        storage = build_kv_storage(
-            plan,
-            sized,
-            UnifiedBuildContext(
-                device="cpu",
-                start_layer=0,
-                end_layer=2,
-                enable_memory_saver=False,
-                need_sort=False,
-                max_num_reqs=2,
-                lazy_compaction=True,
-            ),
-        )
-        allocator = storage.allocator
-        (window_name,) = allocator.window_pool_names()
-        cache = UnifiedRadixCache(
-            CacheInitParams(
-                disable=False,
-                req_to_token_pool=storage.requests,
-                token_to_kv_pool_allocator=allocator,
-                page_size=page,
-                sliding_window_size=window,
-                tree_slots=storage.tree_slots(),
-                tree_core_backend="python",
-            )
-        )
 
-        tokens = array("q", range(2000, 2000 + prompt))
-        req = Req(
-            rid="finished_prefill",
-            origin_input_text="",
-            origin_input_ids=tokens,
-            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
-        )
-        (row,) = storage.requests.alloc([req])
-        req.kv.req_pool_idx = row
-        storage.requests.req_to_token[row, :prompt] = allocator.alloc(prompt)
-        req.kv.set_row_len(prompt)
-        req.kv.kv_allocated_len = prompt
-        req.output_ids.append(1)
-        req.refresh_fill_ids()
-        req.kv.kv_committed_len = prompt
-        req.finished_reason = FINISH_LENGTH(length=1)
+        for label, decoded_committed, cache_cls, trims in [
+            ("prefill_finish", 0, UnifiedRadixCache, True),
+            ("decode_finish", 16, UnifiedRadixCache, True),
+            ("opt_out_subclass", 16, _NoTrimUnifiedRadixCache, False),
+        ]:
+            with self.subTest(case=label):
+                storage = build_kv_storage(
+                    plan,
+                    sized,
+                    UnifiedBuildContext(
+                        device="cpu",
+                        start_layer=0,
+                        end_layer=2,
+                        enable_memory_saver=False,
+                        need_sort=False,
+                        max_num_reqs=2,
+                        lazy_compaction=True,
+                    ),
+                )
+                allocator = storage.allocator
+                (window_name,) = allocator.window_pool_names()
+                cache = cache_cls(
+                    CacheInitParams(
+                        disable=False,
+                        req_to_token_pool=storage.requests,
+                        token_to_kv_pool_allocator=allocator,
+                        page_size=page,
+                        sliding_window_size=window,
+                        tree_slots=storage.tree_slots(),
+                        tree_core_backend="python",
+                    )
+                )
 
-        with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True):
-            release_kv_cache(req, cache, checkpoint=True)
+                prompt_ids = array("q", range(2000, 2000 + prompt))
+                committed = prompt + decoded_committed
+                req = Req(
+                    rid=f"req_{label}",
+                    origin_input_text="",
+                    origin_input_ids=prompt_ids,
+                    sampling_params=SamplingParams(
+                        temperature=0, max_new_tokens=decoded_committed + 1
+                    ),
+                )
+                (row,) = storage.requests.alloc([req])
+                req.kv.req_pool_idx = row
+                storage.requests.req_to_token[row, :committed] = allocator.alloc(
+                    committed
+                )
+                req.kv.set_row_len(committed)
+                req.kv.kv_allocated_len = committed
+                req.output_ids.extend(range(3000, 3000 + decoded_committed + 1))
+                req.refresh_fill_ids()
+                req.kv.kv_committed_len = committed
+                req.finished_reason = FINISH_LENGTH(length=decoded_committed + 1)
 
-        self.assertEqual(
-            cache.match_prefix(MatchPrefixParams(key=RadixKey(tokens))).device_prefix_len,
-            prompt,
-        )
-        self.assertLessEqual(
-            allocator.window_allocators[window_name].allocated_count(),
-            window + 2 * page,
-        )
+                with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(
+                    True
+                ):
+                    release_kv_cache(req, cache, checkpoint=True)
+
+                cached_key = RadixKey(req.full_untruncated_fill_ids[:committed])
+                self.assertEqual(
+                    cache.match_prefix(
+                        MatchPrefixParams(key=cached_key)
+                    ).device_prefix_len,
+                    committed,
+                )
+                allocated_swa = allocator.window_allocators[
+                    window_name
+                ].allocated_count()
+                if trims:
+                    self.assertLessEqual(allocated_swa, window + 2 * page)
+                else:
+                    self.assertEqual(allocated_swa, committed)
 
 
 if __name__ == "__main__":

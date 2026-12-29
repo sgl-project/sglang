@@ -314,8 +314,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
     # copied from PR #61353
-    # Whether a request that finishes in its prefill gives up its out-of-window SWA
-    # rows. LMCache still has to store them.
+    # Whether a finished request gives up its out-of-window SWA rows when
+    # checkpointing into the tree. LMCache still has to store them.
     _trims_finished_prefill: bool = True
     # Set by defer_device_frees: device frees collect here instead.
     _deferred_free_sink: Optional[list] = None
@@ -1944,12 +1944,12 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         )
 
-        # copied from PR #61353
-        # Decode retires rows as it goes; a request that finishes in its prefill
-        # still holds its whole last chunk.
+        # Under overlap scheduling, decode_batch_idx == 0 skips maybe_evict_swa,
+        # and later decodes can finish up to SGLANG_SWA_EVICTION_INTERVAL tokens
+        # ahead of their last periodic trim; retire out-of-window SWA rows before
+        # inserting any non-empty span unless the storage subclass opts out.
         trims_window = not is_finished or (
-            self._trims_finished_prefill
-            and req.kv.kv_committed_len <= len(req.origin_input_ids)
+            self._trims_finished_prefill and effective_cache_len > 0
         )
         if (
             trims_window
