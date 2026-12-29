@@ -3,7 +3,12 @@
 set -euo pipefail
 umask 077
 client=$1 action=$2 bundle=$3 cli=$4 scratch=$5
-python=${MINDIE_PYTHON:-python3}
+python=${MINDIE_PYTHON:?Use the E0 bootstrap entry point to select Python}
+if [[ ${OS:-} == Windows_NT && $cli == *.cmd ]]; then
+    # Git Bash must use the sibling shell launcher, not a batch file.
+    cli=${cli%.cmd}
+    command -v "$cli" >/dev/null || { printf 'Missing MindIE shell launcher\n' >&2; exit 1; }
+fi
 for tool in git curl tar ssh; do
     command -v "$tool" >/dev/null || { printf 'Missing %s\n' "$tool" >&2; exit 1; }
 done
@@ -11,7 +16,14 @@ done
 locate_cli() {
     local candidate
     if [[ -n $cli ]]; then command -v "$cli"; return; fi
-    for candidate in "$HOME/.local/share/mindie-agent/bin/mindie" "$HOME/.local/bin/mindie" mindie mindie-agent; do
+    local -a candidates=()
+    if [[ -n ${MINDIE_DATA_HOME:-} ]]; then
+        candidates+=("$MINDIE_DATA_HOME/bin/mindie")
+    elif [[ ${OS:-} == Windows_NT && -n ${LOCALAPPDATA:-} ]]; then
+        candidates+=("$LOCALAPPDATA/mindie-agent/bin/mindie")
+    fi
+    candidates+=("$HOME/.local/share/mindie-agent/bin/mindie" "$HOME/.local/bin/mindie")
+    for candidate in "${candidates[@]}" mindie mindie-agent; do
         if command -v "$candidate"; then return; fi
     done
     return 1
@@ -21,7 +33,12 @@ install_client() {
     local src=$scratch/source build_python=$scratch/build/bin/python
     if [[ -z $bundle && -z $cli ]]; then
         bundle=$scratch/release
-        git clone -q --depth=1 https://gitcode.com/Ascend/MindIE-Agent.git "$src"
+        local -a git_opts=()
+        if [[ ${OS:-} == Windows_NT ]]; then
+            git_opts=(-c core.longpaths=true)
+            build_python=$scratch/build/Scripts/python.exe
+        fi
+        git "${git_opts[@]}" clone -q --depth=1 https://gitcode.com/Ascend/MindIE-Agent.git "$src"
         "$python" -I -m venv "$scratch/build"
         "$build_python" -I -m pip install --quiet --disable-pip-version-check 'PyYAML>=6,<7' 'packaging>=24'
         "$build_python" -I "$src/scripts/release/build_release.py" \
@@ -52,7 +69,8 @@ check_client() {
     "$cli" doctor --json > "$scratch/doctor.json" || rc=$?
     "$python" -I - "$scratch/doctor.json" "$client" "$rc" <<'PY'
 import json, sys
-report = json.load(open(sys.argv[1]))
+with open(sys.argv[1], 'rb') as stream:
+    report = json.load(stream)
 if not any(h['host_id'] == sys.argv[2] and h['status'] == 'healthy' for h in report['hosts']):
     sys.exit(10)
 if any(c['name']=='privacy' and 'consent_schema_invalid' in str(c.get('details')) for c in report['checks']):

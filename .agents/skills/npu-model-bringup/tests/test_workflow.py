@@ -15,6 +15,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 ASSETS = SCRIPTS.parent / "assets"
 BOOTSTRAP = SCRIPTS / "e0/e0_bootstrap.py"
+BASH = runpy.run_path(str(BOOTSTRAP))["coordinator_bash"]()
 SERVE = ASSETS / "serve/serve.sh"
 PREFILL = ASSETS / "bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh"
 DECODE = ASSETS / "bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh"
@@ -26,37 +27,70 @@ class WorkflowTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    def shell_env(self, **settings):
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.root), **settings)
+        if os.name == "nt":
+            env["SystemRoot"] = os.environ["SystemRoot"]
+            env["OS"] = "Windows_NT"
+            env["TEMP"] = str(self.root)
+            # Git Bash prepends its own tools before user PATH, including a real curl.
+            setup = self.root / "shell-env"
+            setup.write_text(
+                'export PATH="$HOME:$PATH"\n'
+                'export MSYS2_ARG_CONV_EXCL="*"\n'
+                'if [[ ! -f $HOME/python3 ]]; then python3() { "$TEST_PYTHON" "$@"; }; fi\n'
+                'flock() { [[ $1 == -n ]] && : >&"$2"; }\n',
+                newline="\n",
+            )
+            env["TEST_PYTHON"] = Path(sys.executable).as_posix()
+            env["BASH_ENV"] = setup.as_posix()
+        else:
+            env["PATH"] = f"{self.root}:{env['PATH']}"
+        return env
+
     def argv(self, script, *changes, **extra_env):
         # Run a private copy with a fake Python entry point, not the actual server/client.
         fake = self.root / "python3"
-        fake.write_text("#!/bin/bash\nprintf '%s\\0' \"$@\"\n")
+        fake.write_text("#!/bin/bash\nprintf '%s\\0' \"$@\"\n", newline="\n")
         fake.chmod(0o755)
         (self.root / "repos/sglang").mkdir(parents=True, exist_ok=True)
         (self.root / "aisbench/tools").mkdir(parents=True, exist_ok=True)
-        source = script.read_text().replace("/workspace/bringup", str(self.root))
+        source = script.read_text(encoding="utf8").replace("/workspace/bringup", self.root.as_posix())
         source = source.replace("/usr/local/Ascend/ascend-toolkit/latest/set_env.sh", "/dev/null")
         source = source.replace("/usr/local/Ascend/nnal/atb/set_env.sh", "/dev/null")
         for old, new in changes:
             self.assertIn(old, source)
             source = source.replace(old, new)
         copy = self.root / script.name
-        copy.write_text(source)
-        env = dict(PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root), **extra_env)
-        cmd = subprocess.check_output(["bash", copy], env=env, cwd=self.root)
+        copy.write_text(source, encoding="utf8", newline="\n")
+        env = self.shell_env(**extra_env)
+        cmd = subprocess.check_output([BASH, copy.as_posix()], env=env, cwd=self.root)
         return cmd.decode().removesuffix("\0").split("\0")
 
     def test_stage_order_matches_assignments_and_checkpoint(self):
         root = SCRIPTS.parent
-        guide = (root / "SKILL.md").read_text(encoding="utf-8").splitlines()
+        guide = (root / "SKILL.md").read_text(encoding="utf-8")
         templates = (root / "references/state-templates.md").read_text(encoding="utf-8")
-        flow = next(line for line in guide if line.startswith("`E0 "))
-        stages = [part.split()[0] for part in flow.strip("`").split(" → ")]
-        assignments = [
-            line.split()[1] for line in guide if line.startswith(("### E0 ", "### S"))
-        ]
+        headings = re.findall(r"^## ([ES]\d+(?:\.\d+)? .+)$", guide, re.M)
+        stages = [heading.split()[0] for heading in headings]
         self.assertEqual(stages, ["E0", "S1", "S2", "S3", "S3.5", "S4", "S5", "S6"])
-        self.assertEqual(assignments, stages)
+        navigation = re.findall(r"\[([ES]\d[^\]]+)\]\(#([^)]+)\)", guide)
+        self.assertEqual([title for title, _ in navigation], headings)
+        for title, anchor in navigation:
+            self.assertEqual(anchor, title.lower().replace(".", "").replace(" ", "-"))
         self.assertIn("`" + "|".join([*stages, "blocked"]) + "`", templates)
+
+    def test_handbooks_are_reachable_directly_from_the_workflow(self):
+        """Workers must not need to follow a chain of handbooks to find a procedure."""
+        root = SCRIPTS.parent
+        guide = (root / "SKILL.md").read_text(encoding="utf-8")
+        links = set(re.findall(r"\]\((references/[^)#]+\.md)[#)]", guide))
+        handbooks = sorted((root / "references").rglob("*.md"))
+        self.assertEqual(links, {p.relative_to(root).as_posix() for p in handbooks})
+        for handbook in handbooks:
+            with self.subTest(handbook=handbook.name):
+                text = handbook.read_text(encoding="utf-8")
+                self.assertNotRegex(text, r"\]\((?!https?://)[^#)\s]+\.md[#)]")
 
     def test_service_copy_uses_model_and_topology_edits(self):
         baseline = self.argv(SERVE)
@@ -95,7 +129,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_native_profiler_uses_server_path_and_keeps_key_out_of_argv(self):
         profile = ASSETS / "profile/profile.sh"
-        output = str(self.root / "trial P" / "profiles")
+        output = "/trial P/profiles"
         args = self.argv(
             profile,
             SGLANG_TORCH_PROFILER_DIR=output,
@@ -119,9 +153,9 @@ class WorkflowTest(unittest.TestCase):
 
     def test_profiler_does_not_trace_admin_key(self):
         """An inherited shell trace must not log the admin key during validation."""
-        env = dict(PATH=os.environ["PATH"], SGLANG_ADMIN_API_KEY="private-test-value")
+        env = self.shell_env(SGLANG_ADMIN_API_KEY="private-test-value")
         result = subprocess.run(
-            ["bash", "-x", ASSETS / "profile/profile.sh"],
+            [BASH, "-x", (ASSETS / "profile/profile.sh").as_posix()],
             env=env,
             cwd=self.root,
             capture_output=True,
@@ -132,7 +166,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_profile_requests_respect_server_mode(self):
         """Only V2 selects a stage and only a manual default capture sends stop."""
-        guide = SCRIPTS.parent / "references/performance-tuning.md"
+        guide = SCRIPTS.parent / "references/profiling.md"
         http = guide.read_text(encoding="utf-8").split("### Direct HTTP control\n")[1]
         blocks = re.findall(r"```bash\n(.*?)```", http.split("\n### ")[0], re.S)
         curl = self.root / "curl"
@@ -143,8 +177,7 @@ class WorkflowTest(unittest.TestCase):
             'printf "%s\\\\0" "$@"\n'
         )
         curl.chmod(0o755)
-        env = dict(
-            PATH=f"{self.root}:{os.environ['PATH']}",
+        env = self.shell_env(
             REMOTE_TRIAL='/trial with "quotes"',
             PORT="30123",
             SGLANG_ADMIN_API_KEY="test-only",
@@ -158,7 +191,7 @@ class WorkflowTest(unittest.TestCase):
         ]:
             with self.subTest(impl=impl, mode=mode, phase=phase):
                 result = subprocess.run(
-                    ["bash"],
+                    [BASH],
                     input="\n".join(blocks),
                     cwd=self.root,
                     env=dict(env, IMPL=impl, MODE=mode, PHASE=phase),
@@ -232,6 +265,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(d_trial[d_trial.index("--dp") + 1], "2")
         self.assertEqual(d_trial[d_trial.index("--npu_num") + 1], "4")
 
+    @unittest.skipUnless(os.name == "posix", "executes Linux AISBench launchers")
     def test_benchmark_checks_actual_dataset_and_stream_mode(self):
         """Working help commands must not hide a missing GSM8K runtime dependency."""
         source = self.root / "aisbench_auto_tools_prefix"
@@ -266,8 +300,8 @@ class WorkflowTest(unittest.TestCase):
             f'#!/bin/bash\nif [[ $3 == -c ]]; then exit 0; fi\nexec "{sys.executable}" "$@"\n'
         )
         python.chmod(0o755)
-        env = {"PATH": f"{self.root}:{os.environ['PATH']}"}
-        cmd = ["bash", SCRIPTS / "e0/prepare_aisbench.sh", self.root, "apply", "", "1"]
+        env = self.shell_env()
+        cmd = [BASH, SCRIPTS / "e0/prepare_aisbench.sh", self.root, "apply", "", "1"]
         result = subprocess.run(cmd, env=env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No module named 'missing_gsm8k_dependency'", result.stderr)
@@ -280,6 +314,24 @@ class WorkflowTest(unittest.TestCase):
             exec(copy.replace("test_type_for_replace", client), scope)
             self.assertIs(scope["models"][0]["stream"], expected)
         self.assertNotIn("stream=", template.read_text())
+
+    @unittest.skipUnless(os.name == "posix", "uses a POSIX launcher fixture")
+    def test_bootstrap_skips_a_broken_python3_without_replaying_e0(self):
+        """An unusable python3 on PATH must not hide a working python command."""
+        stub = self.root / "python3"
+        stub.write_text("#!/bin/bash\nexit 49\n")
+        stub.chmod(0o700)
+        (self.root / "python").symlink_to(sys.executable)
+        proc = subprocess.run(
+            ["bash", BOOTSTRAP.with_name("bootstrap.sh"), "--dry-run", "--json"],
+            cwd=self.root,
+            env={"PATH": f"{self.root}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(json.loads(proc.stdout)["blockers"][0]["step"], "config")
+        self.assertFalse((self.root / "E0_RESULT.json").exists())
 
     def test_plan_no_remote_or_receipt(self):
         config = dict(
@@ -474,22 +526,27 @@ class WorkflowTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "approval"):
                 mod["validate"](cfg)
 
-    @unittest.skipUnless(os.name == "posix" and shutil.which("ssh"), "requires OpenSSH")
+    @unittest.skipUnless(shutil.which("ssh"), "requires OpenSSH")
     def test_long_scratch_preserves_ssh_route_without_oversized_socket(self):
-        """A deep TMPDIR must not break SSH inventory before authentication."""
-        config = self.root / "client.conf"
-        config.write_text("Host test\n    HostName target.invalid\n    ProxyCommand false\n")
+        """A valid SSH exit alone cannot prove that the alias and proxy were applied."""
+        config = self.root / "client config"
+        config.write_text(
+            "Host test\n    HostName target.invalid\n    Port 2222\n    ProxyCommand false\n"
+            "    StrictHostKeyChecking no\n    ForwardAgent yes\n"
+        )
         target = dict(alias="test", ssh_config=str(config))
         scratch = self.root / ("run-" * 28)
         scratch.mkdir()
         route = runpy.run_path(str(BOOTSTRAP))["ssh_route"](target, scratch)
-        result = subprocess.check_output(["ssh", "-G", "-T", *route[1:]], text=True)
+        result = subprocess.check_output(["ssh", "-G", "-T", *route[1:]], encoding="utf8")
         self.assertIn("hostname target.invalid\n", result)
+        self.assertIn("port 2222\n", result)
         self.assertIn("proxycommand false\n", result)
         self.assertIn("stricthostkeychecking true\n", result)
         self.assertIn("forwardagent no\n", result)
-        self.assertIn("controlmaster false\n", result)
-        self.assertNotIn("controlpath /", result)
+        if os.name == "posix":
+            self.assertIn("controlmaster false\n", result)
+            self.assertNotIn("controlpath /", result)
 
     def test_direct_host_uses_only_ssh_and_native_inventory(self):
         mod = runpy.run_path(str(BOOTSTRAP))
@@ -519,7 +576,7 @@ class WorkflowTest(unittest.TestCase):
             f"printf '%s\\n' '{json.dumps(observed)}'\n"
         )
         fake_ssh.chmod(0o755)
-        result = mod["host"](target, [fake_ssh])
+        result = mod["host"](target, [BASH, fake_ssh.as_posix()])
         self.assertEqual(result["busy"], [0])
         self.assertNotIn("remote_doctor", result)
         self.assertEqual(result["npu_mode"], "direct")
@@ -552,9 +609,9 @@ esac
         ssh = self.root / "ssh"
         ssh.write_text("#!/bin/sh\nexit 97\n")
         ssh.chmod(0o755)
-        with patch.dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}"):
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
             result = mod["local"](dict(client="codex", bin=str(cli)), "check", self.root)
-        self.assertEqual(result["cli"], str(cli))
+        self.assertEqual(Path(result["cli"]), cli)
         self.assertTrue(result["doctor_ok"])
 
     def test_local_install_identifies_failed_step_without_dumping_installer_json(self):
@@ -570,10 +627,12 @@ printf '%s\\n' '{"detail": "private payload"}'
 [[ $* == *--dry-run* && $FAIL_AT == install ]] || exit 7
 """)
         cli.chmod(0o755)
-        (self.root / "ssh").symlink_to("/bin/false")
+        ssh = self.root / "ssh"
+        ssh.write_text("#!/bin/bash\nexit 97\n", newline="\n")
+        ssh.chmod(0o700)
         for step in ("plan", "install"):
             with self.subTest(step=step), patch.dict(
-                os.environ, FAIL_AT=step, PATH=f"{self.root}:{os.environ['PATH']}"
+                os.environ, FAIL_AT=step, PATH=str(self.root) + os.pathsep + os.environ["PATH"]
             ):
                 with self.assertRaisesRegex(RuntimeError, f"MindIE {step} failed") as error:
                     local(dict(client="codex", bin=str(cli)), "apply", self.root)
@@ -607,12 +666,8 @@ printf '%s\\n' '{"detail": "private payload"}'
             if original is not None:
                 image.append("LD_LIBRARY_PATH=" + original)
             result = subprocess.check_output(
-                ["bash", SCRIPTS / "e0/create_container.sh", "driver-env", "test"],
-                env=dict(
-                    os.environ,
-                    PATH=f"{self.root}:{os.environ['PATH']}",
-                    IMAGE_ENV=json.dumps(image),
-                ),
+                [BASH, (SCRIPTS / "e0/create_container.sh").as_posix(), "driver-env", "test"],
+                env=self.shell_env(IMAGE_ENV=json.dumps(image)),
                 text=True,
             )
             self.assertEqual(result, f"LD_LIBRARY_PATH={corrected}\n" if corrected else "")
@@ -628,19 +683,14 @@ printf '%s\\n' '{"detail": "private payload"}'
         log = self.root / "commands"
         proc = subprocess.run(
             [
-                "bash",
-                SCRIPTS / "e0/create_container.sh",
+                BASH,
+                (SCRIPTS / "e0/create_container.sh").as_posix(),
                 "image",
                 "example:950",
                 "apply",
                 "/data/model",
             ],
-            env=dict(
-                os.environ,
-                ROOT=str(self.root),
-                LOG=str(log),
-                PATH=f"{self.root}:{os.environ['PATH']}",
-            ),
+            env=self.shell_env(ROOT=self.root.as_posix(), LOG=log.as_posix()),
             text=True,
             capture_output=True,
         )
@@ -670,9 +720,11 @@ printf '%s\\n' '{"detail": "private payload"}'
             '#!/bin/bash\nif [[ $2 == -i ]]; then printf "%040d\\n" 2; else printf yes; fi\n'
         )
         docker.chmod(0o755)
-        route = ["env", f"PATH={self.root}:{os.environ['PATH']}", "bash", "-c"]
-        with self.assertRaisesRegex(ValueError, "ops-transformer master moved"):
-            mod["repos"]({}, c, route, "check", self.root)
+        with (
+            patch.dict(os.environ, self.shell_env()),
+            self.assertRaisesRegex(ValueError, "ops-transformer master moved"),
+        ):
+            mod["repos"]({}, c, [BASH, "-c"], "check", self.root)
 
     def test_shared_git_task_preserves_dirty_local_checkout(self):
         src = self.root / "fixture"
@@ -696,7 +748,7 @@ printf '%s\\n' '{"detail": "private payload"}'
         head = git("rev-parse", "HEAD")
         target = self.root / "dest"
         script = SCRIPTS / "e0/prepare_repos.sh"
-        cli = ["bash", script, "clone", target, src.as_uri(), "main"]
+        cli = [BASH, script.as_posix(), "clone", target.as_posix(), src.as_uri(), "main"]
         self.assertEqual(subprocess.check_output(cli, text=True).strip(), head)
         self.assertEqual(subprocess.check_output(cli, text=True).strip(), head)
         (target / "file.md").write_text("must survive")

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import runpy
 import subprocess
 import sys
@@ -40,7 +41,9 @@ class HandoffTest(unittest.TestCase):
             host=self.host,
             container=self.actual,
             benchmark=dict(cli_ok=True),
-            accuracy=E0["accuracy_contract"](self.root.resolve()),
+            accuracy=E0["accuracy_contract"](
+                self.actual, cli="/usr/local/bin/evalscope", version="1.16.0"
+            ),
             repos=self.repository_evidence(),
             kb={name: {"commit": "b" * 40} for name in E0["KNOWLEDGE"]},
         )
@@ -102,9 +105,9 @@ class HandoffTest(unittest.TestCase):
         self.verify(self.save(), 1)
 
     def test_image_accuracy_is_bound_to_the_verified_container(self):
-        """A working preinstall need not match the fallback version or its directory."""
+        """A compatible preinstall is accepted only on the verified container."""
         image = E0["accuracy_contract"](
-            self.root, self.actual, cli="/usr/local/bin/evalscope", version="1.14.0"
+            self.actual, cli="/usr/local/bin/evalscope", version="1.14.0"
         )
         self.evidence["accuracy"] = image
         self.verify(self.save())
@@ -118,42 +121,101 @@ class HandoffTest(unittest.TestCase):
             with self.subTest(delta=delta), patch.dict(image, delta):
                 self.verify(self.save(), 1)
 
+    def test_reject_legacy_coordinator_receipt(self):
+        """A complete local installation cannot stand in for a verified container."""
+        root = self.root / "accuracy"
+        self.evidence["accuracy"].update(
+            runtime="coordinator",
+            container_id=None,
+            cli=str(root / "venv/bin/evalscope"),
+            dataset_dir=str(root / "gpqa_diamond"),
+        )
+        self.verify(self.save(), 1)
+
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX target")
     def test_image_probe_distinguishes_missing_evalscope_from_connection_failure(self):
-        """Only a confirmed missing client allows fallback; transport errors must surface."""
-        probe = E0["image_accuracy"]
+        """Neither a missing client nor SSH failure can select a coordinator install."""
+        probe = E0["accuracy"]
         image = self.root / "target"
         self.actual["work_root"] = str(image)
         docker = self.root / "docker"
         docker.write_text('#!/bin/bash\nshift 3\nexec "$@"\n')
         docker.chmod(0o700)
         (self.root / "python3").symlink_to(sys.executable)
-        with patch.dict("os.environ", PATH=str(self.root)):
-            self.assertIsNone(probe(self.actual, ["/bin/bash", "-c"], "check", self.root))
+        with patch.dict(os.environ, PATH=str(self.root)):
+            with self.assertRaisesRegex(RuntimeError, "Missing EvalScope CLI"):
+                probe("check", self.root, self.actual, ["/bin/bash", "-c"])
             self.assertFalse(image.exists())
         with self.assertRaisesRegex(RuntimeError, "exit 255"):
-            probe(self.actual, ["bash", "-c", "exit 255"], "apply", self.root)
+            probe("apply", self.root, self.actual, ["bash", "-c", "exit 255"])
+        self.assertFalse((self.root / "accuracy").exists())
+
+    def test_accuracy_requires_a_verified_container(self):
+        """Never install a package after target runtime verification has failed."""
+        self.actual["runtime_verified"] = False
+        with self.assertRaisesRegex(ValueError, "Verify the target runtime"):
+            E0["accuracy"]("apply", self.root, self.actual, ["unreachable"])
         self.assertFalse((self.root / "accuracy").exists())
 
     def test_accuracy_check_rejects_missing_or_changed_data_without_installing(self):
         """Offline verification must not fetch, install or overwrite a bad dataset."""
-        root = self.root / "accuracy"
-        check = E0["accuracy"]
-        with self.assertRaisesRegex(ValueError, "Missing private EvalScope"):
-            check("check", self.root)
-        self.assertFalse(root.exists())
-        cli = root / "venv/bin/evalscope"
-        cli.parent.mkdir(parents=True)
-        cli.touch(mode=0o700)
-        (root / "venv/pyvenv.cfg").touch()
-        data = root / "gpqa_diamond/train.jsonl"
-        data.parent.mkdir()
+        source = E0["gpqa_source"]
         with self.assertRaisesRegex(ValueError, "train.jsonl"):
-            check("check", self.root)
+            source(self.root, "check")
+        data = self.root / "accuracy/gpqa_diamond/train.jsonl"
+        self.assertFalse(data.parent.exists())
+        data.parent.mkdir(parents=True)
         data.write_bytes(b"{}\n")
         for mode in ("check", "apply"):
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
-                check(mode, self.root)
+                source(self.root, mode)
             self.assertEqual(data.read_bytes(), b"{}\n")
+
+    def test_transport_preserves_script_and_dataset_bytes(self):
+        """The coordinator must not rewrite Linux scripts or pinned dataset bytes."""
+        code = "import sys; print(sys.stdin.buffer.read().hex())"
+        command = [sys.executable, "-I", "-c", code]
+        for payload in ("set -eu\nprintf ok\\n\n", b'{}\r\n{}\n'):
+            raw = payload.encode() if isinstance(payload, str) else payload
+            self.assertEqual(E0["run"](*command, stdin=payload), raw.hex())
+
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX target")
+    def test_accuracy_stages_only_matching_data_in_the_bound_container(self):
+        """Check never populates a missing directory; apply cannot overwrite a conflict."""
+        image = self.root / "target"
+        self.actual["work_root"] = str(image)
+        data = self.root / "accuracy/gpqa_diamond/train.jsonl"
+        data.parent.mkdir(parents=True)
+        data.write_bytes(b'{}\r\n{}\n')
+        target = image / "accuracy/gpqa_diamond/train.jsonl"
+        docker = self.root / "docker"
+        docker.write_text(
+            '#!/bin/bash\n[[ $1 == exec && $2 == -i && $3 == ' + self.actual["id"]
+            + ' ]] || exit 98\nshift 3\nexec "$@"\n'
+        )
+        docker.chmod(0o700)
+        (self.root / "python3").symlink_to(sys.executable)
+        cli = self.root / "evalscope"
+        cli.write_text('print("incompatible")\n')
+        cli.chmod(0o700)
+        probe = E0["accuracy"]
+        digest = hashlib.sha256(data.read_bytes()).hexdigest()
+        args = [self.root, self.actual, ["/bin/bash", "-c"]]
+        with (
+            patch.dict(os.environ, PATH=str(self.root)),
+            patch.dict(probe.__globals__, GPQA_SHA256=digest),
+        ):
+            with self.assertRaisesRegex(ValueError, "Missing GPQA"):
+                probe("check", *args)
+            self.assertFalse(target.exists())
+            with self.assertRaisesRegex(RuntimeError, "Incompatible EvalScope CLI"):
+                probe("apply", *args)
+            self.assertEqual(target.read_bytes(), data.read_bytes())
+            target.write_bytes(b"different")
+            with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
+                probe("apply", *args)
+            self.assertEqual(target.read_bytes(), b"different")
+        self.assertFalse((self.root / "accuracy/venv").exists())
 
     def test_handoff_requires_actual_aisbench_pins(self):
         """AISBench configuration aliases cannot replace the checked-out repository pins."""

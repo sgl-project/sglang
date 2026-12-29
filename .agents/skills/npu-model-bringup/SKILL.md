@@ -6,112 +6,92 @@ disable-model-invocation: true
 
 # SGLang Ascend text model bring-up
 
-`E0 ENVIRONMENT → S1 CONTRACT → S2 ADAPT → S3 BASELINE → S3.5 BASELINE DIAGNOSIS → S4 FEATURES → S5 FUSION & PROFILE → S6 DELIVER`
+Serve the text model correctly and reliably. Optimize pure prefill (P) input throughput and pure decode (D) output throughput independently. Deliver a reproducible setup for each.
 
-## Start here
+[E0 Environment](#e0-environment) → [S1 Model contract](#s1-model-contract) → [S2 Adaptation](#s2-adaptation) → [S3 Baseline](#s3-baseline) → [S3.5 Baseline diagnosis](#s35-baseline-diagnosis) → [S4 Features](#s4-features) → [S5 Deep optimization](#s5-deep-optimization) → [S6 Acceptance and delivery](#s6-acceptance-and-delivery)
 
-Start PM and workers at the **SGLang checkout root** on the coordinator. Set `$SKILL` to the absolute path of `.agents/skills/npu-model-bringup/`. For an existing session outside the checkout, use the verified root explicitly and preserve the active run. Keep private run files outside the checkout.
+## Responsibilities and boundaries
 
-Follow project instructions (`AGENTS.md` or `CLAUDE.md` when present). Read only what applies to your role and current step. Load relevant `.claude/rules/` and required sibling skills by path if needed. The owner reads the model cookbook before serving or benchmarking.
+- **Follow the linked procedures.** Use the specified sections for execution and acceptance. Conditional steps are mandatory when triggered. Optional steps do not block progress.
+- **PM owns delivery and user updates.** At dispatch, handoff and resume, check correctness and stability, then each phase's latency gap, throughput, memory headroom and dependencies. Specify the decision, owner, allowed files and devices, revisions, local and remote paths, required evidence and stop point. Give absolute paths to required sections, their triggers and existing evidence. Verify results without duplicating research or monitoring.
+- **Workers own their assignments.** Follow applicable project rules and skills. Research, implement, monitor and analyze within the brief. Send decisive evidence promptly. Hand off in at most 200 words plus paths and hashes: change, result, exit or live job ID, gaps and next action. Do not delegate or advance the run. Keep the service with its owner until an explicit handoff.
+- **Use native subagents.** PM decides context inheritance per assignment. If delegation is unavailable or prohibited, record why and perform both roles serially. Never launch nested agent CLIs or change permissions.
+- **Respect authorization.** Use strict SSH on the approved route and native Docker by ID. Never bypass the route, expose secrets, dump the environment, run unapproved checkpoint code, preempt jobs, reset devices or change the host. Stop at the user's `stop_after`. Unless a live handoff was requested, drain and stop only this run's service and verify resource release.
+- **Keep deliverables on the coordinator.** PM creates one private absolute `$RUN` outside the checkout, tells the user its location and shares it with workers. Use the target container for execution and device locks only. Never mirror or mount `$RUN` there. Follow the [run records and transfer rules](references/state-templates.md). Give each attempt its own trial and preserve scripts, patches, results and originals even on failure.
 
-- **Assigned worker:** follow your brief and linked sections only. Stay within the assigned files, devices and stop point. Never delegate or advance the run.
-- **Resuming PM:** [reconcile the existing run](#progress-and-recovery) first. Do not repeat completed setup or resubmit work of unknown status.
-- **New PM:** confirm scope, then delegate [E0](#e0-environment) to one environment worker before any setup or probes. Do not inspect installers, survey model code or preload later guides. Wait for the E0 result.
+## E0 Environment
 
-Ask once for missing inputs. Record the full model and precision, platform (A3/A5), SSH alias or `[user@]host:port`, exact dedicated weights directory, and approved running container or trusted image. Missing weights require an approved source, revision and destination. Creation requires explicit approval for privileged mode, host networking and IPC. Mount only the specified model directory as read-only user data. Never mount a parent, home or workspace, or replace an existing container.
+**Goal:** Verify the target, container, weights, dependencies and tools without running inference.
 
-Record the run ID, skill `VERSION` and commit or snapshot hash separately from the serving revision. Record user workload, percentile, concurrency, budget and `stop_after` overrides. Default to the [measurement contract](references/gates.md#tuning-checks-s3s5) and [S6 accuracy gate](references/gates.md#g2-gpqa-diamond-accuracy). Stop at the requested boundary and verify cleanup unless a live handoff was requested.
+- **Execute:** PM asks once for missing inputs: full model and precision, A3/A5, SSH alias or `[user@]host:port`, exact weights directory and approved running container or trusted image. Confirm scope and authorization. Before setup or probes, give one environment worker the full E0 scope, run ID and `$RUN`. The worker follows [Prepare](references/environment.md#prepare) and [Environment worker handoff](references/environment.md#environment-worker-handoff). PM waits for the receipt rather than surveying the model.
+- **Watch for:** Missing weights require an approved source, revision and destination. Creation requires explicit approval for privileged mode, host networking and IPC. Mount only the specified model directory as read-only user data, never a parent, home or workspace. Do not replace a container. After installation and doctor, use MindIE-Agent for knowledge base (KB) access only. On failure follow [E0 recovery](references/environment.md#recovery).
+- **Exit:** For a plan, report its status and stop. After setup or inspection, PM [verifies the original receipt](references/environment.md#pm-receipt-verification) against the assignment. Require exit 0 and `phase=all, status=ok`. Stop for inspection or setup-only work. Otherwise verify both roots and the local `CONTEXT.md` digest, then initialize `STATE.md`.
 
-## Files and execution
+## S1 Model contract
 
-- **Coordinator** (where the agent runs, including its local container). PM creates one private absolute `$RUN` outside the checkout for this run and tells the user its location. PM and workers share it. Keep E0 files, state, assignments, drafts, analysis and reports here. Each owner writes `meta.json`, scripts, patches and results in `$LOCAL_TRIAL=$RUN/trials/<trial-id>`. Unqualified artifact paths are local.
-- **Target container** (execution only). Use `$REMOTE_RUN=<work_root>/<run_id>` for device locks and `$REMOTE_TRIAL=$REMOTE_RUN/trials/<trial-id>` for jobs that need the target. Stage only required scripts, patches and runtime inputs. Never mirror `$RUN`, mount it on the target or maintain a remote copy of agent state. Follow the [transfer and evidence rules](references/state-templates.md#artifact-transfer).
+**Goal:** Choose a viable first launch, identify required model semantics and decide what the first load must verify.
 
-## Dispatch and ownership
+- **Execute:** PM [scans once on the target and imports on the coordinator](references/model-contract.md#collect-once). Three workers use that evidence in parallel. The architecture worker identifies the text entry point and loader. The knowledge worker follows [KB lookup](references/model-contract.md#knowledge-lookup) for constraints and fixes. The operator worker checks the [static inventory](references/operator-catalog.md#static-inventory) against installed interfaces. For authorized S2 work, the service owner prepares the [minimal launcher](references/adaptation.md#minimal-service) locally in parallel. The architecture worker can own both tasks.
+- **Watch for:** Keep weights on the target. No model edits, deployment or device tests in S1. Send launch decisions first. Do not queue tests for every unverified operator or unused backend. Report MindIE failures, argument errors and missing knowledge separately.
+- **Exit:** PM [reconciles all three decisions](references/model-contract.md#hand-off-decisions-not-raw-files), resolves conflicts, merges `MODEL_CONTRACT.md` and the operator inventory, and locks precision, workloads, targets and user constraints in `ENDSTATE.md`. Supporting notes can finish in parallel. For static work or without compute authorization, report unverified items and stop before runtime.
 
-Use native subagents. PM chooses context inheritance per assignment. If delegation is unavailable or prohibited, record why and perform both roles serially. Never start nested CLIs or change permissions.
+## S2 Adaptation
 
-- **PM** owns the [whole-model decisions](#whole-model-decisions), assignments, acceptance and user updates. Each brief names the decision, allowed changes, evidence needed and stop condition. Give the owner the revisions, applicable sections by absolute path, local trial and expected files. Label remote execution paths separately. Link existing evidence. Do not repeat delegated work or research later stages while waiting.
-- **Workers** own source and KB searches, patches, scripts, job monitoring and analysis for their assignment. Analyze large traces on the target if needed. Keep results locally. Send decisive evidence as it arrives. Return at most 200 words plus paths covering the change, result, exit or live job ID, hashes, gaps and next action. Link existing evidence instead of writing a fresh report per attempt.
+**Goal:** Load the full text model and serve one complete, correct answer.
 
-- **Authority.** `static-only` is the default. Allow authorized setup, static analysis and inspection. No model load, service, NPU compute, benchmark or profiling. With `direct`, workers [lock original logical device IDs](references/adaptation.md#device-ownership) themselves. Full loads, services and formal measurements default to all authorized IDs. Independent probes may use disjoint subsets. Serialize shared writers, caches, ports and AISBench tools. Never preempt, reset or modify the host.
-- **Access.** Use the approved SSH route, strict host verification and native Docker by ID, including during recovery. No direct fallback, secrets, environment dumps or unapproved checkpoint code. After installation and doctor, MindIE-Agent is for KB access only. Require [KB evidence](references/model-contract.md#knowledge-lookup) in S1, on failures and before tuning changes. Reuse matching findings. Report MindIE failures and missing knowledge separately.
-- **Gates.** PM verifies G1, G3 and G4 on the control before S3.5–S5, including on resume. Keep `G2=pending` until S6 without a waiver. Never mark a known failure or hang as pending.
-- **Profiling.** Include the [native procedure](references/performance-tuning.md#native-profiling) in each profiling brief. Choose `exec python3 -m sglang.profiler` or `/start_profile` for the deployed mode and authentication. Use `/stop_profile` only for supported manual capture. Use official Ascend tools. No custom collectors or analyzers.
-- **State.** E0 seeds `CONTEXT.md`. PM maintains shared records in `$RUN`. Workers write [trial metadata](references/state-templates.md#trial-metajson), evidence and assigned patches. PM updates `STATE.md` on transitions with owners, trials, live jobs, last verified fact and next action. Send compatible tests to the current service owner.
+- **Execute:** The service owner reads the model cookbook if available, follows [S2 adaptation](references/adaptation.md#s2-adaptation) for loading, quantization, caches and required operators, then launches the [minimal service](references/adaptation.md#minimal-service). Prepare checks and benchmarks locally while loading. On startup or inference failure, [triage the first error](references/runtime-debugging.md#failure-triage), repair and retest the model.
+- **Watch for:** Authorized workers can use devices and retry without seeking approval per attempt. For every job [lock original logical IDs](references/adaptation.md#device-ownership) through exit. Default to all authorized devices for full-model work. Serialize shared writers. Check weight precision, KV and index cache storage and attention compute dtype separately. Isolate operators only for specific failures or missing evidence, not deep performance work.
+- **Exit:** Verify [one real answer](references/gates.md#one-real-answer-s2s3). Return load, health and answer evidence, live ownership and outstanding checks. Keep a reusable service for S3.
 
-### Whole-model decisions
+## S3 Baseline
 
-**Optimize pure P and pure D independently.** Each has its own service launch, AISBench settings, control and winner. They may differ in topology, features, cache policy, concurrency and request count. Reuse an identical service when suitable. Run separately on shared resources. No disaggregated deployment is required.
+**Goal:** Establish a trustworthy control for each phase and measure its gap to the latency target.
 
-At dispatch, handoff and resume, PM checks each retained path against `ENDSTATE.md`. Protect correctness and stability first. Track each phase's latency gap, throughput, memory headroom and dependencies in [BOTTLENECKS.md](references/state-templates.md#bottlenecksmd). C32/N64 is a starting point. Only explicit user constraints fix client load across trials.
+- **Execute:** The service owner follows [reuse and switching rules](references/adaptation.md#s3-acceptance-and-baseline). PM verifies [G1 loading](references/gates.md#g1-loader--config), [G3 state](references/gates.md#g3-state-graph-speculation) and [G4 serving and answer](references/gates.md#g4-serving-end-to-end) on each deployment using matching S2 evidence. Stop here for smoke-only work. Otherwise run the [AISBench cases](references/measurement.md#aisbench) separately, one at a time, with warmup outside formal requests.
+- **Watch for:** P and D may use different launch and benchmark settings. Reuse identical services where suitable. No disaggregated cluster is required. Default to ~16K input. P: 1 output token, TTFT p95 < 6 s. D: 1,024 output tokens, TPOT p95 < 20 ms. C32/N64 is a starting point. Small P prefix hits and short D recomputations are valid.
+- **Exit:** PM applies the [timing and eligibility criteria](references/gates.md#tuning-checks-s3s5) per phase. Require all requests to succeed without compilation or instrumentation in the formal window. Save workload digest, reuse, throughput, latency and raw results. Repeat only invalid phases. Keep valid latency misses as controls. Leave G2 pending until S6. `stop_after=S3` ends before profiling.
+- **Optional:** Produce a [stable summary](references/measurement.md#optional-stable-summary) from the same results without new traffic or replacing `total`.
 
-- **Fix now** within the active stage and authorization. Once adaptation starts, repair correctness, stability and implementation defects on the selected path, including required operators. Verify repairs on the model. Static findings guide the first launch.
-- **Investigate now** when a change falls short. For each implementation or launch change open `STATE.md` → `open_diagnoses` with an owner, control and affected phases. [Predict, test and repair](references/performance-tuning.md#expected-gain-and-repair) within the stage's scope. Secure missing comparison traces before routine rollback. PM [verifies each phase](references/gates.md#feature-outcomes) before advancing.
-- **Reassess in S5** when a working path has independent optimization potential. Record the observed cost and conditions. A high operator share alone creates no assignment. Never move an unexplained loss, broken feature or missing verification into that list.
+## S3.5 Baseline diagnosis
 
-### Wait and verify
+**Goal:** Explain whole-model costs, fix baseline anomalies and select reliable controls for S4.
 
-Keep the owner on the live job. Use waiting time for local preparation within scope. Keep competing work off the target during formal timing. Preparation does not authorize a live change or a stage transition. PM uses native wait, checks [recovery evidence](#progress-and-recovery) on uncertainty and avoids duplicate monitoring. A wait timeout alone is not a stall.
+- **Execute:** Even if latency passes, the service owner takes separate short [native profiles](references/profiling.md#native-profiling) at each phase's baseline launch and load. Follow [baseline diagnosis](references/performance-tuning.md#s35-baseline-diagnosis) to account for host scheduling, compute, communication and waits. Check S2 patches for unintended fallback, transfers and synchronization. Repair proven defects, recapture and retest without instrumentation.
+- **Watch for:** Use SGLang native profiling and official Ascend tools, not custom replacements. [Verify stop, export and parsing](references/profiling.md#verify-and-analyze) for every recipient. A high operator share is a lead, not a reason to rewrite a kernel here.
+- **Exit:** PM follows the [baseline handoff](references/performance-tuning.md#s35-handoff). Preserve S3 results. Record each phase's major costs, repairs, retained control and questions for S4 in `BOTTLENECKS.md`. Recapture missing or distorted windows before handoff. `stop_after=S3.5` ends before feature work.
 
-PM checks each short handoff against primary evidence. Verify ownership, hashes, exit or live job, results and cleanup. For every S3–S5 measurement check [the actual request window](references/measurement.md#warmup-and-timing-audit) before planned shutdown or a configuration change. Request only missing or conflicting evidence. Reconcile live jobs before clearing them or closing a worker.
+## S4 Features
 
-### Progress and recovery
+**Goal:** Make applicable features work, prove activation and select a stable combination for each phase.
 
-Before E0 handoff use the coordinator binding and [E0 recovery](references/environment.md#recovery). Afterwards resume from `$RUN/STATE.md` and the local evidence index. Keep existing runs on their recorded layout. Recheck E0 without `--apply` only on environment drift. Preserve the original full receipt and digest before any command that rewrites its path.
+- **Execute:** PM assigns one owner per applicable direction. Follow the [feature checks](references/performance-tuning.md#s4-choose-the-execution-path) in order: parallelism → attention and state → scheduling and chunking → graphs → speculation → multi-stream and overlap → communication and MoE. Prepare independent work in parallel. Establish a control at each new topology and recheck interactions when combinations change.
+- **Watch for:** When testing graphs, [verify actual served replay](references/profiling.md#verify-served-replay), not just flags. Fix missing support, incorrect fallback, extra synchronization or padding in this item. On a shortfall, [diagnose and repair](references/performance-tuning.md#expected-gain-and-repair) using paired traces. Rollback alone never closes the item. Defer only verified independent performance limits to S5.
+- **Exit:** PM applies the [feature outcome rules](references/gates.md#feature-outcomes) to each affected phase. All must be `met` or `limited` before closure. `open` and `blocked` are not complete. Hand off each retained launch, benchmark settings, measured gains, residual costs and rollback.
 
-- Before declaring a stall or closing a worker, check the exact assigned local paths, drafts, tool results and any pending transfer with the owner. Missing files or an idle device alone prove nothing. Recover misplaced work and resume from verified progress instead of restarting the survey.
+## S5 Deep optimization
 
-- Reconcile owner, trial, process group, locks, device occupancy, port and receipts before retrying. Wait for confirmed work, including compilation, loading, measurement and external device contention. Investigate unknown status without resubmitting. On tuning resume, reconcile `open_diagnoses` with `BOTTLENECKS.md` and run the next outstanding test before starting a new direction.
-- On failure, preserve the attempt and send the smallest reproducer to its owner for [triage and retest](references/adaptation.md#failure-triage). Resume at the earliest affected step. Continue independent work unless scope, a user decision or a real external blocker prevents it.
-- If repeated investigation produces no new test, patch or evidence, assign a discriminating probe. If it stalls again, verify no live job remains before replacing the worker with the checkpoint and failed probe. Keep unresolved items and next tests visible. Preserve locked precision, phase workloads and gates. Vary client load within the agreed search scope.
+**Goal:** For each retained S4 path, find the highest measured P input or D output throughput below its own latency limit.
 
-## Stage assignments
+- **Execute:** Follow the [fusion and hotspot procedure](references/performance-tuning.md#s5-improve-and-confirm-the-operating-point). Reuse suitable CANN or model-vendor fusions first. An independent analyst ranks recoverable whole-model time from representative traces of each retained deployment. Optimize only remaining operator or host bottlenecks on the critical path. Tune memory and serving capacity, then hold each launch fixed while [searching client concurrency](references/performance-tuning.md#search-concurrency-per-phase).
+- **Watch for:** Earlier hotspots can disappear or be hidden by overlap. For operator changes, [verify dispatch](references/operator-catalog.md#dispatch-evidence), then [optimize and retest on the model](references/performance-tuning.md#optimize-a-measured-operator). Unless the user fixes concurrency, test lower after a miss and higher after a pass, including above 32. Refine near the boundary and check for saturation or reversals. Never count a load change as a feature gain or invent a time limit.
+- **Exit:** PM checks tested points, stopping evidence, matched-load AB/BA runs, correctness, stability and rollback. Select the best eligible throughput per phase or report that phase's gap. Never add the rates or imply simultaneous peaks.
 
-### E0 ENVIRONMENT
+## S6 Acceptance and delivery
 
-**Establish a reproducible environment without inference.** Give one [environment worker](references/environment.md) the intake, mode, run ID and absolute `$RUN` path. Include authorized MindIE installation and client configuration. A plan ends with its actual status. For a successful full check or setup, verify the original coordinator receipt against the worker's digest.
+**Goal:** Verify accuracy on each distinct final inference path and deliver reproducible P and D results separately.
 
-```bash
-python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config "$RUN/e0.json" --handoff "$RECEIPT_SHA256" --json
-```
+- **Execute:** Before shutdown, the service owner runs [EvalScope](references/measurement.md#s6-evaluation) on all 198 GPQA-Diamond questions without instrumentation. PM checks native rule grading against [G2](references/gates.md#g2-gpqa-diamond-accuracy), default accuracy ≥70%. Reuse one verified result if only benchmark client settings differ. Evaluate distinct inference paths separately.
+- **Watch for:** Hangs, interruptions and misconfiguration invalidate evaluation. They are not low scores. [Locate the stall](references/runtime-debugging.md#locate-the-stall) if evaluation hangs. For a valid low score, [localize and repair the defect](references/precision-debugging.md). After repairs, recheck affected gates and performance and rerun full G2. Never substitute subsets, diagnostic builds or changed sampling.
+- **Exit:** A delivery worker drafts `reports/final-report.md` from primary evidence and job timestamps. PM verifies each phase's launch and benchmark scripts, revisions, patches, hashes, workload, throughput, latency, G1–G4, unresolved items, rollback and cleanup. Report any misses explicitly. Sync only approved, redacted material. Never commit, push or publish without authorization.
 
-Require exit 0 and `phase=all, status=ok`. Match the action, actual SSH destination including overrides, scope, image, container, weights and paths to this assignment. The digest authenticates neither freshness nor authorization. On mismatch preserve the originals and return the failing check to the [owner for handoff recovery](references/environment.md#handoff-failure). Stop after inspection or setup-only work. Otherwise check both roots and the local `CONTEXT.md` digest, then initialize [STATE.md](references/state-templates.md#statemd) in `$RUN`.
+## Rules across stages
 
-### S1 CONTRACT
-
-**Choose a viable text baseline.** PM runs [one target scan and a local import](references/model-contract.md#collect-once). Verify the producer exit, paths and digests. Keep weights on the target. Share the evidence with three analysts in separate local trials. Run concurrently when possible. Ask for startup findings and sources first. Route [scan issues](references/model-contract.md#follow-up-only-where-needed) to the relevant owner.
-
-1. [Architecture](references/model-contract.md) identifies the text entry point, loader, precision, KV, tokenizer and required flags.
-2. [Knowledge](references/model-contract.md#knowledge-lookup) checks the KBs and relevant fixes for startup constraints.
-3. [Operators](references/operator-catalog.md#static-inventory) checks required implementations and installed ABI. PM merges the catalog and assigns only launch dependencies.
-
-For `direct` runs continuing to S2, have the service owner [draft the launcher locally](references/adaptation.md#minimal-service) during this analysis. The architecture worker can own both tasks. No deployment, model edits or device tests in S1.
-
-PM verifies the [launch decisions](references/model-contract.md#hand-off-decisions-not-raw-files) from all three roles. For `stop_after=S1`, finish the static handoff and stop. Otherwise record the decisions and move to S2 without waiting for supporting notes. Track unfinished work in `STATE.md`.
-
-### S2 ADAPT
-
-**Serve the full text model and get a correct answer.** With `direct`, the [service owner](references/adaptation.md#s2-adaptation) fixes startup and correctness issues on the selected path. Use supplied examples and native commands. Avoid custom frameworks and speculative operator tests. Prepare checks and benchmarks locally during loading. Report the live job and first correct answer promptly. Keep the same owner into S3 when in scope. With `static-only`, report unverified paths and stop before runtime acceptance.
-
-### S3 BASELINE
-
-**Establish a baseline for each phase.** The [service owner](references/adaptation.md#s3-acceptance-and-baseline) reuses compatible services and matching S2 evidence. PM verifies G1, G3, G4 and [one real answer](references/gates.md#one-real-answer-s2s3) on each deployment before timing. Stop here for smoke-only work. Otherwise run [AISBench P and D](references/measurement.md#aisbench) separately. Keep verified windows even when latency misses. `stop_after=S3` ends before profiling.
-
-### S3.5 BASELINE DIAGNOSIS
-
-**Explain whole-model costs and correct baseline anomalies.** [Profile P and D](references/performance-tuning.md#s35-baseline-diagnosis) even if latency passed. Audit adaptation patches. Fix and remeasure demonstrated defects. Identify which features could change the dominant costs. PM verifies the [controls for S4](references/performance-tuning.md#s35-handoff) and preserves S3. `stop_after=S3.5` ends before features.
-
-### S4 FEATURES (fixed order)
-
-**Develop features and select a combination for each phase.** Assign one owner per applicable [direction](references/performance-tuning.md#s4-choose-the-execution-path). Implement missing support, prove activation and fix feature-specific losses. Decide what to keep from whole-model results. Recheck interactions after topology, batching or execution changes. Hand off each phase’s verified launch, benchmark, trade-offs and explained residual costs. Independent preparation may run in parallel.
-
-### S5 FUSION & PROFILE (fixed order)
-
-**Optimize each retained deployment in depth.** [Evaluate fusions and reassess hotspots](references/performance-tuning.md#s5-improve-and-confirm-the-operating-point) at the actual P and D loads. Have an independent analyst rank exposed costs for each. Assign deep operator work only on confirmed hotspots. After host and capacity tuning, PM checks [independent concurrency searches](references/performance-tuning.md#search-concurrency-per-phase), matched AB/BA results, quality and rollback for each phase. Report eligible points or misses. Do not invent a time budget.
-
-### S6 DELIVER
-
-**Deliver reproducible P and D results separately.** Before shutdown, the service owner runs [G2 for each distinct final inference path](references/gates.md#g2-gpqa-diamond-accuracy) without instrumentation. Route [hangs](references/adaptation.md#hangs-during-serving-or-evaluation), other invalid evaluations and [valid low scores](references/precision-debugging.md) to their owners for repair. Refresh affected measurements and repeat the full gate after fixes. PM links each result to its own launch and benchmark scripts, load, latency, throughput and G1–G4 evidence.
-
-The owner drains and stops this run's service. PM verifies cleanup. A delivery worker drafts the report from the evidence index and [existing job timestamps](references/state-templates.md#trial-metajson). PM audits and issues `reports/final-report.md` with reproducible scripts, commits, hashes, patches, quality, performance, failures, unresolved diagnoses, rollback and redacted findings. Sync approved files only. Never commit, push or publish without authorization.
+| When | Required action |
+| --- | --- |
+| Waiting or handing off | PM uses native wait, not duplicate polling. Prepare locally without competing with formal timing. Verify trial, process group, locks, port, exit or live status, originals and cleanup. Update `STATE.md` at transitions. Request only missing or conflicting evidence. |
+| Runtime failure (S2–S6) | On unexpected exits, device errors, communication timeouts or loss of progress during startup, inference, benchmarks or evaluation, the owner follows [runtime debugging](references/runtime-debugging.md). Preserve evidence and find the first fault. If unclear, [test competing explanations](references/runtime-debugging.md#test-competing-explanations). [Repair and retest the original case](references/runtime-debugging.md#repair-and-regression). For proven state or numerical defects follow [precision debugging](references/precision-debugging.md). |
+| Suspected worker stall | PM checks the brief, drafts, tool results and pending transfers. A wait timeout, idle device or missing file alone proves nothing. If investigation repeats without new evidence, change the test to distinguish causes. If that also stalls, verify no live job remains before giving a replacement worker the checkpoint and failed probe. |
+| Resuming | Before E0 handoff [recover the binding](references/environment.md#recovery). Afterwards resume from the original `STATE.md` and local evidence index. Never resubmit an unknown job. Recheck E0 only on drift, without `--apply`. Preserve the original receipt and digest before any rewrite. Resume at the earliest affected step. Continue independent authorized work. |
+| Tuning changes (S3.5–S5) | Verify G1/G3/G4, KB evidence and each control, including on resume. For each implementation or launch change [predict, measure and repair](references/performance-tuning.md#expected-gain-and-repair). Log the owner and next test in `open_diagnoses`. Secure missing paired traces before routine rollback. After repairs, recapture and retest at matched load. On resume reconcile pending items with `BOTTLENECKS.md` first. |
+| Profiling (S3.5–S5) | For every capture follow the [native procedure](references/profiling.md). Verify sufficient diagnostic traffic and disk headroom first. Preserve failure evidence. Resume formal timing only after every recipient has stopped and export and analysis have finished. |
+| Formal measurement (S3–S5) | The service owner runs [AISBench](references/measurement.md#aisbench) and submits a [timing audit](references/measurement.md#warmup-and-timing-audit) immediately after each phase. PM verifies it before switching or stopping. Exclude warmup, compilation, diagnostics and profiling from formal results. |

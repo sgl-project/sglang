@@ -25,6 +25,14 @@ class ContractTest(unittest.TestCase):
         self.out = self.root / "results"
         self.write("config.json", dict(model_type="example", text_config=dict(num_hidden_layers=4)))
 
+    def symlink(self, link, target):
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if os.name != "nt" or exc.winerror != 1314:
+                raise
+            self.skipTest("Windows requires symlink privilege or Developer Mode")
+
     def write(self, name, data):
         path = self.model / name
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -145,11 +153,11 @@ class ContractTest(unittest.TestCase):
                     inventory.write_bytes(original[:-1])
                 if case == "linked":
                     inventory.unlink()
-                    inventory.symlink_to(remote / inventory.name)
+                    self.symlink(inventory, remote / inventory.name)
                 result = subprocess.run(resume, capture_output=True)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual((self.state.read_bytes(), self.contract.read_bytes()), before)
-        inventory.unlink()
+        inventory.unlink(missing_ok=True)
         inventory.write_bytes(original)
         local = json.loads(subprocess.check_output(resume))
         self.assertEqual(local["summary"], str(self.out / "summary.json"))
@@ -176,7 +184,7 @@ class ContractTest(unittest.TestCase):
         self.collect()
         self.import_summary(2, run=self.model)
         self.contract.unlink()
-        self.contract.symlink_to(self.model / "config.json")
+        self.symlink(self.contract, self.model / "config.json")
         before = (self.model / "config.json").read_bytes()
         self.import_summary(1)
         self.assertEqual((self.model / "config.json").read_bytes(), before)
@@ -268,7 +276,7 @@ class ContractTest(unittest.TestCase):
         self.write("unsafe.safetensors.index.json", {"weight_map": {"a": "../secret.safetensors"}})
         outside = self.root / "outside"
         outside.write_text("not in the model")
-        (self.model / "tokenizer.json").symlink_to(outside)
+        self.symlink(self.model / "tokenizer.json", outside)
         summary = self.collect(1)
         self.assertEqual(summary["status"], "invalid")
         self.assertIn("Invalid header length", summary["issues"]["truncated.safetensors"])

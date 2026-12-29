@@ -10,12 +10,12 @@ Start with the existing `summary.json` and static contract. Use targeted checks 
 python3 -I -B "$REMOTE_RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --out "$REMOTE_TRIAL/s1"
 ```
 
-**Coordinator.** Save the producer exit and compact receipt in `$LOCAL_TRIAL`. Match the container, trial and summary path. Set `SAVED_SHA256` from the original `summary_sha256`. [Retrieve](state-templates.md#artifact-transfer) `summary.json` into `$LOCAL_TRIAL/s1/` and verify the digest before reading it. Fetch only `metadata.json`, `weights.json`, `tensors.jsonl` and, when listed under `artifacts`, `prompts.json`. Never download weights or checkpoint code.
+**Coordinator.** Use the E0 `evidence.local.python` path (`E0_PYTHON`) for local commands. Save the producer exit and compact receipt in `$LOCAL_TRIAL`. Match the container, trial and summary path. Set `SAVED_SHA256` from the original `summary_sha256`. Retrieve `summary.json` into `$LOCAL_TRIAL/s1/` and verify the digest before reading it. Fetch only `metadata.json`, `weights.json`, `tensors.jsonl` and, when listed under `artifacts`, `prompts.json`. Never download weights or checkpoint code.
 
 With `stage: S1` and no outstanding job, import the verified files on the coordinator. This checks each digest before updating `$RUN/STATE.md` and `$RUN/MODEL_CONTRACT.md`. It does not load a tokenizer or access the weights. An invalid scan records failure only. A missing or mismatched file requires transfer recovery, not another scan.
 
 ```bash
-python3 -I -B "$SKILL/scripts/s1/collect.py" --run "$RUN" --out "$LOCAL_TRIAL/s1" --resume-summary-sha256 "$SAVED_SHA256"
+"${E0_PYTHON:-python3}" -I -B "$SKILL/scripts/s1/collect.py" --run "$RUN" --out "$LOCAL_TRIAL/s1" --resume-summary-sha256 "$SAVED_SHA256"
 ```
 
 ## Follow up only where needed
@@ -40,7 +40,7 @@ Use the E0 `evidence.local.cli` for `kb query --navigation-only` and `kb explain
 Choose a public model family or a generic architecture/feature name on the coordinator. Keep internal names, paths, logs and checkpoint data out of the query. Under local-only restrictions add `--local-only` to skip GitHub entirely.
 
 ```bash
-python3 -I -B "$SKILL/scripts/lookup_prs.py" --public-topic "$PUBLIC_TOPIC"
+"${E0_PYTHON:-python3}" -I -B "$SKILL/scripts/lookup_prs.py" --public-topic "$PUBLIC_TOPIC"
 ```
 
 The helper searches local `HEAD` without fetching when GitHub status is `unavailable`, `partial` or `no_matches`. An `ok` result can still be `truncated`. If more evidence is needed run `--local-only` against the corresponding checkout. It detects a checkout above the working directory or skill. Prefer `--checkout "$LOCAL_REPO"` for a known full checkout. For companion operators use `--repo sgl-kernel-npu` with the corresponding checkout and operator name. Each source returns up to four candidates with sample paths when available. Reuse hits in S2–S5.
@@ -57,14 +57,14 @@ Each analyst sends the startup decision, evidence path and digest as soon as ava
 
 - Confirm the E0 and scan binding, serving revision, import path, text entry point, weights, required precision and proposed split.
 - Identify required operator support, known incompatibilities and any fix needed before loading. Resolve conflicting launch instructions. Keep open questions that the first service run can answer.
-- Lock the agreed settings in `ENDSTATE.md`. Link the scan and the startup findings in the existing records below. Respect `static-only` and `stop_after`.
+- Lock the agreed settings in `ENDSTATE.md`. Link the scan and the startup findings in the existing records below. Check the authorized scope and `stop_after`.
 
-PM can now assign S2. Finish supporting notes locally in parallel with startup. Report any change to a launch decision immediately. Recheck affected evidence before timing. On clients without interim messages, return the concise findings as the handoff.
+After handing off the launch decisions to PM, finish supporting notes locally in parallel with startup. Report any change to a launch decision immediately. Recheck affected evidence before timing. On clients without interim messages, return the concise findings as the handoff.
 
 - **`MODEL_CONTRACT.md`**: record checkpoint revision and metadata hashes, text architecture, attention/KV/state, MoE, quantization, loader mappings, draft and excluded weights, tokenizer and serving choices. For key claims cite a file/field or commit/line and label `authoritative`, `reference-code`, `inferred` or `unverified`. Identify any prerequisite for loading the selected text model. Consult vendor recipes, shipped source as text and pinned implementations for unresolved semantics.
 - **`KNOWLEDGE_LOG.md`**: incorporate the [knowledge worker's evidence](#knowledge-lookup), including failed calls and coverage gaps.
-- **`OPERATOR_CATALOG.md`** — PM merges the [static inventory](operator-catalog.md#static-inventory) and the knowledge worker's relevant findings. Flag only gaps that affect the selected launch for S2. An `installed_unverified` entry can be verified during full-model execution. No per-operator test queue.
+- **`OPERATOR_CATALOG.md`** — PM merges the static inventory and the knowledge worker's relevant findings. Flag only gaps that affect the selected launch for S2. An `installed_unverified` entry can be verified during full-model execution. No per-operator test queue.
 - **`REFERENCES.md`**: cite the applicable cookbook if available, any gaps, tokenizer hash, template or request handler and recommended sampling. Independent logits or CPU slices are optional diagnostics.
-- In [ENDSTATE.md](state-templates.md#endstatemd), PM locks each phase's [workload, target](gates.md#tuning-checks-s3s5) and user constraints, plus the E0 dataset digest and [S6 evaluation settings](gates.md#g2-gpqa-diamond-accuracy). Record starting topologies and allowed splits. Keep launch and benchmark settings tunable per phase unless explicitly fixed. Verify actual KV precision in S2.
+- In `ENDSTATE.md`, PM locks each phase's workload, latency limit, throughput objective and user constraints. Record the E0 dataset digest and final evaluation settings. Record starting topologies and allowed splits. Keep launch and benchmark settings tunable per phase unless explicitly fixed. Verify actual KV precision in S2.
 
 PM links verified sections in the run checkpoint. Keep detailed evidence in the originating trial and update only the affected decisions. Static metadata cannot pass G1 or G2.

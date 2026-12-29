@@ -3,6 +3,9 @@
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0
 export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=yes'
+if [[ ${OS:-} == Windows_NT ]]; then
+    git() { command git -c core.longpaths=true "$@"; }
+fi
 action=$1 path=$2 url=$3 ref=$4
 fail() { printf '%s: %s\n' "$path" "$1" >&2; exit 1; }
 [[ ! -L $path ]] || fail 'refusing a symlink'

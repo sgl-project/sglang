@@ -105,4 +105,4 @@ def probe(files):
 
 if __name__ == "__main__":
     files = {key: Path(path) for key, path in json.load(sys.stdin).items()}
-    print(json.dumps(probe(files), ensure_ascii=False))
+    print(json.dumps(probe(files)))

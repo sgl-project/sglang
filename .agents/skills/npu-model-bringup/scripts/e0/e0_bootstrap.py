@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -104,19 +105,37 @@ def validate(cfg):
 
 
 def run(*args, stdin=None, timeout=600):
+    # Text-mode pipes on Windows rewrite LF in Linux scripts and pinned JSONL data.
     proc = subprocess.run(
         args,
-        input=stdin,
+        input=stdin.encode("utf8") if isinstance(stdin, str) else stdin,
         capture_output=True,
         timeout=timeout,
-        text=True,
-        encoding="utf8",
-        errors="replace",
     )
     if proc.returncode:
         detail = proc.stderr.strip() or proc.stdout.strip()
-        raise RuntimeError(f"{args[0]} exit {proc.returncode}: {detail[-420:]}")
-    return proc.stdout.strip()
+        message = detail.decode(errors="replace")[-420:]
+        raise RuntimeError(f"{args[0]} exit {proc.returncode}: {message}")
+    return proc.stdout.decode(errors="replace").strip()
+
+
+def coordinator_bash():
+    if os.name != "nt":
+        return "bash"
+    # CreateProcess can select the System32 WSL launcher ahead of Git Bash on PATH.
+    git = shutil.which("git.exe")
+    if git:
+        root = Path(git).parent.parent
+        if root.name.lower() in ("mingw64", "mingw32", "ucrt64", "usr"):
+            root = root.parent
+        bash = root / "bin/bash.exe"
+        if bash.is_file():
+            return str(bash)
+    raise ValueError("Git Bash not found. Put Git for Windows on PATH, not the WSL launcher.")
+
+
+def run_bash(script, *args):
+    return run(coordinator_bash(), (TASKS / script).as_posix(), *args)
 
 
 def save(path, data):
@@ -143,27 +162,17 @@ def ssh_route(t, scratch):
     if t.get("ssh_config") and not original.is_file():
         raise ValueError("SSH config not found")
     if original.is_file():
-        config = scratch / "ssh_config"
-        include = str(original).replace("\\", "\\\\").replace('"', '\\"')
-        mux = ""
+        # Git for Windows silently skips drive-letter paths in Include, but accepts -F.
+        args += ["-o", "GSSAPIAuthentication=no", "-F", original.as_posix()]
         if os.name != "nt":
-            # OpenSSH expands %C to 40 bytes and appends a 17-byte temporary suffix.
-            # Leave room for the NUL on Unix systems with a 104-byte sun_path.
+            # Allow 40 bytes for %C, a 17-byte temporary suffix and a terminating NUL.
             if len(os.fsencode(scratch / "ssh-")) + 40 + 17 < 104 and "%" not in str(scratch):
-                mux = (
-                    "    ControlMaster auto\n    ControlPersist 30\n"
-                    f'    ControlPath "{scratch}/ssh-%C"\n'
-                )
+                args += [
+                    "-o", "ControlMaster=auto", "-o", "ControlPersist=30",
+                    "-o", f'ControlPath="{scratch}/ssh-%C"',
+                ]
             else:
-                mux = "    ControlMaster no\n    ControlPath none\n"
-        config.write_text(
-            "Host *\n    BatchMode yes\n    StrictHostKeyChecking yes\n"
-            "    GSSAPIAuthentication no\n    ForwardAgent no\n"
-            f'{mux}    Include "{include}"\n',
-            encoding="utf8",
-        )
-        config.chmod(0o600)
-        args += ["-F", str(config)]
+                args += ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
     for key, flag in [("identity_file", "-i"), ("port", "-p"), ("user", "-l")]:
         if t.get(key):
             args += [flag, str(t[key])]
@@ -181,21 +190,21 @@ def remote(route, task, *args, cid=None):
 def local(options, action, scratch):
     if sys.version_info < (3, 11):
         raise ValueError("Need Python 3.11+")
-    os.environ["MINDIE_PYTHON"] = sys.executable
+    os.environ["MINDIE_PYTHON"] = Path(sys.executable).as_posix()
     bundle = options.get("bundle_dir")
-    lines = run(
-        "bash",
-        TASKS / "install_mindie.sh",
+    lines = run_bash(
+        "install_mindie.sh",
         options["client"],
         action if options.get("auto_install", True) else "check",
-        str(Path(bundle).resolve()) if bundle else "",
+        Path(bundle).resolve().as_posix() if bundle else "",
         options.get("bin", ""),
-        scratch,
+        scratch.as_posix(),
     ).splitlines()
     cli, version, installed, fixed = lines[-4:]
     checks = json.loads((scratch / "doctor.json").read_bytes())["checks"]
     privacy = next((x.get("details") for x in checks if x["name"] == "privacy"), None)
     return dict(
+        python=Path(sys.executable).as_posix(),
         cli=cli,
         client=options["client"],
         version=version,
@@ -547,7 +556,7 @@ def repos(cfg, c, route, action, directory):
         if action == "apply" and exists == "no" and not url.startswith("file:///"):
             with tempfile.TemporaryDirectory(prefix="e0-source-") as temp:
                 local = Path(temp) / "repo"
-                head = run("bash", TASKS / "prepare_repos.sh", "fetch", local, url, ref)
+                head = run_bash("prepare_repos.sh", "fetch", local.as_posix(), url, ref)
                 stage = upload(route, cid, parent, [local / ".git"])
                 commit = remote(route, "prepare_repos.sh", "import", *args, stage, head, cid=cid)
                 if commit != head:
@@ -566,8 +575,8 @@ def kb(options, action, directory):
     root = Path(options.get("root", directory / "knowledge")).expanduser().resolve()
     sources = specs(KNOWLEDGE, options.get("repos", {}))
     args = [v[k] for v in sources.values() for k in ("url", "ref")]
-    rows = run(
-        "bash", TASKS / "prepare_kb.sh", root, "clone" if action == "apply" else "check", *args
+    rows = run_bash(
+        "prepare_kb.sh", root.as_posix(), "clone" if action == "apply" else "check", *args
     )
     result = {}
     for row in rows.splitlines():
@@ -635,7 +644,7 @@ def install_wheels(route, c, root):
             raise ValueError("Incomplete wheelhouse")
         hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheels}
         manifest = Path(temp) / "SHA256SUMS"
-        manifest.write_text("".join(f"{sha}  {n}\n" for n, sha in hashes.items()))
+        manifest.write_bytes("".join(f"{sha}  {n}\n" for n, sha in hashes.items()).encode())
         stage = upload(route, cid, root, [*wheels, manifest])
     remote(route, "prepare_aisbench.sh", root, "wheels", stage, cid=cid)
     return hashes
@@ -707,15 +716,13 @@ def benchmark(cfg, c, route, action):
     )
 
 
-def accuracy_contract(directory, container=None, *, cli=None, version=None):
-    if container is not None:
-        directory = PurePosixPath(container["work_root"])
-    root = directory / "accuracy"
+def accuracy_contract(container, *, cli=None, version=None):
+    root = PurePosixPath(container["work_root"]) / "accuracy"
     return dict(
-        runtime="container" if container is not None else "coordinator",
-        container_id=container["id"] if container is not None else None,
-        version=version if container is not None else EVALSCOPE_VERSION,
-        cli=cli if container is not None else str(root / "venv/bin/evalscope"),
+        runtime="container",
+        container_id=container["id"],
+        version=version,
+        cli=cli,
         dataset="gpqa_diamond",
         dataset_dir=str(root / "gpqa_diamond"),
         revision=GPQA_REVISION,
@@ -732,14 +739,15 @@ def gpqa_source(directory, action):
     if not source.exists() and action == "apply":
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
         url = "https://www.modelscope.cn/datasets/AI-ModelScope/gpqa_diamond/resolve/"
-        with tempfile.NamedTemporaryFile(dir=data) as tmp:
+        with tempfile.TemporaryDirectory(dir=data.parent) as scratch:
+            tmp = Path(scratch) / "train.jsonl"
             run(
                 "curl", "-qfsSL", "--proto", "=https", "--retry", "2", "--max-filesize",
-                "4000000", "-o", tmp.name, f"{url}{GPQA_REVISION}/train.jsonl",
+                "4000000", "-o", tmp, f"{url}{GPQA_REVISION}/train.jsonl",
             )
-            if hashlib.sha256(tmp.read()).hexdigest() != GPQA_SHA256:
+            if hashlib.sha256(tmp.read_bytes()).hexdigest() != GPQA_SHA256:
                 raise ValueError("GPQA-Diamond download digest mismatch")
-            os.link(tmp.name, source)
+            os.link(tmp, source)
     if not source.is_file() or source.stat().st_size > 4_000_000 or set(data.iterdir()) != {source}:
         raise ValueError("Expected only gpqa_diamond/train.jsonl in the dataset directory")
     if hashlib.sha256(source.read_bytes()).hexdigest() != GPQA_SHA256:
@@ -747,129 +755,36 @@ def gpqa_source(directory, action):
     return source
 
 
-# Run the same offline loader under the image Python and the isolated fallback.
-GPQA_PROBE = """
-import hashlib, json, os, shutil, subprocess, sys, tempfile
-from importlib.metadata import version
-from pathlib import Path
-
-cfg = json.loads(sys.argv[1])
-data = Path(cfg['dataset_dir'])
-source = data / 'train.jsonl'
-if source.resolve() != source:
-    sys.exit('Unsafe GPQA dataset path')
-cli = cfg['cli'] or shutil.which('evalscope')
-if not cli or not os.access(cli, os.X_OK):
-    print('missing')
-    sys.exit(0)
-if not source.exists():
-    raw = sys.stdin.buffer.read(4000001)
-    if not raw:
-        print('needs_data')
-        sys.exit(0)
-    if hashlib.sha256(raw).hexdigest() != cfg['sha256']:
-        sys.exit('GPQA transfer digest mismatch')
-    data.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=data) as tmp:
-        tmp.write(raw)
-        tmp.flush()
-        os.link(tmp.name, source)
-if not source.is_file() or source.stat().st_size > 4000000 or set(data.iterdir()) != {source}:
-    sys.exit('Invalid GPQA directory')
-if hashlib.sha256(source.read_bytes()).hexdigest() != cfg['sha256']:
-    sys.exit('GPQA-Diamond dataset digest mismatch')
-with tempfile.TemporaryDirectory() as home:
-    os.environ.update(HOME=home, HF_HOME=home, HF_HUB_OFFLINE='1', HF_DATASETS_OFFLINE='1',
-                      HF_HUB_DISABLE_TELEMETRY='1', MODELSCOPE_CACHE=home, TORCH_DEVICE_BACKEND_AUTOLOAD='0')
-    try:
-        help_text = subprocess.run([sys.executable, '-I', '-B', cli, 'eval', '--help'],
-                                   capture_output=True, text=True, check=True, timeout=90).stdout
-        if not all(opt in help_text for opt in ('--judge ', '--no-timestamp', '--dataset-args',
-                                                 '--generation-config', '--eval-batch-size', 'openai_api')):
-            raise ValueError('Incompatible EvalScope CLI')
-        from evalscope.api.registry import get_benchmark
-        from evalscope.config import TaskConfig
-        from evalscope.report.report import Report
-        name = cfg['dataset']
-        config = TaskConfig(model='preflight', eval_type='openai_api', api_url='http://127.0.0.1:1/v1',
-                            datasets=[name], judge={'strategy': 'rule'},
-                            dataset_args={name: {'local_path': str(data), 'few_shot_num': 0}})
-        adapter = get_benchmark(name, config)
-        if (adapter.dataset_id != str(data) or adapter.eval_split != 'train'
-                or adapter.metric_list != ['accuracy'] or config.judge.strategy != 'rule'
-                or 'execution_summary' not in Report.model_fields or not Report.primary_metric
-                or not callable(Report.from_json)):
-            raise ValueError('Incompatible EvalScope API')
-        count = sum(len(part) for part in adapter.load_dataset().values())
-        installed = version('evalscope')
-    except (ImportError, AttributeError, TypeError, ValueError, RuntimeError, subprocess.CalledProcessError) as err:
-        if cfg['runtime'] != 'container':
-            raise
-        print('incompatible:' + type(err).__name__)
-        sys.exit(0)
-if count != cfg['samples']:
-    sys.exit('GPQA-Diamond sample count mismatch')
-print(json.dumps(dict(cfg, cli=cli, version=installed)))
-"""
-
-
-def image_accuracy(container, route, action, directory):
-    contract = accuracy_contract(directory, container)
+def accuracy(action, directory, container, route):
+    if container["runtime_verified"] is not True or not re.fullmatch(
+        r"[0-9a-f]{64}", container["id"]
+    ):
+        raise ValueError("Verify the target runtime before preparing EvalScope")
+    script = (TASKS / "prepare_accuracy.py").read_text(encoding="utf8")
     prefix = ["docker", "exec", "-i", container["id"], "python3", "-I", "-B", "-c"]
-    command = shlex.join([*prefix, GPQA_PROBE, json.dumps(contract)])
-    answer = run(*route, command, stdin="").rpartition("\n")[2]
-    if answer == "needs_data" and action == "apply":
+    contract = json.dumps(accuracy_contract(container))
+    command = shlex.join([*prefix, script, contract, action, EVALSCOPE_VERSION])
+    answer = run(*route, command, stdin=b"", timeout=2100).rpartition("\n")[2]
+    if answer == "needs_data":
+        if action != "apply":
+            raise ValueError("Missing GPQA-Diamond data in the target container")
         source = gpqa_source(directory, action)
-        answer = run(*route, command, stdin=source.read_text(encoding="utf8")).rpartition("\n")[2]
-    if answer in ("missing", "needs_data") or answer.startswith("incompatible:"):
-        print(f"[E0] image EvalScope: {answer}; checking coordinator", file=sys.stderr)
-        return None
+        answer = run(*route, command, stdin=source.read_bytes()).rpartition("\n")[2]
     result = json.loads(answer)
-    if not verify_accuracy_contract(result, directory, container) or result["runtime"] != "container":
-        raise ValueError("Invalid image EvalScope evidence")
+    if not verify_accuracy_contract(result, container):
+        raise ValueError("Invalid target container EvalScope evidence")
     return result
 
 
-def accuracy(action, directory, container=None, route=None):
-    if container is not None:
-        result = image_accuracy(container, route, action, directory)
-        if result is not None:
-            return result
-    contract = accuracy_contract(directory)
-    cli = Path(contract["cli"])
-    venv = cli.parents[1]
-    python = cli.with_name("python")
-    if cli.resolve() != cli:
-        raise ValueError("Refusing symlink in accuracy setup")
-    if action == "apply" and not venv.exists():
-        run(sys.executable, "-I", "-m", "venv", venv)
-    if not (venv / "pyvenv.cfg").is_file():
-        raise ValueError("Missing private EvalScope installation")
-    if action == "apply" and not cli.exists():
-        run(
-            python, "-I", "-m", "pip", "install", "--disable-pip-version-check",
-            f"evalscope=={EVALSCOPE_VERSION}", timeout=1800,
-        )
-    if not os.access(cli, os.X_OK):
-        raise ValueError("Missing private EvalScope installation")
-    gpqa_source(directory, action)
-    loaded = run(python, "-I", "-B", "-c", GPQA_PROBE, json.dumps(contract), stdin="")
-    if json.loads(loaded.rpartition("\n")[2]) != contract:
-        raise ValueError("EvalScope version or GPQA-Diamond sample count mismatch")
-    return contract
-
-
-def verify_accuracy_contract(evidence, directory, container):
-    if not isinstance(evidence, dict):
+def verify_accuracy_contract(evidence, container):
+    if not isinstance(evidence, dict) or evidence.get("runtime") != "container":
         return False
-    if evidence.get("runtime") == "container":
-        cli, version = evidence.get("cli"), evidence.get("version")
-        if not isinstance(cli, str) or not cli.startswith("/") or not cli.endswith("/evalscope"):
-            return False
-        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?[\w.+-]*", version):
-            return False
-        return evidence == accuracy_contract(directory, container, cli=cli, version=version)
-    return evidence == accuracy_contract(directory)
+    cli, version = evidence.get("cli"), evidence.get("version")
+    if not isinstance(cli, str) or not cli.startswith("/") or not cli.endswith("/evalscope"):
+        return False
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?[\w.+-]*", version):
+        return False
+    return evidence == accuracy_contract(container, cli=cli, version=version)
 
 
 def prepare(cfg, action, result, directory, scratch):
@@ -939,7 +854,7 @@ def handoff(config_path, digest):
     if (
         evidence["local"]["doctor_ok"] is not True
         or evidence["benchmark"]["cli_ok"] is not True
-        or not verify_accuracy_contract(evidence.get("accuracy"), path.parent, actual)
+        or not verify_accuracy_contract(evidence.get("accuracy"), actual)
         or not all(evidence["kb"][name]["commit"] for name in KNOWLEDGE)
         or host["alias"] != target["alias"]
         or host["machine_type"] != target["machine_type"]
@@ -1067,7 +982,7 @@ def main():
         result["result_json"] = str(output)
     result.pop("evidence")
     result.pop("step")
-    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    print(json.dumps(result, indent=None if args.json else 2))
     return rc
 
 

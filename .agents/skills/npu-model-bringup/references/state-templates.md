@@ -2,6 +2,12 @@
 
 Keep records on the coordinator. E0 seeds the context, PM owns shared records after handoff, and trial owners write their own metadata. Keep the original layout on resume. Link unchanged evidence. Each retry needs its own trial with the change, result and remaining question. Skip duplicate narratives.
 
+## Paths and revisions
+
+- **Coordinator.** `$SKILL` is the absolute path to the installed skill. Keep E0 files, shared state, assignments, drafts, analysis and reports in `$RUN`. Each attempt uses `$LOCAL_TRIAL=$RUN/trials/<trial-id>` for `meta.json`, scripts, patches and results. Unqualified artifact paths are local.
+- **Target container.** Keep device locks in `$REMOTE_RUN=<work_root>/<run_id>` and execution copies in `$REMOTE_TRIAL=$REMOTE_RUN/trials/<trial-id>`. Stage only necessary scripts, patches and runtime inputs. Do not maintain a remote copy of agent state.
+- **Run identity.** Record the run ID, skill `VERSION` and commit or snapshot digest separately from the actual serving revision. Record user overrides for workloads, percentiles, concurrency, budget and `stop_after`.
+
 ## Artifact transfer
 
 1. Create the assigned local trial first. For a remote job, confirm the E0 target, full container ID, mounts, execution directory and deployed revision. Prepare changes locally against that revision. Transfer only named inputs over verified SSH and `docker exec -i`. Compare SHA256, check `git apply --check` before applying a patch and verify the resulting diff. Preserve unrelated changes.
@@ -22,7 +28,7 @@ Allowed stages are `E0|S1|S2|S3|S3.5|S4|S5|S6|blocked`. Status is `in_progress`,
 - updated_at: <ISO8601>
 - model: <full model name>
 - target: <alias> / container <container> / weight <path>
-- npu_access_mode: <direct|static-only>
+- npu_access_mode: <copy npu_mode from the E0 host evidence>
 - stop_after: <stage or ->
 - gates: G1=pending, G2=pending, G3=pending, G4=pending
 - current_trial: -
@@ -38,7 +44,7 @@ Allowed stages are `E0|S1|S2|S3|S3.5|S4|S5|S6|blocked`. Status is `in_progress`,
 
 ## `CONTEXT.md`
 
-The [environment worker](environment.md#handoff) links the original coordinator receipt. Leave later-stage fields pending until verified.
+The environment worker links the original coordinator receipt. Leave later-stage fields pending until verified.
 
 ```markdown
 # Shared anchors
@@ -59,7 +65,7 @@ The [environment worker](environment.md#handoff) links the original coordinator 
 - weights: <verified path, size and source revision or manifest if available>
 - npu_devices: host=<N> visible=<M> authorized=<logical IDs> probe=<IDs and rank mapping> full_topology=<all authorized IDs unless explicitly limited>
 - host_inventory: <SSH verification, health, busy IDs, evidence>
-- npu_access_mode: <direct | static-only>
+- npu_access_mode: <copy npu_mode from the E0 host evidence>
 - scripts: <local trial path> sha256=<...> deployed_path=<target copy when applicable>
 - accuracy: <E0 runtime, EvalScope CLI/version, GPQA-Diamond directory/revision/SHA256, 198 samples>
 - kb_refs: [id@rev, ...] (conditions matched: apply|reference)
@@ -70,7 +76,7 @@ The [environment worker](environment.md#handoff) links the original coordinator 
 
 ## `ENDSTATE.md`
 
-PM records the agreed [measurement contract](gates.md#tuning-checks-s3s5) and [G2 settings](gates.md#g2-gpqa-diamond-accuracy) in S1. Fill in actual workload digests and serving settings before each comparison.
+PM records the agreed measurement contract and G2 settings in S1. Fill in actual workload digests and serving settings before each comparison.
 
 ```markdown
 # Locked end-state contract
@@ -84,7 +90,7 @@ PM records the agreed [measurement contract](gates.md#tuning-checks-s3s5) and [G
 
 ## `BOTTLENECKS.md`
 
-PM starts this at [S3.5](performance-tuning.md#s35-baseline-diagnosis). Keep a short whole-model summary above the evidence entries. Update it when the retained configuration or priorities change. Link existing trials and fill only applicable fields. Observations alone need no candidate, prediction or experiment.
+PM starts this at S3.5. Keep a short whole-model summary above the evidence entries. Update it when the retained configuration or priorities change. Link existing trials and fill only applicable fields. Observations alone need no candidate, prediction or experiment.
 
 ```markdown
 # Whole-model status

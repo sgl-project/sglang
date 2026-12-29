@@ -1,10 +1,15 @@
 # Measurement scripts
 
-Prepare local copies under `$LOCAL_TRIAL/scripts/<full-model-name>/` while the service loads. Verify with `bash -n`. Confirm settings against the live server before use. Run only with compute authorization and the [service checks](adaptation.md#s3-acceptance-and-baseline). [Stage only execution inputs](state-templates.md#artifact-transfer). Keep each variant separate and save the actual command, logs, producer exit, native reports and gate evidence locally.
+Prepare local copies under `$LOCAL_TRIAL/scripts/<full-model-name>/` while the service loads. Verify with `bash -n`. Confirm settings against the live server before use. Run only with compute authorization and a verified, ready service. Stage only execution inputs. Keep each variant separate and save the actual command, logs, producer exit, native reports and gate evidence locally.
 
 ## AISBench
 
-Copy [pure P](../assets/bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh) and [pure D](../assets/bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh) to `bench/`. Match `AISBENCH` and `tools/config.py` to the actual `/server_info`. Serialize clients using the same tools checkout. Set `--npu_num` to physical packages and D's `--dp` to the number of prefix caches to warm. Run each with Bash. Use the [measurement contract](gates.md#tuning-checks-s3s5) for validity and scoring. For diagnostics use [native profiling](performance-tuning.md#native-profiling) separately.
+Copy these examples to the trial's `bench/` directory:
+
+- Pure P: `$SKILL/assets/bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh`
+- Pure D: `$SKILL/assets/bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh`
+
+Match `AISBENCH` and `tools/config.py` to the actual `/server_info`. Serialize clients using the same tools checkout. Set `--npu_num` to physical packages and D's `--dp` to the number of prefix caches to warm. Run each with Bash. Score only the formal window. Run diagnostic traffic separately.
 
 Keep independent launch and benchmark copies for P and D. For example, use `serve/mix/serve_p.sh` with the P case and `serve/mix/serve_d.sh` with the D case. Link an identical launcher once. Set `CONCURRENCY` and `REQUESTS` in each benchmark copy for `--concurrency` and `--data_num`. Use at least as many requests as the intended concurrency. Check endpoint, device count, warmup and cache settings against that phase's service. Keep the sample scripts unchanged and name each trial copy for its actual settings.
 
@@ -16,7 +21,7 @@ During P, prepare D settings locally. During D, review P evidence already on the
 
 1. Warm only missing per-rank chunks, batch shapes and graph buckets outside timing. For P use separate AISBench inputs with different prefixes. For D cover sustained decode if needed and keep the native prefix warmup. Let compilation finish. Keep profiling and debug hooks off.
 2. Save the formal output directory, exit and service log range across ranks. Check the first formal send through the last completion against compile and profiling events on a common clock. If clocks differ, bracket the entire client run with service log positions. Resolve any overlap with that wider interval before accepting the result.
-3. Send PM the window, sources, compile and profiling counts (including zero), successes, lengths and cache reuse. PM checks the [timing rules](gates.md#tuning-checks-s3s5) and the owner flags any [comparison still needed](performance-tuning.md#before-leaving-a-candidate) before planned shutdown or a configuration change. Recover incomplete evidence first. For an invalid window, preserve it, fix the cause and repeat that phase in a fresh trial. Keep the other result only if still valid.
+3. Send PM the window, sources, compile and profiling counts (including zero), successes, lengths and cache reuse. PM checks the window and the owner flags any outstanding comparisons before planned shutdown or a configuration change. Recover incomplete evidence first. For an invalid window, preserve it, fix the cause and repeat that phase in a fresh trial. Keep the other result only if still valid.
 
 Use the deployed AISBench event definitions. For a stream with request start followed by token delivery timestamps, use the **last** delivery even when chunks coalesce. Read the generated token count from the result. Timestamp counts can differ. Check units and compare with native percentiles and elapsed time. Investigate contradictions before ranking candidates.
 
@@ -39,19 +44,20 @@ mkdir "${out:?}/stable" && mkdir -p "$out/stable/$folder" &&
 
 ## S6 evaluation
 
-For each distinct final inference path, run [eval_gpqa.sh](../assets/eval/eval_gpqa.sh) from `eval/` on the [E0-selected runtime](environment.md#accuracy-preparation) before stopping its service. Use `evidence.accuracy` from the original full receipt. Verify the version, executable, dataset directory and digest. If only AISBench settings differ, link the same verified G2 result to both phases. Keep EvalScope settings independent of AISBench concurrency.
+Copy `$SKILL/assets/eval/eval_gpqa.sh` to the trial's `eval/` directory. For each distinct final inference path, run that copy only in the serving container verified by E0 before stopping the service. Use `evidence.accuracy` from the original full receipt. Verify the version, executable, dataset directory and digest. If only AISBench settings differ, link the same verified G2 result to both phases. Keep EvalScope settings independent of AISBench concurrency.
 
-For `container`, use the verified container, its installed EvalScope and the service's loopback endpoint. Keep the full receipt on the coordinator. Generate only this runtime input there from the verified original, stage it beside the evaluation script and check its digest.
+Recheck the live deployment by full container ID. Use its EvalScope and loopback service endpoint. Keep the full receipt on the coordinator. Using the E0 coordinator interpreter (`E0_PYTHON` from `evidence.local.python`), derive only this input from the verified original. Stage it beside the evaluation script and verify its digest.
 
 ```bash
-python3 -I -B - "$RUN/E0_RESULT.json" "$LOCAL_TRIAL/accuracy-input.json" <<'PY'
+"${E0_PYTHON:-python3}" -I -B - "$RUN/E0_RESULT.json" "$LOCAL_TRIAL/accuracy-input.json" <<'PY'
 import json, sys
 from pathlib import Path
 
 r = json.loads(Path(sys.argv[1]).read_bytes())
 e = r["evidence"]
 a = e["accuracy"]
-if r["status"] != "ok" or r["phase"] != "all" or a["runtime"] != "container":
+if (r["status"] != "ok" or r["phase"] != "all" or a["runtime"] != "container"
+        or not a["container_id"] or a["container_id"] != e["container"]["id"]):
     sys.exit("Expected a verified container evaluation binding")
 fields = ("runtime", "container_id", "version", "cli", "dataset", "dataset_dir", "sha256", "samples")
 inputs = {"container": {"id": e["container"]["id"]}, "accuracy": {k: a[k] for k in fields}}
@@ -60,6 +66,6 @@ with Path(sys.argv[2]).open("x", encoding="utf-8") as stream:
 PY
 ```
 
-For `coordinator`, use the original local receipt and private `accuracy/venv`. For a remote service, use an approved SSH tunnel with `-N -o ExitOnForwardFailure=yes -L 127.0.0.1:<local-port>:127.0.0.1:<service-port>`. Close only this tunnel afterward.
+Set `ROOT` (parent of `dataset_dir`), `RECEIPT`, `MODEL` (actual served ID) and `PORT` (verified service port) in the staged copy. The sample model name is a placeholder. Check the G2 criteria and run `bash eval/eval_gpqa.sh` in that container. Do not use a local evaluation client or an SSH evaluation tunnel.
 
-Set `RUNTIME`, `ROOT` (parent of `dataset_dir`), `RECEIPT`, `MODEL` (actual served ID) and `API_URL` (verified loopback service or tunnel). Model names in the examples are placeholders. Check the [G2 criteria](gates.md#g2-gpqa-diamond-accuracy) before running `bash eval/eval_gpqa.sh`. Save the exit and fresh output path. Require `G2=pass` with exit 0 or `G2=fail` with exit 10. Missing or conflicting verdicts are invalid. Keep native reports, predictions, reviews and effective settings private.
+Return the exit code, fresh native output path, report, configuration and evidence index to the private coordinator trial. Require `G2=pass` with exit 0 or `G2=fail` with exit 10. Missing or conflicting verdicts are invalid. Keep predictions, reviews and effective settings private.
