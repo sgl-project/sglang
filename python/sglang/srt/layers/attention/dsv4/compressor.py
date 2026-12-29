@@ -18,11 +18,13 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.models.deepseek_common.utils import _is_hip, _use_aiter
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils.aiter import use_aiter
 
+_is_hip = is_hip()
 _is_npu = is_npu()
+_use_aiter = use_aiter()
 
 if _use_aiter:
     from aiter.tuned_gemm import tgemm
@@ -146,8 +148,10 @@ class Compressor(BaseFusedOp):
         assert isinstance(ret, CompressStatePool)
         return ret
 
-    def compute_kv_score(self, x: torch.Tensor, forward_batch: ForwardBatch):
-        kv_score = self._compute_wkv_gate(x)
+    def compute_kv_score(
+        self, x: torch.Tensor, forward_batch: ForwardBatch, keep_bf16: bool = False
+    ):
+        kv_score = self._compute_wkv_gate(x, keep_bf16=keep_bf16)
 
         # CUDA path: delegate to backend
         if dsa_use_prefill_cp(forward_batch):
@@ -158,12 +162,17 @@ class Compressor(BaseFusedOp):
             )
         return kv_score
 
-    def _compute_wkv_gate(self, x: torch.Tensor) -> torch.Tensor:
+    def _compute_wkv_gate(
+        self, x: torch.Tensor, keep_bf16: bool = False
+    ) -> torch.Tensor:
         weight = getattr(self.wkv_gate, "weight", None)
         if weight is not None:
             if _use_aiter and weight.dtype == torch.bfloat16:
                 # aiter's tuned GEMM for these shapes; kv_score is bf16-rounded
-                return tgemm.mm(x, weight, otype=x.dtype).float()
+                kv_score = tgemm.mm(x, weight, otype=x.dtype)
+                if keep_bf16 and kv_score.dtype == torch.bfloat16:
+                    return kv_score
+                return kv_score.float()
             return linear_bf16_fp32(x, weight)
 
         from sglang.srt.layers.quantization.gguf import fused_mul_mat_gguf
