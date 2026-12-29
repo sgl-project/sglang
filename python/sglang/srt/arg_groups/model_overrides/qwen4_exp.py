@@ -114,6 +114,19 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     import torch
 
     platform = get_platform()
+    if cfg.qsa_attention_dtype == "fp8_e4m3":
+        if profile is None or not (platform.is_cuda and platform.is_sm90):
+            raise ValueError(
+                "--qsa-attention-dtype fp8_e4m3 requires QSA on a CUDA SM90 GPU"
+            )
+        if cfg.kv_cache_dtype != "fp8_e4m3":
+            raise ValueError(
+                "--qsa-attention-dtype fp8_e4m3 requires --kv-cache-dtype fp8_e4m3"
+            )
+        if cfg.enable_deterministic_inference:
+            raise ValueError(
+                "--qsa-attention-dtype fp8_e4m3 is incompatible with deterministic inference"
+            )
     fp4_kv_supported = platform.is_cuda and platform.is_blackwell
     fp4_kv_unsupported_features = (
         cfg.attn_cp_size > 1
