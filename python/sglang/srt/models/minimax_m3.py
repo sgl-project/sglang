@@ -1302,7 +1302,6 @@ class MiniMaxM3Attention(nn.Module):
             self.is_sparse_attention_layer
             and self.disable_index_value
             and _has_aiter_fused_qknorm
-            and envs.SGLANG_M3_USE_AITER_FUSED_QKNORM.get()
             and self.qk_norm_type == "per_head"
             and self.use_gemma_norm
             and self.head_dim == 128
