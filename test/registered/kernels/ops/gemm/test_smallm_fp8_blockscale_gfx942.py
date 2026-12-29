@@ -6,6 +6,7 @@ Inf included (a signaling NaN only against AITER d02f9d058 and later).
 """
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -83,9 +84,21 @@ def _linear(x, wq, ws, bpreshuffled=True, **kwargs):
     )
 
 
+def _ck_gemm(xq, wq, x_scale, w_scale, dtype):
+    """aiter's CK bpreshuffle GEMM, whatever kernel its tuned table names: the asm
+    one it picks for some (M, N, K) rounds differently."""
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle_ck
+
+    out = torch.empty(xq.shape[0], wq.shape[0], dtype=dtype, device=xq.device)
+    return gemm_a8w8_blockscale_bpreshuffle_ck(xq, wq, x_scale, w_scale, out)
+
+
 def _default(x, wq, ws, **kwargs):
-    """The public entry with the kernel switched off."""
-    with envs.SGLANG_ROCM_SMALLM_FP8_BS.override(False):
+    """The public entry with the kernel switched off, on the CK GEMM."""
+    with (
+        envs.SGLANG_ROCM_SMALLM_FP8_BS.override(False),
+        patch.object(fp8_utils, "gemm_a8w8_blockscale_bpreshuffle", _ck_gemm),
+    ):
         return _linear(x, wq, ws, **kwargs)
 
 

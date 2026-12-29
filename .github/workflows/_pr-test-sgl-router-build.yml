@@ -98,7 +98,7 @@ jobs:
       - name: Install Rust toolchain
         run: bash scripts/ci/utils/install_rustup.sh
 
-      - name: Build sgl-router
+      - name: "Build: sgl-router"
         run: bash sgl-router/scripts/build.sh sgl-router-bin/sgl-router
 
       # The key names the rust/ crates the router builds instead of hashing all of
