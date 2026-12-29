@@ -359,6 +359,37 @@ class TestDisaggHandoffGrammar(CustomTestCase):
 
 
 class TestSpecV2GrammarTruncation(CustomTestCase):
+    def test_feedback_excludes_departed_rows_but_keeps_launch_size(self):
+        live = _make_running_req("live", None)
+        gone = _make_running_req("gone", None)
+        batch = _FakeBatch([gone, live])
+        feedback = []
+
+        def observe(counts, batch_size, speculative_num_draft_tokens):
+            feedback.append((counts, batch_size, speculative_num_draft_tokens))
+
+        remaining = [live]
+        proc = replace(
+            _make_processor(),
+            spec_worker=SimpleNamespace(on_verify_complete_cpu=observe),
+            still_in_batch=remaining.__contains__,
+        )
+        for _ in range(2):
+            result = _make_result(2, [2, 1], [11, 12, 21, 0])
+            proc._normalize_decode_outputs(
+                batch=batch,
+                result=result,
+                still_in_batch_rows=proc._rows_still_in_batch(batch),
+                logits_output=None,
+            )
+            remaining.clear()
+            self.assertEqual(result.num_correct_drafts_per_req_cpu, [1, 0])
+            self.assertEqual(result.num_correct_drafts, 1)
+
+        self.assertEqual(feedback, [([0], 2, 2)])
+        self.assertEqual(live.spec_verify_ct, 1)
+        self.assertEqual(gone.spec_verify_ct, 0)
+
     def test_grammar_commit_does_not_relabel_forward_recorded_kv(self) -> None:
         """Grammar commitment leaves forward-recorded provenance unchanged."""
         pool = SimpleNamespace(req_to_token=torch.tensor([[1, 2, 3, 7, 5, 6]]))

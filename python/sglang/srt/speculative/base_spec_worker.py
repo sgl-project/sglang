@@ -209,8 +209,8 @@ class BaseSpecWorker(ABC):
     ) -> None:
         """Hook called after verify finishes and accept counts are on CPU.
 
-        Default no-op. Adaptive-aware workers override this to feed the
-        controller without forcing a GPU→CPU sync in the worker hot path.
+        Counts cover rows still in the batch at retirement. The batch size
+        and verify width describe the original launch for adaptive routing.
         """
         pass
 

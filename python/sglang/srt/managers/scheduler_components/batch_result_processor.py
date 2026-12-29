@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
+from itertools import compress
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1151,15 +1152,19 @@ class SchedulerBatchResultProcessor:
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
 
-        # Feed the adaptive controller now that accept_lens is on CPU,
-        # instead of doing a synchronous GPU->CPU copy in the worker hot path.
-        # BaseSpecWorker provides a no-op default for non-adaptive workers.
+        # A request can leave after launch under overlap. Its result still
+        # occupies a row for metrics and KV accounting, but cannot contribute
+        # tokens. Route the remaining feedback by the original batch size.
         if self.spec_worker is not None:
-            self.spec_worker.on_verify_complete_cpu(
-                result.num_correct_drafts_per_req_cpu,
-                batch_size=len(batch.reqs),
-                speculative_num_draft_tokens=result.speculative_num_draft_tokens,
-            )
+            feedback = result.num_correct_drafts_per_req_cpu
+            if not all(still_in_batch_rows):
+                feedback = list(compress(feedback, still_in_batch_rows))
+            if feedback:
+                self.spec_worker.on_verify_complete_cpu(
+                    feedback,
+                    batch_size=len(batch.reqs),
+                    speculative_num_draft_tokens=result.speculative_num_draft_tokens,
+                )
 
         for i, req in enumerate(batch.reqs):
             if not still_in_batch_rows[i]:
