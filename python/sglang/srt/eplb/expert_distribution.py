@@ -1044,39 +1044,52 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         for layer in layer_ids:
             self._cutoffs[layer] = end
 
-    def _restore_earlier_counts(self, physical, logical):
-        # The next periodic dump usually sees only post-migration steps.
-        end = self._global_physical_count_of_buffered_step.write_index
-        first = max(self._window_start, end - len(physical))
-        stop = max(self._cutoffs.values())
-        if first >= stop:
-            return
-
+    def _logical_counts(self):
+        buffer = self._global_physical_count_of_buffered_step
+        physical = buffer.get_all()
         mapping = self._expert_location_metadata.physical_to_logical_map
-        steps = torch.arange(first, stop, device=physical.device)
-        slots = steps % len(physical)
-        cutoffs = torch.tensor(
-            [self._cutoffs.get(i, 0) for i in range(len(mapping))],
-            device=physical.device,
-        )
-        ids = torch.where(
-            (steps[:, None] < cutoffs)[:, :, None], self._old_layout, mapping
-        )
-        rows = physical.index_select(0, slots)
-        corrected = logical.new_zeros((len(rows), *logical.shape[1:]))
-        corrected.scatter_add_(2, ids.long(), rows)
-        logical.index_copy_(0, slots, corrected)
+        num_logical = self._expert_location_metadata.num_logical_experts
+        end = buffer.write_index
+        first = max(self._window_start, end - len(physical))
+        stop = max(self._cutoffs.values(), default=0)
+        if first >= stop and end - first == len(physical):
+            return _convert_global_physical_count_to_logical_count(
+                physical,
+                num_layers=len(mapping),
+                num_logical_experts=num_logical,
+                physical_to_logical_map=mapping,
+            )
+
+        logical = physical.new_zeros((len(physical), len(mapping), num_logical))
+
+        def fold(start, indices):
+            # Chronological steps occupy at most two spans across the ring wrap.
+            slot = start % len(physical)
+            split = min(len(indices), len(physical) - slot)
+            head = slice(slot, slot + split)
+            logical[head].scatter_add_(2, indices[:split], physical[head])
+            if split < len(indices):
+                tail = slice(0, len(indices) - split)
+                logical[tail].scatter_add_(2, indices[split:], physical[tail])
+
+        if first < stop:
+            # Only the retained transition prefix needs a distinct map per step.
+            steps = torch.arange(first, stop, device=physical.device)
+            cutoffs = torch.tensor(
+                [self._cutoffs.get(i, 0) for i in range(len(mapping))],
+                device=physical.device,
+            )
+            ids = torch.where(
+                (steps[:, None] < cutoffs)[:, :, None], self._old_layout, mapping
+            )
+            fold(first, ids.long())
+            first = stop
+        if first < end:
+            fold(first, mapping.long().expand(end - first, -1, -1))
+        return logical
 
     def dump(self, output_mode: _OutputMode):
-        physical = self._global_physical_count_of_buffered_step.get_all()
-        logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            physical,
-            num_layers=self._expert_location_metadata.num_layers,
-            num_logical_experts=self._expert_location_metadata.num_logical_experts,
-            physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
-        )
-        if self._old_layout is not None:
-            self._restore_earlier_counts(physical, logical_count_of_buffered_step)
+        logical_count_of_buffered_step = self._logical_counts()
 
         if self._first_dump:
             self._first_dump = False
@@ -1231,9 +1244,7 @@ def _convert_global_physical_count_to_logical_count(
     )
     logical_count.scatter_add_(
         dim=2,
-        index=physical_to_logical_map.unsqueeze(0)
-        .expand(dim_extra, -1, -1)
-        .to(torch.int64),
+        index=physical_to_logical_map.long().expand(dim_extra, -1, -1),
         src=global_physical_count,
     )
     return logical_count
