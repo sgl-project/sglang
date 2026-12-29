@@ -439,7 +439,7 @@ class TargetHiddenKvInjector:
             return committed_ring_swa_locations(
                 state_slots=state_slot,
                 positions=positions,
-                commit_lens=commit_lens,
+                commit_lens=commit_lens.reshape(-1),
                 stride=cache_loc_2d.shape[1],
                 ring_stride=ring,
             )

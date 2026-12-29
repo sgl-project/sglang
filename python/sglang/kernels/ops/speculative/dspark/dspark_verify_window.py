@@ -538,6 +538,23 @@ def build_ring_commit_inject_layout(
     return CommitInjectLayoutResult(swa_loc=swa_loc, positions=positions)
 
 
+def _import_npu_build_ring_commit_inject_layout():
+    try:
+        from sgl_kernel_npu.operators.speculative import (
+            build_ring_commit_inject_layout as npu_build_ring_commit_inject_layout,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT=1 requires "
+            "sgl_kernel_npu.operators.speculative.build_ring_commit_inject_layout "
+            "(available in sgl-kernel-npu>=2026.12.0.post11). "
+            "Upgrade sgl-kernel-npu or set "
+            "SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT=0 to fall back to the "
+            "eager PyTorch path."
+        ) from exc
+    return npu_build_ring_commit_inject_layout
+
+
 def build_ring_commit_inject_layout_triton(
     *,
     req_pool_indices: torch.Tensor,
@@ -547,9 +564,7 @@ def build_ring_commit_inject_layout_triton(
     stride: int,
     ring_stride: int,
 ) -> CommitInjectLayoutResult:
-    from sgl_kernel_npu.operators.speculative import (
-        build_ring_commit_inject_layout as npu_build_ring_commit_inject_layout,
-    )
+    npu_build_ring_commit_inject_layout = _import_npu_build_ring_commit_inject_layout()
 
     swa_loc, positions = npu_build_ring_commit_inject_layout(
         req_pool_indices=req_pool_indices,
@@ -571,9 +586,7 @@ def committed_ring_swa_locations(
     ring_stride: int,
 ) -> torch.Tensor:
     """Build static Verify's SWA write slots from its staged token positions."""
-    from sgl_kernel_npu.operators.speculative import (
-        build_ring_commit_inject_layout as npu_build_ring_commit_inject_layout,
-    )
+    npu_build_ring_commit_inject_layout = _import_npu_build_ring_commit_inject_layout()
 
     swa_loc, _ = npu_build_ring_commit_inject_layout(
         state_slots=state_slots,

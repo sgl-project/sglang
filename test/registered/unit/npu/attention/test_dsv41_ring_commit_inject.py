@@ -1,5 +1,6 @@
 """Parity, graph-capture, and dispatch tests for the fused DSpark ring commit-inject layout."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -168,7 +169,8 @@ class TestRingCommitInjectLayoutDispatch(unittest.TestCase):
             fused.assert_not_called()
             self.assertEqual(out.dtype, torch.int32)
 
-        # Simulated NPU tensor with final_pos=None dispatches to fused helper.
+        # Simulated NPU tensor with final_pos=None dispatches to fused helper,
+        # normalizing both [B] and [B, 1] commit_lens to 1-D [B].
         fake_pos = MagicMock()
         fake_pos.device = SimpleNamespace(type="npu")
         fake_pos.numel.return_value = bs * stride
@@ -176,28 +178,189 @@ class TestRingCommitInjectLayoutDispatch(unittest.TestCase):
         fake_slots.numel.return_value = bs * stride
         expected = torch.zeros(bs * stride, dtype=torch.int32)
 
+        for commit_arg in (commit_lens, commit_lens.view(bs, 1)):
+            with (
+                flag.override(True),
+                patch.object(
+                    dspark_kv_inject,
+                    "committed_ring_swa_locations",
+                    return_value=expected,
+                ) as fused,
+            ):
+                out = injector._ring_inject_loc(
+                    pool=pool,
+                    positions=fake_pos,
+                    cache_loc_2d=cache_loc_2d,
+                    commit_lens=commit_arg,
+                    state_slot=fake_slots,
+                    final_pos=None,
+                )
+                fused.assert_called_once()
+                call_kwargs = fused.call_args.kwargs
+                self.assertIs(call_kwargs["state_slots"], fake_slots)
+                self.assertIs(call_kwargs["positions"], fake_pos)
+                self.assertEqual(call_kwargs["commit_lens"].ndim, 1)
+                torch.testing.assert_close(call_kwargs["commit_lens"], commit_lens)
+                self.assertEqual(call_kwargs["stride"], stride)
+                self.assertEqual(call_kwargs["ring_stride"], ring)
+                self.assertIs(out, expected)
+
+    def test_ring_inject_loc_prefill_window_boundary(self):
+        from sglang.srt.speculative.dspark_components import dspark_kv_inject
+
+        window, ring, chunk_len = 128, 256, 800
+        injector = dspark_kv_inject.TargetHiddenKvInjector(
+            draft_model=None,
+            draft_model_runner=None,
+            model_runner=None,
+            device="cpu",
+            verify_num_draft_tokens=6,
+            block_pos_offsets=torch.arange(6, dtype=torch.int64),
+        )
+        pool = SimpleNamespace(swa_req_ring_size=ring, sliding_window=window)
+        positions = torch.arange(chunk_len, dtype=torch.int64)
+        slots = torch.ones(chunk_len, dtype=torch.int64)
+        final_pos = torch.full_like(positions, chunk_len - 1)
+
         with (
-            flag.override(True),
-            patch.object(
-                dspark_kv_inject, "committed_ring_swa_locations", return_value=expected
-            ) as fused,
+            envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.override(True),
+            patch.object(dspark_kv_inject, "committed_ring_swa_locations") as fused,
         ):
             out = injector._ring_inject_loc(
                 pool=pool,
-                positions=fake_pos,
-                cache_loc_2d=cache_loc_2d,
-                commit_lens=commit_lens,
-                state_slot=fake_slots,
-                final_pos=None,
+                positions=positions,
+                cache_loc_2d=None,
+                commit_lens=None,
+                state_slot=slots,
+                final_pos=final_pos,
             )
-            fused.assert_called_once_with(
-                state_slots=fake_slots,
-                positions=fake_pos,
-                commit_lens=commit_lens,
+            fused.assert_not_called()
+
+        self.assertEqual(out.dtype, torch.int32)
+        self.assertTrue(torch.all(out[: chunk_len - window] == -1))
+        expected_tail = (
+            ring + torch.arange(chunk_len - window, chunk_len, dtype=torch.int64) % ring
+        ).to(torch.int32)
+        torch.testing.assert_close(out[chunk_len - window :], expected_tail)
+
+    def test_missing_npu_operator_raises_actionable_import_error(self):
+        from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
+            build_ring_commit_inject_layout_triton,
+            committed_ring_swa_locations,
+        )
+
+        # Simulate an older sgl-kernel-npu package that lacks the new operator.
+        fake_pkg = SimpleNamespace()
+        with patch.dict(
+            sys.modules,
+            {"sgl_kernel_npu.operators.speculative": fake_pkg},
+        ):
+            with self.assertRaises(ImportError) as ctx1:
+                build_ring_commit_inject_layout_triton(
+                    req_pool_indices=torch.zeros(1, dtype=torch.int64),
+                    prefix_lens=torch.zeros(1, dtype=torch.int32),
+                    block_pos_offsets=torch.arange(4, dtype=torch.int64),
+                    commit_lens=torch.ones(1, dtype=torch.int32),
+                    stride=4,
+                    ring_stride=64,
+                )
+            self.assertIn("2026.12.0.post11", str(ctx1.exception))
+            self.assertIn(
+                "SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT=0", str(ctx1.exception)
+            )
+
+            with self.assertRaises(ImportError) as ctx2:
+                committed_ring_swa_locations(
+                    state_slots=torch.zeros(4, dtype=torch.int64),
+                    positions=torch.arange(4, dtype=torch.int64),
+                    commit_lens=torch.ones(1, dtype=torch.int32),
+                    stride=4,
+                    ring_stride=64,
+                )
+            self.assertIn("2026.12.0.post11", str(ctx2.exception))
+            self.assertIn(
+                "SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT=0", str(ctx2.exception)
+            )
+
+    def test_verify_epilogue_commit_gate_and_padded_slot_reuse(self):
+        _assert_verify_epilogue_commit_gate(self, device="cpu", fused=False)
+
+
+def _assert_verify_epilogue_commit_gate(
+    test_case: unittest.TestCase, *, device: str, fused: bool
+) -> None:
+    from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
+        BuildRingCommitInjectLayout,
+        build_ring_commit_inject_layout,
+    )
+    from sglang.srt.speculative.dspark_components.dspark_verify import (
+        DsparkVerifyEpilogue,
+    )
+
+    bs, stride, ring_stride = 4, 6, 64
+    accept_lens = torch.tensor([5, 6, 3, 1], dtype=torch.int32, device=device)
+    verify_lens = torch.tensor([4, 6, 1, 0], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([10, 62, 127, 5], dtype=torch.int32, device=device)
+    # Reuse slot 0 for both live row 0 and padded row 3 (verify_len=0).
+    req_pool_indices = torch.tensor([0, 2, 1, 0], dtype=torch.int64, device=device)
+    block_pos_offsets = torch.arange(stride, dtype=torch.int64, device=device)
+    pool = SimpleNamespace(swa_req_ring_size=ring_stride)
+
+    recorded = []
+
+    def _capture_write(*, main_hidden, swa_loc, positions, pool):
+        recorded.append((swa_loc.clone(), positions.clone()))
+
+    draft_model = SimpleNamespace(write_target_hidden_kv=_capture_write)
+    epilogue = DsparkVerifyEpilogue.__new__(DsparkVerifyEpilogue)
+    epilogue.stride = stride
+    epilogue.inject_gate_buf = torch.tensor(1, dtype=torch.int32, device=device)
+    epilogue.strided_hidden = torch.zeros(
+        (bs * stride, 4), dtype=torch.float32, device=device
+    )
+    epilogue.commit_ctx = SimpleNamespace(
+        resolve_pool=lambda: pool,
+        block_pos_offsets=block_pos_offsets,
+        draft_model=draft_model,
+    )
+
+    with (
+        envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.override(fused),
+        patch.object(
+            BuildRingCommitInjectLayout,
+            "triton",
+            wraps=BuildRingCommitInjectLayout.triton,
+        ) as triton_spy,
+    ):
+        for gate_val, expected_live in ((1, 11), (0, 0), (1, 11)):
+            epilogue.inject_gate_buf.fill_(gate_val)
+            epilogue._commit_inject(
+                accept_lens, verify_lens, seq_lens, req_pool_indices, bs
+            )
+            got_swa_loc, got_positions = recorded[-1]
+            expected_commit = (
+                torch.minimum(accept_lens, verify_lens) * epilogue.inject_gate_buf
+            )
+            ref = build_ring_commit_inject_layout(
+                req_pool_indices=req_pool_indices,
+                prefix_lens=seq_lens[:bs],
+                block_pos_offsets=block_pos_offsets,
+                commit_lens=expected_commit,
                 stride=stride,
-                ring_stride=ring,
+                ring_stride=ring_stride,
             )
-            self.assertIs(out, expected)
+            torch.testing.assert_close(got_swa_loc, ref.swa_loc)
+            torch.testing.assert_close(got_positions, ref.positions)
+            test_case.assertEqual(int((got_swa_loc >= 0).sum().item()), expected_live)
+            # Padded row 3 reuses slot 0 and must remain completely masked.
+            test_case.assertTrue(
+                torch.all(got_swa_loc[3 * stride : 4 * stride] == -1)
+            )
+
+        if fused:
+            test_case.assertEqual(triton_spy.call_count, 3)
+        else:
+            triton_spy.assert_not_called()
 
 
 @unittest.skipUnless(_HAS_NPU, "NPU required")
@@ -362,6 +525,9 @@ class TestRingCommitInjectLayout(unittest.TestCase):
         with flag.override(False):
             ref = run()
         torch.testing.assert_close(got, ref, atol=0, rtol=0)
+
+    def test_verify_epilogue_commit_gate_and_padded_slot_reuse_npu_fused(self):
+        _assert_verify_epilogue_commit_gate(self, device="npu", fused=True)
 
 
 if __name__ == "__main__":
