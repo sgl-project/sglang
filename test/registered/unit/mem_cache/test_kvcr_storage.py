@@ -1614,7 +1614,7 @@ class TestKVCRInventoryPublication(CustomTestCase):
                 kv_events_config=config,
                 tree_cache=cache,
                 send_metrics_from_scheduler=None,
-                max_running_requests=1,
+                get_max_running_requests=lambda: 1,
                 max_total_num_tokens=1,
                 get_stats=lambda: None,
             )
@@ -1778,10 +1778,6 @@ def _fake_kvcr_modules():
     kvcr_types.KVCRStartupError = type("KVCRStartupError", (Exception,), {})
     kvcr_types.TransferError = type("TransferError", (Exception,), {})
     return {"kvcr": kvcr, "kvcr.config": config, "kvcr.types": kvcr_types}
-
-
-def _hint_payload(transport, request_id):
-    return transport.hints[request_id]["actions"][0]["payload"]
 
 
 class TestSharedReplicatedKV(CustomTestCase):

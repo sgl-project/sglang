@@ -1,4 +1,4 @@
-"""PyTorch references for the SAM relative-position bias and window kernels."""
+"""PyTorch references for the SAM relative-position bias, attention and window kernels."""
 
 import torch
 import torch.nn.functional as F
@@ -10,6 +10,31 @@ def sam_rel_pos_bias_reference(
     batch, heads, queries, key_height, _ = rel_h.shape
     key_width = rel_w.shape[-1]
     return (rel_h + rel_w).view(batch, heads, queries, key_height * key_width)
+
+
+def sam_rel_pos_attention_reference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_h: torch.Tensor,
+    rel_w: torch.Tensor,
+    dtype: torch.dtype = torch.float32,
+    query_chunk: int = 1024,
+) -> torch.Tensor:
+    """SDPA in ``dtype`` with the materialized bias, one query chunk at a time.
+
+    The bias is summed in the input dtype, as in the model; a dense fp32 bias for
+    16384 tokens would take 12 GiB.
+    """
+    out = torch.empty(q.shape, dtype=dtype, device=q.device)
+    k, v = k.to(dtype), v.to(dtype)
+    for s in range(0, q.shape[2], query_chunk):
+        e = s + query_chunk
+        bias = sam_rel_pos_bias_reference(rel_h[:, :, s:e], rel_w[:, :, s:e])
+        out[:, :, s:e] = F.scaled_dot_product_attention(
+            q[:, :, s:e].to(dtype), k, v, attn_mask=bias.to(dtype)
+        )
+    return out
 
 
 def make_windows(x: torch.Tensor, window_size: int) -> torch.Tensor:

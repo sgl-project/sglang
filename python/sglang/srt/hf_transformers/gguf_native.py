@@ -34,6 +34,7 @@ because the checkpoint author's own config outranks anything reconstructed.
 """
 
 import os
+from copy import deepcopy
 from functools import lru_cache
 from typing import Any, Callable, Dict, Optional
 
@@ -45,6 +46,7 @@ from sglang.srt.hf_transformers.dflash_gguf import (
     build_plain_dflash_gguf_config,
     is_plain_dflash_gguf,
 )
+from sglang.srt.hf_transformers.lilicorr_gguf import build_lilicorr_gguf_config
 
 GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {
     "muse-glimmer": MuseGlimmerConfig.from_gguf,
@@ -72,13 +74,13 @@ def _cached_gguf_metadata(path, identity):
     field = reader.fields.get("general.architecture")
     arch = None if field is None else field.contents()
     if not isinstance(arch, str):
-        return None, None
+        return None, None, False
     # Other architectures only need their name; leave their config loaders alone.
     if arch != "dflash":
-        return arch, None
+        return arch, None, False
     if any(key.startswith("lilicorr.") for key in reader.fields):
-        return arch, None
-    return arch, _extract_dflash_gguf_metadata(reader)
+        return arch, None, "lilicorr.num_layers" in reader.fields
+    return arch, _extract_dflash_gguf_metadata(reader), False
 
 
 def read_gguf_architecture(gguf_path: str) -> Optional[str]:
@@ -90,14 +92,19 @@ def read_gguf_architecture(gguf_path: str) -> Optional[str]:
 
 
 def has_native_gguf_support(gguf_path: str) -> bool:
-    arch = read_gguf_architecture(gguf_path)
-    if arch in GGUF_NATIVE_CONFIG_BUILDERS:
+    try:
+        arch, _, is_lilicorr = _read_gguf_metadata(gguf_path)
+    except Exception:
+        return False
+    if is_lilicorr or arch in GGUF_NATIVE_CONFIG_BUILDERS:
         return True
     return arch == "dflash" and is_plain_dflash_gguf(gguf_path)
 
 
 def build_gguf_config(gguf_path: str) -> PretrainedConfig:
-    arch = read_gguf_architecture(gguf_path)
+    arch, _, is_lilicorr = _read_gguf_metadata(gguf_path)
+    if is_lilicorr:
+        return build_lilicorr_gguf_config(gguf_path)
     if arch == "dflash" and is_plain_dflash_gguf(gguf_path):
         return build_plain_dflash_gguf_config(gguf_path)
     return GGUF_NATIVE_CONFIG_BUILDERS[arch](gguf_path)
@@ -134,11 +141,24 @@ def build_gguf_generation_config(gguf_path: str):
     an end-of-*message* id must not -- stopping on that truncates the model
     mid-reasoning, before it answers.
     """
-    from gguf import GGUFReader
     from transformers import GenerationConfig
 
-    reader = GGUFReader(gguf_path)
-    meta = {key: field.contents() for key, field in reader.fields.items()}
+    fields = _read_gguf_generation_config(gguf_path)
+    return GenerationConfig(**deepcopy(fields)) if fields is not None else None
+
+
+@lru_cache(maxsize=4)
+def _read_gguf_generation_config(gguf_path: str):
+    from gguf import GGUFReader
+
+    reader = GGUFReader(gguf_path, mode="r")
+    keys = (
+        "tokenizer.ggml.eos_token_id",
+        "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.bos_token_id",
+        "tokenizer.ggml.padding_token_id",
+    )
+    meta = {key: reader.fields[key].contents() for key in keys if key in reader.fields}
 
     stop_ids = []
     for key in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"):
@@ -156,7 +176,7 @@ def build_gguf_generation_config(gguf_path: str):
         fields["bos_token_id"] = int(meta["tokenizer.ggml.bos_token_id"])
     if "tokenizer.ggml.padding_token_id" in meta:
         fields["pad_token_id"] = int(meta["tokenizer.ggml.padding_token_id"])
-    return GenerationConfig(**fields)
+    return fields
 
 
 def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
@@ -175,7 +195,7 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
     from tokenizers import Tokenizer
     from transformers import PreTrainedTokenizerFast
 
-    reader = GGUFReader(gguf_path)
+    reader = GGUFReader(gguf_path, mode="r")
     meta = {key: field.contents() for key, field in reader.fields.items()}
 
     tokens = list(meta["tokenizer.ggml.tokens"])

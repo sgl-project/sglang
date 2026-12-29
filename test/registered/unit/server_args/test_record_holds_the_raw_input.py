@@ -13,10 +13,12 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 import msgspec
 import msgspec.structs
 
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -77,6 +79,9 @@ class TestRecordHoldsTheRawInput(CustomTestCase):
             json.dump(_MINI_CONFIG, handle)
         return path
 
+    @unittest.mock.patch(
+        "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
+    )
     def _resolve(self, **supplied):
         """A fully-resolved record: a real config.json, so the pipeline runs
         past its dummy-model early return."""
