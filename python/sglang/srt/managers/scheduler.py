@@ -910,6 +910,8 @@ class Scheduler(
 
         self.init_rank_consensus_checker()
 
+        if self.tp_worker.model_runner.live_scale is not None:
+            self.tp_worker.model_runner.live_scale.finish_joiner()
         self.is_initializing = False
         self.init_startup_timing_summary()
 
@@ -2607,6 +2609,11 @@ class Scheduler(
                 self._sched_idled = True
                 self.on_idle()
 
+            # Consume sampling/logprob outputs before capture, even on idle DP ranks.
+            if self.tp_worker.model_runner.live_scale is not None:
+                self.tp_worker.model_runner.live_scale.tick()
+                self._maybe_report_active_ranks()
+
             # Update last_batch
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
@@ -2634,8 +2641,10 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            process_last_batch_early = self.should_process_last_batch_early(
-                self.last_batch
+            last_result_pending = bool(self.inflight_steps)
+            process_last_batch_early = (
+                last_result_pending
+                and self.should_process_last_batch_early(self.last_batch)
             )
             if process_last_batch_early:
                 pop_and_process()
@@ -2666,7 +2675,7 @@ class Scheduler(
 
             # Process the last batch
             if self.last_batch:
-                if not process_last_batch_early:
+                if last_result_pending and not process_last_batch_early:
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -2675,7 +2684,21 @@ class Scheduler(
             # Update last_batch
             self.last_batch = batch
 
+            if get_exec().moe.elastic_ep_backend is not None:
+                live_scale = self.tp_worker.model_runner.live_scale
+                if live_scale is not None and live_scale.agreed_target:
+                    # Preparation votes use WORLD too; queue them behind NIXL work.
+                    self.schedule_stream.wait_stream(self.forward_stream)
+                    live_scale.tick(before_admission=self._drain_overlap_results)
+                    self._maybe_report_active_ranks()
+
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _drain_overlap_results(self):
+        while self.inflight_steps:
+            step = self.inflight_steps.popleft()
+            self.process_batch_result(step.batch, step.result)
+        # Keep last_batch for the next tick's prefill merge and filtering.
 
     def should_process_last_batch_early(
         self, last_batch: Optional[ScheduleBatch]
@@ -4888,9 +4911,9 @@ class Scheduler(
             # Buffer mode host-backups nothing, so match_prefix anchors at
             # root; re-anchor on the deepest device node. The anchor is only
             # read for hash/extra-key context here (never locked), so a device
-            # node serves. Cache mode keeps the is_backuped gate below: its
-            # write-through prefix is contiguous from root, so an unbacked
-            # anchor means a guaranteed storage miss.
+            # node serves. Write-through keeps the is_backuped gate below: its
+            # host prefix is contiguous from root, so an unbacked anchor means
+            # a guaranteed storage miss.
             if (
                 buffer_mode
                 and tree_cache.is_root(last_host_node)
@@ -4901,11 +4924,13 @@ class Scheduler(
             matched_len = req.prefix_len + req.host_hit_length
             req.storage_prefetch_last_match_len = matched_len
 
+            # Write-back keeps a host-only suffix below a device-only anchor, and
+            # another writer (e.g. a P/D decode) may have stored that suffix.
             if (
                 tree_cache.is_backuped(last_host_node)
                 or tree_cache.is_root(last_host_node)
                 or (
-                    buffer_mode
+                    (buffer_mode or tree_cache.is_write_back)
                     and tree_cache.get_last_hash_value(last_host_node) is not None
                 )
             ):
@@ -8314,7 +8339,7 @@ class Scheduler(
             self._publish_paused_state()
             return
 
-        if get_schedule().launches_before_result and self.last_batch:
+        if get_schedule().launches_before_result and self.inflight_steps:
             if (
                 self.disaggregation_mode == DisaggregationMode.PREFILL
                 and (req := self.chunked_req) is not None
