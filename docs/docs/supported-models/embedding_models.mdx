@@ -20,13 +20,7 @@ sglang serve \
 
 ### EmbeddingGemma
 
-EmbeddingGemma uses bidirectional attention and is auto-detected, so its best default command is simply:
-
-```bash
-sglang serve --model-path google/embeddinggemma-300m
-```
-
-On CUDA, SGLang automatically uses breakable CUDA graph (BCG) for its full encoder prefill and disables incompatible radix-cache and chunked-prefill behavior. Do not add the deprecated piecewise CUDA graph knobs.
+See the [EmbeddingGemma cookbook](/cookbook/autoregressive/Google/EmbeddingGemma) for launch commands and deployment behavior. Do not add the deprecated piecewise CUDA graph knobs.
 
 ### Nemotron-3-Embed
 
