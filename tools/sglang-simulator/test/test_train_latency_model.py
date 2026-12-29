@@ -305,63 +305,6 @@ def test_pp_rank_filter_excludes_untagged_files_and_rows(tmp_path):
     assert [r[2] for r in rows_legacy] == pytest.approx([0.100])
 
 
-class _PhaseConstReg:
-    last_rows: list[list[float]] = []
-
-    def __init__(self, val: float):
-        self.val = val
-
-    def predict(self, rows):
-        _PhaseConstReg.last_rows = [list(r) for r in rows]
-        return [self.val for _ in rows]
-
-
-def test_v1_and_v2_align_single_token_extend_phase_between_train_and_inference(
-    tmp_path,
-):
-    import joblib
-
-    step_file = tmp_path / "TP0.schedule_batch.jsonl"
-    row = {
-        "forward_mode": 1,
-        "prefill_count": 1,
-        "request_infos": [
-            {"rid": "e1", "extend_input_len": 1, "prefix_indices_len": 1023}
-        ],
-        "iter_latency": 0.080,
-    }
-    step_file.write_text(json.dumps(row) + "\n", encoding="utf-8")
-    batch = ScheduleBatch([ScheduleRequest(1, 1023)], prefill=True, prefill_count=1)
-
-    for schema_name in ("v1", "v2"):
-        rows, _ = trainer.load_rows(
-            [str(step_file)], [1, 2], 30.0, feature_schema=schema_name
-        )
-        assert len(rows) == 1
-        train_feats = rows[0][1]
-        # Both v1 and v2 mark a 1-token EXTEND as prefill (is_decode=0, is_prefill=1).
-        assert train_feats[16:18] == [0, 1]
-
-        feature_names = trainer._resolve_feature_names(rows, schema_name)
-        bundle = {
-            "features": list(feature_names),
-            "model": _PhaseConstReg(0.080),
-            "decode_model": _PhaseConstReg(0.005),
-        }
-        bundle_path = tmp_path / f"phase_{schema_name}.pkl"
-        joblib.dump(bundle, bundle_path)
-
-        # Training-side phase-log predictor selects prefill model (0.080), not decode (0.005).
-        train_pred = trainer.predict_bundle(bundle, trainer.as_arrays(rows)[0])
-        assert train_pred[0] == pytest.approx(0.080)
-
-        # Inference-side MLTimePredictor produces identical features and selects prefill model.
-        ml_pred = MLTimePredictor(None, None, None, str(bundle_path))
-        _PhaseConstReg.last_rows = []
-        assert ml_pred.predict_infer_time(batch) == pytest.approx(0.080)
-        assert _PhaseConstReg.last_rows == [train_feats]
-
-
 def test_dp_step_regressor_decode_extrapolates_sublinearly():
     import numpy as np
     from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
@@ -502,3 +445,60 @@ def test_dp_step_regressor_decode_decouples_kv_and_clamps_peak_kv():
         )[0]
     )
     assert p_far_ood == pytest.approx(p_at_cap, rel=0.0, abs=1e-12)
+
+
+class _PhaseConstReg:
+    last_rows: list[list[float]] = []
+
+    def __init__(self, val: float):
+        self.val = val
+
+    def predict(self, rows):
+        _PhaseConstReg.last_rows = [list(r) for r in rows]
+        return [self.val for _ in rows]
+
+
+def test_v1_and_v2_align_single_token_extend_phase_between_train_and_inference(
+    tmp_path,
+):
+    import joblib
+
+    step_file = tmp_path / "TP0.schedule_batch.jsonl"
+    row = {
+        "forward_mode": 1,
+        "prefill_count": 1,
+        "request_infos": [
+            {"rid": "e1", "extend_input_len": 1, "prefix_indices_len": 1023}
+        ],
+        "iter_latency": 0.080,
+    }
+    step_file.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    batch = ScheduleBatch([ScheduleRequest(1, 1023)], prefill=True, prefill_count=1)
+
+    for schema_name in ("v1", "v2"):
+        rows, _ = trainer.load_rows(
+            [str(step_file)], [1, 2], 30.0, feature_schema=schema_name
+        )
+        assert len(rows) == 1
+        train_feats = rows[0][1]
+        # Both v1 and v2 mark a 1-token EXTEND as prefill (is_decode=0, is_prefill=1).
+        assert train_feats[16:18] == [0, 1]
+
+        feature_names = trainer._resolve_feature_names(rows, schema_name)
+        bundle = {
+            "features": list(feature_names),
+            "model": _PhaseConstReg(0.080),
+            "decode_model": _PhaseConstReg(0.005),
+        }
+        bundle_path = tmp_path / f"phase_{schema_name}.pkl"
+        joblib.dump(bundle, bundle_path)
+
+        # Training-side phase-log predictor selects prefill model (0.080), not decode (0.005).
+        train_pred = trainer.predict_bundle(bundle, trainer.as_arrays(rows)[0])
+        assert train_pred[0] == pytest.approx(0.080)
+
+        # Inference-side MLTimePredictor produces identical features and selects prefill model.
+        ml_pred = MLTimePredictor(None, None, None, str(bundle_path))
+        _PhaseConstReg.last_rows = []
+        assert ml_pred.predict_infer_time(batch) == pytest.approx(0.080)
+        assert _PhaseConstReg.last_rows == [train_feats]

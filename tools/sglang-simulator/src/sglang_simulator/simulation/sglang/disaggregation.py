@@ -12,9 +12,8 @@ import struct
 import sys
 import threading
 import time
-import urllib.request
 from collections import OrderedDict, deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 import zmq
@@ -166,12 +165,6 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
     def __init__(self, host, port):
         from sglang.srt.utils.network import NetworkAddress
 
-        try:
-            from sglang.srt.runtime_context import get_serving
-
-            self.http_port = get_serving().port
-        except Exception:
-            self.http_port = None
         self._listen(NetworkAddress(host, port).to_tcp(), self._serve)
 
     def _serve(self):
@@ -203,7 +196,14 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
             # The socket wait consumed wall time at the previous rates.
             link.advance(time.monotonic())
             if op == b"http_port":
-                self._send(peer, room, str(self.http_port or 0).encode())
+                from sglang.srt.runtime_context import get_serving
+
+                try:
+                    port = get_serving().port
+                except (AttributeError, ValueError):
+                    # A serving namespace may not be published during startup.
+                    port = None
+                self._send(peer, room, str(port or 0).encode())
                 continue
             if op == b"load" and len(payload) == 1:
                 count = int.from_bytes(payload[0], "big")
@@ -511,11 +511,9 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.connect(
                 mgr, NetworkAddress(host, int(port)).to_tcp(), bootstrap_room, b"P"
             )
-            self.start_handoff()
             self.wave_index = 0
             self.estimator = mgr.estimator
             self.page_bytes = mgr.page_bytes
-            self.direct_layout = mgr.direct_layout
 
         def clear(self):
             super().clear()
@@ -527,28 +525,18 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             if self.estimator:
                 self.estimator.finish_request(str(self.bootstrap_room))
 
-        def _pack_wave(self, kv_indices, state_indices=None, *, send_aux=True) -> bytes:
-            if self.direct_layout is None:
-                groups = (len(kv_indices) * self.page_bytes,)
-            else:
-                groups = self.direct_layout.calls(
-                    len(kv_indices), state_indices, send_aux=send_aux
-                )
-            nbytes = sum(groups)
-            work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
-                nbytes, str(self.bootstrap_room), self.wave_index
-            )
-            self.wave_index += 1
-            return _WAVE_TIMES.pack(len(groups) * self.estimator.alpha, work)
-
-        def send(self, kv_indices, state_indices=None, *args, **kwargs):
-            send_aux = kwargs.pop("send_aux", True)
-            kwargs.pop("indices_event", None)
-            super().send(kv_indices, state_indices, *args, **kwargs)
+        def send(self, kv_indices, *args, **kwargs):
+            super().send(kv_indices, *args, **kwargs)
             if self.estimator is not None and self.connection is not None:
-                wave = self._pack_wave(kv_indices, state_indices, send_aux=send_aux)
-                if not self.connection.send(b"wave", self.room, wave):
+                nbytes = len(kv_indices) * self.page_bytes
+                work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
+                    nbytes, str(self.bootstrap_room), self.wave_index
+                )
+                if not self.connection.send(
+                    b"wave", self.room, _WAVE_TIMES.pack(self.estimator.alpha, work)
+                ):
                     self.abort()
+                self.wave_index += 1
 
         def poll(self):
             if self.conclude_state is not None:
@@ -560,6 +548,46 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                         KVPoll.Bootstrapping if state == KVPoll.Transferring else state
                     )
             return self.finish() if self.has_sent else super().poll()
+
+    class DirectSender(Sender):
+        """Submit one wave per segment using its registered buffer groups."""
+
+        peak_send_tokens = 0
+
+        def send(self, kv_indices, state_indices=None, *args, **kwargs):
+            send_aux = kwargs.pop("send_aux", True)
+            kwargs.pop("indices_event", None)
+            # Run the native state transition once. Sender.send would also
+            # charge a page-only wave for this same segment.
+            fake_sender.send(self, kv_indices, state_indices, *args, **kwargs)
+            if self.connection is None:
+                return
+            pages = len(kv_indices)
+            # Handoff floors use main token extent, independent of state bytes.
+            self.peak_send_tokens = max(
+                self.peak_send_tokens, pages * self.kv_mgr.kv_args.page_size
+            )
+            groups = self.kv_mgr.direct_layout.calls(
+                pages, state_indices, send_aux=send_aux
+            )
+            if not groups:
+                return
+            nbytes = sum(groups)
+            work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
+                nbytes, str(self.bootstrap_room), self.wave_index
+            )
+            self.wave_index += 1
+            wave = _WAVE_TIMES.pack(len(groups) * self.estimator.alpha, work)
+            if not self.connection.send(b"wave", self.room, wave):
+                self.abort()
+
+    def create_sender(mgr, bootstrap_addr, bootstrap_room, **kwargs):
+        cls = (
+            DirectSender if getattr(mgr, "direct_layout", None) is not None else Sender
+        )
+        sender = cls(mgr, bootstrap_addr, bootstrap_room, **kwargs)
+        sender.start_handoff()
+        return sender
 
     class Receiver(Handoff, fake_receiver):
         def attach_recompute(self, future: Future) -> None:
@@ -623,7 +651,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
         receiver.connect(mgr, address.to_tcp(), bootstrap_room, b"D")
         return receiver
 
-    return Sender, create_receiver
+    return create_sender, create_receiver
 
 
 _TRANSPORT_HOOKS_INSTALLED = False
@@ -710,6 +738,9 @@ def install_transport_hooks():
                         )
 
         def submit_prefill_recompute(self, kv_receiver, payload: dict) -> None:
+            import urllib.request
+            from concurrent.futures import ThreadPoolExecutor
+
             from sglang.srt.runtime_context import get_parallel
             from sglang.srt.utils.network import NetworkAddress
 

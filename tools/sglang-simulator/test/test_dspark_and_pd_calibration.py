@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from sglang_simulator.simulation.manager import StateManager
+from sglang_simulator.simulation.manager import ConfigManager, StateManager
 from sglang_simulator.simulation.sglang.mem_pool_host import get_transfer_size_per_unit
 from sglang_simulator.simulation.sglang.model_runner import (
     _attach_dspark_draft_swa_layers,
@@ -21,9 +21,15 @@ from sglang_simulator.simulation.sglang.model_runner import (
 
 
 def test_direct_transfer_counts_state_and_aux_only_on_the_final_segment():
+    from sglang_simulator.simulation.sglang import disaggregation as pd
+    from sglang_simulator.simulation.sglang.kv_transfer import KVTransferEstimator
     from sglang_simulator.simulation.sglang.wire_layout import DirectLayout
 
+    from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
+    from sglang.srt.runtime_context import get_parallel
+
     args = SimpleNamespace(
+        page_size=128,
         kv_item_lens=[128, 8],
         state_types=["swa", "c128_state"],
         state_item_lens=[[40, 40], [20]],
@@ -45,6 +51,32 @@ def test_direct_transfer_counts_state_and_aux_only_on_the_final_segment():
     assert layout.calls(2, None) == (272,)
     assert layout.calls(2, [[8], []]) == (272, 80, 40, 8, 40)
     assert layout.calls(0, [[6, 9], [3]], send_aux=False) == (160, 20, 80, 8)
+    # Exercise native sender state and wire timing, including a metadata-only tail.
+    manager = SimpleNamespace(
+        connections={},
+        estimator=KVTransferEstimator({"bandwidth_gbps": 1, "alpha_us": 10}),
+        page_bytes=layout.page_bytes,
+        kv_args=args,
+        direct_layout=layout,
+    )
+    create_sender, _ = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
+    with (
+        get_parallel().override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=0, pp_size=1),
+        patch.object(pd, "_RoomConnection") as link,
+    ):
+        sender = create_sender(manager, "127.0.0.1:8998", 7)
+        sender.send([0, 1])
+        sender.send([], [[8], []])
+        waves = link.return_value.send.call_args_list
+        assert sender.has_sent and sender.peak_send_tokens == 256
+        assert len(waves) == 2
+        assert pd._WAVE_TIMES.unpack(waves[0].args[-1]) == pytest.approx(
+            (10e-6, 272e-9)
+        )
+        assert pd._WAVE_TIMES.unpack(waves[1].args[-1]) == pytest.approx(
+            (40e-6, 168e-9)
+        )
+
     parallel.pp_size = 2
     with pytest.raises(ValueError, match="one-to-one"):
         DirectLayout.from_registration(args, parallel, profile)
@@ -242,6 +274,7 @@ def test_eager_bootstrap_handoff_is_nonblocking_and_completes(monkeypatch):
     )
 
     with (
+        patch.object(ConfigManager, "_raw_config", {}),
         patch.object(disagg, "_decode_endpoint", return_value=decode_endpoint),
         patch("sglang.srt.runtime_context.get_parallel", return_value=par),
     ):
@@ -252,7 +285,7 @@ def test_eager_bootstrap_handoff_is_nonblocking_and_completes(monkeypatch):
                 FakeKVSender, FakeKVReceiver
             )
             p_mgr = SimpleNamespace(
-                connections={}, estimator=None, page_bytes=0, direct_layout=None
+                connections={}, estimator=None, page_bytes=0, pp_local_result=False
             )
             d_mgr = SimpleNamespace(connections={})
             addr = f"127.0.0.1:{prefill_port}"
@@ -386,6 +419,7 @@ def test_decode_retraction_rebootstrap_dispatches_and_is_thread_safe(monkeypatch
         with (
             patch("sglang.srt.runtime_context.get_serving", return_value=serving),
             patch("sglang.srt.runtime_context.get_parallel", return_value=par),
+            patch.object(ConfigManager, "_raw_config", {}),
             patch.object(disagg, "_decode_endpoint", return_value=decode_endpoint),
             patch("sglang.srt.disaggregation.utils", fake_utils, create=True),
             patch(
@@ -412,7 +446,7 @@ def test_decode_retraction_rebootstrap_dispatches_and_is_thread_safe(monkeypatch
                     max_workers=2, thread_name_prefix="sim-rebootstrap"
                 )
                 p_mgr = SimpleNamespace(
-                    connections={}, estimator=None, page_bytes=0, direct_layout=None
+                    connections={}, estimator=None, page_bytes=0, pp_local_result=False
                 )
 
                 # Case 1: Normal dispatch succeeds.

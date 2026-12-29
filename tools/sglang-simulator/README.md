@@ -552,15 +552,6 @@ workers use its bootstrap room to signal Decode allocation and Prefill completio
 Only control messages cross the network. The client receives tokens from Decode
 after Prefill and the simulated KV sends complete.
 
-With `kv_transfer_config`, each native KV send incurs the configured latency
-and bandwidth cost for its page count plus any sampled excursion. Sends within
-a request run serially and can overlap later prefill chunks. While moving data,
-concurrent requests share their Prefill's outgoing bandwidth and their Decode's
-incoming bandwidth. Each transfer runs at the smaller of its two shares, updated
-as transfers start or finish. The fixed per-send latency consumes no bandwidth.
-Transfers with disjoint endpoints proceed independently. With an empty transfer
-config, BLOCKING still waits for Prefill to finish.
-
 For a verified one-to-one direct transfer, `kv_transfer_config.direct_layout`
 can describe the registered buffers. This requires PP, attention TP and
 attention CP of one, `one_to_one: true` and `staging_buffer: false`.
@@ -572,6 +563,15 @@ with matching row widths and an explicitly verified `same_window: true`.
 Each nonempty group incurs one setup delay. State and auxiliary groups are
 charged on the final segment, even if it carries no main pages. Leave out
 `direct_layout` for the existing page-count model.
+
+With `kv_transfer_config`, each native KV send incurs the configured latency
+and bandwidth cost for its page count plus any sampled excursion. Sends within
+a request run serially and can overlap later prefill chunks. While moving data,
+concurrent requests share their Prefill's outgoing bandwidth and their Decode's
+incoming bandwidth. Each transfer runs at the smaller of its two shares, updated
+as transfers start or finish. The fixed per-send latency consumes no bandwidth.
+Transfers with disjoint endpoints proceed independently. With an empty transfer
+config, BLOCKING still waits for Prefill to finish.
 
 ### OFFLINE two-pass benchmark
 
