@@ -23,7 +23,7 @@ from itertools import chain
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
-import torchvision.transforms.functional as F
+import torchvision.transforms.v2.functional as F
 from PIL import Image
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -52,7 +52,7 @@ def _ensure_divide(length: int, divisor: int) -> int:
 
 
 def _to_chw_tensor(image) -> torch.Tensor:
-    """PIL / torch / numpy -> ``(C, H, W)`` float32 in ``[0, 255]``.
+    """PIL / torch / numpy -> ``(C, H, W)`` uint8 or float32.
 
     Image inputs from ``load_mm_data`` are PIL; video frames from sglang's
     video decoder come back as numpy arrays.
@@ -68,12 +68,12 @@ def _to_chw_tensor(image) -> torch.Tensor:
             image = image[:3]
         if image.shape[0] == 1:
             image = image.repeat(3, 1, 1)
-        return image.float()
+        return image if image.dtype == torch.uint8 else image.float()
 
     if isinstance(image, Image.Image):
         if image.mode != "RGB":
             image = image.convert("RGB")
-        return F.pil_to_tensor(image).float()
+        return F.pil_to_tensor(image)
 
     import numpy as np
 
@@ -85,12 +85,14 @@ def _to_chw_tensor(image) -> torch.Tensor:
             t = t[:3]
         if t.shape[0] == 1:
             t = t.repeat(3, 1, 1)
-        return t.float()
+        return t if t.dtype == torch.uint8 else t.float()
 
     raise TypeError(f"Unsupported image type: {type(image)!r}")
 
 
 def _resize(image: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    # Match the source dtype: bicubic clips overshoot for byte images,
+    # while floating-point inputs may contain fractional pixels.
     return F.resize(
         image,
         size=[height, width],
@@ -242,7 +244,7 @@ class MiniCPMV4_6ImageProcessor:
         return 16 if self.use_vit_merger else 4
 
     def _normalize(self, t: torch.Tensor) -> torch.Tensor:
-        t = t * self.rescale_factor
+        t = t.float() * self.rescale_factor
         mean = self.image_mean.to(device=t.device, dtype=t.dtype)
         std = self.image_std.to(device=t.device, dtype=t.dtype)
         return (t - mean) / std
