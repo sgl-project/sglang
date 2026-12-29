@@ -434,8 +434,6 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         name="nemotron_vl",
         mm_processor="sglang.srt.multimodal.processors.nano_nemotron_vl:NanoNemotronVLImageProcessor",
         model_types=frozenset(("nemotron_h_omni",)),
-        # The Python processor resizes with PIL itself; the HF one goes unused.
-        image_processors={"NemotronH_Omni_Reasoning_V3ImageProcessor": "pil"},
         model_dir_resolver=_resolve_nemotron_vl_fields,
         # Rust takes the video frame size and sampling and the EVS pruning rate
         # from Python (RustMmNemotronSpec), not from this list.
@@ -465,6 +463,8 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         ),
         config_keys=frozenset(
             (
+                # Its config loader lifts these fields out of a nested override.
+                "text_config",
                 "image_token_id",
                 "vision_config",
                 "vision_patch_size",

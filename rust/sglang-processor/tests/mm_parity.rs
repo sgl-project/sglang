@@ -668,13 +668,10 @@ fn python_only_inputs_are_client_errors() {
             "audio: declared frame limit exceeded",
         ),
     ] {
-        match result {
-            Err(sglang_processor::ProcessorError::InvalidRequest(message)) => {
-                assert_eq!(message, want)
-            }
-            Err(error) => panic!("{want}: {error}"),
-            Ok(_) => panic!("{want}: served"),
-        }
+        let Err(sglang_processor::ProcessorError::InvalidRequest(message)) = result else {
+            panic!("{want}: not a client error");
+        };
+        assert_eq!(message, want);
     }
 }
 

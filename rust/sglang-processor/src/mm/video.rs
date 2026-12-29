@@ -72,22 +72,6 @@ pub enum SourceFrames {
     Muse(MuseSparkVideoSpec),
 }
 
-impl VideoPolicy {
-    /// Only `glm4v.py` reads a chat video's hints (`preprocess_kwargs`) and takes token
-    /// budgets, which this pipeline ignores: dynamo-multimodal has no per-request budget.
-    pub fn takes_glm_hints(&self) -> bool {
-        matches!(self, Self::AtSource(SourceFrames::Glm { .. }))
-    }
-
-    /// These processors hand a `/generate` video object to `load_video`, which refuses it.
-    pub fn refuses_objects(&self) -> bool {
-        matches!(
-            self,
-            Self::AtSource(SourceFrames::Nemotron { .. } | SourceFrames::Muse(_))
-        )
-    }
-}
-
 impl SourceFrames {
     /// The frames kept under `hints`, from torchcodec's `len()` and `average_fps`.
     pub(crate) fn select(

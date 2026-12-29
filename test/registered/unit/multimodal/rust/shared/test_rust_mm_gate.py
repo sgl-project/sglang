@@ -70,15 +70,11 @@ def _host(*, hf_config, processor, tokenizer_path="dummy", **server_args):
 
 
 # preprocessor_config.json holds the video size that Nemotron's config.json lacks.
-NEMOTRON_IMAGE_PROCESSOR = type(
-    "NemotronH_Omni_Reasoning_V3ImageProcessor",
-    (),
-    {
-        "to_dict": lambda self: {
-            "video_target_num_patches": 1024,
-            "video_maintain_aspect_ratio": True,
-        }
-    },
+NEMOTRON_IMAGE_PROCESSOR = SimpleNamespace(
+    to_dict=lambda: {
+        "video_target_num_patches": 1024,
+        "video_maintain_aspect_ratio": True,
+    }
 )
 NEMOTRON_IDS = {"<image>": 18, "<img>": 19, "</img>": 20}
 MUSE_SPARK_IDS = {
@@ -116,7 +112,7 @@ MODEL_DIR_FAMILIES = {
         ),
         Mock(
             spec=ProcessorMixin,
-            image_processor=NEMOTRON_IMAGE_PROCESSOR(),
+            image_processor=NEMOTRON_IMAGE_PROCESSOR,
             tokenizer=SimpleNamespace(convert_tokens_to_ids=NEMOTRON_IDS.__getitem__),
         ),
     ),
@@ -249,6 +245,7 @@ class TestRustMmGate(CustomTestCase):
             # Rust takes the EVS pruning rate from Python.
             ("nemotron_vl", override, '{"video_pruning_rate": 0.0}', False),
             ("deepseek_v41", override, '{"vision_max_n_token": 64}', True),
+            ("deepseek_v41", override, '{"text_config": {"image_token_id": 5}}', True),
             ("inkling", override, '{"image_token_id": 5}', True),
             # Neither side reads config.json's image_token_id: both take <|patch|>.
             ("muse_spark", override, '{"image_token_id": 5}', False),

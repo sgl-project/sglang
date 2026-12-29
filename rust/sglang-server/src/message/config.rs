@@ -1636,21 +1636,23 @@ impl MmSpec {
         })
     }
 
-    /// The input kinds the built-in worker serves.
+    /// The input kinds the built-in worker serves; none for a spec its family refuses.
     #[getter]
-    fn modalities(&self) -> Vec<&'static str> {
-        if self.audio.is_some() {
-            return vec!["audio"];
-        }
-        let mut kinds = vec!["image"];
-        if self.video.is_some() {
-            kinds.push("video");
-        }
-        let pipeline = sglang_processor::MmProcessor::from_spec(self.pipeline.clone(), None);
-        if pipeline.is_ok_and(|pipeline| pipeline.takes_audio()) {
-            kinds.push("audio");
-        }
-        kinds
+    pub(crate) fn modalities(&self) -> Vec<&'static str> {
+        use sglang_processor::dynamo_multimodal::processor::Modality;
+        use sglang_processor::dynamo_multimodal::registry::build_processor;
+        let Ok(family) = build_processor(self.pipeline.clone()) else {
+            return Vec::new();
+        };
+        let takes = family.capabilities();
+        [
+            ("image", Modality::Image),
+            ("video", Modality::Video),
+            ("audio", Modality::Audio),
+        ]
+        .into_iter()
+        .filter_map(|(name, modality)| takes.supports(modality).then_some(name))
+        .collect()
     }
 }
 
@@ -1891,29 +1893,6 @@ mod tests {
         };
         assert_eq!(sa.bind(), "[::]:30001");
         assert_eq!(ServerArgs::default().bind(), "127.0.0.1:30000");
-    }
-
-    /// Python serves a declared modality the spec lacks on its own path, so the spec
-    /// reports every modality its family takes: Muse Spark Omni's audio among them.
-    #[test]
-    fn mm_spec_reports_each_modality_its_family_takes() {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../sglang-processor/tests/fixtures/mm_parity/muse-spark-open-816b-a42b-quark-mxfp4"
-        );
-        let (pipeline, video) = sglang_processor::spec_from_model_dir(
-            std::path::Path::new(dir),
-            MmResample::Pil.into(),
-            None,
-        )
-        .unwrap();
-        let muse = MmSpec {
-            feature_shm: false,
-            pipeline,
-            video,
-            audio: None,
-        };
-        assert_eq!(muse.modalities(), ["image", "video", "audio"]);
     }
 
     #[test]

@@ -12,9 +12,9 @@ use futures::future::BoxFuture;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use sglang_mm::pipeline::{Tensor, TensorData};
-use sglang_processor::MmOutput;
 use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits as AudioDecodeLimits;
 use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOutput};
+use sglang_processor::{MmOutput, SourceFrames, VideoPolicy};
 
 use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
@@ -309,6 +309,8 @@ struct BuiltinMmProcessor {
     /// Encodes the text an expansion inserts, such as a video's timestamps; `None`
     /// (no tokenizer, as under `skip_tokenizer_init`) refuses video.
     text: Option<ExpansionText>,
+    /// `kimi_common.py` takes an image's identity from its processor, never from a caller.
+    refuses_caller_hashes: bool,
 }
 
 /// Admission data for a single audio item with a start/pad/end placeholder.
@@ -360,6 +362,9 @@ impl MmProcessor for BuiltinMmProcessor {
     }
 
     fn check_media(&self, mm: &MmData) -> Result<(), String> {
+        if self.refuses_caller_hashes && !mm.mm_hashes.is_empty() {
+            return Err("Caller-supplied mm_hashes are not supported for Kimi.".into());
+        }
         if self.audio.is_some() {
             if mm.audio_data.len() != 1 || !mm.image_data.is_empty() || !mm.video_data.is_empty() {
                 return Err(
@@ -381,13 +386,20 @@ impl MmProcessor for BuiltinMmProcessor {
             return Err("unsupported audio input type: an audio object".into());
         }
         let video_policy = self.pipeline.video_policy();
-        let takes_budgets =
-            video_policy.is_some_and(sglang_processor::VideoPolicy::takes_glm_hints);
+        // GLM's budgets are ignored: dynamo-multimodal has no per-request budget. The
+        // object-refusing processors hand a video to `load_video`, which takes no object.
+        let (takes_budgets, refuses_objects) = match video_policy {
+            Some(VideoPolicy::AtSource(SourceFrames::Glm { .. })) => (true, false),
+            Some(VideoPolicy::AtSource(SourceFrames::Nemotron { .. } | SourceFrames::Muse(_))) => {
+                (false, true)
+            }
+            Some(VideoPolicy::Qwen(_)) | None => (false, false),
+        };
         for item in &mm.video_data {
             let MmItem::Ref { hints, .. } = item else {
                 continue;
             };
-            if video_policy.is_some_and(sglang_processor::VideoPolicy::refuses_objects) {
+            if refuses_objects {
                 return Err("unsupported video input type: a video object".into());
             }
             let refused = |field| Err(format!("video input does not take the `{field}` hint"));
@@ -598,6 +610,7 @@ impl MmContext {
             }),
             (Some(_), _) => return Err("audio limits require an audio processor".into()),
         };
+        let refuses_caller_hashes = matches!(spec.pipeline, ProcessorSpec::KimiK25(_));
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -605,6 +618,7 @@ impl MmContext {
                 pipeline,
                 audio,
                 text: tokenizer.map(ExpansionText),
+                refuses_caller_hashes,
             }),
             feature_shm: spec.feature_shm,
             limits: None,
@@ -1536,11 +1550,6 @@ mod tests {
         let mut encoded = encode_output(output).unwrap();
         assert!(encoded.result.mrope.is_none());
         let item = encoded.result.items.remove(0);
-        assert_eq!(item.feature.shape, [3, 1, 1, 2]);
-        let TensorData::Bf16(carried) = &item.feature.data else {
-            panic!("bf16 stays bf16");
-        };
-        assert_eq!(carried, &bits);
         assert!(item.model_specific_data.is_empty());
         let buffers = place_features(vec![item.feature], false, |_| unreachable!());
         assert_eq!(buffers[0].shape, [3, 1, 1, 2]);
@@ -1576,13 +1585,6 @@ mod tests {
             audio: None,
         };
         let ctx = MmContext::new(spec, None).unwrap();
-        let video = |hints| MmData {
-            video_data: vec![MmItem::Ref {
-                url: "v".into(),
-                hints,
-            }],
-            ..Default::default()
-        };
         let unread = crate::message::multimodal::MediaHints {
             unread: vec!["max_pixels"],
             ..Default::default()
@@ -1627,25 +1629,26 @@ mod tests {
         Arc::new(sglang_processor::DynamoTokenizer::new(words.clone(), words))
     }
 
-    /// The pipeline of a `mm_parity` fixture checkpoint.
-    fn checkpoint(name: &str) -> MmContext {
+    /// The spec of a `mm_parity` fixture checkpoint.
+    fn checkpoint(name: &str) -> MmSpec {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../sglang-processor/tests/fixtures/mm_parity")
             .join(name);
         let resample = crate::message::config::MmResample::Pil.into();
         let (pipeline, video) =
             sglang_processor::spec_from_model_dir(&dir, resample, None).unwrap();
-        let spec = MmSpec {
+        MmSpec {
             feature_shm: false,
             pipeline,
             video,
             audio: None,
-        };
-        MmContext::new(spec, Some(tokenizer())).unwrap()
+        }
     }
 
     fn muse_spark() -> MmContext {
-        checkpoint("muse-spark-open-816b-a42b-quark-mxfp4")
+        let spec = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4");
+        assert_eq!(spec.modalities(), ["image", "video", "audio"]);
+        MmContext::new(spec, Some(tokenizer())).unwrap()
     }
 
     fn video(hints: MediaHints) -> MmData {
@@ -1662,7 +1665,7 @@ mod tests {
     /// the budgets and ignores them.
     #[test]
     fn glm_reads_chat_video_hints() {
-        let glm = checkpoint("glm-5.3-flash");
+        let glm = MmContext::new(checkpoint("glm-5.3-flash"), Some(tokenizer())).unwrap();
         let check = |per_frame, total, unread| {
             glm.processor.check_media(&video(MediaHints {
                 max_tokens_per_frame: per_frame,
@@ -1688,6 +1691,32 @@ mod tests {
         ] {
             assert_eq!(result, Err(error.into()));
         }
+    }
+
+    /// As `kimi_common.py::reject_caller_image_identity`.
+    #[test]
+    fn kimi_refuses_caller_hashes() {
+        let pipeline = serde_json::json!({
+            "family": "kimi_k25", "image_token_id": 1, "patch_size": 14, "merge_kernel_size": 2,
+            "in_patch_limit": 16384, "patch_limit_on_one_side": 512,
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+        });
+        let spec = MmSpec {
+            feature_shm: false,
+            pipeline: serde_json::from_value(pipeline).unwrap(),
+            video: None,
+            audio: None,
+        };
+        let kimi = MmContext::new(spec, None).unwrap();
+        let hashed = MmData {
+            image_data: vec![MmItem::Source("i".into())],
+            mm_hashes: vec!["2a".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            kimi.processor.check_media(&hashed),
+            Err("Caller-supplied mm_hashes are not supported for Kimi.".into())
+        );
     }
 
     /// Python's `load_video` refuses a `/generate` video object.

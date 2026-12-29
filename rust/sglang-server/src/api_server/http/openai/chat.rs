@@ -3345,9 +3345,8 @@ mod tests {
         );
     }
 
-    /// Python copies a `video_url`'s `GLM_MEDIA_CONFIG_KEYS`, as its request model coerced
-    /// them, into `preprocess_kwargs`, and drops its other keys, a `file` key among them. Only
-    /// GLM's processor reads them.
+    /// Python keeps only a `video_url`'s `GLM_MEDIA_CONFIG_KEYS`, as its request model coerced
+    /// them, in `preprocess_kwargs`. Only GLM's processor reads them.
     #[tokio::test]
     async fn chat_video_carries_glm_keys_as_preprocess_hints() {
         const V: &str = "data:video/mp4;base64,QQ==";

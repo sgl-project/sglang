@@ -75,7 +75,9 @@ pub fn spec_from_model_dir(
             ..
         }) => Some(SourceFrames::Muse(video.clone())),
         ProcessorSpec::MuseSparkOmni(_) | ProcessorSpec::MuseSpark(_) => {
-            return Err("SGLang's Muse Spark takes video and audio".into());
+            return Err(
+                "muse_spark: SGLang needs the checkpoint's video and audio settings".into(),
+            );
         }
         _ => None,
     };
