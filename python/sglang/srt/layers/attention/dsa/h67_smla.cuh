@@ -189,7 +189,7 @@ __device__ __forceinline__ float q_e4m3(float x) {
 }
 
 // W warps gather and score T / W tokens each (multiple of 16); every warp then runs P.V for 512 / W latent dims.
-template <int T, int W, int MB = 1, int NH = 16, bool CM = false>
+template <int T, int W, int MB = 1, int NH = 16, bool CM = false, bool Direct = false, bool Reg = false>
 __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_constant__ Params p) {
   static_assert(W == 4 || W == 8 || W == 16, "4, 8 or 16 warps");
   static_assert(T % (16 * W) == 0, "16-token m-tiles per warp");
@@ -205,17 +205,32 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
   CmSmem<NH>& cm = *reinterpret_cast<CmSmem<NH>*>(smem_raw + cm_offset<T, W, NH>());
   const int split = blockIdx.x, row = blockIdx.y;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
-  const bool f_fma = p.flags & 1, f_lq = p.flags & 2, f_run = p.flags & 4, f_bfp = p.flags & 8, f_nq = p.flags & 16;
-  const bool f_own = p.flags & 32, f_fold = p.flags & 64;
-  unsigned long long* dbg = p.dbg ? p.dbg + 8 * (static_cast<int64_t>(row) * p.splits + split) : nullptr;
+  static_assert(!Direct || ((NH == 16 || NH == 8) && W == 8 && T == 128 && !CM));
+  static_assert(!Reg || Direct);
+  constexpr bool Split = Direct && NH == 8;
+  const int head0 = Split ? 8 * blockIdx.z : 0;
+  int reg_slot = -1;
+  unsigned reg_mask = 0;
+  const int flags = Direct ? 609 : p.flags;
+  const bool f_fma = flags & 1, f_lq = flags & 2, f_run = flags & 4, f_bfp = flags & 8, f_nq = flags & 16;
+  const bool f_own = flags & 32, f_fold = flags & 64;
+  unsigned long long* dbg = p.dbg && !head0 ? p.dbg + 8 * (static_cast<int64_t>(row) * p.splits + split) : nullptr;
   if (dbg && tid == 0) dbg[0] = gtimer();
-  const bool f_bulk = p.flags & 512;
+  const bool f_bulk = flags & 512;
   static_assert(W * kMt <= 16, "B1: at most 16 m-tile barriers");
-  if (f_bulk && tid < W * kMt) mbar_init(&s.bar[tid], 1);
-  if (f_bulk && tid == 0) mbar_init_fence();
+  if constexpr (Direct) {
+    if (lane == 0) {
+      mbar_init(&s.bar[warp], 1);
+      mbar_init_fence();
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+  } else {
+    if (f_bulk && tid < W * kMt) mbar_init(&s.bar[tid], 1);
+    if (f_bulk && tid == 0) mbar_init_fence();
+  }
 
   pdl_trigger();
-  if (p.pf_bytes[0] > 0 || p.pf_bytes[1] > 0) {
+  if (!head0 && (p.pf_bytes[0] > 0 || p.pf_bytes[1] > 0)) {
     // CTA c of n prefetches [c*chunk, (c+1)*chunk) of each region, 32 KB per thread-issued request.
     const int64_t n = static_cast<int64_t>(gridDim.x) * gridDim.y, c = static_cast<int64_t>(row) * gridDim.x + split;
 #pragma unroll
@@ -234,38 +249,57 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
   if (dbg && tid == 0) dbg[1] = gtimer();
 
   const int32_t* sel = p.selected + row * p.sel_stride + split * T;
-  int slots_r[(T + kThreads - 1) / kThreads];
+  const uint8_t* q = p.q + row * p.q_stride + head0 * kDim;
+  if constexpr (Direct) {
+    // The same warp reads 16 slots, validates them, and issues their bulk
+    // copies. Start Q movement before waiting for the page table.
+    const int j = warp * 16 + lane, col = split * T + j;
+    const int raw = (lane < 16 && col < p.cols) ? ld_coherent(sel + j) : -1;
+    const int len = ld_coherent(p.lengths + row);
 #pragma unroll
-  for (int i = 0; i < (T + kThreads - 1) / kThreads; ++i) {  // issued together with the length load
-    const int j = tid + i * kThreads, col = split * T + j;
-    slots_r[i] = (j < T && col < p.cols) ? ld_coherent(sel + j) : -1;
-  }
-  const int len = min(ld_coherent(p.lengths + row), p.cols);
+    for (int c = tid; c < NH * (kDim / 16); c += kThreads)
+      cp_async16(&s.q[c / (kDim / 16)][(c % (kDim / 16)) * 16], q + c * 16);
+    reg_slot = col < len && raw >= 0 && raw < p.num_slots ? raw : -1;
+    if constexpr (!Reg) {
+      if (lane < 16) s.slot[j] = reg_slot;
+    }
+    __syncwarp();
+  } else {
+    int slots_r[(T + kThreads - 1) / kThreads];
 #pragma unroll
-  for (int i = 0; i < (T + kThreads - 1) / kThreads; ++i) {
-    const int j = tid + i * kThreads, col = split * T + j, slot = slots_r[i];
-    if (j < T) s.slot[j] = (col < len && slot >= 0 && slot < p.num_slots) ? slot : -1;
+    for (int i = 0; i < (T + kThreads - 1) / kThreads; ++i) {  // issued together with the length load
+      const int j = tid + i * kThreads, col = split * T + j;
+      slots_r[i] = (j < T && col < p.cols) ? ld_coherent(sel + j) : -1;
+    }
+    const int len = min(ld_coherent(p.lengths + row), p.cols);
+#pragma unroll
+    for (int i = 0; i < (T + kThreads - 1) / kThreads; ++i) {
+      const int j = tid + i * kThreads, col = split * T + j, slot = slots_r[i];
+      if (j < T) s.slot[j] = (col < len && slot >= 0 && slot < p.num_slots) ? slot : -1;
+    }
+    for (int c = tid; c < NH * (kDim / 16); c += kThreads) {
+      cp_async16(&s.q[c / (kDim / 16)][(c % (kDim / 16)) * 16], q + c * 16);
+    }
+    __syncthreads();
   }
-  const uint8_t* q = p.q + row * p.q_stride;
-  for (int c = tid; c < NH * (kDim / 16); c += kThreads) {
-    cp_async16(&s.q[c / (kDim / 16)][(c % (kDim / 16)) * 16], q + c * 16);
-  }
-  __syncthreads();
   if (f_bulk) {
     cp_async_commit();  // the Q group
 #pragma unroll
     for (int mt = 0; mt < kMt; ++mt) {
       const int r0 = warp * kTw + mt * 16;
-      const int slot = lane < 16 ? s.slot[r0 + lane] : -1;
+      const int slot = Reg ? reg_slot : (lane < 16 ? s.slot[r0 + lane] : -1);
       const unsigned vm = __ballot_sync(0xffffffffu, slot >= 0);
+      if constexpr (Reg) reg_mask = vm;
       if (lane == 0) mbar_expect_tx(&s.bar[warp * kMt + mt], 512u * __popc(vm));
       __syncwarp();
       if (slot >= 0) bulk_row(&s.kv[r0 + lane][0], p.kv + static_cast<int64_t>(slot) * kDim, 512u, &s.bar[warp * kMt + mt]);
-      // rows without a slot: zero (generic stores, ordered by the __syncthreads below)
+      // Omit the sixteen per-row checks on the common full tile.
+      if (!Reg || vm != 0xffffu) {
 #pragma unroll
-      for (int i = 0; i < 16 * (kDim / 16) / 32; ++i) {
-        const int c = lane + 32 * i, r = c / (kDim / 16), col = (c % (kDim / 16)) * 16;
-        if (!((vm >> r) & 1u)) *reinterpret_cast<uint4*>(&s.kv[r0 + r][col]) = make_uint4(0, 0, 0, 0);
+        for (int i = 0; i < 16 * (kDim / 16) / 32; ++i) {
+          const int c = lane + 32 * i, r = c / (kDim / 16), col = (c % (kDim / 16)) * 16;
+          if (!((vm >> r) & 1u)) *reinterpret_cast<uint4*>(&s.kv[r0 + r][col]) = make_uint4(0, 0, 0, 0);
+        }
       }
     }
   } else {
@@ -344,7 +378,8 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 #pragma unroll
   for (int mt = 0; mt < kMt; ++mt) {
     const int r = warp * kTw + mt * 16 + g;
-    const bool v0 = s.slot[r] >= 0, v1 = s.slot[r + 8] >= 0;
+    const bool v0 = Reg ? ((reg_mask >> g) & 1u) : s.slot[r] >= 0;
+    const bool v1 = Reg ? ((reg_mask >> (g + 8)) & 1u) : s.slot[r + 8] >= 0;
 #pragma unroll
     for (int nt = 0; nt < kNt; ++nt)
 #pragma unroll
@@ -412,19 +447,33 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
       const float lsc = f_fold ? log2f(p.p_scale) : 0.f;
       const float nmu = f_fma ? fmaf(-u, p.scale_log2, lsc) : lsc - u;
       const int h = 8 * nt + 2 * t + k;
+      if constexpr (Direct) {
+        const float lo = ex2(fmaf(sc[0][nt][k], p.scale_log2, nmu));
+        const float hi = ex2(fmaf(sc[0][nt][k + 2], p.scale_log2, nmu));
+        ls[nt][k] = lo + hi;
+        // Round the pair together. Keep the original FP16 P.V dot product.
+        uint16_t pair;
+        uint32_t half2;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(pair) : "f"(hi), "f"(lo));
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(half2) : "h"(pair));
+        const int i = h * kPh + warp * 16 + g;
+        ph[i] = __ushort_as_half(half2);
+        ph[i + 8] = __ushort_as_half(half2 >> 16);
+      } else {
 #pragma unroll
-      for (int mt = 0; mt < kMt; ++mt)
+        for (int mt = 0; mt < kMt; ++mt)
 #pragma unroll
-        for (int hi = 0; hi < 2; ++hi) {
-          const int e = 2 * hi + k;
-          const int r = warp * kTw + mt * 16 + g + 8 * hi;
-          const float x = sc[mt][nt][e];
-          const float pr = ex2(f_fma ? fmaf(x, p.scale_log2, nmu) : x + nmu);
-          const float ps = f_fold ? pr : pr * p.p_scale;
-          const float pq = f_nq ? ps : q_e4m3(ps);
-          ls[nt][k] += f_lq ? pq : ps;
-          ph[h * kPh + r] = __float2half_rn(pq);
-        }
+          for (int hi = 0; hi < 2; ++hi) {
+            const int e = 2 * hi + k;
+            const int r = warp * kTw + mt * 16 + g + 8 * hi;
+            const float x = sc[mt][nt][e];
+            const float pr = ex2(f_fma ? fmaf(x, p.scale_log2, nmu) : x + nmu);
+            const float ps = f_fold ? pr : pr * p.p_scale;
+            const float pq = f_nq ? ps : q_e4m3(ps);
+            ls[nt][k] += f_lq ? pq : ps;
+            ph[h * kPh + r] = __float2half_rn(pq);
+          }
+      }
     }
 #pragma unroll
   for (int o = 4; o < 32; o <<= 1)
@@ -454,7 +503,9 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
         for (int nt = 0; nt < kNt; ++nt)
 #pragma unroll
           for (int e = 0; e < 4; ++e) o[tl][j][hb][nt][e] = 0.f;
-  if (f_bulk) {
+  // In Direct mode all eight issuing warps have already acquired their
+  // own tile before both CTA-wide barriers preceding P.V.
+  if (f_bulk && !Direct) {
 #pragma unroll
     for (int b = 0; b < W * kMt; ++b) mbar_wait0(&s.bar[b]);
   }
@@ -486,7 +537,8 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
   }
 
   // Combine tiles (alpha_t = ex2(m_t - m_last) with the running max; 1 otherwise) and write.
-  const int64_t base = (static_cast<int64_t>(row) * p.splits + split) * NH;
+  // Keep the same [row, split, 16, 512] partial and [row, split, 16, 2] stats layouts.
+  const int64_t base = (static_cast<int64_t>(row) * p.splits + split) * (Split ? 16 : NH) + head0;
 #pragma unroll
   for (int nt = 0; nt < kNt; ++nt)
 #pragma unroll
@@ -983,18 +1035,62 @@ struct MuvParams {
   float out_scale, scale_log2;
   int heads;
 };
-template <int VS, int WT>
+// Six-query TP4 has exactly 17 splits. Distribute the summary statistics
+// and exp2 over one warp instead of evaluating all 17 in each thread.
+// Keep the sum over K tiles in ascending order, including skipped entries.
+__device__ __forceinline__ float merge17(const MuvParams& p, int base, int d, float (&acc)[4]) {
+  constexpr int NH = 16, NS = 17;
+  const int lane = threadIdx.x % 32;
+  const float2 st = lane < NS ? p.stats[base + lane * NH] : make_float2(-INFINITY, 0.f);
+  float4 val[NS];
+#pragma unroll
+  for (int c = 0; c < NS; ++c) {
+    const float* src = p.partial + (base + c * NH) * kDim + d;
+    // Keep every independent L2 read in flight before the warp reduction.
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(val[c].x), "=f"(val[c].y), "=f"(val[c].z), "=f"(val[c].w)
+                 : "l"(src) : "memory");
+  }
+  __syncwarp();
+  float mx = st.x;
+#pragma unroll
+  for (int bit = 1; bit < 32; bit *= 2)
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, bit));
+  float weight = st.x == -INFINITY ? -1.f : ex2((st.x - mx) * p.scale_log2);
+  float den = 0.f;
+  acc[0] = acc[1] = acc[2] = acc[3] = 0.f;
+#pragma unroll
+  for (int c = 0; c < NS; ++c) {
+    const float w = __shfl_sync(0xffffffffu, weight, c);
+    const float l = __shfl_sync(0xffffffffu, st.y, c);
+    if (w >= 0.f) {
+      acc[0] += w * val[c].x;
+      acc[1] += w * val[c].y;
+      acc[2] += w * val[c].z;
+      acc[3] += w * val[c].w;
+      den += w * l;
+    }
+  }
+  return den;
+}
+
+// TP4 six-row verify: load each 64x512 weight slice once for R rows.
+// Each 128-thread group merges one latent row. All 8 projection warps
+// use all R live rows in their MMA tile, retaining the original split order.
+template <int VS, int WT, int R = 1>
 struct MuvSmem {
   __nv_bfloat16 w[WT ? VS : kDim][WT ? kUvAPitch : VS + 8];
-  __nv_bfloat16 a[2][kUvAPitch];  // row 0: the merged latent, row 1: zeros
+  __nv_bfloat16 a[R + 1][kUvAPitch];  // R merged latents, then the zero row
 };
-template <int VS, int WT, int KS>
-__global__ void __launch_bounds__(128) h67_muv_kernel(const __grid_constant__ MuvParams p) {
+template <int VS, int WT, int KS, int R = 1, bool WM = false>
+__global__ void __launch_bounds__(128 * R) h67_muv_kernel(const __grid_constant__ MuvParams p) {
   static_assert(VS == 32 || VS == 64, "v slice 32 or 64");
-  constexpr int kNtw = VS / 32;  // 8-wide n-tiles per warp
+  static_assert(R == 1 || ((R == 2 || R == 3) && WT == 1 && VS == 64));
+  constexpr int kNtw = R == 1 ? VS / 32 : 1;  // 8-wide n-tiles per warp
   extern __shared__ __align__(128) uint8_t smem_raw[];
-  MuvSmem<VS, WT>& s = *reinterpret_cast<MuvSmem<VS, WT>*>(smem_raw);
-  const int j = blockIdx.x, h = blockIdx.y, r = blockIdx.z, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  MuvSmem<VS, WT, R>& s = *reinterpret_cast<MuvSmem<VS, WT, R>*>(smem_raw);
+  const int j = blockIdx.x, h = blockIdx.y, r = blockIdx.z * R, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int row = tid / 128, x = tid % 128;
   const int g = lane / 4, t = lane % 4;
   const bool f_fma = p.flags & 1;
   pdl_trigger();
@@ -1008,26 +1104,30 @@ __global__ void __launch_bounds__(128) h67_muv_kernel(const __grid_constant__ Mu
   } else {
     const __nv_bfloat16* wsrc = p.w + (static_cast<int64_t>(h) * kV + VS * j) * kDim;
 #pragma unroll
-    for (int i = 0; i < kDim * VS / 8 / 128; ++i) {
-      const int c = tid + 128 * i, rr = c / (kDim / 8), col = (c % (kDim / 8)) * 8;
+    for (int c = tid; c < kDim * VS / 8; c += 128 * R) {
+      const int rr = c / (kDim / 8), col = (c % (kDim / 8)) * 8;
       cp_async16(&s.w[rr][col], wsrc + static_cast<int64_t>(rr) * kDim + col);
     }
   }
   cp_async_commit();
-  for (int c = tid; c < kUvAPitch / 8; c += 128) *reinterpret_cast<uint4*>(&s.a[1][8 * c]) = make_uint4(0, 0, 0, 0);
+  for (int c = tid; c < kUvAPitch / 8; c += 128 * R) *reinterpret_cast<uint4*>(&s.a[R][8 * c]) = make_uint4(0, 0, 0, 0);
   pdl_wait();
   {
     float acc[4];
-    const int64_t base = static_cast<int64_t>(r) * p.splits * p.heads + h;
-    const float den = merge_vals<4, KS>(p.partial, p.stats, base, p.splits, 4 * tid, f_fma, false, p.scale_log2, acc, p.heads);
+    const int64_t base = static_cast<int64_t>(r + row) * p.splits * p.heads + h;
+    const float den = WM ? merge17(p, static_cast<int>(base), 4 * x, acc)
+                         : merge_vals<4, KS>(p.partial, p.stats, base, p.splits, 4 * x, f_fma, false, p.scale_log2, acc, p.heads);
     const float sc = den > 0.f ? p.out_scale / den : 0.f;
     __nv_bfloat162 o2[2] = {__floats2bfloat162_rn(acc[0] * sc, acc[1] * sc), __floats2bfloat162_rn(acc[2] * sc, acc[3] * sc)};
-    *reinterpret_cast<uint2*>(&s.a[0][4 * tid]) = *reinterpret_cast<uint2*>(o2);
+    *reinterpret_cast<uint2*>(&s.a[row][4 * x]) = *reinterpret_cast<uint2*>(o2);
   }
   cp_async_wait<0>();
   __syncthreads();
+  // In R=3 the last four warps only participate in the merge.
+  // There are no CTA barriers or dependent shared-memory stores below.
+  if (warp >= VS / (8 * kNtw)) return;
   const int mi = lane / 8, lr = lane % 8;
-  const int arow = ((mi & 1) * 8 + lr) == 0 ? 0 : 1;
+  const int arow = min((mi & 1) * 8 + lr, R);
   float sum[kNtw][4];
 #pragma unroll
   for (int n = 0; n < kNtw; ++n)
@@ -1064,11 +1164,11 @@ __global__ void __launch_bounds__(128) h67_muv_kernel(const __grid_constant__ Mu
 #pragma unroll
       for (int e = 0; e < 4; ++e) sum[n][e] += acc[n][e];
   }
-  if (g == 0) {
+  if (g < R) {
 #pragma unroll
     for (int n = 0; n < kNtw; ++n) {
       const int v = h * kV + VS * j + 8 * (kNtw * warp + n) + 2 * t;
-      *reinterpret_cast<__nv_bfloat162*>(p.out + r * p.out_stride + v) = __floats2bfloat162_rn(sum[n][0], sum[n][1]);
+      *reinterpret_cast<__nv_bfloat162*>(p.out + (r + g) * p.out_stride + v) = __floats2bfloat162_rn(sum[n][0], sum[n][1]);
     }
   }
 }
@@ -1106,6 +1206,14 @@ struct Binding {
                           const int64_t heads = kHeads) {
     using namespace sglang::host;
     RuntimeCheck(heads == 8 || heads == 16, "h67 smla: 8 or 16 heads per rank, got ", heads);
+    if (heads == 16 && flags == (609 | 65536 | 131072) && tokens == 128 && warps == 8)
+      return f(h67_smla_kernel<128, 8, 1, 8, false, true, false>, sizeof(Smem<128, 8, 8>), 8);
+    if (heads == 16 && flags == (609 | 65536 | 262144) && tokens == 128 && warps == 8)
+      return f(h67_smla_kernel<128, 8, 1, 16, false, true, true>, sizeof(Smem<128, 8, 16>), 8);
+    if (heads == 16 && flags == (609 | 65536 | 393216) && tokens == 128 && warps == 8)
+      return f(h67_smla_kernel<128, 8, 1, 8, false, true, true>, sizeof(Smem<128, 8, 8>), 8);
+    if (heads == 16 && flags == (609 | 65536) && tokens == 128 && warps == 8)
+      return f(h67_smla_kernel<128, 8, 1, 16, false, true>, sizeof(Smem<128, 8, 16>), 8);
     if (heads == 8) return with_kernel_h<8>(tokens, warps, f, flags);
     return with_kernel_h<16>(tokens, warps, f, flags);
   }
@@ -1147,7 +1255,9 @@ struct Binding {
              {pf0_bytes, pf1_bytes}};
     with_kernel(tokens, warps, [&](auto kernel, size_t bytes, int w) {
       CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
-      LaunchKernel(dim3(static_cast<unsigned>(splits), static_cast<unsigned>(rows)), 32 * w, kv.device(), bytes)
+      const bool split_heads = heads == 16 && tokens == 128 && warps == 8 &&
+          (flags == (609 | 65536 | 131072) || flags == (609 | 65536 | 393216));
+      LaunchKernel(dim3(static_cast<unsigned>(splits), static_cast<unsigned>(rows), split_heads ? 2 : 1), 32 * w, kv.device(), bytes)
           .config({.use_pdl = true})(kernel, p);
     }, flags, heads);
   }
@@ -1283,6 +1393,33 @@ struct Binding {
                 static_cast<const __nv_bfloat16*>(w.data_ptr()), static_cast<__nv_bfloat16*>(out.data_ptr()),
                 out.stride(0), static_cast<int>(splits), static_cast<int>(flags), static_cast<float>(out_scale),
                 static_cast<float>(scale_log2), static_cast<int>(heads)};
+    // The new flags are local to the MUV epilogue. Other shapes keep
+    // the one-row kernel, including draft decode and short prefill.
+    if (heads == 16 && (rows == 6 || rows == 1) && wt && vs == 64 && splits == 17 && (flags & 32768) && (flags & 1)) {
+      auto grouped = [&]<int R>() {
+        auto kernel = h67_muv_kernel<64, 1, 17, R, true>;
+        constexpr size_t bytes = sizeof(MuvSmem<64, 1, R>);
+        CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+        LaunchKernel(dim3(4, 16, static_cast<unsigned>(rows) / R), 128 * R, out.device(), bytes).config({.use_pdl = true})(kernel, p);
+      };
+      if (rows == 6 && (flags & 16384)) grouped.template operator()<3>();
+      else if (rows == 6 && (flags & 8192)) grouped.template operator()<2>();
+      else grouped.template operator()<1>();
+      return;
+    }
+// The new flags are local to the MUV epilogue. Other shapes keep
+    // the one-row kernel, including draft decode and short prefill.
+    if (heads == 16 && rows == 6 && wt && vs == 64 && splits == 17 && (flags & (8192 | 16384))) {
+      auto grouped = [&]<int R>() {
+        auto kernel = h67_muv_kernel<64, 1, 17, R>;
+        constexpr size_t bytes = sizeof(MuvSmem<64, 1, R>);
+        CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+        LaunchKernel(dim3(4, 16, 6 / R), 128 * R, out.device(), bytes).config({.use_pdl = true})(kernel, p);
+      };
+      if (flags & 16384) grouped.template operator()<3>();
+      else grouped.template operator()<2>();
+      return;
+    }
     auto go = [&](auto kernel, size_t bytes, int nv) {
       CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
       LaunchKernel(dim3(static_cast<unsigned>(kV / nv), static_cast<unsigned>(heads), static_cast<unsigned>(rows)), 128,

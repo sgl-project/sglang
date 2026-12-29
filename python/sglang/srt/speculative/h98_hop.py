@@ -62,6 +62,24 @@ def _push_plane(group):
         return None
 
 
+def _is_tp4_eh_shard(eh, group) -> bool:
+    """Only accept the contiguous K partition installed by Mega for this rank."""
+    w = getattr(eh, "weight", None)
+    if group.world_size != 4 or w is None or tuple(w.shape) != (4096, 2048):
+        return False
+    rank = group.rank_in_group
+    return (
+        0 <= rank < 4
+        and getattr(eh, "world_size", None) == 4
+        and getattr(eh, "rank", None) == rank
+        and getattr(eh, "width", None) == 2048
+        and getattr(eh, "col_start", None) == rank * 2048
+        and getattr(eh, "col_end", None) == (rank + 1) * 2048
+        and w.is_contiguous()
+        and w.data_ptr() % 16 == 0
+    )
+
+
 def state_for(model) -> Optional[object]:
     """The HopState of a DeepseekModelNextN, built on first use outside graph capture; None when not applicable."""
     key = id(model)
@@ -77,11 +95,12 @@ def state_for(model) -> Optional[object]:
         eh = getattr(model, "eh_proj", None)
         w = getattr(eh, "weight", None)
         emb = model.embed_tokens
+        tp4_shard = _is_tp4_eh_shard(eh, group)
         if (
             group.world_size in (4, 8)
             and w is not None
             and w.dtype == torch.bfloat16
-            and tuple(w.shape) == (4096, 8192)
+            and (tp4_shard or tuple(w.shape) == (4096, 8192))
             and getattr(eh, "bias", None) is None
             and getattr(emb, "tp_size", None) == 1
             and emb.weight.dtype == torch.bfloat16
@@ -89,10 +108,14 @@ def state_for(model) -> Optional[object]:
         ):
             plane = _push_plane(group)
             if plane is not None:
-                st = _kernels().HopState(w.data, plane, group.rank_in_group, group.world_size)
+                st = _kernels().HopState(
+                    w.detach(), plane, group.rank_in_group, group.world_size, tp4_shard=tp4_shard
+                )
                 st.vocab = int(model.vocab_size)
-                _log_once("on", "in use (TP%d, K slice %d, slot %d B, front=%s)", group.world_size, st.ks,
-                          plane.slot_bytes, FRONT)
+                _log_once(
+                    "on", "in use (TP%d, K slice %d, slot %d B, front=%s, tp4_shard=%s)",
+                    group.world_size, st.ks, plane.slot_bytes, FRONT, tp4_shard,
+                )
         if st is None:
             _log_once("off", "not applicable (tp %s, eh %s, embed tp %s); off", group.world_size,
                       None if w is None else (w.dtype, tuple(w.shape)), getattr(emb, "tp_size", None))
@@ -125,7 +148,20 @@ def try_park(logits: torch.Tensor) -> bool:
     for the next step's hop (every draft-decode step but the chain's last); True when parked (sink marked filled)."""
     if not ENABLED:
         return False
+    from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_forward, get_spec
+
+    # The next step must see this sink's writes in place. EagerRunner.load_batch
+    # otherwise stages the old position before take() advances it. With async
+    # assertions the worker reads topk_index even before launching the next step.
+    if envs.SGLANG_ENABLE_ASYNC_ASSERT.get() or not (
+        envs.SGLANG_EAGER_INPUT_NO_COPY.get()
+        or (
+            envs.SGLANG_SPEC_DRAFT_INPUT_NO_COPY.get()
+            and torch.cuda.is_current_stream_capturing()
+        )
+    ):
+        return False
 
     sink = get_forward().draft_topk1_sink
     if sink is None or sink.filled:

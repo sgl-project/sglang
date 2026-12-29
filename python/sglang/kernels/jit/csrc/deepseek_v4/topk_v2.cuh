@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <bit>
 #include <climits>
+#include <cstdio>
 #include <cstdint>
 #include <iterator>
 
@@ -721,12 +722,79 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ 
   }
 }
 
-template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
+// Packed K=512 groups of 4, plus a 0..3 token tail padded out to 2052.
+// At the small-batch cluster boundary all slots are filled, but a page
+// mapping may still be negative. Keep the exact active-length reduction.
+// With kOwners>1 each rank expands only the slots it selected. The final
+// cluster fence now exchanges counts instead of serializing random reads.
+template <uint32_t kOwners>
+SGL_DEVICE void glm_packed_kpool(const TopKPagedParams& p, int32_t* staged, uint32_t groups) {
+  static_assert(kBlockSize == 1024 && 512 + (kOwners * 32) <= kMaxTopK);
+  const uint32_t row = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t rank = kOwners == 1 ? 0 : blockIdx.y;
+  auto* const out = p.get_output_ptr(row);
+  const auto* const page = p.page_table + row * p.page_table_stride;
+  auto* const sums = staged + 512;
+  // One aligned vector per selected group. No vector read of the ragged tail.
+  uint32_t live = 0;
+  if (tid < 512) {
+    const int32_t idx = staged[tid];
+    if (idx >= 0) {
+      // Page table rows include spec and page-rounding columns. MTP5 with a
+      // 256-token page commonly gives a stride of 1,048,843 elements.
+      int4 t;
+      if ((reinterpret_cast<uintptr_t>(page) & 15) == 0) {
+        t = reinterpret_cast<const int4*>(page)[idx];
+      } else {
+        const int32_t* group = page + 4u * static_cast<uint32_t>(idx);
+        t = make_int4(group[0], group[1], group[2], group[3]);
+      }
+      reinterpret_cast<int4*>(out)[tid] = t;
+      live = (t.x >= 0) + (t.y >= 0) + (t.z >= 0) + (t.w >= 0);
+    } else if constexpr (kOwners == 1) {
+      reinterpret_cast<int4*>(out)[tid] = make_int4(-1, -1, -1, -1);
+    }
+  } else if (rank == 0 && tid < 516) {
+    const uint32_t tail = static_cast<uint32_t>(p.token_seq_lens[row]) & 3;
+    const uint32_t j = tid - 512;
+    const int32_t t = j < tail ? page[4 * groups + j] : -1;
+    out[2048 + j] = t;
+    live = t >= 0;
+  }
+  // Exactly 17 warps can contribute. Each warp owns a distinct count.
+  if (tid < 17 * 32) {
+    const uint32_t warp_live = __reduce_add_sync(0xffffffffu, live);
+    if ((tid & 31) == 0) {
+      auto* dst = sums;
+      if constexpr (kOwners > 1) dst = cooperative_groups::this_cluster().map_shared_rank(sums, 0);
+      dst[rank * 17 + (tid >> 5)] = static_cast<int32_t>(warp_live);
+    }
+  }
+  if constexpr (kOwners > 1) {
+    cooperative_groups::this_cluster().sync();
+  } else {
+    __syncthreads();
+  }
+  if (rank == 0 && tid < 32) {
+    uint32_t count = 0;
+#pragma unroll
+    for (uint32_t j = tid; j < 17 * kOwners; j += 32) count += static_cast<uint32_t>(sums[j]);
+    const uint32_t total = __reduce_add_sync(0xffffffffu, count);
+    if (tid == 0) {
+      if (total == 0) out[0] = 0;
+      p.lens_out[row] = total == 0 ? 1 : static_cast<int32_t>(total);
+    }
+  }
+}
+
+template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy, int kPacked = 0>
 CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   const auto bx = blockIdx.x;
   const auto by = blockIdx.y;
   auto problem = params.problem(bx);
+  if constexpr (kPacked) problem.topk = 512;
   // The kMaxTopK buffer is dynamic smem: shared memory over 48 KB per block must be dynamic (CUDA Programming Guide);
   // enable_smem_spilling() is omitted, because the PTX ISA forbids it in kernels that use dynamic smem.
   extern __shared__ __align__(16) int32_t s_topk_dyn[];
@@ -756,7 +824,7 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     // DUAL_OUTPUT: the rank's own buffer, transformed by the rank itself, so the row ends without
     // a cluster barrier (every DSMEM write a rank receives is awaited by its own mbarriers).
     // KPOOL: rank 0's buffer, which expands the whole row after a cluster barrier.
-    constexpr bool kOwnTransform = kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT;
+    constexpr bool kOwnTransform = kPacked == 2 || kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT;
     auto cluster = cooperative_groups::this_cluster();
     if constexpr (kOwnTransform) {
       for_each_item(problem.topk, [&](uint32_t tx, uint32_t) { s_topk_indices[tx] = -1; });
@@ -768,10 +836,15 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     device::PDLTriggerSecondary<kPDL>();
     if constexpr (kOwnTransform) {
       __syncthreads();
-      return paged_transform_owned<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
+      if constexpr (kPacked == 2) {
+        return glm_packed_kpool<kClusterSize>(params, s_topk_indices, problem.seq_len);
+      } else {
+        return paged_transform_owned<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
+      }
     } else if constexpr (kNeedStaging) {
       cluster.sync();
       if (by != 0) return;
+      if constexpr (kPacked == 1) return glm_packed_kpool<1>(params, s_topk_indices, problem.seq_len);
       problem.out = s_topk_indices;
       return paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
     } else {
@@ -782,6 +855,7 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
   device::PDLTriggerSecondary<kPDL>();
   if constexpr (kNeedStaging) {
     __syncthreads();
+    if constexpr (kPacked) return glm_packed_kpool<1>(params, s_topk_indices, problem.seq_len);
     paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
   }
 }
@@ -1394,7 +1468,7 @@ struct TopKKernel {
     }
   }
 
-  template <TopKMode kMode>
+  template <TopKMode kMode, int kPacked = 0>
   static void launch(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
     using namespace host;
     const auto batch_size = params.batch_size;
@@ -1405,7 +1479,18 @@ struct TopKKernel {
         if (batch_size <= kMaxCluster16BatchSize) {
           constexpr uint32_t kClusterSize = 16;
           // Widths above 8 are non-portable; the launch is rejected without this.
-          const auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1>;
+          const auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1, kPacked>;
+          if constexpr (kPacked != 0) {
+            if (batch_size == 6) {
+              static const bool reported = [&]() {
+                std::fprintf(stderr, "TP4 KPool packed policy=%d C%u rows=%u page_stride=%lld score_stride=%lld width=%u\n",
+                             kPacked, kClusterSize, batch_size, static_cast<long long>(params.page_table_stride),
+                             static_cast<long long>(params.score_stride), max_seq_len);
+                return true;
+              }();
+              (void)reported;
+            }
+          }
           const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
           runtime::init_per_device(device, [kernel_ptr] {
             CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -1424,7 +1509,18 @@ struct TopKKernel {
       if constexpr (kNumPersistentClusters > 0) {
         if (batch_size <= kNumPersistentClusters) {
           constexpr uint32_t kClusterSize = 8;
-          const auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>;
+          const auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2, kPacked>;
+          if constexpr (kPacked != 0) {
+            if (batch_size == 6) {
+              static const bool reported = [&]() {
+                std::fprintf(stderr, "TP4 KPool packed policy=%d C%u rows=%u page_stride=%lld score_stride=%lld width=%u\n",
+                             kPacked, kClusterSize, batch_size, static_cast<long long>(params.page_table_stride),
+                             static_cast<long long>(params.score_stride), max_seq_len);
+                return true;
+              }();
+              (void)reported;
+            }
+          }
           const auto kernel8_ptr = reinterpret_cast<const void*>(kernel8);
           runtime::init_per_device(device, [kernel8_ptr] {
             CHECK_CUDA(
@@ -1636,6 +1732,7 @@ struct TopKKernel {
    * at least 1, with the empty-row fix of pad_trtllm_nope_sparse_page_table) into `lens` and fills
    * columns [out.size(1), pad_cols) of each row with -1 (they must lie inside the row stride).
    */
+  template <int kPacked = 0>
   static void transform_kpool_lens(
       const tvm::ffi::TensorView scores,
       const tvm::ffi::TensorView pool_lens,
@@ -1652,7 +1749,7 @@ struct TopKKernel {
     RuntimeCheck(lens.dtype().code == kDLInt && lens.dtype().bits == 32, "lens must be int32");
     RuntimeCheck(lens.ndim() == 1 && lens.size(0) == out.size(0), "lens must be [batch]");
     RuntimeCheck(pad_cols >= out.size(1) && static_cast<int64_t>(pad_cols) <= out.stride(0), "pad_cols out of row");
-    transform_kpool_impl(
+    transform_kpool_impl<kPacked>(
         scores,
         pool_lens,
         token_seq_lens,
@@ -1666,6 +1763,7 @@ struct TopKKernel {
         pad_cols);
   }
 
+  template <int kPacked = 0>
   static void transform_kpool_impl(
       const tvm::ffi::TensorView scores,
       const tvm::ffi::TensorView pool_lens,
@@ -1764,6 +1862,17 @@ struct TopKKernel {
         .lens_out = lens_ptr,
         .pad_cols = pad_cols,
     };
+#if SUPPORT_CLUSTER
+    if constexpr (kPacked != 0) {
+      // Vector stores require an aligned output on every row.
+      if (pool_size == 4 && topk == 512 && page_size == 1 && page_table_ptr != nullptr &&
+          lens_ptr != nullptr && token_seq_lens_ptr != nullptr && pad_cols == 2052 &&
+          batch_size <= 7 && (params.out_stride & 3) == 0 &&
+          (reinterpret_cast<uintptr_t>(params.page_indices) & 15) == 0) {
+        return launch<TopKMode::KPOOL, kPacked>(params, static_cast<uint32_t>(L.unwrap()), device_.unwrap());
+      }
+    }
+#endif
     launch<TopKMode::KPOOL>(params, static_cast<uint32_t>(L.unwrap()), device_.unwrap());
   }
 

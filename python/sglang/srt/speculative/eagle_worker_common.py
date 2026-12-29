@@ -27,6 +27,7 @@ from sglang.srt.runtime_context import mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.srt.speculative.chain_topp_sampling import ChainCommit
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
@@ -622,6 +623,7 @@ def accept_draft_tree(
     uno_target_max_top_k: Optional[int] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
+    chain_commit: Optional[ChainCommit] = None,
 ) -> TreeAccept:
     """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
     local_keys = None
@@ -651,6 +653,7 @@ def accept_draft_tree(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
+        chain_commit=chain_commit,
     )
     return TreeAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
@@ -828,6 +831,18 @@ def run_eagle_verify(
             prepared_draft_extend_inputs=extend,
         )
 
+    chain_commit = None
+    if (
+        envs.SGLANG_OPT_SPEC_CHAIN_TOPP_FINISH.get()
+        and topk == 1
+        and not batch.forward_mode.is_idle()
+        and not sampling_info.facts.edits_logits
+    ):
+        chain_commit = ChainCommit(
+            mamba_track_grid(batch.tree_cache.page_size)
+            if batch.mamba_track_indices is not None
+            else 0
+        )
     accept = accept_draft_tree(
         batch,
         logits,
@@ -840,7 +855,9 @@ def run_eagle_verify(
         uno_target_max_top_k=uno_target_max_top_k,
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
+        chain_commit=chain_commit,
     )
+    sampled = accept
     accept = verify.commit(accept, logits_output=logits_output)
     predict, accept_lens, accept_index = (
         accept.tokens,
@@ -849,7 +866,15 @@ def run_eagle_verify(
     )
     fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
     prepared_commit_steps = prepared_draft_inputs = None
-    if fused_commit_outputs and topk == 1:
+    if (
+        chain_commit is not None
+        and chain_commit.outputs is not None
+        and accept is sampled
+    ):
+        new_seq_lens, bonus_tokens, prepared_commit_steps, prepared_draft_inputs = (
+            chain_commit.outputs
+        )
+    elif fused_commit_outputs and topk == 1:
         track_interval = (
             mamba_track_grid(batch.tree_cache.page_size)
             if batch.mamba_track_indices is not None

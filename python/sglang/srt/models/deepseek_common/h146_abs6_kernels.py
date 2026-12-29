@@ -122,26 +122,11 @@ static __device__ __forceinline__ void mma(float (&c)[4], const uint4& a, const 
                : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
 }
 
-// c10::detail::fp8e4m3fn_from_fp32_value, bit for bit
+// Native SM103 E4M3 conversion. Match CUDA saturation and canonical NaN.
 static __device__ __forceinline__ u32 f2e4m3(float f) {
-  const u32 fp8_max = 1087u << 20;
-  const u32 denorm_mask = 141u << 23;
-  u32 fb = __float_as_uint(f);
-  u32 result;
-  const u32 sign = fb & 0x80000000u;
-  fb ^= sign;
-  if (fb >= fp8_max) {
-    result = 0x7f;
-  } else if (fb < (121u << 23)) {
-    fb = __float_as_uint(__uint_as_float(fb) + __uint_as_float(denorm_mask));
-    result = (fb - denorm_mask) & 0xff;
-  } else {
-    u32 mant_odd = (fb >> 20) & 1;
-    fb += ((u32)(7 - 127) << 23) + 0x7FFFF;
-    fb += mant_odd;
-    result = (fb >> 20) & 0xff;
-  }
-  return result | (sign >> 24);
+  u16 pair;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(pair) : "f"(0.f), "f"(f));
+  return (u32)pair & 255u;
 }
 
 // KV rows: CTA b < M writes token b (one warp, 16 elements per lane)
@@ -170,7 +155,11 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
   float4* red = (float4*)(sm + S_RED);
   const u32 qbar = emptyb + NST * 8;
   if (t == 0) {
-    for (int i = 0; i < NST; ++i) { mbar_init(fullb + 8 * i, 1); mbar_init(emptyb + 8 * i, 8); }
+    for (int i = 0; i < NST; ++i) {
+      mbar_init(fullb + 8 * i, 1);
+      // Only slots overwritten by the producer require an empty barrier.
+      if (i + NST < NC) mbar_init(emptyb + 8 * i, 8);
+    }
     mbar_init(qbar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -248,8 +237,10 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
       asm volatile("ld.shared.u32 %0, [%1];" : "=r"(b[u].x) : "r"(qa_));
       asm volatile("ld.shared.u32 %0, [%1];" : "=r"(b[u].y) : "r"(qa_ + 16));
     }
-    __syncwarp();
-    if (l == 0) mbar_arrive(emptyb + 8 * st);
+    if (j + NST < NC) {
+      __syncwarp();
+      if (l == 0) mbar_arrive(emptyb + 8 * st);
+    }
 #pragma unroll
     for (int u = 0; u < UQ; ++u) mma(ach[u % NCH], a[u], b[u]);
   }
@@ -284,6 +275,26 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
       hbv[i] = f2bf(acc[i]);
       if (p.qnope_out && n < M) p.qnope_out[(n * p.nh + h) * DN + k] = (u16)hbv[i];
     }
+#if CPH == 4
+    // Pack the two adjacent u32 of a phase-2 B fragment. Half of the
+    // lanes store to the first two ranks and half to the last two, so
+    // no lane is idle during the DSMEM exchange. Each vector is aligned.
+    const int b = rk * MT + mt;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const u32 lo = hbv[i], hi = hbv[i + 2];
+      const u32 lo2 = __shfl_xor_sync(0xffffffffu, lo, 4);
+      const u32 hi2 = __shfl_xor_sync(0xffffffffu, hi, 4);
+      const u32 x = (g & 1) ? lo2 | (lo << 16) : lo | (lo2 << 16);
+      const u32 y = (g & 1) ? hi2 | (hi << 16) : hi | (hi2 << 16);
+      const u32 off = (b * 32 + (2 * tq + i) * 4 + (g >> 1)) * 8;
+#pragma unroll
+      for (int d = 0; d < 2; ++d) {
+        const u32 adr = mapa(bn + off, (g & 1) * 2 + d);
+        asm volatile("st.shared::cluster.v2.u32 [%0], {%1,%2};" :: "r"(adr), "r"(x), "r"(y) : "memory");
+      }
+    }
+#else
     // rows g (even) and g + 1 (lane + 4) of one n form one u32 of the B fragment: even-g lanes store the pair
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -297,6 +308,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
         for (int d = 0; d < CPH; ++d) asm volatile("st.shared::cluster.u32 [%0], %1;" :: "r"(mapa(bn + off, (u32)d)), "r"(v) : "memory");
       }
     }
+#endif
   }
   cl_arrive_rel();
   cl_wait();
@@ -327,8 +339,10 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
 #pragma unroll
       for (int c = 0; c < CPW; ++c) a[u][c] = lds128(ring + st * CHUNK + (ss * CT + ct0 + 8 * c) * 512 + l * 16);
     }
-    __syncwarp();
-    if (l == 0) mbar_arrive(emptyb + 8 * st);
+    if (j + NST < NC) {
+      __syncwarp();
+      if (l == 0) mbar_arrive(emptyb + 8 * st);
+    }
 #pragma unroll
     for (int u = 0; u < UW; ++u)
 #pragma unroll
@@ -396,7 +410,7 @@ def _kernels(cph: int, nst: int, evf: int = 1, wkreg: int = 0, qfirst: int = 1):
 
     major, minor = torch.cuda.get_device_capability()
     opts = ("-std=c++17", f"-DCPH={cph}", f"-DNST={nst}", f"-DEVF={evf}", f"-DWKREG={wkreg}", f"-DQFIRST={qfirst}")
-    name = f"h146_abs6_v5_c{cph}_s{nst}_e{evf}_w{wkreg}_q{qfirst}"
+    name = f"h146_abs6_v7sat_c{cph}_s{nst}_e{evf}_w{wkreg}_q{qfirst}"
     cubin = jit.compile_source(SOURCE, name, f"sm_{major}{minor}a", opts)
     mt, ct = 16 // cph, 32 // cph
     smem = nst * 16384 + 8 * 3088 + 128 + 16 * 32 * 8 + 8 * 32 * 16 + 2 * nst * 8 + 8

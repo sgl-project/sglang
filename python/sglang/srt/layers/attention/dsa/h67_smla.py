@@ -42,6 +42,12 @@ _UV_MODE = 4 if _W_UV == 2 else 0
 # W_UV per (v slice 32 / 64, head, row), one kernel, no cluster). All bit-identical to h67_mvc.
 UV = MVC and _UV_MODE in (1, 2) and not (FLAGS & 8)
 UV_MERGE_FLAGS = 4096 if (UV and _UV_MODE == 2) else 0
+# SM103 TP4, six query rows, 17 KV splits. Share W_UV across 2 or 3 rows.
+_DIRECT = os.environ.get("SGLANG_OPT_DSA_TP4_DIRECT", "0") == "1"
+_MUV_WARP = os.environ.get("SGLANG_OPT_DSA_MUV_WARP", "0") == "1"
+_MUV_ROWS = int(os.environ.get("SGLANG_OPT_DSA_MUV_ROWS", "1"))
+if _MUV_ROWS not in (1, 2, 3):
+    raise ValueError("SGLANG_OPT_DSA_MUV_ROWS must be 1, 2, or 3")
 MUV_VS = {3: 32, 4: 64}.get(_UV_MODE, 0) if (MVC and not (FLAGS & 8)) else 0
 # Tokens per CTA (KV split): "auto" = 256 (2 tiles, own-tile max) for rows >= the big-rows bound, else 128. Bound:
 # SGLANG_OPT_DSA_FUSED_SPARSE_MLA_BIG_ROWS (10) at 16 heads/rank (TP4: T256 faster at 12 rows, T128 at 1-6), _BIG_ROWS8 (4) at 8 heads
@@ -56,6 +62,7 @@ def _tokens(rows, nh=16):
     return TOKENS if TOKENS else (256 if rows >= (BIG_ROWS8 if nh == 8 else BIG_ROWS) else 128)
 # SGLANG_OPT_DSA_FUSED_SPARSE_MLA_L2_PREFETCH=1: the core prefetches the layer's o_proj and W_UV weights into L2 before its PDL wait.
 PREFETCH = ENABLED and os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_L2_PREFETCH", "0").strip() not in ("", "0")
+_SPLIT_DRAFT = os.environ.get("SGLANG_OPT_DSA_TP4_SPLIT_DRAFT", "0") == "1"
 WARPS = int(os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_WARPS", "8"))
 MAX_ROWS = 32
 HEADS, DIM, VDIM = 16, 512, 256  # HEADS: the most heads per rank (TP4); TP8 runs 8
@@ -166,6 +173,17 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
         for i, t in enumerate(PF_WEIGHTS[0][:2]):
             if t is not None and t.is_cuda and t.is_contiguous():
                 pf[2 * i], pf[2 * i + 1] = t.data_ptr(), t.numel() * t.element_size()
+    core_flags = FLAGS
+    if (
+        _DIRECT and FLAGS == 609 and rows in (1, 6) and splits == 17 and nh == 16
+        and tok == 128 and WARPS == 8 and torch.cuda.get_device_capability(q.device) == (10, 3)
+    ):
+        core_flags |= 65536
+        # The one-row grid has just 17 CTAs. Two independent groups of
+        # eight heads reuse the same KV slots and write disjoint partials.
+        # Six-row verification is faster with one group per slot tile.
+        if _SPLIT_DRAFT and rows == 1:
+            core_flags |= 393216
     mod.run(
         q.reshape(rows, nh * DIM).view(torch.uint8),
         kv_cache.view(torch.uint8).reshape(-1),
@@ -177,7 +195,7 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
         P_SCALE,
         tok,
         WARPS,
-        FLAGS,
+        core_flags,
         0,
         *pf,
     )
@@ -223,7 +241,17 @@ def consume(attn_output, w_vc, out):
         if not _LOGGED[2]:
             _LOGGED[2] = True
             logger.info(f"H138 MUV in use: h67_muv (v slice {MUV_VS}) in place of h67_mvc (rows {rows}, splits {splits})")
-        _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS, MUV_VS)
+        flags = FLAGS
+        # Warp-parallel statistics help the one-row draft. Verification
+        # benefits from grouping three rows and a thread-local denominator.
+        warp_merge = _MUV_WARP and rows == 1
+        if (
+            (warp_merge or (_MUV_ROWS != 1 and rows == 6)) and MUV_VS == 64 and rows in (1, 6) and splits == 17
+            and w_vc.shape == (16, 512, 256) and w_vc.stride() == (131072, 1, 512)
+            and torch.cuda.get_device_capability(out.device) == (10, 3)
+        ):
+            flags |= 32768 if warp_merge else (_MUV_ROWS - 1) * 8192
+        _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, flags, MUV_VS)
         return True
     _module().mvc(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS, 0)
     return True

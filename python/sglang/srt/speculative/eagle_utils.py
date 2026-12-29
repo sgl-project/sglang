@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.chain_topp_sampling import (
+    ChainCommit,
     chain_topp_applies,
     chain_topp_sample,
 )
@@ -809,6 +810,7 @@ def eagle_sample(
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
     local_keys: Optional[LocalKeysFn] = None,
+    chain_commit: Optional[ChainCommit] = None,
 ):
     """
     Verify and find accepted tokens: the tree accept over `logits` and
@@ -853,6 +855,7 @@ def eagle_sample(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
+        chain_commit=chain_commit,
         has_grammar=(
             bool(getattr(batch, "has_grammar", False))
             or getattr(verify_input, "grammar_mask", None) is not None
@@ -876,6 +879,7 @@ def _tree_accept(
     sparse_bonus_argmax: bool,
     local_keys: Optional[LocalKeysFn],
     has_grammar: bool = False,
+    chain_commit: Optional[ChainCommit] = None,
 ):
     """A gather it still needs is published to ``logits_output``."""
     from sglang.srt.layers.dp_attention import (
@@ -955,6 +959,18 @@ def _tree_accept(
             or SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
         )
     ):
+        if chain_commit is not None:
+            finished = chain_commit.try_finish(
+                logits=next_token_logits,
+                temperatures=sampling_info.temperatures,
+                top_ps=sampling_info.top_ps if sampling_info.facts.need_top_p else None,
+                candidates=candidates,
+                verify_input=verify_input,
+                seq_lens=batch.seq_lens,
+                simulated_acc_len=simulated_acc_len if SIMULATE_ACC_LEN > 0 else None,
+            )
+            if finished is not None:
+                return finished
         topp_samples = chain_topp_sample(
             logits=next_token_logits,
             temperatures=sampling_info.temperatures,

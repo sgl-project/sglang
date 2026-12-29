@@ -1142,6 +1142,11 @@ class DeepseekV2MoE(nn.Module):
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
+        self._nextn_bf16_tp4 = (
+            is_nextn
+            and envs.SGLANG_OPT_NEXTN_BF16_MOE_TP4.get()
+            and self._prepare_nextn_bf16_tp4()
+        )
 
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":
@@ -1155,6 +1160,99 @@ class DeepseekV2MoE(nn.Module):
             from sglang.srt.layers.moe.gluon_backend import bind_gluon_moe_backend
 
             bind_gluon_moe_backend(self, GlmMxfp4GluonMoeBackend())
+
+    def _prepare_nextn_bf16_tp4(self) -> bool:
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+        c = self.config
+        qm = self.experts.quant_method
+        if not (
+            _is_cuda
+            and torch.cuda.get_device_capability() == (10, 3)
+            and getattr(c, "model_type", None) == "glm5_next_text"
+            and self.tp_size == 4
+            and self.moe_ep_size == 1
+            and not self.reduce_results
+            and not self._enable_a2a_moe
+            and not self._shared_expert_tp1
+            and not self._fuse_shared_experts_inside_sbo
+            and not self.is_hash
+            and not self.num_fused_shared_experts
+            and self.shared_experts is not None
+            and self.gate.e_score_correction_bias_vl is None
+            and self.gate.e_score_correction_bias is not None
+            and self.gate.e_score_correction_bias.dtype == torch.float32
+            and c.n_routed_experts == 288
+            and c.n_shared_experts == 1
+            and c.num_experts_per_tok == 8
+            and c.n_group == c.topk_group == 1
+            and c.norm_topk_prob
+            and c.scoring_func == "sigmoid"
+            and c.topk_method == "noaux_tc"
+            and c.hidden_size == 4096
+            and c.moe_intermediate_size == 2048
+            and c.swiglu_limit == 10.0
+            and self.experts.routing_method_type == RoutingMethodType.DeepSeekV3
+            and isinstance(qm, UnquantizedFusedMoEMethod)
+            and qm.use_flashinfer_trtllm_moe
+            and not qm.with_bias
+            and get_moe_runner_backend().is_flashinfer_trtllm()
+            and not (get_lora().enable_lora or get_lora().lora_paths)
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not get_exec().moe.ep_num_redundant_experts
+            and get_exec().moe.ep_dispatch_algorithm not in ("fake", "lp")
+        ):
+            logger.warning("NextN BF16 TP4 fusion unavailable for this configuration")
+            return False
+
+        from sglang.kernels.ops.moe.nextn_bf16 import prepare_nextn_bf16
+
+        prepare_nextn_bf16()
+        logger.info("Prepared GLM-5.3-Flash TP4 BF16 single-row draft MoE")
+        return True
+
+    def _nextn_bf16_forward(self, x, allocator):
+        from sglang.kernels.ops.moe.nextn_bf16 import NextNBf16MoE
+
+        # Resolve the parameters after the loader has packed them, including
+        # after a refit. The FFN boundary still owns the TP reduction.
+        weights = (
+            self.experts.w13_weight,
+            self.experts.w2_weight,
+            self.shared_experts.gate_up_proj.weight,
+            self.shared_experts.down_proj.weight,
+        )
+        shapes = ((288, 64, 1024, 64), (288, 8, 4096, 64), (1024, 4096), (4096, 512))
+        if any(
+            w.shape != shape or w.dtype != torch.bfloat16 or not w.is_contiguous()
+            for w, shape in zip(weights, shapes)
+        ):
+            logger.warning_once("NextN BF16 TP4 fusion skipped for weight layout")
+            return None
+        logits = self.gate(x, allocator)
+        op = NextNBf16MoE(
+            *weights, self.gate.e_score_correction_bias, self.routed_scaling_factor
+        )
+        from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
+            MoeDeferredFinalize,
+        )
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            FlashInferTrtllmDeferredFinalizeOutput,
+        )
+        logger.info_once("Running NextN TP4 BF16 MoE with deferred terminal reduction")
+        rows, weights, indices, shared = op(x, logits)
+        raw = FlashInferTrtllmDeferredFinalizeOutput(
+            gemm2_out=rows,
+            expert_weights=weights,
+            expanded_idx_to_permuted_idx=indices,
+            top_k=8,
+        )
+        return MoeDeferredFinalize.from_flashinfer(
+            raw,
+            gated_shared_output=shared,
+            m=1,
+            reduce=sum_post_experts_output,
+        )
 
     def get_moe_weights(self):
         # EPLB only rebalances physical routed experts. Fused shared expert
@@ -1217,6 +1315,21 @@ class DeepseekV2MoE(nn.Module):
             return self._forward_routed_prequant(
                 routed, return_moe_output, leave_output_sum
             )
+
+        if (
+            self._nextn_bf16_tp4
+            and not (skip_shared_experts or return_moe_output or leave_output_sum)
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.shape == (1, 4096)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and hidden_states.is_contiguous()
+            and not is_expert_remapping_enabled()
+            and get_forward().defer_moe_finalize
+        ):
+            result = self._nextn_bf16_forward(hidden_states, gemm_output_zero_allocator)
+            if result is not None:
+                return result
 
         num_token_non_padded = (
             forward_batch.moe_num_token_non_padded()

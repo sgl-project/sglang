@@ -37,6 +37,12 @@ import torch
 _H143_HOP_TRIG = (os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT", "0") == "1"
                   and os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP_EARLY_TRIGGER", "1") == "1")
 
+# Only used on the contiguous TP4 NextN K shard at M=1. Bit 0 parallelizes
+# RMSNorm, bit 1 interleaves the four GEMV rows, bit 2 uses integer top-1.
+_TP4_M1 = int(os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP_TP4_M1", "0"))
+if not 0 <= _TP4_M1 <= 7:
+    raise ValueError("SGLANG_OPT_NEXTN_DRAFT_HOP_TP4_M1 must be in [0, 7]")
+
 logger = logging.getLogger(__name__)
 
 NT = 256
@@ -93,6 +99,30 @@ static __device__ __forceinline__ void norm_rows(const Params& p, bool ehalf, in
                                                  int rows, u16* xsm, float* s_rstd, int tid) {
   const int lane = tid & 31, warp = tid >> 5;
   const u16* const w = ehalf ? p.enw : p.hnw;
+#if TP4_M1 & 1
+  // One warp per original group of 32 threads. Keep the sequential FMA
+  // order and XOR tree for each group and the order of the four sums.
+  __shared__ float sums[4];
+  if (warp < 4) {
+    const u16* const x = ehalf ? p.emb + (u64)s_tok[0] * HID : p.prev;
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint4 a = ((const uint4*)x)[tid + 128 * i];
+      const u32 q[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        ss = fmaf(__uint_as_float(q[j] << 16), __uint_as_float(q[j] << 16), ss);
+        ss = fmaf(__uint_as_float(q[j] & 0xffff0000u), __uint_as_float(q[j] & 0xffff0000u), ss);
+      }
+    }
+#pragma unroll
+    for (int s = 16; s >= 1; s >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, s);
+    if (!lane) sums[warp] = ss;
+  }
+  __syncthreads();
+  if (!tid) s_rstd[0] = rsqrtf((sums[0] + sums[1] + sums[2] + sums[3]) * (1.0f / 4096.0f) + p.eps);
+#else
   for (int r = warp; r < rows; r += NT / 32) {
     const u16* const x = ehalf ? p.emb + (u64)s_tok[r] * HID : p.prev + (u64)r * p.pstride;
     uint4 v[4][4];
@@ -121,6 +151,7 @@ static __device__ __forceinline__ void norm_rows(const Params& p, bool ehalf, in
     const float tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
     if (lane == 0) s_rstd[r] = rsqrtf(tot * (1.0f / 4096.0f) + p.eps);
   }
+#endif
   __syncthreads();
   // the slices, every thread
   for (int j = tid; j < rows * (KS / 8); j += NT) {
@@ -207,7 +238,13 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
   __shared__ float s_rstd[MAXR];
   __shared__ float s_part[MAXR][RPC];
   const int cta = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int n0 = cta * RPC, rows = p.rows;
+  const int n0 = cta * RPC;
+#if TP4_M1
+  static_assert(KS == 2048 && W == 4, "requires the TP4 EH K shard");
+  constexpr int rows = 1;
+#else
+  const int rows = p.rows;
+#endif
   const bool reader = cta == GRID;
   TS(0);
   const bool producer = !reader && p.logits != nullptr && cta < rows * p.S;
@@ -238,6 +275,47 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
     // 2a. top-1 candidates of this rank's shard
     if (producer) {
       const int row = cta / p.S, split = cta % p.S;
+#if TP4_M1 & 4
+      // Sortable 17-bit score, 11-bit reverse position, and zero sign.
+      // Signed zeros tie. The only non-BF16 value, NaN mapped to -1e30f,
+      // lies strictly between BF16 0xf14a and 0xf149, so gets an odd key.
+      constexpr u32 sentinel = 2u * (65536u - 0xf149u) - 1u;
+      const int local = split * BLK + tid * 8;
+      u32 key = 0;
+      int fnan = 0x7fffffff;
+      if (local < p.lw) {
+        const uint4 a = *(const uint4*)(p.logits + local);
+        const u32 q[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const u32 b = (q[j >> 1] >> (16 * (j & 1))) & 65535u;
+          const int col = p.colbase + local + j;
+          const bool nan = (b & 32767u) > 0x7f80u;
+          if (nan && col < p.vocab) fnan = min(fnan, col);
+          const u32 mag = (b >> 15) ? 65536u - b : b + 32768u;
+          const u32 ord = nan ? sentinel : 2u * mag;
+          const u32 candidate = (ord << 12) | ((BLK - 1 - (tid * 8 + j)) << 1) | (b >> 15);
+          if (col < p.vocab) key = max(key, candidate);
+        }
+      }
+      key = __reduce_max_sync(0xffffffffu, key);
+      fnan = __reduce_min_sync(0xffffffffu, fnan);
+      if (!lane) { s_wi[warp] = (int)key; s_wn[warp] = fnan; }
+      __syncthreads();
+      if (!warp) {
+        key = __reduce_max_sync(0xffffffffu, lane < NT / 32 ? (u32)s_wi[lane] : 0u);
+        fnan = __reduce_min_sync(0xffffffffu, lane < NT / 32 ? s_wn[lane] : 0x7fffffff);
+        if (tid < W) {
+          const u32 ord = key >> 12;
+          const u32 b = (key & 1) ? (65536u - (ord >> 1)) : ((ord >> 1) - 32768u);
+          const u32 bits = !key ? 0xff800000u : ord == sentinel ? __float_as_uint(-1e30f) : b << 16;
+          const int bi = !key ? 0x7fffffff : p.colbase + split * BLK + BLK - 1 - ((key >> 1) & (BLK - 1));
+          const u32 c0 = nz(__float_as_uint((float)(bits >> 16))), c1 = nz(__float_as_uint((float)(bits & 0xffffu)));
+          const u32 c2 = nz(__float_as_uint((float)bi)), c3 = nz(__float_as_uint(fnan < 0x7fffffff ? (float)fnan : -1.0f));
+          st4_sys(p.ws[tid] + ebase + (u64)p.rank * p.slot_bytes + CAND_OFF + (u64)split * 16, c0, c1, c2, c3);
+        }
+      }
+#else
       float bv = __uint_as_float(0xff800000u); int bi = 0x7fffffff, fnan = 0x7fffffff;
       const int local = split * BLK + tid * 8;
       const u16* src = p.logits + (u64)row * p.lstride + local;
@@ -276,6 +354,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
         const u32 c2 = nz(__float_as_uint((float)bi)), c3 = nz(__float_as_uint(fnan < 0x7fffffff ? (float)fnan : -1.0f));
         st4_sys(p.ws[tid] + ebase + (u64)p.rank * p.slot_bytes + CAND_OFF + (u64)(row * p.S + split) * 16, c0, c1, c2, c3);
       }
+#endif
       prefetch_rows(p, smem4, n0, tid);
       __syncthreads();
     }
@@ -300,6 +379,35 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
     __syncthreads();
     TS(4);
     // 4. GEMV: warp w takes rows w, w+8, w+16, w+24 of the CTA's RPC; lane takes 16 B pieces lane + 32 j
+#if TP4_M1 & 2
+    // Every lane accumulates four independent output rows in parallel.
+    // The original element order and per-row XOR reduction are unchanged.
+    float acc[4] = {};
+#pragma unroll
+    for (int j = 0; j < KS / 256; ++j) {
+      const uint4 xv = ((const uint4*)xsm)[lane + 32 * j];
+      const u32 qx[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint4 wr = ((const uint4*)(wsm + (warp + 8 * i) * KS))[lane + 32 * j];
+        const u32 qw[4] = {wr.x, wr.y, wr.z, wr.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          acc[i] = fmaf(__uint_as_float(qw[k] << 16), __uint_as_float(qx[k] << 16), acc[i]);
+          acc[i] = fmaf(__uint_as_float(qw[k] & 0xffff0000u), __uint_as_float(qx[k] & 0xffff0000u), acc[i]);
+        }
+      }
+    }
+#pragma unroll
+    for (int s = 16; s >= 1; s >>= 1) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], s);
+    }
+    if (!lane) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) s_part[0][warp + 8 * i] = acc[i];
+    }
+#else
     for (int i = warp; i < RPC; i += NT / 32) {
       uint4 wr[KS / 256];
 #pragma unroll
@@ -321,6 +429,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
         if (lane == 0) s_part[r][i] = acc;
       }
     }
+#endif
     __syncthreads();
     TS(5);
     // 5. one-shot all-reduce of the fp32 partials: push RPC floats per row to every rank, poll every (row, source)
@@ -373,14 +482,14 @@ class _Params(ctypes.Structure):
 
 
 @functools.lru_cache(maxsize=None)
-def _kernel(world: int, h143_trig: int = 0):
+def _kernel(world: int, h143_trig: int = 0, tp4_m1: int = 0):
     from sgl_nvidia_mega.common import jit
 
     ks = 2 * HID // world
     major, minor = torch.cuda.get_device_capability()
     cubin = jit.compile_source(SOURCE, f"h98_draft_hop_w{world}_s{os.environ.get('SGLANG_OPT_NEXTN_DRAFT_HOP_SPINMAX', '0')}"
                                + (f"_h143t" if h143_trig else ""), f"sm_{major}{minor}a",
-                               ("-std=c++17", f"-DKS={ks}", f"-DW={world}", f"-DH143_TRIG={int(h143_trig)}",
+                               ("-std=c++17", f"-DTP4_M1={tp4_m1}", f"-DKS={ks}", f"-DW={world}", f"-DH143_TRIG={int(h143_trig)}",
                                 f"-DSPINMAX={int(os.environ.get('SGLANG_OPT_NEXTN_DRAFT_HOP_SPINMAX', '0'))}"))
     smem = (RPC * ks + MAXR * ks) * 2
     return jit.load(cubin, "draft_hop", (NT, 1, 1), smem)
@@ -396,18 +505,29 @@ class PushPlane:
 class HopState:
     """Per draft model: this rank's eh_proj K slice, the counter word, the plane."""
 
-    def __init__(self, eh_weight: torch.Tensor, plane, rank: int, world: int):
-        assert eh_weight.dtype == torch.bfloat16 and eh_weight.shape == (HID, 2 * HID)
+    def __init__(
+        self, eh_weight: torch.Tensor, plane, rank: int, world: int, *, tp4_shard: bool = False
+    ):
+        assert eh_weight.dtype == torch.bfloat16
         assert world in (2, 4, 8) and plane.world == world and plane.rank == rank
         ks = 2 * HID // world
         self.world, self.rank, self.ks = world, rank, ks
-        self.wslice = eh_weight[:, rank * ks:(rank + 1) * ks].contiguous()
+        if tp4_shard:
+            # Mega's RowParallelEhProjModule already owns precisely this rank's K range.
+            assert world == 4 and eh_weight.shape == (HID, ks)
+            assert eh_weight.is_contiguous() and eh_weight.data_ptr() % 16 == 0
+            self.wslice = eh_weight
+        else:
+            assert eh_weight.shape == (HID, 2 * HID)
+            self.wslice = eh_weight[:, rank * ks:(rank + 1) * ks].contiguous()
         self.plane = plane
         self.ctl = torch.zeros(64, dtype=torch.int32, device=eh_weight.device)
         assert AR_OFF + MAXR * HID * 4 <= plane.slot_bytes, plane.slot_bytes
-        _kernel(world)
-        if _H143_HOP_TRIG:
-            _kernel(world, 1)
+        self.tp4_m1 = _TP4_M1 if tp4_shard else 0
+        for mask in {0, self.tp4_m1}:
+            _kernel(world, 0, mask)
+            if _H143_HOP_TRIG:
+                _kernel(world, 1, mask)
 
 
 def draft_hop(
@@ -463,5 +583,8 @@ def draft_hop(
     P.rank, P.rows, P.pstride, P.ostride = state.rank, rows, prev_hidden.stride(0), out.stride(0)
     P.eps, P.slot_bytes = float(eps), state.plane.slot_bytes
     trig = int(_H143_HOP_TRIG and h143_trig and rows == 1)  # draft decode only (the H143 DFRONT front follows)
-    jit.launch(_kernel(state.world, trig), (GRID + 1, 1, 1), [P], torch.cuda.current_stream().cuda_stream)
+    mask = state.tp4_m1 if rows == 1 else 0
+    if mask and logits is not None and (logits.shape[1] != 38720 or logits.data_ptr() % 16 or vocab_size <= 3 * 38720):
+        mask = 0
+    jit.launch(_kernel(state.world, trig, mask), (GRID + 1, 1, 1), [P], torch.cuda.current_stream().cuda_stream)
     return out

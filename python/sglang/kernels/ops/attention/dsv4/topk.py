@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+import os
+
 import torch
 
 from sglang.kernels.arch import current_arch
@@ -62,6 +64,11 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
                 f"-DSGL_TOPK_V2_MAX_C{cluster_size}_OCC{occupancy}={max_active_clusters}"
             )
     args = make_cpp_args(arch.cuda is not None and arch.supports_pdl)
+    packed = 0
+    if arch.cuda is not None and not bf16_scores and mode == 1:
+        opt = os.getenv("SGLANG_OPT_GLM5_TP4_PACKED_KPOOL", "0")
+        if opt in ("1", "2") and torch.cuda.get_device_capability() == (10, 3):
+            packed = int(opt)
     kernel = f"TopKKernel<{args}>"
     wrappers = [
         ("topk_transform_paged", f"{kernel}::transform_paged"),
@@ -71,13 +78,13 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
         ("topk_transform_candidates_paged", f"{kernel}::transform_candidates_paged"),
         ("topk_plan", f"{kernel}::plan"),
         ("topk_transform_kpool", f"{kernel}::transform_kpool"),
-        ("topk_transform_kpool_lens", f"{kernel}::transform_kpool_lens"),
+        ("topk_transform_kpool_lens", f"{kernel}::transform_kpool_lens<{packed}>"),
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
     ]
     return load_jit(
         make_name("topk_v2"),
         *args,
-        f"mode{mode}" + ("_bf16" if bf16_scores else ""),
+        f"mode{mode}" + ("_bf16" if bf16_scores else "") + (f"_packed{packed}" if packed else ""),
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,

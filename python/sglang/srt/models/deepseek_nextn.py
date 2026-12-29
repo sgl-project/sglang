@@ -263,6 +263,46 @@ class DeepseekModelNextN(nn.Module):
             input_embeds = self.embed_tokens(input_ids)
         return input_embeds
 
+    def _try_project_ids(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """Optional TP4 NextN projection from a plain replicated embedding."""
+        mode = forward_batch.forward_mode
+        embed = self.embed_tokens
+        if not (
+            getattr(self.eh_proj, "indexed_eh_enabled", False)
+            and input_ids is not None
+            and (mode.is_decode() or mode.is_draft_extend_v2())
+            and forward_batch.mm_input_embeds is None
+            and not forward_batch.contains_mm_inputs()
+            and self.rot_weight is None
+            and type(embed) is VocabParallelEmbedding
+            and not embed.enable_tp
+            and embed.quant_config is None
+            and embed.output_dtype in (None, torch.bfloat16)
+            and embed.org_vocab_size == embed.num_embeddings == self.vocab_size
+            and embed.weight.shape == (embed.num_embeddings_padded, 4096)
+            and envs.SGLANG_OPT_EH_NORM_SM103.get()
+            and envs.SGLANG_OPT_EH_NORM_SM103_HALF_WARPS.get() == 4
+        ):
+            return None
+        from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+        from sglang.srt.utils.async_probe import maybe_detect_oob
+
+        if type(embed.quant_method) is not UnquantizedEmbeddingMethod:
+            return None
+        maybe_detect_oob(
+            input_ids, 0, self.vocab_size, "VocabParallelEmbedding input id"
+        )
+        return self.eh_proj.try_forward_indexed_eh(
+            input_ids,
+            embed.weight[: self.vocab_size],
+            forward_batch.spec_info.hidden_states,
+            self.enorm.weight,
+            self.hnorm.weight,
+            self.enorm.variance_epsilon,
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -309,13 +349,15 @@ class DeepseekModelNextN(nn.Module):
 
                 # H98: the eh_proj output of the hop kernel (top-1 of the previous step + embed + eh_norm + eh_proj)
                 h98_hidden = h98_hop.take(self, input_ids, forward_batch)
-            if h98_hidden is not None:
-                hidden_states = h98_hidden
-            elif input_embeds is None:
+            # H98 owns a deferred sink and must consume it before any other path.
+            hidden_states = h98_hidden
+            if hidden_states is None and input_embeds is None:
+                hidden_states = self._try_project_ids(input_ids, forward_batch)
+            if hidden_states is None and input_embeds is None:
                 eh_input = self._h86_embed_eh_norm(input_ids, forward_batch)
                 if eh_input is None:
                     input_embeds = self.embed_input_ids(input_ids, forward_batch)
-            if h98_hidden is not None:
+            if hidden_states is not None:
                 pass
             elif eh_input is not None:
                 # H86: embedding gather folded into the eh_norm kernel (bit-exact).

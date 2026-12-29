@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.speculative.chain_topp_sampling import ChainCommit
 from sglang.srt.speculative.eagle_utils import eagle_sample
 
 if TYPE_CHECKING:
@@ -217,19 +218,29 @@ class EaglePostVerifyGraphs:
         post-verify graph."""
         from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 
+        chain_commit = (
+            ChainCommit(slot.track_interval)
+            if envs.SGLANG_OPT_SPEC_CHAIN_TOPP_FINISH.get()
+            else None
+        )
         predict, accept_lens, accept_index = _sample(
-            slot, self._speculative_runtime_hooks.local_keys
+            slot, self._speculative_runtime_hooks.local_keys, chain_commit
         )
-        new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs = (
-            prepare_verify_commit_outputs(
-                predict,
-                accept_index,
-                accept_lens,
-                slot.staged["seq_lens"],
-                num_draft_tokens=slot.tokens_per_request,
-                mamba_track_interval=slot.track_interval,
+        if chain_commit is not None and chain_commit.outputs is not None:
+            new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs = (
+                chain_commit.outputs
             )
-        )
+        else:
+            new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs = (
+                prepare_verify_commit_outputs(
+                    predict,
+                    accept_index,
+                    accept_lens,
+                    slot.staged["seq_lens"],
+                    num_draft_tokens=slot.tokens_per_request,
+                    mamba_track_interval=slot.track_interval,
+                )
+            )
         return (
             predict,
             accept_lens,
@@ -270,7 +281,11 @@ class EaglePostVerifyGraphs:
         )
 
 
-def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
+def _sample(
+    slot: SimpleNamespace,
+    local_keys: LocalKeysFn,
+    chain_commit: Optional[ChainCommit] = None,
+) -> tuple:
     """eagle_sample over the slot's staged inputs with the hooks' local keys."""
     staged = slot.staged
     unused = slot.unused_sampling_tensor
@@ -322,6 +337,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         simulated_acc_len=staged.get("sim_accept_len"),
         sparse_bonus_argmax=slot.max_top_k is not None,
         local_keys=local_keys,
+        chain_commit=chain_commit,
     )
 
 

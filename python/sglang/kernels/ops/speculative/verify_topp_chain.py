@@ -14,12 +14,14 @@ from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -43,8 +45,10 @@ _STATES: Dict[int, torch.Tensor] = {}
 
 
 @cache_once
-def _module(threads: int, items: int, argmax: bool, use_pdl: bool) -> Module:
-    args = make_cpp_args(threads, items, argmax, use_pdl)
+def _module(
+    threads: int, items: int, argmax: bool, use_pdl: bool, fast: bool = False
+) -> Module:
+    args = make_cpp_args(threads, items, argmax, use_pdl, fast)
     return load_jit(
         "verify_topp_chain",
         *args,
@@ -87,7 +91,14 @@ def verify_topp_chain_sample(
     """
     rows, vocab = logits.shape
     items = items_for(vocab, threads)
-    module = _module(threads, items, want_argmax, is_arch_support_pdl())
+    fast = (
+        envs.SGLANG_OPT_SPEC_CHAIN_TOPP_WARP.get()
+        and rows == num_draft
+        and threads == 1024
+        and items <= 19
+        and current_arch().is_sm(10, 3)
+    )
+    module = _module(threads, items, want_argmax, is_arch_support_pdl(), fast)
     tokens = torch.empty((rows,), dtype=torch.int32, device=logits.device)
     argmax = (
         torch.empty((rows,), dtype=torch.int32, device=logits.device)
@@ -106,3 +117,75 @@ def verify_topp_chain_sample(
         seed,
     )
     return tokens, argmax
+
+
+@cache_once
+def _finish_module(items: int, argmax: bool, use_pdl: bool) -> Module:
+    args = make_cpp_args(1024, items, argmax, use_pdl)
+    return load_jit(
+        "verify_topp_chain_finish",
+        *args,
+        cuda_files=["speculative/verify_topp_chain.cuh"],
+        cuda_wrappers=[("run", f"verify_topp_chain_finish<{args}>")],
+    )
+
+
+def verify_topp_chain_finish(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ps: Optional[torch.Tensor],
+    seed: int,
+    *,
+    state: torch.Tensor,
+    candidates: torch.Tensor,
+    retrieve_index: torch.Tensor,
+    retrieve_next_token: torch.Tensor,
+    retrieve_next_sibling: torch.Tensor,
+    simulated_acc_len: Optional[torch.Tensor],
+    seq_lens: torch.Tensor,
+    track_interval: int,
+):
+    """Fuse one request's sampling, acceptance and commit preparation.
+
+    The first seven outputs match EaglePostVerifyGraphs._body. Also return
+    the actual per-row draws and raw argmax for differential tests.
+    """
+    n, vocab = logits.shape
+    raw = simulated_acc_len is not None
+    module = _finish_module(items_for(vocab, 1024), raw, is_arch_support_pdl())
+    tokens = torch.empty(n, dtype=torch.int32, device=logits.device)
+    argmax = torch.empty_like(tokens) if raw else None
+    o = torch.empty(2 * n + 3, dtype=torch.int32, device=logits.device)
+    z = torch.empty(n + 4, dtype=torch.int64, device=logits.device)
+    module.run(
+        logits,
+        temperatures,
+        top_ps if top_ps is not None else temperatures,
+        tokens,
+        argmax if raw else tokens,
+        state,
+        candidates,
+        retrieve_index,
+        retrieve_next_token,
+        retrieve_next_sibling,
+        simulated_acc_len if raw else seq_lens,
+        seq_lens,
+        o,
+        z,
+        track_interval,
+        int(top_ps is not None),
+        seed,
+    )
+    predict, indices, length, bonus, correct = o.split([n, n, 1, 1, 1])
+    ids, last, track, select, new_seq = z.split([n, 1, 1, 1, 1])
+    return (
+        predict,
+        length,
+        indices.view(1, n),
+        new_seq,
+        bonus,
+        (correct, select, ids),
+        (last, track if track_interval else None),
+        tokens,
+        argmax,
+    )

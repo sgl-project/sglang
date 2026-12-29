@@ -631,6 +631,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             self.draft_attn_backend.init_forward_metadata_out_graph(
                 forward_batch, in_capture=True
             )
+            from sglang.srt.speculative import h53_glue
+
+            h53_glue.bind_shared_draft_prefix(self)
             # The capture batch is planned here (out-of-forward), so the
             # per-step forwards inside draft_forward must not re-plan.
             forward_batch.mark_forward_metadata_ready()

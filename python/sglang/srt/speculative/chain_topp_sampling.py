@@ -102,6 +102,85 @@ def chain_topp_applies(
     return ok
 
 
+class ChainCommit:
+    """A single verify call's optional commit outputs, attached to neither graph nor request."""
+
+    def __init__(self, interval: int):
+        self.interval = interval
+        self.outputs = None
+
+    def try_finish(
+        self,
+        *,
+        logits,
+        temperatures,
+        top_ps,
+        candidates,
+        verify_input,
+        seq_lens,
+        simulated_acc_len,
+    ):
+        from sglang.kernels.arch import current_arch
+        from sglang.kernels.ops.speculative.verify_topp_chain import (
+            THREADS,
+            items_for,
+            state_for,
+            verify_topp_chain_finish,
+        )
+
+        n, v = logits.shape
+        tree = (
+            candidates,
+            verify_input.retrieve_index,
+            verify_input.retrieve_next_token,
+            verify_input.retrieve_next_sibling,
+        )
+        if (
+            envs.SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK.get()
+            or not 2 <= n <= 8
+            or verify_input.draft_token_num != n
+            or THREADS != 1024
+            or items_for(v) > 19
+            or not current_arch().is_sm(10, 3)
+            or any(t.shape != (1, n) for t in tree)
+            or seq_lens.shape != (1,)
+            or (simulated_acc_len is not None and simulated_acc_len.shape != (1,))
+            or any(
+                t.dtype != torch.int64
+                or t.device != logits.device
+                or not t.is_contiguous()
+                for t in (*tree, seq_lens, simulated_acc_len)
+                if t is not None
+            )
+        ):
+            return None
+
+        state = state_for(logits.device)
+        if state is None:
+            return None
+        out = verify_topp_chain_finish(
+            logits,
+            temperatures,
+            top_ps,
+            _seed(),
+            state=state,
+            candidates=candidates,
+            retrieve_index=tree[1],
+            retrieve_next_token=tree[2],
+            retrieve_next_sibling=tree[3],
+            simulated_acc_len=simulated_acc_len,
+            seq_lens=seq_lens,
+            track_interval=self.interval,
+        )
+        self.outputs = out[3], out[4], out[6], out[5]
+        _log_once(
+            "finish",
+            "Fused chain top-p, EAGLE acceptance and commit preparation on (%d rows).",
+            n,
+        )
+        return out[:3]
+
+
 def chain_topp_sample(
     *,
     logits: torch.Tensor,

@@ -1943,6 +1943,200 @@ def _kpool_write_tail_and_maybe_compress_par_kernel(
             tl.store(buf_fp32_ptr + out_s_offset, scale)
 
 
+@triton.jit
+def _kpool_layernorm128(x, gamma, beta):
+    # FlashInfer 0.7.5.post1 CuTe DSL 4.8.0 LayerNorm, H=128, eps=1e-6.
+    # One warp owns a row. Each lane reduces 4 contiguous FP32 values
+    # left-to-right, then XOR shuffles in ascending order. The variance
+    # uses squared deviations. CuTe 4.8 emits four FMAs.
+    # Match CuTe SM103 SASS FFMA2 on the final gamma and beta affine.
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+          .reg .f32 x<4>, y<4>, sum, t;
+          add.rn.f32 sum, $4, 0f00000000;
+          add.rn.f32 sum, sum, $5;
+          add.rn.f32 sum, sum, $6;
+          add.rn.f32 sum, sum, $7;
+          shfl.sync.bfly.b32 t, sum, 1, 31, -1;
+          add.rn.f32 sum, t, sum;
+          shfl.sync.bfly.b32 t, sum, 2, 31, -1;
+          add.rn.f32 sum, t, sum;
+          shfl.sync.bfly.b32 t, sum, 4, 31, -1;
+          add.rn.f32 sum, t, sum;
+          shfl.sync.bfly.b32 t, sum, 8, 31, -1;
+          add.rn.f32 sum, t, sum;
+          shfl.sync.bfly.b32 t, sum, 16, 31, -1;
+          add.rn.f32 sum, t, sum;
+          mul.rn.f32 sum, sum, 0f3C000000;
+          sub.rn.f32 x0, $4, sum;
+          sub.rn.f32 x1, $5, sum;
+          sub.rn.f32 x2, $6, sum;
+          sub.rn.f32 x3, $7, sum;
+          fma.rn.f32 sum, x0, x0, 0f00000000;
+          fma.rn.f32 sum, x1, x1, sum;
+          fma.rn.f32 sum, x2, x2, sum;
+          fma.rn.f32 sum, x3, x3, sum;
+          shfl.sync.bfly.b32 t, sum, 1, 31, -1;
+          add.rn.f32 sum, t, sum;
+          shfl.sync.bfly.b32 t, sum, 2, 31, -1;
+          add.rn.f32 sum, t, sum;
+          shfl.sync.bfly.b32 t, sum, 4, 31, -1;
+          add.rn.f32 sum, t, sum;
+          shfl.sync.bfly.b32 t, sum, 8, 31, -1;
+          add.rn.f32 sum, t, sum;
+          shfl.sync.bfly.b32 t, sum, 16, 31, -1;
+          add.rn.f32 sum, t, sum;
+          fma.rn.f32 t, sum, 0f3C000000, 0f358637BD;
+          rsqrt.approx.ftz.f32 t, t;
+          mul.rn.f32 y0, x0, t;
+          mul.rn.f32 y1, x1, t;
+          mul.rn.f32 y2, x2, t;
+          mul.rn.f32 y3, x3, t;
+          fma.rn.f32 $0, y0, $8, $12;
+          fma.rn.f32 $1, y1, $9, $13;
+          fma.rn.f32 $2, y2, $10, $14;
+          fma.rn.f32 $3, y3, $11, $15;
+        }
+        """,
+        constraints="=f,=f,=f,=f,f,f,f,f,f,f,f,f,f,f,f,f",
+        args=[x, gamma, beta],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=4,
+    )
+
+
+@triton.jit
+def _kpool_four_slots(x):
+    even, odd = tl.split(tl.trans(tl.reshape(x, (2, 2, 128)), 2, 0, 1))
+    slot0, slot2 = tl.split(even)
+    slot1, slot3 = tl.split(odd)
+    return (slot0, slot1, slot2, slot3)
+
+
+@triton.jit
+def _kpool_layernorm_write_sm103_kernel(
+    key,
+    score,
+    tail_k,
+    tail_score,
+    ape,
+    req_ids,
+    write_start,
+    tail_start,
+    write_loc,
+    out_cache_loc,
+    effective_n,
+    buf_fp8,
+    buf_fp32,
+    gamma,
+    beta,
+    KEY_STRIDE: tl.constexpr,
+    SCORE_STRIDE: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
+    HAS_EFFECTIVE_N: tl.constexpr,
+):
+    # Each CTA owns all four rows of a logical group, including a partial
+    # group, and publishes the normalized keys directly to the tail ring.
+    p = tl.program_id(0)
+    start = tl.load(write_start)
+    first = tl.load(tail_start)
+    req_base = tl.load(req_ids) * 10
+    if HAS_EFFECTIVE_N:
+        count = tl.load(effective_n).to(tl.int32)
+    else:
+        count = 6
+    if tl.load(out_cache_loc) == 0:
+        return
+    base = first + p * 4
+    if base >= start + 6:
+        return
+
+    rows = tl.arange(0, 4)
+    cols = tl.arange(0, 128)
+    logical = base + rows
+    fresh = logical >= start
+    write = fresh & (logical < start + 6)
+    # At most three old ring rows are live. The six new ones are disjoint
+    # from them modulo ten. Future lanes read a valid key and never store.
+    src = tl.minimum(tl.maximum(logical - start, 0), 5)
+    ring = (req_base + logical % 10) * 128
+    kp = tl.where(fresh, key + src * KEY_STRIDE, tail_k + ring)
+    sp = tl.where(fresh, score + src * SCORE_STRIDE, tail_score + ring)
+    k = tl.load(kp[:, None] + cols[None, :])
+    s = tl.load(sp[:, None] + cols[None, :])
+    param_cols = tl.broadcast_to(cols[None, :], (4, 128))
+    g = tl.load(gamma + param_cols)
+    b = tl.load(beta + param_cols)
+    bias = tl.load(ape + rows[:, None] * 128 + cols[None, :])
+    normed = _kpool_layernorm128(k.to(tl.float32), g, b).to(tl.bfloat16)
+    dst = ring[:, None] + cols[None, :]
+    tl.store(tail_k + dst, normed, mask=write[:, None])
+    tl.store(tail_score + dst, s, mask=write[:, None])
+
+    if p >= (start % 4 + count) // 4:
+        return
+    loc = tl.load(write_loc + p)
+    keys = _kpool_four_slots(tl.where(fresh[:, None], normed, k))
+    scores = _kpool_four_slots(s.to(tl.float32) + bias)
+    m = tl.full((128,), -float("inf"), tl.float32)
+    acc = tl.full((128,), 0.0, tl.float32)
+    denom = tl.full((128,), 0.0, tl.float32)
+    for j in tl.static_range(4):
+        kf = keys[j].to(tl.float32)
+        sf = scores[j]
+        new_m = tl.maximum(m, sf)
+        rescale = tl.exp(m - new_m)
+        prob = tl.exp(sf - new_m)
+        denom = denom * rescale + prob
+        acc = acc * rescale + kf * prob
+        m = new_m
+
+    x = (acc / denom).to(tl.bfloat16).to(tl.float32)
+    x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
+    bits = (amax * (1.0 / 448.0)).to(tl.uint32, bitcast=True)
+    scale = ((bits + 0x007FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+    quantized = tl.minimum(tl.maximum(x / scale, -448.0), 448.0)
+    page = loc // 64
+    token = loc % 64
+    tl.store(buf_fp8 + page * PAGE_BYTES + token * 128 + cols, quantized)
+    tl.store(buf_fp32 + page * (PAGE_BYTES // 4) + 2048 + token, scale)
+
+
+def _kpool_norm_layout_supported(key, score, tail_k, tail_score, norm):
+    from sglang.srt.layers.layernorm import _flashinfer_layernorm_available
+
+    if not _flashinfer_layernorm_available:
+        return False
+    from flashinfer import norm as fi_norm
+
+    try:
+        import cutlass
+    except ImportError:
+        return False
+
+    # The alternative CUDA and native backends have different reductions.
+    use_cuda = getattr(fi_norm, "_use_cuda_norm", None)
+    return (
+        getattr(cutlass, "__version__", None) == "4.8.0"
+        and use_cuda is not None
+        and not use_cuda(key.device)
+        and norm.variance_epsilon == 1e-6
+        and norm.weight.shape == norm.bias.shape == (128,)
+        and norm.weight.dtype == norm.bias.dtype == torch.float32
+        and norm.weight.is_contiguous()
+        and norm.bias.is_contiguous()
+        and key.stride(0) in (128, 256)
+        and score.stride(0) in (128, 256)
+        and all(
+            t.data_ptr() % 16 == 0
+            for t in (key, score, tail_k, tail_score, norm.weight, norm.bias)
+        )
+    )
+
+
 _H26_KPOOL_PAR = os.environ.get("SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL", "0").strip() not in ("", "0")
 # SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE=1: the paged k-pool top-k (verify / draft extend) also emits the padded
 # sparse-MLA page table + lengths, so the backend skips pad_trtllm_nope_sparse_page_table.
@@ -1965,6 +2159,7 @@ def kpool_write_tail_and_maybe_compress(
     num_draft_tokens: int,
     round_scale: bool,
     effective_n_per_batch: Optional[torch.Tensor] = None,
+    deferred_k_norm=None,
 ) -> None:
     assert num_draft_tokens > 0
     assert key.dim() == 2 and key.shape[1] == INDEX_HEAD_DIM
@@ -2003,6 +2198,55 @@ def kpool_write_tail_and_maybe_compress(
     buf_fp8 = buf.view(torch.float8_e4m3fn)
     buf_fp32 = buf.view(torch.float32)
     par = _H26_KPOOL_PAR and tail_k.shape[1] >= pool.index_kpool + num_draft_tokens
+    if deferred_k_norm is not None:
+        if (
+            par
+            and _is_cuda
+            and bs == 1
+            and num_draft_tokens == 6
+            and pool.index_kpool == 4
+            and pool.tail_extra_slots == 6
+            and index_page_size == 64
+            and pool.index_head_dim == 128
+            and round_scale
+            and not _preshuffle_tile()
+            and score.dtype == tail_score.dtype == torch.bfloat16
+            and tail_k.is_contiguous()
+            and tail_score.is_contiguous()
+            and ape.shape == (4, 128)
+            and buf.ndim == 2
+            and buf.dtype == torch.uint8
+            and buf.is_contiguous()
+            and buf.shape[1] == 64 * 132
+            and key.is_cuda
+            and torch.cuda.get_device_capability(key.device) == (10, 3)
+            and _kpool_norm_layout_supported(key, score, tail_k, tail_score, deferred_k_norm)
+        ):
+            _kpool_layernorm_write_sm103_kernel[(3,)](
+                key,
+                score,
+                tail_k,
+                tail_score,
+                ape,
+                req_pool_indices,
+                write_start,
+                tail_logical_start,
+                write_loc,
+                out_cache_loc,
+                effective_n_per_batch,
+                buf_fp8,
+                buf_fp32,
+                deferred_k_norm.weight,
+                deferred_k_norm.bias,
+                KEY_STRIDE=key.stride(0),
+                SCORE_STRIDE=score.stride(0),
+                PAGE_BYTES=buf.shape[1],
+                HAS_EFFECTIVE_N=effective_n_per_batch is not None,
+                num_warps=4,
+            )
+            return
+        key = deferred_k_norm(key)
+
     kernel = (
         _kpool_write_tail_and_maybe_compress_par_kernel
         if par

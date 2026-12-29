@@ -4,6 +4,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.memory.small_copy import h88_pdl_kwargs
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_cpu, next_power_of_2
 
 _is_cpu = is_cpu()
@@ -238,6 +239,7 @@ def _chain_accept_kernel(
     FINISH: tl.constexpr,
     SIMULATE: tl.constexpr,
     REAL_DRAFT_TOKENS: tl.constexpr,
+    FAST_CHAIN: tl.constexpr,
     H88_PDL: tl.constexpr = False,
 ):
     if H88_PDL:
@@ -255,34 +257,62 @@ def _chain_accept_kernel(
         # VerifyTreeGreedy over the request's tree, in registers
         last = tl.load(retrieve_index + base).to(tl.int64)
         first = last
-        acc = tl.where(cols == 0, last, -1)
-        pred = tl.zeros([BLOCK], dtype=tl.int64)
-        num = last * 0
-        cur = last * 0
-        done = last != last  # noqa: PLR0124 -- Triton scalar false
-        for _ in tl.static_range(1, WIDTH):
-            active = ~done
-            cur = tl.load(retrieve_next_token + base + cur, mask=active, other=-1)
-            cur = cur.to(tl.int64)
+        if FAST_CHAIN:
+            # Negative sentinel routes any non-linear tree to the general walk.
+            indices = tl.load(retrieve_index + base + cols, in_row, other=0)
+            nxt = tl.load(retrieve_next_token + base + cols, in_row, other=-1)
+            sib = tl.load(retrieve_next_sibling + base + cols, in_row, other=-1)
+            has_next = cols + 1 < WIDTH
+            linear = (
+                (indices == base + cols)
+                & (nxt == tl.where(has_next, cols + 1, -1))
+                & (sib == -1)
+            )
+            samples = tl.load(target_predict + base + cols, in_row, other=0).to(
+                tl.int64
+            )
+            drafts = tl.load(candidates + base + cols + 1, has_next, other=0)
+            miss = tl.where(has_next & (drafts != samples), cols, WIDTH - 1)
+            prefix = tl.min(tl.where(in_row & ~linear, -1, miss), axis=0)
+        else:
+            prefix = tl.full((), -1, dtype=tl.int32)
+            samples = tl.zeros([BLOCK], dtype=tl.int64)
+        if prefix >= 0:
+            num = prefix.to(tl.int64)
+            accepted = cols <= num
+            acc = tl.where(accepted, base + cols, -1)
+            pred = tl.where(accepted, samples, 0)
+        else:
+            acc = tl.where(cols == 0, last, -1)
+            pred = tl.zeros([BLOCK], dtype=tl.int64)
+            num = last * 0
+            cur = last * 0
+            done = last != last  # noqa: PLR0124 -- Triton scalar false
+            for _ in tl.static_range(1, WIDTH):
+                active = ~done
+                cur = tl.load(retrieve_next_token + base + cur, mask=active, other=-1)
+                cur = cur.to(tl.int64)
+                target = tl.load(target_predict + last).to(tl.int64)
+                matched = last != last  # noqa: PLR0124 -- Triton scalar false
+                for _ in tl.static_range(WIDTH):
+                    searching = active & (cur != -1) & ~matched
+                    node = tl.load(retrieve_index + base + cur, mask=searching, other=0)
+                    draft = tl.load(candidates + base + cur, mask=searching, other=0)
+                    hit = searching & (draft.to(tl.int64) == target)
+                    pred = tl.where(hit & (cols == last - base), target, pred)
+                    num = num + hit.to(tl.int64)
+                    acc = tl.where(hit & (cols == num), node.to(tl.int64), acc)
+                    last = tl.where(hit, node.to(tl.int64), last)
+                    matched = matched | hit
+                    sibling = tl.load(
+                        retrieve_next_sibling + base + cur,
+                        mask=searching & ~hit,
+                        other=-1,
+                    )
+                    cur = tl.where(searching & ~hit, sibling.to(tl.int64), cur)
+                done = done | (active & ~matched)
             target = tl.load(target_predict + last).to(tl.int64)
-            matched = last != last  # noqa: PLR0124 -- Triton scalar false
-            for _ in tl.static_range(WIDTH):
-                searching = active & (cur != -1) & ~matched
-                node = tl.load(retrieve_index + base + cur, mask=searching, other=0)
-                draft = tl.load(candidates + base + cur, mask=searching, other=0)
-                hit = searching & (draft.to(tl.int64) == target)
-                pred = tl.where(hit & (cols == last - base), target, pred)
-                num = num + hit.to(tl.int64)
-                acc = tl.where(hit & (cols == num), node.to(tl.int64), acc)
-                last = tl.where(hit, node.to(tl.int64), last)
-                matched = matched | hit
-                sibling = tl.load(
-                    retrieve_next_sibling + base + cur, mask=searching & ~hit, other=-1
-                )
-                cur = tl.where(searching & ~hit, sibling.to(tl.int64), cur)
-            done = done | (active & ~matched)
-        target = tl.load(target_predict + last).to(tl.int64)
-        pred = tl.where(cols == last - base, target, pred)
+            pred = tl.where(cols == last - base, target, pred)
         tl.store(accept_index + base + cols, acc.to(tl.int32), mask=in_row)
         if not (FINISH and SIMULATE):
             tl.store(predict + base + cols, pred.to(tl.int32), mask=in_row)
@@ -361,6 +391,12 @@ def chain_accept(
             FINISH=finish,
             SIMULATE=simulated_acc_len is not None,
             REAL_DRAFT_TOKENS=real_draft_tokens,
+            FAST_CHAIN=(
+                verify
+                and finish
+                and 1 < width <= 8
+                and envs.SGLANG_OPT_SPEC_FAST_CHAIN_ACCEPT.get()
+            ),
             num_warps=1,
             **h88_pdl_kwargs(),
         )

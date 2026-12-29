@@ -36,6 +36,7 @@ def _on(name: str) -> bool:
 
 ENABLED = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL")
 CHECK = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK")
+SHARED_DRAFT_PREFIX = _on("SGLANG_OPT_DSA_DRAFT_SHARED_PREFIX")
 DIAG = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_DIAG")
 STAGES = os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_STAGES", "decode,verify,extend").split(",")
 PAGE_CTAS = int(os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_PAGE_CTAS", "592"))
@@ -601,6 +602,82 @@ def check_report(force: bool = False) -> Optional[str]:
 # ---------------------------------------------------------------------------------------------------------------
 
 
+def bind_shared_draft_prefix(runner) -> None:
+    """Bind the read-only DSA prefix before capturing any draft graph variant.
+
+    Keep the individual metadata allocations intact. H53 declines and its
+    CHECK reference can therefore still fill all siblings normally. The
+    captured forwards read step zero in either case. Counters, write slots,
+    positions and indexer results stay local to the draft steps.
+    """
+    if not (ENABLED and SHARED_DRAFT_PREFIX and "decode" in STAGES):
+        return
+    from sglang.srt.layers.attention.dsa_backend import (
+        DeepseekSparseAttnBackend,
+        DeepseekSparseAttnMultiStepBackend,
+    )
+    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+        FullCudaGraphBackend,
+    )
+    from sglang.srt.runtime_context import get_exec, get_spec
+
+    multi = runner.draft_attn_backend
+    if type(multi) is not DeepseekSparseAttnMultiStepBackend:
+        return
+    multi._h53_shared_prefix = None
+    if (
+        runner.max_bs != 1
+        or runner.attn_dp_size != 1
+        or runner.pp_size != 1
+        or runner.topk != 1
+        or type(runner.backend) is not FullCudaGraphBackend
+        or get_exec().overlap.enable_two_batch_overlap
+        or get_spec().speculative_algorithm != "EAGLE"
+        or get_spec().speculative_adaptive
+        or getattr(runner.model_runner.model_config.hf_config, "model_type", None) != "glm5_next"
+    ):
+        return
+    steps = tuple(multi.attn_backends)
+    if len(steps) != multi.speculative_num_steps - 1 or not 2 <= len(steps) <= 5:
+        return
+    first = steps[0]
+    if not all(
+        type(be) is DeepseekSparseAttnBackend
+        and be.req_to_token is first.req_to_token
+        and be.max_kv_len == first.max_kv_len
+        and be.dsa_index_topk == 2048
+        and be.dsa_index_kpool == 4
+        and be.physical_page_size == 64
+        and be.dsa_decode_impl == be.dsa_prefill_impl == "trtllm"
+        and not be.draft_decode_len
+        and not be.requires_eager_metadata
+        and not be.needs_cpu_seq_lens
+        and be.attn_dcp_size == 1
+        and be.hisparse_coordinator is None
+        and _common_checks(be) is None
+        for be in steps
+    ):
+        return
+    mds = tuple(be.decode_cuda_graph_metadata.get(1) for be in steps)
+    if any(md is None or md is not be.forward_metadata for be, md in zip(steps, mds)):
+        return
+    for be in steps[1:]:
+        be.forward_metadata = mds[0]
+    multi._h53_shared_prefix = (steps, mds)
+    _log_once("shared:capture", "BS=1 draft graphs share one prefix across %d steps", len(steps))
+
+
+def _uses_shared_prefix(multi, bs, backends, mds):
+    state = getattr(multi, "_h53_shared_prefix", None)
+    if bs != 1 or state is None:
+        return False
+    bound, captured = state
+    return len(bound) == len(backends) and all(
+        be is expected and md is frozen and not be.draft_decode_len
+        for be, expected, md, frozen in zip(backends, bound, mds, captured)
+    )
+
+
 def _stage_meta_decode_multi_impl(multi, forward_batch) -> bool:
     """DeepseekSparseAttnMultiStepBackend._init_forward_metadata_replay (CUDA, kpool fusion path)."""
     if not ENABLED or "decode" not in STAGES:
@@ -620,7 +697,15 @@ def _stage_meta_decode_multi_impl(multi, forward_batch) -> bool:
         return _decline(MODE_DECODE, "no graph metadata for bs")
     seq_lens = forward_batch.seq_lens[:bs]
     req = forward_batch.req_pool_indices[:bs]
-    groups = [(backends, mds, 0)]
+    shared = SHARED_DRAFT_PREFIX and _uses_shared_prefix(multi, bs, backends, mds)
+    # H53 takes at most four destination slots. A six-step draft has
+    # five backends, but a single verified shared prefix still uses one
+    # destination. Keep distinct, disjoint groups if no shared binding or
+    # a different graph shape is present.
+    groups = [(backends[:1], mds[:1], 0)] if shared else [
+        (backends[i : i + _MAX_NB], mds[i : i + _MAX_NB], 0)
+        for i in range(0, len(backends), _MAX_NB)
+    ]
     if backends[0].draft_decode_len:
         groups = [([be], [md], be.draft_decode_len) for be, md in zip(backends, mds)]
     plans = []
@@ -639,7 +724,9 @@ def _stage_meta_decode_multi_impl(multi, forward_batch) -> bool:
     for pl in plans:
         _launch(pl.slots, seq_lens)
     for be, md in zip(backends, mds):
-        be.forward_metadata = md
+        be.forward_metadata = mds[0] if shared else md
+    if shared:
+        _log_once("shared:replay", "BS=1 draft metadata writes one shared prefix")
     _log_once("on:decode", "decode (draft steps) on: %d backends in %d launch(es)", len(backends), len(plans))
     return True
 

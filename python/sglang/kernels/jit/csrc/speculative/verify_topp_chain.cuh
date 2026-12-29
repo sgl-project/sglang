@@ -53,12 +53,12 @@
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <cuda/atomic>
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
-#include <cooperative_groups.h>
-
 #include <cmath>
+#include <cooperative_groups.h>
 #include <cstdint>
 
 namespace sglang {
@@ -93,6 +93,120 @@ struct Params {
   uint64_t seed;
 };
 
+// Finalize one short request in the last arriving sampler cluster. The
+// counters are device-global; no cluster waits for another to be resident.
+struct ChainFinish {
+  const int64_t* draft;
+  const int64_t* index;
+  const int64_t* next;
+  const int64_t* sibling;
+  const int64_t* force_length;
+  const int64_t* seq_len;
+  int32_t* out32;  // predict[n], accept_index[n], length, bonus, correct
+  int64_t* out64;  // ids[n], last, track, select, new_seq_len
+  int32_t interval;
+};
+
+template <bool kArgmax>
+SGL_DEVICE void finish_chain(const Params& p, const ChainFinish& t) {
+  using namespace device;
+  const int n = static_cast<int>(p.num_draft);
+  const int lane = static_cast<int>(threadIdx.x);
+  constexpr auto mask = warp::kFullMask;
+  // One lane per row. Read the samples only after acquiring the counter.
+  const bool valid = lane < n;
+  const int sample = valid ? reinterpret_cast<volatile int32_t*>(p.tokens)[lane] : 0;
+  const int argmax = kArgmax && valid ? reinterpret_cast<volatile int32_t*>(p.argmax)[lane] : 0;
+  const int draft = valid ? static_cast<int>(t.draft[lane]) : 0;
+  const int idx = valid ? static_cast<int>(t.index[lane]) : -1;
+  const int next = valid ? static_cast<int>(t.next[lane]) : -1;
+  const int sib = valid ? static_cast<int>(t.sibling[lane]) : -1;
+  const int first = __shfl_sync(mask, idx, 0);
+  const int successor = __shfl_down_sync(mask, draft, 1);
+  int pred, accepted, length;
+  const bool linear = idx == lane && next == (lane + 1 < n ? lane + 1 : -1) && sib == -1;
+  if (__all_sync(mask, !valid || linear)) {
+    const unsigned mismatch = __ballot_sync(mask, lane < n - 1 && sample != successor);
+    length = mismatch == 0 ? n : __ffs(mismatch);
+    accepted = lane < length ? lane : -1;
+    pred = lane < length ? sample : 0;
+  } else {
+    // A non-canonical chain uses the same bounded sibling walk as VerifyTreeGreedy.
+    int cur = 0, last = first;
+    pred = 0;
+    length = 1;
+    accepted = lane == 0 ? first : -1;
+#pragma unroll 1
+    for (int step = 1; step < n; ++step) {
+      cur = __shfl_sync(mask, next, cur);
+      const int target = __shfl_sync(mask, sample, last);
+      bool found = false;
+#pragma unroll 1
+      for (int j = 0; j < n && cur >= 0; ++j) {
+        if (target == __shfl_sync(mask, draft, cur)) {
+          if (lane == last) pred = target;
+          last = __shfl_sync(mask, idx, cur);
+          if (lane == length) accepted = last;
+          ++length;
+          found = true;
+          break;
+        }
+        cur = __shfl_sync(mask, sib, cur);
+      }
+      if (!found) break;
+    }
+    const int target = __shfl_sync(mask, sample, last);
+    if (lane == last) pred = target;
+  }
+  if constexpr (kArgmax) {
+    // Apply the existing staged real-draft-token length after the native walk.
+    // Inactive predictions retain the walk's values, including the real bonus.
+    length = static_cast<int>(t.force_length[0]);
+    accepted = lane < length ? first + lane : -1;
+    if (lane < length - 1) pred = successor;
+    if (lane == length - 1) pred = argmax;
+  }
+  const int last = __shfl_sync(mask, accepted, length - 1);
+  const int bonus = __shfl_sync(mask, pred, last);
+  const int seq_len = static_cast<int>(t.seq_len[0]);
+  const int post = seq_len + length;
+  const int interval = t.interval;
+  const int position = interval > 0 ? (post / interval) * interval - seq_len - 1 : -1;
+  const int track = __shfl_sync(mask, accepted, max(position, 0));
+  if (valid) {
+    t.out32[lane] = pred;
+    t.out32[n + lane] = accepted;
+    t.out64[lane] = pred;
+  }
+  if (lane == 0) {
+    t.out32[2 * n] = length;
+    t.out64[n + 3] = post;
+    t.out32[2 * n + 1] = bonus;
+    t.out32[2 * n + 2] = length - 1;
+    t.out64[n] = last;
+    t.out64[n + 1] = position >= 0 ? track : -1;
+    t.out64[n + 2] = length - 1;
+  }
+}
+
+template <bool kArgmax>
+SGL_DEVICE void arrive_and_finish(const Params& p, const ChainFinish& finish) {
+  using namespace device;
+  bool last = false;
+  if (threadIdx.x == 0) {
+    // Release this row's token, acquire all preceding rows through the RMW chain.
+    // The subsequent warp sync makes these rows visible to the whole warp.
+    cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> counter(p.state[kArrive]);
+    last = counter.fetch_add(1ull, cuda::memory_order_acq_rel) == gridDim.y - 1;
+    if (last) {
+      counter.store(0, cuda::memory_order_relaxed);
+      atomicAdd(&p.state[kStep], 1ull);
+    }
+  }
+  __syncwarp();
+  if (__shfl_sync(warp::kFullMask, static_cast<int>(last), 0)) finish_chain<kArgmax>(p, finish);
+}
+
 /// What every CTA of a row pushes to every other in round 0.
 struct alignas(16) Publish {
   float max_scaled;  ///< max of logit / T over the CTA's tokens (-inf if none)
@@ -108,6 +222,40 @@ SGL_DEVICE bool argmax_before(float a, int32_t ai, float b, int32_t bi) {
   if (a_nan != b_nan) return a_nan;
   if (a_nan || a == b) return ai < bi;
   return a > b;
+}
+
+// A NaN wins over finite values, even across subgroups. Negative indices
+// preserve the original index order among NaNs; kNone is always last.
+SGL_DEVICE int32_t argmax_key(float x, float maximum, int32_t idx) {
+  if (x != x) return idx - kNone;
+  return x == maximum ? idx : kNone;
+}
+
+SGL_DEVICE int32_t merge_argmax_key(float x, float maximum, int32_t key) {
+  return device::warp::reduce_min(key < 0 || x == maximum ? key : kNone);
+}
+
+// Use 32-bit DSMEM offsets and issue mapa at the store. Hoisting all
+// cluster destinations out of the rejection loop costs 64 registers.
+template <bool kFast, typename T>
+SGL_DEVICE void push(cg::cluster_group cluster, T* dst, uint32_t rank, T value) {
+  if constexpr (kFast) {
+    static_assert(sizeof(T) == sizeof(uint32_t));
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    uint32_t bits;
+    if constexpr (std::is_same_v<T, float>)
+      bits = __float_as_uint(value);
+    else
+      bits = static_cast<uint32_t>(value);
+    asm volatile(
+        "{ .reg .u32 peer; mapa.shared::cluster.u32 peer, %0, %1; "
+        "st.shared::cluster.b32 [peer], %2; }" ::"r"(addr),
+        "r"(rank),
+        "r"(bits)
+        : "memory");
+  } else {
+    *cluster.map_shared_rank(dst, rank) = value;
+  }
 }
 
 /// \brief Philox4x32-10 (Random123).
@@ -484,6 +632,288 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
   }
 }
 
+// Keep 1024 virtual lanes so that changing block size never changes sampling order.
+template <uint32_t kThreads, uint32_t kItems, bool kArgmax, bool kUsePDL, bool kFinish>
+__global__ void __launch_bounds__(kThreads / 2, 1) logical_sampler(const Params p, const ChainFinish finish) {
+  using namespace device;
+  constexpr uint32_t kGroups = 2;
+  constexpr uint32_t kPhysical = kThreads / kGroups;
+  constexpr uint32_t kWarpCount = kPhysical / kWarpThreads;
+  constexpr uint32_t kWords = kItems * kGroups;
+  static_assert(kThreads == 1024 && kItems <= 19);
+  device::enable_smem_spilling();
+
+  __shared__ Publish pub[kCluster];
+  __shared__ float mask_mass[kCluster], high_mass[kCluster];
+  __shared__ float maxima[kWarpCount], raw_maxima[kWarpCount], scan[32], sums[32];
+  __shared__ int32_t raw_indices[kWarpCount];
+  __shared__ int32_t first, last, winner, picked_token;
+  __shared__ float picked_mass;
+  __shared__ RowView view;
+  cg::cluster_group cluster = cg::this_cluster();
+  const uint32_t rank = cluster.block_rank();
+  const uint32_t row = blockIdx.y;
+  const uint32_t tid = threadIdx.x, lane = tid % 32, warp_id = tid / 32;
+  const uint32_t offset = rank * kItems * kThreads + tid;
+  const uint32_t request = row / p.num_draft;
+
+  if (tid == 0) {
+    first = kNone;
+    last = -1;
+    picked_token = -1;
+  }
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+  PDLWaitPrimary<kUsePDL>();
+  const uint64_t step = reinterpret_cast<volatile unsigned long long*>(p.state)[kStep];
+  const float temperature = p.temperatures[request * p.temperature_stride];
+  const float top_p = p.top_ps != nullptr ? p.top_ps[request * p.top_p_stride] : 1.0f;
+  const float* src = p.logits + row * p.row_stride;
+  float e[kWords];
+#pragma unroll
+  for (uint32_t k = 0; k < kWords; ++k) {
+    const uint32_t idx = offset + k * kPhysical;
+    e[k] = idx < p.vocab ? __ldg(src + idx) : -INFINITY;
+  }
+
+  float raw_max = -INFINITY;
+#pragma unroll
+  for (uint32_t k = 0; k < kWords; ++k)
+    raw_max = fmaxf(raw_max, e[k]);
+  raw_max = warp::reduce_max(raw_max);
+  int32_t key = kNone;
+#pragma unroll
+  for (uint32_t k = 0; k < kWords; ++k) {
+    // Padded -inf follows every token, so even for an all-masked row a valid token wins.
+    const int32_t idx = static_cast<int32_t>(offset + k * kPhysical);
+    key = min(key, argmax_key(e[k], raw_max, idx));
+  }
+  key = warp::reduce_min(key);
+  float scaled_max = raw_max;
+  if (temperature != 1.0f) {
+    scaled_max = -INFINITY;
+#pragma unroll
+    for (uint32_t k = 0; k < kWords; ++k) {
+      const uint32_t idx = offset + k * kPhysical;
+      e[k] = idx < p.vocab ? __fdiv_rn(e[k], temperature) : -INFINITY;
+      scaled_max = fmaxf(scaled_max, e[k]);
+    }
+    scaled_max = warp::reduce_max(scaled_max);
+  }
+  if (lane == 0) {
+    maxima[warp_id] = scaled_max;
+    raw_maxima[warp_id] = raw_max;
+    raw_indices[warp_id] = key;
+  }
+  __syncthreads();
+  float cta_max = warp::reduce_max(maxima[lane % kWarpCount]);
+#pragma unroll
+  for (uint32_t k = 0; k < kWords; ++k)
+    e[k] = (cta_max == -INFINITY || e[k] == -INFINITY) ? 0.0f : __expf(e[k] - cta_max);
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+
+  int32_t token = -1;
+  float lower = -1.0f, scale = 1.0f, norm = 0.0f;
+  bool accepted = false;
+  uint32_t round = 0;
+  for (; round < kMaxRounds; ++round) {
+    const float coin = philox_coin(p.seed, step, row, round);
+    float excl[kGroups];
+#pragma unroll
+    for (uint32_t g = 0; g < kGroups; ++g) {
+      float sum = 0.0f;
+#pragma unroll
+      for (uint32_t k = 0; k < kItems; ++k) {
+        const float v = e[k * kGroups + g];
+        sum += round == 0 || v > lower ? v : 0.0f;
+      }
+      const float inclusive = warp::inclusive_sum(sum);
+      const float prev = __shfl_up_sync(warp::kFullMask, inclusive, 1);
+      excl[g] = lane == 0 ? 0.0f : prev;
+      if (lane == 31) scan[g * kWarpCount + warp_id] = inclusive;
+    }
+    if (tid == 0) {
+      first = kNone;
+      last = -1;
+    }
+    __syncthreads();
+    // Keep the arithmetic order of the reference scan, including rounding at warp boundaries.
+    float total = 0.0f;
+#pragma unroll
+    for (uint32_t g = 0; g < kGroups; ++g) {
+      float before = 0.0f;
+#pragma unroll 8
+      for (uint32_t w = 0; w < kWarpCount; ++w) {
+        if (w == warp_id) before = total;
+        total += scan[g * kWarpCount + w];
+      }
+      excl[g] += before;
+    }
+    if (round == 0) {
+      if (warp_id == 0) {
+        const float v = raw_maxima[lane % kWarpCount];
+        const float m = warp::reduce_max(v);
+        const int32_t i = merge_argmax_key(v, m, raw_indices[lane % kWarpCount]);
+        if (lane < kCluster) *cluster.map_shared_rank(&pub[rank], lane) = Publish{cta_max, total, m, i};
+      }
+    } else if (tid < kCluster) {
+      push<true>(cluster, &mask_mass[rank], lane, total);
+    }
+    cluster.sync();
+    if (round == 0 && warp_id == 1 && rank == 0) {
+      const float v = lane < kCluster ? pub[lane].max_logit : -INFINITY;
+      const int32_t i = lane < kCluster ? pub[lane].argmax : kNone;
+      const int32_t best = merge_argmax_key(v, warp::reduce_max(v), i);
+      if (lane == 0) winner = best < 0 ? best + kNone : best;
+    }
+    if (warp_id == 0) {
+      const uint32_t r = lane % kCluster;
+      float mass;
+      if (round == 0) {
+        const float v = pub[r].max_scaled;
+        const float m = warp::reduce_max(v);
+        const float f = v == -INFINITY ? 0.0f : expf(v - m);
+        mass = pub[r].sum_exp * f;
+        if (lane == rank) view.scale = f;
+      } else {
+        mass = mask_mass[r];
+      }
+      float prefix = 0.0f;
+#pragma unroll
+      for (uint32_t j = 0; j < kCluster; ++j) {
+        const float m = __shfl_sync(warp::kFullMask, mass, j);
+        if (lane == j) {
+          view.prefix[j] = prefix;
+          view.mass[j] = m;
+        }
+        prefix += m;
+      }
+      if (lane == 0) view.total = prefix;
+    }
+    __syncthreads();
+    if (round == 0) {
+      scale = view.scale;
+      norm = view.total;
+    }
+    const float target = coin * view.total;
+    const uint32_t r = lane % kCluster;
+    const float m = view.mass[r];
+    const bool positive = lane < kCluster && m > 0;
+    const auto valid = __ballot_sync(warp::kFullMask, positive);
+    if (!valid) break;
+    const auto passed = __ballot_sync(warp::kFullMask, positive && view.prefix[r] + m > target);
+    const uint32_t owner = passed ? __ffs(passed) - 1 : 31 - __clz(valid);
+    if (rank == owner) {
+      const float local =
+          !passed ? INFINITY : (round == 0 ? (target - view.prefix[rank]) / scale : target - view.prefix[rank]);
+      int32_t lo = kNone, hi = -1;
+#pragma unroll
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        float running = excl[g];
+#pragma unroll
+        for (uint32_t k = 0; k < kItems; ++k) {
+          const float v = e[k * kGroups + g];
+          const float mass = (round == 0 || v > lower) ? v : 0.0f;
+          if (mass > 0.0f) {
+            const int32_t pos = static_cast<int32_t>((tid + g * kPhysical) * kItems + k);
+            hi = pos;
+            running += mass;
+            if (lo == kNone && running > local) lo = pos;
+          }
+        }
+      }
+      lo = warp::reduce_min(lo);
+      hi = warp::reduce_max(hi);
+      if (lane == 0) {
+        if (lo != kNone) atomicMin(&first, lo);
+        if (hi >= 0) atomicMax(&last, hi);
+      }
+      __syncthreads();
+      const int32_t pos = first != kNone ? first : last;
+      const uint32_t t = static_cast<uint32_t>(pos) / kItems;
+      const uint32_t k = static_cast<uint32_t>(pos) % kItems;
+      if (pos >= 0 && t % kPhysical == tid) {
+        const uint32_t pick = k * kGroups + t / kPhysical;
+        float v = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0; j < kWords; ++j)
+          if (j == pick) v = e[j];
+        const int32_t idx = static_cast<int32_t>(offset + pick * kPhysical);
+        const float val = round == 0 ? v * scale : v;
+#pragma unroll
+        for (uint32_t j = 0; j < kCluster; ++j) {
+          push<true>(cluster, &picked_token, j, idx);
+          push<true>(cluster, &picked_mass, j, val);
+        }
+      }
+    }
+    cluster.sync();
+    token = picked_token;
+    const float picked = picked_mass;
+    // The strictly-higher mass excludes the picked contribution. Both
+    // reductions have depth <= 19+5+32+8+1 in FP32, so their combined
+    // relative rounding bound is below 2^-15. A larger 2^-10 slack
+    // also covers the final threshold calculation. Preserve the original
+    // check at the boundary, for non-finite rows and on every retry.
+    const bool certain = round == 0 && top_p > 0.0f && norm >= 0.5f && norm < 1.0e6f && picked <= 2.0f &&
+                         picked > (1.0f - top_p + 0x1p-10f) * norm;
+    if (top_p >= 1.0f || token < 0 || certain) {
+      accepted = token >= 0;
+      break;
+    }
+#pragma unroll
+    for (uint32_t g = 0; g < kGroups; ++g) {
+      float above = 0.0f;
+#pragma unroll
+      for (uint32_t k = 0; k < kItems; ++k) {
+        const float val = round == 0 ? e[k * kGroups + g] * scale : e[k * kGroups + g];
+        above += val > picked ? val : 0.0f;
+      }
+      above = warp::reduce_sum(above);
+      if (lane == 0) sums[g * kWarpCount + warp_id] = above;
+    }
+    __syncthreads();
+    if (tid < kCluster) {
+      float cta_above = 0.0f;
+#pragma unroll 8
+      for (uint32_t w = 0; w < 32; ++w)
+        cta_above += sums[w];
+      push<true>(cluster, &high_mass[rank], lane, cta_above);
+    }
+    cluster.sync();
+    float above = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kCluster; ++j)
+      above += high_mass[j];
+    if (above < top_p * norm) {
+      accepted = true;
+      break;
+    }
+    if (round == 0) {
+#pragma unroll
+      for (uint32_t k = 0; k < kWords; ++k)
+        e[k] *= scale;
+    }
+    lower = picked;
+  }
+  if (tid == 0 && rank == 0) {
+    const int32_t argmax = winner != kNone ? winner : 0;
+    p.tokens[row] = accepted ? token : argmax;
+    if constexpr (kArgmax) p.argmax[row] = argmax;
+    if (round > 0) atomicAdd(&p.state[kMultiRound], 1ull);
+    if (!accepted) atomicAdd(&p.state[kCapped], 1ull);
+  }
+  if constexpr (kFinish) {
+    if (warp_id == 0 && rank == 0) arrive_and_finish<kArgmax>(p, finish);
+  } else if (tid == 0 && rank == 0) {
+    __threadfence();
+    if (atomicAdd(&p.state[kArrive], 1ull) == gridDim.y - 1) {
+      p.state[kArrive] = 0;
+      atomicAdd(&p.state[kStep], 1ull);
+      __threadfence();
+    }
+  }
+}
+
 }  // namespace verify_topp
 
 /**
@@ -499,8 +929,8 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
  * \param argmax [rows] int32 (written with kArgmax)
  * \param state [4] int64, persistent, zero-initialized (see StateSlot)
  */
-template <uint32_t kThreads, uint32_t kItems, bool kArgmax, bool kUsePDL>
-void verify_topp_chain_sample(
+template <uint32_t kThreads, uint32_t kItems, bool kArgmax, bool kUsePDL, bool kFast, bool kFinish>
+void launch_topp_chain(
     tvm::ffi::TensorView logits,
     tvm::ffi::TensorView temperatures,
     tvm::ffi::TensorView top_ps,
@@ -509,7 +939,8 @@ void verify_topp_chain_sample(
     tvm::ffi::TensorView state,
     int64_t num_draft,
     int64_t has_top_p,
-    int64_t seed) {
+    int64_t seed,
+    const verify_topp::ChainFinish& finish) {
   using namespace host;
   using namespace verify_topp;
 
@@ -554,9 +985,81 @@ void verify_topp_chain_sample(
   params.vocab = static_cast<uint32_t>(v);
   params.seed = static_cast<uint64_t>(seed);
 
-  LaunchKernel(dim3(kCluster, static_cast<uint32_t>(n)), kThreads, device.unwrap())
-      .config({.use_pdl = kUsePDL, .cluster_dim = dim3(kCluster, 1, 1)})(
-          verify_topp_chain_kernel<kThreads, kItems, kArgmax, kUsePDL>, params);
+  const dim3 grid(kCluster, static_cast<uint32_t>(n));
+  if constexpr (kFast) {
+    LaunchKernel(grid, kThreads / 2, device.unwrap())
+        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(kCluster, 1, 1)})(
+            logical_sampler<kThreads, kItems, kArgmax, kUsePDL, kFinish>, params, finish);
+  } else {
+    static_assert(!kFinish);
+    LaunchKernel(grid, kThreads, device.unwrap())
+        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(kCluster, 1, 1)})(
+            verify_topp_chain_kernel<kThreads, kItems, kArgmax, kUsePDL>, params);
+  }
+}
+
+template <uint32_t kThreads, uint32_t kItems, bool kArgmax, bool kUsePDL, bool kFast = false>
+void verify_topp_chain_sample(
+    tvm::ffi::TensorView logits,
+    tvm::ffi::TensorView temperatures,
+    tvm::ffi::TensorView top_ps,
+    tvm::ffi::TensorView tokens,
+    tvm::ffi::TensorView argmax,
+    tvm::ffi::TensorView state,
+    int64_t num_draft,
+    int64_t has_top_p,
+    int64_t seed) {
+  launch_topp_chain<kThreads, kItems, kArgmax, kUsePDL, kFast, false>(
+      logits, temperatures, top_ps, tokens, argmax, state, num_draft, has_top_p, seed, {});
+}
+
+template <uint32_t kThreads, uint32_t kItems, bool kArgmax, bool kUsePDL>
+void verify_topp_chain_finish(
+    tvm::ffi::TensorView logits,
+    tvm::ffi::TensorView temperatures,
+    tvm::ffi::TensorView top_ps,
+    tvm::ffi::TensorView tokens,
+    tvm::ffi::TensorView argmax,
+    tvm::ffi::TensorView state,
+    tvm::ffi::TensorView candidates,
+    tvm::ffi::TensorView retrieve_index,
+    tvm::ffi::TensorView retrieve_next_token,
+    tvm::ffi::TensorView retrieve_next_sibling,
+    tvm::ffi::TensorView simulate,
+    tvm::ffi::TensorView seq_lens,
+    tvm::ffi::TensorView out32,
+    tvm::ffi::TensorView out64,
+    int64_t interval,
+    int64_t has_top_p,
+    int64_t seed) {
+  using namespace host;
+  using namespace verify_topp;
+  SymbolicDevice device;
+  device.set_options<kDLCUDA>();
+  SymbolicSize rows{"rows"}, vocab{"vocab"}, stride{"stride"};
+  TensorMatcher({rows, vocab}).with_strides({stride, 1}).with_dtype<float>().with_device(device).verify(logits);
+  const int64_t n = rows.unwrap();
+  CHECK_HOST(n >= 2 && n <= 8 && interval >= 0 && interval <= INT32_MAX) << "Unsupported chain";
+  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(candidates);
+  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_index);
+  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_token);
+  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_sibling);
+  TensorMatcher({1}).with_dtype<int64_t>().with_device(device).verify(seq_lens);
+  if constexpr (kArgmax) TensorMatcher({1}).with_dtype<int64_t>().with_device(device).verify(simulate);
+  TensorMatcher({2 * n + 3}).with_dtype<int32_t>().with_device(device).verify(out32);
+  TensorMatcher({n + 4}).with_dtype<int64_t>().with_device(device).verify(out64);
+  ChainFinish t{
+      static_cast<const int64_t*>(candidates.data_ptr()),
+      static_cast<const int64_t*>(retrieve_index.data_ptr()),
+      static_cast<const int64_t*>(retrieve_next_token.data_ptr()),
+      static_cast<const int64_t*>(retrieve_next_sibling.data_ptr()),
+      kArgmax ? static_cast<const int64_t*>(simulate.data_ptr()) : nullptr,
+      static_cast<const int64_t*>(seq_lens.data_ptr()),
+      static_cast<int32_t*>(out32.data_ptr()),
+      static_cast<int64_t*>(out64.data_ptr()),
+      static_cast<int32_t>(interval)};
+  launch_topp_chain<kThreads, kItems, kArgmax, kUsePDL, true, true>(
+      logits, temperatures, top_ps, tokens, argmax, state, n, has_top_p, seed, t);
 }
 
 }  // namespace sglang

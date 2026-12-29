@@ -37,9 +37,34 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.memory.small_copy import h88_pdl_kwargs
+from sglang.srt.environ import envs
 
 # Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
+
+
+@triton.jit
+def _copy_kda_conv_tile(
+    dst,
+    src,
+    slots,
+    steps,
+    stride_slot: tl.constexpr,
+    stride_step: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+    NUM_STEPS: tl.constexpr,
+):
+    # B=1. Match the scatter's int32 index conversions and bounds checks.
+    slot = tl.load(slots).to(tl.int32).to(tl.int64)
+    step = tl.load(steps).to(tl.int32).to(tl.int64)
+    if (step >= 0) & (step < NUM_STEPS) & (slot >= 0) & (slot < NUM_SLOTS):
+        dst_tile = dst + slot * stride_slot
+        src_tile = src + step * stride_step
+        # Each of 16 programs owns 1152 contiguous elements in a [3, 6144] row.
+        first = tl.arange(0, 1024)
+        tail = 1024 + tl.arange(0, 128)
+        tl.store(dst_tile + first, tl.load(src_tile + first))
+        tl.store(dst_tile + tail, tl.load(src_tile + tail))
 
 
 @triton.jit
@@ -80,6 +105,15 @@ def kda_replayssm_exact_fold_kernel(
     ring_indices,
     stride_ring: tl.constexpr,
     SEPARATE_RING_INDEX: tl.constexpr,
+    conv_dst=None,
+    conv_src=None,
+    conv_last_steps=None,
+    stride_conv_dst_layer: tl.constexpr = 0,
+    stride_conv_dst_slot: tl.constexpr = 0,
+    stride_conv_src_layer: tl.constexpr = 0,
+    stride_conv_src_step: tl.constexpr = 0,
+    CONV_SLOTS: tl.constexpr = 0,
+    CONV_STEPS: tl.constexpr = 0,
     H88_PDL: tl.constexpr = False,
 ):
     if H88_PDL:
@@ -96,6 +130,36 @@ def kda_replayssm_exact_fold_kernel(
     # ~34M-element per-layer stride > 2^31).
     i_layer = (i_hvl // HV).to(tl.int64)
     i_hv = i_hvl % HV
+    if CONV_STEPS > 0:
+        tl.static_assert(HV == 16)
+        # One extra CTA per head. Conv rollback uses positional scratch row 0,
+        # independent of both the request ring and the SSM fold's early exits.
+        if i_v == tl.cdiv(V, BV):
+            dst = conv_dst + i_layer * stride_conv_dst_layer + i_hv * 1152
+            src = conv_src + i_layer * stride_conv_src_layer + i_hv * 1152
+            _copy_kda_conv_tile(
+                dst,
+                src,
+                ssm_state_indices,
+                conv_last_steps,
+                stride_conv_dst_slot,
+                stride_conv_src_step,
+                CONV_SLOTS,
+                CONV_STEPS,
+            )
+            if HAS_TRACK:
+                # Same owner and store order even if both slots coincide.
+                _copy_kda_conv_tile(
+                    dst,
+                    src,
+                    mamba_track_indices,
+                    mamba_steps_to_track,
+                    stride_conv_dst_slot,
+                    stride_conv_src_step,
+                    CONV_SLOTS,
+                    CONV_STEPS,
+                )
+            return
     i_h = i_hv // (HV // H)
     # Shift the layer-indexed bases once; every pointer below is layer-relative.
     h0 = h0 + i_layer * stride_state_layer
@@ -285,6 +349,8 @@ def commit_kda_replayssm_spec_all_layers(
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = 0,
     ring_indices: torch.Tensor | None = None,
+    *,
+    _conv_commit: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Fold every layer's accepted window in a single launch.
 
@@ -301,13 +367,17 @@ def commit_kda_replayssm_spec_all_layers(
         kda_fold_sm103_supported,
     )
 
-    if is_kda_fold_sm103_enabled() and kda_fold_sm103_supported(
-        checkpoint_state=checkpoint_state,
-        rawv_cache=rawv_cache,
-        rawk_cache=rawk_cache,
-        gk_cache=gk_cache,
-        beta_cache=beta_cache,
-        max_cache_len=max_cache_len,
+    if (
+        _conv_commit is None
+        and is_kda_fold_sm103_enabled()
+        and kda_fold_sm103_supported(
+            checkpoint_state=checkpoint_state,
+            rawv_cache=rawv_cache,
+            rawk_cache=rawk_cache,
+            gk_cache=gk_cache,
+            beta_cache=beta_cache,
+            max_cache_len=max_cache_len,
+        )
     ):
         commit_kda_replayssm_spec_all_layers_sm103(
             checkpoint_state=checkpoint_state,
@@ -331,7 +401,25 @@ def commit_kda_replayssm_spec_all_layers(
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
     BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
-    grid = (triton.cdiv(V, BV), B, HV * num_layers)
+    conv_args = {}
+    if _conv_commit is not None:
+        # Partition independent V rows only. Keep the one-warp K reduction.
+        tile = envs.SGLANG_OPT_KDA_COMMIT_BLOCK_V.get()
+        if tile in (4, 8, 16):
+            BV = tile
+        dst, src, last_steps = _conv_commit
+        conv_args = dict(
+            conv_dst=dst,
+            conv_src=src,
+            conv_last_steps=last_steps,
+            stride_conv_dst_layer=dst.stride(0),
+            stride_conv_dst_slot=dst.stride(1),
+            stride_conv_src_layer=src.stride(0),
+            stride_conv_src_step=src.stride(2),
+            CONV_SLOTS=dst.shape[1],
+            CONV_STEPS=src.shape[2],
+        )
+    grid = (triton.cdiv(V, BV) + int(_conv_commit is not None), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
         track_idx_t = mamba_track_indices
@@ -382,8 +470,50 @@ def commit_kda_replayssm_spec_all_layers(
         SEPARATE_RING_INDEX=ring_indices is not None,
         num_warps=1,
         num_stages=3,
+        **conv_args,
         **h88_pdl_kwargs(),
     )
+
+
+def _tp4_conv_commit(
+    state, slots, last_steps, track_slots, track_steps, src_indices_raw
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Dense single-request KDA scratch. Preserve the optional CUDA fold."""
+    if (
+        not envs.SGLANG_OPT_KDA_FUSE_CONV_COMMIT.get()
+        or envs.SGLANG_OPT_KDA_FOLD_SM103.get()
+        or src_indices_raw is not None
+        or last_steps is None
+        or slots.shape != (1,)
+        or len(state.conv) != 1
+        or len(state.intermediate_conv_window) != 1
+    ):
+        return None
+    h = state.temporal
+    dst, src = state.conv[0], state.intermediate_conv_window[0]
+    if not (
+        h.is_cuda
+        and h.dtype == torch.float32
+        and h.shape[2:] == (16, 128, 128)
+        and state.replayssm_rawk.shape[2] == 16
+        and src.device == dst.device == h.device
+        and src.dtype == dst.dtype == torch.bfloat16
+        and src.shape[0] == dst.shape[0] == h.shape[0]
+        and src.shape[3:] == dst.shape[2:] == (3, 6144)
+        and src.stride()[-2:] == dst.stride()[-2:] == (6144, 1)
+        and src.shape[1] > 0
+        and src.shape[2] > 0
+        and torch.cuda.get_device_capability(h.device) == (10, 3)
+    ):
+        return None
+    for index in (slots, last_steps, track_slots, track_steps):
+        if index is not None and (
+            index.shape != (1,)
+            or index.device != h.device
+            or index.dtype not in (torch.int32, torch.int64)
+        ):
+            return None
+    return dst, src, last_steps
 
 
 def kda_replayssm_verify_commits_in_place(
@@ -445,6 +575,14 @@ def commit_kda_replayssm_after_verify(
                 check_freed_slots=True,
             )
     else:
+        conv_commit = _tp4_conv_commit(
+            spec_state,
+            state_batch_indices,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            src_indices_raw,
+        )
         commit_kda_replayssm_spec_all_layers(
             checkpoint_state=spec_state.temporal,
             rawv_cache=spec_state.replayssm_rawv,
@@ -459,7 +597,10 @@ def commit_kda_replayssm_after_verify(
             mamba_steps_to_track=mamba_steps_to_track,
             null_block_id=null_block_id,
             ring_indices=ring_indices,
+            _conv_commit=conv_commit,
         )
+        if conv_commit is not None:
+            return
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).
