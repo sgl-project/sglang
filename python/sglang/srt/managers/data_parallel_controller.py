@@ -467,6 +467,27 @@ class DataParallelController:
             start = self._send_full_rounds(batch_req, active)
         self._dispatch_individually(items[start:])
 
+    @staticmethod
+    def _can_group_request(
+        req: TokenizedGenerateReqInput | TokenizedEmbeddingReqInput,
+    ) -> bool:
+        # Pickle memoizes objects across a frame. Keep mutable sampling
+        # options shared by tokenizer siblings on separate messages.
+        params = req.sampling_params
+        return (
+            req.routed_dp_rank is None
+            and req.input_ids is not None
+            and len(req.input_ids) <= 512
+            and req.mm_inputs is None
+            and req.positional_embed_overrides is None
+            and params.custom_params is None
+            and params.logit_bias is None
+            and not params.stop_strs
+            and not params.stop_regex_strs
+            and params.watermark is None
+            and not is_health_check_generate_req(req)
+        )
+
     def _send_full_rounds(self, batch_req, active: list[int]) -> int:
         # Full rounds leave the cursor unchanged. Bound each frame to eight
         # requests so a large batch cannot hold up the other workers.
@@ -476,15 +497,7 @@ class DataParallelController:
         while len(items) - start >= 3 * width:
             rounds = min(8, (len(items) - start) // width)
             end = start + rounds * width
-            if any(
-                r.routed_dp_rank is not None
-                or r.input_ids is None
-                or len(r.input_ids) > 512
-                or r.mm_inputs is not None
-                or r.positional_embed_overrides is not None
-                or is_health_check_generate_req(r)
-                for r in items[start:end]
-            ):
+            if not all(self._can_group_request(req) for req in items[start:end]):
                 break
             # The active set may have shrunk since the last automatic pick.
             self.round_robin_counter %= width
