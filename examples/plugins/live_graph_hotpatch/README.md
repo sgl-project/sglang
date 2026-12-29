@@ -51,8 +51,11 @@ RPCs:
   (`scheduler.is_fully_idle()`); because replaying captured graphs writes to
   static KV/recurrent state buffers in place, the RPC refuses to run while any
   request is running or waiting.
-- `plugin_hotpatch_rollback`: atomically restores saved original
-  `CUDA_KERNEL_NODE_PARAMS` on every patched node.
+- `plugin_hotpatch_commit`: checkpoints the currently active candidate map as
+  the kept winner for subsequent rollbacks and ABBA comparisons.
+- `plugin_hotpatch_rollback`: atomically restores each target to its last
+  committed winner (or saved original `CUDA_KERNEL_NODE_PARAMS` when nothing
+  was committed or `to_baseline=True`).
 
 ## Resident Trial Harness
 

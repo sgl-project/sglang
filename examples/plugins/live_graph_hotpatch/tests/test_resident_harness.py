@@ -76,7 +76,7 @@ class TestResidentHarness(unittest.TestCase):
             "corrupt_kernel": _FakeCompiledKernel(0x2002),
             "slow_cand": _FakeCompiledKernel(0x2003),
             "fast_winner": _FakeCompiledKernel(0x2004),
-            "autotuned_winner": _FakeCompiledKernel(0x2004),
+            "autotuned_winner": _FakeCompiledKernel(0x2005),
         }
 
         class _FakeGraph:
@@ -133,9 +133,13 @@ class TestResidentHarness(unittest.TestCase):
             return SimpleNamespace(warmup=lambda *args, grid, **kw: ck)
 
         def _fake_event(enable_timing=True):
-            # Return ms for `iters=40`: fast_winner=0.80 ms (20 us), slow=1.20 ms (30 us), base=1.00 ms (25 us)
+            # Return ms for `iters=40`: autotuned=0.70 ms, fast_winner=0.80 ms, slow=1.20 ms, base=1.00 ms
             cur = active_fp["current"]
-            val = 0.80 if cur == 0x2004 else (1.20 if cur == 0x2003 else 1.00)
+            val = (
+                0.70
+                if cur == 0x2005
+                else (0.80 if cur == 0x2004 else (1.20 if cur == 0x2003 else 1.00))
+            )
             return SimpleNamespace(record=lambda: None, elapsed_time=lambda _o: val)
 
         def _rpc_dispatch(method: str, params: dict) -> dict:
@@ -203,7 +207,7 @@ class TestResidentHarness(unittest.TestCase):
 
             t = threading.Thread(
                 target=daemon.serve_forever,
-                kwargs={"poll_s": 0.005, "max_requests": 7},
+                kwargs={"poll_s": 0.005, "max_requests": 11},
                 daemon=True,
             )
             t.start()
@@ -226,11 +230,32 @@ class TestResidentHarness(unittest.TestCase):
             r5 = client.eval_candidate(
                 target=TARGET, candidate_file=str(f_fast), candidate_fn="fast_winner"
             )
+            # Subsequent failed/slower/corrupt trials must roll back to the kept
+            # winner (0x2004), NOT the original baseline (0x1000).
+            r5_abi = client.eval_candidate(
+                target=TARGET, candidate_file=str(f_abi), candidate_fn="abi_bad"
+            )
+            self.assertEqual(active_fp["current"], 0x2004)
+            r5_slow = client.eval_candidate(
+                target=TARGET, candidate_file=str(f_slow), candidate_fn="slow_cand"
+            )
+            self.assertEqual(active_fp["current"], 0x2004)
+            r5_corrupt = client.eval_candidate(
+                target=TARGET,
+                candidate_file=str(f_corrupt),
+                candidate_fn="corrupt_kernel",
+            )
+            self.assertEqual(active_fp["current"], 0x2004)
             r5b = client.eval_candidate(
                 target=TARGET,
                 candidate_file=str(f_auto),
                 candidate_fn="autotuned_winner",
             )
+            self.assertEqual(active_fp["current"], 0x2005)
+            rb_base = client.request(
+                "rollback", {"target": TARGET, "to_baseline": True}
+            )
+            self.assertEqual(active_fp["current"], base_fp)
             r6 = client.request("shutdown")
             t.join(timeout=5.0)
 
@@ -241,14 +266,24 @@ class TestResidentHarness(unittest.TestCase):
             self.assertEqual(r4["result"]["verdict"], "ROLLBACK_NO_GAIN")
             self.assertEqual(r5["result"]["verdict"], "KEPT_WINNER")
             self.assertLess(r5["result"]["mean_delta_us"], 0.0)
+            self.assertEqual(r5_abi["result"]["verdict"], "REJECT_ABI_OR_APPLY")
+            self.assertEqual(r5_slow["result"]["verdict"], "ROLLBACK_NO_GAIN")
+            self.assertEqual(
+                r5_corrupt["result"]["verdict"], "ROLLBACK_PARITY_MISMATCH"
+            )
+            self.assertTrue(r5_corrupt["result"]["rollback_ok"])
             self.assertEqual(r5b["result"]["verdict"], "KEPT_WINNER")
-            self.assertEqual(active_fp["current"], 0x2004)
+            self.assertLess(r5b["result"]["mean_delta_us"], 0.0)
+            self.assertTrue(rb_base["result"]["ok"])
+            self.assertEqual(
+                rb_base["result"]["per_target"][TARGET]["restored_to"], "original"
+            )
             self.assertTrue(r6["result"]["shutdown"])
 
             ledger_path = sdir / "ledger.jsonl"
             summary = rh.verify_ledger(ledger_path, device_family="H100")
             self.assertTrue(summary["ok"])
-            self.assertEqual(summary["total_trials"], 6)
+            self.assertEqual(summary["total_trials"], 9)
             self.assertEqual(summary["best_kept_winner"]["candidate_fn"], "fast_winner")
 
             # Tamper detection check

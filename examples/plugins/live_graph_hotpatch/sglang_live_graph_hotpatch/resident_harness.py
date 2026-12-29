@@ -389,6 +389,7 @@ class ResidentHotpatchDaemon:
             rollback_ms = rb.get("total_rollback_ms")
             verdict = "ROLLBACK_NO_GAIN"
         else:
+            self.rpc_fn("plugin_hotpatch_commit", {"target": target})
             verdict = "KEPT_WINNER"
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)

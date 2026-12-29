@@ -208,6 +208,25 @@ class TestLiveGraphHotpatchPlugin(CustomTestCase):
                 self.assertEqual(rec["verdict"], "KEPT_WINNER")
                 self.assertEqual(active_fp["current"], 0x2000)
 
+                # A subsequent candidate that fails the ABI gate raises through
+                # collective_rpc and rolls back; the kept winner (0x2000) must
+                # remain installed rather than reverting to baseline (0x1000).
+                bad_ck = _FakeCompiledKernel(0x2001, shared=512000)
+                with patch.object(
+                    lh,
+                    "load_candidate_symbol",
+                    return_value=SimpleNamespace(
+                        warmup=lambda *args, grid, **kw: bad_ck
+                    ),
+                ):
+                    rec_bad = daemon.evaluate_candidate(
+                        target=TARGET,
+                        candidate_file=str(cand_path),
+                        candidate_fn="winner",
+                    )
+                self.assertEqual(rec_bad["verdict"], "REJECT_ABI_OR_APPLY")
+                self.assertEqual(active_fp["current"], 0x2000)
+
                 # Busy scheduler must reject plugin_hotpatch_bench.
                 scheduler.is_fully_idle.return_value = False
                 req = RpcReqInput(

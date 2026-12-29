@@ -257,6 +257,8 @@ def _new_state() -> Dict[str, Any]:
         "graph_objs": {},
         "active_candidates": {},
         "active_labels": {},
+        "committed_candidates": {},
+        "committed_labels": {},
         "libcuda": None,
         "libcuda_path": None,
     }
@@ -783,7 +785,31 @@ def rpc_apply(
     )
 
 
-def rpc_rollback(scheduler, target: Optional[str] = None, **kwargs) -> str:
+def rpc_commit(scheduler, target: Optional[str] = None, **kwargs) -> str:
+    """Checkpoint the currently active candidate map as the kept winner for rollback."""
+    targets = [target] if target else list(_STATE["active_candidates"].keys())
+    committed: Dict[str, Any] = {}
+    for tkey in targets:
+        if tkey in _STATE["active_candidates"]:
+            _STATE["committed_candidates"][tkey] = dict(
+                _STATE["active_candidates"][tkey]
+            )
+            label = _STATE["active_labels"].get(tkey, "candidate")
+            _STATE["committed_labels"][tkey] = label
+            committed[tkey] = {
+                "label": label,
+                "num_kernels": len(_STATE["committed_candidates"][tkey]),
+            }
+    return json.dumps({"ok": True, "committed": committed})
+
+
+def rpc_rollback(
+    scheduler,
+    target: Optional[str] = None,
+    to_baseline: bool = False,
+    **kwargs,
+) -> str:
+    """Restore each target to its last committed winner (or original baseline)."""
     targets = [target] if target else list(_STATE["matched_nodes"].keys())
     per_target: Dict[str, Any] = {}
     total_nodes = 0
@@ -793,14 +819,34 @@ def rpc_rollback(scheduler, target: Optional[str] = None, **kwargs) -> str:
             tkey in _STATE["matched_nodes"]
             and sum(len(v) for v in _STATE["matched_nodes"][tkey].values()) > 0
         ):
-            n, dt_ms = _apply_node_map(tkey, None)
-            _STATE["active_labels"][tkey] = "original"
-            per_target[tkey] = {"nodes": n, "rollback_ms": round(dt_ms, 4)}
+            if to_baseline:
+                _STATE["committed_candidates"].pop(tkey, None)
+                _STATE["committed_labels"].pop(tkey, None)
+                restore_map = None
+                restored_to = "original"
+            else:
+                restore_map = _STATE["committed_candidates"].get(tkey)
+                restored_to = "committed" if restore_map is not None else "original"
+            n, dt_ms = _apply_node_map(tkey, restore_map)
+            if restore_map is not None:
+                _STATE["active_candidates"][tkey] = dict(restore_map)
+                _STATE["active_labels"][tkey] = _STATE["committed_labels"].get(
+                    tkey, "committed"
+                )
+            else:
+                _STATE["active_candidates"].pop(tkey, None)
+                _STATE["active_labels"][tkey] = "original"
+            per_target[tkey] = {
+                "nodes": n,
+                "rollback_ms": round(dt_ms, 4),
+                "restored_to": restored_to,
+            }
             total_nodes += n
             total_ms += dt_ms
     return json.dumps(
         {
             "ok": True,
+            "to_baseline": bool(to_baseline),
             "total_nodes": total_nodes,
             "total_rollback_ms": round(total_ms, 4),
             "per_target": per_target,
@@ -815,6 +861,7 @@ def rpc_bench(
     warmup: int = 8,
     iters: int = 40,
     end_state: str = "candidate",
+    compare_against: str = "committed",
     **kwargs,
 ) -> str:
     """Paired ABBA CUDA-event replay timing over retained graphs on an idle scheduler."""
@@ -838,10 +885,19 @@ def rpc_bench(
     graph_objs = _STATE["graph_objs"]
     bench_buckets = [str(b) for b in buckets] if buckets else list(graph_objs.keys())
 
+    def _ref_map(tkey: str):
+        if compare_against == "original":
+            return None
+        return _STATE["committed_candidates"].get(tkey)
+
     def _set_all(mode: str) -> float:
         ms = 0.0
         for tkey in active_targets:
-            cmap = None if mode == "original" else _STATE["active_candidates"][tkey]
+            cmap = (
+                _ref_map(tkey)
+                if mode == "original"
+                else _STATE["active_candidates"][tkey]
+            )
             _, dt = _apply_node_map(tkey, cmap)
             ms += dt
         return ms
@@ -884,6 +940,7 @@ def rpc_bench(
         {
             "ok": True,
             "targets": active_targets,
+            "compare_against": compare_against,
             "warmup": warmup,
             "iters": iters,
             "swap_median_ms": round(statistics.median(swap_times_ms), 4),
@@ -896,6 +953,7 @@ RPC_METHODS = {
     "plugin_hotpatch_discover": rpc_discover,
     "plugin_hotpatch_inspect": rpc_inspect,
     "plugin_hotpatch_apply": rpc_apply,
+    "plugin_hotpatch_commit": rpc_commit,
     "plugin_hotpatch_bench": rpc_bench,
     "plugin_hotpatch_rollback": rpc_rollback,
 }
