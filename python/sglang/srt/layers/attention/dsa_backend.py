@@ -1503,6 +1503,28 @@ class DeepseekSparseAttnBackend(
         self._q8kv8_born_q_stash: Optional[Tuple[int, int]] = None
         self._q8kv8_born_q_sentinel: Optional[torch.Tensor] = None
         self._q8kv8_born_q_tbo = get_exec().overlap.enable_two_batch_overlap
+        self._glm_q8_shard_q = None
+        if (
+            envs.SGLANG_ENABLE_GLM_Q8_PREFILL_SHARD_Q.get()
+            and is_glm_loop_config(hf_config)
+            and self.device_sm_major == 9
+            and self.dsa_prefill_impl == "flashmla_sparse_q8"
+            and self.attn_dcp_size == 1
+            and not is_dsa_enable_prefill_cp()
+            and not self._is_draft_worker
+            and not self._q8kv8_born_q_tbo
+        ):
+            from sglang.srt.layers.attention.dsa.glm_q8_shard_q import (
+                GlmQ8ShardQ,
+                node_local_attention_group,
+            )
+
+            group = node_local_attention_group(get_parallel().attn_tp_group)
+            if group is not None:
+                self._glm_q8_shard_q = GlmQ8ShardQ(
+                    group,
+                    min_rows=envs.SGLANG_GLM_Q8_PREFILL_SHARD_Q_MIN_ROWS.get(),
+                )
 
         from sglang.kernels.ops.attention.flash_mla_sm120 import (
             _validate_flashinfer_sparse_mla_backend,
@@ -3736,6 +3758,7 @@ class DeepseekSparseAttnBackend(
                             sm_scale=layer.scaling,
                             v_head_dim=layer.v_head_dim,
                             layer_id=layer.layer_id,
+                            forward_batch=forward_batch,
                         )
                     if self._q8kv8_kv_cat_fusion:
                         # Fused path: no bf16 concat materialization — k and
@@ -3753,6 +3776,7 @@ class DeepseekSparseAttnBackend(
                             sm_scale=layer.scaling,
                             v_head_dim=layer.v_head_dim,
                             layer_id=layer.layer_id,
+                            forward_batch=forward_batch,
                         )
                     kv_cache = _cat([k, k_rope], dim=-1)
                     return self._forward_flashmla_sparse_q8kv8(
@@ -3765,6 +3789,7 @@ class DeepseekSparseAttnBackend(
                         sm_scale=layer.scaling,
                         v_head_dim=layer.v_head_dim,
                         layer_id=layer.layer_id,
+                        forward_batch=forward_batch,
                     )
 
                 # bf16 path: `flashmla_sparse` and `triton_sparse_mla` take the
@@ -4491,6 +4516,7 @@ class DeepseekSparseAttnBackend(
         kv_k: Optional[torch.Tensor] = None,
         kv_k_rope: Optional[torch.Tensor] = None,
         extra_bank: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         """Native FP8 (q8 x kv8) sparse-prefill attention (SM90 JIT kernel).
 
@@ -4523,6 +4549,11 @@ class DeepseekSparseAttnBackend(
         indices are offset by the first bank's row count; -1 remains masked.
         One kernel then computes a single softmax over both banks, including
         tokens appearing in both banks as distinct keys.
+
+        Optional node-local ShardQ exchanges active Q heads after both banks
+        are prepared, slices the complete index rows without rebasing them,
+        and restores each TP rank's output heads. Indexer and MTP Top-K
+        snapshots therefore keep their replicated layout.
         """
         from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
             sparse_mla_q8kv8_prefill_fwd,
@@ -4700,6 +4731,15 @@ class DeepseekSparseAttnBackend(
                 )
             kv_padded = kv_buf[:total_kv_rows].view(-1, 1, head_dim)
 
+        # Keep both banks and their offsets intact; shard only complete Q rows.
+        shard = self._glm_q8_shard_q
+        shard_plan = None
+        if shard is not None and shard.eligible(num_heads, num_tokens, forward_batch):
+            q_fp8, page_table_1, shard_plan = shard.split(
+                q_fp8[:, :num_heads].contiguous(),
+                page_table_1,
+                dual_bank=extra_bank is not None,
+            )
         # Per-row valid-topk count = last non-pad position + 1.  Bit-exact
         # vs topk_length=None: the skipped tail blocks contain only -1 pads
         # (masked to zero contribution today), and -1 entries inside the
@@ -4730,6 +4770,9 @@ class DeepseekSparseAttnBackend(
             )
             self._q8kv8_out_bufs = out_bufs
 
+        if s_q == 0 and shard_plan is not None:
+            return shard.restore(out_bufs[0][:0], shard_plan)
+
         o, _, _ = sparse_mla_q8kv8_prefill_fwd(
             q=q_fp8,
             kv=kv_padded,
@@ -4745,6 +4788,8 @@ class DeepseekSparseAttnBackend(
             lse=out_bufs[2][:s_q],
         )
 
+        if shard_plan is not None:
+            return shard.restore(o, shard_plan)
         # Trim the output back to the original head count if we padded.
         if need_padding:
             o = o[:, :num_heads, :]

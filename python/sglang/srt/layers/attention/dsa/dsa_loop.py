@@ -563,6 +563,7 @@ def forward_dual_bank_q8(
             current_ids,
             current_slots,
         ),
+        forward_batch=forward_batch,
     )
     return torch.where(valid_rows[:, None, None], out, 0)
 
