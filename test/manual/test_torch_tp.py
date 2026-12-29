@@ -1,18 +1,30 @@
 import unittest
 
+from sglang.benchmark.server_batch import ServerBatchArgs
+from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
+    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     is_in_ci,
-    run_bench_offline_throughput,
+    run_bench_server_batch,
 )
 
 
 class TestTorchTP(CustomTestCase):
     def test_torch_native_llama(self):
-        output_throughput = run_bench_offline_throughput(
-            DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
-            [
+        model = DEFAULT_SMALL_MODEL_NAME_FOR_TEST
+        results, _ = run_bench_server_batch(
+            model,
+            DEFAULT_URL_FOR_TEST,
+            server_args=ServerArgs(model_path=model),
+            bench_args=ServerBatchArgs(
+                batch_size=(1,),
+                input_len=(256,),
+                output_len=(256,),
+                base_url=DEFAULT_URL_FOR_TEST,
+            ),
+            other_server_args=[
                 "--tp",
                 "2",
                 # This cannot run anymore with the new torch version.
@@ -24,7 +36,7 @@ class TestTorchTP(CustomTestCase):
         )
 
         if is_in_ci():
-            self.assertGreater(output_throughput, 0)
+            self.assertGreater(results[0].last_gen_throughput, 0)
 
 
 if __name__ == "__main__":

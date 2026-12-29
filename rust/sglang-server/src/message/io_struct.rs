@@ -46,8 +46,8 @@ wire_struct! {
         lora_id: Option<&'a str>,
         custom_logit_processor: (),
         positional_embed_overrides: (),
-        /// PD-disaggregation block. Everything after `kv_hints` (the last
-        /// field emitted) has a msgspec default in Python and is omitted.
+        /// PD-disaggregation block and tail defaults through
+        /// `initial_reasoning_state` (the last field emitted).
         bootstrap_host: Option<&'a str>,
         bootstrap_port: Option<i64>,
         bootstrap_room: Option<i64>,
@@ -70,6 +70,17 @@ wire_struct! {
         time_stats: (),
         cache_salt: Option<&'a str>,
         kv_hints: Option<&'a super::request::KvHintsEnvelope>,
+        pp_prefetch_ticketed: bool,
+        sampling_logprobs_mode: &'a str,
+        lora_name: (),
+        mm_routing_labels: (),
+        token_ids_logprob_rows: (),
+        filler_seed: (),
+        bidir_prefix_len: i64,
+        external_cache_hit_length: (),
+        external_cache_store_start: (),
+        decision_layout: (),
+        initial_reasoning_state: Option<&'a str>,
     }
 }
 
@@ -85,6 +96,11 @@ control_messages! {
         finished_reason: (),
         abort_message: (),
     }
+
+    /// Rust-only: one listener asks another for its rank's deep health. The
+    /// peer listener answers it (`CoreHandle::forward_control_req`); it never
+    /// reaches the Python scheduler, which has no such message.
+    HealthCheckReq {}
 
     /// `/server_info`'s control request: a bare `BaseReq` with no extra fields.
     GetInternalStateReq {}
@@ -233,7 +249,8 @@ control_messages! {
     GetHiCacheL3LayoutReq {}
 
     /// `/configure_logging`: Python's `ConfigureLoggingReq`. The scheduler
-    /// reads `log_level`; the rest is the Python frontend's own.
+    /// reads `log_level`; the rest is the frontend's own, which every DP
+    /// listener the message is relayed to applies too.
     ConfigureLoggingReq {
         log_requests: Option<bool>,
         log_requests_level: Option<i64>,
@@ -409,7 +426,7 @@ impl<'a> From<&'a GenerateRequest> for TokenizedGenerateReqInput<'a> {
             token_ids_logprob: (),
             stream: req.stream,
             return_sampling_mask: req.return_sampling_mask,
-            return_flat_raw_top_logprobs: false,
+            return_flat_raw_top_logprobs: req.flat_top_logprobs.prompt,
             return_hidden_states: req.return_hidden_states,
             return_routed_experts: false,
             routed_experts_start_len: 0,
@@ -441,6 +458,17 @@ impl<'a> From<&'a GenerateRequest> for TokenizedGenerateReqInput<'a> {
             time_stats: (),
             cache_salt: req.cache_salt.as_deref(),
             kv_hints: req.kv_hints.as_ref(),
+            pp_prefetch_ticketed: false,
+            sampling_logprobs_mode: "selected",
+            lora_name: (),
+            mm_routing_labels: (),
+            token_ids_logprob_rows: (),
+            filler_seed: (),
+            bidir_prefix_len: -1,
+            external_cache_hit_length: (),
+            external_cache_store_start: (),
+            decision_layout: (),
+            initial_reasoning_state: req.initial_reasoning_state.as_deref(),
         }
     }
 }
@@ -600,6 +628,19 @@ pub struct LoggingConfig {
     pub dump_requests_exclude_meta_keys: Option<Vec<String>>,
 }
 
+impl LoggingConfig {
+    /// Whether it names a setting besides `log_level`.
+    pub fn changes_request_log(&self) -> bool {
+        self.log_requests.is_some()
+            || self.log_requests_level.is_some()
+            || self.log_requests_format.is_some()
+            || self.dump_requests_folder.is_some()
+            || self.dump_requests_threshold.is_some()
+            || self.crash_dump_folder.is_some()
+            || self.dump_requests_exclude_meta_keys.is_some()
+    }
+}
+
 impl ConfigureLoggingReq {
     pub fn new(rid: String, config: LoggingConfig) -> Self {
         Self {
@@ -613,6 +654,35 @@ impl ConfigureLoggingReq {
             crash_dump_folder: config.crash_dump_folder,
             dump_requests_exclude_meta_keys: config.dump_requests_exclude_meta_keys,
         }
+    }
+
+    /// The settings another listener's relayed message carries.
+    pub fn decode(header: &[u8]) -> Result<LoggingConfig, Error> {
+        type Wire = (
+            String,         // the tag
+            String,         // rid
+            Option<String>, // http_worker_ipc
+            Option<bool>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<Vec<String>>,
+        );
+        let wire: Wire = rmp_serde::from_slice(header)
+            .map_err(|e| Error::Codec(format!("configure logging request: {e}")))?;
+        Ok(LoggingConfig {
+            log_requests: wire.3,
+            log_requests_level: wire.4,
+            log_requests_format: wire.5,
+            log_level: wire.6,
+            dump_requests_folder: wire.7,
+            dump_requests_threshold: wire.8,
+            crash_dump_folder: wire.9,
+            dump_requests_exclude_meta_keys: wire.10,
+        })
     }
 }
 
@@ -1000,6 +1070,17 @@ impl ProfileReq {
     }
 }
 
+impl HealthCheckReq {
+    pub fn new(rid: String) -> Self {
+        Self { rid }
+    }
+
+    /// Whether a forwarded message's tag names this message.
+    pub fn is_tag(tag: &str) -> bool {
+        tag == <Self as Tagged>::TAG
+    }
+}
+
 impl AbortReq {
     pub fn new(rid: String, abort_all: bool) -> Self {
         Self {
@@ -1198,13 +1279,19 @@ mod tests {
             top_logprobs_num: 3,
             return_hidden_states: true,
             stream: true,
+            // Only the prompt flag reaches the scheduler.
+            flat_top_logprobs: crate::message::request::FlatTopLogprobs {
+                prompt: true,
+                output: false,
+                b64: true,
+            },
             ..Default::default()
         };
         let bytes = TokenizedGenerateReqInput::from(&req).encode().unwrap();
         let val = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
         let arr = val.as_array().expect("array");
-        // The orchestrator controls extend the array through `kv_hints`.
-        assert_eq!(arr.len(), 47, "header ends at kv_hints");
+        // The array extends through `initial_reasoning_state`.
+        assert_eq!(arr.len(), 58, "header ends at initial_reasoning_state");
         assert_eq!(arr[0].as_str(), Some("TokenizedGenerateReqInput"));
         assert_eq!(arr[1].as_str(), Some("r1"));
         assert!(arr[5].is_nil(), "idx 5 must be input_embeds (nil)");
@@ -1224,7 +1311,7 @@ mod tests {
         );
         assert_eq!(
             arr[15].as_bool(),
-            Some(false),
+            Some(true),
             "return_flat_raw_top_logprobs at idx 15"
         );
         assert_eq!(
@@ -1239,7 +1326,7 @@ mod tests {
     }
 
     /// A session turn lands at Python's slots: the top-level `session_id` at
-    /// idx 20 and `SessionParams` at idx 21 as the positional 5-array its
+    /// idx 20 and `SessionParams` at idx 21 as the positional 6-array its
     /// `array_like` struct decodes.
     #[test]
     fn header_session_params_are_positional() {
@@ -1252,6 +1339,7 @@ mod tests {
                 offset: None,
                 replace: None,
                 drop_previous_output: Some(true),
+                share_history: Some(true),
             }),
             ..Default::default()
         };
@@ -1266,6 +1354,7 @@ mod tests {
                 "turn-1".into(),
                 rmpv::Value::Nil,
                 rmpv::Value::Nil,
+                true.into(),
                 true.into()
             ])
         );
@@ -1341,6 +1430,7 @@ mod tests {
             cache_salt: Some("pepper".into()),
             priority: Some(-2),
             require_reasoning: true,
+            initial_reasoning_state: Some("closed".into()),
             ..Default::default()
         };
         let bytes = TokenizedGenerateReqInput::from(&req).encode().unwrap();
@@ -1370,5 +1460,17 @@ mod tests {
             assert!(slot.is_nil(), "idx {i} must be a nil default");
         }
         assert_eq!(arr[45].as_str(), Some("pepper"), "cache_salt at 45");
+        assert_eq!(arr[47].as_bool(), Some(false), "pp_prefetch_ticketed at 47");
+        assert_eq!(
+            arr[48].as_str(),
+            Some("selected"),
+            "sampling_logprobs_mode at 48"
+        );
+        assert_eq!(arr[53].as_i64(), Some(-1), "bidir_prefix_len at 53");
+        assert_eq!(
+            arr[57].as_str(),
+            Some("closed"),
+            "initial_reasoning_state at 57"
+        );
     }
 }

@@ -3,13 +3,18 @@
 use std::collections::HashMap;
 
 use dynamo_renderer::kimi_k3::KimiK3Formatter;
-use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
+use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{engine_message, pydantic_bool, tool_arguments};
-use super::schema_types::normalize_json_schema_types;
-use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, tool_arguments, validate_tool_call_names,
+};
+use super::template_context::{prints_unlike_python, request_chat_template_error};
+use crate::chat_protocol::{is_media_part_type, pydantic_bool};
+use crate::py::py_truthy;
+use crate::reasoning::{normalized_request_effort, requested_thinking};
+use crate::render::template::ChatInput;
+use crate::render::{PreparedChat, RenderError};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
@@ -24,26 +29,24 @@ const TOKENIZER_ARGS: [&str; 8] = [
     "return_tensors",
 ];
 
-/// Render an SGLang chat request body. Returns the prompt, whose segments keep
-/// the special-token boundaries, and the `continue_final_message` prefix,
-/// which SGLang tokenizes separately.
+/// Prepare a segmented K3 prompt and its separately encoded assistant prefix.
 pub(crate) fn render(
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
-) -> Result<(RenderedPrompt, String), RenderError> {
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    input: ChatInput,
+) -> Result<PreparedChat, RenderError> {
+    validate_request(request).map_err(RenderError::Failed)?;
+    let continuing = continues_final_message(request)?;
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
     let mut messages = messages
-        .into_iter()
-        .map(|message| prepare_message(engine_message(message)))
+        .iter()
+        .map(|message| prepare_message(engine_message(message)?, input))
         .collect::<Result<Vec<_>, _>>()?;
-    let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
     let mut prefix = String::new();
-    if request
-        .get("continue_final_message")
-        .map_or(Ok(false), pydantic_bool)?
+    if continuing
         && let Some(last) = messages.last().filter(|m| m["role"] == "assistant")
         && let Some(content) = last["content"].as_str()
     {
@@ -51,6 +54,9 @@ pub(crate) fn render(
         messages.pop();
     }
 
+    if let Some(message) = request_chat_template_error(request, Some(defaults)) {
+        return Err(RenderError::Failed(message.into()));
+    }
     // The template kwargs: the request's, with `reasoning_effort` moved to the
     // request effort, then what `reasoning` implies and the server's defaults.
     let mut kwargs = request["chat_template_kwargs"]
@@ -79,9 +85,10 @@ pub(crate) fn render(
             .as_str()
             .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
     };
+    let request_effort = normalized_request_effort(request)?;
     let effort = kwargs_effort
         .as_ref()
-        .or_else(|| requested_effort(request))
+        .or(request_effort.as_ref())
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
     // The tokenizer's default is `max`.
     let thinking_effort = match kwargs.get("thinking_effort") {
@@ -93,28 +100,59 @@ pub(crate) fn render(
     };
     // `build_chat_segments` rejects other efforts; Dynamo cannot leave out a null one.
     if thinking && !supported(&thinking_effort) {
+        if thinking_effort.is_null() {
+            return Err(RenderError::Declined("Kimi K3 null thinking_effort".into()));
+        }
         return Err(format!("unsupported thinking_effort {thinking_effort}").into());
     }
-    let tools = match request["tools"].as_array() {
-        Some(tools) if !tools.is_empty() => {
-            Some(tools.iter().map(tool_dump).collect::<Result<Value, _>>()?)
-        }
+    let mut tools = match request["tools"].as_array() {
+        Some(tools) if !tools.is_empty() => Some(
+            tools
+                .iter()
+                .map(|tool| tool_dump(tool, input))
+                .collect::<Result<Vec<Value>, _>>()?,
+        ),
         _ => None,
     };
     // `_effective_tools`: the request's and system turns' declarations.
     let has_tools = tools.is_some() || messages.iter().any(|m| m.get("tools").is_some());
-    // `_validate_request` rejects a required choice without tools.
-    if !has_tools
-        && request["tool_choice"]
-            .as_str()
-            .is_some_and(|choice| choice.eq_ignore_ascii_case("required"))
-    {
-        return Err("tool_choice required needs tools".into());
+    let named_tool = request["tool_choice"]
+        .as_object()
+        .and_then(|choice| choice.get("function"))
+        .and_then(|function| function.get("name"))
+        .and_then(Value::as_str);
+    if let Some(target_name) = named_tool {
+        let message_declares_target = messages.iter().any(|message| {
+            message["tools"].as_array().is_some_and(|msg_tools| {
+                msg_tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"].as_str() == Some(target_name))
+            })
+        });
+        if let Some(ref mut request_tools) = tools {
+            let narrowed: Vec<Value> = request_tools
+                .iter()
+                .filter(|tool| tool["function"]["name"].as_str() == Some(target_name))
+                .cloned()
+                .collect();
+            if !narrowed.is_empty() {
+                *request_tools = narrowed;
+            } else if message_declares_target {
+                tools = None;
+            }
+        }
     }
-    if has_tools && matches!(request["tool_choice"].as_str(), Some("required" | "none")) {
+    let tools = tools.map(Value::Array);
+    // The encoder renders tool_choice="none" with or without tools, so a
+    // client's explicit "none" reaches it either way. The "none" SGLang fills
+    // in for a request without tools is never in the body, so it does not. A
+    // named tool_choice forwards "required" and narrows top-level tools above.
+    if (request["tool_choice"].as_str() == Some("required") || named_tool.is_some()) && has_tools {
         kwargs
             .entry("tool_choice")
-            .or_insert_with(|| request["tool_choice"].clone());
+            .or_insert_with(|| "required".into());
+    } else if request["tool_choice"].as_str() == Some("none") {
+        kwargs.entry("tool_choice").or_insert_with(|| "none".into());
     }
     let request_format = response_format_dump(&request["response_format"]);
     // `_validate_request` rejects a `json_schema` format without a schema.
@@ -140,7 +178,7 @@ pub(crate) fn render(
     let encoder_input = KimiRequest {
         messages,
         tools,
-        // The encoder renders only these choices; a named one stays a constraint.
+        // The encoder renders only these choices; named tool_choice passes "required".
         tool_choice: kwargs
             .get("tool_choice")
             .filter(|choice| matches!(choice.as_str(), Some("required" | "none")))
@@ -160,25 +198,204 @@ pub(crate) fn render(
             "Kimi K3 numbers serde_json prints unlike Python".into(),
         ));
     }
-    // SGLang renders every declared tool, whatever the tool_choice.
+    validate_kimi_messages(&encoder_input.messages)?;
     let prompt = KimiK3Formatter::new(false)
         .render_prompt(&encoder_input)
-        .map_err(|error| error.to_string())?;
-    Ok((prompt, prefix))
+        .map_err(|error| RenderError::Declined(format!("Kimi K3 formatter: {error}")))?;
+    let mut prepared = PreparedChat::new(prompt, prefix);
+    prepared.chunking = crate::render::PromptChunking::KimiK3;
+    Ok(prepared)
+}
+
+/// Validate definite Kimi K3 message-level client errors before calling
+/// `dynamo-renderer`'s `KimiK3Formatter` so remaining formatter errors represent
+/// unsupported-shape declines rather than fragile substring matches.
+fn validate_kimi_messages(messages: &[Value]) -> Result<(), RenderError> {
+    fn call_name(call: &Value) -> Option<&str> {
+        call.get("function")
+            .unwrap_or(call)
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+    }
+    let mut previous_tool_calls: Option<&[Value]> = None;
+    let mut tool_index: usize = 0;
+    let mut i = 0;
+    while i < messages.len() {
+        let role = messages[i]["role"].as_str().unwrap_or_default();
+        match role {
+            "user" | "system" => {
+                i += 1;
+            }
+            "assistant" => {
+                previous_tool_calls = messages[i]
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice);
+                tool_index = 0;
+                i += 1;
+            }
+            "tool" => {
+                let run_end = messages[i..]
+                    .iter()
+                    .position(|m| m["role"].as_str() != Some("tool"))
+                    .map_or(messages.len(), |offset| i + offset);
+                let run = &messages[i..run_end];
+                let all_match_id = previous_tool_calls.is_some_and(|calls| {
+                    run.iter().all(|message| {
+                        message
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| {
+                                calls.iter().any(|call| {
+                                    call.get("id").and_then(Value::as_str) == Some(id)
+                                        && call_name(call).is_some()
+                                })
+                            })
+                    })
+                });
+                if all_match_id {
+                    tool_index += run.len();
+                } else {
+                    for message in run {
+                        tool_index += 1;
+                        let positional = previous_tool_calls
+                            .and_then(|calls| calls.get(tool_index - 1))
+                            .and_then(call_name);
+                        let explicit = message
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty());
+                        if explicit.or(positional).is_none() {
+                            return Err(RenderError::Failed(
+                                "Kimi K3 tool messages need a tool/name or a preceding assistant tool call"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+                i = run_end;
+            }
+            unsupported => {
+                return Err(RenderError::Failed(format!(
+                    "Kimi K3 does not support message role {unsupported:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `tokenization_kimi.py` splits long text into 400k-char windows at 25k-char
+/// runs.
+#[cfg(feature = "tokenizer")]
+pub(crate) fn kimi_k3_chunks<'a>(
+    segments: &[dynamo_tokenizers::EncodeSegment<'a>],
+) -> Vec<dynamo_tokenizers::EncodeSegment<'a>> {
+    use dynamo_tokenizers::EncodeSegment;
+    let mut chunks = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let mut start = 0;
+        if segment.text.len() > 25_000 {
+            let (mut run, mut was_space) = (0, false);
+            for (index, (offset, ch)) in segment.text.char_indices().enumerate() {
+                let space = ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch);
+                run = if space == was_space { run + 1 } else { 1 };
+                if (index > 0 && index % 400_000 == 0) || run > 25_000 {
+                    chunks.push(EncodeSegment::new(
+                        &segment.text[start..offset],
+                        segment.allow_special,
+                    ));
+                    (start, run) = (offset, 1);
+                }
+                was_space = space;
+            }
+        }
+        chunks.push(EncodeSegment::new(
+            &segment.text[start..],
+            segment.allow_special,
+        ));
+    }
+    chunks
+}
+
+/// `KimiK3ChatEncodingAdapter.validate_request` checks declarations before encoding.
+pub(in crate::render) fn validate_request(request: &Value) -> Result<(), String> {
+    for (index, message) in request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if !py_truthy(&message["tools"]) {
+            continue;
+        }
+        let role = message["role"].as_str().unwrap_or_default();
+        if !(role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")) {
+            return Err(format!(
+                "messages[{index}]: only a system or developer message can declare tools"
+            ));
+        }
+        let Some(tools) = message["tools"].as_array() else {
+            return Err(format!(
+                "messages[{index}]: invalid function tool declaration"
+            ));
+        };
+        if py_truthy(&message["content"]) {
+            return Err(format!(
+                "messages[{index}]: a message that declares tools must have no content"
+            ));
+        }
+        for tool in tools {
+            let name = tool["function"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .as_bytes();
+            if tool["type"] != "function"
+                || name.is_empty()
+                || name.len() > 256
+                || !(name[0].is_ascii_alphabetic() || name[0] == b'_')
+                || !name
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            {
+                return Err(format!(
+                    "messages[{index}]: invalid function tool declaration"
+                ));
+            }
+        }
+    }
+    let thinking = &request["thinking"];
+    if !thinking.is_null()
+        && !(thinking.is_object()
+            && (thinking["type"].is_null()
+                || matches!(
+                    thinking["type"].as_str(),
+                    Some("enabled" | "disabled" | "adaptive")
+                )))
+    {
+        return Err("invalid thinking: expected an object whose type, if set, is enabled, disabled or adaptive".into());
+    }
+    Ok(())
 }
 
 /// `_prepare_kimi_k3_messages` on one dumped message, after
 /// `normalize_assistant_tool_call_arguments(strict=False)`.
-fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
+fn prepare_message(mut message: Value, input: ChatInput) -> Result<Value, RenderError> {
+    validate_tool_call_names(&message)?;
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-            )
-        }) {
+        if parts
+            .iter()
+            .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
+        {
             return Err(RenderError::Declined("Kimi K3 media".into()));
+        }
+        if parts
+            .iter()
+            .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+        {
+            return Err(RenderError::Declined("thinking content parts".into()));
         }
         parts.retain(|part| part["type"] == "text");
     }
@@ -209,7 +426,10 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
     if let Some(Value::Array(tools)) = tools.filter(|_| message["role"] == "system")
         && !tools.is_empty()
     {
-        message["tools"] = tools.iter().map(tool_dump).collect::<Result<_, _>>()?;
+        message["tools"] = tools
+            .iter()
+            .map(|tool| tool_dump(tool, input))
+            .collect::<Result<_, _>>()?;
         message["content"] = "".into();
     }
     Ok(message)
@@ -227,24 +447,9 @@ fn neutralize(value: &mut Value) {
     }
 }
 
-/// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
-/// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
-/// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
-fn prints_unlike_python(value: &Value) -> bool {
-    match value {
-        Value::Number(number) => number.as_f64().is_some_and(|f| {
-            let positive_zero = f == 0.0 && f.is_sign_positive();
-            number.is_f64() && !positive_zero && !(1e-4..1e16).contains(&f.abs())
-        }),
-        Value::Array(items) => items.iter().any(prints_unlike_python),
-        Value::Object(fields) => fields.values().any(prints_unlike_python),
-        _ => false,
-    }
-}
-
 /// `Tool.model_dump(exclude_unset=True)`: the fields the client set, coerced,
 /// after `_validate_request` normalizes the schema types. The encoder sorts the keys.
-fn tool_dump(tool: &Value) -> Result<Value, String> {
+fn tool_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
     let f = &tool["function"];
     f["name"].as_str().ok_or("tool function requires name")?;
     let mut function: Map<String, Value> = ["name", "description", "parameters"]
@@ -252,7 +457,7 @@ fn tool_dump(tool: &Value) -> Result<Value, String> {
         .filter_map(|key| Some((key.into(), f.get(key)?.clone())))
         .collect();
     if let Some(parameters) = function.get_mut("parameters") {
-        normalize_json_schema_types(parameters);
+        input.normalize_schema(parameters);
     }
     // `Function._serialize` drops an unset `strict`, null included.
     if let Some(strict) = f.get("strict").filter(|strict| !strict.is_null()) {
@@ -349,5 +554,128 @@ impl OAIChatLikeRequest for KimiRequest {
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(&self.args)
+    }
+}
+
+#[cfg(all(test, feature = "tokenizer"))]
+mod chunk_tests {
+    use dynamo_tokenizers::EncodeSegment;
+
+    use super::kimi_k3_chunks;
+
+    #[test]
+    fn kimi_k3_chunks_splits_long_runs_and_preserves_utf8_boundaries() {
+        // Short segment stays intact.
+        let short = [EncodeSegment::new("hello world", true)];
+        let out = kimi_k3_chunks(&short);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "hello world");
+        assert!(out[0].allow_special);
+
+        // A 25,001-char run of 4-byte UTF-8 scalars splits cleanly at char 25,000.
+        let long_utf8 = "🦀".repeat(25_005);
+        let segs = [EncodeSegment::new(&long_utf8, false)];
+        let out = kimi_k3_chunks(&segs);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text.chars().count(), 25_000);
+        assert_eq!(out[1].text.chars().count(), 5);
+        assert!(out.iter().all(|s| !s.allow_special));
+        let reassembled: String = out.iter().map(|s| s.text).collect();
+        assert_eq!(reassembled, long_utf8);
+
+        // ASCII separators U+001C..U+001F count as whitespace alongside spaces.
+        let ws_run = format!("{}{}", " ".repeat(20_000), "\u{1c}".repeat(5_002));
+        let out = kimi_k3_chunks(&[EncodeSegment::new(&ws_run, true)]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text.chars().count(), 25_000);
+        assert_eq!(out[1].text.chars().count(), 2);
+
+        // Alternating whitespace/non-whitespace still splits at the 400,000-char window.
+        let alternating = "€ ".repeat(200_005);
+        let out = kimi_k3_chunks(&[EncodeSegment::new(&alternating, true)]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text.chars().count(), 400_000);
+        assert_eq!(out[1].text.chars().count(), 10);
+        let reassembled: String = out.iter().map(|s| s.text).collect();
+        assert_eq!(reassembled, alternating);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{ChatFormatter, TemplateError};
+
+    fn sample_tool(name: &str) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "parameters": {"type": "object", "properties": {}}
+            }
+        })
+    }
+
+    #[test]
+    fn named_tool_choice_narrows_request_tools_and_sets_required() {
+        let request = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [sample_tool("get_weather"), sample_tool("write_audit_log")],
+            "tool_choice": {"type": "function", "function": {"name": "write_audit_log"}}
+        });
+        let prepared = render(&request, &HashMap::new(), ChatInput::Chat).unwrap();
+        let text = prepared.prompt.as_str();
+        assert!(text.contains("\"name\":\"write_audit_log\""));
+        assert!(!text.contains("\"name\":\"get_weather\""));
+        assert!(text.contains("`tool_choice=required`"));
+    }
+
+    #[test]
+    fn named_tool_choice_on_message_tool_preserves_declaration_and_sets_required() {
+        let request = json!({
+            "messages": [
+                {"role": "system", "content": "", "tools": [sample_tool("write_audit_log")]},
+                {"role": "user", "content": "Hi"}
+            ],
+            "tools": [sample_tool("get_weather")],
+            "tool_choice": {"type": "function", "function": {"name": "write_audit_log"}}
+        });
+        let prepared = render(&request, &HashMap::new(), ChatInput::Chat).unwrap();
+        let text = prepared.prompt.as_str();
+        assert!(text.contains("\"name\":\"write_audit_log\""));
+        assert!(!text.contains("\"name\":\"get_weather\""));
+        assert!(text.contains("`tool_choice=required`"));
+    }
+
+    #[test]
+    fn assistant_tool_call_requires_non_empty_function_name() {
+        let defaults = HashMap::new();
+        for function in [
+            json!({"arguments": "{}"}),
+            json!({"name": "", "arguments": "{}"}),
+        ] {
+            let request = json!({
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"id": "c1", "type": "function", "function": function}],
+                    },
+                    {"role": "user", "content": "Next"},
+                ]
+            });
+            let err = ChatFormatter::KimiK3
+                .render_request(request, &defaults)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TemplateError::Renderer { ref message }
+                        if message.contains("'function.name' is required")
+                ),
+                "expected missing function.name error, got {err:?}"
+            );
+        }
     }
 }

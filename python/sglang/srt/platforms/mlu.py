@@ -11,7 +11,8 @@ from sglang.srt.platforms.device_mixin import (
     DeviceMixin,
     PlatformEnum,
 )
-from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
+from sglang.srt.platforms.interface import KVPoolKind, PlatformCapabilities, SRTPlatform
+from sglang.srt.runtime_context import attention_backends
 
 
 class MluDeviceMixin(DeviceMixin):
@@ -69,11 +70,61 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
 
     capabilities = PlatformCapabilities(
         supports_triton=True,
-        graph_capture=False,
+        graph_capture=True,
         piecewise_graph=False,
         hicache_device_kernels=False,
         supports_pynccl=False,
+        supported_speculative_algorithms=frozenset({"EAGLE", "EAGLE3", "STANDALONE"}),
     )
 
     def get_dispatch_key_name(self) -> str:
         return "mlu"
+
+    def get_default_attention_backend(self) -> str:
+        return "mlu"
+
+    def post_load_model(self, model: torch.nn.Module) -> None:
+        # MoE needs current_platform, which is unavailable during discovery.
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        if get_moe_a2a_backend().is_mlu():
+            from sglang.srt.layers.moe.token_dispatcher.base import prebuild_dispatchers
+            from sglang.srt.layers.moe.token_dispatcher.mlu import MLUEPDispatcher
+
+            # FFN boundaries bind their plans when the layer stack closes.
+            MLUEPDispatcher.bind_token_sharding(model)
+            prebuild_dispatchers(model)
+
+    def on_destroy_model_parallel(self) -> None:
+        # Defer MoE dependencies until platform discovery is complete.
+        from sglang.srt.layers.moe.token_dispatcher.mlu import MLUEPBuffer
+
+        MLUEPBuffer.destroy()
+
+    def get_kv_pool_cls(self, *, kind: KVPoolKind) -> Optional[type]:
+        if kind == "mha":
+            prefill_backend, _ = attention_backends()
+            if prefill_backend != "mlu":
+                return None
+            from sglang.srt.hardware_backend.mlu.memory_pool import (
+                MLUMHATokenToKVPool,
+            )
+
+            return MLUMHATokenToKVPool
+        if kind == "dsa":
+            from sglang.srt.hardware_backend.mlu.memory_pool import MLUDSATokenToKVPool
+
+            return MLUDSATokenToKVPool
+        if kind == "mla":
+            from sglang.srt.hardware_backend.mlu.memory_pool import (
+                MLUMLATokenToKVPool,
+            )
+
+            return MLUMLATokenToKVPool
+        return None
+
+    def get_torch_profiler_activity_str(self) -> str:
+        return "MLU"
+
+    def get_torch_profiler_activity(self):
+        return torch.profiler.ProfilerActivity.MLU

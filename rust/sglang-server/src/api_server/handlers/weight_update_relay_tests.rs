@@ -251,6 +251,7 @@ fn listener(
         CoreConfig {
             response_capacity: 8,
             response_activity: Default::default(),
+            thread_panics: Default::default(),
             startup_ready: true,
             is_disaggregation: false,
             multimodal: false,

@@ -74,10 +74,6 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/remote_instance_transfer_engine_info",
             get(remote_instance_transfer_engine_info),
         )
-        .declared_route(
-            "/get_remote_instance_transfer_engine_info",
-            get(get_remote_instance_transfer_engine_info),
-        )
         // Listener-to-listener: another DP rank's listener hands DP rank 0's
         // a weight update to run on every rank (see `core::peer`).
         .declared_route(
@@ -105,7 +101,9 @@ async fn coordinate_weight_update(
     };
     // As the peer relay does: without an admin key the forced admin routes
     // refuse, so this route must refuse their updates too.
-    if state.server_args.api_keys.admin_api_key.is_none() && super::auth::is_admin_force(route) {
+    if state.server_args.api_keys.admin_api_key.is_none()
+        && super::auth::is_admin_force(route, &state.server_args.api_keys)
+    {
         return super::auth::admin_key_missing();
     }
     match state.core.coordinate_forwarded_weight_update(body).await {
@@ -146,18 +144,6 @@ async fn remote_instance_transfer_engine_info(
             .into_response(),
         Err(error) => python_error(StatusCode::BAD_REQUEST, &error.to_string()),
     }
-}
-
-/// The deprecated alias Python keeps, warning on each use.
-async fn get_remote_instance_transfer_engine_info(
-    state: State<Arc<AppState>>,
-    query: Result<Query<TransferEngineInfoQuery>, QueryRejection>,
-) -> Response {
-    tracing::warn!(
-        "Endpoint '/get_remote_instance_transfer_engine_info' is deprecated and will be removed \
-         in a future version. Please use '/remote_instance_transfer_engine_info' instead."
-    );
-    remote_instance_transfer_engine_info(state, query).await
 }
 
 /// Python's `_create_error_response`: `{"error": {"message": ...}}` with no code.
@@ -645,6 +631,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 multimodal: false,
@@ -664,6 +651,7 @@ mod tests {
                 server_args,
                 chat_formatter: None,
                 generate_hook: None,
+                generate_body_hook: None,
                 openai_chat: None,
             }),
             intake_rx,
@@ -711,14 +699,13 @@ mod tests {
     }
 
     /// A missing, negative, or non-numeric rank is Python's 400 before any
-    /// lookup; the deprecated alias behaves the same.
+    /// lookup.
     #[tokio::test]
     async fn transfer_engine_info_rejects_a_bad_rank_before_looking_it_up() {
         for uri in [
             "/remote_instance_transfer_engine_info",
             "/remote_instance_transfer_engine_info?rank=-1",
             "/remote_instance_transfer_engine_info?rank=abc",
-            "/get_remote_instance_transfer_engine_info",
         ] {
             let (state, _intake_rx) = test_state();
             let response = routes()
@@ -1030,6 +1017,7 @@ mod tests {
                 CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     multimodal: false,
@@ -1049,6 +1037,7 @@ mod tests {
                 server_args,
                 chat_formatter: None,
                 generate_hook: None,
+                generate_body_hook: None,
                 openai_chat: None,
             });
             let app = super::super::auth::apply(routes().with_state(state), &keys);
@@ -1067,6 +1056,7 @@ mod tests {
             vec![RustServerEndpoint {
                 dp_rank: 0,
                 endpoint: "http://127.0.0.1:1".into(),
+                tls_endpoint: None,
                 peer_token: token(0),
             }],
         )
@@ -1078,11 +1068,13 @@ mod tests {
                 RustServerEndpoint {
                     dp_rank: 0,
                     endpoint: url0.clone(),
+                    tls_endpoint: None,
                     peer_token: token(0),
                 },
                 RustServerEndpoint {
                     dp_rank: 1,
                     endpoint: "http://127.0.0.1:1".into(),
+                    tls_endpoint: None,
                     peer_token: token(1),
                 },
             ],
