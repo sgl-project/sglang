@@ -35,7 +35,7 @@ pub(crate) struct ModelInfo {
 }
 
 impl ModelInfo {
-    /// The HTTP body: every field of this struct, then the launch-time fields.
+    /// The HTTP body: every serialized field, then the launch-time fields.
     pub(crate) fn to_json(&self) -> serde_json::Result<serde_json::Value> {
         let mut body = serde_json::to_value(self)?;
         if let serde_json::Value::Object(fields) = &mut body {

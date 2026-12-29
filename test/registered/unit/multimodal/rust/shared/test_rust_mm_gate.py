@@ -31,9 +31,7 @@ from sglang.srt.managers.multimodal_processor import (  # noqa: E402
     get_mm_processor_cls,
     import_processors,
 )
-from sglang.srt.multimodal.token_space_mm_process.registry import (  # noqa: E402
-    register_token_space_models,
-)
+from sglang.srt.multimodal.token_space_mm_process import registry  # noqa: E402
 from sglang.srt.runtime_context import publish
 from sglang.srt.rust_server.media_settings import resolve_media_settings  # noqa: E402
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
@@ -203,17 +201,10 @@ def qwen_video(select=(), fit=()):
     return {"stages": stages, "inexact": False}
 
 
-QWEN3 = {
-    "processor": SimpleNamespace(
-        image_processor=None, video_processor=Qwen3VLVideoProcessor()
-    )
-}
-
-
 def resolve(
     arch="Qwen3VLForConditionalGeneration",
     *,
-    processor=SimpleNamespace(image_processor=None, video_processor=None),
+    processor=Mock(video_processor=Qwen3VLVideoProcessor()),
     files=None,
     config=None,
     mm_spec=None,
@@ -247,12 +238,12 @@ class TestResolveMediaSettings(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         import_processors("sglang.srt.multimodal.processors")
-        register_token_space_models()
+        registry.register_token_space_models()
 
     def test_a_patch_lands_on_the_file_that_holds_the_config(self):
         image, video = {"max_pixels": 1003520}, {"do_resize": False}
         nested = {"image_processor": {}, "video_processor": {}}
-        flat = {"processor_config.json": {}}
+        flat = {"processor_config.json": {}, "preprocessor_config.json": {}}
         video_file = "video_preprocessor_config.json"
         flat_image = {"preprocessor_config.json": image}
         cases = [
@@ -267,11 +258,10 @@ class TestResolveMediaSettings(CustomTestCase):
         for files, image_patch, video_patch in cases:
             with self.subTest(files=files):
                 settings = resolve(
-                    files=files, config={"image": image}, token_space=True, **QWEN3
+                    files=files, config={"image": image}, token_space=True
                 )
-                self.assertEqual(
-                    settings["image"], {"config_patches": image_patch, "inexact": False}
-                )
+                expected = {"config_patches": image_patch, "inexact": False}
+                self.assertEqual(settings["image"], expected)
                 self.assertEqual(settings["video"]["config_patches"], video_patch)
 
     def test_qwen2_vl_has_the_sizes_of_the_loaded_processor(self):
@@ -287,10 +277,8 @@ class TestResolveMediaSettings(CustomTestCase):
         )
         for modality, size in (("image", image_size), ("video", video_size)):
             patch = {"min_pixels": None, "max_pixels": None, "size": size}
-            self.assertEqual(
-                settings[modality]["config_patches"],
-                {"preprocessor_config.json": patch},
-            )
+            patches = {"preprocessor_config.json": patch}
+            self.assertEqual(settings[modality]["config_patches"], patches)
 
     def test_qwen_video(self):
         # Above the token-space limit, which only that route applies.
@@ -307,13 +295,14 @@ class TestResolveMediaSettings(CustomTestCase):
         }
         floor = {"min_pixels": 1000000, "max_pixels": 1050000}
         cases = [
-            ({"token_space": True, **QWEN3}, config, token_space_video),
+            ({"token_space": True}, config, token_space_video),
             ({"token_space": True, "model_type": "qwen2_5_vl"}, {}, qwen_video()),
-            (QWEN3, config, qwen_video({"fps": 1}, {"max_pixels": 2000000})),
+            ({}, config, qwen_video({"fps": 1}, {"max_pixels": 2000000})),
             ({}, {"min_pixels": 1000000}, qwen_video(fit=floor)),
             ({}, {"nframes": 16}, INEXACT),
             ({}, {"min_pixels": None}, INEXACT),
-            ({}, {"total_pixels": float("inf")}, INEXACT),
+            ({}, {"max_pixels": 0.5}, INEXACT),
+            ({}, {"fps": float("inf")}, INEXACT),
             ({"mm_spec": Mock(spec=RustMmSpec, video=None)}, {}, INEXACT),
         ]
         for model, config, video in cases:
@@ -324,7 +313,8 @@ class TestResolveMediaSettings(CustomTestCase):
     def test_glm_video(self):
         params = {"fps": 2, "max_frames": 640, "step_divisor": 1, "sparse_clip": "walk"}
         walk = {"kind": "select", "rule": "rate_walk", "params": params}
-        patches = {"preprocessor_config.json": {"fps": 1}}
+        sampling = {"do_sample_frames": True, "fps": 1}
+        patches = {"preprocessor_config.json": sampling}
         cases = [
             ({"max_frames": 640}, {}, {"stages": [walk], "inexact": False}),
             ({}, {"fps": 1}, {"config_patches": patches, "inexact": False}),
@@ -339,9 +329,8 @@ class TestResolveMediaSettings(CustomTestCase):
                     processor=SimpleNamespace(video_processor=video_processor),
                     config={"video": config},
                 )
-                self.assertEqual(
-                    settings, {"image": {"inexact": False}, "video": video}
-                )
+                expected = {"image": {"inexact": False}, "video": video}
+                self.assertEqual(settings, expected)
 
     def test_nemotron_vl(self):
         pruning = {"kind": "reduce", "rule": "token_pruning", "params": {"rate": 0.5}}

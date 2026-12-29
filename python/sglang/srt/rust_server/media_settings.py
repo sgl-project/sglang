@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from sglang.api.v1 import api_types as api
@@ -38,15 +37,13 @@ def resolve_media_settings(
     """``MediaSettings`` as JSON, or ``None`` for a model without a media processor."""
     from sglang.srt.managers.multimodal_processor import get_mm_processor_cls
     from sglang.srt.managers.tokenizer_manager import get_processor_wrapper
-    from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
-        TokenSpaceSGLangProcessor,
-    )
+    from sglang.srt.multimodal.token_space_mm_process import serving_processor
 
     hf_config = model_config.hf_config
     processor_cls = get_mm_processor_cls(hf_config, model_config=model_config)
     if processor_cls is None:
         return None
-    if issubclass(processor_cls, TokenSpaceSGLangProcessor):
+    if issubclass(processor_cls, serving_processor.TokenSpaceSGLangProcessor):
         processor_cls = processor_cls._strategy_class
     name = f"{processor_cls.__module__}.{processor_cls.__qualname__}"
     # --skip-tokenizer-init leaves the scheduler without a processor.
@@ -60,10 +57,9 @@ def resolve_media_settings(
             size = _loaded_size(
                 model_type=hf_config.model_type, processor=processor.image_processor
             )
+            config = {**size, **image_config}
             image = api.ModalitySettings(
-                config_patches=_config_patches(
-                    modality="image", config={**size, **image_config}
-                )
+                config_patches=_config_patches(modality="image", config=config)
             )
         # A Rust pipeline without a video spec refuses video.
         if not isinstance(mm_spec, RustMmSpec) or mm_spec.video is not None:
@@ -91,26 +87,26 @@ def resolve_media_settings(
 
 
 def _sets_only(config: Dict[str, Any], *keys: str) -> bool:
-    """Whether ``config`` holds finite numbers for ``keys`` and nothing else."""
+    """Whether ``config`` holds only ``keys``, as whole numbers or a decimal ``fps``."""
     return config.keys() <= set(keys) and all(
-        isinstance(value, (int, float)) and math.isfinite(value)
-        for value in config.values()
+        (type(value) is int or (key == "fps" and type(value) is float))
+        # JSON readers keep a number exact up to here; an infinity is above it.
+        and abs(value) < 2**53
+        for key, value in config.items()
     )
 
 
 def _loaded_size(*, model_type: str, processor: Any) -> Dict[str, Any]:
     if model_type != "qwen2_vl":
         return {}
-    # get_processor replaces the checkpoint's size,
-    # over which the checkpoint's own min_pixels and max_pixels would win.
+    # get_processor replaces the size. The file's min_pixels and max_pixels would win.
     return {"min_pixels": None, "max_pixels": None, "size": dict(processor.size)}
 
 
 def _config_patches(
     *, modality: str, config: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
-    """``config`` as a merge patch on the checkpoint file that transformers
-    loads the modality's processor config from."""
+    """``config`` as a merge patch on the file that transformers loads it from."""
     if not config:
         return None
     path = resolve_runai_obj_uri(get_serving().tokenizer_path)
@@ -119,7 +115,7 @@ def _config_patches(
     if _cached_file_exists(path, "processor_config.json", revision):
         nested = _resolve_local_or_cached_file(path, "processor_config.json", revision)
         with open(nested) as f:
-            if section in json.load(f):
+            if json.load(f).get(section) is not None:
                 return {"processor_config.json": {section: config}}
     video_file = "video_preprocessor_config.json"
     if modality == "video" and _cached_file_exists(path, video_file, revision):
@@ -191,12 +187,9 @@ def _qwen_video(
 def _glm_video(
     *, video_processor: Any, video_config: Dict[str, Any]
 ) -> api.ModalitySettings:
-    from sglang.srt.multimodal.processors.glm4v import (
-        GLM_VIDEO_DEFAULT_FPS,
-        glm_processor_video_config,
-    )
+    from sglang.srt.multimodal.processors import glm4v
 
-    checkpoint = glm_processor_video_config(video_processor)
+    checkpoint = glm4v.glm_processor_video_config(video_processor)
     # Bounds per-request options only.
     checkpoint.pop("_max_duration", None)
     merged = {**checkpoint, **video_config}
@@ -204,15 +197,16 @@ def _glm_video(
     if not _sets_only(merged, "fps", "max_frames"):
         return _INEXACT
     if "max_frames" not in merged:
-        # The checkpoint's own sample_frames, at the configured rate.
+        # The engine calls the checkpoint's sample_frames for every video.
+        sampling = {"do_sample_frames": True, **video_config}
         return api.ModalitySettings(
-            config_patches=_config_patches(modality="video", config=video_config)
+            config_patches=_config_patches(modality="video", config=sampling)
         )
     walk = api.MediaStage(
         kind="select",
         rule="rate_walk",
         params={
-            "fps": merged.get("fps", GLM_VIDEO_DEFAULT_FPS),
+            "fps": merged.get("fps", glm4v.GLM_VIDEO_DEFAULT_FPS),
             "max_frames": merged["max_frames"],
             "step_divisor": 1,
             # glm_sample_frame_indices has no keep-every-frame branch for a short clip.

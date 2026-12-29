@@ -4036,10 +4036,10 @@ pub struct GetModelInfoResponse {
     #[prost(message, optional, tag = "12")]
     pub media_settings: ::core::option::Option<MediaSettings>,
 }
-/// What the engine runs beyond the checkpoint's own processor, for media that sets
-/// no options of its own. A router applies it so that it counts media tokens as
-/// the engine does. A modality with a file, kind, rule or param that the router
-/// does not know is inexact to it.
+/// What the engine runs beyond the checkpoint's processor, its class defaults
+/// included, for media that sets no options of its own. A router applies it so
+/// that it counts media tokens as the engine does. A modality with a file, kind,
+/// rule or param that the router does not know is inexact to it.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MediaSettings {
     #[prost(message, optional, tag = "1")]
@@ -4051,7 +4051,8 @@ pub struct MediaSettings {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModalitySettings {
-    /// Checkpoint file name to a JSON merge patch (RFC 7396) on that file.
+    /// Name of a file under `tokenizer_path` to a JSON merge patch (RFC 7396) on it.
+    /// The patch is for this modality only, although another can read the same file.
     #[prost(string, optional, tag = "1")]
     pub config_patches: ::core::option::Option<::prost::alloc::string::String>,
     /// The stages that the engine runs and the checkpoint's processor does not,
