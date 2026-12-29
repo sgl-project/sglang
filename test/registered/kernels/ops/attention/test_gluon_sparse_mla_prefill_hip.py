@@ -415,5 +415,29 @@ def test_h64_gates_reject_a_strided_kv_pool():
     )
 
 
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+@pytest.mark.parametrize("bad", ["q_nope_width", "q_rope_heads", "q_rope_rows"])
+def test_h64_rejects_inconsistent_query_shapes(bad, gluon, monkeypatch):
+    """The Gluon gate declines a q_nope narrower than d_v, but the Triton kernel would
+    read 512 columns of it anyway, and neither checks that q_rope has q_nope's rows. No
+    kernel may be launched on such a query."""
+    q_nope, q_rope, kv, idx = _inputs(1024, torch.bfloat16, seed=2)
+    if bad == "q_nope_width":
+        q_nope = q_nope[..., :256].contiguous()
+    elif bad == "q_rope_heads":
+        q_rope = q_rope[:, :32].contiguous()
+    else:
+        q_rope = q_rope[:128].contiguous()
+
+    def launched(*args, **kwargs):
+        pytest.fail("launched a kernel on an inconsistent query")
+
+    monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_prefill_fp8_h64", launched)
+    monkeypatch.setattr(tsm, "_run_gluon_sparse_mla_prefill", launched)
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+        with pytest.raises(ValueError, match="q_nope"):
+            triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

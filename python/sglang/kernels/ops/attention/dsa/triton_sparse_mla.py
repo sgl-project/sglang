@@ -2347,6 +2347,12 @@ def triton_sparse_mla_fwd(
     if not kv_mxfp4 and _use_prefill_fp8_h64(
         q_nope, q_rope, kv, indices, d_v, bf16_dot
     ):
+        # both h64 kernels read d_v and 64 columns for each of the seq x 64 heads
+        if q_nope.shape[-1] != d_v or q_rope.shape[:-1] != q_nope.shape[:-1]:
+            raise ValueError(
+                f"Triton sparse MLA expects q_nope [seq, H, {d_v}] and q_rope with the "
+                f"same seq and H; got {tuple(q_nope.shape)} and {tuple(q_rope.shape)}."
+            )
         variant = (topk, q_nope.dtype, return_lse)
         gluon_prefill = _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices, variant)
         if gluon_prefill is not None:
