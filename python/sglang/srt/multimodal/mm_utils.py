@@ -856,6 +856,27 @@ def run_dp_sharded_mrope_vision_model(
     return out_embeddings
 
 
+def _plan_dp_encoder_pins(
+    items: Sequence,
+) -> tuple[Optional[list[Optional[int]]], Optional[list[bool]]]:
+    """Return ``(pinned_ranks, to_pin)`` for GPU feature transports, or ``(None, None)``.
+
+    Must run before local encoding while every rank still holds identical proxies.
+    """
+    # Deferred VMM items are excluded from packing, so each skipped feature
+    # has its own lease, just like a deferred IPC feature.
+    if get_mm().mm_feature_transport not in ("cuda_ipc", "cuda_vmm"):
+        return None, None
+    pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]
+    to_pin = [
+        rank is None and _defers_feature_reconstruction(item)
+        for item, rank in zip(items, pinned_ranks)
+    ]
+    if not any(pin or rank is not None for pin, rank in zip(to_pin, pinned_ranks)):
+        return None, None
+    return pinned_ranks, to_pin
+
+
 def run_dp_sharded_vision_model_on_items(
     items: Sequence,
     vision_model: torch.nn.Module,
@@ -870,22 +891,12 @@ def run_dp_sharded_vision_model_on_items(
     instead of when the request finishes.
     """
     parallel = get_parallel()
-    # Deferred VMM items are excluded from packing, so each skipped feature
-    # has its own lease, just like a deferred IPC feature.
-    if parallel.attn_tp_size == 1 or get_mm().mm_feature_transport not in (
-        "cuda_ipc",
-        "cuda_vmm",
-    ):
+    if parallel.attn_tp_size == 1:
         return run_dp_sharded_mrope_vision_model(
             vision_model, None, grid_thw_list, **kwargs
         )
-    pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]
-    # Decided before encoding, while every rank still holds the same proxies.
-    to_pin = [
-        rank is None and _defers_feature_reconstruction(item)
-        for item, rank in zip(items, pinned_ranks)
-    ]
-    if not any(pin or rank is not None for pin, rank in zip(to_pin, pinned_ranks)):
+    pinned_ranks, to_pin = _plan_dp_encoder_pins(items)
+    if pinned_ranks is None:
         return run_dp_sharded_mrope_vision_model(
             vision_model, None, grid_thw_list, **kwargs
         )
@@ -907,39 +918,22 @@ def plan_dp_encoder_item_assignment(
     items: Sequence,
     sizes: list[int],
     num_gpus: int,
-) -> tuple[tuple[list[int], list[int], list[int]], list[bool]]:
-    """Compute a load-balanced DP assignment and mark deferred GPU items to pin.
-
-    Must run before local encoding while every rank still holds identical proxies.
-    """
-    pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]
-    deferred_candidates = [
-        rank is None and _defers_feature_reconstruction(item)
-        for item, rank in zip(items, pinned_ranks)
-    ]
-    to_pin = (
-        deferred_candidates
-        if any(deferred_candidates)
-        and get_mm().mm_feature_transport in ("cuda_ipc", "cuda_vmm")
-        else [False] * len(items)
-    )
-    lb_assignment = get_dp_encoder_lb_assignment(
-        sizes,
-        num_gpus,
-        pinned_ranks if any(rank is not None for rank in pinned_ranks) else None,
-    )
+) -> tuple[tuple[list[int], list[int], list[int]], Optional[list[bool]]]:
+    """Compute a load-balanced DP assignment and mark deferred GPU items to pin."""
+    pinned_ranks, to_pin = _plan_dp_encoder_pins(items)
+    lb_assignment = get_dp_encoder_lb_assignment(sizes, num_gpus, pinned_ranks)
     return lb_assignment, to_pin
 
 
 def finalize_dp_encoder_item_pins(
     items: Sequence,
-    to_pin: Sequence[bool],
+    to_pin: Optional[Sequence[bool]],
     lb_assignment: tuple[list[int], list[int], list[int]],
     *,
     local_rank: int,
 ) -> None:
     """Pin deferred items to their encoder rank and release non-owner leases."""
-    if any(to_pin):
+    if to_pin and any(to_pin):
         _pin_items_to_their_encoder_rank(
             items, to_pin, lb_assignment, local_rank=local_rank
         )

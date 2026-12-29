@@ -5288,6 +5288,23 @@ def _build_dsv41_image_span(
     return span
 
 
+def _broadcast_dsv41_image_span(model, item, owner: int) -> torch.Tensor:
+    """Encode a pinned single image on its owner rank and broadcast its aligner features."""
+    parallel = get_parallel()
+    device, dtype = model.image_start.device, model.image_start.dtype
+    r = model.config.vision_downsample_ratio
+    lh = (int(item.n_vit_h) + r - 1) // r
+    lw = (int(item.n_vit_w) + r - 1) // r
+    if parallel.attn_tp_rank == owner:
+        feat = _encode_dsv41_image_features(model, item, device, dtype).contiguous()
+    else:
+        feat = model.image_start.new_empty((lh * lw, model.config.hidden_size))
+    parallel.attn_tp_group.broadcast(feat, src=owner)
+    return _build_dsv41_image_span(
+        feat, lh, lw, model.image_start, model.image_newline, model.image_end
+    )
+
+
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
@@ -5490,16 +5507,14 @@ class DeepseekV4ForCausalLM(
         # attention TP ranks see the same items, so all of them enter the collective;
         # a single unpinned item stays local to avoid broadcast overhead, while a
         # single item already pinned to an owner rank (deferred IPC/VMM re-encode
-        # after cache eviction or chunked prefill) must route to its owner
-        if (
-            self.use_data_parallel
-            and get_parallel().attn_tp_size > 1
-            and (
-                len(items) > 1
-                or items[0].model_specific_data.get(DP_ENCODER_RANK_KEY) is not None
-            )
-        ):
-            return self._get_image_feature_dp(items)
+        # after cache eviction or chunked prefill) broadcasts directly from its owner
+        if self.use_data_parallel and get_parallel().attn_tp_size > 1:
+            if len(items) == 1:
+                owner = items[0].model_specific_data.get(DP_ENCODER_RANK_KEY)
+                if owner is not None:
+                    return [_broadcast_dsv41_image_span(self, items[0], owner)]
+            else:
+                return self._get_image_feature_dp(items)
         return self._encode_spans(items)
 
     def _get_image_feature_dp(self, items):
@@ -5523,31 +5538,6 @@ class DeepseekV4ForCausalLM(
             _encode_dsv41_image_features(self, items[i], device, dtype)
             for i in shards[parallel.attn_tp_rank]
         ]
-
-        if len(items) == 1:
-            owner = next(rank for rank, count in enumerate(counts) if count)
-            if parallel.attn_tp_rank == owner:
-                gathered_feat = local_features[0].contiguous()
-            else:
-                gathered_feat = torch.empty(
-                    (feat_lengths[0], hidden_size), device=device, dtype=dtype
-                )
-            local_features.clear()
-            parallel.attn_tp_group.broadcast(gathered_feat, src=owner)
-            finalize_dp_encoder_item_pins(
-                items, to_pin, lb_assignment, local_rank=parallel.attn_tp_rank
-            )
-            lh, lw = llm_grids[0]
-            return [
-                _build_dsv41_image_span(
-                    gathered_feat,
-                    lh,
-                    lw,
-                    self.image_start,
-                    self.image_newline,
-                    self.image_end,
-                )
-            ]
 
         # gather aligner features (smaller than full spans) and assemble exact-owned spans locally
         capacity = max(sum(feat_lengths[i] for i in shard) for shard in shards)

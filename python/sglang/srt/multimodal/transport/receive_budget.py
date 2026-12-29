@@ -107,9 +107,20 @@ class ReceiveFeatureBudget:
             and item.has_cuda_ipc_proxy()
             and not item.can_defer_cuda_ipc_feature_reconstruction()
         ]
+        deferred_vmm_proxies = [
+            item.feature
+            for item in processor_output.mm_items
+            if item.is_valid()
+            and item.can_defer_cuda_ipc_feature_reconstruction()
+            and isinstance(item.feature, CudaVmmTensorTransportProxy)
+        ]
         proxies = [proxy for item in items for proxy in _iter_item_proxies(item)]
         nbytes = sum(proxy.data_nbytes for proxy in proxies)
         try:
+            # import backing VMM pools under receive-time error consensus while
+            # keeping the feature copy deferred to the assigned encoder rank
+            for proxy in deferred_vmm_proxies:
+                proxy.ensure_pool_imported(self._device_index)
             if proxies and self.live_gpu_bytes + nbytes > self._gpu_budget_bytes:
                 self._check_host_room(nbytes)
                 self._stage_on_host(items)

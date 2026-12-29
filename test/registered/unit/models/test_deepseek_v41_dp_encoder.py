@@ -15,7 +15,11 @@ from PIL import Image
 import sglang.srt.models.deepseek_v4 as dsv4
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import _deepseek_v4_overrides
 from sglang.srt.managers import mm_schedule
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalInputs,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.models.deepseek_v41_vit import Aligner
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
@@ -24,6 +28,9 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     prepare_image_gpu,
 )
+from sglang.srt.multimodal.mm_utils import (
+    plan_dp_encoder_item_assignment,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -31,8 +38,11 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DP_ENCODER_RANK_KEY,
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmTensorTransportProxy
+from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -104,6 +114,21 @@ class _DeferredIpcProxy(CudaIpcTensorTransportProxy):
 
     def release_without_reconstruction(self, consumer_count=1):
         self.acknowledge_consumption(consumer_count)
+
+
+def _deferred_item(proxy, h: int, w: int, *, identity_byte: int | None = None):
+    item = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        feature=proxy,
+        model_specific_data={
+            "n_vit_h": h,
+            "n_vit_w": w,
+            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True,
+        },
+    )
+    if identity_byte is not None:
+        item.set_identity(bytes([identity_byte]) * 32)
+    return item
 
 
 def _items(grids):
@@ -393,14 +418,8 @@ class TestDeepseekV41DataParallelEncoder(CustomTestCase):
                 ]
                 items_per_rank = [
                     [
-                        MultimodalDataItem(
-                            modality=Modality.IMAGE,
-                            feature=_DeferredIpcProxy(slices[i], rank),
-                            model_specific_data={
-                                "n_vit_h": grids[i][0],
-                                "n_vit_w": grids[i][1],
-                                DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True,
-                            },
+                        _deferred_item(
+                            _DeferredIpcProxy(slices[i], rank), grids[i][0], grids[i][1]
                         )
                         for i in range(len(grids))
                     ]
@@ -446,14 +465,8 @@ class TestDeepseekV41DataParallelEncoder(CustomTestCase):
         slices = [_PoolSlice(it.feature.clone(), world_size) for it in base_items]
         items_per_rank = [
             [
-                MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=_DeferredIpcProxy(slices[i], rank),
-                    model_specific_data={
-                        "n_vit_h": grids[i][0],
-                        "n_vit_w": grids[i][1],
-                        DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True,
-                    },
+                _deferred_item(
+                    _DeferredIpcProxy(slices[i], rank), grids[i][0], grids[i][1]
                 )
                 for i in range(2)
             ]
@@ -487,11 +500,28 @@ class TestDeepseekV41DataParallelEncoder(CustomTestCase):
             self.assertIsNone(caches[rank].get_single("img-0"))
             self.assertIsNotNone(caches[rank].get_single("img-1"))
 
-        # Step 3: single-item re-encode of evicted img-0 routes to owner0 via broadcast.
+        # Step 3: single-item re-encode of evicted img-0 broadcasts directly from owner0
+        # without re-running multi-image pin planning or LB assignment.
         evicted_only = [[items_per_rank[r][0]] for r in range(world_size)]
-        reencoded = _encode_on_every_rank(
-            self.model, evicted_only, world_size=world_size, transport="cuda_ipc"
-        )
+        with (
+            patch.object(
+                dsv4,
+                "plan_dp_encoder_item_assignment",
+                side_effect=AssertionError(
+                    "unexpected pin planning on single-item broadcast"
+                ),
+            ),
+            patch.object(
+                dsv4,
+                "finalize_dp_encoder_item_pins",
+                side_effect=AssertionError(
+                    "unexpected pin finalizer on single-item broadcast"
+                ),
+            ),
+        ):
+            reencoded = _encode_on_every_rank(
+                self.model, evicted_only, world_size=world_size, transport="cuda_ipc"
+            )
         for rank in range(world_size):
             self.assertTrue(torch.equal(reencoded[rank][0][0], expected[0]))
             self.assertEqual(len(reencoded[rank][1]), 1 if rank == owner0 else 0)
@@ -503,15 +533,7 @@ class TestDeepseekV41DataParallelEncoder(CustomTestCase):
         fresh_slice = _PoolSlice(fresh_item.feature.clone(), world_size)
         mixed_per_rank = [
             [
-                MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=_DeferredIpcProxy(fresh_slice, rank),
-                    model_specific_data={
-                        "n_vit_h": 9,
-                        "n_vit_w": 6,
-                        DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True,
-                    },
-                ),
+                _deferred_item(_DeferredIpcProxy(fresh_slice, rank), 9, 6),
                 items_per_rank[rank][1],
             ]
             for rank in range(world_size)
@@ -527,6 +549,81 @@ class TestDeepseekV41DataParallelEncoder(CustomTestCase):
         for rank in range(world_size):
             self.assertTrue(torch.equal(mixed[rank][0][0], expected_fresh))
             self.assertTrue(torch.equal(mixed[rank][0][1], expected[1]))
+
+    def test_plan_dp_encoder_item_assignment_cpu_transport_early_bypass(self):
+        item = _deferred_item(torch.zeros(4, PATCH_DIM), 2, 2)
+        with (
+            patch(
+                "sglang.srt.multimodal.mm_utils.get_mm",
+                return_value=NS(mm_feature_transport="cpu"),
+            ),
+            patch(
+                "sglang.srt.multimodal.mm_utils._defers_feature_reconstruction",
+                side_effect=AssertionError("unexpected proxy scan on CPU transport"),
+            ),
+        ):
+            lb_assignment, to_pin = plan_dp_encoder_item_assignment(
+                [item, item], [4, 4], 2
+            )
+        self.assertIsNone(to_pin)
+        self.assertEqual(lb_assignment[1], [1, 1])
+
+    def test_receive_budget_imports_deferred_vmm_pool_under_receive_consensus(self):
+        def make_vmm_proxy():
+            return CudaVmmTensorTransportProxy(
+                fabric_handle=b"fake-handle",
+                posix_socket_path=None,
+                allocation_size=4096,
+                data_offset=0,
+                data_nbytes=64,
+                control_offset=64,
+                consumer_count=2,
+                shape=(4, 4),
+                dtype=torch.float32,
+            )
+
+        # Success path: backing pool is imported at receive time, feature copy stays deferred.
+        budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=1024)
+        ok_proxy = make_vmm_proxy()
+        imported_devices = []
+        ok_out = MultimodalProcessorOutput(
+            input_ids=[1, 2], mm_items=[_deferred_item(ok_proxy, 2, 2, identity_byte=1)]
+        )
+        with (
+            patch.object(
+                ok_proxy, "_pool", side_effect=lambda dev: imported_devices.append(dev)
+            ),
+            patch.object(
+                ok_proxy,
+                "reconstruct_on_target_device",
+                side_effect=AssertionError("feature copy must remain deferred"),
+            ),
+        ):
+            mm_inputs = budget.materialize(ok_out, requires_mm_token_modalities=False)
+        self.assertEqual(imported_devices, [0])
+        self.assertIs(mm_inputs.mm_items[0].feature, ok_proxy)
+        self.assertEqual(budget.live_gpu_bytes, 0)
+
+        # Failure path: pool import failure raises during materialize (receive-time consensus)
+        # and releases remaining proxies in the request.
+        bad_proxy = make_vmm_proxy()
+        trailing_slice = _PoolSlice(torch.zeros(4, 4), consumer_count=1)
+        trailing_proxy = _DeferredIpcProxy(trailing_slice, rank=0)
+        bad_out = MultimodalProcessorOutput(
+            input_ids=[1, 2],
+            mm_items=[
+                _deferred_item(bad_proxy, 2, 2, identity_byte=2),
+                _deferred_item(trailing_proxy, 2, 2, identity_byte=3),
+            ],
+        )
+        with (
+            patch.object(
+                bad_proxy, "_pool", side_effect=RuntimeError("vmm pool import failed")
+            ),
+            self.assertRaisesRegex(RuntimeError, "vmm pool import failed"),
+        ):
+            budget.materialize(bad_out, requires_mm_token_modalities=False)
+        self.assertFalse(trailing_slice.leaked)
 
 
 class TestDeepseekV41DpEncoderDefaultOverride(CustomTestCase):
@@ -572,6 +669,11 @@ class TestDeepseekV41DpEncoderDefaultOverride(CustomTestCase):
                 self._v41_vision_config(),
                 dict(tp_size=4, attn_dp_size=4),
             ),
+            (
+                "prefill_cp_interleave",
+                self._v41_vision_config(),
+                dict(tp_size=4, enable_prefill_cp=True, cp_strategy="interleave"),
+            ),
             ("no_vision_layers", self._v41_vision_config(0), dict(tp_size=4)),
             (
                 "v4_text_only",
@@ -609,13 +711,20 @@ class TestDeepseekV41ProcessorDeferredMarker(CustomTestCase):
         def decode(self, ids):
             return "<|image|>"
 
-    def _make_processor(self, *, dp_encoder: bool, cache_mb: int):
+    def _make_processor(
+        self,
+        *,
+        dp_encoder: bool,
+        cache_mb: int,
+        enable_streaming_session: bool = False,
+    ):
         args = ServerArgs(
             model_path="dummy",
             mm_enable_dp_encoder=dp_encoder,
             mm_preprocess_cache_size_mb=cache_mb,
             image_processor_backend="pil",
             mm_process_config={},
+            enable_streaming_session=enable_streaming_session,
         )
         publish(args, role="tokenizer")
         values = {
@@ -654,19 +763,22 @@ class TestDeepseekV41ProcessorDeferredMarker(CustomTestCase):
             return orig_to(self_t, *args, **kwargs)
 
         for path, cache_mb in (("uncached", 0), ("cached", 16)):
-            for keep_on_device, dp_encoder, expected in (
-                (True, True, True),
-                (True, False, False),
-                (False, True, False),
+            for keep_on_device, dp_encoder, streaming_session, expected in (
+                (True, True, False, True),
+                (True, True, True, False),
+                (True, False, False, False),
+                (False, True, False, False),
             ):
                 with self.subTest(
                     path=path,
                     keep_on_device=keep_on_device,
                     dp_encoder=dp_encoder,
+                    streaming_session=streaming_session,
                 ):
                     proc = self._make_processor(
                         dp_encoder=dp_encoder,
                         cache_mb=cache_mb,
+                        enable_streaming_session=streaming_session,
                     )
                     # avoid real CUDA calls on CPU-only unit test hosts
                     with (
@@ -697,6 +809,20 @@ class TestDeepseekV41ProcessorDeferredMarker(CustomTestCase):
                         # hash and pad_value must already exist before cuda_vmm/ipc wrapping
                         self.assertIsNotNone(item.hash)
                         self.assertIsNotNone(item.pad_value)
+                    if streaming_session:
+                        # simulate GPU proxy delivery + fork after cache hit (encoder skipped)
+                        sl = _PoolSlice(item.feature.clone(), consumer_count=1)
+                        item.feature = _DeferredIpcProxy(sl, rank=0)
+                        with patch("torch.cuda.current_device", return_value=0):
+                            mm_inputs = MultimodalInputs.from_processor_output(out)
+                        forked = Session._fork_media(
+                            mm_inputs,
+                            end=len(out.input_ids),
+                            fork_len=len(out.input_ids),
+                        )
+                        self.assertIsNotNone(forked)
+                        self.assertFalse(forked.mm_items[0].has_cuda_ipc_proxy())
+                        self.assertIsInstance(forked.mm_items[0].feature, torch.Tensor)
 
 
 if __name__ == "__main__":
