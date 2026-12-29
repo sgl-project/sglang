@@ -131,6 +131,16 @@ def test_token_shards_context_fc_weight_loading(tp_group):
         split_draft.fc.weight, fc_weight[start:end].cuda(), atol=0, rtol=0
     )
 
+    with envs.SGLANG_OPT_MUSE_DFLASH_FC_TOKEN_SHARD.override(False):
+        disabled_draft = _build_draft(
+            sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight
+        )
+    assert not disabled_draft.token_shards_context_fc
+    assert disabled_draft.fc.weight.shape == (width, len(_CAPTURE) * _HIDDEN)
+    torch.testing.assert_close(
+        disabled_draft.fc.weight, fc_weight[start:end].cuda(), atol=0, rtol=0
+    )
+
 
 # tp_aux_fc=False: the plain fc, which every rank already holds whole.
 @pytest.mark.parametrize("tp_aux_fc", [True, False])

@@ -1732,7 +1732,7 @@ class DFlashDraftModel(nn.Module):
     def _resolve_token_shards_context_fc(self) -> bool:
         if not (
             (_is_cuda or _is_gfx95)
-            and envs.SGLANG_OPT_DFLASH_FC_TOKEN_SHARD.get()
+            and envs.SGLANG_OPT_MUSE_DFLASH_FC_TOKEN_SHARD.get()
             and self.shards_context_fc
             and not self._fc_is_quantized
             and self.num_context_features * self.target_hidden_size

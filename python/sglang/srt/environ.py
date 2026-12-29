@@ -2148,7 +2148,7 @@ class Envs:
     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
     # the projection of the gathered captures; draft context only). With SGLANG_OPT_DFLASH_TP_AUX_FC, every rank
     # then keeps the whole fc weight.
-    SGLANG_OPT_DFLASH_FC_TOKEN_SHARD = EnvBoolWithAlias(
+    SGLANG_OPT_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBoolWithAlias(
         True, deprecated_name="SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD"
     )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
