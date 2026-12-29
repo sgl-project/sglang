@@ -109,7 +109,9 @@ class TestReplayRetention(unittest.TestCase):
                 retire(1279, window=64, page=64, retain_ranges=ranges), 512
             )
             self.assertEqual(
-                retire(1279, window=64, page=64, retain_ranges=ranges, retain_floor=300),
+                retire(
+                    1279, window=64, page=64, retain_ranges=ranges, retain_floor=300
+                ),
                 256,
             )
 

@@ -1020,9 +1020,7 @@ class SWAComponent(TreeComponent):
         *,
         retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
-        self._free_out_of_window_slots(
-            req, pre_len, retain_ranges=retain_ranges
-        )
+        self._free_out_of_window_slots(req, pre_len, retain_ranges=retain_ranges)
         insert_params.set_evicted_seqlen(
             self.component_type, req.kv.get_evicted_seqlen(self.window_sub_pool)
         )
