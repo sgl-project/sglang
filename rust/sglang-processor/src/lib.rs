@@ -62,13 +62,16 @@ pub use parser::{
     dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
     split_reasoning, tool_call_stream, tool_constraint,
 };
+#[cfg(all(feature = "render", feature = "tokenizer"))]
+pub use render::kimi_k3_chunks;
 #[cfg(feature = "render")]
 pub use render::{
-    ChatFormatter, ChatFormatterOptions, ChatPrepareOptions, DeepSeekTokenizer, EncodedPrompt,
-    MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, OneOrMany, PreparedChat, TemplateArgs,
-    TemplateError, ThinkingTemplates, ValidatedChat, ValidatedTokenizeChat,
-    continues_final_message, extract_images, has_image_parts, load_chat_formatter,
-    requested_effort, requested_thinking, select_chat_formatter, video_url_objects,
+    ChatFormatter, ChatFormatterOptions, ChatForwardingScope, ChatPrepareOptions,
+    DeepSeekTokenizer, EncodedPrompt, MediaKind, MediaPlaceholders, MediaPrompt, MediaRef,
+    OneOrMany, PreparedChat, TemplateArgs, TemplateError, ThinkingTemplates, ValidatedChat,
+    ValidatedTokenizeChat, continues_final_message, extract_images, has_image_parts,
+    load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+    video_url_objects,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};

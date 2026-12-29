@@ -93,7 +93,9 @@ load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> 
 ChatFormatter::from_tokenizer_config_with_options(config, model_type, hf_chat_template_name) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
 ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // generic HF Jinja (`JinjaTemplate`), Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Kimi K3.1, Legacy, MiniMax-M3, Qwen3.8, StepFun
-ChatFormatter::render_request_with_media(serde_json::Value, &default_kwargs) -> Result<MediaPrompt, TemplateError>  // MiniMax-M3
+ChatFormatter::render_request_with(&Value, &default_kwargs, ChatPrepareOptions) -> Result<(RenderedPrompt, String), TemplateError>
+ChatFormatter::render_request_with_media(serde_json::Value, &default_kwargs) -> Result<MediaPrompt, TemplateError>  // GLM-5.3, MiniMax-M3
+ChatFormatter::render_request_with_media_with(&Value, &default_kwargs, ChatPrepareOptions) -> Result<MediaPrompt, TemplateError>  // GLM-5.3, MiniMax-M3
 ChatFormatter::media_placeholders() -> MediaPlaceholders  // MiniMax-M3
 ChatFormatter::render_template(&CreateChatCompletionRequest, &TemplateArgs) -> Result<(RenderedPrompt, String), TemplateError>
 ChatFormatter::prepare_chat(&Value, &default_kwargs) -> Result<PreparedChat, TemplateError>
@@ -119,11 +121,15 @@ ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::kimi_k3_for(model_type, model_source) -> ChatFormatter  // selects `ChatFormatter::KimiK3` or `ChatFormatter::KimiK31`
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::encode_multimodal_request(serde_json::Value, &default_kwargs) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
-ChatFormatter::encode_multimodal_request_with(&Value, &default_kwargs, ChatPrepareOptions) -> Option<Result<EncodedPrompt, TemplateError>>
+ChatFormatter::encode_multimodal_request_with(&Value, &default_kwargs, ChatPrepareOptions) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::adds_special_tokens_on_encode() -> bool
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
 ChatFormatter::stop_strs() -> Option<OneOrMany<String>>
+ChatFormatter::{is_unverified_native, owns_tokenizer, is_minimax_m31}() -> bool
+ChatFormatter::forwarding_scope() -> ChatForwardingScope
+ChatFormatter::compatible_with_parsers(reasoning_parser, tool_call_parser, has_prompt_affixes) -> bool
 ChatPrepareOptions { allow_unverified_schema_regex: bool }
+kimi_k3_chunks(segments) -> Vec<EncodeSegment>  // feature = "render" + "tokenizer"
 requested_effort(&body) -> Option<&Value>
 requested_thinking(&body) -> Option<bool>
 extract_images(&messages) -> Result<Vec<String>, String>
