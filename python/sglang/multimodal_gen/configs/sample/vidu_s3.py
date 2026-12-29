@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass, field
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 
@@ -29,6 +32,19 @@ class ViduS3SamplingParams(SamplingParams):
         return frozenset({"audio_path", "reference_images", "reference_timeline"})
 
     @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        return {
+            **super().request_media_fields(),
+            "image_path": MediaFieldSpec(localize=True),
+            "video_path": MediaFieldSpec(localize=True),
+            "audio_path": MediaFieldSpec(localize=True),
+            "reference_images": MediaFieldSpec(localize=True),
+            "reference_timeline": MediaFieldSpec(
+                keys=frozenset({"images"}), localize=True
+            ),
+        }
+
+    @classmethod
     def lower_video_request_kwargs(cls, request, kwargs):
         # The generic video endpoint derives frames from a default four seconds.
         # Editing uses the whole source by default; Avatar counts its portrait.
@@ -49,6 +65,7 @@ class ViduS3SamplingParams(SamplingParams):
         return kwargs
 
     def prepare_video_request_for_queue(self, req):
+        super().prepare_video_request_for_queue(req)
         from pathlib import Path
 
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media import (
