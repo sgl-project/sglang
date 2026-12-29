@@ -1563,6 +1563,7 @@ mod tests {
             args: enable_defaults,
             messages: None,
             tools: None,
+            add_generation_prompt: None,
         };
         assert!(matches!(
             formatter.render_prompt(&prompt_enabled),

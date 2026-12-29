@@ -20,6 +20,7 @@ use super::pydantic_dump::{continues_final_message, function_dump};
 use crate::chat_protocol::pydantic_bool;
 use crate::py::python_json_compact;
 use crate::reasoning::{normalized_request_effort, requested_thinking};
+use crate::render::template::ChatInput;
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -182,18 +183,19 @@ impl std::fmt::Debug for DeepSeekTokenizer {
 /// with its image sources in placeholder order.
 pub(crate) fn render(
     v41: bool,
-    request: Value,
+    input: ChatInput,
+    request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(RenderedPrompt, Vec<String>), String> {
     if let Some(message) =
-        super::template_context::request_chat_template_error(&request, Some(defaults))
+        super::template_context::request_chat_template_error(request, Some(defaults))
     {
         return Err(message.into());
     }
-    let thinking = thinking(&request, defaults);
-    let (effort, budget) = effort(v41, &request, defaults)?;
-    let task = task(&request)?;
-    let mut continue_final = continues_final_message(&request)?;
+    let thinking = thinking(request, defaults);
+    let (effort, budget) = effort(v41, request, defaults)?;
+    let task = task(request)?;
+    let mut continue_final = continues_final_message(request)?;
 
     let mut messages = match &request["messages"] {
         Value::Array(messages) => messages.clone(),
@@ -226,7 +228,7 @@ pub(crate) fn render(
     if let Some(response_format) = request.get("response_format").filter(|f| !f.is_null()) {
         body.insert("response_format".into(), response_format.clone());
     }
-    if let Some(tools) = handler_tools(&request)? {
+    if let Some(tools) = handler_tools(request, input)? {
         body.insert("tools".into(), tools.into());
         if let Some(choice) = request.get("tool_choice").filter(|c| !c.is_null()) {
             body.insert("tool_choice".into(), choice.clone());
@@ -401,10 +403,11 @@ fn effort(
     request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(Option<String>, Option<u32>), String> {
-    let request_effort = normalized_request_effort(request)?;
-    let requested = Some(&request["chat_template_kwargs"]["reasoning_effort"])
+    let kwargs_effort = Some(&request["chat_template_kwargs"]["reasoning_effort"])
         .filter(|effort| !effort.is_null())
-        .map(numeric_effort)
+        .map(numeric_effort);
+    let request_effort = normalized_request_effort(request)?;
+    let requested = kwargs_effort
         .or(request_effort)
         .or_else(|| {
             defaults
@@ -476,7 +479,7 @@ fn parse_effort_budget(effort: &Value) -> Result<u32, String> {
 
 /// The handler's tool dumps: none when `tool_choice` is `"none"` or the request
 /// has no tools, only the chosen one for a named choice (`serving_chat.py`).
-fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+fn handler_tools(request: &Value, input: ChatInput) -> Result<Option<Vec<Value>>, String> {
     let Some(tools) = request["tools"]
         .as_array()
         .filter(|tools| !tools.is_empty())
@@ -501,14 +504,14 @@ fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
     };
     tools
         .iter()
-        .map(tool_dump)
+        .map(|tool| tool_dump(tool, input))
         .collect::<Result<_, _>>()
         .map(Some)
 }
 
 /// `Tool.model_dump()`, with the null fields `serving_deepseek_recipe` strips left out.
-fn tool_dump(tool: &Value) -> Result<Value, String> {
-    let mut function = function_dump(tool)?;
+fn tool_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
+    let mut function = function_dump(tool, input)?;
     function.retain(|_, value| !value.is_null());
     let mut dump = Map::new();
     dump.insert(
@@ -650,10 +653,12 @@ fn attach_task(
 
 #[cfg(all(test, feature = "tokenizer"))]
 mod tests {
-    use super::*;
+    use serde_json::json;
 
     #[test]
     fn fastokens_preserves_byte_level_plain_text() {
+        use super::*;
+
         let spec = json!({
             "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
                               "trim_offsets": true, "use_regex": true},
@@ -676,6 +681,8 @@ mod tests {
 
     #[test]
     fn fastokens_keeps_recipe_segment_boundaries() {
+        use super::*;
+
         // "ab" is added vocabulary. The ordinary segment must still split it
         // into two base tokens, even when the user types the control spelling.
         let tokenizer_json = json!({
