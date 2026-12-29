@@ -29,7 +29,12 @@ export const config = (() => {
       title: 'Quantization',
       items: [
         { id: 'bf16', label: 'BF16', default: true },
-        { id: 'fp8', label: 'FP8', default: false }
+        {
+          id: 'fp8',
+          label: 'FP8',
+          disabledWhen: (vals) => vals.modelsize === '9b',
+          disabledReason: 'zai-org/GLM-4.6V-Flash-FP8 is not available; use BF16 for GLM-4.6V-Flash (9B) or select the 106B model.'
+        }
       ]
     },
     reasoning: {
@@ -107,11 +112,11 @@ export const config = (() => {
     const quantSuffix = quantization === 'fp8' ? '-FP8' : '';
     const modelName = `zai-org/${config.baseName}${quantSuffix}`;
 
-    if (hardware === 'b300' && modelsize === '9b' && quantization === 'fp8') {
-      return '# Error: GLM-4.6V-Flash-FP8 is not available on B300 in this cookbook configuration\n# Please use BF16 for GLM-4.6V-Flash or select the 106B model';
+    if (modelsize === '9b' && quantization === 'fp8') {
+      return '# Error: zai-org/GLM-4.6V-Flash-FP8 is not available in this cookbook configuration\n# Please use BF16 for GLM-4.6V-Flash (9B) or select the 106B model';
     }
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelName}`;
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
@@ -258,7 +263,7 @@ export const config = (() => {
 
   const applyLegacyRadio = (optionName, value, prev) => (prev => {
       const next = { ...prev, [optionName]: value };
-      if (optionName === 'hardware' && value === 'xeon') {
+      if ((optionName === 'hardware' && value === 'xeon') || (optionName === 'modelsize' && value === '9b')) {
         next.quantization = 'bf16';
       }
       return next;
