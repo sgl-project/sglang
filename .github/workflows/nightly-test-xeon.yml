@@ -124,11 +124,15 @@ jobs:
         continue-on-error: true
         run: |
           # PyMuPDF renders the bench PDFs; bench_sglang.py errors every sample without it.
-          docker exec ci_sglang_${{ matrix.name }} bash -c '
-            source /opt/.venv/bin/activate &&
-            pip install pymupdf &&
-            hf download --repo-type dataset allenai/olmOCR-bench \
-              --local-dir /sglang-checkout/olmOCR-bench'
+          docker exec ci_sglang_${{ matrix.name }} bash -ec '
+            uv pip install --python /opt/.venv/bin/python pymupdf
+            dest=/sglang-checkout/olmOCR-bench
+            /opt/.venv/bin/hf download --repo-type dataset allenai/olmOCR-bench \
+              --local-dir "$dest"
+            if [[ ! -d "$dest/bench_data/pdfs" ]] || ! compgen -G "$dest/bench_data/*.jsonl" >/dev/null; then
+              echo "::error::Missing olmOCR-bench PDFs directory or split files in $dest/bench_data"
+              exit 1
+            fi'
 
       - name: Install Accelerate for the ModelOpt loader test
         continue-on-error: true
