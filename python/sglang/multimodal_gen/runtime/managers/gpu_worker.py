@@ -55,6 +55,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_tp_group,
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
+    reset_ulysses_peer_store,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     map_request_outputs,
@@ -2866,6 +2867,9 @@ def run_scheduler_process(
             }
         )
         scheduler.event_loop()
+        # Normal worker shutdown destroys the process group directly, without
+        # destroy_model_parallel(). Close peer mappings while both ranks are live.
+        reset_ulysses_peer_store()
     except (_FatalDistributedForward, _FatalDeviceError) as e:
         logger.exception("Worker %d cannot safely continue: %s", rank, e)
         # CUDA/NCCL teardown can hang on a peer's collective and a broken

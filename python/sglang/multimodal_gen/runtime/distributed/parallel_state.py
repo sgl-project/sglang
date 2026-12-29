@@ -35,6 +35,7 @@ If you only need to use the distributed environment without model parallelism,
 import contextlib
 import datetime
 import os
+import sys
 from contextlib import contextmanager
 from typing import List, Optional
 
@@ -986,6 +987,14 @@ def init_vae_group(
     _VAE = new_device_group(vae_ranks, backend)
 
 
+def reset_ulysses_peer_store() -> None:
+    peer_store = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store"
+    )
+    if peer_store is not None:
+        peer_store.PEER_STORE.reset()
+
+
 def destroy_model_parallel() -> None:
     """Set the groups to none and destroy them."""
     global _TP, _SP, _TP_SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE
@@ -1002,19 +1011,13 @@ def destroy_model_parallel() -> None:
     close_all()
     IPC_A2A.reset()
     IPC_A2A_MULTI.reset()
-    import sys
+    reset_ulysses_peer_store()
 
     sdma_mod = sys.modules.get(
         "sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a"
     )
     if sdma_mod is not None:
         sdma_mod.SDMA_A2A.reset()
-
-    peer_store = sys.modules.get(
-        "sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store"
-    )
-    if peer_store is not None:
-        peer_store.PEER_STORE.reset()
 
     prepared_sage = sys.modules.get(
         "sglang.multimodal_gen.runtime.distributed.device_communicators.sage_ulysses"
