@@ -11,7 +11,7 @@ import torch
 from einops import rearrange
 from torch import nn
 
-from sglang.kernels.arch.cuda_guard import is_cuda_sm_at_least
+from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.dsa.flashindexer_select_heads import (
     flashindexer_select_heads_fused,
@@ -216,7 +216,7 @@ def _wk_weights_tiny_gemm_max_m(n: int, k: int) -> int:
     if (
         not _is_cuda
         or (n, k) not in _WK_WEIGHTS_TINY_GEMM_SHAPES
-        or not is_cuda_sm_at_least(9)
+        or not current_arch().is_sm_at_least(9)
     ):
         return -1
     return _WK_WEIGHTS_TINY_GEMM_MAX_M if can_use_tiny_gemm(n, k) else -1
@@ -231,7 +231,6 @@ if _use_aiter:
 if _is_gfx95_supported or _use_aiter_gfx942:
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.kv_shard_hooks import get_kv_shard_pool
 from sglang.srt.layers.cp.base import get_cp_strategy

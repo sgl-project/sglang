@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from sglang.kernels.arch.cuda_guard import is_cuda_sm
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.communication import sp_collective
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
@@ -32,7 +32,7 @@ def _prepare(group, source, output, local, *, gather):
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
         or not comm.has_multicast
-        or not is_cuda_sm(10, local.device)
+        or not current_arch().is_sm(10)
     ):
         return None
     rows = local.shape[0]

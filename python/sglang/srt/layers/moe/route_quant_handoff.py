@@ -189,7 +189,7 @@ def try_sigmoid_topk_nvfp4_quant(
         return None
     if not sigmoid_topk_nvfp4_quant.covered(
         gating_output, correction_bias, topk, x, global_scale
-    ) or not sigmoid_topk_nvfp4_quant.available(gating_output.device):
+    ):
         return None
     weights, ids, x_q, x_s = sigmoid_topk_nvfp4_quant.sigmoid_topk_nvfp4_quant(
         gating_output,
