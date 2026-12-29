@@ -21,7 +21,7 @@ pub(crate) struct ModelInfo {
     pub(crate) reasoning_parser: Option<String>,
     pub(crate) tool_call_parser: Option<String>,
     pub(crate) disaggregation_mode: DisaggregationMode,
-    // `api.v1` only; the HTTP body gets these keys from `launch_fields`.
+    // `api.v1` only; the HTTP body gets the first two from `launch_fields`.
     #[serde(skip)]
     pub(crate) model_type: Option<String>,
     #[serde(skip)]

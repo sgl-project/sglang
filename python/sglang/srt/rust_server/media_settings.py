@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from sglang.api.v1 import api_types as api
@@ -34,8 +35,7 @@ def resolve_media_settings(
     processor: Any,
     mm_spec: Optional[RustMmModelSpec],
 ) -> Optional[str]:
-    """The ``sglang.api.v1`` JSON of ``MediaSettings``, or ``None`` for a
-    model without a media processor."""
+    """``MediaSettings`` as JSON, or ``None`` for a model without a media processor."""
     from sglang.srt.managers.multimodal_processor import get_mm_processor_cls
     from sglang.srt.managers.tokenizer_manager import get_processor_wrapper
     from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
@@ -56,15 +56,15 @@ def resolve_media_settings(
     video_config = mm_config.get("video", {})
     image = video = _INEXACT
     if name in (_QWEN_VL_PROCESSOR, _QWEN_TOKEN_SPACE_STRATEGY):
-        if hf_config.model_type == "qwen2_vl":
-            # get_processor replaces the checkpoint's size.
-            image_config = {
-                "size": dict(processor.image_processor.size),
-                **image_config,
-            }
-        image = api.ModalitySettings(
-            config_patches=_config_patches(modality="image", config=image_config)
-        )
+        if _sets_only(image_config, "min_pixels", "max_pixels"):
+            size = _loaded_size(
+                model_type=hf_config.model_type, processor=processor.image_processor
+            )
+            image = api.ModalitySettings(
+                config_patches=_config_patches(
+                    modality="image", config={**size, **image_config}
+                )
+            )
         # A Rust pipeline without a video spec refuses video.
         if not isinstance(mm_spec, RustMmSpec) or mm_spec.video is not None:
             video = _qwen_video(
@@ -74,9 +74,8 @@ def resolve_media_settings(
                 token_space=name == _QWEN_TOKEN_SPACE_STRATEGY,
             )
     elif name == _GLM_PROCESSOR:
-        image = api.ModalitySettings(
-            config_patches=_config_patches(modality="image", config=image_config)
-        )
+        if not image_config:
+            image = api.ModalitySettings()
         video = _glm_video(
             video_processor=processor.video_processor, video_config=video_config
         )
@@ -91,6 +90,22 @@ def resolve_media_settings(
     return json.dumps(settings.to_json_value())
 
 
+def _sets_only(config: Dict[str, Any], *keys: str) -> bool:
+    """Whether ``config`` holds finite numbers for ``keys`` and nothing else."""
+    return config.keys() <= set(keys) and all(
+        isinstance(value, (int, float)) and math.isfinite(value)
+        for value in config.values()
+    )
+
+
+def _loaded_size(*, model_type: str, processor: Any) -> Dict[str, Any]:
+    if model_type != "qwen2_vl":
+        return {}
+    # get_processor replaces the checkpoint's size,
+    # over which the checkpoint's own min_pixels and max_pixels would win.
+    return {"min_pixels": None, "max_pixels": None, "size": dict(processor.size)}
+
+
 def _config_patches(
     *, modality: str, config: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
@@ -98,9 +113,6 @@ def _config_patches(
     loads the modality's processor config from."""
     if not config:
         return None
-    if "size" in config:
-        # A checkpoint's own min_pixels and max_pixels would win over the size.
-        config = {"min_pixels": None, "max_pixels": None, **config}
     path = resolve_runai_obj_uri(get_serving().tokenizer_path)
     revision = get_model().revision
     section = f"{modality}_processor"
@@ -109,10 +121,9 @@ def _config_patches(
         with open(nested) as f:
             if section in json.load(f):
                 return {"processor_config.json": {section: config}}
-    if modality == "video" and _cached_file_exists(
-        path, "video_preprocessor_config.json", revision
-    ):
-        return {"video_preprocessor_config.json": config}
+    video_file = "video_preprocessor_config.json"
+    if modality == "video" and _cached_file_exists(path, video_file, revision):
+        return {video_file: config}
     return {"preprocessor_config.json": config}
 
 
@@ -128,20 +139,15 @@ def _qwen_video(
         PRE_QWEN3_VL_MODEL_TYPES,
     )
 
-    # A fixed frame count or frame size takes a path that no rule here states.
-    if video_config.keys() & {"nframes", "resized_height", "resized_width"}:
-        return _INEXACT
-    config = {
-        key: value
-        for key, value in video_config.items()
-        if key not in media.QWEN_VIDEO_PREPROCESS_CONFIG_KEYS
-    }
     factor = media.IMAGE_FACTOR
     limits = {
         "min_pixels": media.VIDEO_MIN_PIXELS,
         "max_pixels": media.VIDEO_MAX_PIXELS,
         "total_pixels": media.VIDEO_TOTAL_PIXELS,
     }
+    if not _sets_only(video_config, "fps", "min_frames", "max_frames", *limits):
+        return _INEXACT
+    config = _loaded_size(model_type=model_type, processor=video_processor)
     qwen3_token_space = token_space and model_type not in PRE_QWEN3_VL_MODEL_TYPES
     if qwen3_token_space:
         # The engine turns off the HF processor's own resize.
@@ -195,9 +201,9 @@ def _glm_video(
     checkpoint.pop("_max_duration", None)
     merged = {**checkpoint, **video_config}
     # Any other key can resize the frames before the HF processor.
-    if merged.keys() - {"fps", "max_frames"}:
+    if not _sets_only(merged, "fps", "max_frames"):
         return _INEXACT
-    if merged.get("max_frames") is None:
+    if "max_frames" not in merged:
         # The checkpoint's own sample_frames, at the configured rate.
         return api.ModalitySettings(
             config_patches=_config_patches(modality="video", config=video_config)

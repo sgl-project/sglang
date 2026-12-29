@@ -15,7 +15,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
+from transformers import (
+    Qwen2VLImageProcessor,
+    Qwen2VLVideoProcessor,
+    Qwen3VLVideoProcessor,
+)
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -199,10 +203,17 @@ def qwen_video(select=(), fit=()):
     return {"stages": stages, "inexact": False}
 
 
+QWEN3 = {
+    "processor": SimpleNamespace(
+        image_processor=None, video_processor=Qwen3VLVideoProcessor()
+    )
+}
+
+
 def resolve(
     arch="Qwen3VLForConditionalGeneration",
     *,
-    processor=SimpleNamespace(video_processor=None),
+    processor=SimpleNamespace(image_processor=None, video_processor=None),
     files=None,
     config=None,
     mm_spec=None,
@@ -239,51 +250,49 @@ class TestResolveMediaSettings(CustomTestCase):
         register_token_space_models()
 
     def test_a_patch_lands_on_the_file_that_holds_the_config(self):
-        image, video = {"max_pixels": 1003520}, {"do_resize": True}
+        image, video = {"max_pixels": 1003520}, {"do_resize": False}
         nested = {"image_processor": {}, "video_processor": {}}
-        flat = {"processor_config.json": {}, "preprocessor_config.json": {}}
+        flat = {"processor_config.json": {}}
+        video_file = "video_preprocessor_config.json"
+        flat_image = {"preprocessor_config.json": image}
         cases = [
             (
                 {"processor_config.json": nested},
                 {"processor_config.json": {"image_processor": image}},
                 {"processor_config.json": {"video_processor": video}},
             ),
-            (
-                {**flat, "video_preprocessor_config.json": {}},
-                {"preprocessor_config.json": image},
-                {"video_preprocessor_config.json": video},
-            ),
-            (
-                flat,
-                {"preprocessor_config.json": image},
-                {"preprocessor_config.json": video},
-            ),
+            ({**flat, video_file: {}}, flat_image, {video_file: video}),
+            (flat, flat_image, {"preprocessor_config.json": video}),
         ]
         for files, image_patch, video_patch in cases:
             with self.subTest(files=files):
-                settings = resolve(files=files, config={"image": image, "video": video})
-                self.assertEqual(
-                    settings,
-                    {
-                        "image": {"config_patches": image_patch, "inexact": False},
-                        "video": {"config_patches": video_patch, **qwen_video()},
-                    },
+                settings = resolve(
+                    files=files, config={"image": image}, token_space=True, **QWEN3
                 )
+                self.assertEqual(
+                    settings["image"], {"config_patches": image_patch, "inexact": False}
+                )
+                self.assertEqual(settings["video"]["config_patches"], video_patch)
 
-    def test_qwen2_vl_image_has_the_size_of_the_loaded_processor(self):
-        size = {"shortest_edge": 3136, "longest_edge": 1003520}
-        processor = SimpleNamespace(
-            image_processor=Qwen2VLImageProcessor(size=size), video_processor=None
+    def test_qwen2_vl_has_the_sizes_of_the_loaded_processor(self):
+        image_size = {"shortest_edge": 3136, "longest_edge": 1003520}
+        video_size = {"shortest_edge": 3136, "longest_edge": 602112}
+        settings = resolve(
+            "Qwen2VLForConditionalGeneration",
+            model_type="qwen2_vl",
+            processor=SimpleNamespace(
+                image_processor=Qwen2VLImageProcessor(size=image_size),
+                video_processor=Qwen2VLVideoProcessor(size=video_size),
+            ),
         )
-        settings = resolve(processor=processor, model_type="qwen2_vl")
-        image = {"min_pixels": None, "max_pixels": None, "size": size}
-        self.assertEqual(
-            settings["image"],
-            {"config_patches": {"preprocessor_config.json": image}, "inexact": False},
-        )
+        for modality, size in (("image", image_size), ("video", video_size)):
+            patch = {"min_pixels": None, "max_pixels": None, "size": size}
+            self.assertEqual(
+                settings[modality]["config_patches"],
+                {"preprocessor_config.json": patch},
+            )
 
     def test_qwen_video(self):
-        qwen3 = {"processor": SimpleNamespace(video_processor=Qwen3VLVideoProcessor())}
         # Above the token-space limit, which only that route applies.
         config = {"fps": 1, "max_pixels": 2000000}
         token_space_fit = {
@@ -298,11 +307,13 @@ class TestResolveMediaSettings(CustomTestCase):
         }
         floor = {"min_pixels": 1000000, "max_pixels": 1050000}
         cases = [
-            ({"token_space": True, **qwen3}, config, token_space_video),
+            ({"token_space": True, **QWEN3}, config, token_space_video),
             ({"token_space": True, "model_type": "qwen2_5_vl"}, {}, qwen_video()),
-            (qwen3, config, qwen_video({"fps": 1}, {"max_pixels": 2000000})),
+            (QWEN3, config, qwen_video({"fps": 1}, {"max_pixels": 2000000})),
             ({}, {"min_pixels": 1000000}, qwen_video(fit=floor)),
             ({}, {"nframes": 16}, INEXACT),
+            ({}, {"min_pixels": None}, INEXACT),
+            ({}, {"total_pixels": float("inf")}, INEXACT),
             ({"mm_spec": Mock(spec=RustMmSpec, video=None)}, {}, INEXACT),
         ]
         for model, config, video in cases:
@@ -311,16 +322,11 @@ class TestResolveMediaSettings(CustomTestCase):
                 self.assertEqual(settings["video"], video)
 
     def test_glm_video(self):
-        params = {
-            "fps": 2,
-            "max_frames": 2048,
-            "step_divisor": 1,
-            "sparse_clip": "walk",
-        }
+        params = {"fps": 2, "max_frames": 640, "step_divisor": 1, "sparse_clip": "walk"}
         walk = {"kind": "select", "rule": "rate_walk", "params": params}
         patches = {"preprocessor_config.json": {"fps": 1}}
         cases = [
-            ({"max_frames": 2048}, {}, {"stages": [walk], "inexact": False}),
+            ({"max_frames": 640}, {}, {"stages": [walk], "inexact": False}),
             ({}, {"fps": 1}, {"config_patches": patches, "inexact": False}),
             ({"max_tokens_per_frame": 256}, {}, INEXACT),
             ({"max_image_tokens": 1024}, {}, INEXACT),
