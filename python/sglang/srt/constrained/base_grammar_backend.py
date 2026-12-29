@@ -55,9 +55,13 @@ class GrammarRow(NamedTuple):
     grammar: "BaseGrammarObject"
 
 
+class MatcherWorkLimit(NamedTuple):
+    checkpoints: int
+    groups: tuple
+
+
 class BaseGrammarObject:
-    # None disables accounting. An empty tuple still limits a single rank.
-    work_groups: Optional[tuple] = None
+    work_limit: Optional[MatcherWorkLimit] = None
     work_exhausted = False
     supports_work_limit = False
 
@@ -154,11 +158,11 @@ def sync_matcher_failures(grammars, mask=None):
     rows = [
         (i, g)
         for i, g in enumerate(grammars)
-        if isinstance(g, BaseGrammarObject) and g.work_groups is not None
+        if isinstance(g, BaseGrammarObject) and g.work_limit is not None
     ]
     if not rows:
         return
-    groups = rows[0][1].work_groups
+    groups = rows[0][1].work_limit.groups
     if groups:
         flags = torch.tensor(
             [g.work_exhausted for _, g in rows], dtype=torch.int32, device="cpu"

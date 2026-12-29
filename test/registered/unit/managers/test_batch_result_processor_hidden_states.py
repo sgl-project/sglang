@@ -8,6 +8,7 @@ import torch
 import xgrammar as xgr
 
 from sglang.srt.constrained import xgrammar_backend as backend
+from sglang.srt.constrained.base_grammar_backend import MatcherWorkLimit
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskOutput,
@@ -443,7 +444,7 @@ class TestMatcherFailure(CustomTestCase):
                 sampling_params=params,
             )
             req.grammar = backend.XGrammarGrammar(xgr.GrammarMatcher(ctx), 5, ctx, None)
-            req.grammar.work_groups = ("tp", "cp")
+            req.grammar.work_limit = MatcherWorkLimit(1000, ("tp", "cp"))
             reqs.append(req)
         batch = SimpleNamespace(
             reqs=reqs,
@@ -461,8 +462,14 @@ class TestMatcherFailure(CustomTestCase):
                 flags[0] = 1
 
         # On older wheels simulate only the peer decision with ordinary matchers.
-        with patch.object(torch.distributed, "all_reduce", reduce), patch.object(
-            backend.XGrammarGrammar, "_accept", lambda g, t: g.matcher.accept_token(t)
+        with (
+            patch.object(torch.distributed, "all_reduce", reduce),
+            patch.object(
+                xgr.GrammarMatcher,
+                "accept_token_limited",
+                lambda matcher, token, *, work_limit: matcher.accept_token(token),
+                create=True,
+            ),
         ):
             self.assertEqual(processor.resolve_output_ids(result, batch), [[], [1]])
             self.assertEqual(processor.resolve_output_ids(result, batch), [[], [1]])

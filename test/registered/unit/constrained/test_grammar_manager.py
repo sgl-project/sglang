@@ -21,6 +21,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import xgrammar as xgr
 from xgrammar import TokenizerInfo
 
 from sglang.srt.constrained import reasoner_grammar_backend
@@ -36,6 +37,7 @@ from sglang.srt.constrained.reasoner_grammar_backend import (
 )
 from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -57,6 +59,7 @@ from sglang.srt.runtime_context import (
     publish,
     reset_context,
 )
+from sglang.srt.sampling.grammar_mask import build_grammar_mask
 from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
     REQUEST_REASONING_IN_GRAMMAR_KEY,
@@ -64,7 +67,7 @@ from sglang.srt.sampling.sampling_params import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import enter_override, enter_scope
+from sglang.test.test_utils import CustomTestCase, enter_override, enter_scope
 
 register_cpu_ci(9, "base-a-test-cpu")
 
@@ -212,6 +215,68 @@ class TestGrammarManagerInit(unittest.TestCase):
         scheduler = _make_scheduler()
         mgr = GrammarManager(scheduler)
         mgr.clear()  # Should not raise
+
+
+class TestMatcherWorkLimit(CustomTestCase):
+    def setUp(self):
+        self.addCleanup(reset_context)
+        self.scheduler = _make_scheduler(grammar_backend_name="xgrammar")
+        info = TokenizerInfo(["x", "o", "k", "ok", "<end>"], stop_token_ids=[4])
+        self.scheduler.tokenizer = SimpleNamespace(init_xgrammar=lambda: (info, None))
+        self.scheduler.model_config.vocab_size = 5
+        self.scheduler.model_config.hf_eos_token_id = {4}
+        self.scheduler.model_config.think_end_ids = None
+
+    def _compile_and_reuse(self, manager):
+        first = _make_req(regex="ok")
+        self.assertTrue(manager.process_req_with_grammar(first))
+        first.grammar.result(timeout=5)
+        self.assertEqual(manager.get_ready_grammar_requests(), [first])
+        cached = _make_req(regex="ok", rid="cached")
+        self.assertFalse(manager.process_req_with_grammar(cached))
+        return first.grammar, cached.grammar
+
+    def test_default_preserves_batched_fill(self):
+        """A wheel upgrade alone must leave ordinary rows on the bulk path."""
+        manager = GrammarManager(self.scheduler)
+        first, cached = self._compile_and_reuse(manager)
+        rows = [first, cached] + [first.copy() for _ in range(14)]
+        with patch.object(
+            xgr.GrammarMatcher,
+            "fill_next_token_bitmask",
+            side_effect=AssertionError("unexpected scalar fill"),
+        ):
+            mask = build_grammar_mask(rows, vocab_size=5, device="cpu").vocab_mask
+        self.assertEqual((mask[:, 0] & 31).tolist(), [10] * len(rows))
+        self.assertTrue(cached.try_accept_tokens([1, 2]))
+
+    def test_opt_in_requires_limited_api(self):
+        with envs.SGLANG_GRAMMAR_MATCHER_WORK_LIMIT.override(1):
+            try:
+                _ = xgr.MatcherWorkExhausted
+            except AttributeError:
+                with self.assertRaisesRegex(
+                    RuntimeError, "SGLANG_GRAMMAR_MATCHER_WORK_LIMIT"
+                ):
+                    GrammarManager(self.scheduler)
+                return
+            manager = GrammarManager(self.scheduler)
+
+        first, cached = self._compile_and_reuse(manager)
+        neighbor = first.copy()
+        mask = build_grammar_mask(
+            [first, neighbor], vocab_size=5, device="cpu"
+        ).vocab_mask
+        self.assertEqual(mask[0].item(), 1)
+        self.assertTrue(first.is_terminated())
+        first.accept_token(0)
+        self.assertEqual(first.accepted_tokens, [])
+        self.assertEqual(mask[1].item() & 31, 10)
+        self.assertTrue(neighbor.try_accept_tokens([1, 2]))
+        cached.accept_token(3)
+        self.assertTrue(cached.work_exhausted)
+        self.assertFalse(cached.try_accept_tokens([3]))
+        self.assertEqual(cached.accepted_tokens, [])
 
 
 class TestProcessReqWithGrammar(unittest.TestCase):

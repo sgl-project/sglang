@@ -576,7 +576,7 @@ class SchedulerBatchResultProcessor:
                 and not batch.is_prefill_only
                 and any(
                     isinstance(req.grammar, BaseGrammarObject)
-                    and req.grammar.work_groups is not None
+                    and req.grammar.work_limit is not None
                     for req in batch.reqs
                 )
             ):
@@ -1253,7 +1253,7 @@ class SchedulerBatchResultProcessor:
                 i: req.to_finish
                 for i, req in enumerate(batch.reqs)
                 if isinstance(req.grammar, BaseGrammarObject)
-                and req.grammar.work_groups is not None
+                and req.grammar.work_limit is not None
             }
         if batch.forward_mode.is_decode():
             if batch.spec_algorithm.is_none():
