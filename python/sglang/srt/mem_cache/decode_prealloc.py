@@ -171,6 +171,12 @@ class DecodePreallocator:
         )
         return {name: tails.get(name, max(seq_len, 0)) for name in names}
 
+    def _remaining_output_tokens(self, req: Req) -> int:
+        return max(req.sampling_params.max_new_tokens - len(req.output_ids), 0)
+
+    def _output_reserve(self, req: Req) -> int:
+        return min(self.reserve, self._remaining_output_tokens(req))
+
     def demand(
         self,
         req: Req,
@@ -188,7 +194,7 @@ class DecodePreallocator:
         if self.bind_window_tails:
             extra = 0
             if reserved and not get_memory().disable_radix_cache:
-                extra = self.reserve
+                extra = self._output_reserve(req)
             windows = {
                 name: ceil_align(tail, page_size) + extra
                 for name, tail in self.window_tails(pre_alloc_fill_len(req)).items()
@@ -213,11 +219,10 @@ class DecodePreallocator:
             # Match the allocator, which charges whole pages for every pool.
             full_len = ceil_align(full_len, page_size)
             windows = {name: ceil_align(t, page_size) for name, t in windows.items()}
-        window_reserved = self.reserve
-        if get_memory().disable_radix_cache:
-            window_reserved = 0
+        reserved = self._output_reserve(req)
+        window_reserved = 0 if get_memory().disable_radix_cache else reserved
         return (
-            full_len + self.reserve,
+            full_len + reserved,
             {name: tokens + window_reserved for name, tokens in windows.items()},
         )
 
@@ -482,14 +487,12 @@ class DecodePreallocator:
         retractable_tokens: int,
         clip: int,
     ) -> int:
-        remaining_output = max(
-            req.sampling_params.max_new_tokens - len(req.output_ids), 0
-        )
+        remaining_output = self._remaining_output_tokens(req)
         return max(
             allocated_tokens + min(self.reserve, remaining_output),
             pre_alloc_fill_len(req)
             - prefix_len
-            + min(req.sampling_params.max_new_tokens, clip)
+            + min(remaining_output, clip)
             - retractable_tokens,
         )
 
@@ -539,7 +542,7 @@ class DecodePreallocator:
         if self.bind_window_tails:
             _, required = self.required(req)
             tails = self.window_tails(pre_alloc_fill_len(req))
-            growth = min(req.sampling_params.max_new_tokens, clip)
+            growth = min(self._remaining_output_tokens(req), clip)
             windows = {
                 name: max(
                     tokens, tails[name] + growth - (credit.windows or {}).get(name, 0)

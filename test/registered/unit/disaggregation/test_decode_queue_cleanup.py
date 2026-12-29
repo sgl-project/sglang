@@ -992,6 +992,7 @@ class TestDecodePreallocReclaim(CustomTestCase):
                     origin_input_ids=[0] * 31,
                     output_ids=[1, 2],
                     kv=SimpleNamespace(req_pool_idx=3),
+                    sampling_params=SimpleNamespace(max_new_tokens=4),
                 )
                 queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
                 queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
@@ -1122,7 +1123,11 @@ class TestPreallocRequired(CustomTestCase):
 
         # Ten prompt tokens and three outputs: the last output is the pending
         # decode input, so twelve tokens of KV are filled.
-        req = SimpleNamespace(origin_input_ids=[0] * 10, output_ids=[1, 2, 3])
+        req = SimpleNamespace(
+            origin_input_ids=[0] * 10,
+            output_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(max_new_tokens=11),
+        )
         for disable_radix_cache, window_reserved in ((False, 8), (True, 0)):
             with self.subTest(disable_radix_cache=disable_radix_cache):
                 override = get_context().override_server_args(

@@ -63,6 +63,7 @@ def _make_req(rid: str, prompt_len: int):
         output_ids=[],
         return_logprob=False,
         finished_reason=None,
+        sampling_params=SimpleNamespace(max_new_tokens=1),
     )
 
 
@@ -157,6 +158,7 @@ class TestCheckIfReqExceedKvCapacity(CustomTestCase):
             output_ids=[0] * 60,  # 60 + 59 = 119 > 100
             return_logprob=False,
             finished_reason=None,
+            sampling_params=SimpleNamespace(max_new_tokens=60),
         )
         self.assertTrue(queue._check_if_req_exceed_kv_capacity(req))
 
