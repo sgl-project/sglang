@@ -21,6 +21,13 @@ from sglang.srt.entrypoints.openai.protocol import (
     convert_json_schema_to_str,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+from sglang.srt.entrypoints.openai.sse_utils import (
+    ClosingStreamingResponse,
+    ExactOwnedRequestAborter,
+    aclose_async_iterator,
+    maybe_raise_prestream_503,
+    prepull_sse_stream,
+)
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
     cached_tokens_details_from_dict,
@@ -203,23 +210,28 @@ class OpenAIServingCompletion(OpenAIServingBase):
         raw_request: Request,
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming completion request"""
+        aborter = ExactOwnedRequestAborter(
+            tokenizer_manager=self.tokenizer_manager,
+            request_obj=adapted_request,
+        )
         generator = self._generate_completion_stream(
-            adapted_request, request, raw_request
+            adapted_request,
+            request,
+            raw_request,
+            aborter=aborter,
         )
 
         # Kick-start the generator to trigger validation before HTTP 200 is sent.
         try:
-            first_chunk = await generator.__anext__()
+            body_iterator = await prepull_sse_stream(
+                generator,
+                on_abort=aborter.abort,
+            )
         except ValueError as e:
             return self.create_error_response(str(e))
 
-        async def prepend_first_chunk():
-            yield first_chunk
-            async for chunk in generator:
-                yield chunk
-
-        return StreamingResponse(
-            prepend_first_chunk(),
+        return ClosingStreamingResponse(
+            body_iterator,
             media_type="text/event-stream",
             background=self.tokenizer_manager.create_abort_task(adapted_request),
         )
@@ -229,6 +241,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
         adapted_request: GenerateReqInput,
         request: CompletionRequest,
         raw_request: Request,
+        aborter: ExactOwnedRequestAborter | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate streaming completion response"""
         created = int(time.time())
@@ -249,15 +262,17 @@ class OpenAIServingCompletion(OpenAIServingBase):
         spec_tokens_details = {}
 
         stream_started = False
+        content = None
+        stream = self.tokenizer_manager.generate_request(adapted_request, raw_request)
         try:
             include_usage, continuous_usage_stats = should_include_usage(
                 request.stream_options,
                 get_serving().stream_response_default_include_usage,
             )
 
-            async for content in self.tokenizer_manager.generate_request(
-                adapted_request, raw_request
-            ):
+            async for content in stream:
+                if aborter is not None:
+                    aborter.observe(content)
                 index = content.get("index", 0)
 
                 text = content["text"]
@@ -361,6 +376,14 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 # /abort_request or session lifecycle cleanup) falls through
                 # to the normal chunk path, matching the non-stream behavior
                 # in tokenizer_manager._handle_abort_finish_reason.
+                if finish_reason_type == "abort":
+                    maybe_raise_prestream_503(
+                        content,
+                        stream_started=stream_started,
+                        aborter=aborter,
+                        tokenizer_manager=self.tokenizer_manager,
+                        request_obj=adapted_request,
+                    )
                 if finish_reason_type == "abort" and isinstance(
                     finish_reason.get("status_code"), HTTPStatus
                 ):
@@ -508,7 +531,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 yield f"data: {sglext_chunk.model_dump_json()}\n\n"
 
             # Handle final usage chunk
-            if include_usage:
+            if include_usage and content is not None:
                 usage = UsageProcessor.calculate_streaming_usage(
                     prompt_tokens,
                     reasoning_tokens,
@@ -532,6 +555,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 raise
             error = self.create_streaming_error_response(str(e))
             yield f"data: {error}\n\n"
+        finally:
+            await aclose_async_iterator(stream)
 
         yield "data: [DONE]\n\n"
 
