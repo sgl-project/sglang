@@ -12,6 +12,7 @@ highlights: ["482B", "Multi-reference", "720p"]
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
+import { benchmarks } from '/src/snippets/configs/SandAI/magi-2-base-benchmarks.jsx';
 
 ## 1. Quick start
 
@@ -64,7 +65,7 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 
 For one H200 or RTX PRO 6000 Blackwell, see the [single-GPU recipe](#single-gpu-bf16-with-flashattention). For multiple GPUs, start with a 2-second 720p clip in BF16 with Cache-DiT off. Then [choose a profile](#three-starting-configurations) for longer clips.
 
-<Deployment config={config} />
+<Deployment config={config} benchmarks={benchmarks} />
 
 ## 2. Model capabilities
 

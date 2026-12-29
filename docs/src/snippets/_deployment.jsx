@@ -1574,6 +1574,826 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     );
   };
 
+  const renderDiffusionBenchmarkCard = (activeHwLabel) => {
+    if (!benchmarks || benchmarks.kind !== "diffusion") return null;
+    const entries = Array.isArray(benchmarks.entries) ? benchmarks.entries : [];
+    const qualitySamples = Array.isArray(benchmarks.qualitySamples) ? benchmarks.qualitySamples : [];
+    const hasAudio = benchmarks.hasAudio !== false;
+    const refShortLabel = benchmarks.referenceShortLabel || "Reference";
+    const refBadgeLabel = benchmarks.referenceBadgeLabel || "Baseline";
+
+    const matchesPartial = (state, spec) => {
+      if (!spec || typeof spec !== "object") return false;
+      return Object.entries(spec).every(([k, expected]) => {
+        const actual = String(state[k]);
+        if (Array.isArray(expected)) return expected.some((v) => String(v) === actual);
+        return actual === String(expected);
+      });
+    };
+
+    const exactEntry = entries.find((e) => e && matchesPartial(sel, e.match)) || null;
+    const sameHwGpu = entries.filter(
+      (e) =>
+        e && e.match &&
+        String(e.match.hw) === String(sel.hw) &&
+        String(e.match.gpus_per_node) === String(sel.gpus_per_node),
+    );
+    const sameHwSecondary = sameHwGpu.filter((e) => {
+      const primaryDim = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims[0] : null;
+      return primaryDim && e.match[primaryDim] != null && String(e.match[primaryDim]) === String(sel[primaryDim]);
+    });
+    const sameHwOnly = entries.filter(
+      (e) => e && e.match && String(e.match.hw) === String(sel.hw),
+    );
+    const nearbyEntries = (
+      sameHwSecondary.length > 0
+        ? sameHwSecondary
+        : sameHwGpu.length > 0
+          ? sameHwGpu
+          : sameHwOnly
+    ).slice(0, 3);
+
+    const applyPartialSelection = (patch) => {
+      if (!patch || typeof patch !== "object") return;
+      setSel((prev) =>
+        reseatHiddenPicks(
+          normalizeBuilderSelection({ ...prev, ...patch }),
+        ),
+      );
+    };
+
+    const workloadDimIds = Array.isArray(benchmarks.workloadDims) ? benchmarks.workloadDims : [];
+    const workloadDims = workloadDimIds
+      .map((id) => overlayDimSpecs.find((d) => d.id === id))
+      .filter((d) => d && rowVisible(d, sel));
+
+    const shortOptionLabels = benchmarks.shortOptionLabels || {};
+    const shortDimOptLabel = (dimId, optId, fallbackLabel) =>
+      (shortOptionLabels[dimId] && shortOptionLabels[dimId][optId]) || String(fallbackLabel || optId || "");
+
+    const humanOptLabel = (dimId) => {
+      const dim = overlayDimSpecs.find((d) => d.id === dimId);
+      const opt = dim && (dim.options || []).find((o) => String(o.id) === String(sel[dimId]));
+      const text = opt ? shortDimOptLabel(dimId, opt.id, opt.label) : String(sel[dimId] || "");
+      const prefix = benchmarks.summaryPrefixes && benchmarks.summaryPrefixes[dimId];
+      return prefix && text ? `${prefix} ${text}` : text;
+    };
+
+    const summaryDimIds = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims : workloadDimIds;
+    const omitSummary = benchmarks.omitSummaryValues || {};
+    const selectionHumanSummary = [
+      `${sel.gpus_per_node}× ${activeHwLabel || sel.hw}`,
+      ...summaryDimIds
+        .filter((dimId) => sel[dimId] != null && String(sel[dimId]) !== String(omitSummary[dimId]))
+        .map((dimId) => humanOptLabel(dimId)),
+    ].filter(Boolean).join(" · ");
+
+    const isBaselineSelection = benchmarks.referenceMatch
+      ? matchesPartial(sel, benchmarks.referenceMatch)
+      : Boolean(exactEntry && exactEntry.is_reference);
+
+    const matchedQualitySample = (() => {
+      if (qualitySamples.length === 0) return null;
+      if (isBaselineSelection) {
+        return qualitySamples.find((qs) => qs.id === diffSamplePick) || qualitySamples[0];
+      }
+      let best = null;
+      let bestPrio = -Infinity;
+      for (const qs of qualitySamples) {
+        const preds = Array.isArray(qs.matchAny) ? qs.matchAny : [];
+        if (preds.some((pred) => matchesPartial(sel, pred))) {
+          const prio = typeof qs.priority === "number" ? qs.priority : 0;
+          if (prio > bestPrio) {
+            best = qs;
+            bestPrio = prio;
+          }
+        }
+      }
+      return best || qualitySamples[0];
+    })();
+
+    const activeComparison = (() => {
+      if (exactEntry && exactEntry.comparison && exactEntry.comparison.candVideo) {
+        return {
+          kind: "exact",
+          badge: "Exact measured configuration",
+          cmp: exactEntry.comparison,
+          speedup: exactEntry.speedup || null,
+          metrics: exactEntry.quality || null,
+          note: exactEntry.comparison.scopeNote || null,
+          sample: matchedQualitySample,
+        };
+      }
+      if (matchedQualitySample && matchedQualitySample.comparison && matchedQualitySample.comparison.candVideo) {
+        return {
+          kind: isBaselineSelection ? "showcase" : "representative",
+          badge: isBaselineSelection
+            ? `Preview quality vs ${refShortLabel}`
+            : "Representative sample · consistent across clip lengths",
+          cmp: matchedQualitySample.comparison,
+          speedup: matchedQualitySample.speedupHint || null,
+          metrics: matchedQualitySample.sampleMetrics || null,
+          note: matchedQualitySample.scopeNote || null,
+          sampleId: matchedQualitySample.id,
+          sample: matchedQualitySample,
+        };
+      }
+      return null;
+    })();
+
+    const fmtSec = (sec) => {
+      const safe = Number.isFinite(sec) && sec >= 0 ? sec : 0;
+      const mins = Math.floor(safe / 60);
+      const rem = safe - mins * 60;
+      const whole = Math.floor(rem);
+      const tenths = Math.floor((rem - whole) * 10);
+      return `${mins}:${String(whole).padStart(2, "0")}.${tenths}`;
+    };
+
+    const cmp = activeComparison ? activeComparison.cmp : null;
+    const activeAudio = hasAudio ? diffAudioSource : "none";
+
+    const syncVideoAudio = (source) => {
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (refEl) refEl.muted = !hasAudio || source !== "ref";
+      if (candEl) candEl.muted = !hasAudio || source !== "cand";
+    };
+
+    const selectDiffAudio = (source) => {
+      if (!hasAudio) return;
+      setDiffAudioSource(source);
+      syncVideoAudio(source);
+    };
+
+    const waitUntilCanPlay = (el) =>
+      new Promise((resolve) => {
+        if (!el || el.readyState >= 2) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          el.removeEventListener("canplay", done);
+          el.removeEventListener("loadeddata", done);
+          el.removeEventListener("error", done);
+          resolve();
+        };
+        const timer = setTimeout(done, 6000);
+        el.addEventListener("canplay", done, { once: true });
+        el.addEventListener("loadeddata", done, { once: true });
+        el.addEventListener("error", done, { once: true });
+        if (el.preload !== "auto") el.preload = "auto";
+        if (el.readyState < 2) {
+          try { el.load(); } catch {}
+        }
+      });
+
+    const startSyncedPlay = (refEl, candEl) => {
+      if (!refEl) return;
+      const token = ++diffPlayTokenRef.current;
+      const needLoad = refEl.readyState < 2 || (candEl && candEl.readyState < 2);
+      const playBoth = () => {
+        if (diffPlayTokenRef.current !== token) return;
+        setDiffLoading(false);
+        syncVideoAudio(activeAudio);
+        if (candEl && Math.abs(candEl.currentTime - refEl.currentTime) > 0.04) {
+          try { candEl.currentTime = refEl.currentTime; } catch {}
+        }
+        const p1 = refEl.play();
+        if (p1 && typeof p1.catch === "function") p1.catch(() => {});
+        if (candEl) {
+          const p2 = candEl.play();
+          if (p2 && typeof p2.catch === "function") p2.catch(() => {});
+        }
+        setDiffPlaying(true);
+      };
+      if (needLoad) {
+        setDiffLoading(true);
+        Promise.all([waitUntilCanPlay(refEl), waitUntilCanPlay(candEl)]).then(playBoth);
+      } else {
+        playBoth();
+      }
+    };
+
+    const toggleDiffPlay = () => {
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (!refEl) return;
+      if (diffPlaying || diffLoading) {
+        diffPlayTokenRef.current += 1;
+        refEl.pause();
+        if (candEl) candEl.pause();
+        setDiffPlaying(false);
+        setDiffLoading(false);
+        return;
+      }
+      startSyncedPlay(refEl, candEl);
+    };
+
+    const seekDiffVideos = (nextTime) => {
+      const t = Number(nextTime);
+      if (!Number.isFinite(t)) return;
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (refEl) {
+        try { refEl.currentTime = t; } catch {}
+      }
+      if (candEl) {
+        try { candEl.currentTime = t; } catch {}
+      }
+      setDiffTime(t);
+    };
+
+    const onRefTimeUpdate = () => {
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (!refEl) return;
+      setDiffTime(refEl.currentTime || 0);
+      if (Number.isFinite(refEl.duration) && refEl.duration > 0) {
+        setDiffDuration(refEl.duration);
+      }
+      if (candEl && !refEl.paused && Math.abs(candEl.currentTime - refEl.currentTime) > 0.08) {
+        try { candEl.currentTime = refEl.currentTime; } catch {}
+      }
+    };
+
+    const onRefEnded = () => {
+      const refEl = diffRefVideoRef.current;
+      const candEl = diffCandVideoRef.current;
+      if (diffLoop) {
+        seekDiffVideos(0);
+        startSyncedPlay(refEl, candEl);
+      } else {
+        if (candEl) candEl.pause();
+        setDiffPlaying(false);
+      }
+    };
+
+    const updateSliderFromClientX = (clientX) => {
+      const stage = diffStageRef.current;
+      if (!stage) return;
+      const rect = stage.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      const pct = ((clientX - rect.left) / rect.width) * 100;
+      setDiffSliderPct(Math.max(2, Math.min(98, pct)));
+    };
+
+    const q = exactEntry && exactEntry.quality ? exactEntry.quality : null;
+    const pcmVal = q && typeof q.pcm_cos === "number" ? q.pcm_cos : null;
+    const stftVal = q && typeof q.audio_stft_cos === "number" ? q.audio_stft_cos : null;
+    const audioWarn = Boolean((q && q.audio_warn) || (pcmVal !== null && pcmVal < 0.9));
+    const audioGood = Boolean(!audioWarn && pcmVal !== null && pcmVal >= 0.95);
+
+    const sampleQ = activeComparison && activeComparison.metrics ? activeComparison.metrics : null;
+    const samplePcm = sampleQ && typeof sampleQ.pcm_cos === "number" ? sampleQ.pcm_cos : null;
+    const sampleStft = sampleQ && typeof sampleQ.audio_stft_cos === "number" ? sampleQ.audio_stft_cos : null;
+    const sampleAudioWarn = Boolean((sampleQ && sampleQ.audio_warn) || (samplePcm !== null && samplePcm < 0.9));
+
+    const playBtnLabel = diffLoading ? "Loading…" : diffPlaying ? "Pause" : "Play synced";
+
+    return (
+      <div style={s.benchCard} className="sg-bench-card sgd-bench-card">
+        <div style={s.benchHeader} className="sg-bench-head">
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", minWidth: 0, flexWrap: "wrap" }}>
+            <div style={s.benchTitle} className="sg-bench-title">Benchmark &amp; Quality</div>
+            {exactEntry && exactEntry.is_reference && (
+              <span className="sgd-bench-pill sgd-bench-pill--ref">{refBadgeLabel}</span>
+            )}
+            {exactEntry && !exactEntry.is_reference && exactEntry.speedup && (
+              <span className="sgd-bench-pill sgd-bench-pill--fast">{exactEntry.speedup} faster</span>
+            )}
+          </div>
+          <div style={s.benchHeaderRight} className="sg-bench-right">
+            {benchmarks.sglang_version && (
+              <div style={s.benchVersion} className="sg-bench-ver">
+                <span>Measured on</span>
+                <code>{benchmarks.sglang_version}</code>
+              </div>
+            )}
+            {benchmarks.weights_revision && (
+              <div style={s.benchVersion} className="sg-bench-ver">
+                <code>{benchmarks.weights_revision}</code>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {workloadDims.length > 0 && (
+          <div className="sgd-bench-workload-bar" role="region" aria-label="Measured request workload">
+            {workloadDims.map((dim) => (
+              <div key={dim.id} className="sgd-bench-wl-group">
+                <span className="sgd-bench-wl-label">{dim.title}</span>
+                <div className="sgd-bench-wl-pills" role="radiogroup" aria-label={dim.title}>
+                  {visibleOptions(dim, sel).map((opt) => {
+                    const active = String(sel[dim.id]) === String(opt.id);
+                    const disabled = !isEnabled(dim.id, opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={disabled}
+                        className="sgd-bench-wl-btn"
+                        data-active={active ? "true" : "false"}
+                        title={disabled ? (opt.disableReason || "Unavailable for this server profile") : opt.description || opt.label}
+                        onClick={() => {
+                          if (!disabled) handleSelect(dim.id, opt.id);
+                        }}
+                      >
+                        {shortDimOptLabel(dim.id, opt.id, opt.label)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {exactEntry ? (
+          <>
+            <div className={hasAudio ? "sgd-bench-metrics-grid" : "sgd-bench-metrics-grid sgd-bench-metrics-grid--3col"}>
+              <div className="sgd-bench-metric">
+                <span className="sgd-bench-metric-label">Generation time</span>
+                <div className="sgd-bench-metric-val-row">
+                  <strong className="sgd-bench-metric-val">
+                    {exactEntry.latency_s != null ? `${exactEntry.latency_s.toFixed(2)} s` : "—"}
+                  </strong>
+                  {exactEntry.speedup && !exactEntry.is_reference && (
+                    <span className="sgd-bench-metric-delta">{exactEntry.speedup}</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="sgd-bench-metric">
+                <span className="sgd-bench-metric-label">Peak VRAM / device</span>
+                <div className="sgd-bench-metric-val-row">
+                  <strong className="sgd-bench-metric-val">
+                    {exactEntry.peak_vram_gib != null ? `${exactEntry.peak_vram_gib.toFixed(1)} GiB` : "—"}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="sgd-bench-metric">
+                <span className="sgd-bench-metric-label">{`Video vs ${refShortLabel}`}</span>
+                <div className="sgd-bench-metric-val-row">
+                  {exactEntry.is_reference ? (
+                    <strong className="sgd-bench-metric-val sgd-bench-val--good">Reference</strong>
+                  ) : q && (q.psnr_db != null || q.lpips != null || q.clip_score != null) ? (
+                    <strong className="sgd-bench-metric-val">
+                      {q.psnr_db != null ? `${q.psnr_db.toFixed(2)} dB` : "—"}
+                      {q.lpips != null ? <span className="sgd-bench-metric-sub">{` · LPIPS ${q.lpips.toFixed(3)}`}</span> : null}
+                      {q.clip_score != null ? <span className="sgd-bench-metric-sub">{` · CLIP ${q.clip_score.toFixed(3)}`}</span> : null}
+                    </strong>
+                  ) : (
+                    <strong className="sgd-bench-metric-val sgd-bench-val--muted">Pending</strong>
+                  )}
+                </div>
+              </div>
+
+              {hasAudio && (
+                <div className="sgd-bench-metric">
+                  <span className="sgd-bench-metric-label">Audio PCM cos ↑</span>
+                  <div className="sgd-bench-metric-val-row">
+                    {exactEntry.is_reference ? (
+                      <strong className="sgd-bench-metric-val sgd-bench-val--good">1.000 (Ref)</strong>
+                    ) : pcmVal !== null ? (
+                      <strong
+                        className={
+                          audioWarn
+                            ? "sgd-bench-metric-val sgd-bench-val--warn"
+                            : audioGood
+                              ? "sgd-bench-metric-val sgd-bench-val--good"
+                              : "sgd-bench-metric-val"
+                        }
+                      >
+                        {pcmVal.toFixed(4)}
+                        {stftVal !== null ? <span className="sgd-bench-metric-sub">{` · STFT ${stftVal.toFixed(3)}`}</span> : null}
+                        {audioWarn && <span className="sgd-bench-metric-sub"> · listen</span>}
+                      </strong>
+                    ) : (
+                      <strong className="sgd-bench-metric-val sgd-bench-val--muted">Pending</strong>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+            {(exactEntry.notes || benchmarks.methodologyNote) && (
+              <div className="sgd-bench-note-text">
+                {exactEntry.notes || benchmarks.methodologyNote}
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="sgd-bench-empty-callout" role="status">
+            <div className="sgd-bench-empty-head">
+              <span className="sgd-bench-empty-icon" aria-hidden="true">{renderUiIcon("info", 14)}</span>
+              <div className="sgd-bench-empty-copy">
+                <strong className="sgd-bench-empty-title">No latency benchmark recorded for this combination</strong>
+                <div className="sgd-bench-empty-selection">{selectionHumanSummary}</div>
+              </div>
+            </div>
+            {nearbyEntries.length > 0 && (
+              <div className="sgd-bench-nearby-inline">
+                <span className="sgd-bench-nearby-label">Measured nearby:</span>
+                {nearbyEntries.map((ne, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className="sgd-bench-nearby-link"
+                    onClick={() => applyPartialSelection(ne.match)}
+                  >
+                    <span>{ne.label}</span>
+                    {ne.latency_s != null && <span className="sgd-bench-nearby-time">{`(${ne.latency_s.toFixed(1)}s)`}</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeComparison && cmp && (
+          <div className="sgd-quality-section" role="region" aria-label="Perceptual quality comparison">
+            <div className="sgd-quality-header">
+              <div className="sgd-quality-title-group">
+                <span className="sgd-quality-title">Quality Comparison</span>
+                <span
+                  className={
+                    activeComparison.kind === "exact"
+                      ? "sgd-quality-scope-badge sgd-quality-scope-badge--exact"
+                      : "sgd-quality-scope-badge"
+                  }
+                >
+                  {activeComparison.badge}
+                </span>
+                {activeComparison.kind !== "exact" && sampleQ && (
+                  <span className="sgd-quality-sample-metrics">
+                    {sampleQ.psnr_db != null ? `PSNR ${sampleQ.psnr_db.toFixed(1)} dB` : ""}
+                    {sampleQ.lpips != null ? ` · LPIPS ${sampleQ.lpips.toFixed(3)}` : ""}
+                    {sampleQ.clip_score != null ? ` · CLIP ${sampleQ.clip_score.toFixed(3)}` : ""}
+                    {hasAudio && samplePcm != null ? (
+                      <span className={sampleAudioWarn ? "sgd-bench-val--warn" : ""}>
+                        {` · PCM ${samplePcm.toFixed(3)}${sampleStft != null ? ` · STFT ${sampleStft.toFixed(3)}` : ""}${sampleAudioWarn ? " (listen)" : ""}`}
+                      </span>
+                    ) : null}
+                  </span>
+                )}
+              </div>
+
+              <div className="sgd-quality-header-actions">
+                {diffCompareOpen && (
+                  <div className="sgd-view-switch" role="group" aria-label="Comparison view layout">
+                    <button
+                      type="button"
+                      className="sgd-view-switch-btn"
+                      aria-pressed={diffCompareLayout === "slider"}
+                      data-active={diffCompareLayout === "slider" ? "true" : "false"}
+                      onClick={() => setDiffCompareLayout("slider")}
+                    >
+                      Split Slider
+                    </button>
+                    <button
+                      type="button"
+                      className="sgd-view-switch-btn"
+                      aria-pressed={diffCompareLayout === "sbs"}
+                      data-active={diffCompareLayout === "sbs" ? "true" : "false"}
+                      onClick={() => setDiffCompareLayout("sbs")}
+                    >
+                      Side-by-Side
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="sgd-quality-collapse-btn"
+                  aria-expanded={diffCompareOpen}
+                  onClick={() => setDiffCompareOpen((open) => !open)}
+                >
+                  <span>{diffCompareOpen ? "Hide" : "Show video"}</span>
+                  <span
+                    className="sg-dep-disclosure-chevron"
+                    style={{
+                      display: "inline-flex",
+                      transform: diffCompareOpen ? "rotate(180deg)" : "rotate(0deg)",
+                      transition: "transform 160ms ease",
+                    }}
+                    aria-hidden="true"
+                  >
+                    {renderUiIcon("chevron")}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {diffCompareOpen && (
+              <div className="sgd-sbs-drawer">
+                {activeComparison.kind === "showcase" && qualitySamples.length > 1 && (
+                  <div className="sgd-showcase-bar">
+                    <span className="sgd-showcase-label">{`Compare ${refShortLabel} vs`}</span>
+                    <div className="sgd-showcase-tabs">
+                      {qualitySamples.map((qs) => {
+                        const isCur = qs.id === activeComparison.sampleId;
+                        return (
+                          <button
+                            key={qs.id}
+                            type="button"
+                            className="sgd-showcase-tab"
+                            aria-pressed={isCur}
+                            data-active={isCur ? "true" : "false"}
+                            onClick={() => setDiffSamplePick(qs.id)}
+                          >
+                            <span>{qs.tabLabel}</span>
+                            {qs.speedupHint && <span className="sgd-showcase-speed">{qs.speedupHint}</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Placed above the video stage so floating page widgets never obscure the scrubber */}
+                <div className="sgd-sbs-controls">
+                  <button
+                    type="button"
+                    className="sgd-sbs-play-btn"
+                    onClick={toggleDiffPlay}
+                    aria-label={diffPlaying ? "Pause comparison" : "Play synchronized comparison"}
+                  >
+                    <span>{playBtnLabel}</span>
+                  </button>
+
+                  <div className="sgd-sbs-scrubber-wrap">
+                    <input
+                      type="range"
+                      min={0}
+                      max={diffDuration > 0 ? diffDuration : 5}
+                      step={0.04}
+                      value={Math.min(diffTime, diffDuration > 0 ? diffDuration : 5)}
+                      aria-label="Synchronized video position"
+                      className="sgd-sbs-scrubber"
+                      onChange={(e) => seekDiffVideos(e.target.value)}
+                    />
+                    <span className="sgd-sbs-timecode">
+                      {`${fmtSec(diffTime)} / ${fmtSec(diffDuration > 0 ? diffDuration : 5.0)}`}
+                    </span>
+                  </div>
+
+                  {hasAudio && (
+                    <div className="sgd-sbs-audio-switch" role="group" aria-label="Active audio track">
+                      <span className="sgd-sbs-audio-label">Audio</span>
+                      <button
+                        type="button"
+                        aria-pressed={activeAudio === "ref"}
+                        className="sgd-sbs-audio-seg"
+                        data-active={activeAudio === "ref" ? "true" : "false"}
+                        onClick={() => selectDiffAudio("ref")}
+                      >
+                        {`${refShortLabel} Ref`}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={activeAudio === "cand"}
+                        className="sgd-sbs-audio-seg"
+                        data-active={activeAudio === "cand" ? "true" : "false"}
+                        onClick={() => selectDiffAudio("cand")}
+                      >
+                        Selected
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="sgd-sbs-loop-btn"
+                    aria-pressed={diffLoop}
+                    data-active={diffLoop ? "true" : "false"}
+                    onClick={() => setDiffLoop((v) => !v)}
+                  >
+                    Loop
+                  </button>
+                </div>
+
+                {diffCompareLayout === "slider" ? (
+                  <div className="sgd-slider-shell">
+                    <div
+                      ref={diffStageRef}
+                      className="sgd-slider-stage"
+                      onPointerDown={(e) => {
+                        if (e.target.closest("button")) return;
+                        diffDraggingRef.current = true;
+                        try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+                        updateSliderFromClientX(e.clientX);
+                      }}
+                      onPointerMove={(e) => {
+                        if (!diffDraggingRef.current) return;
+                        updateSliderFromClientX(e.clientX);
+                      }}
+                      onPointerUp={(e) => {
+                        if (!diffDraggingRef.current) return;
+                        diffDraggingRef.current = false;
+                        try { e.currentTarget.releasePointerCapture(e.pointerId); } catch {}
+                      }}
+                      onPointerCancel={() => { diffDraggingRef.current = false; }}
+                    >
+                      <video
+                        key={`slider-cand-${cmp.candVideo}`}
+                        ref={diffCandVideoRef}
+                        src={cmp.candVideo}
+                        poster={cmp.candPoster}
+                        preload="none"
+                        playsInline
+                        muted={!hasAudio || activeAudio !== "cand"}
+                        className="sgd-slider-video"
+                      />
+                      <video
+                        key={`slider-ref-${cmp.refVideo}`}
+                        ref={diffRefVideoRef}
+                        src={cmp.refVideo}
+                        poster={cmp.refPoster}
+                        preload="none"
+                        playsInline
+                        muted={!hasAudio || activeAudio !== "ref"}
+                        onTimeUpdate={onRefTimeUpdate}
+                        onLoadedMetadata={(e) => {
+                          if (Number.isFinite(e.currentTarget.duration)) {
+                            setDiffDuration(e.currentTarget.duration);
+                          }
+                        }}
+                        onEnded={onRefEnded}
+                        className="sgd-slider-video sgd-slider-video--ref"
+                        style={{ clipPath: `inset(0 ${100 - diffSliderPct}% 0 0)` }}
+                      />
+
+                      <button
+                        type="button"
+                        className="sgd-slider-corner sgd-slider-corner--left"
+                        data-audio-active={hasAudio && activeAudio === "ref" ? "true" : "false"}
+                        onClick={() => selectDiffAudio("ref")}
+                        title={hasAudio ? `Click to listen to ${cmp.refLabel || refShortLabel} audio` : undefined}
+                      >
+                        {hasAudio && <span className="sgd-slider-audio-dot" aria-hidden="true" />}
+                        <span>{cmp.refLabel || `${refShortLabel} Reference`}</span>
+                        {hasAudio && <span className="sgd-slider-corner-sub">{activeAudio === "ref" ? "Audio" : "Muted"}</span>}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="sgd-slider-corner sgd-slider-corner--right"
+                        data-audio-active={hasAudio && activeAudio === "cand" ? "true" : "false"}
+                        onClick={() => selectDiffAudio("cand")}
+                        title={hasAudio ? "Click to listen to Selected profile audio" : undefined}
+                      >
+                        {hasAudio && <span className="sgd-slider-audio-dot" aria-hidden="true" />}
+                        <span>{cmp.candLabel || "Selected"}</span>
+                        {activeComparison.speedup && (
+                          <span className="sgd-slider-corner-speed">{activeComparison.speedup}</span>
+                        )}
+                        {hasAudio && <span className="sgd-slider-corner-sub">{activeAudio === "cand" ? "Audio" : "Muted"}</span>}
+                      </button>
+
+                      <div
+                        className="sgd-slider-divider"
+                        style={{ left: `${diffSliderPct}%` }}
+                        role="slider"
+                        tabIndex={0}
+                        aria-label={`Drag to compare ${cmp.refLabel || refShortLabel} and ${cmp.candLabel || "Selected"}`}
+                        aria-valuemin={2}
+                        aria-valuemax={98}
+                        aria-valuenow={Math.round(diffSliderPct)}
+                        onKeyDown={(e) => {
+                          if (e.key === "ArrowLeft") {
+                            e.preventDefault();
+                            setDiffSliderPct((p) => Math.max(2, p - 4));
+                          } else if (e.key === "ArrowRight") {
+                            e.preventDefault();
+                            setDiffSliderPct((p) => Math.min(98, p + 4));
+                          } else if (e.key === "Home") {
+                            e.preventDefault();
+                            setDiffSliderPct(2);
+                          } else if (e.key === "End") {
+                            e.preventDefault();
+                            setDiffSliderPct(98);
+                          }
+                        }}
+                      >
+                        <div className="sgd-slider-handle" aria-hidden="true">
+                          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M5.5 4.5 2 8l3.5 3.5" />
+                            <path d="M10.5 4.5 14 8l-3.5 3.5" />
+                          </svg>
+                        </div>
+                      </div>
+
+                      {!diffPlaying && !diffLoading && diffTime < 0.05 && (
+                        <button
+                          type="button"
+                          className="sgd-slider-play-overlay"
+                          onClick={toggleDiffPlay}
+                          aria-label="Play synchronized video comparison"
+                        >
+                          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                            <path d="M4 2.8v10.4L13.2 8 4 2.8Z" />
+                          </svg>
+                          <span>Play synced · drag divider to inspect</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="sgd-sbs-grid">
+                    <div
+                      className="sgd-sbs-pane"
+                      data-audio-active={hasAudio && activeAudio === "ref" ? "true" : "false"}
+                    >
+                      <div className="sgd-sbs-pane-head">
+                        <span className="sgd-sbs-pane-title">{cmp.refLabel || `${refShortLabel} Reference`}</span>
+                        {hasAudio && (
+                          <button
+                            type="button"
+                            className="sgd-sbs-audio-chip"
+                            data-active={activeAudio === "ref" ? "true" : "false"}
+                            onClick={() => selectDiffAudio("ref")}
+                          >
+                            {activeAudio === "ref" ? "Audio on" : "Listen"}
+                          </button>
+                        )}
+                      </div>
+                      <div className="sgd-sbs-video-wrap" onClick={toggleDiffPlay}>
+                        <video
+                          key={`sbs-ref-${cmp.refVideo}`}
+                          ref={diffRefVideoRef}
+                          src={cmp.refVideo}
+                          poster={cmp.refPoster}
+                          preload="none"
+                          playsInline
+                          muted={!hasAudio || activeAudio !== "ref"}
+                          onTimeUpdate={onRefTimeUpdate}
+                          onLoadedMetadata={(e) => {
+                            if (Number.isFinite(e.currentTarget.duration)) {
+                              setDiffDuration(e.currentTarget.duration);
+                            }
+                          }}
+                          onEnded={onRefEnded}
+                          className="sgd-sbs-video"
+                        />
+                      </div>
+                    </div>
+
+                    <div
+                      className="sgd-sbs-pane"
+                      data-audio-active={hasAudio && activeAudio === "cand" ? "true" : "false"}
+                    >
+                      <div className="sgd-sbs-pane-head">
+                        <span className="sgd-sbs-pane-title">
+                          <span>{cmp.candLabel || "Selected"}</span>
+                          {activeComparison.speedup ? (
+                            <span className="sgd-sbs-pane-badge">{activeComparison.speedup}</span>
+                          ) : null}
+                        </span>
+                        {hasAudio && (
+                          <button
+                            type="button"
+                            className="sgd-sbs-audio-chip"
+                            data-active={activeAudio === "cand" ? "true" : "false"}
+                            onClick={() => selectDiffAudio("cand")}
+                          >
+                            {activeAudio === "cand" ? "Audio on" : "Listen"}
+                          </button>
+                        )}
+                      </div>
+                      <div className="sgd-sbs-video-wrap" onClick={toggleDiffPlay}>
+                        <video
+                          key={`sbs-cand-${cmp.candVideo}`}
+                          ref={diffCandVideoRef}
+                          src={cmp.candVideo}
+                          poster={cmp.candPoster}
+                          preload="none"
+                          playsInline
+                          muted={!hasAudio || activeAudio !== "cand"}
+                          className="sgd-sbs-video"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="sgd-sbs-meta">
+                  {activeComparison.note && <div>{activeComparison.note}</div>}
+                  {cmp.prompt && <div><strong>Sample:</strong> {cmp.prompt}</div>}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   // Build "Reproduce" modal data (raw templates + fill metadata). The {{...}}
   // interpolation happens in the modal where `env` is in scope. Returns null
   // when nothing is renderable (caller hides the button).
@@ -1913,6 +2733,31 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   }, [sel, selectionHydrated, syncHash]);
 
   const [modal, setModal] = useState(null); // 'curl' | 'env' | 'bench' | null
+  // Diffusion benchmark & quality comparison state (used only when benchmarks.kind === "diffusion").
+  const [diffCompareOpen, setDiffCompareOpen] = useState(true);
+  const [diffCompareLayout, setDiffCompareLayout] = useState("slider"); // 'slider' | 'sbs'
+  const [diffSamplePick, setDiffSamplePick] = useState(null);
+  const [diffAudioSource, setDiffAudioSource] = useState("cand"); // 'ref' | 'cand'
+  const [diffPlaying, setDiffPlaying] = useState(false);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffLoop, setDiffLoop] = useState(true);
+  const [diffTime, setDiffTime] = useState(0);
+  const [diffDuration, setDiffDuration] = useState(0);
+  const [diffSliderPct, setDiffSliderPct] = useState(50);
+  const diffRefVideoRef = useRef(null);
+  const diffCandVideoRef = useRef(null);
+  const diffStageRef = useRef(null);
+  const diffDraggingRef = useRef(false);
+  const diffPlayTokenRef = useRef(0);
+  useEffect(() => {
+    diffPlayTokenRef.current += 1;
+    if (diffRefVideoRef.current) diffRefVideoRef.current.pause();
+    if (diffCandVideoRef.current) diffCandVideoRef.current.pause();
+    setDiffPlaying(false);
+    setDiffLoading(false);
+    setDiffTime(0);
+    setDiffDuration(0);
+  }, [sel, diffCompareLayout, diffSamplePick, diffCompareOpen]);
   const modalBoxRef = useRef(null);
   const modalTriggerRef = useRef(null);
   const [modalSwap, setModalSwap] = useState(false);
@@ -2747,7 +3592,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const curlText = interpolate(curlTemplate || "",
     cell && cell.pd && cell.router ? { ...env, CURL_PORT: String(cell.router.port) } : env, modelName);
   const hwGroups = buildHardwareGroups();
-  const benchEntry = benchmarks ? findBenchmark(benchmarks, sel) : null;
+  const benchEntry = benchmarks && !benchmarks.kind ? findBenchmark(benchmarks, sel) : null;
 
   // Overlay dims have no cells to constrain them, so an option is selectable
   // unless it says otherwise; only match dims get the grey-out scan.
@@ -4282,6 +5127,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             </div>
           </div>
 
+          {benchmarks && benchmarks.kind === "diffusion" && renderDiffusionBenchmarkCard(hardwareLabel)}
+
           <div
             role="note"
             className="sg-dep-footer-note sg-dep-cli-tip"
@@ -4857,7 +5704,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       })()}
 
       {/* Benchmark card (only with a `benchmarks` prop + matched cell). */}
-      {benchmarks && cell && renderBenchmarkCard(benchEntry)}
+      {benchmarks && !benchmarks.kind && cell && renderBenchmarkCard(benchEntry)}
 
       {/* Playground link — scrollIntoView, not an href, so the hash (which
           carries the selection) isn't overwritten. */}

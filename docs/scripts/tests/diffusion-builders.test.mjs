@@ -39,7 +39,7 @@ test("every diffusion model uses one shared builder before model capabilities", 
   for (const page of models) {
     const content = readFileSync(page, "utf8");
     const quick = content.indexOf("## 1. Quick start");
-    const builder = content.indexOf("<Deployment config={config} />");
+    const builder = content.search(/<Deployment\s+config=\{config\}(?:\s|\/)/);
     const capabilities = content.indexOf("## 2. Model capabilities");
     assert.ok(quick >= 0 && quick < builder && builder < capabilities, page);
     assert.equal(content.match(/<Deployment\b/g)?.length, 1, page);
@@ -780,8 +780,8 @@ test("structured prompts and realtime protocols remain model-specific", () => {
 test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
   const page = readFileSync(join(docs, "cookbook/diffusion/GensPI/Motubrain-2.0.mdx"), "utf8")
   assert.match(page, /href="\/cookbook\/browse\/by-modality\?tag=wam">WAM</)
-  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
-  assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
+  assert.ok(page.indexOf("## 1. Quick start") < page.search(/<Deployment\s+config=\{config\}(?:\s|\/)/))
+  assert.ok(page.search(/<Deployment\s+config=\{config\}(?:\s|\/)/) < page.indexOf("## 2. Model capabilities"))
   const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
   const { config: mb } = await import("data:text/javascript," + encodeURIComponent(src))
   for (const [key, bounds] of Object.entries(mb.commandBuilder.resource.limits)) {
@@ -903,4 +903,40 @@ test("diffusion builder and bare bash blocks enforce neutral palette, frameless 
   assert.doesNotMatch(bashCss, /display:\s*none|visibility:\s*hidden/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \.code-block-fade-overlay\s*\{[^}]*top:\s*36px;[^}]*bottom:\s*0;[^}]*height:\s*auto;[^}]*width:\s*48px;[^}]*border-top-right-radius:\s*0;[^}]*opacity:\s*0;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]:has\(> \[data-component-part="code-block-root"\]\[data-overflow-x-end\]\) > \.code-block-fade-overlay\s*\{[^}]*opacity:\s*1;/);
+});
+
+test("diffusion benchmark & quality card stays config-driven and validates MAGI-2 entries", async () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const start = shared.indexOf("const renderDiffusionBenchmarkCard =");
+  const end = shared.indexOf("const buildBenchCommands =", start);
+  assert.ok(start >= 0 && end > start);
+  const diffBenchSrc = shared.slice(start, end);
+  // Shared renderer must remain model-agnostic (zero hardcoded model profile/cache IDs).
+  assert.doesNotMatch(diffBenchSrc, /sel\.profile\s*===|sel\.cache\s*===|"a8w4"|"fp8_dense"|"fp8_sol"/);
+  assert.match(diffBenchSrc, /benchmarks\.referenceMatch/);
+  assert.match(diffBenchSrc, /waitUntilCanPlay/);
+
+  const magiCfg = get("SandAI/MAGI-2.mdx");
+  const benchSrc = readFileSync(join(docs, "src/snippets/configs/SandAI/magi-2-base-benchmarks.jsx"), "utf8");
+  const { benchmarks } = await import("data:text/javascript," + encodeURIComponent(benchSrc));
+  assert.equal(benchmarks.kind, "diffusion");
+  assert.ok(Array.isArray(benchmarks.entries) && benchmarks.entries.length > 0);
+  assert.ok(Array.isArray(benchmarks.qualitySamples) && benchmarks.qualitySamples.length >= 2);
+  for (const dimId of benchmarks.workloadDims) {
+    assert.ok(magiCfg.overlayDims.some((d) => d.id === dimId), `unknown workloadDim ${dimId}`);
+  }
+  for (const entry of benchmarks.entries) {
+    const res = resolve(magiCfg, entry.match);
+    assert.equal(res.builder.errors.length, 0, `invalid benchmark entry ${entry.label}: ${res.builder.errors}`);
+    if (entry.comparison) {
+      for (const key of ["refVideo", "candVideo", "refPoster", "candPoster"]) {
+        assert.match(entry.comparison[key], /^https:\/\//, `${entry.label} ${key} must use external HTTPS media`);
+      }
+    }
+  }
+  for (const qs of benchmarks.qualitySamples) {
+    for (const key of ["refVideo", "candVideo", "refPoster", "candPoster"]) {
+      assert.match(qs.comparison[key], /^https:\/\//, `qualitySample ${qs.id} ${key} must use external HTTPS media`);
+    }
+  }
 });
