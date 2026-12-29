@@ -211,7 +211,7 @@ def replayssm_ring_memory_charge(
 
 def _draft_kv_outside_unified_arena() -> bool:
     # A DFLASH draft KV ring is the draft's own pool, indexed by request slot
-    # and charged to the KV budget (`_dflash_draft_kv_ring_bytes`).
+    # and charged to the KV budget (`draft_kv_ring_overhead_bytes`).
     return get_spec().speculative_dflash_draft_kv_ring
 
 

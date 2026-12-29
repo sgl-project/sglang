@@ -561,6 +561,8 @@ def window_sharing_refusal(
             return "the draft carries recurrent state"
         if isinstance(lifetime, WindowLifetime) and not target_has_window:
             return "the target has no sliding-window sub-pool of known length"
+        if isinstance(lifetime, WindowLifetime) and lifetime.window is None:
+            return "a draft window has no known length"
         return "PD does not carry a draft window the target lacks"
 
     refused = [
