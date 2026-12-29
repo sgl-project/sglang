@@ -40,6 +40,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import sm120_fused_indexer
 from sglang.srt.layers.attention.dsa.dsa_dcp import (
     dcp_all_gather_rows_,
     dcp_split_rows,
@@ -121,7 +122,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
-from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95
+from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95, use_aiter_gfx942
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,7 @@ _use_aiter = use_aiter()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = use_aiter_gfx942()
 _is_gfx1250_supported = is_gfx1250_supported()
 # Whether the aiter preshuffle paged-MQA path (page_size=64 + Preshuffle=True +
 # KVBlockSize=64) can be used. Falls back to the legacy page_size=1 / KVBlockSize=1
@@ -197,7 +199,7 @@ if _is_xpu:
 
 if _use_aiter:
     from aiter.ops.cache import indexer_k_quant_and_cache
-if _is_gfx95_supported:
+if _is_gfx95_supported or _use_aiter_gfx942:
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
 from sglang.srt.layers import deep_gemm_wrapper
@@ -216,6 +218,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner import get_is_capture_mode
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
     from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
         MLUDSAIndexerMetadata,
     )
@@ -553,6 +556,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
+        self.tp_split_min_scores = 0
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -690,6 +694,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if _use_aiter_gfx95:
             dsa_indexer_hip.init_indexer_hip(self, config)
+
+        self.use_sm120_fused_indexer = (
+            not self.use_gfx950_fused_indexer
+            and self.linear_gate is None
+            and sm120_fused_indexer.model_shape_supported(
+                n_heads=self.n_heads,
+                head_dim=self.head_dim,
+                index_topk=self.index_topk,
+                num_init_tokens=self.num_init_tokens,
+                num_local_tokens=self.num_local_tokens,
+            )
+            and sm120_fused_indexer.runtime_ok()
+        )
 
         # After the gfx950 fused indexer's gate, which may turn the writer off.
         global _FUSED_FP8_WRITER_LOGGED
@@ -1252,6 +1269,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Draft rows share their request's table; broadcast into the
         # preallocated buffer, since no allocation is legal under capture.
         n_pt, blocks = page_table_64.shape
+        # Consecutive rows that belong to one request (the verify rows of MTP);
+        # the logits kernel shares their K page loads.
+        rows_per_request = 1
+        bs = forward_batch.batch_size
+        if forward_batch.forward_mode.is_target_verify() and bs and rows % bs == 0:
+            rows_per_request = rows // bs
         if n_pt < rows:
             if rows % n_pt or rows * blocks > state.workspace.page_table.numel():
                 return None
@@ -1277,6 +1300,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             row_ends_int32=seqlens,
             page_table_64=page_table_64,
             rows=rows,
+            rows_per_request=rows_per_request,
         )
 
     def _should_skip_logits_computation(self, forward_batch: ForwardBatch) -> bool:
@@ -1912,6 +1936,28 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 seqlens_32_2d = seqlens_32.reshape(-1).contiguous().view(-1, 1)
         else:
             seqlens_32_2d = seqlens_32.contiguous().view(-1, 1)
+        if self.use_sm120_fused_indexer and sm120_fused_indexer.paged_ok(
+            forward_batch=forward_batch,
+            metadata=metadata,
+            block_tables=block_tables,
+            batch_size=B,
+            num_rows=q_offset,
+        ):
+            positions = sm120_fused_indexer.topk_paged(
+                q_fp8=q_fp8,
+                weights=weights,
+                # [pages, page_size, 1, 132]: page_size FP8 keys, then their fp32 scales.
+                kv_cache=kv_cache_fp8.view(kv_cache_fp8.shape[0], page_size, 1, 132),
+                context_lens=seqlens_32,
+                block_table=block_tables,
+                topk=self.index_topk,
+                num_rows=q_offset,
+            )
+            sm120_fused_indexer.to_topk_transform_output_(
+                positions, metadata, block_tables, None
+            )
+            return positions
+
         if _is_cuda:
             if schedule_metadata is None:
                 schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
@@ -2398,6 +2444,32 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Check if we need to chunk to avoid OOM
         token_to_batch_idx = metadata.get_token_to_batch_idx()
+
+        if self.use_sm120_fused_indexer and sm120_fused_indexer.ragged_ok(
+            forward_batch=forward_batch,
+            metadata=metadata,
+            prefill_cp=self.dsa_enable_prefill_cp,
+        ):
+            indexer_seq_lens = metadata.get_indexer_seq_len()
+            cu_seqlens_k = torch.nn.functional.pad(
+                torch.cumsum(indexer_seq_lens, 0, dtype=torch.int32), (1, 0)
+            )
+            sm120_fused_indexer.topk_ragged(
+                q_fp8=q_fp8[:q_offset],
+                weights=weights[:q_offset],
+                k_fp8=k_fp8,
+                k_scale=k_scale,
+                cu_seqlens_q=metadata.attn_metadata.cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_k=max_seq_len,
+                topk=self.index_topk,
+                out=topk_result,
+            )
+            # Prefill graph split ops read topk_result, not the return value.
+            sm120_fused_indexer.to_topk_transform_output_(
+                topk_result[:q_offset], metadata, block_tables, token_to_batch_idx
+            )
+            return topk_result
         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
         if self.linear_gate is not None:
             # Once, before K-axis chunking.
@@ -2554,6 +2626,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
                     tp_split, row_hi - row_lo, self.index_topk, device
                 )
+            elif _use_aiter_gfx942:
+                # as gfx950's, with the buffer held to a byte bound
+                gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
+                    tp_split,
+                    row_hi - row_lo,
+                    self.index_topk,
+                    device,
+                    out=topk_result[:q_offset],
+                    max_bytes=dsa_indexer_hip.TP_SPLIT_GATHER_MAX_BYTES,
+                )
             else:
                 dst = torch.empty(
                     (row_hi - row_lo, self.index_topk), device=device, dtype=torch.int32
@@ -2679,7 +2761,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dcp_all_gather_rows_(topk_dst, row_per, row_slot)
             if topk_dst is not topk_result:
                 topk_result[:q_offset] = topk_dst[:q_offset]
-        if tp_split is not None and tp_split.gather and _use_aiter_gfx95:
+        if (
+            tp_split is not None
+            and tp_split.gather
+            and (_use_aiter_gfx95 or _use_aiter_gfx942)
+        ):
             dsa_indexer_hip.tp_split_gather_topk(
                 tp_split, gather_buf, topk_result[:q_offset]
             )
@@ -2872,12 +2958,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return _IndexerTpSplit(
                 group, shard_q_bounds[rank], shard_q_bounds[rank + 1], sizes, False
             )
-        if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
-            return None
-        # gfx950 breakable-graph replay keeps the capture mode on while this runs eagerly.
-        if (get_is_capture_mode() and not _is_gfx95_supported) or (
-            torch.cuda.is_current_stream_capturing()
+        if (
+            not (_is_cuda or _is_gfx95_supported or _use_aiter_gfx942)
+            or self.tp_split_min_rows is None
         ):
+            return None
+        # Breakable-graph replay (gfx950, gfx942) keeps the capture mode on,
+        # while this runs eagerly.
+        if (
+            get_is_capture_mode() and not (_is_gfx95_supported or _use_aiter_gfx942)
+        ) or torch.cuda.is_current_stream_capturing():
             return None
         group = get_parallel().attn_tp_group
         tp = group.world_size
@@ -2888,11 +2978,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # the top-k gather is all_gatherv, which runs on PyNCCL only; aiter's
             # (dsa_indexer_hip.tp_split_gather_topk) does not need it
             or (
-                not _use_aiter_gfx95
+                not (_use_aiter_gfx95 or _use_aiter_gfx942)
                 and (group.pynccl_comm is None or not group.pynccl_comm.available)
             )
         ):
             return None
+        if self.tp_split_min_scores:
+            scores = sum(
+                extend * (2 * seq - extend + 1) // 2
+                for seq, extend in zip(
+                    forward_batch.seq_lens_cpu.tolist(),
+                    forward_batch.extend_seq_lens_cpu,
+                )
+            )
+            if scores < self.tp_split_min_scores:
+                return None
         bounds = kv_balanced_row_bounds(
             forward_batch.seq_lens_cpu,
             forward_batch.extend_seq_lens_cpu,
@@ -3135,7 +3235,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         layer_id: int,
     ) -> None:
         """Write the indexer K cache for the batch's tokens without a top-k."""
-        # Only CUDA runs the KV-only draft pass (EagleDraftWorker), where
+        # Only CUDA runs the KV-only draft pass (EAGLEWorkerV2), where
         # forward_cuda quantizes with the Triton kernel.
         from sglang.kernels.ops.quantization.act_quant_triton import act_quant
 
@@ -3183,6 +3283,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         layer_id: int,
         return_indices: bool = True,
         use_cuda_graph: bool = True,
+        # Stored only by the ROCm NoPE prologue's fused FP4 front.
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ) -> Optional[torch.Tensor]:
         # A padded eager IDLE rank has no real requests and therefore no valid
         # DSA page-table rows to index. Return invalid rows with the physical DP
@@ -3307,7 +3409,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
         ):
             q_fp8, weights = self.rocm_nope_prologue.forward(
-                self, x, q_lora, forward_batch, layer_id, act_quant
+                self, x, q_lora, forward_batch, layer_id, act_quant, mla_rows=mla_rows
             )
         elif is_graph_dsa_split_op_surface(forward_batch):
             # Prefill under PCG/BCG (including CP) runs the whole indexer as one eager,
