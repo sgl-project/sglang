@@ -506,6 +506,23 @@ class AITerImpl(AttentionImpl):
         support the current shapes, in which case the caller falls back to the
         (compilable) BF16 path.
         """
+        h_q, d_q = query.shape[2:]
+        h_kv, d_k = key.shape[2:]
+        d_v = value.shape[-1]
+        if not _can_use_fmha_fp8_prefill(d_q, d_k, d_v, h_q, h_kv):
+            logger.warning_once(
+                "FP8 FMHA prefill unsupported for this shape (need gfx950-class AITER, "
+                "full MHA, q/k/v head_dim=%d; got q=%d, k=%d, v=%d, num_heads=%d, "
+                "num_kv_heads=%d). Falling back to BF16.",
+                _FMHA_FP8_HEAD_DIM,
+                d_q,
+                d_k,
+                d_v,
+                h_q,
+                h_kv,
+            )
+            return None
+
         if query.dtype != _fp8_dtype:
             q_fp8, q_scale = _per_tensor_quant_fp8(query)
             k_fp8, k_scale = _per_tensor_quant_fp8(key)
@@ -515,36 +532,16 @@ class AITerImpl(AttentionImpl):
             one = torch.tensor(1.0, dtype=torch.float32, device=query.device)
             q_scale = k_scale = v_scale = one
 
-        d_q = q_fp8.shape[-1]
-        d_k = k_fp8.shape[-1]
-        d_v = v_fp8.shape[-1]
-        h_q = q_fp8.shape[2]
-        h_kv = k_fp8.shape[2]
-
-        if _can_use_fmha_fp8_prefill(d_q, d_k, d_v, h_q, h_kv):
-            return _fmha_fp8_prefill_attention(
-                q_fp8,
-                k_fp8,
-                v_fp8,
-                softmax_scale=self.softmax_scale,
-                is_causal=self.causal,
-                q_scale=q_scale,
-                k_scale=k_scale,
-                v_scale=v_scale,
-            )
-
-        logger.warning_once(
-            "FP8 FMHA prefill unsupported for this shape (need gfx950-class AITER, "
-            "full MHA, q/k/v head_dim=%d; got q=%d, k=%d, v=%d, num_heads=%d, "
-            "num_kv_heads=%d). Falling back to BF16.",
-            _FMHA_FP8_HEAD_DIM,
-            d_q,
-            d_k,
-            d_v,
-            h_q,
-            h_kv,
+        return _fmha_fp8_prefill_attention(
+            q_fp8,
+            k_fp8,
+            v_fp8,
+            softmax_scale=self.softmax_scale,
+            is_causal=self.causal,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
-        return None
 
     def forward(
         self,
