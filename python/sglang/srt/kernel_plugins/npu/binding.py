@@ -1,4 +1,4 @@
-"""Install the registered role after weights and KV are ready, before runner warmup."""
+"""Install the registered role during eager warmup, after weights and KV are ready."""
 
 import logging
 

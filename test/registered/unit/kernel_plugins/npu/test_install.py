@@ -263,39 +263,22 @@ class TestInstallMegakernels(unittest.TestCase):
 
 
 class TestKernelPluginStartup(unittest.TestCase):
-    def _init_plugins(self, target, spec_worker=None, *, is_npu=True, enabled=True):
-        from sglang.srt.managers import scheduler
+    def test_warmup_binds_once_per_model_runner(self):
+        from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
-        worker = NS(tp_worker=NS(model_runner=target), spec_worker=spec_worker)
+        target = NS(device="npu", is_draft_worker=False)
+        draft = NS(device="npu", is_draft_worker=True)
         with (
-            patch.object(scheduler, "_is_npu", is_npu),
-            patch.object(scheduler, "get_exec") as get_exec,
+            patch.object(npu, "get_exec") as get_exec,
+            patch(f"{_LOG}.install_megakernels", side_effect=[object(), object()]),
         ):
-            get_exec.return_value.kernel.enable_npu_megakernel = enabled
-            scheduler.Scheduler.init_kernel_plugins(worker)
-
-    def test_disabled_or_non_npu_skips_workers(self):
-        target, spec_worker = Mock(), Mock()
-        self._init_plugins(target, spec_worker, is_npu=False)
-        self._init_plugins(target, spec_worker, enabled=False)
-        target.init_kernel_plugins.assert_not_called()
-        spec_worker.draft_model_runners.assert_not_called()
-
-    def test_target_without_draft_runners(self):
-        for spec_worker in (None, NS(draft_model_runners=lambda: ())):
-            target = Mock()
-            self._init_plugins(target, spec_worker)
-            target.init_kernel_plugins.assert_called_once_with()
-
-    def test_target_before_all_draft_runners(self):
-        calls = []
-        target = NS(init_kernel_plugins=lambda: calls.append("target"))
-        runners = (
-            NS(init_kernel_plugins=lambda: calls.append("draft0")),
-            NS(init_kernel_plugins=lambda: calls.append("draft1")),
-        )
-        self._init_plugins(target, NS(draft_model_runners=lambda: runners))
-        self.assertEqual(calls, ["target", "draft0", "draft1"])
+            get_exec.return_value.kernel.enable_npu_megakernel = True
+            for runner in (target, draft):
+                BaseRunner._warmup(NS(model_runner=runner))
+                binding = runner.npu_binding
+                BaseRunner._warmup(NS(model_runner=runner))
+                self.assertIs(runner.npu_binding, binding)
+            self.assertIsNot(target.npu_binding, draft.npu_binding)
 
 
 class TestDecodeBackend(unittest.TestCase):

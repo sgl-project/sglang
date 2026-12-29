@@ -27,6 +27,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboCudaGraphRunnerPlugin
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.npu import install_npu_megakernel
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import (
@@ -276,6 +277,12 @@ class BaseRunner(ABC):
         if getattr(mr, "_kernel_warmed_up", False):
             return
         mr._kernel_warmed_up = True
+
+        if mr.device == "npu":
+            # Eager warmup binds the NPU MegaKernel after KV allocation,
+            # before the graph runner selects its capture backend.
+            install_npu_megakernel(mr)
+            return
 
         if mr.device != "cuda":
             return

@@ -113,7 +113,6 @@ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
-from sglang.srt.kernel_plugins.npu import install_npu_megakernel
 from sglang.srt.kernel_plugins.nvidia.binding import (
     install_megakernel,
 )
@@ -1513,10 +1512,6 @@ class ModelRunner:
         """Warm the sampling path after graph initialization."""
         self.sampling_prewarm_result = SamplingPrewarmResult()
         return self.sampling_prewarm_result
-
-    @_in_model_scope
-    def init_kernel_plugins(self):
-        install_npu_megakernel(self)
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
