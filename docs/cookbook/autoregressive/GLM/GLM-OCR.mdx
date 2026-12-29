@@ -40,9 +40,10 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and deployment options. You can optionally enable MTP (Multi-Token Prediction) for faster inference using EAGLE speculative decoding.
 
-import { GLMOCRDeployment } from '/src/snippets/autoregressive/glm-ocr-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/zai-org/glm-ocr.jsx";
 
-<GLMOCRDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
