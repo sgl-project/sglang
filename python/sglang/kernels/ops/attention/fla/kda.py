@@ -232,6 +232,7 @@ def rms_norm_gated(
         residual=residual,
         residual_dtype=residual_dtype,
         is_rms_norm=True,
+        return_stats=False,
     )
     y = y.reshape(x_shape_og)
     return y if not prenorm else (y, residual_out.reshape(x_shape_og))
