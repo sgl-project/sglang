@@ -810,10 +810,15 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                     for base in (1000000, 5000000, 6000000)
                 }
 
+                # Which destination buffers the send wrote to at all; the
+                # main KV source here is zeroed, so its bytes prove nothing.
+                touched = set()
+
                 def transfer(session, blocks):
                     for src, dst, size in blocks:
                         src_base = max(b for b in src_buffers if b <= src)
                         dst_base = max(b for b in dst_buffers if b <= dst)
+                        touched.add(dst_base)
                         dst_buffers[dst_base][
                             dst - dst_base : dst - dst_base + size
                         ] = src_buffers[src_base][
@@ -857,6 +862,10 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                         dcp_size=dcp,
                         dcp_rank=dst_rank,
                         dsa_index_k_replicated=replicated,
+                        # Without this the planner gives every rank a draft row
+                        # per token, so no plan is ever empty and the short
+                        # window below never reaches the index-K-only send.
+                        draft_rows_dcp_collapsed=True,
                     ),
                     dcp_token_item_lens=[8],
                 )["session"]
@@ -899,6 +908,7 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                 # the send carries index-K alone, and still carries all of it.
                 for base in dst_buffers:
                     dst_buffers[base][:] = 0
+                touched.clear()
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     self.assertEqual(
                         MooncakeKVManager.send_kvcache_dcp(
@@ -920,6 +930,10 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                 )[src_pages[0]]
                 for base in (5000000, 6000000):
                     np.testing.assert_array_equal(dst_buffers[base], short)
+                # Three tokens over dcp_size 8: only ranks 0-2 own one. The
+                # rest have an empty plan, carry no main KV at all, and must
+                # still receive index-K.
+                self.assertEqual(1000000 in touched, dst_rank < 3)
 
 
 class TestDcpVectorizedDescriptors(CustomTestCase):
