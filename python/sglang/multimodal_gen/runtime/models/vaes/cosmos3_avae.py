@@ -14,6 +14,7 @@ from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 class Snake1d(nn.Module):
@@ -62,8 +63,15 @@ class OobleckDecoderBlock(nn.Module):
     ) -> None:
         super().__init__()
         self.snake1 = Snake1d(input_dim)
+        conv = nn.ConvTranspose1d
+        if current_platform.is_npu():
+            from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_audio_vae.bigvgan import (
+                CustomConvTranspose1d,
+            )
+
+            conv = CustomConvTranspose1d
         self.conv_t1 = weight_norm(
-            nn.ConvTranspose1d(
+            conv(
                 input_dim,
                 output_dim,
                 kernel_size=2 * stride,
