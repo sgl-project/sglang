@@ -15,7 +15,7 @@ from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 logger = logging.getLogger(__name__)
 
 
-def _validate_features(cfg: Any, *, n_dense_layers: int) -> None:
+def _validate_features(cfg: Any, *, n_dense_layers: int, hf_text_config: Any) -> None:
     if cfg.device != "cuda" or get_platform().is_hip:
         raise ValueError(f"NexN3 supports CUDA GPUs only, got device={cfg.device!r}")
     if cfg.enable_hisparse:
@@ -33,16 +33,28 @@ def _validate_features(cfg: Any, *, n_dense_layers: int) -> None:
                 "NexN3 dense FFN layers (n_dense_layers > 0) do not support "
                 "context parallelism"
             )
-    if cfg.speculative_algorithm is not None:
+    if (
+        cfg.speculative_algorithm is not None
+        and cfg.speculative_draft_model_path is None
+    ):
         algo = str(cfg.speculative_algorithm).upper()
-        if algo in ("EAGLE", "NEXTN", "DSPARK") and (
-            cfg.speculative_draft_model_path is None
+        if algo in ("EAGLE", "NEXTN") or (
+            algo == "DSPARK" and not _bundles_dspark_draft(hf_text_config)
         ):
             raise ValueError(
-                "NexN3 checkpoints do not bundle NextN or DSpark draft layers. "
+                "This NexN3 checkpoint bundles no NextN or DSpark draft layers. "
                 "Provide an explicit --speculative-draft-model-path or disable "
                 "speculative decoding."
             )
+
+
+def _bundles_dspark_draft(hf_text_config: Any) -> bool:
+    # The DSpark hook serves a bundled head from the target checkpoint itself.
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        checkpoint_bundles_dspark_draft,
+    )
+
+    return checkpoint_bundles_dspark_draft(hf_text_config)
 
 
 def _resolve_dense_ffn_tp_size(cfg: Any, *, n_dense_layers: int) -> int | None:
@@ -78,8 +90,11 @@ def _resolve_dense_ffn_tp_size(cfg: Any, *, n_dense_layers: int) -> int | None:
 def _nex_n3_overrides(server_args: Any, hf_config: Any) -> dict:
     """Validate NexN3 feature support and derive dense FFN TP width."""
     cfg = resolving_view(server_args)
-    n_dense_layers = model_config_of(server_args).hf_text_config.n_dense_layers
-    _validate_features(cfg, n_dense_layers=n_dense_layers)
+    hf_text_config = model_config_of(server_args).hf_text_config
+    n_dense_layers = hf_text_config.n_dense_layers
+    _validate_features(
+        cfg, n_dense_layers=n_dense_layers, hf_text_config=hf_text_config
+    )
     overrides: dict[str, Any] = {}
     dense_tp_size = _resolve_dense_ffn_tp_size(cfg, n_dense_layers=n_dense_layers)
     if dense_tp_size is not None:

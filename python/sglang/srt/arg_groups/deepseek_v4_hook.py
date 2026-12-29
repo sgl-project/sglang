@@ -24,6 +24,7 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.configs.model_config import serves_dsv4_bf16_cache
+from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
@@ -31,6 +32,7 @@ from sglang.srt.runtime_context import (
     derive_attn_tp_size,
     get_platform,
 )
+from sglang.srt.utils.common import parse_connector_type
 from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported, is_npu
 
 if TYPE_CHECKING:
@@ -248,15 +250,18 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         )
 
     if cfg.speculative_algorithm is not None:
-        assert cfg.speculative_algorithm in (
-            "EAGLE",
-            "DSPARK",
-        ), (
-            f"Only EAGLE and DSPARK speculative algorithms are supported for {model_arch}"
+        # handle_speculative_decoding runs later: it upper-cases the name, aliases
+        # NEXTN to EAGLE, and resolves an omitted top-k to 1 only if the step count
+        # is omitted too or adaptive.
+        algorithm = cfg.speculative_algorithm.upper()
+        assert algorithm in ("EAGLE", "NEXTN", "DSPARK"), (
+            f"Only EAGLE, NEXTN and DSPARK speculative algorithms are supported for {model_arch}"
         )
-        if cfg.speculative_algorithm == "EAGLE":
-            assert cfg.speculative_eagle_topk == 1, (
-                f"Only EAGLE speculative algorithm with topk == 1 is supported for {model_arch}"
+        if algorithm != "DSPARK":
+            topk = cfg.speculative_eagle_topk
+            auto_topk = cfg.speculative_num_steps is None or cfg.speculative_adaptive
+            assert topk == 1 or (topk is None and auto_topk), (
+                f"{algorithm} on {model_arch} requires --speculative-eagle-topk 1, got {topk}"
             )
 
 
@@ -336,6 +341,9 @@ def validate_deepseek_v4_bf16_cache(server_args: ServerArgs) -> None:
     """Reject what the CUDA BF16 main-KV rows (--kv-cache-dtype bfloat16) and the
     BF16 C4 index-K rows (--enable-bf16-indexer) do not serve."""
     cfg = resolving_view(server_args)
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        # An instance connector has no hf_config to key the checks on.
+        return
     if cfg.kv_cache_dtype == "bfloat16" and get_platform().is_cuda:
         hf_config = model_config_of(server_args).hf_config
         # Other architectures, NPU and HIP unified_kv keep their own BF16 pools.
@@ -371,10 +379,6 @@ def _validate_bf16_main_kv(cfg, hf_config) -> None:
         unsupported.append(f"{envs.SGLANG_DSV4_KV_LAYOUT.name}={kv_layout}")
     if envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get():
         unsupported.append(envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.name)
-    if not envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get():
-        # Keeps every extend batch on the sparse prefill gather; the per-query
-        # decode gather sizes its workspace by query count times the index width.
-        unsupported.append(f"{envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.name}=0")
     _raise_if_unsupported(
         option="--kv-cache-dtype bfloat16 (BF16 main KV)",
         unsupported=unsupported,

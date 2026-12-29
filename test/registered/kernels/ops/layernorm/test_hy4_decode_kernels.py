@@ -262,6 +262,34 @@ class TestHy4DecodeKernels(CustomTestCase):
             self.assertTrue(torch.equal(in_batch[:3], single))
         self.assertTrue(torch.equal(post_batch[:3], post_alone))
 
+    def test_round_gated_output_rounds_before_the_residual_add(self):
+        """round_gated_output rounds the post gate, then gate * output, to BF16
+        before the fp32 residual add; the default still rounds the sum alone."""
+        torch.manual_seed(0)
+        num_tokens, hc_mult, hidden_size = 5, 4, 4096
+        output = torch.randn(
+            num_tokens, hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        residual = torch.randn(
+            num_tokens, hc_mult, hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        post = 2.0 * torch.rand(num_tokens, hc_mult, device="cuda")
+        out_f32, res_f32 = output.float()[:, None, :], residual.float()
+        gate = post.to(torch.bfloat16).float()[:, :, None]
+        gated = (gate * out_f32).to(torch.bfloat16).float()
+        rounded = (gated + res_f32).to(torch.bfloat16)
+        sum_rounded = (post[:, :, None] * out_f32 + res_f32).to(torch.bfloat16)
+        self.assertFalse(torch.equal(rounded, sum_rounded))
+
+        with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=_refuse_hpc):
+            actual = hy4_ihc.fused_hy4_ihc_post(
+                output, residual, post, round_gated_output=True
+            )
+        with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=None):
+            default = hy4_ihc.fused_hy4_ihc_post(output, residual, post)
+        self.assertTrue(torch.equal(actual, rounded))
+        self.assertTrue(torch.equal(default, sum_rounded))
+
     def test_token_blocked_split_k_matches_fp64_reference(self):
         """From _IHC_TOKEN_BLOCKED_MIN_T tokens the pre kernel sums in another
         order, so it is held to an fp64 reference instead of bitwise."""

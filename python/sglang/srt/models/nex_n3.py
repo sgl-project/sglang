@@ -190,6 +190,8 @@ class NexN3DecoderLayer(DeepseekV4DecoderLayer):
             residual=residual,
             post=post,
             batch_invariant=self.batch_invariant,
+            # The released NexN3 iHC rounds the gate and gate * output to BF16.
+            round_gated_output=True,
         )
 
     def _run_boundary_ffn(self, hidden_states, forward_batch):

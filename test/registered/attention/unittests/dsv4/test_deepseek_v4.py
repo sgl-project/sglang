@@ -12,6 +12,7 @@ extra-K softmax reference. Compressor math correctness (i.e. verifying the
 gate+norm+rotate compression itself) is a deferred follow-up.
 """
 
+import dataclasses
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -216,6 +217,18 @@ class TestDSV4AttentionBackendCorrectness(CustomTestCase):
                 compress_ratio=case.compress_ratio,
             ):
                 run_dsv4_compress_attention_case(self, case, sparse_prefill=True)
+
+    def test_bf16_main_kv_cases(self):
+        """On BF16 main KV, extend (sparse prefill) and decode (per-query gather) take
+        one softmax over the SWA rows, the compressed rows and the sink."""
+        for case in self.COMPRESS_CASES:
+            if case.compress_ratio not in (4, 128):
+                continue
+            # Around the log-sum-exp of the row scores, so the sink weighs in.
+            case = dataclasses.replace(case, main_kv_bf16=True, attn_sink_value=4.0)
+            is_extend = case.forward_mode.is_extend_without_speculative()
+            with self.subTest(case=case.name):
+                run_dsv4_compress_attention_case(self, case, sparse_prefill=is_extend)
 
     def test_eagle_target_verify_chain_cases(self):
         for case in self.TARGET_VERIFY_CASES:

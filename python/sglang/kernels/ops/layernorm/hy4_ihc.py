@@ -355,6 +355,7 @@ def _hy4_ihc_post_kernel(
     HC_MULT: tl.constexpr,
     HC_POW2: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    ROUND_GATED_OUTPUT: tl.constexpr,
 ):
     pid_t = tl.program_id(0).to(tl.int64)
     pid_d = tl.program_id(1)
@@ -373,7 +374,12 @@ def _hy4_ihc_post_kernel(
     for m in tl.static_range(HC_MULT):
         res_block = tl.load(res_row + m * hidden_size + d_offs, mask=d_mask, other=0.0)
         post_m = tl.sum(tl.where(m_idx == m, post, 0.0), axis=0)
-        y_block = post_m * out_block + res_block.to(tl.float32)
+        if ROUND_GATED_OUTPUT:
+            post_m = post_m.to(out_ptr.dtype.element_ty).to(tl.float32)
+            gated = (post_m * out_block).to(out_ptr.dtype.element_ty).to(tl.float32)
+        else:
+            gated = post_m * out_block
+        y_block = gated + res_block.to(tl.float32)
         tl.store(
             y_row + m * hidden_size + d_offs,
             y_block.to(y_ptr.dtype.element_ty),
@@ -523,7 +529,10 @@ def fused_hy4_ihc_post(
     post: torch.Tensor,
     *,
     batch_invariant: bool = False,
+    round_gated_output: bool = False,
 ) -> torch.Tensor:
+    """round_gated_output rounds the post gate, then gate * output, to the output
+    dtype before the fp32 residual add; the default rounds the sum alone."""
     assert output.dim() == 2, f"output must be 2D (T, hidden_size), got {output.shape}"
     assert post.dtype == torch.float32
 
@@ -539,9 +548,10 @@ def fused_hy4_ihc_post(
             (0, hc_mult, hidden_size), dtype=output.dtype, device=output.device
         )
 
+    # hpc.fuse_ihc_post rounds the sum alone and picks its own tiling.
     hpc_op = (
         None
-        if batch_invariant
+        if batch_invariant or round_gated_output
         else _selected_hpc_ihc_op("fuse_ihc_post", hc_mult, hidden_size, T)
     )
     if hpc_op is not None:
@@ -559,6 +569,7 @@ def fused_hy4_ihc_post(
         HC_MULT=hc_mult,
         HC_POW2=triton.next_power_of_2(hc_mult),
         BLOCK_D=BLOCK_D,
+        ROUND_GATED_OUTPUT=round_gated_output,
         num_warps=4,
         enable_fp_fusion=False,
     )
