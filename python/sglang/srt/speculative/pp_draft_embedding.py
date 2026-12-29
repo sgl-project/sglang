@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -23,6 +23,9 @@ from sglang.srt.model_loader.weight_utils import (
     read_safetensors_tensor,
     read_safetensors_weight_map,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -267,3 +270,16 @@ def resolve_draft_embed_and_head(
             draft_model, model_path, revision=revision, load_config=load_config
         )
     return embed, head
+
+
+def resolve_draft_embed_and_head_for_runners(
+    target_runner: ModelRunner,
+    draft_runner: ModelRunner,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    return resolve_draft_embed_and_head(
+        target_model=target_runner.model,
+        draft_model=draft_runner.model,
+        model_path=target_runner.model_config.model_path,
+        revision=target_runner.model_config.revision,
+        load_config=target_runner.load_config,
+    )
