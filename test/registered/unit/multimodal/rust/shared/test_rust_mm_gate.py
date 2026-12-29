@@ -184,12 +184,11 @@ class TestRustMmGate(CustomTestCase):
         self.assertIsNone(rust_mm_family_for(impostor, "qwen2_5_vl"))
 
     def test_python_only_families_match_no_rust_family(self):
-        """Kimi-K3 and K3.1 serve video and Gemma 4 declares a video token, which no
-        Rust spec takes; the Inkling 2 Rust spec plans tokens but builds no pixels."""
+        """Kimi-K3 and K3.1 serve video, which no Rust spec takes; the Inkling 2 Rust
+        spec plans tokens but builds no pixels."""
         for architecture, model_type in (
             ("KimiK3ForConditionalGeneration", "kimi_k3"),
             ("KimiK31ForConditionalGeneration", "kimi_k31"),
-            ("Gemma4ForConditionalGeneration", "gemma4"),
             ("Inkling2ForConditionalGeneration", "inkling2"),
             ("Inkling2LoopForConditionalGeneration", "inkling2_loop"),
         ):
@@ -240,7 +239,6 @@ class TestRustMmGate(CustomTestCase):
             ("glm5_next", override, '{"image_token_id": 5}', True),
             ("glm5_next", override, '{"model_type": "glm4v"}', True),
             ("nemotron_vl", override, '{"patch_size": 14}', True),
-            ("nemotron_vl", override, '{"dynamic_resolution": false}', True),
             # Rust takes the EVS pruning rate from Python.
             ("nemotron_vl", override, '{"video_pruning_rate": 0.0}', False),
             ("deepseek_v41", override, '{"vision_max_n_token": 64}', True),

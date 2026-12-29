@@ -1639,17 +1639,15 @@ impl MmSpec {
     pub(crate) fn modalities(&self) -> Vec<&'static str> {
         use sglang_processor::dynamo_multimodal::processor::Modality;
         use sglang_processor::dynamo_multimodal::registry::build_processor;
-        let Ok(family) = build_processor(self.pipeline.clone()) else {
-            return Vec::new();
-        };
-        let takes = family.capabilities();
+        let takes = build_processor(self.pipeline.clone()).map(|family| family.capabilities());
         [
             ("image", Modality::Image),
             ("video", Modality::Video),
             ("audio", Modality::Audio),
         ]
         .into_iter()
-        .filter_map(|(name, modality)| takes.supports(modality).then_some(name))
+        .filter(|(_, modality)| takes.as_ref().is_ok_and(|takes| takes.supports(*modality)))
+        .map(|(name, _)| name)
         .collect()
     }
 }

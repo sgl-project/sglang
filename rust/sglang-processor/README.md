@@ -118,7 +118,7 @@ PreparedChat::{new, into_text, encode(&dyn TextTokenizer)}
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::kimi_k3_for(model_type, model_source) -> ChatFormatter  // selects `ChatFormatter::KimiK3` or `ChatFormatter::KimiK31`
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
-ChatFormatter::encode_multimodal_request(&ValidatedChat, &default_kwargs) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
+ChatFormatter::encode_multimodal_request(serde_json::Value, &default_kwargs) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::adds_special_tokens_on_encode() -> bool
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
 ChatFormatter::stop_strs() -> Option<OneOrMany<String>>
@@ -205,8 +205,8 @@ native formatters. It keeps Dynamo's segments so Kimi K3 can encode with
 `encode_segments`. Jinja templates render to one string, since SGLang tokenizes
 the rendered prompt whole: a control-token spelling in request text encodes as
 that control token, Harmony templates included.
-`render_request` (along with the multimodal entry point
-`render_request_with_media`) takes the SGLang
+`render_request` (along with the multimodal entry points
+`render_request_with_media` and `encode_multimodal_request`) takes the SGLang
 request body, validates effective tool declarations, `tool_choice`, and Draft
 2020-12 tool `parameters` schemas (declining `pattern`/`patternProperties`
 regex keywords to Python unless `allow_unverified_schema_regex` is set), and

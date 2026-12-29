@@ -152,7 +152,18 @@ impl Runnable for TokenizerWorker {
                         // As Python, an empty prompt is a 400, not a tokenize error's 500.
                         None => match g.text.as_deref().unwrap_or("") {
                             "" => Err(Error::Validation("prompt cannot be empty".into())),
-                            text => widen(self.tokenizer.encode(text, true)),
+                            text => {
+                                let ids = self.tokenizer.encode(text, true);
+                                // As Python's `_prompt_starts_with_added_bos`: a media prompt
+                                // that already has its BOS gets no second one.
+                                let bos = self.tokenizer.bos_token_id().filter(|_| g.mm.is_some());
+                                match (bos, &ids) {
+                                    (Some(bos), Ok(ids)) if ids.starts_with(&[bos, bos]) => {
+                                        widen(self.tokenizer.encode(text, false))
+                                    }
+                                    _ => widen(ids),
+                                }
+                            }
                         },
                     }
                 });
@@ -181,7 +192,7 @@ impl Runnable for TokenizerWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::request::{GenerateRequest, RenderedChat, RequestKind};
+    use crate::message::request::{GenerateRequest, MmData, RenderedChat, RequestKind};
     use crate::message::response::ResponseSink;
     use crate::message::sampling::SamplingParams;
     use crate::utils::fsm::{AfterTokenize, RequestState};
@@ -392,24 +403,30 @@ mod tests {
     }
 
     /// One id per text (its length), after a BOS (id 0) when specials are
-    /// added — like an HF tokenizer whose post-processor prepends one.
+    /// added — like an HF tokenizer whose post-processor prepends one — and
+    /// another for a leading `<s>`.
     struct MarkedTokenizer;
     impl TextTokenizer for MarkedTokenizer {
         fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, ProcessorError> {
             let bos = add_special_tokens.then_some(0);
+            let (written, text) = match text.strip_prefix("<s>") {
+                Some(rest) => (Some(0), rest),
+                None => (None, text),
+            };
             let text = (!text.is_empty()).then_some(text.len() as i32);
-            Ok(bos.into_iter().chain(text).collect())
+            Ok(bos.into_iter().chain(written).chain(text).collect())
         }
         fn bos_token_id(&self) -> Option<i32> {
             Some(0)
         }
     }
 
-    /// Plain text keeps the tokenizer's specials; a rendered chat encodes without
-    /// them (Python's `add_special_tokens=False`), and its continuation loses its BOS.
+    /// Plain text keeps the tokenizer's specials, except a second BOS on a media prompt; a
+    /// rendered chat encodes without them (Python's `add_special_tokens=False`), and its
+    /// continuation loses its BOS.
     #[test]
     fn rendered_prompts_encode_without_specials() {
-        let run = |chat_prompt: Option<Box<RenderedChat>>| {
+        let run = |text: &str, mm: Option<Box<MmData>>, chat_prompt: Option<Box<RenderedChat>>| {
             let kept = crate::message::request::PromptTokenIdsSlot::default();
             let (req_tx, req_rx) = flume::unbounded::<Request>();
             let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
@@ -422,7 +439,8 @@ mod tests {
                     sink: ResponseSink::Local(tokio::sync::mpsc::channel(4).0),
                     kind: RequestKind::Generate(Box::new(GenerateRequest {
                         rid: "1".into(),
-                        text: Some("hi".into()),
+                        text: Some(text.into()),
+                        mm,
                         chat_prompt,
                         chat_prompt_ids: Some(kept.clone()),
                         ..Default::default()
@@ -441,13 +459,16 @@ mod tests {
             (g.input_ids.clone().expect("tokenized"), kept.get().cloned())
         };
         assert_eq!(
-            run(None),
+            run("hi", None, None),
             (vec![0, 2], None),
             "plain text prompts keep specials"
         );
+        assert_eq!(run("<s>hi", None, None).0, vec![0, 0, 2]);
+        assert_eq!(run("<s>hi", Some(Default::default()), None).0, vec![0, 2]);
+        assert_eq!(run("hi", Some(Default::default()), None).0, vec![0, 2]);
         let chat = RenderedChat::new(RenderedPrompt::text("hi".into()), "abc".into());
         assert_eq!(
-            run(Some(Box::new(chat))),
+            run("hi", None, Some(Box::new(chat))),
             (vec![2, 3], Some([2, 3].into())),
             "chat and continuation lose it too, and a dump is told the ids"
         );
