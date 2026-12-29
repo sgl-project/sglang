@@ -1092,12 +1092,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 continue
             if len(layer.lora_weights_list) != 1:
                 return None
-            if (
-                layer.lora_A is None
-                or layer.lora_B is None
-                or layer.lora_path != path
-                or layer.strength != strength
-            ):
+            if layer.lora_A is None or layer.lora_B is None or layer.lora_path != path:
                 return None
             active_count += 1
 
@@ -1105,7 +1100,10 @@ class LoRAPipeline(ComposedPipelineBase):
             return None
 
         for name, layer in lora_layers.items():
-            layer.disable_lora = not _has_lora_pair(adapter, name)
+            active = _has_lora_pair(adapter, name)
+            if active and layer.strength != strength:
+                layer.set_dynamic_strength(strength)
+            layer.disable_lora = not active
 
         return active_count
 

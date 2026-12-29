@@ -1,7 +1,6 @@
 import json
 import math
 import os
-from collections.abc import Mapping
 from typing import Literal
 
 import msgspec
@@ -643,21 +642,16 @@ class _LTX2LoRASwitchPlan(msgspec.Struct, frozen=True):
 
 def _plan_ltx2_lora_phase_switch(
     *,
-    phase: str,
+    phase: Literal["stage1", "stage2"],
     distilled_lora_strength: float,
-    distilled_lora_path: str | None,
+    distilled_lora_path: str,
     stage1_lora_path: str | None,
     stage1_lora_scale: float,
     stage1_distilled_base_strength: float | None,
     use_premerged_stage2: bool,
-    target_distilled_strengths: Mapping[str, float],
+    resident_target_matches: bool,
     merge_weights_for_phase: bool | None,
 ) -> _LTX2LoRASwitchPlan:
-    if phase not in ("stage1", "stage2"):
-        raise ValueError(f"Unknown LTX2 two-stage LoRA phase: {phase}")
-    if distilled_lora_path is None:
-        return _LTX2LoRASwitchPlan(target="transformer", action="noop")
-
     if stage1_distilled_base_strength is not None:
         # Express any phase or override strength as a dynamic delta on the
         # premerged base so single-request overrides never disable the fast path.
@@ -679,11 +673,7 @@ def _plan_ltx2_lora_phase_switch(
         if (phase == "stage2" and use_premerged_stage2)
         else "transformer"
     )
-    if (
-        use_premerged_stage2
-        and stage1_lora_path is None
-        and target_distilled_strengths.get(target) == distilled_lora_strength
-    ):
+    if resident_target_matches:
         return _LTX2LoRASwitchPlan(target=target, action="noop")
 
     nicknames: list[str] = []
@@ -790,7 +780,6 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
         self._stage1_lora_scale = float(server_args.lora_scale)
         self._active_lora_signature = None
         self._use_premerged_stage2_transformer = False
-        self._target_distilled_lora_strength: dict[str, float] = {"transformer": 0.0}
         # set when original mode merges stage-1 distilled LoRA into the DiT base
         # once at init (see _maybe_merge_stage1_distilled_into_base).
         self._stage1_distilled_in_base = False
@@ -826,9 +815,6 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
             target="transformer_2",
             strength=self.STAGE_2_DISTILLED_LORA_STRENGTH,
             merge_weights=True,
-        )
-        self._target_distilled_lora_strength["transformer_2"] = float(
-            self.STAGE_2_DISTILLED_LORA_STRENGTH
         )
 
     def _can_merge_stage1_distilled_into_base(self, server_args: ServerArgs) -> bool:
@@ -881,12 +867,42 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
 
         self._stage1_distilled_in_base = True
         self._stage1_distilled_base_strength = strength
-        self._target_distilled_lora_strength["transformer"] = strength
         self._active_lora_signature = None
         logger.info(
             "Merged LTX-2 stage-1 distilled LoRA (strength=%.4f) into the DiT base; "
             "stage-2 uses a dynamic delta to avoid per-request merge/unmerge.",
             strength,
+        )
+
+    def _invalidate_lora_conditioning(self):
+        # Clear cached phase signature whenever any LoRA control call mutates
+        # transformer weights (including external /v1/unmerge_lora_weights).
+        self._active_lora_signature = None
+        super()._invalidate_lora_conditioning()
+
+    def _resident_target_matches_distilled_lora(
+        self,
+        *,
+        phase: Literal["stage1", "stage2"],
+        distilled_lora_strength: float,
+    ) -> bool:
+        target = "transformer_2" if phase == "stage2" else "transformer"
+        lora_layers = (
+            self.lora_layers_transformer_2
+            if target == "transformer_2"
+            else self.lora_layers
+        )
+        effective = self._is_lora_effective_for_module(target, lora_layers)
+        if distilled_lora_strength == 0.0:
+            return not effective and self.cur_adapter_config.get(target) is None
+        nickname = (
+            "ltx2_stage1_distilled" if phase == "stage1" else "ltx2_stage2_distilled"
+        )
+        return (
+            effective
+            and self.cur_adapter_config.get(target)
+            == ([nickname], [distilled_lora_strength])
+            and self.loaded_adapter_paths.get(nickname) == self._distilled_lora_path
         )
 
     def should_skip_ltx2_lora_switch_stage(self) -> bool:
@@ -899,25 +915,35 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
             and self._ltx2_residency.mode == "resident"
         )
 
+    def _default_stage_distilled_lora_strength(self, phase: str) -> float:
+        if phase == "stage1":
+            return float(self.STAGE_1_DISTILLED_LORA_STRENGTH)
+        if phase == "stage2":
+            return float(self.STAGE_2_DISTILLED_LORA_STRENGTH)
+        raise ValueError(f"Unknown LTX2 two-stage LoRA phase: {phase}")
+
     def _get_stage_distilled_lora_strength(
         self, phase: str, batch: Req | None
     ) -> float:
-        if phase == "stage1":
-            default_strength = self.STAGE_1_DISTILLED_LORA_STRENGTH
-            extra_key = "ltx2_distilled_lora_strength_stage_1"
-        elif phase == "stage2":
-            default_strength = self.STAGE_2_DISTILLED_LORA_STRENGTH
-            extra_key = "ltx2_distilled_lora_strength_stage_2"
-        else:
-            raise ValueError(f"Unknown LTX2 two-stage LoRA phase: {phase}")
-
+        default_strength = self._default_stage_distilled_lora_strength(phase)
         if batch is None:
-            return float(default_strength)
-
+            return default_strength
+        extra_key = (
+            "ltx2_distilled_lora_strength_stage_1"
+            if phase == "stage1"
+            else "ltx2_distilled_lora_strength_stage_2"
+        )
         request_strength = batch.extra.get(extra_key)
         if request_strength is None:
-            return float(default_strength)
+            return default_strength
         return float(request_strength)
+
+    def uses_nondefault_phase_lora(self, phase: str, batch: Req | None) -> bool:
+        if self._distilled_lora_path is None:
+            return False
+        return self._get_stage_distilled_lora_strength(
+            phase, batch
+        ) != self._default_stage_distilled_lora_strength(phase)
 
     def switch_lora_phase(self, phase: str, batch: Req | None = None) -> None:
         # A pre-distilled DiT has no LoRA to switch to and runs the same
@@ -938,6 +964,14 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
         ):
             merge_weights_for_phase = self._should_merge_lora_for_phase(phase)
 
+        resident_target_matches = (
+            self._use_premerged_stage2_transformer
+            and self._stage1_lora_path is None
+            and self._resident_target_matches_distilled_lora(
+                phase=phase,
+                distilled_lora_strength=distilled_lora_strength,
+            )
+        )
         plan = _plan_ltx2_lora_phase_switch(
             phase=phase,
             distilled_lora_strength=distilled_lora_strength,
@@ -950,7 +984,7 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
                 else None
             ),
             use_premerged_stage2=self._use_premerged_stage2_transformer,
-            target_distilled_strengths=self._target_distilled_lora_strength,
+            resident_target_matches=resident_target_matches,
             merge_weights_for_phase=merge_weights_for_phase,
         )
         if plan.action == "set_lora":
@@ -966,7 +1000,6 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
         elif plan.action == "deactivate":
             self.deactivate_lora_weights(target=plan.target)
 
-        self._target_distilled_lora_strength[plan.target] = distilled_lora_strength
         self._active_lora_signature = phase_signature
 
     def create_pipeline_stages(self, server_args: ServerArgs):

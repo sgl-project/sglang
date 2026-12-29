@@ -459,15 +459,6 @@ def _declared_sequence_element_types(
     )
 
 
-def _parse_json_scalar(value: Any) -> Any:
-    if not isinstance(value, str):
-        return value
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return value
-
-
 def _parse_typed_multipart_items(
     field_name: str,
     raw_values: list[Any],
@@ -477,7 +468,7 @@ def _parse_typed_multipart_items(
 ) -> list[Any]:
     parsed: list[Any] = []
     for item in raw_values:
-        result = coerce(_parse_json_scalar(item))
+        result = coerce(parse_form_extra_value(item))
         if result is None:
             raise _bad_request(
                 f"{field_name} elements must be {expected_label}, got {item!r}"
@@ -522,13 +513,6 @@ def parse_multipart_list_values(
                 and math.isfinite(v)
                 else None
             ),
-        )
-    if element_types == {bool}:
-        return _parse_typed_multipart_items(
-            field_name,
-            raw_values,
-            expected_label="booleans",
-            coerce=lambda v: v if isinstance(v, bool) else None,
         )
     if element_types <= {dict, list}:
         return [parse_form_extra_value(item) for item in raw_values]

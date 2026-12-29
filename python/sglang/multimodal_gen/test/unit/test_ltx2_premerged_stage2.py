@@ -1,10 +1,162 @@
 import unittest
+from collections import defaultdict
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import torch
+
+from sglang.multimodal_gen.configs.sample.ltx_2 import LTX23HQSamplingParams
+from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
 from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
+    LTX2TwoStageHQPipeline,
     LTX2TwoStageResidencyController,
-    _plan_ltx2_lora_phase_switch,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising import (
+    LTX2DenoisingContext,
+    LTX2DenoisingStage,
+)
+
+_RANK_PATCH = "sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline.dist.get_rank"
+_DISTILLED_PATH = "/distilled.safetensors"
+
+
+class _TinyDiT(torch.nn.Module):
+    def __init__(self, weight: torch.Tensor) -> None:
+        super().__init__()
+        base = torch.nn.Linear(weight.shape[1], weight.shape[0], bias=False)
+        with torch.no_grad():
+            base.weight.copy_(weight)
+        self.linear = wrap_with_lora_layer(base, lora_rank=1, lora_alpha=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x)
+
+
+class _DummyScheduler:
+    def __init__(self) -> None:
+        self.begin_index: int | None = None
+
+    def set_begin_index(self, begin_index: int = 0) -> None:
+        self.begin_index = begin_index
+
+
+class _CapturedGraphRunner:
+    """Minimal stand-in for BCG: freezes warmup output and replays it unchanged."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        self.model = model
+        self.captured_output: torch.Tensor | None = None
+        self.replays = 0
+
+    def capture(self, **kwargs) -> bool:
+        self.captured_output = self.model(**kwargs).detach().clone()
+        return True
+
+    def __call__(self, **kwargs) -> torch.Tensor:
+        if self.captured_output is not None:
+            self.replays += 1
+            return self.captured_output.clone()
+        return self.model(**kwargs)
+
+
+class _HarnessLTX2HQPipeline(LTX2TwoStageHQPipeline):
+    def __init__(
+        self,
+        *,
+        mode: str,
+        base_weight: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+    ) -> None:
+        self._stages = []
+        self._stage_name_mapping = {}
+        self.server_args = SimpleNamespace(
+            lora_alpha=None,
+            lora_merge_mode="merge",
+            model_path="/model",
+            ltx2_two_stage_device_mode=mode,
+            pipeline_class_name="LTX2TwoStageHQPipeline",
+            enable_cfg_parallel=False,
+            use_fsdp_inference=False,
+            quantization=None,
+        )
+        self.dit_1 = _TinyDiT(base_weight)
+        self.modules = {"transformer": self.dit_1}
+        self.lora_layers = {"linear": self.dit_1.linear}
+        self.lora_layers_transformer_2 = {}
+        self.lora_layers_critic = {}
+        self.dit_2: _TinyDiT | None = None
+        if mode == "resident":
+            self.dit_2 = _TinyDiT(base_weight)
+            self.modules["transformer_2"] = self.dit_2
+            self.lora_layers_transformer_2 = {"linear": self.dit_2.linear}
+
+        self.refinement_stage = SimpleNamespace(transformer=self.dit_1)
+        self._stage_name_mapping["LTX2RefinementStage"] = self.refinement_stage
+
+        self.lora_initialized = True
+        self.lora_adapters = defaultdict(dict)
+        self.loaded_adapter_paths = {}
+        self.loaded_adapter_files = {}
+        self.loaded_adapter_configs = {}
+        self.loaded_adapter_fingerprints = {}
+        self.loaded_adapter_alphas = {}
+        for nickname in ("ltx2_stage1_distilled", "ltx2_stage2_distilled"):
+            self.lora_adapters[nickname]["linear.lora_A"] = lora_a.clone()
+            self.lora_adapters[nickname]["linear.lora_B"] = lora_b.clone()
+            self.loaded_adapter_paths[nickname] = _DISTILLED_PATH
+            self.loaded_adapter_alphas[nickname] = None
+        self.cur_adapter_name = {}
+        self.cur_adapter_path = {}
+        self.cur_adapter_strength = {}
+        self.cur_adapter_config = {}
+        self.is_lora_merged = {}
+
+        self._distilled_lora_path = _DISTILLED_PATH
+        self._stage1_lora_path = None
+        self._stage1_lora_scale = 1.0
+        self._active_lora_signature = None
+        self._stage1_distilled_in_base = False
+        self._stage1_distilled_base_strength = None
+
+        self._ltx2_residency = LTX2TwoStageResidencyController(self, self.server_args)
+        self._use_premerged_stage2_transformer = (
+            self._ltx2_residency.should_use_premerged
+        )
+        if mode == "resident":
+            with patch(_RANK_PATCH, return_value=0):
+                self.set_lora(
+                    lora_nickname="ltx2_stage2_distilled",
+                    lora_path=self._distilled_lora_path,
+                    target="transformer_2",
+                    strength=self.STAGE_2_DISTILLED_LORA_STRENGTH,
+                    merge_weights=True,
+                )
+            self._ltx2_residency._active_phase = "stage1"
+            self._ltx2_residency._sync_refinement_stage_transformer("stage1")
+        else:
+            with patch(_RANK_PATCH, return_value=0):
+                self._maybe_merge_stage1_distilled_into_base(self.server_args)
+
+    @staticmethod
+    def _should_merge_stage2_distilled_lora(server_args) -> bool:
+        del server_args
+        return True
+
+    def _temporarily_disable_offload(self, *args, **kwargs):
+        return nullcontext([])
+
+
+def _hq_batch(stage1: float = 0.25, stage2: float = 0.5) -> Req:
+    params = LTX23HQSamplingParams(
+        distilled_lora_strength_stage_1=stage1,
+        distilled_lora_strength_stage_2=stage2,
+    )
+    req = Req(sampling_params=params)
+    params.apply_request_extra(req)
+    return req
 
 
 def _controller(
@@ -19,6 +171,16 @@ def _controller(
 
 
 class TestLTX2PremergedStage2(unittest.TestCase):
+    def setUp(self):
+        self.base_weight = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        self.lora_a = torch.tensor([[1.0, -1.0]])
+        self.lora_b = torch.tensor([[2.0], [1.0]])
+        self.delta_weight = self.lora_b @ self.lora_a
+        self.x = torch.tensor([[2.0, -1.0]])
+
+    def _expected(self, strength: float) -> torch.Tensor:
+        return self.x @ (self.base_weight + strength * self.delta_weight).T
+
     def test_resident_mode_premerges_the_distilled_lora(self):
         self.assertTrue(
             _controller("resident", distilled_lora="lora").should_use_premerged
@@ -41,88 +203,152 @@ class TestLTX2PremergedStage2(unittest.TestCase):
             ).should_use_premerged
         )
 
-    @staticmethod
-    def _plan(
-        phase: str,
-        strength: float,
-        *,
-        strengths: dict[str, float],
-        use_premerged_stage2: bool,
-        base_strength: float | None = None,
+    def test_resident_hq_stage2_override_updates_transformer_2_and_recovers(self):
+        """Resident HQ stage-2 overrides must update transformer_2 weights and restore default strength on the next request."""
+        pipeline = _HarnessLTX2HQPipeline(
+            mode="resident",
+            base_weight=self.base_weight,
+            lora_a=self.lora_a,
+            lora_b=self.lora_b,
+        )
+        default_req = _hq_batch(stage1=0.25, stage2=0.5)
+        stage2_zero_req = _hq_batch(stage1=0.25, stage2=0.0)
+        stage1_zero_req = _hq_batch(stage1=0.0, stage2=0.5)
+
+        with patch(_RANK_PATCH, return_value=0):
+            # Default request merges 0.25 on transformer and keeps 0.5 on transformer_2.
+            pipeline.switch_lora_phase("stage1", default_req)
+            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+            pipeline.switch_lora_phase("stage2", default_req)
+            self.assertIs(pipeline.refinement_stage.transformer, pipeline.dit_2)
+            torch.testing.assert_close(
+                pipeline.refinement_stage.transformer(self.x), self._expected(0.5)
+            )
+
+            # Overriding stage 2 to 0.0 must deactivate transformer_2 without touching transformer.
+            pipeline.switch_lora_phase("stage1", stage2_zero_req)
+            pipeline.switch_lora_phase("stage2", stage2_zero_req)
+            self.assertIs(pipeline.refinement_stage.transformer, pipeline.dit_2)
+            torch.testing.assert_close(
+                pipeline.refinement_stage.transformer(self.x), self._expected(0.0)
+            )
+            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+
+            # Next default request must re-merge 0.5 onto transformer_2.
+            pipeline.switch_lora_phase("stage1", default_req)
+            pipeline.switch_lora_phase("stage2", default_req)
+            torch.testing.assert_close(
+                pipeline.refinement_stage.transformer(self.x), self._expected(0.5)
+            )
+
+            # Overriding stage 1 to 0.0 must deactivate transformer instead of short-circuiting.
+            pipeline.switch_lora_phase("stage1", stage1_zero_req)
+            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.0))
+            torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.5))
+
+    def test_resident_hq_restores_adapter_after_external_unmerge(self):
+        """External unmerge_lora_weights must not leave resident phase switching returning stale noop."""
+        pipeline = _HarnessLTX2HQPipeline(
+            mode="resident",
+            base_weight=self.base_weight,
+            lora_a=self.lora_a,
+            lora_b=self.lora_b,
+        )
+        default_req = _hq_batch(stage1=0.25, stage2=0.5)
+
+        with patch(_RANK_PATCH, return_value=0):
+            pipeline.switch_lora_phase("stage1", default_req)
+            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+
+            pipeline.unmerge_lora_weights(target="transformer")
+            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.0))
+
+            # The next default stage-1 request must restore the 0.25 distilled adapter.
+            pipeline.switch_lora_phase("stage1", default_req)
+            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+
+            pipeline.switch_lora_phase("stage2", default_req)
+            pipeline.unmerge_lora_weights(target="transformer_2")
+            torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.0))
+
+            pipeline.switch_lora_phase("stage2", default_req)
+            torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.5))
+
+    def test_original_hq_stage1_override_bypasses_bcg_and_preserves_base_fast_path(
+        self,
     ):
-        return _plan_ltx2_lora_phase_switch(
-            phase=phase,
-            distilled_lora_strength=strength,
-            distilled_lora_path="distilled.safetensors",
-            stage1_lora_path=None,
-            stage1_lora_scale=1.0,
-            stage1_distilled_base_strength=base_strength,
-            use_premerged_stage2=use_premerged_stage2,
-            target_distilled_strengths=strengths,
-            merge_weights_for_phase=True,
+        """Original HQ stage-1 overrides must bypass captured default graphs without disabling _stage1_distilled_in_base."""
+        pipeline = _HarnessLTX2HQPipeline(
+            mode="original",
+            base_weight=self.base_weight,
+            lora_a=self.lora_a,
+            lora_b=self.lora_b,
         )
+        self.assertTrue(pipeline._stage1_distilled_in_base)
+        committed_base = pipeline.dit_1.linear.weight.detach().clone()
 
-    def test_resident_hq_stage2_override_targets_transformer_2_and_recovers(self):
-        """Stage-2 overrides in resident HQ must update transformer_2 without leaving stale short-circuit state."""
-        strengths = {"transformer": 0.25, "transformer_2": 0.5}
-
-        # Overriding stage 2 to 0.0 must deactivate transformer_2, not transformer.
-        deactivate_plan = self._plan(
-            "stage2", 0.0, strengths=strengths, use_premerged_stage2=True
+        stage = LTX2DenoisingStage(
+            transformer=pipeline.dit_1,
+            scheduler=_DummyScheduler(),
+            pipeline=pipeline,
         )
-        self.assertEqual(deactivate_plan.action, "deactivate")
-        self.assertEqual(deactivate_plan.target, "transformer_2")
-        strengths[deactivate_plan.target] = 0.0
+        runner = _CapturedGraphRunner(pipeline.dit_1)
+        stage._maybe_get_bcg_runner = lambda _model: runner
 
-        # Next default request (0.5) must re-merge onto transformer_2, not short-circuit.
-        restore_plan = self._plan(
-            "stage2", 0.5, strengths=strengths, use_premerged_stage2=True
-        )
-        self.assertEqual(restore_plan.action, "set_lora")
-        self.assertEqual(restore_plan.target, "transformer_2")
-        self.assertEqual(restore_plan.targets, ("transformer_2",))
-        self.assertEqual(restore_plan.strengths, (0.5,))
-        self.assertIs(restore_plan.merge_weights, True)
-        strengths[restore_plan.target] = 0.5
+        default_req = _hq_batch(stage1=0.25, stage2=0.5)
+        override_req = _hq_batch(stage1=0.125, stage2=0.5)
+        step = SimpleNamespace(current_model=pipeline.dit_1)
 
-        # Subsequent default request short-circuits once transformer_2 holds 0.5 again.
-        noop_plan = self._plan(
-            "stage2", 0.5, strengths=strengths, use_premerged_stage2=True
-        )
-        self.assertEqual(noop_plan.action, "noop")
-        self.assertEqual(noop_plan.target, "transformer_2")
+        def run_stage1(req: Req, *, is_warmup: bool) -> torch.Tensor:
+            ctx = LTX2DenoisingContext(
+                latents=self.x,
+                timesteps=torch.tensor([1.0]),
+                scheduler=_DummyScheduler(),
+                extra_step_kwargs={},
+                target_dtype=torch.float32,
+                autocast_enabled=False,
+                num_inference_steps=1,
+                num_warmup_steps=0,
+                image_kwargs={},
+                pos_cond_kwargs={},
+                neg_cond_kwargs={},
+                boundary_timestep=None,
+                z=None,
+                reserved_frames_mask=None,
+                seq_len=None,
+                guidance=None,
+                audio_scheduler=_DummyScheduler(),
+                stage="stage1",
+                is_warmup=is_warmup,
+            )
+            stage._before_denoising_loop(ctx, req, pipeline.server_args)
+            return stage._ltx2_call_current_model(ctx, step, {"x": self.x})
 
-        # Overriding stage 1 from 0.25 to 0.0 must deactivate transformer, not short-circuit.
-        stage1_zero_plan = self._plan(
-            "stage1", 0.0, strengths=strengths, use_premerged_stage2=True
-        )
-        self.assertEqual(stage1_zero_plan.action, "deactivate")
-        self.assertEqual(stage1_zero_plan.target, "transformer")
+        with patch(_RANK_PATCH, return_value=0):
+            # Warmup captures the default 0.25 base-only branch.
+            warmup_out = run_stage1(default_req, is_warmup=True)
+            torch.testing.assert_close(warmup_out, self._expected(0.25))
+            self.assertEqual(runner.replays, 1)
 
-    def test_base_merged_stage1_override_uses_dynamic_delta_without_unmerging(self):
-        """A single stage-1 strength override in original HQ must apply a dynamic delta and preserve base-merged fast path."""
-        override_plan = self._plan(
-            "stage1",
-            0.125,
-            strengths={"transformer": 0.25},
-            use_premerged_stage2=False,
-            base_strength=0.25,
-        )
-        self.assertEqual(override_plan.action, "set_lora")
-        self.assertEqual(override_plan.targets, ("transformer",))
-        self.assertEqual(override_plan.strengths, (-0.125,))
-        self.assertIs(override_plan.merge_weights, False)
+            # A 0.125 override must bypass the captured 0.25 graph and run eagerly with delta -0.125,
+            # while leaving the premerged base weights intact.
+            override_out = run_stage1(override_req, is_warmup=False)
+            torch.testing.assert_close(override_out, self._expected(0.125))
+            self.assertEqual(runner.replays, 1)
+            self.assertTrue(pipeline._stage1_distilled_in_base)
+            torch.testing.assert_close(
+                pipeline.dit_1.linear.weight, committed_base, rtol=0, atol=0
+            )
 
-        # Returning to the default 0.25 strength deactivates the delta back to the base.
-        default_plan = self._plan(
-            "stage1",
-            0.25,
-            strengths={"transformer": 0.125},
-            use_premerged_stage2=False,
-            base_strength=0.25,
-        )
-        self.assertEqual(default_plan.action, "deactivate")
-        self.assertEqual(default_plan.target, "transformer")
+            # Stage 2 still runs dynamic +0.25 delta on the same committed base.
+            pipeline.switch_lora_phase("stage2", override_req)
+            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.5))
+
+            # The next default request returns to the premerged base and reuses the captured graph.
+            restored_out = run_stage1(default_req, is_warmup=False)
+            self.assertEqual(runner.replays, 2)
+            torch.testing.assert_close(restored_out, self._expected(0.25))
+            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
 
 
 if __name__ == "__main__":

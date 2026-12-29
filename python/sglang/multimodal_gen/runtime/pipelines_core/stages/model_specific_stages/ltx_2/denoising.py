@@ -177,6 +177,8 @@ class LTX2DenoisingStage(DenoisingStage):
         "audio_encoder_attention_mask",
     )
 
+    _bypass_bcg_for_phase_lora: bool = False
+
     def __init__(
         self,
         transformer,
@@ -192,6 +194,7 @@ class LTX2DenoisingStage(DenoisingStage):
         self.sampler_name = sampler_name
         # set per request by _prepare_denoising_loop before the cache-dit hook
         self._disable_cache_dit_for_request = False
+        self._bypass_bcg_for_phase_lora = False
         self._ltx2_coords_cache: OrderedDict[
             tuple, tuple[torch.Tensor | None, torch.Tensor | None]
         ] = OrderedDict()
@@ -1638,11 +1641,13 @@ class LTX2DenoisingStage(DenoisingStage):
         tokenizes prompts to a fixed max length, so every serving request
         shares the warmup signatures and no text bucketing is needed.
         """
-        # Dense LTX attention can be captured, so a request that switches its
-        # backend must not replay graphs recorded with the server default.
+        # Dense LTX attention and phase-default LoRA branches can be captured,
+        # so requests that switch backend or distilled phase strength must not
+        # replay graphs recorded with the server default.
         if (
             self._attention_backend_active_override is not None
             or self._skip_softmax_forced_fa
+            or self._bypass_bcg_for_phase_lora
         ):
             return step.current_model(**model_kwargs)
         runner = self._maybe_get_bcg_runner(step.current_model)
@@ -1790,12 +1795,16 @@ class LTX2DenoisingStage(DenoisingStage):
         self, ctx: LTX2DenoisingContext, batch: Req, server_args: ServerArgs
     ) -> None:
         """Reset the mirrored audio scheduler before the shared loop begins."""
+        self._bypass_bcg_for_phase_lora = False
         if is_ltx2_two_stage_pipeline_name(
             server_args.pipeline_class_name
         ) and ctx.stage in ("stage1", "stage2"):
             pipeline = self.pipeline() if self.pipeline else None
             if pipeline is not None:
                 pipeline.switch_lora_phase(ctx.stage, batch=batch)
+                self._bypass_bcg_for_phase_lora = pipeline.uses_nondefault_phase_lora(
+                    ctx.stage, batch
+                )
         super()._before_denoising_loop(ctx, batch, server_args)
         if ctx.audio_scheduler is None:
             raise ValueError("LTX-2 audio scheduler was not prepared.")
