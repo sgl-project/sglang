@@ -170,8 +170,7 @@ def _is_bootstrapped_poll(req: Req, poll: int) -> bool:
     NIXL moves the room to Transferring once its worker dequeues an early
     cached-prefix chunk queued when transfer info arrived."""
     return poll == KVPoll.WaitingForInput or (
-        poll == KVPoll.Transferring
-        and getattr(req, "cached_prefix_sent_on_transfer_info", False) is True
+        poll == KVPoll.Transferring and req.cached_prefix_sent_on_transfer_info
     )
 
 
@@ -179,12 +178,12 @@ def _can_yield_optimistic_req(scheduler: Scheduler, req: Req) -> bool:
     """Withdraw any unqueued held cached-prefix send before yielding an
     optimistic request; decline the yield if decode's transfer info has
     already landed on any attention TP/CP rank."""
-    if getattr(req, "cached_prefix_sent_on_transfer_info", False) is not True:
+    if not req.cached_prefix_sent_on_transfer_info:
         return True
-    sender = getattr(req, "disagg_kv_sender", None)
+    sender = req.disagg_kv_sender
     if isinstance(sender, CommonKVSender) and not sender.try_withdraw_held_sends(
-        getattr(scheduler, "attn_cp_cpu_group", None),
-        getattr(scheduler, "attn_tp_cpu_group", None),
+        scheduler.attn_cp_cpu_group,
+        scheduler.attn_tp_cpu_group,
     ):
         return False
     req.cached_prefix_sent_on_transfer_info = False
@@ -196,12 +195,12 @@ def _can_send_cached_prefix_on_transfer_info(scheduler: Scheduler, req: Req) -> 
     return (
         get_parallel().pp_size == 1
         and not get_memory().enable_unified_memory
-        and not getattr(scheduler, "enable_staging", False)
-        and getattr(scheduler, "transfer_backend", None)
+        and not scheduler.enable_staging
+        and scheduler.transfer_backend
         in (TransferBackend.MOONCAKE, TransferBackend.NIXL)
-        and isinstance(getattr(req, "disagg_kv_sender", None), CommonKVSender)
+        and isinstance(req.disagg_kv_sender, CommonKVSender)
         and get_disagg().disaggregation_decode_allocation_policy != "prefill_complete"
-        and getattr(req, "cached_prefix_sent_on_transfer_info", False) is not True
+        and not req.cached_prefix_sent_on_transfer_info
         and not is_aborted(req)
         and not should_force_retry(req)
     )
@@ -210,8 +209,11 @@ def _can_send_cached_prefix_on_transfer_info(scheduler: Scheduler, req: Req) -> 
 def _maybe_send_cached_prefix_on_transfer_info(scheduler: Scheduler, req: Req) -> None:
     if not _can_send_cached_prefix_on_transfer_info(scheduler, req):
         return
+    sender: CommonKVSender = req.disagg_kv_sender
+    if sender.conclude_state in (KVPoll.Success, KVPoll.Failed):
+        return
     page_size = scheduler.token_to_kv_pool_allocator.page_size
-    tree_cache = getattr(scheduler, "tree_cache", None)
+    tree_cache = scheduler.tree_cache
     raw_end = req.prefix_len - req.host_hit_length
     cached_end = (
         clamp_kv_send_end(req, tree_cache, end_idx=raw_end)
@@ -226,15 +228,13 @@ def _maybe_send_cached_prefix_on_transfer_info(scheduler: Scheduler, req: Req) -
     ):
         return
 
-    sender: CommonKVSender = req.disagg_kv_sender
-    wait_event = None
-    if get_schedule().launches_before_result:
-        wait_event = scheduler.device_module.Event()
-        wait_event.record(scheduler.forward_stream)
-
-    req.early_send_prefix_end = cached_end
-    req.cached_prefix_sent_on_transfer_info = True
     if sender.kv_mgr.is_dummy_cp_rank:
+        wait_event = None
+        if get_schedule().launches_before_result:
+            wait_event = scheduler.device_module.Event()
+            wait_event.record(scheduler.forward_stream)
+        req.early_send_prefix_end = cached_end
+        req.cached_prefix_sent_on_transfer_info = True
         sender.send_cached_prefix_on_transfer_info(
             np.empty((0,), dtype=np.int32),
             num_kv_tokens=cached_end,
@@ -244,15 +244,39 @@ def _maybe_send_cached_prefix_on_transfer_info(scheduler: Scheduler, req: Req) -
         return
 
     host_indices = _send_takes_host_indices(sender)
-    page_indices, ledger_page_indices = _send_page_indices(
-        scheduler, req, 0, cached_end, host_indices
-    )
+    num_pages = cached_end // page_size
+    prefetched = getattr(req, "disagg_send_prefetch", None)
+    indices_event = None
+    if (
+        host_indices
+        and prefetched is not None
+        and prefetched.start == 0
+        and prefetched.end >= cached_end
+        and prefetched.decode_prefix_len == 0
+        and len(prefetched.pages) >= num_pages
+    ):
+        page_indices = prefetched.pages[:num_pages]
+        ledger_page_indices = prefetched.ledger_pages[:num_pages]
+        indices_event = prefetched.event
+    else:
+        page_indices, ledger_page_indices = _send_page_indices(
+            scheduler, req, 0, cached_end, host_indices
+        )
+        if len(page_indices) == 0:
+            return
+        if host_indices:
+            indices_event = scheduler.device_module.Event()
+            indices_event.record(scheduler.device_module.current_stream())
     if len(page_indices) == 0:
         return
-    indices_event = None
-    if host_indices:
-        indices_event = scheduler.device_module.Event()
-        indices_event.record(scheduler.device_module.current_stream())
+
+    wait_event = None
+    if get_schedule().launches_before_result:
+        wait_event = scheduler.device_module.Event()
+        wait_event.record(scheduler.forward_stream)
+
+    req.early_send_prefix_end = cached_end
+    req.cached_prefix_sent_on_transfer_info = True
     record_network_transfer(
         kv_storage_of(
             scheduler.req_to_token_pool, scheduler.token_to_kv_pool_allocator
@@ -1078,7 +1102,7 @@ class PrefillBootstrapQueue:
         req.disagg_decode_prefix_len = decode_prefix_len
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
-        if getattr(req, "cached_prefix_sent_on_transfer_info", False) is True:
+        if req.cached_prefix_sent_on_transfer_info:
             sent_end = req.early_send_prefix_end
             assert sent_end is not None
             req.start_send_idx = max(decode_prefix_len, sent_end)
@@ -1238,8 +1262,7 @@ class PrefillBootstrapQueue:
             elif _is_bootstrapped_poll(req, poll):
                 if (
                     should_force_retry(req)
-                    and getattr(req, "cached_prefix_sent_on_transfer_info", False)
-                    is not True
+                    and not req.cached_prefix_sent_on_transfer_info
                 ):  # skip checking for testing
                     if not self.ensure_metadata_buffer(req):
                         num_reserved += 1
@@ -1422,8 +1445,7 @@ class SchedulerDisaggregationPrefillMixin:
                 and req.pending_bootstrap
                 and (
                     not should_force_retry(req)
-                    or getattr(req, "cached_prefix_sent_on_transfer_info", False)
-                    is True
+                    or req.cached_prefix_sent_on_transfer_info
                 )
             ):
                 # Optimistic requests reserved a metadata buffer when popped, so
@@ -1993,8 +2015,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if (
                     req.pending_bootstrap
                     and should_force_retry(req)
-                    and getattr(req, "cached_prefix_sent_on_transfer_info", False)
-                    is not True
+                    and not req.cached_prefix_sent_on_transfer_info
                 ):
                     self.optimistic_release_and_requeue(req)
                     advance_logprob_pt(i, req)
@@ -2088,12 +2109,7 @@ class SchedulerDisaggregationPrefillMixin:
                     pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
                     if pacer is not None:
                         pacer.on_prefill_finished(req)
-                    if (
-                        req.pending_bootstrap
-                        and getattr(req, "cached_prefix_sent_on_transfer_info", False)
-                        is not True
-                        and self._can_send_kv_on_transfer_info()
-                    ):
+                    if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
                         if auxiliary_output is None or answered_by_prefill(
                             req,
                             disaggregation_mode=self.disaggregation_mode,
@@ -2273,7 +2289,7 @@ class SchedulerDisaggregationPrefillMixin:
                 and poll != KVPoll.Bootstrapping
             ):
                 if (
-                    poll == KVPoll.WaitingForInput
+                    _is_bootstrapped_poll(req, poll)
                     and req.disagg_kv_sender.consume_dropped_for_decode_prefix()
                 ):
                     req.kv_sent_on_transfer_info = False
@@ -2497,9 +2513,7 @@ class SchedulerDisaggregationPrefillMixin:
             return False
         elif _is_bootstrapped_poll(req, poll):
             if (
-                should_force_retry(req)
-                and getattr(req, "cached_prefix_sent_on_transfer_info", False)
-                is not True
+                should_force_retry(req) and not req.cached_prefix_sent_on_transfer_info
             ):  # test hook
                 return False
             # Metadata buffer was allocated in move_bootstrapped before
@@ -2538,6 +2552,8 @@ class SchedulerDisaggregationPrefillMixin:
     def finish_bootstrap_after_send(self: Scheduler, req: Req) -> None:
         """The room left Bootstrapping with the held send queued, or failed; only
         the bookkeeping is left."""
+        if req.cached_prefix_sent_on_transfer_info and req.disagg_kv_sender is not None:
+            req.disagg_kv_sender.adopt_held_prefix_metrics()
         req.time_stats.set_bootstrap_done_time()
         pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
         if pacer is not None:
@@ -3020,6 +3036,7 @@ class SchedulerDisaggregationPrefillMixin:
         # The checkpoint above already handed the prefill KV to the tree; the
         # request is not finished, so the release only frees the rest.
         release_kv_cache(req, self.tree_cache, checkpoint=False)
+        _drop_send_prefetch(req)
         req.discard_unsent_output()
         req.reset_for_retract()
         req.start_send_idx = 0

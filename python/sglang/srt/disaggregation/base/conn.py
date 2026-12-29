@@ -297,6 +297,9 @@ class BaseKVSender(ABC):
     def adopt_held_prefix_send(self, num_kv_indices: int) -> None:
         pass
 
+    def adopt_held_prefix_metrics(self) -> None:
+        pass
+
     def prefetch_send_indices(self, seq_len: int) -> None:
         """The scheduler is queuing the host copies of the indices this
         request's last send takes, before the forward that computes its KV up

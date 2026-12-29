@@ -413,7 +413,6 @@ class CommonKVManager(BaseKVManager):
     # sender is cleared or the room starts a new lifecycle. Created on first use.
     _send_records: Optional[Dict[int, SendRecord]] = None
     _has_canary_labels = False
-    _pending_held_send_failures: Optional[list] = None
     kv_status_msg_carries_reason: bool = False
     sender_trace_module: Optional[str] = None
     # Sender reports transfer_latency_s (first enqueue -> Success). Otherwise
@@ -432,6 +431,8 @@ class CommonKVManager(BaseKVManager):
     # shard group. Each rank owns a subset of logical KV pages.
     kv_shard_rank: int = 0
     kv_shard_size: int = 1
+    enable_all_cp_ranks_for_transfer: bool = False
+    is_dummy_cp_rank: bool = False
     # QSA prefill KV sharding under CP-TP group sharing: decode pulls KV pages from
     # every CP rank, but GDN/QSA/PLE state and aux only from its rank-matched
     # one (see _is_request_peer).
@@ -921,11 +922,12 @@ class CommonKVManager(BaseKVManager):
         info,
         required_dst_info_num: int,
     ) -> Optional[int]:
+        failures: list = []
         with self._status_lock:
             result = self._record_transfer_info_locked(
-                room, peer_key, info, required_dst_info_num
+                room, peer_key, info, required_dst_info_num, failures
             )
-        self._flush_held_send_failures()
+        self._flush_held_send_failures(failures)
         return result
 
     def _record_transfer_info_locked(
@@ -934,6 +936,7 @@ class CommonKVManager(BaseKVManager):
         peer_key: Hashable,
         info,
         required_dst_info_num: int,
+        failures: Optional[list] = None,
     ) -> Optional[int]:
         closed_rooms = self._closed_rooms
         if closed_rooms is not None and room in closed_rooms:
@@ -947,19 +950,23 @@ class CommonKVManager(BaseKVManager):
         infos[peer_key] = info
         if len(infos) != required_dst_info_num:
             return None
-        return self._on_transfer_info_ready_locked(room)
+        return self._on_transfer_info_ready_locked(room, failures)
 
     def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
+        failures: list = []
         with self._status_lock:
-            result = self._on_transfer_info_ready_locked(bootstrap_room)
-        self._flush_held_send_failures()
+            result = self._on_transfer_info_ready_locked(bootstrap_room, failures)
+        self._flush_held_send_failures(failures)
         return result
 
-    def _on_transfer_info_ready_locked(self, bootstrap_room: int) -> int:
+    def _on_transfer_info_ready_locked(
+        self, bootstrap_room: int, failures: Optional[list] = None
+    ) -> int:
         """Every decode peer of the room sent its transfer info (bootstrap
         thread): record the replica factor and the prefix decode already holds
-        (the first one a peer sets), mark the room WaitingForInput, and queue
-        its held sends. Returns the prefix length. The caller holds _status_lock."""
+        (the first one a non-dummy peer sets), mark the room WaitingForInput,
+        and queue its held sends. Returns the prefix length. The caller holds
+        _status_lock."""
         infos = self.transfer_infos[bootstrap_room]
         self.resolve_kv_replica_factor(infos)
         decode_prefix_len = next(
@@ -976,7 +983,7 @@ class CommonKVManager(BaseKVManager):
             # Opening a room clears stale sends. Save the count afterwards,
             # before workers can retire the transfer info.
             self.send_record(bootstrap_room).label_copies = self._label_copies(infos)
-        self._queue_held_sends_locked(bootstrap_room)
+        self._queue_held_sends_locked(bootstrap_room, failures)
         return decode_prefix_len
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
@@ -1000,6 +1007,7 @@ class CommonKVManager(BaseKVManager):
             and self.request_status.get(room) != KVPoll.Bootstrapping
         ):
             return False
+        failures: list = []
         with self._status_lock:
             status = self.request_status.get(room, KVPoll.Failed)
             if status == KVPoll.Failed:
@@ -1028,18 +1036,21 @@ class CommonKVManager(BaseKVManager):
             # Counted before the bootstrap thread can queue it.
             record.queued += 1
             if status != KVPoll.Bootstrapping:
-                self._queue_held_sends_locked(room)
-        self._flush_held_send_failures()
+                self._queue_held_sends_locked(room, failures)
+        self._flush_held_send_failures(failures)
         return True
 
     def _queue_held_sends(self, room: int) -> None:
         """Queue the room's held sends once it leaves Bootstrapping; a failed or
         cleared room drops them."""
+        failures: list = []
         with self._status_lock:
-            self._queue_held_sends_locked(room)
-        self._flush_held_send_failures()
+            self._queue_held_sends_locked(room, failures)
+        self._flush_held_send_failures(failures)
 
-    def _queue_held_sends_locked(self, room: int) -> None:
+    def _queue_held_sends_locked(
+        self, room: int, failures: Optional[list] = None
+    ) -> None:
         record = (self._send_records or {}).get(room)
         if record is None or not record.held:
             return
@@ -1050,7 +1061,8 @@ class CommonKVManager(BaseKVManager):
             record.queued -= len(record.held)
             record.held = None
             return
-        if self._drop_held_sends_for_decode_prefix(room, record):
+        self._drop_held_sends_for_decode_prefix(room, record)
+        if not record.held:
             return
         held, record.held = record.held, None
         # A dummy rank concludes without transfer info.
@@ -1060,7 +1072,7 @@ class CommonKVManager(BaseKVManager):
         for idx, kv_chunk in enumerate(held):
             if kv_chunk.held_prefix_total_tokens is not None:
                 ready, failed = self._prepare_held_prefix_chunk_locked(
-                    room, record, kv_chunk
+                    room, record, kv_chunk, failures
                 )
                 if failed:
                     record.queued -= len(held) - idx
@@ -1074,6 +1086,7 @@ class CommonKVManager(BaseKVManager):
         room: int,
         record: SendRecord,
         kv_chunk: TransferKVChunk,
+        failures: Optional[list] = None,
     ) -> Tuple[bool, bool]:
         """Validate decode_prefix_len and slice/filter a held cached-prefix chunk.
 
@@ -1099,8 +1112,8 @@ class CommonKVManager(BaseKVManager):
                 f"page size {page_size}"
             )
         elif any(
-            info.decode_prefix_len is not None
-            and info.decode_prefix_len != decode_prefix_len
+            (not info.is_dummy or info.decode_prefix_len is not None)
+            and (info.decode_prefix_len or 0) != decode_prefix_len
             for info in infos.values()
         ):
             reason = (
@@ -1111,11 +1124,8 @@ class CommonKVManager(BaseKVManager):
             self._record_failure_locked(room, reason)
             notification = self._update_status_locked(room, KVPoll.Failed)
             targets = self._room_notify_targets(room)
-            if self._pending_held_send_failures is None:
-                self._pending_held_send_failures = []
-            self._pending_held_send_failures.append(
-                (room, notification, targets, reason)
-            )
+            if failures is not None:
+                failures.append((room, notification, targets, reason))
             return False, True
 
         if decode_prefix_len >= cached_end:
@@ -1125,7 +1135,7 @@ class CommonKVManager(BaseKVManager):
         skip = decode_prefix_len // page_size
         pages = kv_chunk.prefill_kv_indices[skip:]
         index_slice = slice(0, len(pages))
-        if getattr(self, "kv_shard_size", 1) > 1:
+        if self.kv_shard_size > 1:
             if kv_chunk.indices_event is not None:
                 kv_chunk.indices_event.synchronize()
                 kv_chunk.indices_event = None
@@ -1136,7 +1146,7 @@ class CommonKVManager(BaseKVManager):
                 shard_size=self.kv_shard_size,
             )
         elif (
-            getattr(self, "enable_all_cp_ranks_for_transfer", False)
+            self.enable_all_cp_ranks_for_transfer
             and not get_parallel().enable_dsa_cache_layer_split
         ):
             total_pages = (
@@ -1162,15 +1172,10 @@ class CommonKVManager(BaseKVManager):
             record.held_prefix_start_time = time.perf_counter()
         return True, False
 
-    def _flush_held_send_failures(self) -> None:
-        if not self._pending_held_send_failures:
+    def _flush_held_send_failures(self, failures: list) -> None:
+        if not failures:
             return
-        with self._status_lock:
-            pending = self._pending_held_send_failures
-            self._pending_held_send_failures = None
-        if not pending:
-            return
-        for room, notification, targets, reason in pending:
+        for room, notification, targets, reason in failures:
             all_targets = list(targets)
             if notification is not None:
                 endpoints, failed = notification
@@ -1189,7 +1194,7 @@ class CommonKVManager(BaseKVManager):
                 )
 
     def _withdraw_held_sends(self, room: int) -> Tuple[bool, Optional[list]]:
-        if getattr(self, "is_dummy_cp_rank", False):
+        if self.is_dummy_cp_rank:
             return True, None
         with self._status_lock:
             status = self.request_status.get(room, KVPoll.Failed)
@@ -1205,6 +1210,7 @@ class CommonKVManager(BaseKVManager):
     def _restore_held_sends(self, room: int, withdrawn: Optional[list]) -> None:
         if not withdrawn:
             return
+        failures: list = []
         with self._status_lock:
             status = self.request_status.get(room, KVPoll.Failed)
             if status != KVPoll.Failed:
@@ -1212,8 +1218,8 @@ class CommonKVManager(BaseKVManager):
                 record.held = list(withdrawn) + (record.held or [])
                 record.queued += len(withdrawn)
                 if status != KVPoll.Bootstrapping:
-                    self._queue_held_sends_locked(room)
-        self._flush_held_send_failures()
+                    self._queue_held_sends_locked(room, failures)
+        self._flush_held_send_failures(failures)
 
     def try_withdraw_held_sends(
         self, room: int, attn_cp_cpu_group, attn_tp_cpu_group
@@ -1241,7 +1247,9 @@ class CommonKVManager(BaseKVManager):
         return False
 
     def _drop_held_sends_for_decode_prefix(self, room: int, record: SendRecord) -> bool:
-        """Discard held sends built for an empty decode cache under the status lock."""
+        """Discard speculative zero-prefix held sends under _status_lock when
+        decode reports a non-zero cached prefix, while keeping any staged
+        cached-prefix chunks so they can still be sliced and sent."""
         held = record.held
         if (
             not held
@@ -1249,8 +1257,10 @@ class CommonKVManager(BaseKVManager):
             or not any(chunk.speculative_zero_prefix for chunk in held)
         ):
             return False
-        record.held = None
-        record.queued -= len(held)
+        kept = [chunk for chunk in held if chunk.held_prefix_total_tokens is not None]
+        dropped = len(held) - len(kept)
+        record.held = kept or None
+        record.queued -= dropped
         record.dropped_for_decode_prefix = True
         return True
 
@@ -3507,6 +3517,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_state_bytes = 0
         self._transfer_label_bytes = 0
         self._transfer_start_time: Optional[float] = None
+        self._adopted_held_prefix_metrics = False
         self._next_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
         if self.kv_mgr.sender_trace_module and get_observability().enable_trace:
@@ -3645,6 +3656,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_num_kv_indices = 0
         self._transfer_state_bytes = 0
         self._transfer_start_time = None
+        self._adopted_held_prefix_metrics = False
 
     def send_cached_prefix_on_transfer_info(
         self,
@@ -3675,20 +3687,22 @@ class CommonKVSender(BaseKVSender):
 
     def adopt_held_prefix_send(self, num_kv_indices: int) -> None:
         self.curr_idx = num_kv_indices
-        if self.kv_mgr.is_dummy_cp_rank:
+        self.adopt_held_prefix_metrics()
+
+    def adopt_held_prefix_metrics(self) -> None:
+        if self._adopted_held_prefix_metrics or self.kv_mgr.is_dummy_cp_rank:
             return
         with self.kv_mgr._status_lock:
             record = (self.kv_mgr._send_records or {}).get(self.bootstrap_room)
-            if record is None:
+            if record is None or record.held_prefix_num_kv_indices == 0:
                 return
             self._transfer_num_kv_indices += record.held_prefix_num_kv_indices
-            record.held_prefix_num_kv_indices = 0
             if (
                 self._transfer_start_time is None
                 and record.held_prefix_start_time is not None
             ):
                 self._transfer_start_time = record.held_prefix_start_time
-            record.held_prefix_start_time = None
+            self._adopted_held_prefix_metrics = True
 
     def try_withdraw_held_sends(self, attn_cp_cpu_group, attn_tp_cpu_group) -> bool:
         return self.kv_mgr.try_withdraw_held_sends(

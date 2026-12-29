@@ -813,6 +813,7 @@ class TestAllocationIntegration(CustomTestCase):
     def inflight_scheduler(self, reqs):
         scheduler = SchedulerDisaggregationPrefillMixin()
         scheduler._pp_pd_local_result_on = False
+        scheduler.rust_server = None
         scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         scheduler.transfer_backend = TransferBackend.MOONCAKE
         scheduler.tree_cache = Mock()
@@ -2261,6 +2262,7 @@ def _paced_req(
         origin_input_ids=[0] * input_len,
         extend_end=0,
         pending_bootstrap=pending,
+        cached_prefix_sent_on_transfer_info=False,
         to_finish=None,
         finished_reason=None,
         disagg_kv_sender=sender,
@@ -2752,6 +2754,7 @@ class TestEarlyCachedPrefixOnTransferInfo(CustomTestCase):
 
         scheduler = SchedulerDisaggregationPrefillMixin()
         scheduler._pp_pd_local_result_on = False
+        scheduler.rust_server = None
         scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         scheduler.transfer_backend = backend
         scheduler.enable_staging = False
@@ -2895,22 +2898,26 @@ class TestEarlyCachedPrefixOnTransferInfo(CustomTestCase):
                     prefix_chunk.indices_event.recorded_on, "schedule_stream"
                 )
 
-                # Forward result processing must not invoke full-request send_kv_on_transfer_info.
-                scheduler.send_kv_on_transfer_info = Mock(
-                    side_effect=AssertionError(
-                        "unexpected full-request send_kv_on_transfer_info"
-                    )
-                )
+                # Under early policy, forward result parks until transfer-queue poll;
+                # under prefill_start, send_kv_on_transfer_info queues only the suffix
+                # [8, 16) immediately without re-sending [0, 8).
                 result = GenerationBatchResult(
                     next_token_ids=torch.tensor([42]),
                     auxiliary_host_output=object() if with_aux_output else None,
                 )
                 scheduler.process_batch_result_disagg_prefill(batch, result)
-                self.assertEqual(len(puts), 1)
-                self.assertTrue(req.pending_bootstrap)
-
-                # Transfer queue poll finalizes bootstrap and sends only suffix [8, 16).
-                self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+                if policy == "early":
+                    self.assertEqual(len(puts), 1)
+                    self.assertTrue(req.pending_bootstrap)
+                    self.assertEqual(
+                        scheduler.process_disagg_prefill_transfer_queue(), []
+                    )
+                else:
+                    self.assertEqual(len(puts), 2)
+                    self.assertTrue(req.kv_sent_on_transfer_info)
+                    self.assertEqual(
+                        scheduler.process_disagg_prefill_transfer_queue(), []
+                    )
                 self.assertFalse(req.pending_bootstrap)
                 self.assertEqual(len(puts), 2)
                 suffix_chunk, suffix_thread = puts[1]
@@ -3051,6 +3058,39 @@ class TestEarlyCachedPrefixOnTransferInfo(CustomTestCase):
                             required_dst_info_num=2,
                             is_dummy=False,
                             decode_prefix_len=0,
+                        )
+                    ),
+                    mgr._on_transfer(
+                        MooncakeTransferInfo(
+                            room=room,
+                            endpoint="decode",
+                            dst_port=3,
+                            mooncake_session_id="decode:6",
+                            dst_kv_indices=np.array([1, 2], dtype=np.int32),
+                            dst_aux_index=0,
+                            dst_state_indices=[],
+                            required_dst_info_num=2,
+                            is_dummy=False,
+                            decode_prefix_len=4,
+                        )
+                    ),
+                ),
+            ),
+            (
+                "peer_none_vs_nonzero",
+                lambda mgr, room: (
+                    mgr._on_transfer(
+                        MooncakeTransferInfo(
+                            room=room,
+                            endpoint="decode",
+                            dst_port=2,
+                            mooncake_session_id="decode:5",
+                            dst_kv_indices=np.array([1, 2], dtype=np.int32),
+                            dst_aux_index=0,
+                            dst_state_indices=[],
+                            required_dst_info_num=2,
+                            is_dummy=False,
+                            decode_prefix_len=None,
                         )
                     ),
                     mgr._on_transfer(
@@ -3511,6 +3551,157 @@ class TestEarlyCachedPrefixOnTransferInfo(CustomTestCase):
             finally:
                 worker_thread.join(5)
             self.assertEqual(events, ["worker_drained", "kv_released"])
+
+    def test_prefill_start_late_transfer_info_queues_suffix_and_rebuilds_on_decode_hit(
+        self,
+    ):
+        """When Decode is busy (prefill forward ends before TransferInfo arrives),
+        prefill_start stages suffix [8, 16) behind the held prefix [0, 8):
+        - decode_prefix_len=0 queues BOTH prefix and suffix on the bootstrap thread;
+        - decode_prefix_len=4 queues sliced prefix [4, 8) on the bootstrap thread
+          and drops only the speculative zero-prefix suffix for scheduler rebuild."""
+        for decode_prefix_len in (0, 4):
+            with (
+                self.subTest(decode_prefix_len=decode_prefix_len),
+                get_context().override_server_args(
+                    disaggregation_decode_allocation_policy="prefill_start",
+                    disable_overlap_schedule=True,
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+                patch(
+                    "sglang.srt.disaggregation.utils._all_reduce_polls",
+                    side_effect=lambda polls, group: polls,
+                ),
+            ):
+                mgr = self._mooncake_manager(policy="prefill_start")
+                puts = self._puts(mgr)
+                scheduler, req, sender = self._scheduler_and_req(mgr, room=41)
+                move([req], scheduler.prefill_launched_reqs)
+                batch = SimpleNamespace(
+                    reqs=[req],
+                    chunked_req=None,
+                    spec_info=None,
+                    prefill_stats=None,
+                    dp_cooperation_info=None,
+                    is_prefill_only=False,
+                )
+                scheduler.signal_prefill_start_decode_readiness(batch)
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                self.assertEqual(mgr.send_counts(41), (1, 0))
+
+                # Forward completes BEFORE TransferInfo arrives: suffix [8, 16) is
+                # staged as a second held chunk.
+                result = GenerationBatchResult(next_token_ids=torch.tensor([42]))
+                scheduler.process_batch_result_disagg_prefill(batch, result)
+                self.assertTrue(req.kv_sent_on_transfer_info)
+                self.assertEqual(puts, [])
+                self.assertEqual(mgr.send_counts(41), (2, 0))
+
+                # Late TransferInfo lands on the bootstrap thread.
+                self._receive_on_bootstrap_thread(
+                    mgr,
+                    self._transfer_msg(room=41, decode_prefix_len=decode_prefix_len),
+                )
+                if decode_prefix_len == 0:
+                    # Both prefix and suffix are queued immediately on bootstrap thread.
+                    self.assertEqual(len(puts), 2)
+                    self.assertIsNot(puts[0][1], threading.current_thread())
+                    self.assertIsNot(puts[1][1], threading.current_thread())
+                    self.assertEqual(self._chunk_pages(puts[0][0]), [10, 11])
+                    self.assertEqual(self._chunk_pages(puts[1][0]), [12, 13])
+                    self.assertTrue(puts[1][0].is_last_chunk)
+                    self.assertEqual(
+                        scheduler.process_disagg_prefill_transfer_queue(), []
+                    )
+                    self.assertFalse(req.pending_bootstrap)
+                    self.assertEqual(len(puts), 2)
+                    expected_pages = 4
+                else:
+                    # Prefix [4, 8) queued immediately; zero-prefix suffix dropped & rebuilt.
+                    self.assertEqual(len(puts), 1)
+                    self.assertIsNot(puts[0][1], threading.current_thread())
+                    self.assertEqual(self._chunk_pages(puts[0][0]), [11])
+                    self.assertEqual(
+                        scheduler.process_disagg_prefill_transfer_queue(), []
+                    )
+                    self.assertFalse(req.pending_bootstrap)
+                    self.assertEqual(len(puts), 2)
+                    self.assertIs(puts[1][1], threading.current_thread())
+                    self.assertEqual(self._chunk_pages(puts[1][0]), [12, 13])
+                    self.assertTrue(puts[1][0].is_last_chunk)
+                    expected_pages = 3
+
+                mgr.conclude_transfer(
+                    bootstrap_room=41, status=KVPoll.Success, targets=[DECODE]
+                )
+                with patch(
+                    "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
+                ):
+                    done = scheduler.process_disagg_prefill_transfer_queue()
+                self.assertEqual(done, [req])
+                self.assertEqual(
+                    sender.get_transfer_metric().transfer_total_bytes,
+                    expected_pages * 32 + 16,
+                )
+
+    def test_empty_page_indices_and_prefetch_reuse_guards(self):
+        with (
+            get_context().override_server_args(
+                disaggregation_decode_allocation_policy="early",
+                disable_overlap_schedule=False,
+            ),
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+        ):
+            # 1. Empty page_indices leaves Req flags untouched and records no event.
+            mgr = self._mooncake_manager(policy="early")
+            scheduler, req, sender = self._scheduler_and_req(mgr, room=51)
+            events = []
+            scheduler.device_module = SimpleNamespace(
+                Event=lambda: events.append(_StreamEvent()) or events[-1],
+                current_stream=lambda: "schedule_stream",
+            )
+            with patch(
+                "sglang.srt.disaggregation.prefill._send_page_indices",
+                return_value=(
+                    np.empty((0,), dtype=np.int32),
+                    np.empty((0,), dtype=np.int32),
+                ),
+            ):
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+            self.assertFalse(req.cached_prefix_sent_on_transfer_info)
+            self.assertIsNone(req.early_send_prefix_end)
+            self.assertEqual(events, [])
+            self.assertEqual(mgr.send_counts(51), (0, 0))
+
+            # 2. When _prefetch_last_send_indices already copied [0, 16),
+            # maybe_send_cached_prefix slices prefetched pages and reuses its event.
+            from sglang.srt.disaggregation.prefill import _SendPrefetch
+
+            prefetched_event = _StreamEvent()
+            prefetched_pages = torch.tensor([10, 11, 12, 13], dtype=torch.int32)
+            req.disagg_send_prefetch = _SendPrefetch(
+                start=0,
+                end=16,
+                decode_prefix_len=0,
+                pages=prefetched_pages,
+                ledger_pages=prefetched_pages,
+                state=([], [], []),
+                event=prefetched_event,
+            )
+            puts = self._puts(mgr)
+            with patch(
+                "sglang.srt.disaggregation.prefill._send_page_indices",
+                side_effect=AssertionError("should reuse prefetched pages"),
+            ):
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+            self.assertTrue(req.cached_prefix_sent_on_transfer_info)
+            self._receive_on_bootstrap_thread(
+                mgr, self._transfer_msg(room=51, decode_prefix_len=0)
+            )
+            self.assertEqual(len(puts), 1)
+            self.assertEqual(self._chunk_pages(puts[0][0]), [10, 11])
+            self.assertIs(puts[0][0].indices_event, prefetched_event)
 
 
 if __name__ == "__main__":
