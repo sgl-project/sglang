@@ -60,6 +60,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_gfx95_supported,
     _is_hip,
     _is_musa,
+    _is_npu,
     _is_sail,
     _is_xpu,
 )
@@ -163,6 +164,35 @@ def bcg_dcp_extend_kv_gather(
 if _is_cuda:
     from sglang.kernels.ops.gemm import bmm_fp8
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+
+def _can_use_npu_transpose_bmm(module, x: torch.Tensor, weight: torch.Tensor) -> bool:
+    # Restrict the fused path to measured large BF16 shapes. Small decode
+    # batches are faster with the existing bmm path.
+    return (
+        module.use_npu_transpose_bmm
+        and x.device.type == "npu"
+        and weight.device == x.device
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.ndim == weight.ndim == 3
+        and x.shape[0] in (1024, 4096)
+        and x.shape[1] == weight.shape[0]
+        and x.shape[1] in (32, 64)
+        and x.shape[2] == weight.shape[1]
+        and weight.shape[1:] in ((192, 512), (512, 256))
+        and is_npu_arch35()
+        and hasattr(torch.ops.npu, "npu_transpose_batchmatmul")
+    )
+
+
+def _npu_transpose_bmm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # [tokens, heads, K] x [heads, K, N] -> [tokens, heads, N].
+    return torch.ops.npu.npu_transpose_batchmatmul.default(
+        x.contiguous(), weight, perm_x1=[1, 0, 2]
+    )
+
 
 def _can_fuse_mla_qka_rmsnorm(module, q: torch.Tensor, k_nope: torch.Tensor) -> bool:
     if (
@@ -245,6 +275,7 @@ class DeepseekMLAForwardMixin:
     # materialized: disables deferred BMM fusion and born-FP8 query packing.
     # Applies only to this mixin's absorbed path, not MLA_ROCM.
     needs_unfused_mla_qkv = False
+    use_npu_transpose_bmm = False
     # DSA decode capture: run q_b_proj, the absorbed q and the KV write on
     # alt_stream under the indexer instead of only q_b_proj before it.
     dsa_decode_absorb_under_indexer = False
@@ -948,6 +979,9 @@ class DeepseekMLAForwardMixin:
                         self.w_scale,
                         torch.bfloat16,
                     )
+            elif _is_npu and _can_use_npu_transpose_bmm(self, q_nope, self.w_kc):
+                # Match the head-major view expected by the common transpose below.
+                q_nope_out = _npu_transpose_bmm(q_nope, self.w_kc).transpose(0, 1)
             else:
                 q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
 
@@ -1410,6 +1444,8 @@ class DeepseekMLAForwardMixin:
                 attn_output.to(torch.bfloat16).transpose(0, 1), self.w_vc
             )
             attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
+        elif _is_npu and _can_use_npu_transpose_bmm(self, attn_output, self.w_vc):
+            attn_bmm_output = _npu_transpose_bmm(attn_output, self.w_vc).flatten(1, 2)
         else:
             attn_bmm_output = torch.empty(
                 (attn_output.shape[0], self.num_local_heads * self.v_head_dim),
