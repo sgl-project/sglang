@@ -1,5 +1,6 @@
 """Under FCFS, a retracted request re-enters the waiting queue at its original
-arrival position, ahead of requests that arrived after it."""
+arrival position, ahead of requests that arrived after it. Pause retract and
+priority queue-limit eviction keep that same arrival order."""
 
 from array import array
 from types import SimpleNamespace
@@ -17,9 +18,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
+from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
+from sglang.test.scheduler_test_utils import idle_sampling_params_pool, leaving_retirer
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 def _make_req(rid: str, recv_time: float, *, priority: int | None = None) -> Req:
@@ -39,22 +44,35 @@ def _make_scheduler(
     *,
     schedule_policy: str = "fcfs",
     enable_priority_scheduling: bool = False,
+    max_queued_requests: int | None = None,
 ) -> SimpleNamespace:
     """Minimal scheduler surface for the real `_add_request_to_queue` path."""
-    return SimpleNamespace(
+    scheduler = SimpleNamespace(
         _flush_linker_ingress_batch=lambda: None,
         _uses_pp_linker_boundary=lambda: False,
         invariant_checker=SimpleNamespace(expect_output=lambda req: None),
         _set_or_validate_priority=lambda req: True,
         disaggregation_mode=DisaggregationMode.NULL,
-        _abort_on_queued_limit=lambda req: False,
         _prefetch_kvcache=lambda req: None,
         uocr_runtime=None,
         waiting_queue=IndexedReqList(ListKind.WAITING),
         processed_tokens_counter=0,
         schedule_policy=schedule_policy,
         enable_priority_scheduling=enable_priority_scheduling,
+        schedule_low_priority_values_first=False,
+        max_queued_requests=max_queued_requests,
+        request_retirer=leaving_retirer(),
     )
+    if max_queued_requests is None:
+        scheduler._abort_on_queued_limit = lambda req: False
+    else:
+        scheduler._abort_on_queued_limit = lambda req: Scheduler._abort_on_queued_limit(
+            scheduler, req
+        )
+        scheduler._abort_unavailable = lambda req, *, message: (
+            Scheduler._abort_unavailable(scheduler, req, message=message)
+        )
+    return scheduler
 
 
 def _queue_rids(scheduler) -> list[str]:
@@ -68,6 +86,38 @@ def _enqueue_waiting(scheduler, reqs: list[Req]) -> None:
 
 def _requeue_retracted(scheduler, req: Req) -> None:
     Scheduler._add_request_to_queue(scheduler, req, is_retracted=True)
+
+
+def _pause_retirer() -> RequestRetirer:
+    return RequestRetirer(
+        tree_cache=SimpleNamespace(supports_prefix_sharing=lambda: False),
+        beam_coordinator=SimpleNamespace(retire_group=lambda req: None),
+        hisparse_coordinator=None,
+        uocr_runtime=None,
+        sampling_params_pool=idle_sampling_params_pool(),
+        send_abort_output=lambda *args, **kwargs: None,
+        stream_output=lambda *args, **kwargs: None,
+    )
+
+
+def _make_pause_scheduler() -> SimpleNamespace:
+    """Scheduler surface for `_retract_batches` plus the real re-queue path."""
+    scheduler = _make_scheduler()
+    scheduler.request_retirer = _pause_retirer()
+    scheduler.last_batch = None
+    scheduler.chunked_req = None
+    scheduler.hisparse_coordinator = None
+    scheduler.dllm_config = None
+    scheduler.decode_offload_manager = None
+    scheduler.running_batch = SimpleNamespace(
+        reqs=[],
+        filter_batch=lambda keep_indices: None,
+        batch_is_full=False,
+    )
+    scheduler._add_request_to_queue = lambda req, is_retracted=False: (
+        Scheduler._add_request_to_queue(scheduler, req, is_retracted=is_retracted)
+    )
+    return scheduler
 
 
 class TestFcfsRetractionOrder(CustomTestCase):
@@ -176,6 +226,68 @@ class TestFcfsRetractionOrder(CustomTestCase):
             unset.time_stats.scheduler_recv_time = 0.0
             _requeue_retracted(scheduler, unset)
             self.assertEqual(_queue_rids(scheduler), ["unset", "waiting"])
+
+    def test_pause_retract_restores_fcfs_arrival_order(self):
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
+        scheduler = _make_pause_scheduler()
+        later_a = _make_req("later_a", 2.0)
+        later_b = _make_req("later_b", 3.0)
+        early = _make_req("early", 1.0)
+        early.storage_prefetch_retry_attempts = 3
+        early.storage_prefetch_last_match_len = 12
+        early.staged_prefetch_plan = object()
+        _enqueue_waiting(scheduler, [later_a, later_b])
+        scheduler.running_batch.reqs = [early]
+
+        Scheduler._retract_batches(scheduler, [(scheduler.running_batch, None)])
+
+        self.assertEqual(_queue_rids(scheduler), ["early", "later_a", "later_b"])
+        # Pause retract restarts prefill, so the next L3 lookup gets a fresh budget.
+        self.assertEqual(early.storage_prefetch_retry_attempts, 0)
+        self.assertIsNone(early.storage_prefetch_last_match_len)
+        self.assertIsNone(early.staged_prefetch_plan)
+        self.assertEqual(early.time_stats.scheduler_recv_time, 1.0)
+
+    def test_priority_fcfs_full_queue_keeps_earlier_retracted_request(self):
+        scheduler = _make_scheduler(
+            enable_priority_scheduling=True, max_queued_requests=2
+        )
+        later = _make_req("later", 2.0, priority=1)
+        early = _make_req("early", 1.0, priority=1)
+        _enqueue_waiting(scheduler, [later])
+        original_wait = early.time_stats.wait_queue_entry_time
+        _requeue_retracted(scheduler, early)
+        self.assertGreater(early.time_stats.wait_queue_entry_time, original_wait)
+
+        high = _make_req("high", 3.0, priority=10)
+        Scheduler._add_request_to_queue(scheduler, high)
+
+        self.assertEqual(_queue_rids(scheduler), ["early", "high"])
+        self.assertIsNone(later.owner_list)
+        self.assertIs(early.owner_list, scheduler.waiting_queue)
+
+    def test_non_fcfs_full_queue_still_evicts_by_wait_entry_time(self):
+        scheduler = _make_scheduler(
+            schedule_policy="lof",
+            enable_priority_scheduling=True,
+            max_queued_requests=2,
+        )
+        later = _make_req("later", 2.0, priority=1)
+        early = _make_req("early", 1.0, priority=1)
+        _enqueue_waiting(scheduler, [later])
+        _requeue_retracted(scheduler, early)
+        self.assertEqual(_queue_rids(scheduler), ["later", "early"])
+
+        high = _make_req("high", 3.0, priority=10)
+        Scheduler._add_request_to_queue(scheduler, high)
+
+        # Non-FCFS still treats the refreshed wait stamp as the tie-break, so
+        # the retracted request that just re-entered is the eviction victim.
+        self.assertEqual(_queue_rids(scheduler), ["later", "high"])
+        self.assertIsNone(early.owner_list)
+        self.assertIs(later.owner_list, scheduler.waiting_queue)
 
 
 if __name__ == "__main__":
