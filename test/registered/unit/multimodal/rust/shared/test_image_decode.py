@@ -110,9 +110,7 @@ class TestRustImageDecode(CustomTestCase):
         gray16 = Image.fromarray(np.zeros((9, 9), dtype=np.uint16))
         cases = {
             "corrupt": b"not an image",
-            # >8-bit depths must error (the request is then rejected — there
-            # is no Python fallback) — never silently diverge from PIL's
-            # clipping.
+            # >8-bit depths must error, never silently diverge from PIL's clipping.
             "png16": encode(gray16, "PNG"),
         }
         for name, data in cases.items():

@@ -146,8 +146,7 @@ class _AudioResolver(Protocol):
 
 
 class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
-    """The Python half of one Rust MM family (a variant of `MmFamily` in
-    rust/sglang-server/src/message/config.rs): which models it serves.
+    """The Python half of one Rust MM family: which models it serves.
     Supporting a new model family = one entry in :data:`RUST_MM_FAMILIES`
     plus its Rust arm — the launch gate is data-driven."""
 
