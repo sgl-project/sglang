@@ -823,7 +823,7 @@ def test_write_back_d2h_fence_delays_compute_and_h2d_without_affecting_write_thr
     assert StateManager.pop_hicache_l2_write_back_dur() == 0.0
     assert StateManager.pop_hicache_l2_backup_dur() == pytest.approx(0.008)
 
-    urc.writing_check(write_back=True)
+    urc.writing_check(True, 2)
     urc._fence_write_back_on_streams()
     wb_dur = StateManager.pop_hicache_l2_write_back_dur()
     assert wb_dur == pytest.approx(0.020)
@@ -852,3 +852,46 @@ def test_write_back_d2h_fence_delays_compute_and_h2d_without_affecting_write_thr
     assert ready_no_wb == pytest.approx(10.090)
     assert ready_with_wb == pytest.approx(10.111)
     assert vis_with_wb == pytest.approx(0.001)
+
+
+@pytest.mark.parametrize(
+    "previous, expected", [(0.85, (1.03, 0)), (1.01, (1.065, 0.005))]
+)
+def test_forward_waits_only_for_unfinished_copies(previous, expected):
+    from sglang_simulator.simulation.copy_timing import CopyTimeline
+
+    line = CopyTimeline(clock=lambda: 0.90)
+    with line.submit("d2h", after_forward=True, gates_forward=True) as write:
+        write.account(128, 0.020)
+    with line.submit("h2d", after_forward=True, gates_forward=True) as load:
+        load.account(128, 0.020)
+
+    kwargs = dict(now=1.0, previous=previous, layers=4, load=0.020, backup=0.020)
+    ready = compute_pipelined_step_timing(
+        now=1.0,
+        prev_ready_at=previous,
+        upstream_ready_at=0.0,
+        stage_duration=0.030,
+        load_duration=0.020,
+        load_layers=4,
+        backup_duration=0.020,
+        dependencies=line.consume(**kwargs),
+    )
+    assert ready == pytest.approx(expected)
+    assert line.consume(**kwargs) is None
+
+
+def test_copy_service_charges_packed_rows_once_and_falls_back_on_partial_coverage():
+    from sglang_simulator.simulation.copy_timing import CopyTimeline
+
+    line = CopyTimeline(
+        {"h2d": {"latency_us": 10, "bandwidth_gbs": 1.0}}, clock=lambda: 0.0
+    )
+    with line.submit("h2d", False, True) as load:
+        for _ in range(3):
+            load.account(128 / 3, 0.001)
+    deps = line.consume(now=0, previous=0, layers=3, load=0.003, backup=0)
+    assert deps.last_layer == pytest.approx(10e-6 + 128e-9, abs=1e-15)
+    with line.submit("h2d", False, True) as load:
+        load.account(64, 0.001)
+    assert line.consume(now=0, previous=0, layers=1, load=0.002, backup=0) is None

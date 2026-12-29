@@ -306,19 +306,20 @@ def _sim_load_to_device_per_layer_impl(
         layer_id=layer_id,
         page_indexed=page_indexed,
     )
+    payload = float(np.sum(size_bytes))
     StateManager.inc_hicache_l2_load_stats(
         call_count=1,
         segment_count=len(size_bytes),
         units=int(np.sum(segment_lengths)),
-        bytes_=float(np.sum(size_bytes)),
+        bytes_=payload,
     )
     eff_chunks = _effective_transfer_chunks(size_bytes, io_backend)
     bandwidth = _transport_estimator().estimate_bandwidth(
         eff_chunks, TransportDirection.H2D
     )
-    StateManager.inc_hicache_l2_load_dur(
-        float(np.sum(eff_chunks / bandwidth)), layer_id=layer_id
-    )
+    duration = float(np.sum(eff_chunks / bandwidth))
+    StateManager.record_copy(payload, duration)
+    StateManager.inc_hicache_l2_load_dur(duration, layer_id=layer_id)
 
 
 def _sim_load_to_device_per_layer(
@@ -394,7 +395,10 @@ def _sim_backup_from_device_all_layer_impl(
     bandwidth = _transport_estimator().estimate_bandwidth(
         eff_chunks, TransportDirection.D2H
     )
-    StateManager.inc_hicache_l2_backup_dur(float(np.sum(eff_chunks / bandwidth)))
+    duration = float(np.sum(eff_chunks / bandwidth))
+    if StateManager.copy_timeline is not None:
+        StateManager.record_copy(float(np.sum(size_bytes)), duration)
+    StateManager.inc_hicache_l2_backup_dur(duration)
 
 
 def _sim_backup_from_device_all_layer(

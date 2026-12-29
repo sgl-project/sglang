@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 import torch.distributed as dist
+from sglang_simulator.simulation.copy_timing import Dependencies
 from sglang_simulator.simulation.manager import StateManager
 from sglang_simulator.simulation.types import SimulationMode
 from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
@@ -232,6 +233,7 @@ def compute_pipelined_step_timing(
     *,
     load_start: Optional[float] = None,
     backup_duration: float = 0.0,
+    dependencies: Optional[Dependencies] = None,
     sync_deadlines_fn=None,
 ) -> tuple[float, float]:
     """Compute (ready_at, visible_load) for a forward with optional L2 load.
@@ -250,36 +252,32 @@ def compute_pipelined_step_timing(
     while still allowing overlap with this step's forward and any PP upstream
     activation wait.
 
+    Explicit submission deadlines supersede step-local estimates when available.
+    A copy that finished while the CPU was assembling the batch has no remaining
+    dependency on the device. The current forward still cannot precede ``now``.
+
     When ``sync_deadlines_fn`` is provided (e.g. Attention-DP in BLOCKING mode
     with a shared ``stage_duration``), both the no-load baseline and with-load
     completion time are reduced in a single unconditional collective call.
     """
-    load = max(float(load_duration), 0.0)
-    backup = max(float(backup_duration), 0.0)
-    # Fenced write-back D2H reads prior-forward KV and must complete before
-    # evicted device slots can be overwritten by H2D load-back or forward.
-    backup_ready_at = max(now, prev_ready_at) + backup if backup > 0 else prev_ready_at
-    effective_prev_ready_at = max(prev_ready_at, backup_ready_at)
-    h2d_start = now if load_start is None else max(float(load_start), now)
-    if backup > 0:
-        h2d_start = max(h2d_start, backup_ready_at)
+    layers = max(1, load_layers)
+    if dependencies is None:
+        # No earlier submission clock, for example in OFFLINE mode.
+        load = max(float(load_duration), 0.0)
+        backup = max(float(backup_duration), 0.0)
+        write = max(now, prev_ready_at) + backup if backup > 0 else 0.0
+        start = max(now, write, float(load_start) if load_start is not None else now)
+        dependencies = Dependencies(write, start + load / layers, start + load)
+
     base_ready_at = (
-        max(now, effective_prev_ready_at, upstream_ready_at) + stage_duration
+        max(now, prev_ready_at, upstream_ready_at, dependencies.write_ready)
+        + stage_duration
     )
-    if load > 0 and load_layers > 1:
-        first_layer_load = load / load_layers
-        compute_start = max(
-            effective_prev_ready_at, h2d_start + first_layer_load, upstream_ready_at
-        )
-        ready_at = max(
-            compute_start + stage_duration,
-            h2d_start + load + stage_duration / load_layers,
-        )
-    else:
-        compute_start = max(
-            effective_prev_ready_at, h2d_start + load, upstream_ready_at
-        )
-        ready_at = compute_start + stage_duration
+    ready_at = max(
+        base_ready_at,
+        dependencies.first_layer + stage_duration,
+        dependencies.last_layer + stage_duration / layers,
+    )
 
     if sync_deadlines_fn is not None:
         base_ready_at, ready_at = sync_deadlines_fn(base_ready_at, ready_at)

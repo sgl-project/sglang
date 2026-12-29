@@ -65,14 +65,12 @@ class C_UnifiedRadixCacheHook(BaseHook):
         original_writing_check = getattr(target, "writing_check", None)
         if original_writing_check is not None:
 
-            def wrapped_writing_check(self, write_back=False, *args, **kwargs):
+            @wraps(original_writing_check)
+            def wrapped_writing_check(self, *args, **kwargs):
+                write_back = args[0] if args else kwargs.get("write_back", False)
                 if write_back:
                     with StateManager.hicache_l2_write_back_scope():
-                        return original_writing_check(
-                            self, write_back=write_back, *args, **kwargs
-                        )
-                return original_writing_check(
-                    self, write_back=write_back, *args, **kwargs
-                )
+                        return original_writing_check(self, *args, **kwargs)
+                return original_writing_check(self, *args, **kwargs)
 
             target.writing_check = wrapped_writing_check

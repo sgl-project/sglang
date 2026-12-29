@@ -1,8 +1,11 @@
 from contextlib import contextmanager
 from typing import Optional
 
+from sglang_simulator.simulation.copy_timing import CopyTimeline
+
 
 class StateManager:
+    copy_timeline: Optional[CopyTimeline] = None
     _iteration: int = 0
     _global_clock: float = 0
     _current_inference_dur: float = 0
@@ -56,6 +59,8 @@ class StateManager:
 
     @classmethod
     def reset(cls):
+        if cls.copy_timeline is not None:
+            cls.copy_timeline.reset()
         cls._iteration = 0
         cls._global_clock = 0
         cls._current_inference_dur = 0
@@ -157,6 +162,16 @@ class StateManager:
             cls._hicache_l2_write_back_depth = max(
                 cls._hicache_l2_write_back_depth - 1, 0
             )
+
+    @classmethod
+    def record_copy(cls, payload: float, duration: float) -> None:
+        timeline = cls.copy_timeline
+        if timeline is not None and timeline.active is not None:
+            timeline.active.account(payload, duration)
+
+    @classmethod
+    def in_write_back(cls) -> bool:
+        return cls._hicache_l2_write_back_depth > 0
 
     @classmethod
     def inc_hicache_l2_backup_dur(cls, dur: float) -> None:

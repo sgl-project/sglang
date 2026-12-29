@@ -479,6 +479,19 @@ the target's prefix lookup policy without enabling accelerator kernels on the
 simulator host. For DSPARK, the native KV sizing and allocation paths use
 the same verification width, including the request-scoped compression ring.
 
+In BLOCKING mode, add `"copy_timing": {}` to time HiCache transfers from
+their actual submission. Each direction has a FIFO stream. Write-back fences
+protect evicted slots, while layer-wise restores may overlap compute. A copy
+that has already finished adds no delay. Without this option, or if a step
+contains untracked transfers, the simulator keeps the step-local estimate.
+
+To supply independently measured stream times, set `copy_timing.service.d2h`
+and/or `copy_timing.service.h2d` to objects containing `latency_us` and
+`bandwidth_gbs` (decimal GB/s). Each submission pays one latency plus payload
+divided by bandwidth. Missing directions use the existing transport model.
+An optional `copy_timing.trace_dir` writes per-rank JSONL for diagnosis.
+Use a separate directory per instance and disable tracing during measurement.
+
 Supported predictors:
 
 | Predictor | Purpose |

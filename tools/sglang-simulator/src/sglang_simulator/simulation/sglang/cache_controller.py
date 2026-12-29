@@ -1,3 +1,4 @@
+from functools import wraps
 from queue import Empty, Queue
 from typing import Optional
 
@@ -27,12 +28,12 @@ class C_HiCacheController(BaseHook):
 
     @classmethod
     def hook(cls, target):
-
         original_terminate_prefetch = target.terminate_prefetch
         original_storage_hit_query = target._storage_hit_query
         original_init = target.__init__
         original_append_host_mem_release = target.append_host_mem_release
         original_start_loading = getattr(target, "start_loading", None)
+        original_start_writing = getattr(target, "start_writing", None)
 
         def wrapped_init(self, *args, **kwargs):
             self.sim_prefetch_buffer = Queue()
@@ -278,10 +279,41 @@ class C_HiCacheController(BaseHook):
         target.storage_hit_query = wrapped_storage_hit_query
         if hasattr(target, "_storage_hit_query"):
             target._storage_hit_query = wrapped_storage_hit_query
+        if original_start_writing is not None:
+
+            @wraps(original_start_writing)
+            def wrapped_start_writing(self, *args, **kwargs):
+                timeline = StateManager.copy_timeline
+                if timeline is None or not self.write_queue:
+                    return original_start_writing(self, *args, **kwargs)
+                producer = getattr(self, "write_fence_stream", None) is not None
+                with timeline.submit(
+                    "d2h", producer, StateManager.in_write_back()
+                ) as op:
+                    result = original_start_writing(self, *args, **kwargs)
+                    if timeline.trace and self.ack_write_queue:
+                        op.pools = getattr(
+                            self.ack_write_queue[-1], "num_tokens_by_pool", None
+                        )
+                return result
+
+            target.start_writing = wrapped_start_writing
+
         if original_start_loading is not None:
 
+            @wraps(original_start_loading)
             def wrapped_start_loading(self, *args, **kwargs):
-                result = original_start_loading(self, *args, **kwargs)
+                timeline = StateManager.copy_timeline
+                if timeline is not None and self.load_queue:
+                    producer = getattr(self, "load_fence_stream", None) is not None
+                    with timeline.submit("h2d", producer, True) as op:
+                        result = original_start_loading(self, *args, **kwargs)
+                        if timeline.trace and self.ack_load_queue:
+                            op.pools = getattr(
+                                self.ack_load_queue[-1], "num_tokens_by_pool", None
+                            )
+                else:
+                    result = original_start_loading(self, *args, **kwargs)
                 if (
                     result != -1
                     and getattr(self, "load_fence_stream", None) is not None

@@ -8,6 +8,7 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 from sglang_simulator.hook import BaseHook
+from sglang_simulator.simulation.copy_timing import CopyTimeline
 from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
 from sglang_simulator.simulation.sglang.forward_timing import (
     SIM_PP_TIMING_KEY,
@@ -306,6 +307,12 @@ class C_ModelRunnerHook(BaseHook):
             self.simulation_coordinator = coordinator
             self.simulation_ready_at = 0.0
             self.simulation_mode = SimulationMode(Envs.simulation_mode())
+            cfg = ConfigManager.copy_timing()
+            StateManager.copy_timeline = None
+            if self.simulation_mode == SimulationMode.BLOCKING and cfg is not None:
+                StateManager.copy_timeline = CopyTimeline.from_config(
+                    cfg, int(parallel.tp_rank)
+                )
             self.simulation_ignore_cpu_overhead = ConfigManager.ignore_cpu_overhead()
             self.simulation_pp_rank = int(getattr(parallel, "pp_rank", 0))
             self.simulation_pp_size = int(getattr(parallel, "pp_size", 1))
@@ -414,6 +421,16 @@ class C_ModelRunnerHook(BaseHook):
                 if load > 0 and self.server_args.hicache_io_backend == "kernel"
                 else load_layers
             )
+            timeline = StateManager.copy_timeline
+            dependencies = None
+            if timeline is not None and self.simulation_mode == SimulationMode.BLOCKING:
+                dependencies = timeline.consume(
+                    now=now,
+                    previous=self.simulation_ready_at,
+                    layers=effective_load_layers,
+                    load=load,
+                    backup=write_back_backup,
+                )
             self.simulation_ready_at, visible_load = compute_pipelined_step_timing(
                 now=now,
                 prev_ready_at=self.simulation_ready_at,
@@ -423,6 +440,7 @@ class C_ModelRunnerHook(BaseHook):
                 load_layers=effective_load_layers,
                 load_start=load_start,
                 backup_duration=write_back_backup,
+                dependencies=dependencies,
                 sync_deadlines_fn=sync_deadlines_fn,
             )
 

@@ -62,6 +62,10 @@ class ConfigManager:
         return cls._raw_config
 
     @classmethod
+    def copy_timing(cls) -> Optional[dict]:
+        return cls._get_raw_config().get("copy_timing")
+
+    @classmethod
     def target_cache(cls) -> TargetCache:
         return TargetCache.from_config(cls._get_raw_config())
 
