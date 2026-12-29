@@ -757,7 +757,6 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
             spec_algorithm=SpeculativeAlgorithm.NONE,
             is_draft_worker=False,
             post_capture_kv_active=False,
-            spec_aux_config=runner.spec_aux_config,
             is_hybrid_swa=False,
             is_hybrid_swa_compress=False,
             use_mla_backend=True,

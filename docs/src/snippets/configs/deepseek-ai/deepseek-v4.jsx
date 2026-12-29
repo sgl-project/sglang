@@ -1090,6 +1090,7 @@ sgl-eval run mmmu_pro \\
           (base.variant === "flash-official" || base.variant === "pro-official") &&
           base.specAlgorithm === "DSPARK",
         control: "slider",
+        resolvedDefault: 5,
         stripPrefixes: ["--speculative-dspark-block-size"],
         options: [
           { id: "auto", label: "Checkpoint default" },

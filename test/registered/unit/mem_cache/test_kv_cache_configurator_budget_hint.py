@@ -75,13 +75,8 @@ def profile(
         patch.object(kcc, "mm_runtime_reservation_gb", return_value=mm_reservation),
         patch.object(
             kcc.KVCacheConfigurator,
-            "_dflash_draft_kv_ring_bytes",
-            new=lambda self: int(draft_ring * (1 << 30)),
-        ),
-        patch.object(
-            kcc.KVCacheConfigurator,
-            "_hyv4_dfly_buffer_bytes",
-            new=lambda self: int(dfly_buffer * (1 << 30)),
+            "_draft_fixed_kv_overhead_bytes",
+            new=lambda self: int((draft_ring + dfly_buffer) * (1 << 30)),
         ),
         patch.object(
             kcc.KVCacheConfigurator,
