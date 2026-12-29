@@ -129,14 +129,19 @@ def _rms_norm_gate_config(
 
 # Widths the JIT config table can always serve: the >16B entries additionally
 # need 32B-aligned pointers, which only the kernel can check.
+_JIT_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _JIT_VEC_BYTES = (4, 8, 16)
 
 
-def _jit_head_dim_ok(head_dim: int, itemsize: int) -> bool:
+def _jit_head_dim_ok(head_dim: int, dtype: torch.dtype) -> bool:
     """Whether norm_gate.cuh has a config for this head_dim (see select_config)."""
+    if dtype not in _JIT_SUPPORTED_DTYPES or head_dim <= 0:
+        return False
+    packed_bytes = 2 * dtype.itemsize
     return any(
-        head_dim % (vec_bytes // itemsize) == 0
-        and head_dim // (vec_bytes // itemsize) <= 32
+        (elems := (vec_bytes // packed_bytes) * 2) > 0
+        and head_dim % elems == 0
+        and head_dim // elems <= 32
         for vec_bytes in _JIT_VEC_BYTES
     )
 
@@ -207,7 +212,7 @@ class FusedRMSNormGate(BaseFusedOp):
             return self._helion_eligible(x, g)
         if backend is not KernelBackend.JIT:
             return True
-        if not _jit_head_dim_ok(self._head_dim, x.dtype.itemsize):
+        if not _jit_head_dim_ok(self._head_dim, x.dtype):
             return False
         # norm_gate.cuh instantiates one dtype; the Triton kernel upcasts a
         # weight of any dtype, so a mismatched checkpoint stays on Triton.
@@ -221,18 +226,6 @@ class FusedRMSNormGate(BaseFusedOp):
         gate_ready: bool = False,
     ) -> torch.Tensor:
         """Fused JIT CUDA implementation."""
-        return self._forward_jit(x, g, gate_ready=gate_ready)
-
-    def _forward_jit(
-        self,
-        x: torch.Tensor,
-        g: torch.Tensor = None,
-        gate_ready: bool = False,
-    ) -> torch.Tensor:
-        """Run JIT CUDA without model-specific dispatch."""
-        if x.numel() == 0:
-            return self.forward_native(x, g)
-
         from sglang.kernels.ops.layernorm.muse_spark_norm_gate_jit import (
             rms_norm_gate as _jit_rms_norm_gate,
         )

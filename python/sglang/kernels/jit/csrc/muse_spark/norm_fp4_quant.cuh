@@ -1,3 +1,5 @@
+#pragma once
+
 /**
  * \brief Fused RMS norm + per-token NVFP4 quantization for the MuseSpark v1.2 expert input.
  *
@@ -274,6 +276,9 @@ __global__ void __launch_bounds__(kNumThreads)
 
 template <int64_t kHidden, int kNumThreads, bool kUsePDL, bool kQuant, bool kNormedOut, bool kStaticScale>
 struct MuseSparkNormFp4Quant {
+  static constexpr size_t kBF16Align = 16;
+  static constexpr size_t kFp4Align = sizeof(uint64_t);
+
   static void
   run(const tvm::ffi::TensorView x,
       const tvm::ffi::Optional<tvm::ffi::TensorView> weight,
@@ -282,8 +287,8 @@ struct MuseSparkNormFp4Quant {
       const tvm::ffi::Optional<tvm::ffi::TensorView> sf_out,
       const tvm::ffi::Optional<tvm::ffi::TensorView> per_token_scale,
       const tvm::ffi::Optional<tvm::ffi::TensorView> global_scale,
-      double eps,
-      double global_scale_inv) {
+      float eps,
+      float global_scale_inv) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -296,29 +301,55 @@ struct MuseSparkNormFp4Quant {
     K16.set_value(kHidden / 16);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device_).verify(x);
+    TensorMatcher({M, K})  //
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kBF16Align)
+        .verify(x);
     if (weight.has_value()) {
-      TensorMatcher({K}).with_dtype<bf16_t>().with_device(device_).verify(weight.value());
+      TensorMatcher({K})  //
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(kBF16Align)
+          .verify(weight.value());
     }
-    RuntimeCheck(normed_out.has_value() == kNormedOut, "normed_out presence must match the instantiation");
+    CHECK_HOST(normed_out.has_value() == kNormedOut);
     if constexpr (kNormedOut) {
-      TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device_).verify(normed_out.value());
+      TensorMatcher({M, K})  //
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(kBF16Align)
+          .verify(normed_out.value());
     }
-    RuntimeCheck(fp4_out.has_value() == kQuant, "fp4_out presence must match the instantiation");
+    CHECK_HOST(fp4_out.has_value() == kQuant);
+    CHECK_HOST(sf_out.has_value() == kQuant);
     if constexpr (kQuant) {
-      TensorMatcher({M, K2}).with_dtype<uint8_t>().with_device(device_).verify(fp4_out.value());
-      TensorMatcher({M, K16}).with_dtype<uint8_t>().with_device(device_).verify(sf_out.value());
+      TensorMatcher({M, K2})  //
+          .with_dtype<uint8_t>()
+          .with_device(device_)
+          .ensure_alignment(kFp4Align)
+          .verify(fp4_out.value());
+      TensorMatcher({M, K16})  //
+          .with_dtype<uint8_t>()
+          .with_device(device_)
+          .verify(sf_out.value());
     }
-    RuntimeCheck(per_token_scale.has_value() == (kQuant && !kStaticScale), "per_token_scale is per-token mode only");
-    if (per_token_scale.has_value()) {
-      TensorMatcher({M}).with_dtype<fp32_t>().with_device(device_).verify(per_token_scale.value());
+    CHECK_HOST(per_token_scale.has_value() == (kQuant && !kStaticScale));
+    if constexpr (kQuant && !kStaticScale) {
+      TensorMatcher({M})  //
+          .with_dtype<fp32_t>()
+          .with_device(device_)
+          .verify(per_token_scale.value());
     }
-    RuntimeCheck(global_scale.has_value() == kStaticScale, "global_scale is static mode only");
+    CHECK_HOST(global_scale.has_value() == kStaticScale);
     if constexpr (kStaticScale) {
-      TensorMatcher({1}).with_dtype<fp32_t>().with_device(device_).verify(global_scale.value());
+      TensorMatcher({1})  //
+          .with_dtype<fp32_t>()
+          .with_device(device_)
+          .verify(global_scale.value());
     }
 
-    const auto num_rows = static_cast<int>(M.unwrap());
+    const auto num_rows = M.unwrap();
     if (num_rows == 0) return;
 
     const auto params = NormFp4QuantParams{
@@ -327,11 +358,11 @@ struct MuseSparkNormFp4Quant {
         .normed_out = kNormedOut ? normed_out.value().data_ptr() : nullptr,
         .fp4_out = kQuant ? fp4_out.value().data_ptr() : nullptr,
         .sf_out = kQuant ? sf_out.value().data_ptr() : nullptr,
-        .per_token_scale = per_token_scale.has_value() ? per_token_scale.value().data_ptr() : nullptr,
+        .per_token_scale = (kQuant && !kStaticScale) ? per_token_scale.value().data_ptr() : nullptr,
         .global_scale = kStaticScale ? static_cast<const float*>(global_scale.value().data_ptr()) : nullptr,
-        .eps = static_cast<float>(eps),
-        .global_scale_inv = static_cast<float>(global_scale_inv),
-        .num_rows = num_rows,
+        .eps = eps,
+        .global_scale_inv = global_scale_inv,
+        .num_rows = static_cast<int>(num_rows),
     };
 
     const auto grid = static_cast<unsigned>(num_rows);

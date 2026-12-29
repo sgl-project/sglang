@@ -16,6 +16,8 @@ from sglang.kernels.jit.utils import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 
 @cache_once
 def precompile_rms_norm_gate(
@@ -29,6 +31,14 @@ def precompile_rms_norm_gate(
 ) -> Module:
     """One module per layer shape and flags; it holds every (vector width, block)
     variant the kernel may pick per call, so no token count compiles at runtime."""
+    if dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            f"muse_spark_norm_gate: unsupported dtype={dtype}, expected one of {_SUPPORTED_DTYPES}"
+        )
+    if head_dim <= 0 or num_heads <= 0:
+        raise ValueError(
+            f"muse_spark_norm_gate: head_dim ({head_dim}) and num_heads ({num_heads}) must be positive"
+        )
     args = make_cpp_args(
         dtype,
         head_dim,
@@ -50,8 +60,11 @@ def precompile_rms_norm_gate(
 def _grouped_gate_view(gate: torch.Tensor) -> torch.Tensor:
     """Zero-copy ``[tokens, groups, group_width]`` view of a flat or grouped gate;
     the launcher checks its sizes and strides."""
-    assert gate.ndim in (2, 3), "gate must be 2D or 3D"
-    return gate.unsqueeze(1) if gate.ndim == 2 else gate
+    if gate.ndim == 2:
+        return gate.unsqueeze(1)
+    if gate.ndim == 3:
+        return gate
+    raise ValueError(f"gate must be 2D or 3D, got {gate.ndim}D")
 
 
 def rms_norm_gate(
@@ -78,14 +91,16 @@ def rms_norm_gate(
                        before ``PDLWaitPrimary``; valid only when ``gate``'s
                        producer is >=2 kernels back.
     """
-    assert x.is_contiguous(), "x must be contiguous"
-    assert x.shape[-1] % head_dim == 0
+    if head_dim <= 0 or x.ndim < 1 or x.shape[-1] % head_dim != 0:
+        raise ValueError(
+            f"muse_spark_norm_gate: last dim of x ({x.shape}) must be a multiple of positive head_dim={head_dim}"
+        )
     num_heads = x.shape[-1] // head_dim
 
     if out is None:
         out = torch.empty_like(x)
-    x_rows = x.reshape(-1, head_dim)
-    out_rows = out.reshape(-1, head_dim)
+    x_rows = x.view(-1, head_dim)
+    out_rows = out.view(-1, head_dim)
 
     single_group = True
     if gate is not None:
@@ -103,5 +118,5 @@ def rms_norm_gate(
         gate is not None,
         single_group,
     )
-    module.rms_norm_gate(x_rows, gate, weight, out_rows, float(eps), bool(gate_ready))
+    module.rms_norm_gate(x_rows, gate, weight, out_rows, eps, gate_ready)
     return out
