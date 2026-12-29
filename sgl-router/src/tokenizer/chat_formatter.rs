@@ -390,9 +390,9 @@ impl ChatFormatter {
         }
         let defaults = self.effective_defaults(request, mistral_common)?;
         if sglang_processor::has_media_parts(&request["messages"]) {
-            if let Some(encoded) = self
-                .processor
-                .encode_multimodal_request(request.clone(), defaults.as_ref())
+            if let Some(encoded) =
+                self.processor
+                    .encode_multimodal_request_with(request, defaults.as_ref(), options)
             {
                 // The recipe encodes text and image placeholders in one pass.
                 let encoded = encoded?;
@@ -407,9 +407,11 @@ impl ChatFormatter {
             if sglang_processor::has_image_parts(&request["messages"])
                 && self.renders_image_chat(tokenizer)
             {
-                let media_prompt = self
-                    .processor
-                    .render_request_with_media(request.clone(), defaults.as_ref())?;
+                let media_prompt = self.processor.render_request_with_media_with(
+                    request,
+                    defaults.as_ref(),
+                    options,
+                )?;
                 if !media_prompt
                     .media
                     .iter()

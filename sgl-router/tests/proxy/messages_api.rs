@@ -536,7 +536,7 @@ async fn count_tokens_accepts_tool_schema_regex_patterns() {
         [(mock.url.clone(), crate::common::chat_worker_profile())],
     );
     let (status, _, body) = post(
-        ctx,
+        ctx.clone(),
         "/v1/messages/count_tokens",
         json!({
             "model": MODEL,
@@ -557,4 +557,94 @@ async fn count_tokens_accepts_tool_schema_regex_patterns() {
         .as_u64()
         .unwrap();
     assert!(count > 0, "expected non-zero token count: {count}");
+
+    // Invalid Draft 2020-12 tool schema must still be rejected.
+    let (bad_status, _, _) = post(
+        ctx,
+        "/v1/messages/count_tokens",
+        json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hello world"}],
+            "tools": [{
+                "name": "lookup",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"id": {"type": "bogus"}},
+                },
+            }],
+        }),
+    )
+    .await;
+    assert_ne!(bad_status, StatusCode::OK);
+
+    // Multimodal VLM (GLM-5.3/5.4 image placeholder) with image + regex tool also succeeds.
+    let vlm_dir = tempfile::tempdir().unwrap();
+    let vlm_tok = vlm_dir.path().join("tokenizer.json");
+    let vlm_fixture: Value = serde_json::from_str(include_str!(
+        "../../../rust/sglang-processor/tests/fixtures/parity/glm-5.3-flash.json"
+    ))
+    .unwrap();
+    let mut tok_json: Value =
+        serde_json::from_str(include_str!("../fixtures/tiny_tokenizer.json")).unwrap();
+    tok_json["added_tokens"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": 258,
+            "content": "<|image|>",
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+    std::fs::write(&vlm_tok, tok_json.to_string()).unwrap();
+    std::fs::write(
+        vlm_dir.path().join("config.json"),
+        vlm_fixture["config"].to_string(),
+    )
+    .unwrap();
+    let mut tok_cfg = vlm_fixture["special_tokens"].clone();
+    tok_cfg["chat_template"] = vlm_fixture["chat_template"].clone();
+    std::fs::write(
+        vlm_dir.path().join("tokenizer_config.json"),
+        tok_cfg.to_string(),
+    )
+    .unwrap();
+    let mut vlm_cfg = config();
+    vlm_cfg.model.tokenizer_path = Some(vlm_tok.to_str().unwrap().into());
+    let vlm_ctx = build_ctx_with_workers(
+        vlm_cfg,
+        [(mock.url.clone(), crate::common::chat_worker_profile())],
+    );
+    assert!(vlm_ctx.preprocessor.tokenizers().renders_image_chat(MODEL));
+    let (vlm_status, _, vlm_body) = post(
+        vlm_ctx,
+        "/v1/messages/count_tokens",
+        json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
+                {"type": "text", "text": "hello world"},
+            ]}],
+            "tools": [{
+                "name": "lookup",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}},
+                },
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(
+        vlm_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&vlm_body)
+    );
+    let vlm_count = serde_json::from_slice::<Value>(&vlm_body).unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(vlm_count > 0, "expected non-zero VLM count: {vlm_count}");
 }

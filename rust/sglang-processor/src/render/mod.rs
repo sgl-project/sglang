@@ -623,6 +623,16 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<MediaPrompt, TemplateError> {
+        self.render_request_with_media_with(&request, default_kwargs, ChatPrepareOptions::default())
+    }
+
+    /// [`Self::render_request_with_media`] with caller-selected validation options.
+    pub fn render_request_with_media_with(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        options: ChatPrepareOptions,
+    ) -> Result<MediaPrompt, TemplateError> {
         if !matches!(
             self,
             ChatFormatter::Glm53 {
@@ -634,9 +644,13 @@ impl ChatFormatter {
                 "this formatter's media".into(),
             )));
         }
-        reject_input_ids_for_render(&request)?;
-        let messages = Self::validate_chat_fields(&request, Some(default_kwargs))?;
-        self::models::validate_tools_only(&request, messages, false)?;
+        reject_input_ids_for_render(request)?;
+        let messages = Self::validate_chat_fields(request, Some(default_kwargs))?;
+        self::models::validate_tools_only(
+            request,
+            messages,
+            options.allow_unverified_schema_regex,
+        )?;
         let mut media = Vec::new();
         let (prompt, prefix) = match self {
             ChatFormatter::Glm53 {
@@ -647,7 +661,7 @@ impl ChatFormatter {
             } => render_glm53(
                 formatter,
                 message_context,
-                &request,
+                request,
                 default_kwargs,
                 Some(&mut media),
                 ChatInput::Chat,
@@ -661,7 +675,7 @@ impl ChatFormatter {
                 formatter,
                 *content_parts,
                 message_context,
-                &request,
+                request,
                 default_kwargs,
                 Some(&mut media),
                 ChatInput::Chat,
@@ -1113,22 +1127,36 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Option<Result<EncodedPrompt, TemplateError>> {
+        self.encode_multimodal_request_with(&request, default_kwargs, ChatPrepareOptions::default())
+    }
+
+    /// [`Self::encode_multimodal_request`] with caller-selected validation options.
+    pub fn encode_multimodal_request_with(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        options: ChatPrepareOptions,
+    ) -> Option<Result<EncodedPrompt, TemplateError>> {
         let (v41, tokenizer) = match self {
             ChatFormatter::DeepSeekV4(tokenizer) => (false, tokenizer.as_ref()?),
             ChatFormatter::DeepSeekV41(tokenizer) => (true, tokenizer.as_ref()?),
             _ => return None,
         };
-        if let Err(error) = reject_input_ids_for_render(&request) {
+        if let Err(error) = reject_input_ids_for_render(request) {
             return Some(Err(error));
         }
-        let messages = match Self::validate_chat_fields(&request, Some(default_kwargs)) {
+        let messages = match Self::validate_chat_fields(request, Some(default_kwargs)) {
             Ok(messages) => messages,
             Err(error) => return Some(Err(error)),
         };
-        if let Err(error) = self::models::validate_tools_only(&request, messages, false) {
+        if let Err(error) = self::models::validate_tools_only(
+            request,
+            messages,
+            options.allow_unverified_schema_regex,
+        ) {
             return Some(Err(TemplateError::from(error)));
         }
-        let encoded = render_deepseek_v4(v41, ChatInput::Chat, &request, default_kwargs).and_then(
+        let encoded = render_deepseek_v4(v41, ChatInput::Chat, request, default_kwargs).and_then(
             |(prompt, images)| {
                 Ok(EncodedPrompt {
                     ids: tokenizer.encode(&prompt)?,
