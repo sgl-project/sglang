@@ -3,13 +3,28 @@
 from __future__ import annotations
 
 import enum
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Sequence, Tuple, TypeVar
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
 
-from sglang.srt.disaggregation.transport.base import BufferKey
+from sglang.srt.disaggregation.transport.base import BufferDesc, BufferKey
+
+_T = TypeVar("_T")
+
+
+class NixlBufferDesc(msgspec.Struct, BufferDesc, frozen=True):
+    """A decode rank's NIXL agent metadata and each exported buffer's base
+    address and device, in export order: KV, aux, each state type's, then the
+    staging ring when the decode has one. Not a wire format: each codec maps it
+    to its own."""
+
+    agent_name: str
+    metadata: bytes
+    bases: List[int]
+    # GPU index, or -1 for page-locked host memory; parallel to bases.
+    devices: List[int]
 
 
 class BufferKind(enum.IntEnum):
@@ -69,6 +84,31 @@ class BufferKeys(msgspec.Struct, frozen=True):
             ),
         )
 
+    def flat(self) -> List[NixlBufferKey]:
+        """Every key, in registration message order."""
+        keys = list(self.kv) + list(self.aux)
+        for state_keys in self.state:
+            keys += state_keys
+        return keys
+
+    def unflatten(
+        self, values: Sequence[_T]
+    ) -> Tuple[List[_T], List[_T], List[List[_T]]]:
+        """Split values given in flat() order back into the KV, aux and state
+        layout."""
+        expected = len(self.kv) + len(self.aux) + sum(len(keys) for keys in self.state)
+        if len(values) != expected:
+            raise ValueError(f"Expected {expected} buffer values, got {len(values)}")
+        offset = 0
+
+        def take(keys):
+            nonlocal offset
+            start = offset
+            offset += len(keys)
+            return list(values[start:offset])
+
+        return take(self.kv), take(self.aux), [take(keys) for keys in self.state]
+
     def pair(
         self,
         kv_data_ptrs: Sequence[int],
@@ -81,6 +121,27 @@ class BufferKeys(msgspec.Struct, frozen=True):
         for keys, values in zip(self.state, state_data_ptrs):
             pairs += zip(keys, values)
         return pairs
+
+
+def buffer_devices(
+    *,
+    keys: BufferKeys,
+    kv_mem_kinds: Sequence[str],
+    gpu_id: int,
+    has_staging: bool = False,
+) -> List[int]:
+    """Device index per buffer in flat() order, plus staging when present."""
+    if len(kv_mem_kinds) != len(keys.kv):
+        raise ValueError(
+            f"Expected {len(keys.kv)} KV memory kinds, got {len(kv_mem_kinds)}"
+        )
+    devices = [-1 if kind == "DRAM" else gpu_id for kind in kv_mem_kinds]
+    devices.extend([-1] * len(keys.aux))
+    for state_keys in keys.state:
+        devices.extend([gpu_id] * len(state_keys))
+    if has_staging:
+        devices.append(gpu_id)
+    return devices
 
 
 def copy_ranges(blocks: Iterable[Tuple[int, int, int]]) -> npt.NDArray[np.uint64]:

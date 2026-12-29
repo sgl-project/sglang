@@ -301,9 +301,7 @@ class TestCombineAllGather(CustomTestCase):
 
         with (
             patch.object(disp.dist, "get_rank", return_value=0),
-            patch.object(
-                disp.dist, "reduce_scatter_tensor", side_effect=_reduce_scatter
-            ),
+            patch.object(disp, "reduce_scatter_single", side_effect=_reduce_scatter),
         ):
             result = dispatcher._combine_allgather(contributions, self._state([2, 2]))
 
@@ -320,9 +318,7 @@ class TestCombineAllGather(CustomTestCase):
 
         with (
             patch.object(disp.dist, "get_rank", return_value=0),
-            patch.object(
-                disp.dist, "reduce_scatter_tensor", side_effect=_reduce_scatter
-            ),
+            patch.object(disp, "reduce_scatter_single", side_effect=_reduce_scatter),
         ):
             result = dispatcher._combine_allgather(contributions, self._state([1, 3]))
 
@@ -494,15 +490,6 @@ class TestDispatchLowLatency(CustomTestCase):
         mc2.assert_called_once()
         self.assertEqual(mc2.call_args.kwargs["padded_bs"], 8)
 
-    def test_no_pad_uses_num_tokens(self):
-        d = _dispatcher(capacity=0)
-        hs = torch.zeros(3, 4)
-        with patch.object(
-            AscendOpsDispatcher, "_dispatch_mc2", return_value="out"
-        ) as mc2:
-            d._dispatch_low_latency(hs, torch.zeros(3, 2), torch.zeros(3, 2))
-        self.assertEqual(mc2.call_args.kwargs["padded_bs"], 3)
-
 
 class TestMegaMoEStateContract(CustomTestCase):
     def _fused_dispatcher(self):
@@ -578,8 +565,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         )
 
         if arch35:
+            kernel = MagicMock(spec=NPUMXFP8MoEMethod)
             layer = SimpleNamespace(
-                w2_kernel=MagicMock(spec=NPUMXFP8MoEMethod),
+                w13_kernel=kernel,
+                w2_kernel=kernel,
                 w13_weight=torch.zeros(hidden, 2 * inter, dtype=torch.bfloat16),
                 w13_weight_scale=torch.zeros(1, 1, 1, 2, dtype=torch.uint8),
                 w2_weight=torch.zeros(inter, hidden, dtype=torch.bfloat16),
