@@ -1772,6 +1772,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 raise ValueError(
                     "input_embeds cannot be combined with multimodal inputs."
                 )
+            if getattr(self.model_config.hf_text_config, "ple_layer_ids", None):
+                raise ValueError("input_embeds is not supported for PLE checkpoints.")
             if not get_memory().disable_radix_cache:
                 raise ValueError(
                     "input_embeds is provided while disable_radix_cache is False. "

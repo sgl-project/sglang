@@ -41,24 +41,37 @@ def _forward_batch(*, contains_mm_inputs, input_ids):
     )
 
 
-def _runner(*, first_rank=True, **model_flags):
-    runner = object.__new__(ModelRunner)
-    torch.manual_seed(0)
-    runner.__dict__.update(
-        support_pp=False,
-        is_generation=True,
-        dtype=torch.float32,
-        pp_group=SimpleNamespace(is_first_rank=first_rank),
-        model=SimpleNamespace(
+class _FakeModelRunner(ModelRunner):
+    def __init__(self, *, first_rank=True, **model_flags):
+        self.support_pp = False
+        self.is_generation = True
+        self.dtype = torch.float32
+        self.pp_group = SimpleNamespace(is_first_rank=first_rank)
+        self.model = SimpleNamespace(
             get_input_embeddings=lambda: nn.Embedding(VOCAB, HIDDEN), **model_flags
-        ),
-    )
-    return runner
+        )
+
+
+def _stub_vlm(model_cls, *, has_ple=False):
+    class _StubVLM(model_cls):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.is_mrope_enabled = False
+            self.language_model_only = False
+            self.model = Mock(
+                side_effect=lambda **kwargs: kwargs["input_embeds"],
+                last_hc_hidden_states=None,
+                has_ple=has_ple,
+            )
+            self.capture_aux_hidden_states = False
+            self.pp_group = SimpleNamespace(is_last_rank=False)
+
+    return _StubVLM()
 
 
 class TestVLMEmbedOverrides(CustomTestCase):
     def test_plain_token_batch_skips_pipeline_rank_lookup(self):
-        runner = _runner()
+        runner = _FakeModelRunner()
         del runner.pp_group
         batch = SimpleNamespace(input_embeds=None, replace_embeds=None)
 
@@ -70,16 +83,7 @@ class TestVLMEmbedOverrides(CustomTestCase):
             Qwen4ExpForConditionalGeneration,
         ):
             with self.subTest(model_cls=model_cls.__name__):
-                language_model = Mock(return_value="hidden")
-                language_model.last_hc_hidden_states = None
-                model = object.__new__(model_cls)
-                model.__dict__.update(
-                    is_mrope_enabled=False,
-                    language_model_only=False,
-                    model=language_model,
-                    capture_aux_hidden_states=False,
-                    pp_group=SimpleNamespace(is_last_rank=False),
-                )
+                model = _stub_vlm(model_cls)
                 forward_batch = _forward_batch(contains_mm_inputs=False, input_ids=None)
                 input_embeds = torch.zeros(4, HIDDEN)
 
@@ -90,22 +94,42 @@ class TestVLMEmbedOverrides(CustomTestCase):
                     input_embeds=input_embeds,
                 )
 
-                self.assertEqual(out, "hidden")
-                self.assertIs(
-                    language_model.call_args.kwargs["input_embeds"], input_embeds
-                )
+                self.assertIs(out, input_embeds)
                 forward_batch.contains_mm_inputs.assert_not_called()
 
     def test_request_with_both_input_embeds_and_media_is_rejected(self):
-        manager = TokenizerManager.__new__(TokenizerManager)
         req = GenerateReqInput(input_embeds=[[0.0] * HIDDEN], image_data="image")
         with self.assertRaisesRegex(ValueError, "cannot be combined with multimodal"):
-            asyncio.run(manager._tokenize_one_request(req))
+            asyncio.run(TokenizerManager._tokenize_one_request(SimpleNamespace(), req))
+
+    def test_tokenizer_rejects_full_embeddings_for_ple(self):
+        manager = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(ple_layer_ids=[1])
+            )
+        )
+        req = GenerateReqInput(input_embeds=[[0.0] * HIDDEN])
+        with self.assertRaisesRegex(ValueError, "not supported for PLE checkpoints"):
+            asyncio.run(TokenizerManager._tokenize_one_request(manager, req))
+
+    def test_qwen4_ple_rejects_full_embeddings_but_accepts_positional_overrides(self):
+        model = _stub_vlm(Qwen4ExpForConditionalGeneration, has_ple=True)
+        token_ids = torch.arange(4)
+        batch = _forward_batch(contains_mm_inputs=False, input_ids=token_ids)
+        input_embeds = torch.zeros(4, HIDDEN)
+        batch.input_embeds = input_embeds
+        with self.assertRaisesRegex(ValueError, "not supported for PLE checkpoints"):
+            model(token_ids, token_ids, batch, input_embeds=input_embeds)
+
+        batch.input_embeds = None
+        self.assertIs(
+            model(token_ids, token_ids, batch, input_embeds=input_embeds), input_embeds
+        )
 
     def test_later_pipeline_stage_uses_proxy_without_embedding_tokens(self):
         for full_embeds in (False, True):
             with self.subTest(full_embeds=full_embeds):
-                runner = _runner(first_rank=False)
+                runner = _FakeModelRunner(first_rank=False)
                 runner.support_pp = True
                 runner.model.get_input_embeddings = Mock(
                     side_effect=AssertionError("pipeline stage has no token embedding")
@@ -126,7 +150,7 @@ class TestVLMEmbedOverrides(CustomTestCase):
             contains_mm_inputs=False, input_ids=torch.arange(4)
         )
 
-        kwargs = ModelRunner._extend_forward_kwargs(_runner(), forward_batch, None)
+        kwargs = _FakeModelRunner()._extend_forward_kwargs(forward_batch, None)
 
         torch.testing.assert_close(
             kwargs["input_embeds"][forward_batch.replace_positions],
@@ -140,13 +164,13 @@ class TestVLMEmbedOverrides(CustomTestCase):
         input_ids = torch.tensor([3, IMAGE_PAD_ID, 5, 7])
         forward_batch = _forward_batch(contains_mm_inputs=True, input_ids=input_ids)
 
-        runner = _runner(
+        runner = _FakeModelRunner(
             applies_embed_overrides_in_mm_embedding=(
                 Qwen3VLForConditionalGeneration.applies_embed_overrides_in_mm_embedding
             )
         )
 
-        kwargs = ModelRunner._extend_forward_kwargs(runner, forward_batch, None)
+        kwargs = runner._extend_forward_kwargs(forward_batch, None)
 
         self.assertNotIn("input_embeds", kwargs)
 
@@ -157,7 +181,7 @@ class TestVLMEmbedOverrides(CustomTestCase):
             contains_mm_inputs=True, input_ids=torch.arange(4)
         )
 
-        kwargs = ModelRunner._extend_forward_kwargs(_runner(), forward_batch, None)
+        kwargs = _FakeModelRunner()._extend_forward_kwargs(forward_batch, None)
 
         torch.testing.assert_close(
             kwargs["input_embeds"][forward_batch.replace_positions],

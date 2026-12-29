@@ -4381,11 +4381,17 @@ class Scheduler(
             )
             return
 
-        if req.input_embeds is not None and recv_req.mm_inputs is not None:
-            self._reject_bad_request(
-                req, "input_embeds cannot be combined with multimodal inputs."
-            )
-            return
+        if recv_req.input_embeds is not None:
+            if recv_req.mm_inputs is not None:
+                self._reject_bad_request(
+                    req, "input_embeds cannot be combined with multimodal inputs."
+                )
+                return
+            if getattr(self.model_config.hf_text_config, "ple_layer_ids", None):
+                self._reject_bad_request(
+                    req, "input_embeds is not supported for PLE checkpoints."
+                )
+                return
 
         if req.positional_embed_overrides is not None and (
             self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone()
