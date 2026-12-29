@@ -19,6 +19,7 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fp8_small_m_eligible,
     fp8_small_m_linear,
+    fp8_small_m_max_tokens,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
@@ -962,6 +963,7 @@ class Fp8LinearMethod(LinearMethodBase):
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         # Per layer, not on self: a DCP q_b_proj replica shares this method.
         layer.small_m_w8a16 = False
+        layer.small_m_w8a16_max_tokens = 0
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
             return
@@ -1232,6 +1234,9 @@ class Fp8LinearMethod(LinearMethodBase):
 
         layer.small_m_w8a16 = fp8_small_m_eligible(
             layer=layer, weight_block_size=self.weight_block_size
+        )
+        layer.small_m_w8a16_max_tokens = (
+            fp8_small_m_max_tokens(layer) if layer.small_m_w8a16 else 0
         )
 
     def _maybe_prepare_dense_mxscale(self, layer: Module) -> None:
