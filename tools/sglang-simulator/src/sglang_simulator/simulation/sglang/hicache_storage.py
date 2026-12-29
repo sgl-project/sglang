@@ -15,7 +15,10 @@ import torch
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import StateManager
 from sglang_simulator.simulation.manager.env import Envs
-from sglang_simulator.simulation.sglang.parallel import is_pp_rank_zero
+from sglang_simulator.simulation.sglang.parallel import (
+    get_pp_rank_and_size,
+    is_pp_rank_zero,
+)
 from sglang_simulator.utils.logger import get_logger
 
 from sglang.srt.mem_cache.hicache_storage import (
@@ -203,7 +206,7 @@ class MockHiCacheStorage(HiCacheStorage):
         self._offline_coord_active = False
         self._last_published_clock = -1.0
         self._connections_lock = threading.Lock()
-        self._conns_by_tid: dict[int, sqlite3.Connection] = {}
+        self._conns_by_key: dict[tuple[int, int], sqlite3.Connection] = {}
         self._ensure_db_initialized()
 
     @property
@@ -378,18 +381,23 @@ class MockHiCacheStorage(HiCacheStorage):
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def _conn(self) -> sqlite3.Connection:
-        tid = threading.get_ident()
-        conn = self._conns_by_tid.get(tid)
+        key = (os.getpid(), threading.get_ident())
+        conn = self._conns_by_key.get(key)
         if conn is not None:
             return conn
         conn = self._open_configured_connection()
         with self._connections_lock:
-            existing = self._conns_by_tid.get(tid)
+            existing = self._conns_by_key.get(key)
             if existing is not None:
                 conn.close()
                 return existing
-            self._conns_by_tid[tid] = conn
+            self._conns_by_key[key] = conn
             return conn
+
+    def _stage_ids(self) -> tuple[str, str]:
+        pp_rank, _ = get_pp_rank_and_size()
+        base_id = self._instance_id
+        return base_id, (base_id if pp_rank == 0 else f"{base_id}#pp{pp_rank}")
 
     @staticmethod
     def _pid_is_alive(pid: int) -> bool:
@@ -410,8 +418,10 @@ class MockHiCacheStorage(HiCacheStorage):
         starting: bool = False,
         finished: bool = False,
     ) -> None:
-        if Envs.simulation_mode() != "OFFLINE" or not is_pp_rank_zero():
+        if Envs.simulation_mode() != "OFFLINE":
             return
+        base_id, stage_id = self._stage_ids()
+        pp_zero = stage_id == base_id
         if starting:
             self._last_published_clock = -1.0
             conn = self._conn()
@@ -421,17 +431,20 @@ class MockHiCacheStorage(HiCacheStorage):
                 ).fetchone()[0]
                 row = conn.execute(
                     "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
-                    (self._instance_id,),
+                    (stage_id,),
                 ).fetchone()
                 if total >= 2 and row is not None:
+                    target_clock = (
+                        max(float(row[0]), clock) if pp_zero else float(row[0])
+                    )
                     conn.execute(
                         "UPDATE hicache_clock_frontier "
-                        "SET clock = MAX(clock, ?), owner_pid = ?, finished = 0 "
+                        "SET clock = ?, owner_pid = ?, finished = 0 "
                         "WHERE instance_id = ?",
-                        (clock, os.getpid(), self._instance_id),
+                        (target_clock, os.getpid(), stage_id),
                     )
                     self._offline_coord_active = True
-                    self._last_published_clock = max(float(row[0]), clock)
+                    self._last_published_clock = target_clock
                 else:
                     self._offline_coord_active = False
             return
@@ -441,11 +454,18 @@ class MockHiCacheStorage(HiCacheStorage):
             self._offline_coord_active = False
             self._last_published_clock = -1.0
             with _write_tx(self._conn()) as conn:
-                conn.execute(
-                    "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?), finished = 1 "
-                    "WHERE instance_id = ?",
-                    (clock, self._instance_id),
-                )
+                if pp_zero:
+                    conn.execute(
+                        "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?), finished = 1 "
+                        "WHERE instance_id = ?",
+                        (clock, stage_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE hicache_clock_frontier SET finished = 1 "
+                        "WHERE instance_id = ?",
+                        (stage_id,),
+                    )
                 active = conn.execute(
                     "SELECT COUNT(*) FROM hicache_clock_frontier WHERE finished = 0"
                 ).fetchone()[0]
@@ -454,35 +474,53 @@ class MockHiCacheStorage(HiCacheStorage):
                         "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
                     )
             return
+        conn = self._conn()
+        if not pp_zero:
+            row = conn.execute(
+                "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
+                (base_id,),
+            ).fetchone()
+            if row is None:
+                return
+            clock = float(row[0])
         if clock <= self._last_published_clock:
             return
-        with _write_tx(self._conn()) as conn:
+        with _write_tx(conn):
             conn.execute(
                 "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?), owner_pid = ? "
                 "WHERE instance_id = ?",
-                (clock, os.getpid(), self._instance_id),
+                (clock, os.getpid(), stage_id),
             )
         self._last_published_clock = clock
 
-    def _active_offline_clock(self, conn: sqlite3.Connection) -> Optional[float]:
-        if Envs.simulation_mode() != "OFFLINE":
+    def _active_offline_clock(
+        self, conn: sqlite3.Connection, *, for_read: bool = False
+    ) -> Optional[float]:
+        if not self._offline_coord_active or Envs.simulation_mode() != "OFFLINE":
             return None
-        if is_pp_rank_zero():
-            return (
-                StateManager.get_global_clock() if self._offline_coord_active else None
-            )
+        base_id, stage_id = self._stage_ids()
+        if stage_id == base_id:
+            return StateManager.get_global_clock()
+        target_id = base_id if for_read else stage_id
         row = conn.execute(
             "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ? AND finished = 0",
-            (self._instance_id,),
+            (target_id,),
         ).fetchone()
+        if row is None and target_id != base_id:
+            row = conn.execute(
+                "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ? AND finished = 0",
+                (base_id,),
+            ).fetchone()
         return float(row[0]) if row is not None else None
 
     def _wait_offline_frontier(
         self, conn: sqlite3.Connection, query_clock: float, timeout_s: float = 60.0
     ) -> None:
-        if not self._offline_coord_active or not is_pp_rank_zero():
+        if not self._offline_coord_active:
             return
-        self.on_offline_clock(query_clock)
+        base_id, stage_id = self._stage_ids()
+        if stage_id == base_id:
+            self.on_offline_clock(query_clock)
         wait_start = time.time()
         slept = False
         sleep_s = 0.0005
@@ -490,8 +528,8 @@ class MockHiCacheStorage(HiCacheStorage):
             while True:
                 rows = conn.execute(
                     "SELECT instance_id, clock, owner_pid FROM hicache_clock_frontier "
-                    "WHERE instance_id != ? AND finished = 0",
-                    (self._instance_id,),
+                    "WHERE instance_id != ? AND instance_id NOT LIKE ? AND finished = 0",
+                    (base_id, f"{base_id}#pp%"),
                 ).fetchall()
                 if not rows:
                     return
@@ -521,7 +559,7 @@ class MockHiCacheStorage(HiCacheStorage):
                 time.sleep(sleep_s)
                 sleep_s = min(sleep_s * 1.5, 0.005)
         finally:
-            if slept:
+            if slept and is_pp_rank_zero():
                 StateManager.record_prediction_time(time.time() - wait_start)
 
     def _existing_raw_keys(self, raw_keys: Iterable[str]) -> set[str]:
@@ -529,7 +567,7 @@ class MockHiCacheStorage(HiCacheStorage):
         if not unique:
             return set()
         conn = self._conn()
-        now = self._active_offline_clock(conn)
+        now = self._active_offline_clock(conn, for_read=True)
         if now is not None:
             self._wait_offline_frontier(conn, now)
         found: set[str] = set()
@@ -770,8 +808,10 @@ class MockHiCacheStorage(HiCacheStorage):
         return True
 
     def close(self) -> None:
+        pid = os.getpid()
         with self._connections_lock:
-            conns = list(self._conns_by_tid.values())
-            self._conns_by_tid.clear()
-        for conn in conns:
-            conn.close()
+            items = list(self._conns_by_key.items())
+            self._conns_by_key.clear()
+        for (owner_pid, _), conn in items:
+            if owner_pid == pid:
+                conn.close()

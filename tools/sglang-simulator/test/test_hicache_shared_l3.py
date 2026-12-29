@@ -221,6 +221,62 @@ def test_cross_process_live_visibility_and_clear(tmp_path: Path):
             parent_store.on_offline_clock(6.0, finished=True)
             StateManager.reset()
             assert parent_store.exists("future_page")
+
+            # Forked child inheriting an open parent MockHiCacheStorage opens its
+            # own SQLite connection and its close() leaves parent's connection live.
+            parent_conn = parent_store._conn()
+            fork_q = ctx.Queue()
+
+            def _check_forked_conn():
+                child_conn = parent_store._conn()
+                same_obj = child_conn is parent_conn
+                ok = parent_store.exists("future_page")
+                parent_store.close()
+                fork_q.put((same_obj, ok))
+
+            fork_proc = ctx.Process(target=_check_forked_conn)
+            fork_proc.start()
+            assert fork_q.get(timeout=10) == (False, True)
+            fork_proc.join(timeout=10)
+            assert parent_store.exists("future_page")
+
+            # Multi-stage PP (#pp1) frontier tracking: non-zero PP stages stamp
+            # writes with their pre-jump stage clock and reset ready_at once all
+            # stages across all replicas finish.
+            with _write_tx(conn):
+                conn.executemany(
+                    "INSERT OR REPLACE INTO hicache_clock_frontier "
+                    "(instance_id, clock, finished, owner_pid) VALUES (?, ?, 0, 0)",
+                    [
+                        ("/tmp/rep_a", 0.0),
+                        ("/tmp/rep_a#pp1", 0.0),
+                        ("/tmp/rep_b", 5.0),
+                        ("/tmp/rep_b#pp1", 5.0),
+                    ],
+                )
+            pp1_a = MockHiCacheStorage(storage_config=cfg, storage_path=storage_path)
+            pp1_a._instance_id = "/tmp/rep_a"
+            try:
+                parent_store.on_offline_clock(0.0, starting=True)
+                peer_store.on_offline_clock(5.0, starting=True)
+                with pytest.MonkeyPatch.context() as mp_ctx:
+                    mp_ctx.setattr(storage_mod, "get_pp_rank_and_size", lambda: (1, 2))
+                    mp_ctx.setattr(storage_mod, "is_pp_rank_zero", lambda: False)
+                    pp1_a.on_offline_clock(0.0, starting=True)
+                    assert pp1_a.set("pp1_early_page")
+                    parent_store.on_offline_clock(20.0)
+                    pp1_a.on_offline_clock(0.0)
+                    pp1_a.on_offline_clock(0.0, finished=True)
+                parent_store.on_offline_clock(20.0, finished=True)
+                StateManager.set_global_clock(5.0)
+                assert peer_store.exists("pp1_early_page")
+                peer_store.on_offline_clock(5.0, finished=True)
+                conn.execute(
+                    "UPDATE hicache_clock_frontier SET finished = 1 WHERE instance_id = ?",
+                    ("/tmp/rep_b#pp1",),
+                )
+            finally:
+                pp1_a.close()
         finally:
             StateManager.reset()
             conn.execute("DELETE FROM hicache_clock_frontier")
