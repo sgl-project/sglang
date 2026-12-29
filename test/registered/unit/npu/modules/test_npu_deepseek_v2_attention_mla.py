@@ -129,7 +129,7 @@ def _dcp_backend():
     return SimpleNamespace(
         uses_dcp_partial_attention=lambda fb: False,
         page_size=1,
-        token_to_kv_pool=SimpleNamespace(dtype=_DTYPE),
+        kv_cache_is_mxfp4=False,
     )
 
 

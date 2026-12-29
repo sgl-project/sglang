@@ -55,7 +55,10 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     build_dcp_extend_gather_plan,
     dcp_packed_kv_lens,
 )
-from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
+from sglang.srt.hardware_backend.npu.kv_capability import (
+    DSA_KV_QUANT_BLOCK_SIZE,
+    mxfp4_dsa_row_bytes,
+)
 from sglang.srt.hardware_backend.npu.ring_swa import (
     ring_regions_of,
     ring_swa_requested,
@@ -485,6 +488,9 @@ class AscendAttnBackend(AttentionBackend):
         # Only DSA models (GLM-5.2, DeepSeek-V3-DSA, ...) consume the per-token DSA
         # CP metadata built by prepare_dsa_cp_metadata; V4 keeps its own variant.
         self.use_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
+        self.kv_cache_is_mxfp4 = (
+            self.use_dsa and model_runner.kv_cache_dtype_str == "mxfp4"
+        )
         # Draft KV remains replicated even when the target uses DCP.
         self.dcp_size = 1 if self.is_draft_worker else parallel.attn_dcp_size
         self.dcp_rank = 0 if self.is_draft_worker else parallel.attn_dcp_rank
@@ -501,6 +507,19 @@ class AscendAttnBackend(AttentionBackend):
                 self.nope_padding_dtype = torch.float8_e4m3fn
             self.kv_lora_rank = model_runner.model_config.kv_lora_rank
             self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
+            if self.kv_cache_is_mxfp4:
+                # Budget contiguous data, scales and RoPE plus the BF16 latent.
+                row_bytes = mxfp4_dsa_row_bytes(
+                    self.kv_lora_rank, self.qk_rope_head_dim
+                )
+                scratch = row_bytes + 2 * self.kv_lora_rank
+                if self.model_dtype != torch.bfloat16:
+                    scratch += 2 * self.kv_lora_rank
+                # Leave half the dynamic reserve for activations and workspaces.
+                slack_gib = model_runner.pre_model_load_memory * (
+                    1 - model_runner.mem_fraction_static
+                )
+                self.mxfp4_prefill_max_rows = int(slack_gib * (1 << 30) / 2) // scratch
             if (
                 "MiniCPM3ForCausalLM"
                 in model_runner.model_config.hf_config.architectures
@@ -2873,7 +2892,7 @@ class AscendAttnBackend(AttentionBackend):
         block_table,
         tile_size=None,
     ):
-        if packed_kv.dtype == torch.uint8:
+        if self.kv_cache_is_mxfp4:
             return self._forward_mxfp4_sparse(
                 q_nope,
                 q_pe,
@@ -3189,14 +3208,15 @@ class AscendAttnBackend(AttentionBackend):
                 )
             # The pool decides the layout: k_nope is then the packed record.
             packed = self.token_to_kv_pool.dsa_kv_cache_store_fp8
-            if (
+            unpack_mxfp4 = (
                 packed
                 and is_prefill
-                and k_nope.dtype == torch.uint8
+                and self.kv_cache_is_mxfp4
                 and self.qk_rope_head_dim > 0
-                and topk_indices.numel() >= k_nope.shape[0] * k_nope.shape[1]
-            ):
-                # Unpack once when top-k gathers would read at least a full layer.
+                and k_nope.shape[0] * k_nope.shape[1]
+                <= min(topk_indices.numel(), self.mxfp4_prefill_max_rows)
+            )
+            if unpack_mxfp4:
                 k_nope, k_pe = dequantize_mxfp4_kv_cache(k_nope, q_nope.shape[-1])
                 k_nope = k_nope.to(q_nope.dtype)
                 k_pe = k_pe.to(q_pe.dtype).contiguous()
@@ -3223,6 +3243,11 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_qlen=actual_seq_qlen,
                     actual_seq_lengths_kv=actual_seq_lengths_kv,
                 )
+                if unpack_mxfp4:
+                    # Native SFA can return nonzero values for all-padding rows.
+                    attn_out.masked_fill_(
+                        topk_indices.amax(dim=-1, keepdim=True) < 0, 0
+                    )
 
         return attn_out
 

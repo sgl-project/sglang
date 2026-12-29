@@ -105,6 +105,7 @@ class _NpuPatchedTestCase(CustomTestCase):
 
 
 class TestResolveKvCapability(CustomTestCase):
+    @override_platform(is_npu=True)
     def test_mxfp4_keeps_fp8_indexer(self):
         cap = resolve_kv_capability(
             kv_cache_dtype=torch.uint8, is_arch35=True, soc_name="A5"
@@ -946,6 +947,7 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
             per_token += pool.index_k_scale_buffer[0][0].nbytes // pool.index_page_size
         return per_token
 
+    @override_platform(is_npu=True)
     def test_sizer_matches_the_pool(self):
         """The sizer and the pool are written separately; a pool that outgrows
         its budget overruns device memory."""
@@ -1073,6 +1075,7 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
 
     def test_prefill_reader_uses_plan_pages_and_native_query_heads(self):
         backend = SimpleNamespace(
+            kv_cache_is_mxfp4=False,
             qk_rope_head_dim=QK_ROPE_HEAD_DIM,
             token_to_kv_pool=SimpleNamespace(quant_block_size=64),
             forward_metadata=ForwardMetadata(
@@ -1214,6 +1217,7 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
     def _decode(self, pool, *, qk_rope_head_dim=QK_ROPE_HEAD_DIM, block_table=None):
         backend = object.__new__(AscendAttnBackend)
         backend.kv_lora_rank = KV_LORA_RANK
+        backend.kv_cache_is_mxfp4 = False
         backend.qk_rope_head_dim = qk_rope_head_dim
         backend.token_to_kv_pool = pool
         backend.dsa_dcp_target = False

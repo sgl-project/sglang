@@ -26,7 +26,21 @@ DSA_MXFP4_BLOCK_SIZE = 32
 
 def mxfp4_dsa_row_bytes(kv_lora_rank: int, rope_dim: int) -> int:
     """Two E2M1 values per byte, one E8M0 scale per block, then BF16 RoPE."""
+    # npu_anti_mx_quant reads the block scales in pairs.
+    alignment = 2 * DSA_MXFP4_BLOCK_SIZE
+    if kv_lora_rank % alignment:
+        raise ValueError(
+            f"MXFP4 KV requires kv_lora_rank to be a multiple of {alignment}"
+        )
     return kv_lora_rank // 2 + kv_lora_rank // DSA_MXFP4_BLOCK_SIZE + 2 * rope_dim
+
+
+def dsa_kv_cache_dim_override(
+    dtype: torch.dtype, kv_lora_rank: int, rope_dim: int
+) -> Optional[int]:
+    if dtype == torch.uint8:
+        return mxfp4_dsa_row_bytes(kv_lora_rank, rope_dim)
+    return None
 
 
 _NPU_NON_ARCH35_KV_CACHE_DTYPES = (
@@ -41,7 +55,7 @@ class PackedQuantKvCapability(msgspec.Struct, frozen=True, kw_only=True):
     # C8 stores scales after RoPE, C4 stores E8M0 scales before RoPE.
     main_kv_packed: bool
     main_kv_scale_dtype: Optional[torch.dtype]
-    # The DSA indexer K cache is quantized with a per-token scale buffer.
+    # Default indexer layout. Explicit MX recipes use their own block scales.
     indexer_quant: bool
     indexer_kv_dtype: torch.dtype
     indexer_scale_dtype: Optional[torch.dtype]

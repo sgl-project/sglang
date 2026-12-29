@@ -147,10 +147,14 @@ def calculate_mla_kv_cache_dim(
     if not is_dsa_model:
         return kv_cache_dim
 
-    if _is_npu and kv_cache_dtype == torch.uint8:
-        from sglang.srt.hardware_backend.npu.kv_capability import mxfp4_dsa_row_bytes
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.kv_capability import (
+            dsa_kv_cache_dim_override,
+        )
 
-        return mxfp4_dsa_row_bytes(kv_lora_rank, qk_rope_head_dim)
+        dim = dsa_kv_cache_dim_override(kv_cache_dtype, kv_lora_rank, qk_rope_head_dim)
+        if dim is not None:
+            return dim
 
     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
     # only the backend for the local role determines the local pool layout; the
