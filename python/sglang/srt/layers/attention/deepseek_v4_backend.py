@@ -77,6 +77,12 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     token_req_indices,
 )
 from sglang.srt.layers.attention.dsv4.indexer import C4IndexerBackendMixin
+from sglang.srt.layers.attention.dsv4.late_layer_tail import (
+    LateLayerTail,
+    _late_layer_whole_extend,
+    _tail_rows,
+    late_layer_whole_extend,
+)
 from sglang.srt.layers.attention.dsv4.metadata import (
     _LARGE_INDEXER_QUERY_THRESHOLD,
     PagedIndexerMetadata,
@@ -153,6 +159,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_spec,
+    process_model_config,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import (
@@ -1054,87 +1061,6 @@ class DSV4AttnMetadata:
             self.c2_flashmla_metadata = _create_flashmla_metadata()
 
 
-class LateLayerTail(msgspec.Struct, frozen=True):
-    """Rows the layers from late_layer_start on run over under decoder SWA bounded
-    replay: the last tail tokens of each request in the extend."""
-
-    token_indices: torch.Tensor
-    positions: torch.Tensor
-    extend_seq_lens: torch.Tensor
-    extend_seq_lens_cpu: List[int]
-    swa_out_cache_loc: torch.Tensor
-    # Set when the tail is the extend's last rows (one request): a view, not a gather.
-    contiguous_start: Optional[int] = None
-    # prefill CP: this rank's tail rows padded to the largest share; cp_metadata is that layout
-    pad_rows: int = 0
-    cp_metadata: Optional[InterleaveContextParallelMetadata] = None
-    local_lens_cpu: Optional[List[int]] = None
-    # Original extend rows in global request order; token_indices is rank-local under CP.
-    global_token_indices: Optional[torch.Tensor] = None
-    req_global: Optional[torch.Tensor] = None
-    pos_global: Optional[torch.Tensor] = None
-    # Prefill CUDA graph: token_indices/positions are persistent buffers of a fixed
-    # capacity (real rows first, padding after); scatter_indices maps every row back
-    # into the extend, padding rows to a dummy row past the end.
-    scatter_indices: Optional[torch.Tensor] = None
-    real_rows_count: Optional[int] = None
-
-    def rows(self, t: torch.Tensor) -> torch.Tensor:
-        rows = self.real_rows(t)
-        if self.pad_rows:
-            rows = torch.cat([rows, rows.new_zeros((self.pad_rows, *rows.shape[1:]))])
-        return rows
-
-    def real_rows(self, t: torch.Tensor) -> torch.Tensor:
-        return _tail_rows(
-            t, token_indices=self.token_indices, contiguous_start=self.contiguous_start
-        )
-
-
-def _tail_rows(
-    t: torch.Tensor, *, token_indices: torch.Tensor, contiguous_start: Optional[int]
-) -> torch.Tensor:
-    if contiguous_start is not None:
-        # Same rows as t[token_indices]; t may carry MLP-sync padding past the extend.
-        return t[contiguous_start : contiguous_start + token_indices.shape[0]]
-    return t[token_indices]
-
-
-def _late_layer_whole_extend(
-    *,
-    extend_lens: List[int],
-    logprob_start_lens: Optional[List[int]],
-    full_hidden_states: bool,
-) -> Optional[List[bool]]:
-    """Requests that run their whole extend with plain windows under decoder SWA
-    bounded replay: those that read prompt rows (prompt logprobs, or every hidden
-    state outside DSpark, whose draft reads tail rows only). None when no request
-    in the batch does."""
-    if full_hidden_states:
-        return [True] * len(extend_lens)
-    if logprob_start_lens is None:
-        return None
-    whole = [start < n for start, n in zip(logprob_start_lens, extend_lens)]
-    return whole if any(whole) else None
-
-
-def late_layer_whole_extend(
-    forward_batch: ForwardBatch, *, dspark: bool
-) -> Optional[List[bool]]:
-    """`_late_layer_whole_extend` of a forward batch. dspark comes from the server:
-    a capture batch carries DSpark's FULL capture mode without its spec_algorithm."""
-    return _late_layer_whole_extend(
-        extend_lens=forward_batch.extend_seq_lens_cpu,
-        logprob_start_lens=(
-            forward_batch.extend_logprob_start_lens_cpu
-            if forward_batch.return_logprob
-            else None
-        ),
-        full_hidden_states=forward_batch.capture_hidden_mode == CaptureHiddenMode.FULL
-        and not dspark,
-    )
-
-
 def late_layer_num_tokens(forward_batch: ForwardBatch, *, dspark: bool) -> int:
     """Rows a rank runs from late_layer_start on: an extend's tail rows, as
     late_layer_tail_layout picks them, and every row otherwise."""
@@ -1435,6 +1361,13 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
+        # Keep short queries on the paged path on HIP (incorrect sparse
+        # results on MI355X). With prefill CP only V4.1's chunk cache is
+        # validated. Use the target config here, including for draft runners.
+        self._prefer_sparse_prefill = not get_platform().is_hip and (
+            not get_parallel().enable_prefill_cp
+            or process_model_config().hf_config.model_type == "deepseek_v41"
+        )
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         low_ratio_topk_selector = TopKSelector(
             self.dsa_topk_backend, device=self.device
@@ -3154,7 +3087,7 @@ class DeepseekV4AttnBackend(
             and (
                 cp_sparse_prefill
                 or num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
-                or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+                or self._prefer_sparse_prefill
             )
         )
 
@@ -5088,8 +5021,7 @@ class DeepseekV4AttnBackend(
         core_attn_metadata: DSV4AttnMetadata,
         attn_sink: torch.Tensor,
     ) -> torch.Tensor:
-        """_forward_prefill_sparse with an FP8 workspace and the SM90 Q8KV8 kernel;
-        SGLANG_DSV4_Q8KV8_PREFILL is a debug override on top of the CLI selection."""
+        """Sparse prefill with an FP8 workspace and the SM90 Q8KV8 kernel."""
 
         from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
             sparse_mla_q8kv8_prefill_fwd,

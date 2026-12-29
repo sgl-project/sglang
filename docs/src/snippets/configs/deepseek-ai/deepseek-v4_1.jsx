@@ -92,9 +92,6 @@ export const config = {
 source /usr/local/Ascend/nnal/atb/set_env.sh &&
 if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfabric_hybrid/set_env.sh; fi`
     : "",
-  pythonCommand: (sel) => sel.hw === "a3" || sel.hw === "a5"
-    ? "python3 -m sglang.launch_server"
-    : "sglang serve",
   pythonCommandNote: (sel) => sel.hw === "a3" || sel.hw === "a5"
     ? {
         text: "For Ascend NPU launch details, see",
@@ -401,7 +398,6 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "SGLANG_USE_ROCM700A=0",
         "TORCH_BLAS_PREFER_HIPBLASLT=1",
         "SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true",
-        "SGLANG_HIP_FP4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -437,7 +433,6 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "SGLANG_USE_ROCM700A=0",
         "TORCH_BLAS_PREFER_HIPBLASLT=1",
         "SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true",
-        "SGLANG_HIP_FP4_INDEXER_ROWGROUP=1",
         // Non-monokernel point. The monokernel refuses this layout.
         "SGLANG_HIP_DSV41_INDEX_K_PAGE8=1",
       ],
@@ -1016,7 +1011,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--cuda-graph-bs-decode 1 2",
         "--disable-radix-cache",
         "--attn-dp-size 8",
-        "--reasoning-parser deepseek-v4",
+        "--reasoning-parser deepseek-v41",
         "--language-model-only",
         `--json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"], "quantization_config": null}'`,
         "--speculative-algorithm DSPARK",
@@ -1081,7 +1076,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--chunked-prefill-size 131072",
         "--kv-cache-dtype auto",
         `--json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"]}'`,
-        "--reasoning-parser deepseek-v4",
+        "--reasoning-parser deepseek-v41",
         "--language-model-only",
         "--moe-a2a-backend deepep",
         "--deepep-mode auto",
@@ -1152,7 +1147,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--attn-dp-size 16",
         "--moe-a2a-backend deepep",
         "--deepep-mode auto",
-        "--reasoning-parser deepseek-v4",
+        "--reasoning-parser deepseek-v41",
         "--language-model-only",
         `--json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"], "quantization_config": null}'`,
         "--speculative-algorithm DSPARK",
@@ -1229,7 +1224,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--chunked-prefill-size 65536",
         "--kv-cache-dtype auto",
         `--json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"]}'`,
-        "--reasoning-parser deepseek-v4",
+        "--reasoning-parser deepseek-v41",
         "--language-model-only",
         "--moe-a2a-backend deepep",
         "--deepep-mode auto",

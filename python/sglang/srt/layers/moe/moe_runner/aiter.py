@@ -914,8 +914,6 @@ def post_permute_aiter_to_standard(
 
 def _post_permute_aiter_to_deepep(
     runner_output: AiterRunnerOutput,
-    quant_info: AiterMoeQuantInfo,
-    runner_config: MoeRunnerConfig,
     running_state: dict,
     is_normal: bool,
 ) -> CombineInput:
@@ -948,9 +946,7 @@ def post_permute_aiter_to_deepep_normal(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> CombineInput:
-    return _post_permute_aiter_to_deepep(
-        runner_output, quant_info, runner_config, running_state, is_normal=True
-    )
+    return _post_permute_aiter_to_deepep(runner_output, running_state, is_normal=True)
 
 
 @register_post_permute("aiter", "deepep_ll")
@@ -960,6 +956,4 @@ def post_permute_aiter_to_deepep_ll(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> CombineInput:
-    return _post_permute_aiter_to_deepep(
-        runner_output, quant_info, runner_config, running_state, is_normal=False
-    )
+    return _post_permute_aiter_to_deepep(runner_output, running_state, is_normal=False)
