@@ -791,6 +791,14 @@ class TestGenerateReqInputNormalization(CustomTestCase):
             [(True, False), (False, True)],
         )
 
+    def test_per_prompt_logprob_list_must_cover_the_batch(self):
+        for name in ("return_logprob", "return_sampling_logprobs"):
+            with self.subTest(name=name):
+                req = copy.deepcopy(self.base_req)
+                setattr(req, name, [True])
+                with self.assertRaisesRegex(ValueError, f"{name} has 1 entries"):
+                    req.normalize_batch_and_arguments()
+
     def _normalize_image_pair(self, req, *, second_size=1):
         req.normalize_batch_and_arguments()
         self.assertEqual(len(req.image_data), 2)
