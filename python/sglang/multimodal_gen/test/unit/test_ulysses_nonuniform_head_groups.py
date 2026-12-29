@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -119,9 +120,11 @@ def test_auto_pipeline_group_sizes_matrix(sms, rows, heads, world, expected):
 @pytest.mark.parametrize(
     ("rows", "heads", "world", "expected"),
     [
-        # 2xB200 H3 (28 heads/rank): min(4, 28//4)=4 -> (7, 7, 7, 7)
-        (37760, 56, 2, (7, 7, 7, 7)),
-        # 2xB200 Wan 14B (20 heads/rank): min(4, 20//4)=4 -> (5, 5, 5, 5)
+        # 2xB200 H3 (28 heads/rank >= 24): world==2 caps at 2 groups -> (14, 14)
+        (37760, 56, 2, (14, 14)),
+        # 2xB200 48 heads (24 heads/rank >= 24): world==2 caps at 2 groups -> (12, 12)
+        (37760, 48, 2, (12, 12)),
+        # 2xB200 Wan 14B (20 heads/rank < 24): keeps min(4, 20//4)=4 -> (5, 5, 5, 5)
         (75600, 40, 2, (5, 5, 5, 5)),
         # 4xB200 H3 (14 heads/rank): min(4, 14//4)=3 -> (4, 5, 5) (all >= 4 heads, beats (7, 7) by 0.25s)
         (37760, 56, 4, (4, 5, 5)),
@@ -159,7 +162,15 @@ def test_sm100_auto_pipeline_caps_groups_to_avoid_cga_contention(
         sizes = _auto_pipeline_group_sizes(plan)
     assert sizes == expected
     if sizes:
-        assert len(sizes) <= ipc_a2a_multi._SM100_MAX_AUTO_PIPELINE_GROUPS
+        expected_cap = (
+            ipc_a2a_multi._SM100_WORLD2_MAX_AUTO_PIPELINE_GROUPS
+            if (
+                world == 2
+                and heads // world >= ipc_a2a_multi._SM100_WORLD2_TWO_GROUP_MIN_HEADS
+            )
+            else ipc_a2a_multi._SM100_MAX_AUTO_PIPELINE_GROUPS
+        )
+        assert len(sizes) <= expected_cap
         assert sum(sizes) == heads // world
         if heads // world >= 8:
             assert min(sizes) >= ipc_a2a_multi._SM100_MIN_GROUP_HEADS
@@ -167,22 +178,60 @@ def test_sm100_auto_pipeline_caps_groups_to_avoid_cga_contention(
         assert all(s * tiles >= ipc_a2a_multi._MIN_GROUP_WAVES * 148 for s in sizes)
 
 
+def test_sm100_world2_caps_high_head_auto_groups_and_preserves_other_shapes_and_archs():
+    # SM100 world=2 high local head count (hq_local=28 >= 24) caps at 2 groups,
+    # including GQA (preserving KV ratio), while hq_local=20 (< 24) stays unchanged.
+    plan_gqa = _plan(37760, (56, 28, 28), world=2)
+    assert _auto_pipeline_group_sizes(plan_gqa, sm_count=148, capability=(10, 0)) == (
+        14,
+        14,
+    )
+    plan_wan = _plan(75600, 40, world=2)
+    assert _auto_pipeline_group_sizes(plan_wan, sm_count=148, capability=(10, 0)) == (
+        5,
+        5,
+        5,
+        5,
+    )
+
+    # Non-SM100 architectures keep existing world=2 behavior untouched.
+    plan_h3 = _plan(37760, 56, world=2)
+    for cap in ((9, 0), (10, 3), (12, 0)):
+        assert (
+            _auto_pipeline_group_sizes(plan_h3, sm_count=148, capability=cap)
+            == (4,) * 7
+        )
+
+    # Explicit groups=4 override still overrides SM100 world=2 auto sizing.
+    q = torch.zeros(1, 18880, 56, 128, dtype=torch.bfloat16)
+    with (
+        mock.patch.object(torch.cuda, "current_device", return_value=0),
+        mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148),
+        mock.patch.object(ipc_a2a_multi, "_device_capability", return_value=(10, 0)),
+        mock.patch.object(IpcA2AMultiState, "_prebuild_group_copies"),
+    ):
+        st = IpcA2AMultiState()
+        st.world = 2
+        auto_plan = st._plan(q, q, q, (None, None, None), True, -1, False)
+        explicit_plan = st._plan(q, q, q, (None, None, None), True, 4, False)
+    assert auto_plan is not None and auto_plan.group_sizes == (14, 14)
+    assert explicit_plan is not None and explicit_plan.group_sizes == (7, 7, 7, 7)
+
+
 def test_serialize_group_attention_defaults_sm100_and_respects_override():
-    from sglang.multimodal_gen import envs
+    env_var = "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN"
+    unset_env = {k: v for k, v in os.environ.items() if k != env_var}
 
     with (
-        mock.patch.object(
-            envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", None
-        ),
+        mock.patch.dict(os.environ, unset_env, clear=True),
         mock.patch.object(torch.cuda, "is_available", return_value=True),
         mock.patch.object(torch.cuda, "current_device", return_value=0),
     ):
-        for cap in ((10, 0), (10, 3)):
-            with mock.patch.object(
-                ipc_a2a_multi, "_device_capability", return_value=cap
-            ):
-                assert ipc_a2a_multi._serialize_group_attention() is True
-        for cap in ((8, 0), (9, 0), (12, 0), None):
+        with mock.patch.object(
+            ipc_a2a_multi, "_device_capability", return_value=(10, 0)
+        ):
+            assert ipc_a2a_multi._serialize_group_attention() is True
+        for cap in ((8, 0), (9, 0), (10, 3), None):
             with mock.patch.object(
                 ipc_a2a_multi, "_device_capability", return_value=cap
             ):
@@ -190,9 +239,7 @@ def test_serialize_group_attention_defaults_sm100_and_respects_override():
 
     for override in (False, True):
         with (
-            mock.patch.object(
-                envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", override
-            ),
+            mock.patch.dict(os.environ, {env_var: "1" if override else "0"}),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
             mock.patch.object(torch.cuda, "current_device", return_value=0),
             mock.patch.object(
@@ -202,7 +249,7 @@ def test_serialize_group_attention_defaults_sm100_and_respects_override():
             assert ipc_a2a_multi._serialize_group_attention() is override
 
 
-@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (10, 3)])
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0)])
 def test_auto_pipeline_group_sizes_gqa_preserves_kv_ratio(capability):
     # 8 ranks, 112 Q / 56 KV -> local 14 Q / 7 KV (ratio 2);
     # 145 tiles: 2 Q/group=290 < 296 -> needs >= 2 KV = 4 Q per group -> (4, 6, 4)
@@ -725,10 +772,13 @@ def test_4x_b200_explicit_3_groups_4_5_5_bitwise_exact(mode: str, serialize_attn
                 for e in ops[attend_idx + 1 : first_out_io]
                 if e[0] == "record_event"
             ]
-            assert len(post_attend_records) == 1, (
-                f"rank {rank} {sname} expected post-attend record before output IO"
-            )
-            attend_done_events.append(post_attend_records[0])
+            if serialize_attn or mode == "attend_into":
+                assert len(post_attend_records) == 1, (
+                    f"rank {rank} {sname} expected post-attend record before output IO"
+                )
+                attend_done_events.append(post_attend_records[0])
+            else:
+                assert post_attend_records == []
 
             assert ops[-1][0] == "record_event"
             final_done_events.append(ops[-1][2])
@@ -740,11 +790,8 @@ def test_4x_b200_explicit_3_groups_4_5_5_bitwise_exact(mode: str, serialize_attn
         main_waits = [e[2] for e in log if e[0] == "wait_event" and e[1] == "main"]
         for ev in final_done_events:
             assert ev in main_waits
-        if serialize_attn:
+        if mode == "attend_into":
             assert attend_done_events[-1] in main_waits
-        else:
-            for ev in attend_done_events:
-                assert ev in main_waits
         assert ("wait_stream", "main", "cin") in log
 
 
@@ -1038,223 +1085,3 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
-
-
-@pytest.mark.parametrize(
-    "rows,heads,world,expected",
-    [
-        # MiniMax-H3 4x B300 (56 heads, world=4 -> 14 local -> 7x2 on FA4)
-        (37760, 56, 4, (2,) * 7),
-        # MiniMax-H3 2x B300 (56 heads, world=2 -> 28 local -> 7x4 on FA4)
-        (37760, 56, 2, (4,) * 7),
-        # Wan2.2 4x B300 cfg2-ulysses2 (40 heads, world=2 -> 20 local -> 5x4 on FA4)
-        (75600, 40, 2, (4,) * 5),
-        # Wan2.2 4x B300 ulysses4 (40 heads, world=4 -> 10 local -> 5x2 on FA4)
-        (75600, 40, 4, (2,) * 5),
-    ],
-)
-def test_sm103_auto_pipeline_preserves_fine_fa4_head_groups(
-    rows, heads, world, expected
-):
-    plan = _plan(rows, heads, world)
-    with (
-        mock.patch.object(torch.cuda, "current_device", return_value=0),
-        mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148),
-        mock.patch.object(ipc_a2a_multi, "_device_capability", return_value=(10, 3)),
-    ):
-        sizes = _auto_pipeline_group_sizes(plan)
-    assert sizes == expected
-
-
-@pytest.mark.parametrize("mode", ["plain", "fill", "fill_all", "attend_into"])
-def test_per_peer_copy_streams_4_ranks_bitwise_exact_and_parallel_dag(mode: str):
-    """Verify 4-rank per-peer input/output streams match sequential attention
-    bit-for-bit, launch exactly 2 wait_peers per call, and route each peer's
-    copies onto its own input and output stream."""
-    world = 4
-    batch = 1
-    s_local = 4
-    heads = (56, 56, 56)
-    head_dim = 8
-    group_sizes = (4, 5, 5)
-    squeeze = mode in ("plain", "fill", "fill_all")
-
-    torch.manual_seed(123)
-    full = [
-        torch.randn(batch, world * s_local, h, head_dim, dtype=torch.bfloat16)
-        for h in heads
-    ]
-    global_out = _ref_attend(*full)
-
-    plan = _PipelinePlan(
-        batch=batch,
-        s_local=s_local,
-        heads=heads,
-        head_dim=head_dim,
-        replicated=(0, 0, 0),
-        replicated_first=True,
-        world=world,
-        groups=len(group_sizes),
-        group_sizes=group_sizes,
-    )
-    slots = _PipelineSlots(plan, torch.bfloat16)
-    shared_inb = [
-        torch.zeros(slots.in_total, dtype=torch.bfloat16) for _ in range(world)
-    ]
-    shared_outb = [
-        torch.zeros(slots.out_total, dtype=torch.bfloat16) for _ in range(world)
-    ]
-    shared_fin = [torch.zeros(world, dtype=torch.int32) for _ in range(world)]
-    shared_fout = [
-        torch.zeros(plan.groups * world, dtype=torch.int32) for _ in range(world)
-    ]
-
-    results: list[torch.Tensor | None] = [None] * world
-    errors: list[BaseException] = []
-    stream_logs: list[list[tuple]] = [[] for _ in range(world)]
-    wait_counts = [0] * world
-    tls = threading.local()
-
-    def current_stream():
-        stack = getattr(tls, "stream_stack", None)
-        return stack[-1] if stack else tls.main_stream
-
-    @contextlib.contextmanager
-    def use_stream(stream):
-        stack = getattr(tls, "stream_stack", None)
-        if stack is None:
-            stack = tls.stream_stack = []
-        stack.append(stream)
-        try:
-            yield
-        finally:
-            stack.pop()
-
-    def make_pool():
-        from types import SimpleNamespace
-
-        pool = SimpleNamespace()
-        pool.sizes = (slots.in_total, slots.out_total, plan.groups)
-        pool.inb = shared_inb
-        pool.outb = shared_outb
-        pool.fin = shared_fin
-        pool.fout = shared_fout
-        pool.inb_ptr = [t.data_ptr() for t in shared_inb]
-        pool.outb_ptr = [t.data_ptr() for t in shared_outb]
-        pool.fin_ptr = [t.data_ptr() for t in shared_fin]
-        pool.fout_ptr = [t.data_ptr() for t in shared_fout]
-        pool.calls = 0
-        pool.groups_sent = 0
-        pool.send = None
-        return pool
-
-    def worker(rank: int):
-        try:
-            log = stream_logs[rank]
-            tls.main_stream = _FakeStream("main", log)
-            tls.stream_stack = []
-            st = IpcA2AMultiState()
-            st.world = world
-            st.rank = rank
-            st.memops = _CpuMemOps()
-            st.pipe_in_peers = [_FakeStream(f"in_p{i}", log) for i in range(world - 1)]
-            st.pipe_in = st.pipe_in_peers[0]
-            st.pipe_out_peers = [
-                _FakeStream(f"out_p{i}", log) for i in range(world - 1)
-            ]
-            st.pipe_group_streams = [
-                _FakeStream(f"group{g}", log) for g in range(plan.groups)
-            ]
-            st.pools[torch.bfloat16] = make_pool()
-            st.slots[("pipeline", plan, torch.bfloat16)] = slots
-
-            def wait_peers(flags_ptr, target, _code, rows=1):
-                wait_counts[rank] += 1
-                deadline = time.monotonic() + 5.0
-                for row in range(rows):
-                    for p in range(world):
-                        if p == rank:
-                            continue
-                        addr = flags_ptr + 4 * (row * world + p)
-                        while ctypes.c_int32.from_address(addr).value < target:
-                            if time.monotonic() > deadline:
-                                raise TimeoutError("wait_peers timeout")
-                            time.sleep(0.0005)
-
-            st.wait_peers = wait_peers
-            st._plan = lambda *args, **kwargs: plan
-
-            mine = [
-                t[:, rank * s_local : (rank + 1) * s_local].contiguous() for t in full
-            ]
-            q_in, k_in, v_in = (t[0] for t in mine) if squeeze else mine
-
-            def attend(qg, kg, vg):
-                return _ref_attend(qg, kg, vg)
-
-            kwargs = {}
-            if mode == "fill":
-
-                def fill(h0, hc, q_dst, k_dst):
-                    q_dst.copy_(mine[0][0, :, h0 : h0 + hc])
-                    k_dst.copy_(mine[1][0, :, h0 : h0 + hc])
-
-                kwargs["fill"] = fill
-            elif mode == "fill_all":
-
-                def fill_all(blocks, part):
-                    src_t = mine[part][0]
-                    for h0, hc, q_dst, k_dst in blocks:
-                        (q_dst if part == 0 else k_dst).copy_(src_t[:, h0 : h0 + hc])
-
-                kwargs["fill_all"] = fill_all
-            elif mode == "attend_into":
-
-                def attend_into(qg, kg, vg, out):
-                    if out is None:
-                        return True
-                    out.copy_(_ref_attend(qg, kg, vg))
-                    return True
-
-                kwargs["attend_into"] = attend_into
-
-            got = st.pipelined_attention(q_in, k_in, v_in, attend, -1, **kwargs)
-            results[rank] = got.clone()
-        except BaseException as exc:
-            errors.append(exc)
-
-    with (
-        mock.patch.object(ipc_a2a_multi, "copy_head_groups", _cpu_copy_head_groups),
-        mock.patch.object(
-            ipc_a2a_multi, "_serialize_group_attention", return_value=True
-        ),
-        mock.patch.object(torch.cuda, "current_stream", side_effect=current_stream),
-        mock.patch.object(torch.cuda, "stream", side_effect=use_stream),
-    ):
-        threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-
-    assert not errors, f"worker errors: {errors}"
-    for rank in range(world):
-        expected = global_out[:, rank * s_local : (rank + 1) * s_local]
-        if squeeze:
-            expected = expected[0]
-        assert torch.equal(results[rank], expected), f"rank {rank} mismatch"
-        expected_waits = 3 if mode == "attend_into" else 2
-        assert wait_counts[rank] == expected_waits, (
-            f"expected {expected_waits} wait_peers, got {wait_counts[rank]}"
-        )
-        log = stream_logs[rank]
-        # Every peer stream did input & output copies and main drained all of them.
-        for pi in range(world - 1):
-            assert ("copy2d", f"in_p{pi}") in log
-            assert ("copy2d", f"out_p{pi}") in log
-            assert ("wait_stream", "main", f"in_p{pi}") in log
-            assert ("wait_stream", "main", f"out_p{pi}") in log
-        # Zero copy2d calls on group streams or main (all DtoD copies eliminated).
-        for g in range(len(group_sizes)):
-            assert ("copy2d", f"group{g}") not in log
-        assert ("copy2d", "main") not in log

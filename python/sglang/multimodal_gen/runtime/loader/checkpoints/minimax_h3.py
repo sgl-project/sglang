@@ -9,7 +9,7 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTArc
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
 )
 from sglang.multimodal_gen.runtime.loader.quantization import (
