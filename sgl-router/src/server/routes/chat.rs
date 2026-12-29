@@ -22,9 +22,9 @@ use crate::policies::{Policy, PrefixLookupResult};
 use crate::proxy::grpc::{GrpcResponse, RoutingView};
 use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
-use crate::server::metrics::{PolicySelectionFailureReason, RequestLogContext};
+use crate::server::metrics::{MediaCounts, PolicySelectionFailureReason, RequestLogContext};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
-use crate::workers::Worker;
+use crate::workers::{ModalitySupport, Worker};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, Response};
@@ -195,8 +195,55 @@ pub(super) async fn serve_http(
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
     let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    reject_unsupported_media(&ctx, &request.model, &request.media)?;
     request.prefetch_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
+}
+
+/// Reject media the served model cannot read, instead of letting the request
+/// fail deep inside the engine's multimodal processor. A modality is
+/// unsupported only when every worker of the model reports its
+/// `has_*_understanding` as `false` on `/model_info` (sglang#62720); a worker
+/// with no verdict (an older engine, or an unanswered introspection) keeps
+/// the router forwarding.
+fn reject_unsupported_media(
+    ctx: &AppContext,
+    model: &ModelId,
+    media: &MediaCounts,
+) -> Result<(), ApiError> {
+    if *media == MediaCounts::default() {
+        return Ok(());
+    }
+    let workers = ctx.registry.workers_for(model);
+    if let Some(modality) = unsupported_modality(&workers, media) {
+        return Err(ApiError::BadRequest(format!(
+            "the served model does not support {modality} input"
+        )));
+    }
+    Ok(())
+}
+
+/// The first modality of `media` that every worker in `workers` reports it
+/// cannot read; `None` for an empty `workers`.
+fn unsupported_modality(workers: &[Arc<Worker>], media: &MediaCounts) -> Option<&'static str> {
+    if workers.is_empty() {
+        return None;
+    }
+    let cannot_read = |pick: fn(&ModalitySupport) -> Option<bool>| {
+        workers
+            .iter()
+            .all(|w| pick(&w.modality_support()) == Some(false))
+    };
+    if media.images > 0 && cannot_read(|m| m.image) {
+        return Some("image");
+    }
+    if media.videos > 0 && cannot_read(|m| m.video) {
+        return Some("video");
+    }
+    if media.audios > 0 && cannot_read(|m| m.audio) {
+        return Some("audio");
+    }
+    None
 }
 
 /// Route one native Generate request without converting it through JSON.
@@ -210,6 +257,7 @@ pub async fn route_generate(
         let model = ModelId(ctx.config.model.id.clone());
         let routing = ModelRouting::lookup(ctx, &model)?;
         let view = RoutingView::try_from(&request)?;
+        reject_unsupported_media(ctx, &model, &view.media)?;
         let prepared = ctx.preprocessor.typed(model, &view)?;
         if view.text.is_some()
             && !ctx.config.model.disable_input_ids_forwarding
@@ -848,6 +896,90 @@ mod tests {
     use crate::off_worker::test_support::{slow_chat_body, slow_template_dir, time_beside_a_timer};
     use crate::tokenizer::TokenizerRegistry;
     use std::time::Duration;
+
+    fn media_worker(image: Option<bool>, video: Option<bool>) -> Arc<Worker> {
+        let spec = crate::discovery::WorkerSpec {
+            id: WorkerId("http://w".into()),
+            url: "http://w".into(),
+            mode: WorkerMode::Plain,
+            model_ids: vec![ModelId("m".into())],
+            bootstrap_port: None,
+            version_group: None,
+            services: Default::default(),
+        };
+        let profile = crate::workers::EngineProfile {
+            modality_support: ModalitySupport {
+                image,
+                audio: None,
+                video,
+            },
+            ..crate::workers::WireProtocol::Http1.into()
+        };
+        Arc::new(Worker::with_cb_config(spec, None, profile))
+    }
+
+    #[test]
+    fn media_gate_rejects_only_on_unanimous_false() {
+        let video_request = MediaCounts {
+            images: 1,
+            videos: 2,
+            audios: 0,
+        };
+        let image = Some(true);
+        // No workers, no verdict, or a disagreeing fleet: keep forwarding.
+        assert_eq!(unsupported_modality(&[], &video_request), None);
+        assert_eq!(
+            unsupported_modality(&[media_worker(image, None)], &video_request),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(
+                &[
+                    media_worker(image, Some(false)),
+                    media_worker(image, Some(true))
+                ],
+                &video_request
+            ),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(
+                &[media_worker(image, Some(false)), media_worker(image, None)],
+                &video_request
+            ),
+            None
+        );
+        // Every worker reports no video: the video request is named, an
+        // image-only or text-only one still passes.
+        let no_video = [
+            media_worker(image, Some(false)),
+            media_worker(image, Some(false)),
+        ];
+        assert_eq!(
+            unsupported_modality(&no_video, &video_request),
+            Some("video")
+        );
+        assert_eq!(
+            unsupported_modality(
+                &no_video,
+                &MediaCounts {
+                    images: 1,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(&no_video, &MediaCounts::default()),
+            None
+        );
+        // A text-only model names the first carried modality.
+        let text_only = [media_worker(Some(false), Some(false))];
+        assert_eq!(
+            unsupported_modality(&text_only, &video_request),
+            Some("image")
+        );
+    }
 
     #[test]
     fn max_body_bytes_resolves_from_the_env_value() {

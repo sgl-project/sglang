@@ -109,6 +109,7 @@ fn context_for_urls(
             supports_inline_system: false,
             prefill_answers_alone: false,
             media_url_policy: None,
+            modality_support: Default::default(),
             server_info_missing: false,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
