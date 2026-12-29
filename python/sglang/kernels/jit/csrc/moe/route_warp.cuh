@@ -451,6 +451,7 @@ struct RouteWarpKernel {
     using namespace host;
     constexpr uint32_t L = E / 32;
     const auto k_total = static_cast<int64_t>(K) + num_shared;
+    CHECK_HOST(num_shared >= 0 && k_total <= 32) << num_shared << ' ' << K;
     auto N_ = SymbolicSize{"num_tokens"};
     auto device_sym = SymbolicDevice{};
     device_sym.set_options<kDLCUDA>();
@@ -468,7 +469,6 @@ struct RouteWarpKernel {
         .with_dtype<int32_t>()
         .with_device(device_sym)
         .verify(out_i);
-    CHECK_HOST(k_total <= 32) << "route_warp: topk + shared slots must fit in a warp";
     if (out_packed.has_value()) {
       TensorMatcher({N_, k_total})  //
           .with_dtype<int32_t>()
@@ -478,7 +478,7 @@ struct RouteWarpKernel {
 
     auto p = Params{};
     if constexpr (kBias) {
-      CHECK_HOST(bias.has_value()) << "route_warp: the biased instantiation needs a bias";
+      CHECK_HOST(bias.has_value());
       TensorMatcher({E})  //
           .with_dtype<TB>()
           .with_device(device_sym)
@@ -486,30 +486,31 @@ struct RouteWarpKernel {
           .verify(bias.value());
       p.bias = bias.value().data_ptr();
     } else {
-      CHECK_HOST(!bias.has_value()) << "route_warp: a bias needs the biased instantiation";
+      CHECK_HOST(!bias.has_value());
     }
     if (num_non_padded.has_value()) {
       // A 0-d or [1] device scalar, so no shape matcher.
       const auto& n = num_non_padded.value();
-      CHECK_HOST(is_type<int32_t>(n.dtype()) && n.numel() == 1 && n.device().device_type == kDLCUDA);
-      p.num_non_padded = static_cast<const int32_t*>(num_non_padded.value().data_ptr());
+      CHECK_HOST(is_type<int32_t>(n.dtype()) && n.numel() == 1);
+      device_sym.verify(n.device());
+      p.num_non_padded = static_cast<const int32_t*>(n.data_ptr());
     }
+    const auto num_tokens = N_.unwrap();
     p.logits = logits.data_ptr();
     p.out_w = static_cast<float*>(out_w.data_ptr());
     p.out_i = static_cast<int32_t*>(out_i.data_ptr());
     if (out_packed.has_value()) p.out_packed = static_cast<int32_t*>(out_packed.value().data_ptr());
     p.logits_stride = logits.stride(0);
-    p.num_tokens = static_cast<uint32_t>(logits.size(0));
+    p.num_tokens = static_cast<uint32_t>(num_tokens);
     if (dp_real_rows.has_value()) {
       TensorMatcher({-1})  //
           .with_dtype<int32_t, int64_t>()
           .with_device(device_sym)
           .verify(dp_real_rows.value());
-      const auto num_ranks = static_cast<uint32_t>(dp_real_rows.value().size(0));
-      CHECK_HOST(num_ranks > 0 && p.num_tokens % num_ranks == 0)
-          << "route_warp: " << p.num_tokens << " rows do not split into " << num_ranks << " DP slots";
+      const auto num_ranks = dp_real_rows.value().size(0);
+      CHECK_HOST(num_ranks > 0 && num_tokens % num_ranks == 0) << num_tokens << ' ' << num_ranks;
       p.dp_real_rows = dp_real_rows.value().data_ptr();
-      p.dp_rows_per_rank = p.num_tokens / num_ranks;
+      p.dp_rows_per_rank = static_cast<uint32_t>(num_tokens / num_ranks);
       p.dp_real_rows_i64 = is_type<int64_t>(dp_real_rows.value().dtype());
     }
     p.num_shared = static_cast<uint32_t>(num_shared);
@@ -519,7 +520,7 @@ struct RouteWarpKernel {
     p.renormalize = renormalize;
     p.apply_scale = apply_scale;
     if constexpr (kMuseSpark) {
-      CHECK_HOST(num_shared == 0) << "route_warp: MuseSpark routing has no fused shared experts";
+      CHECK_HOST(num_shared == 0) << num_shared;
       p.logit_scale = logit_scale;
       if (expert_map.has_value()) {
         TensorMatcher({E})  //
@@ -529,11 +530,10 @@ struct RouteWarpKernel {
         p.expert_map = static_cast<const int32_t*>(expert_map.value().data_ptr());
       }
     } else {
-      CHECK_HOST(!expert_map.has_value()) << "route_warp: the expert map is MuseSpark only";
+      CHECK_HOST(!expert_map.has_value());
     }
     if constexpr (kTokenBias) {
-      CHECK_HOST(input_ids.has_value() && bias_alt.has_value())
-          << "route_warp: token bias needs input_ids and bias_alt";
+      CHECK_HOST(input_ids.has_value() && bias_alt.has_value());
       TensorMatcher({N_})  //
           .with_strides({-1})
           .with_dtype<int32_t, int64_t>()
@@ -551,9 +551,9 @@ struct RouteWarpKernel {
       p.bias_alt = bias_alt.value().data_ptr();
       p.bias_alt_token_id = bias_alt_token_id;
     } else {
-      CHECK_HOST(!input_ids.has_value()) << "route_warp: input_ids need the token-bias instantiation";
+      CHECK_HOST(!input_ids.has_value());
     }
-    if (p.num_tokens == 0) return;
+    if (num_tokens == 0) return;
     const auto device = device_sym.unwrap();
     const auto kernel_1 = route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 1>;
     const auto kernel_4 = route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 4>;

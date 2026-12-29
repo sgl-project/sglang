@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels import spec
-from sglang.kernels.fused_op import register_cuda_fused_op
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
@@ -13,6 +12,7 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 if TYPE_CHECKING:
     import torch
 
+_SM80_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))})
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 
 for _op, _mod, _caps in (
@@ -272,12 +272,18 @@ for _fn in ("dsv4_mega_route_quant", "dsv4_mega_hash_route_quant"):
 del _fn
 
 # Muse Spark routing, built per layer: inventoried through its class methods.
-register_cuda_fused_op(
-    "moe.muse_spark_routing",
-    "sglang.kernels.ops.moe.muse_spark_routing:FusedMuseSparkRouting",
-    KernelBackend.JIT,
-    KernelBackend.TRITON,
-)
+for _backend, _caps, _method in (
+    (KernelBackend.TORCH, frozenset(), "forward_native"),
+    (KernelBackend.JIT, _SM80_PLUS, "forward_jit"),
+    (KernelBackend.TRITON, spec.CUDA_OR_HIP, "forward_triton"),
+):
+    register_op(
+        "moe.muse_spark_routing",
+        _backend,
+        _caps,
+        target=f"sglang.kernels.ops.moe.muse_spark_routing:FusedMuseSparkRouting.{_method}",
+    )
+del _backend, _caps, _method
 register_op(
     "moe.muse_spark_post_expert_finalize",
     KernelBackend.TRITON,

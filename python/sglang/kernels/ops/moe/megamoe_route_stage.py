@@ -27,10 +27,9 @@ if TYPE_CHECKING:
 
 
 # The kernel's block: one quantization thread per 8 bf16 of the row (one 16 B
-# load) plus the routing warp, within CUDA's 1024-thread block limit. These are
+# load) plus the routing warp, within CUDA's 1024-thread block limit. Matches
 # kHiddenPerThread, kRouteThreads and kMaxBlockThreads in
-# moe/megamoe_route_stage.cuh (its static_assert); the unit test checks the two
-# stay equal.
+# moe/megamoe_route_stage.cuh.
 HIDDEN_PER_THREAD = 8
 ROUTE_THREADS = 32
 MAX_BLOCK_THREADS = 1024
@@ -41,8 +40,26 @@ def block_threads(hidden: int) -> int:
     return hidden // HIDDEN_PER_THREAD + ROUTE_THREADS
 
 
+def is_supported(num_experts: int, top_k: int, hidden: int) -> bool:
+    """Whether this SM100+ router+stage kernel supports the static layer shape
+    (fp32 logits/bias, bf16 hidden rows with H a multiple of 256 up to 7936)."""
+    return (
+        current_arch().is_sm_at_least(10)
+        and num_experts % 32 == 0
+        and 128 <= num_experts <= 512
+        and 0 < top_k <= 32
+        and hidden > 0
+        and hidden % 256 == 0
+        and block_threads(hidden) <= MAX_BLOCK_THREADS
+    )
+
+
 @cache_once
 def _jit_module(num_experts: int, top_k: int, hidden: int) -> Module:
+    if not current_arch().is_sm_at_least(10):
+        raise RuntimeError(
+            f"megamoe_route_stage requires CUDA SM100+, got {current_arch()}"
+        )
     args = make_cpp_args(num_experts, top_k, hidden, is_arch_support_pdl())
     return load_jit(
         "megamoe_route_stage",
@@ -54,41 +71,15 @@ def _jit_module(num_experts: int, top_k: int, hidden: int) -> Module:
     )
 
 
-def covered(
-    logits: torch.Tensor, bias: torch.Tensor, hidden_states: torch.Tensor, top_k: int
-) -> bool:
-    """[T, E] fp32 logits (E in route_warp's range), fp32 bias, [T, H] bf16 rows
-    with H a multiple of 256 whose block (H / 8 quantization threads plus the
-    routing warp) fits in 1024 threads, i.e. H <= 7936, on SM100."""
-    if not current_arch().is_sm_at_least(10):
-        return False
-    num_tokens, num_experts = logits.shape
-    hidden = hidden_states.shape[-1]
-    return (
-        logits.dtype == torch.float32
-        and logits.stride(1) == 1
-        and logits.data_ptr() % 16 == 0
-        and num_experts % 32 == 0
-        and 128 <= num_experts <= 512
-        and 0 < top_k <= 32
-        and bias.dtype == torch.float32
-        and bias.is_contiguous()
-        and bias.data_ptr() % 16 == 0
-        and hidden_states.dtype == torch.bfloat16
-        and hidden_states.shape[0] == num_tokens
-        and hidden_states.stride(1) == 1
-        and hidden_states.stride(0) % 8 == 0
-        and hidden_states.data_ptr() % 16 == 0
-        and hidden % 256 == 0
-        and block_threads(hidden) <= MAX_BLOCK_THREADS
-    )
-
-
 def route_and_stage_nvfp4(
     logits: torch.Tensor,
     bias: torch.Tensor,
     hidden_states: torch.Tensor,
-    buf,
+    buf_x: torch.Tensor,
+    buf_x_sf: torch.Tensor,
+    buf_x_scales: torch.Tensor,
+    buf_topk_idx: torch.Tensor,
+    buf_topk_weights: torch.Tensor,
     top_k: int,
     *,
     renormalize: bool,
@@ -97,25 +88,25 @@ def route_and_stage_nvfp4(
     num_token_non_padded: Optional[torch.Tensor] = None,
     pad_rows: Optional[int] = None,
 ) -> None:
-    """Route ``logits`` and stage ``hidden_states`` into ``buf`` (a DeepGEMM
-    nvfp4 MegaMoE ``SymmBuffer``). ``pad_rows`` (default: all of ``buf``'s
-    rows) is where the (-1, 0) top-k fill past the tokens stops, as the
-    pre-dispatch kernel's. Caller must have checked :func:`covered`."""
-    num_tokens, num_experts = logits.shape
+    """Route ``logits`` and stage ``hidden_states`` into the MegaMoE NVFP4
+    buffer tensors (``buf_x``, ``buf_x_sf``, ``buf_x_scales``, ``buf_topk_idx``,
+    ``buf_topk_weights``). ``pad_rows`` (default: all of ``buf_topk_idx``'s
+    rows) is where the (-1, 0) top-k fill past the tokens stops."""
+    num_experts = logits.shape[1]
     hidden = hidden_states.shape[1]
-    rows = buf.topk_idx.shape[0]
+    rows = buf_topk_idx.shape[0]
     _jit_module(num_experts, top_k, hidden).run(
         logits,
         bias,
         hidden_states,
-        buf.x.view(torch.uint8).view(rows, hidden // 2),
-        buf.x_sf.view(torch.uint8).view(rows, hidden // 16),
-        buf.x_scales.view(rows),
-        buf.topk_idx,
-        buf.topk_weights,
+        buf_x.view(torch.uint8).view(rows, hidden // 2),
+        buf_x_sf.view(torch.uint8).view(rows, hidden // 16),
+        buf_x_scales.view(rows),
+        buf_topk_idx,
+        buf_topk_weights,
         num_token_non_padded,
-        rows if pad_rows is None else int(pad_rows),
-        float(routed_scaling_factor),
-        bool(renormalize),
-        bool(apply_routed_scaling_factor_on_output),
+        rows if pad_rows is None else pad_rows,
+        routed_scaling_factor,
+        renormalize,
+        apply_routed_scaling_factor_on_output,
     )

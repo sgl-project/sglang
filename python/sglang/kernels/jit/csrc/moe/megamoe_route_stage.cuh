@@ -68,9 +68,8 @@ SGL_DEVICE float xor_max(float v) {
 }
 
 // Quant threads: 8 bf16 (one 16 B load) each. One more warp routes beside them.
-// covered() in ops/moe/megamoe_route_stage.py bounds the hidden size with the same
-// three numbers (HIDDEN_PER_THREAD, ROUTE_THREADS, MAX_BLOCK_THREADS); its unit
-// test reads them from this file.
+// is_supported() in ops/moe/megamoe_route_stage.py bounds the hidden size with
+// the same three numbers (HIDDEN_PER_THREAD, ROUTE_THREADS, MAX_BLOCK_THREADS).
 inline constexpr uint32_t kHiddenPerThread = 8;
 inline constexpr uint32_t kRouteThreads = 32;
 inline constexpr uint32_t kMaxBlockThreads = 1024;
@@ -178,7 +177,7 @@ struct RouteStageKernel {
       const tvm::ffi::TensorView buf_topk_weights,
       const tvm::ffi::Optional<tvm::ffi::TensorView> num_non_padded,
       const int64_t pad_rows,
-      const double routed_scaling_factor,
+      const float routed_scaling_factor,
       const bool renormalize,
       const bool apply_scale) {
     using namespace host;
@@ -187,40 +186,60 @@ struct RouteStageKernel {
     auto device_sym = SymbolicDevice{};
     device_sym.set_options<kDLCUDA>();
     constexpr uint32_t kLaneBytes = route_warp::kVecSize<fp32_t, E / 32> * sizeof(fp32_t);
-    TensorMatcher({T_, E})
+    TensorMatcher({T_, E})  //
         .with_strides({-1, 1})
         .with_dtype<fp32_t>()
         .with_device(device_sym)
         .ensure_alignment(kLaneBytes)
         .verify(logits);
-    TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_sym).ensure_alignment(kLaneBytes).verify(bias);
-    TensorMatcher({T_, kHidden}).with_strides({-1, 1}).with_dtype<bf16_t>().with_device(device_sym).verify(x);
-    TensorMatcher({P_, kHidden / 2})
+    TensorMatcher({E})  //
+        .with_dtype<fp32_t>()
+        .with_device(device_sym)
+        .ensure_alignment(kLaneBytes)
+        .verify(bias);
+    TensorMatcher({T_, kHidden})  //
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device_sym)
+        .ensure_alignment(16)
+        .verify(x);
+    TensorMatcher({P_, kHidden / 2})  //
         .with_strides({kHidden / 2, 1})
         .with_dtype<uint8_t>()
         .with_device(device_sym)
+        .ensure_alignment(sizeof(uint32_t))
         .verify(buf_x);
-    TensorMatcher({P_, kHidden / 16})
+    TensorMatcher({P_, kHidden / 16})  //
         .with_strides({kHidden / 16, 1})
         .with_dtype<uint8_t>()
         .with_device(device_sym)
         .verify(buf_x_sf);
-    TensorMatcher({P_}).with_dtype<fp32_t>().with_device(device_sym).verify(buf_x_scales);
-    TensorMatcher({P_, K}).with_strides({K, 1}).with_dtype<int64_t>().with_device(device_sym).verify(buf_topk_idx);
-    TensorMatcher({P_, K}).with_strides({K, 1}).with_dtype<fp32_t>().with_device(device_sym).verify(buf_topk_weights);
-    const auto num_tokens = static_cast<uint32_t>(T_.unwrap());
-    CHECK_HOST(num_tokens <= P_.unwrap() && pad_rows >= num_tokens && pad_rows <= P_.unwrap())
-        << "megamoe_route_stage: need num_tokens <= pad_rows <= buffer rows";
-    CHECK_HOST(x.stride(0) % 8 == 0 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0)
-        << "megamoe_route_stage: hidden rows must be 16 B aligned";
+    TensorMatcher({P_})  //
+        .with_dtype<fp32_t>()
+        .with_device(device_sym)
+        .verify(buf_x_scales);
+    TensorMatcher({P_, K})  //
+        .with_strides({K, 1})
+        .with_dtype<int64_t>()
+        .with_device(device_sym)
+        .verify(buf_topk_idx);
+    TensorMatcher({P_, K})  //
+        .with_strides({K, 1})
+        .with_dtype<fp32_t>()
+        .with_device(device_sym)
+        .verify(buf_topk_weights);
+    const auto num_tokens = T_.unwrap();
+    const auto buffer_rows = P_.unwrap();
+    CHECK_HOST(num_tokens <= pad_rows && pad_rows <= buffer_rows)
+        << num_tokens << ' ' << pad_rows << ' ' << buffer_rows;
 
     auto rp = route_warp::Params{};
     rp.logits = logits.data_ptr();
     rp.bias = bias.data_ptr();
     rp.logits_stride = logits.stride(0);
-    rp.num_tokens = num_tokens;
+    rp.num_tokens = static_cast<uint32_t>(num_tokens);
     rp.num_shared = 0;
-    rp.scale = static_cast<float>(routed_scaling_factor);
+    rp.scale = routed_scaling_factor;
     rp.shared_weight = 1.0f;
     rp.renorm_eps = 0.0f;
     rp.renormalize = renormalize;
@@ -235,18 +254,19 @@ struct RouteStageKernel {
     sp.buf_topk_weights = static_cast<float*>(buf_topk_weights.data_ptr());
     if (num_non_padded.has_value()) {
       const auto& n = num_non_padded.value();
-      CHECK_HOST(is_type<int32_t>(n.dtype()) && n.numel() == 1 && n.device().device_type == kDLCUDA);
+      CHECK_HOST(is_type<int32_t>(n.dtype()) && n.numel() == 1);
+      device_sym.verify(n.device());
       sp.num_non_padded = static_cast<const int32_t*>(n.data_ptr());
     }
     sp.x_stride = x.stride(0);
-    sp.num_tokens = num_tokens;
+    sp.num_tokens = static_cast<uint32_t>(num_tokens);
     sp.pad_rows = static_cast<uint32_t>(pad_rows);
 
     constexpr uint32_t kThreads = kBlockThreads<kHidden>;
-    const uint32_t num_pad_ctas = div_ceil((static_cast<uint32_t>(pad_rows) - num_tokens) * K, kThreads);
-    const uint32_t num_blocks = num_tokens + num_pad_ctas;
+    const auto num_pad_ctas = div_ceil((pad_rows - num_tokens) * K, kThreads);
+    const auto num_blocks = num_tokens + num_pad_ctas;
     if (num_blocks == 0) return;
-    LaunchKernel(num_blocks, kThreads, device_sym.unwrap())
+    LaunchKernel(static_cast<uint32_t>(num_blocks), kThreads, device_sym.unwrap())
         .enable_pdl(kUsePDL)(megamoe_route_stage_kernel<E, K, kHidden, kUsePDL>, rp, sp);
   }
 };

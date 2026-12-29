@@ -45,6 +45,7 @@ class Scoring(str, enum.Enum):
 
 
 _SCORING_FUNCS = frozenset(s.value for s in Scoring)
+_SUPPORTED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 @cache_once
@@ -60,6 +61,12 @@ def _jit_route_warp_module(
     muse_spark: bool,
     token_bias: bool,
 ) -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError(f"moe_route_warp requires CUDA SM80+, got {current_arch()}")
+    if dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"Unsupported logits dtype: {dtype}")
+    if bias_dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"Unsupported bias dtype: {bias_dtype}")
     args = make_cpp_args(
         num_experts,
         topk,
@@ -107,13 +114,15 @@ def covered(
     if num_experts % 32 or not 128 <= num_experts <= 512:
         return False
     k_routed = topk - num_fused_shared_experts
-    if k_routed < 1 or topk > 32:
+    if num_fused_shared_experts < 0 or k_routed < 1 or topk > 32:
         return False
     if num_expert_group > 1:
         experts_per_group = num_experts // num_expert_group
-        if scoring_func == Scoring.SOFTMAX or 32 % num_expert_group:
-            return False
-        if experts_per_group != (32 // num_expert_group) * (num_experts // 32):
+        if (
+            scoring_func == Scoring.SOFTMAX
+            or 32 % num_expert_group
+            or not (1 <= topk_group <= num_expert_group)
+        ):
             return False
         if topk_group * experts_per_group < k_routed:
             return False
@@ -121,12 +130,13 @@ def covered(
 
 
 def bias_layout_ok(*biases: Optional[torch.Tensor]) -> bool:
-    """Whether every bias is CUDA-resident, contiguous, and 16-byte aligned.
+    """Whether every bias is CUDA-resident, contiguous, and vector-aligned.
 
     CPU-offloaded biases and unsupported views stay on the Triton router.
     """
+    align = current_arch().max_vec_bytes
     return all(
-        b is None or (b.is_cuda and b.is_contiguous() and b.data_ptr() % 16 == 0)
+        b is None or (b.is_cuda and b.is_contiguous() and b.data_ptr() % align == 0)
         for b in biases
     )
 
@@ -185,15 +195,15 @@ def moe_route_warp(
         packed_out,
         num_token_non_padded,
         num_fused_shared_experts,
-        float(routed_scaling_factor),
-        float(renormalize_epsilon),
-        bool(renormalize),
-        bool(apply_routed_scaling_factor_on_output),
+        routed_scaling_factor,
+        renormalize_epsilon,
+        renormalize,
+        apply_routed_scaling_factor_on_output,
         1.0,
         None,
         input_ids,
         bias_alt,
-        0 if bias_alt_token_id is None else int(bias_alt_token_id),
+        0 if bias_alt_token_id is None else bias_alt_token_id,
         dp_real_rows,
     )
     return out_w, out_i
@@ -205,8 +215,8 @@ def muse_spark_route_warp_covered(num_experts: int, topk: int) -> bool:
     (fp32 logits and bias, sigmoid scoring: the caller's checks)."""
     return (
         _device_ok()
+        and 32 <= num_experts <= 512
         and num_experts % 32 == 0
-        and num_experts <= 512
         and 1 <= topk <= 32
     )
 
@@ -257,13 +267,11 @@ def muse_spark_route_warp(
         packed_out,
         num_valid_tokens,
         0,
-        float(route_scale),
-        float(division_eps if division_eps is not None else 0.0),
+        route_scale,
+        0.0 if division_eps is None else division_eps,
         True,
         True,
-        float(
-            router_output_multiplier if router_output_multiplier is not None else 1.0
-        ),
+        1.0 if router_output_multiplier is None else router_output_multiplier,
         local_expert_mapping,
         None,
         None,

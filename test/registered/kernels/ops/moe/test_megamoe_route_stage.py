@@ -86,7 +86,11 @@ def _fused(logits, bias, hidden, non_padded, buf):
         logits,
         bias,
         hidden,
-        buf,
+        buf.x,
+        buf.x_sf,
+        buf.x_scales,
+        buf.topk_idx,
+        buf.topk_weights,
         TOP_K,
         renormalize=True,
         routed_scaling_factor=RSF,
@@ -129,7 +133,7 @@ class TestMegaMoERouteStage(CustomTestCase):
                 with self.subTest(num_tokens=num_tokens, pad=pad):
                     logits, bias, hidden = _inputs(num_tokens, num_tokens, device)
                     self.assertTrue(
-                        megamoe_route_stage.covered(logits, bias, hidden, TOP_K)
+                        megamoe_route_stage.is_supported(NUM_EXPERTS, TOP_K, HIDDEN)
                     )
                     non_padded = (
                         None
