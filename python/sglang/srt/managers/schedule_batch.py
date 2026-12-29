@@ -308,15 +308,17 @@ def retract_decode(
 
     retracted_reqs = []
     reqs_to_abort: List[Req] = []
+    remaining = None
+    num_tokens = 0
     first_iter = True
-    while first_iter or (not batch.check_decode_mem(selected_indices=sorted_indices)):
-        if len(sorted_indices) == 1:
-            # Always keep at least one request
-            break
-
-        first_iter = False
+    while len(sorted_indices) > 1:
         idx = sorted_indices.pop()
         req = batch.reqs[idx]
+        if remaining is not None:
+            # Only this victim's page and beam demand leaves the total. Price
+            # it before retirement clears the KV watermarks and beam group.
+            remaining.pop()
+            num_tokens -= batch.new_tokens_required_next_decode([idx])
         if retract_victim(
             req,
             request_retirer=request_retirer,
@@ -325,6 +327,21 @@ def retract_decode(
             retracted_reqs.append(req)
         else:
             reqs_to_abort.append(req)
+
+        if first_iter:
+            # Keep the common single-victim path on the ordinary batch check.
+            first_iter = False
+            if batch.check_decode_mem(selected_indices=sorted_indices):
+                break
+            continue
+
+        # Surviving requests don't advance in this loop. Once multiple
+        # retractions are needed, keep their demand, never allocator capacity.
+        if remaining is None:
+            remaining = [batch.reqs[i] for i in sorted_indices]
+            num_tokens = batch.new_tokens_required_next_decode(sorted_indices)
+        if batch._check_decode_capacity(remaining, num_tokens):
+            break
 
     if len(sorted_indices) <= 1 and not batch.check_decode_mem(
         selected_indices=sorted_indices
@@ -1295,6 +1312,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             if selected_indices is None
             else [self.reqs[i] for i in selected_indices]
         )
+        return self._check_decode_capacity(requests, num_tokens)
+
+    def _check_decode_capacity(self, requests: List[Req], num_tokens: int) -> bool:
         from sglang.srt.mem_cache.capacity import check_decode_capacity
 
         return check_decode_capacity(

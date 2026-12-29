@@ -1,8 +1,13 @@
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.managers.schedule_batch import decode_retraction_order
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import (
+    ScheduleBatch,
+    decode_retraction_order,
+    retract_decode,
+)
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -52,6 +57,36 @@ class TestRetractionOrder(CustomTestCase):
     def test_priority_ties_fall_back_to_length(self):
         reqs = [_req(1, priority=1), _req(5, priority=1)]
         self.assertEqual(_order(reqs, _args("priority", low_first=True)), [1, 0])
+
+    def test_retraction_with_one_slot_left_in_a_page(self):
+        """Removing a row that fits its current page must not reduce decode demand."""
+        reqs = [_req(i) for i in range(6)]
+        for req, length in zip(reqs, [16, 16, 15, 16, 16, 16], strict=True):
+            req.beam_group = None
+            req.kv = ReqKvInfo(kv_committed_len=length, kv_allocated_len=length)
+
+        def release(req, **kwargs):
+            req.kv = ReqKvInfo()
+            return True
+
+        pool = SimpleNamespace(
+            page_size=16,
+            pools_share_memory=False,
+            check_decode_capacity=lambda num_tokens, **kwargs: num_tokens <= 32,
+        )
+        batch = ScheduleBatch(reqs=reqs, token_to_kv_pool_allocator=pool)
+        batch.filter_batch = lambda keep_indices: None
+        with get_context().override_server_args(
+            retraction_policy="length", page_size=16, speculative_algorithm=None
+        ):
+            victims, aborted = retract_decode(
+                batch=batch, request_retirer=SimpleNamespace(retract=release)
+            )
+
+        # After the first two, rows 3, 4 and 5 each need another page.
+        # Row 2 has room, so removing it still leaves three pages of demand.
+        self.assertEqual(victims, reqs[:4])
+        self.assertEqual(aborted, [])
 
 
 if __name__ == "__main__":
