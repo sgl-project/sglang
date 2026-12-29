@@ -10,7 +10,9 @@ whenever more than one rank samples the same batch, on every path (plain
 sampler and speculative verify alike), and under
 --enable-deterministic-inference; fast where each rank samples a batch of its
 own (a single rank, or attention DP with one attention TP and CP rank per DP
-group), since there is nobody to agree with.
+group), since there is nobody to agree with, except on SM10.3 CUDA, where
+FlashInfer's deterministic AIR top-p kernel is also preferred by default when
+available.
 
 The fast kernels come from the per-platform table in
 ``sglang.kernels.ops.sampling.renorm``; this module keeps that table's
@@ -20,6 +22,7 @@ contract (a name is ``None`` where the platform has no kernel).
 from __future__ import annotations
 
 import inspect
+from functools import lru_cache
 from typing import Callable, Optional, Union
 
 import torch
@@ -27,6 +30,7 @@ import torch
 from sglang.kernels.ops.sampling import renorm as _platform
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.utils.device import is_cuda
 
 try:
     import flashinfer.sampling as _flashinfer_sampling
@@ -87,13 +91,24 @@ def request_top_p_renorm(
     return torch.where(mask.view(-1, 1), probs, renorm(probs, top_ps))
 
 
+@lru_cache(maxsize=None)
+def _prefer_air_top_p_on_device(device_index: Optional[int]) -> bool:
+    # FlashInfer's integer-histogram AIR top-p avoids float-atomic contention
+    # and outperforms the non-deterministic kernel on measured SM10.3 shapes.
+    return is_cuda() and torch.cuda.get_device_capability(device_index) == (10, 3)
+
+
 def _top_p_renorm_prob(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],
     deterministic: Optional[bool] = None,
 ) -> torch.Tensor:
     if deterministic is None:
-        deterministic = renorm_deterministic()
+        deterministic = renorm_deterministic() or (
+            _FI_TOP_P_DETERMINISTIC
+            and probs.is_cuda
+            and _prefer_air_top_p_on_device(probs.device.index)
+        )
     if deterministic and _FI_TOP_P_DETERMINISTIC and probs.is_cuda:
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
