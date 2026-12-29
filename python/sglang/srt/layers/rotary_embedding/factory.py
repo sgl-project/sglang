@@ -30,6 +30,7 @@ from sglang.srt.layers.rotary_embedding.rope_variant import (
     Phi3LongRoPEScaledRotaryEmbedding,
 )
 from sglang.srt.layers.rotary_embedding.yarn import YaRNScalingRotaryEmbedding
+from sglang.srt.layers.utils.int_exact_mode import is_int_exact
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.aiter import use_aiter
 
@@ -350,8 +351,21 @@ def get_rope(
             rotary_emb = Gemma4RotaryEmbedding(*rope_args, dtype)
         else:
             raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
+    _check_int_exact_rope(rotary_emb)
     _ROPE_DICT[key] = rotary_emb
     return rotary_emb
+
+
+def _check_int_exact_rope(rotary_emb: torch.nn.Module) -> None:
+    """int_exact pins its exact RoPE in RotaryEmbedding's constructor; a class outside it, or
+    one with a forward of its own, would bypass the pin and run its float RoPE."""
+    if is_int_exact() and (
+        not isinstance(rotary_emb, RotaryEmbedding)
+        or type(rotary_emb).forward is not RotaryEmbedding.forward
+    ):
+        raise NotImplementedError(
+            f"int_exact has no exact form of {type(rotary_emb).__name__}"
+        )
 
 
 def get_rope_cpu(
