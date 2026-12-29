@@ -5165,20 +5165,18 @@ class Scheduler(
 
         if (timeout_s := envs.SGLANG_REQ_WAITING_TIMEOUT.get()) > 0:
             deadline = time.perf_counter() - timeout_s
-            for req in self.waiting_queue:
-                entry_time = req.time_stats.wait_queue_entry_time
-                if 0 < entry_time < deadline:
-                    aborts.append(
-                        AbortReq(
-                            rid=req.rid,
-                            abort_message="Request waiting timeout reached.",
-                            finished_reason={
-                                "type": "abort",
-                                "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
-                                "message": "Request waiting timeout reached.",
-                            },
-                        )
+            for req in self.waiting_queue.waiting_before(deadline):
+                aborts.append(
+                    AbortReq(
+                        rid=req.rid,
+                        abort_message="Request waiting timeout reached.",
+                        finished_reason={
+                            "type": "abort",
+                            "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                            "message": "Request waiting timeout reached.",
+                        },
                     )
+                )
 
         if (timeout_s := envs.SGLANG_REQ_RUNNING_TIMEOUT.get()) > 0:
             deadline = time.perf_counter() - timeout_s

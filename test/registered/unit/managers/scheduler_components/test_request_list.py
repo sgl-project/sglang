@@ -5,6 +5,7 @@ import pathlib
 import re
 import textwrap
 import unittest
+from types import SimpleNamespace
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -216,6 +217,24 @@ class TestMove(CustomTestCase):
 
         self.assertEqual(list(queue), [b, a])
         self.assertEqual(len(queue), 2)
+
+    def test_waiting_deadline_after_reorder_and_reentry(self):
+        queue = IndexedReqList(ListKind.WAITING)
+        a, b = _reqs("ab")
+        a.time_stats = SimpleNamespace(wait_queue_entry_time=10.0)
+        b.time_stats = SimpleNamespace(wait_queue_entry_time=0.0)
+        move([a, b], queue)
+        self.assertEqual(queue.waiting_before(10.0), [])
+        b.time_stats.wait_queue_entry_time = 8.0
+        self.assertEqual(queue.waiting_before(10.0), [b])
+        b.time_stats.wait_queue_entry_time = 12.0
+        self.assertEqual(queue.waiting_before(11.0), [a])
+        queue._leave([a])
+        self.assertEqual(queue.waiting_before(12.0), [])
+        move([a], queue, at=0)
+        self.assertEqual(queue.waiting_before(11.0), [a])
+        queue.reorder([b, a])
+        self.assertEqual(queue.waiting_before(13.0), [b, a])
 
     def test_abort_targets_follow_live_queue_order(self):
         """Exact and prefix aborts must agree with the live queue after moves."""

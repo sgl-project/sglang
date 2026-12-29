@@ -159,6 +159,7 @@ class IndexedReqList(ReqList):
         self._on_leave = on_leave
         self._track_predicate = track_predicate
         self._tracked: set[Req] = set()
+        self._wait_entry_floor = 0.0
         self._abort_width = 0
         self._abort_index: Optional[Dict[str, List[Req]]] = None
         # May still hold items whose request left: a leave only clears the
@@ -187,6 +188,7 @@ class IndexedReqList(ReqList):
         items = list(items)
         # Before the adopt: a request rejoining would keep its old item.
         self._compact()
+        self._wait_entry_floor = 0.0
         self._abort_width = 0
         self._abort_index = None
         adopted = [self._req_of(item) for item in items]
@@ -226,6 +228,24 @@ class IndexedReqList(ReqList):
     def abort(self, recv_req: AbortReq) -> None:
         if self._abort is not None:
             self._abort(recv_req)
+
+    def waiting_before(self, deadline: float) -> List[Req]:
+        """Return timed-out requests in queue order, even after priority changes."""
+        if deadline <= self._wait_entry_floor:
+            return []
+
+        # Leaving or reordering cannot lower the earliest entry time. A join
+        # invalidates the bound, and a zero timestamp may still be stamped.
+        earliest = float("inf")
+        expired = []
+        for req in self:
+            entry = req.time_stats.wait_queue_entry_time
+            if entry < earliest:
+                earliest = entry
+            if 0 < entry < deadline:
+                expired.append(req)
+        self._wait_entry_floor = earliest
+        return expired
 
     def matching_abort(self, abort: AbortReq) -> List[Req]:
         """Return targets in queue order, before retirement changes their owners."""
