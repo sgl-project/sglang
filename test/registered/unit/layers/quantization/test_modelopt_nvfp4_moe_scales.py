@@ -3,6 +3,7 @@
 w13 fuses the gate (w1) and up (w3) projections, which can carry separate NVFP4
 weight scales. These tests cover their checkpoint loading, the gate/up split
 in _compute_gemm1_alphas, the TRT-LLM up-half output scalar in _compute_g1_scale_c,
+the fold onto one scale for the runners that take one (_share_w13_scale),
 and the post-load SwiGLU/SiTU parameters. GPU weight packing is stubbed.
 
 The full TRT-LLM path only runs on Blackwell, and most checkpoints ship
@@ -49,8 +50,12 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
     ensure_cutedsl_wrapper,
     refresh_cutedsl_standard_scales_for_weight_update,
+    resolve_cutedsl_standard_scales,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+    MuseSparkNvFp4FusedMoEMethod,
+)
 from sglang.srt.runtime_context import get_flags
 from sglang.test.test_utils import CustomTestCase
 
@@ -80,12 +85,8 @@ def _global_scales(num_experts: int, num_cols: int, seed: int) -> torch.Tensor:
     return scales if num_cols > 1 else scales.squeeze(1)
 
 
-def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096):
-    """Small CPU buffers with the real quant method and checkpoint loader.
-
-    `hidden_size` is the model dim the layer reports; the buffers stay small.
-    """
-    config = MoeRunnerConfig(is_gated=is_gated)
+def _nvfp4_method(cls=ModelOptNvFp4FusedMoEMethod, **config):
+    """The quant method built through its constructor with a stub quant config."""
     with (
         # A Blackwell platform on any host, as the CPU CI sees it.
         mock.patch.object(modelopt_quant, "is_cuda", return_value=False),
@@ -99,9 +100,18 @@ def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096):
             modelopt_quant, "is_moe_runner_backend_explicit", return_value=True
         ),
     ):
-        method = ModelOptNvFp4FusedMoEMethod(
-            SimpleNamespace(use_per_token_activation=False, is_w4a16=False)
+        return cls(
+            SimpleNamespace(use_per_token_activation=False, is_w4a16=False, **config)
         )
+
+
+def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096, num_experts=1):
+    """Small CPU buffers with the real quant method and checkpoint loader.
+
+    `hidden_size` is the model dim the layer reports; the buffers stay small.
+    """
+    config = MoeRunnerConfig(is_gated=is_gated)
+    method = _nvfp4_method()
     method.moe_runner_config = config
     layer = FusedMoE.__new__(FusedMoE)
     torch.nn.Module.__init__(layer)
@@ -115,21 +125,24 @@ def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096):
     layer.moe_tp_size = 2
     layer.moe_tp_rank = tp_rank
     layer.hidden_size = hidden_size
+    layer.num_experts = layer.num_local_experts = num_experts
+    layer.moe_ep_size, layer.moe_ep_rank = 1, 0
     layer.dispatcher = SimpleNamespace(set_quant_config=lambda config: None)
     num_shards = 2 if is_gated else 1
     for name, data in {
-        "w13_weight": torch.zeros(1, num_shards * 64, 32, dtype=torch.uint8),
+        "w13_weight": torch.zeros(num_experts, num_shards * 64, 32, dtype=torch.uint8),
         "w13_weight_scale": torch.zeros(
-            1, num_shards * 64, 4, dtype=torch.float8_e4m3fn
+            num_experts, num_shards * 64, 4, dtype=torch.float8_e4m3fn
         ),
-        "w13_weight_scale_2": torch.zeros(1, num_shards),
-        "w13_input_scale": torch.full((1, num_shards), 0.5),
-        "w2_weight": torch.zeros(1, 64, 32, dtype=torch.uint8),
-        "w2_weight_scale": torch.zeros(1, 64, 4, dtype=torch.float8_e4m3fn),
-        "w2_weight_scale_2": torch.ones(1),
-        "w2_input_scale": torch.ones(1),
+        "w13_weight_scale_2": torch.zeros(num_experts, num_shards),
+        "w13_input_scale": torch.full((num_experts, num_shards), 0.5),
+        "w2_weight": torch.zeros(num_experts, 64, 32, dtype=torch.uint8),
+        "w2_weight_scale": torch.zeros(num_experts, 64, 4, dtype=torch.float8_e4m3fn),
+        "w2_weight_scale_2": torch.ones(num_experts),
+        "w2_input_scale": torch.ones(num_experts),
     }.items():
         layer.register_parameter(name, torch.nn.Parameter(data, requires_grad=False))
+    layer._w13_scales_folded = False  # as create_weights sets it
     return layer
 
 
@@ -502,6 +515,280 @@ class TestGemm1Alphas(CustomTestCase):
                     torch.testing.assert_close(g1_alphas_up, expected)
 
 
+class TestShareW13Scale(CustomTestCase):
+    """FlashInfer CUTLASS and CuTe DSL, which take one GEMM1 scale for w1 and
+    w3, and TRT-LLM under a GEMM1 clamp fold the two halves onto the larger
+    scale; each half must still dequantize as loaded."""
+
+    # Per expert: w1 > w3, w3 > w1, equal, both zero.
+    W1_SCALE = (0.03, 0.01, 0.02, 0.0)
+    W3_SCALE = (0.01, 0.03, 0.02, 0.0)
+
+    def _load(self, layer, interleaved: bool, load_globals: bool = True):
+        """Distinct per-expert block and global scales through the real loader
+        (only the block scales when ``load_globals`` is False, as a refit that
+        leaves the unchanged globals out); returns each expert's per-block
+        dequant scales (w1, w3) as loaded."""
+        torch.manual_seed(0)
+        experts = len(self.W1_SCALE)
+        expected = []
+        for e in range(experts):
+            # 128 rows per shard; the loader keeps TP rank 0's 64.
+            w1_blocks, w3_blocks = (
+                (torch.rand(128, 4) * 400 + 1).to(torch.float8_e4m3fn) for _ in range(2)
+            )
+            if interleaved:
+                # Inkling loads its fused w13 as is, rows alternating w1, w3.
+                fused = torch.stack([w1_blocks[:64], w3_blocks[:64]], dim=1)
+                layer.w13_weight_scale.data[e] = fused.flatten(0, 1)
+            for shard, blocks, scale in (
+                ("w1", w1_blocks, self.W1_SCALE[e]),
+                ("w3", w3_blocks, self.W3_SCALE[e]),
+            ):
+                if not interleaved:
+                    layer._weight_loader_impl(
+                        layer.w13_weight_scale, blocks, "w13_weight_scale", shard, e
+                    )
+                if load_globals:
+                    layer._weight_loader_impl(
+                        layer.w13_weight_scale_2,
+                        torch.tensor(scale),
+                        "w13_weight_scale_2",
+                        shard,
+                        e,
+                    )
+            expected.append(
+                (
+                    w1_blocks[:64].float() * self.W1_SCALE[e],
+                    w3_blocks[:64].float() * self.W3_SCALE[e],
+                )
+            )
+        return expected
+
+    def _check_halves(self, layer, expected, up_first: bool, folds: bool):
+        # Every expert's input scale is 0.5.
+        gate_scale = layer.g1_alphas / 0.5
+        up_scale = layer.g1_alphas_up / 0.5
+        if folds:
+            torch.testing.assert_close(gate_scale, up_scale, rtol=0, atol=0)
+        for e, (w1, w3) in enumerate(expected):
+            halves = layer.w13_weight_scale[e].float().chunk(2)
+            w3_blocks, w1_blocks = halves if up_first else halves[::-1]
+            with self.subTest(expert=e):
+                # One more E4M3 rounding (3 mantissa bits) at most.
+                torch.testing.assert_close(
+                    w1_blocks * gate_scale[e], w1, rtol=2**-4, atol=0
+                )
+                torch.testing.assert_close(
+                    w3_blocks * up_scale[e], w3, rtol=2**-4, atol=0
+                )
+        # The checkpoint's w1 and w3 columns stay as loaded.
+        torch.testing.assert_close(
+            layer.w13_weight_scale_2,
+            torch.tensor([self.W1_SCALE, self.W3_SCALE]).T,
+            rtol=0,
+            atol=0,
+        )
+
+    def test_each_half_dequantizes_as_loaded(self):
+        class _Stop(Exception):
+            pass
+
+        runners, a2as = MoeRunnerBackend, MoeA2ABackend
+        cases = (
+            # runner, a2a, w13 interleaved, w3 rows first, folds
+            (runners.FLASHINFER_CUTLASS, a2as.NONE, False, True, True),
+            (runners.FLASHINFER_CUTLASS, a2as.NONE, True, False, True),
+            (runners.FLASHINFER_CUTEDSL, a2as.NONE, False, True, True),
+            (runners.FLASHINFER_CUTEDSL, a2as.DEEPEP, False, False, True),
+            # TRT-LLM folds only for its clamp, and splits the halves otherwise.
+            (runners.FLASHINFER_TRTLLM, a2as.NONE, False, True, True),
+            (runners.FLASHINFER_TRTLLM, a2as.NONE, False, True, False),
+        )
+        for runner, a2a, interleaved, up_first, folds in cases:
+            with (
+                self.subTest(
+                    runner=runner.value, a2a=a2a.value, interleaved=interleaved
+                ),
+                get_flags().moe.override(runner_backend=runner, a2a_backend=a2a),
+            ):
+                layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+                layer.inference_moe_w13_interleaved = interleaved
+                if runner.is_flashinfer_trtllm() and folds:
+                    layer.moe_runner_config.swiglu_limit = 7.0
+                expected = self._load(layer, interleaved)
+                # Stop after the scale handling, before layout and packing.
+                layer.dispatcher = SimpleNamespace(
+                    set_quant_config=mock.Mock(side_effect=_Stop)
+                )
+                with self.assertRaises(_Stop):
+                    layer.quant_method.process_weights_after_loading(layer)
+                self._check_halves(layer, expected, up_first, folds)
+
+    def test_shared_scale_forms_skip_the_fold(self):
+        """A 1-D or single-column w13 global scale is already shared, so
+        CUTLASS and CuTe DSL take it as is: no fold, block scales unchanged,
+        and no read of a missing column 1."""
+
+        class _Stop(Exception):
+            pass
+
+        runners = MoeRunnerBackend
+        shared = torch.tensor(self.W1_SCALE)
+        for runner in (runners.FLASHINFER_CUTLASS, runners.FLASHINFER_CUTEDSL):
+            for form_name, form in (
+                ("1d", shared),
+                ("single_column", shared.unsqueeze(1)),
+            ):
+                with (
+                    self.subTest(runner=runner.value, form=form_name),
+                    get_flags().moe.override(
+                        runner_backend=runner, a2a_backend=MoeA2ABackend.NONE
+                    ),
+                ):
+                    layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+                    layer.inference_moe_w13_interleaved = False
+                    layer.dispatcher = SimpleNamespace(
+                        set_quant_config=mock.Mock(side_effect=_Stop)
+                    )
+                    self._load(layer, interleaved=False, load_globals=False)
+                    layer.w13_weight_scale_2 = torch.nn.Parameter(
+                        form.clone(), requires_grad=False
+                    )
+                    blocks = layer.w13_weight_scale.data.clone()
+                    with self.assertRaises(_Stop):
+                        layer.quant_method.process_weights_after_loading(layer)
+                    self.assertFalse(layer._w13_scales_folded)
+                    torch.testing.assert_close(
+                        layer.w13_weight_scale.data.float(),
+                        blocks.float(),
+                        rtol=0,
+                        atol=0,
+                    )
+                    torch.testing.assert_close(
+                        layer.g1_alphas, shared * 0.5, rtol=0, atol=0
+                    )
+
+    def test_refit_without_global_scales_keeps_each_half(self):
+        """A tensor refit re-runs weight prep after loading fresh block scales;
+        the global scales it leaves out are still the checkpoint's own, so each
+        half dequantizes as loaded again, and the CuTe DSL wrapper's GEMM1 alpha
+        matches g1_alphas (the fold's larger scale)."""
+
+        class _Stop(Exception):
+            pass
+
+        runners = MoeRunnerBackend
+        for runner, up_first in (
+            (runners.FLASHINFER_CUTLASS, True),
+            (runners.FLASHINFER_CUTEDSL, True),
+        ):
+            with (
+                self.subTest(runner=runner.value),
+                get_flags().moe.override(
+                    runner_backend=runner, a2a_backend=MoeA2ABackend.NONE
+                ),
+            ):
+                layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+                layer.inference_moe_w13_interleaved = False
+                layer.dispatcher = SimpleNamespace(
+                    set_quant_config=mock.Mock(side_effect=_Stop)
+                )
+                self._load(layer, interleaved=False)
+                with self.assertRaises(_Stop):
+                    layer.quant_method.process_weights_after_loading(layer)
+                layer.quant_method.restore_weights_before_loading(layer)
+                expected = self._load(layer, interleaved=False, load_globals=False)
+                with self.assertRaises(_Stop):
+                    layer.quant_method.process_weights_after_loading(layer)
+                self._check_halves(layer, expected, up_first, folds=True)
+                if runner.is_flashinfer_cutedsl():
+                    w1_alpha = resolve_cutedsl_standard_scales(layer)[0]
+                    torch.testing.assert_close(
+                        w1_alpha, layer.g1_alphas, rtol=0, atol=0
+                    )
+
+    def test_restore_warns_only_after_a_fold(self):
+        """The fold has no inverse, so a refit that skips w13's block scales
+        folds them again; restore must warn on a folded layer and stay silent
+        once a full refit loads equal w1 and w3 scales."""
+
+        class _Stop(Exception):
+            pass
+
+        with get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_CUTLASS,
+            a2a_backend=MoeA2ABackend.NONE,
+        ):
+            layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+        layer.inference_moe_w13_interleaved = False
+        layer.dispatcher = SimpleNamespace(
+            set_quant_config=mock.Mock(side_effect=_Stop)
+        )
+        # Untied scales first, then a full refit of the same layer with tied ones.
+        for w3_scales, folds in ((self.W3_SCALE, True), (self.W1_SCALE, False)):
+            with (
+                self.subTest(folds=folds),
+                get_flags().moe.override(
+                    runner_backend=MoeRunnerBackend.FLASHINFER_CUTLASS,
+                    a2a_backend=MoeA2ABackend.NONE,
+                ),
+                mock.patch.object(self, "W3_SCALE", w3_scales),
+                mock.patch.object(modelopt_quant.logger, "warning_once") as warn,
+            ):
+                self._load(layer, interleaved=False)
+                with self.assertRaises(_Stop):
+                    layer.quant_method.process_weights_after_loading(layer)
+                self.assertIs(layer._w13_scales_folded, folds)
+                layer.quant_method.restore_weights_before_loading(layer)
+                self.assertEqual(warn.call_count, int(folds))
+
+    def test_muse_layer_restores_without_a_fold(self):
+        """Muse Spark allocates its own expert tensors without the base
+        create_weights; the inherited restore must stay silent on a layer with
+        no fold state."""
+        method = _nvfp4_method(MuseSparkNvFp4FusedMoEMethod, group_size=16)
+        layer = torch.nn.Module()
+        method.create_weights(layer, 2, 128, 64, torch.bfloat16)
+        with mock.patch.object(modelopt_quant.logger, "warning_once") as warn:
+            method.restore_weights_before_loading(layer)
+        warn.assert_not_called()
+
+    def test_trtllm_weight_prep_needs_no_method_runner_config(self):
+        """Muse Spark's FP4 experts (rocm_muse_spark/fp4_moe.py) run this weight
+        prep on TRT-LLM without calling create_moe_runner; with no clamp there
+        is no fold, so nothing reads the method's runner config."""
+
+        class _Stop(Exception):
+            pass
+
+        with get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_TRTLLM
+        ):
+            layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+            self._load(layer, interleaved=False)
+            del layer.quant_method.moe_runner_config
+            layer.dispatcher = SimpleNamespace(
+                set_quant_config=mock.Mock(side_effect=_Stop)
+            )
+            with self.assertRaises(_Stop):
+                layer.quant_method.process_weights_after_loading(layer)
+
+    def test_marlin_weight_prep_needs_no_method_runner_config(self):
+        """Muse Spark runs this weight prep on Marlin without ever calling
+        create_moe_runner, so the method has no runner config of its own."""
+        with (
+            get_flags().moe.override(runner_backend=MoeRunnerBackend.MARLIN),
+            mock.patch.object(
+                modelopt_quant, "prepare_moe_nvfp4_layer_for_marlin"
+            ) as prepare,
+        ):
+            layer = _nvfp4_loader_layer()
+            del layer.quant_method.moe_runner_config
+            layer.quant_method.process_weights_after_loading(layer)
+        prepare.assert_called_once_with(layer)
+
+
 class TestG1ScaleC(CustomTestCase):
     """TRT-LLM up-half output scalar derived from g1_alphas_up."""
 
@@ -555,13 +842,14 @@ class TestG1ScaleC(CustomTestCase):
 
 
 def _generate_fp4_moe_weights(
-    num_experts: int, hidden: int, inter: int, is_gated: bool
+    num_experts: int, hidden: int, inter: int, is_gated: bool, seed: int = 0
 ):
     """Packed FP4 weights + E4M3 block scales in checkpoint layout, no zeros."""
     gate_up = (2 if is_gated else 1) * inter
+    gen = torch.Generator().manual_seed(seed)
 
     def u8(*shape):
-        return torch.randint(1, 255, shape, dtype=torch.uint8)
+        return torch.randint(1, 255, shape, dtype=torch.uint8, generator=gen)
 
     w13 = u8(num_experts, gate_up, hidden // 2)
     w13_scale = u8(num_experts, gate_up, hidden // 16).view(torch.float8_e4m3fn)
@@ -572,6 +860,43 @@ def _generate_fp4_moe_weights(
 
 def _byte_sum(t: torch.Tensor) -> int:
     return t.view(torch.uint8).to(torch.int64).sum().item()
+
+
+def _assert_w13_halves_padded(
+    test_case: unittest.TestCase,
+    padded: torch.Tensor,
+    original: torch.Tensor,
+    inter: int,
+    padded_inter: int,
+    orig_k: int,
+) -> None:
+    """Assert gated W13 (or its row-aligned scale) keeps both halves intact."""
+    # Compare raw uint8 bytes so FP8 NaN bit patterns (0x7f) check bit-exact.
+    padded_u8 = padded.view(torch.uint8)
+    original_u8 = original.view(torch.uint8)
+    torch.testing.assert_close(
+        padded_u8[:, :inter, :orig_k], original_u8[:, :inter, :], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        padded_u8[:, padded_inter : padded_inter + inter, :orig_k],
+        original_u8[:, inter:, :],
+        rtol=0,
+        atol=0,
+    )
+    test_case.assertEqual(
+        torch.count_nonzero(padded_u8[:, inter:padded_inter, :]).item(),
+        0,
+    )
+    test_case.assertEqual(
+        torch.count_nonzero(padded_u8[:, padded_inter + inter :, :]).item(),
+        0,
+    )
+    if padded.shape[2] > orig_k:
+        test_case.assertEqual(
+            torch.count_nonzero(padded_u8[:, :, orig_k:]).item(),
+            0,
+        )
+    test_case.assertEqual(_byte_sum(padded), _byte_sum(original))
 
 
 class TestAlignFp4MoeWeights(CustomTestCase):
@@ -623,13 +948,64 @@ class TestAlignFp4MoeWeights(CustomTestCase):
             num_experts, hidden, inter, is_gated=True
         )
 
-        p_w13, _, p_w2, _, out_inter, out_hidden = _align_fp4_moe_weights(
-            w13, w13_scale, w2, w2_scale, is_gated=True, intermediate_alignment=16
+        p_w13, p_w13_scale, p_w2, p_w2_scale, out_inter, out_hidden = (
+            _align_fp4_moe_weights(
+                w13, w13_scale, w2, w2_scale, is_gated=True, intermediate_alignment=16
+            )
         )
 
         self.assertEqual((out_inter, out_hidden), (1008, hidden))
         self.assertEqual(p_w13.shape, (num_experts, 2 * 1008, hidden // 2))
+        self.assertEqual(p_w13_scale.shape, (num_experts, 2 * 1008, hidden // 16))
         self.assertEqual(p_w2.shape, (num_experts, hidden, 1008 // 2))
+        self.assertEqual(p_w2_scale.shape, (num_experts, hidden, 1008 // 16))
+        _assert_w13_halves_padded(self, p_w13, w13, inter, 1008, hidden // 2)
+        _assert_w13_halves_padded(
+            self, p_w13_scale, w13_scale, inter, 1008, hidden // 16
+        )
+        torch.testing.assert_close(p_w2[:, :, : inter // 2], w2, rtol=0, atol=0)
+        self.assertEqual(_byte_sum(p_w2), _byte_sum(w2))
+        self.assertEqual(_byte_sum(p_w2_scale), _byte_sum(w2_scale))
+
+    def test_gated_pads_intermediate_and_hidden_preserving_halves(self):
+        # Covers combined intermediate+hidden padding and hidden-only padding
+        # (padded_intermediate == intermediate) with 16-aligned NVFP4 blocks.
+        for hidden, inter, inter_align, hidden_align, exp_h, exp_i in (
+            (256, 112, 128, 512, 512, 128),
+            (2688, 240, 128, 256, 2816, 256),
+            (2688, 256, 16, 256, 2816, 256),
+        ):
+            with self.subTest(hidden=hidden, inter=inter, inter_align=inter_align):
+                w13, w13_scale, w2, w2_scale = _generate_fp4_moe_weights(
+                    2, hidden, inter, is_gated=True
+                )
+                p_w13, p_w13_scale, p_w2, p_w2_scale, out_inter, out_hidden = (
+                    _align_fp4_moe_weights(
+                        w13,
+                        w13_scale,
+                        w2,
+                        w2_scale,
+                        is_gated=True,
+                        intermediate_alignment=inter_align,
+                        hidden_alignment=hidden_align,
+                    )
+                )
+                self.assertEqual((out_inter, out_hidden), (exp_i, exp_h))
+                self.assertEqual(p_w13.shape, (2, 2 * exp_i, exp_h // 2))
+                self.assertEqual(p_w13_scale.shape, (2, 2 * exp_i, exp_h // 16))
+                self.assertEqual(p_w2.shape, (2, exp_h, exp_i // 2))
+                self.assertEqual(p_w2_scale.shape, (2, exp_h, exp_i // 16))
+                self.assertEqual(p_w13_scale.dtype, w13_scale.dtype)
+                self.assertEqual(p_w2_scale.dtype, w2_scale.dtype)
+                _assert_w13_halves_padded(self, p_w13, w13, inter, exp_i, hidden // 2)
+                _assert_w13_halves_padded(
+                    self, p_w13_scale, w13_scale, inter, exp_i, hidden // 16
+                )
+                torch.testing.assert_close(
+                    p_w2[:, :hidden, : inter // 2], w2, rtol=0, atol=0
+                )
+                self.assertEqual(_byte_sum(p_w2), _byte_sum(w2))
+                self.assertEqual(_byte_sum(p_w2_scale), _byte_sum(w2_scale))
 
 
 class TestCuteDslPerTokenFc2Scale(CustomTestCase):

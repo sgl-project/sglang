@@ -435,6 +435,7 @@ class StaticKVStorage:
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
         reprefill_tail_tokens: int = 0,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         if tracking is not None:
             advance_tracking(self, req, tracking)
@@ -455,7 +456,14 @@ class StaticKVStorage:
             eviction_interval=eviction_interval,
             reprefill_tail_tokens=reprefill_tail_tokens,
             window_sub_pool=window_sub_pool or _WINDOW,
+            retain_ranges=retain_ranges,
         )
+
+    def free_window_rows(
+        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
+    ) -> None:
+        """See `KVStorage.free_window_rows`: a static pool has one window."""
+        self._allocator.free_swa_segment(ids, start_pos=start_pos)
 
     def record_forward(
         self,
@@ -1012,6 +1020,15 @@ def registers_plain_block_scales(token_to_kv_pool) -> bool:
     )
 
 
+def _dsa_index_layer_ids(pool, layer_ids, ptrs):
+    # FP4 registers all key pages followed by all scale pages in the same order.
+    groups = 2 if pool.index_k_fp4 else 1
+    if pool.layer_shard_enabled:
+        start = pool.layer_shard_start - pool.start_layer
+        layer_ids = layer_ids[start : start + len(ptrs) // groups]
+    return list(layer_ids) * groups
+
+
 def _static_state_entries(
     token_to_kv_pool,
     *,
@@ -1233,6 +1250,9 @@ def _static_state_entries(
                     )
                 else:
                     dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    ids = _dsa_index_layer_ids(
+                        dsa_pool, token_to_kv_pool.get_kv_layer_ids(), dsa_ptrs
+                    )
                     tail_ptrs, tail_lens, tail_item_lens = (
                         dsa_pool.get_compress_tail_buf_infos()
                     )
@@ -1256,7 +1276,15 @@ def _static_state_entries(
                         tail_item_lens = list(tail_item_lens) + list(
                             draft_tail_item_lens
                         )
-                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
+                        if total_kv_layers is None:
+                            ids = []
+                        else:
+                            end = total_kv_layers + draft_dsa.layer_num
+                            draft_ids = range(total_kv_layers, end)
+                            ids += _dsa_index_layer_ids(
+                                draft_dsa, draft_ids, draft_ptrs
+                            )
+                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens, layer_ids=ids)
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
@@ -1356,6 +1384,15 @@ def _static_state_entries(
                     req_row_lens,
                     req_row_item_lens,
                 )
+
+    if isinstance(owner_view, DSATokenToKVPool):
+        pending_fn = getattr(
+            owner_view._indexpool_ring, "qsa_pending_state_entries", None
+        )
+        if pending_fn is not None:
+            ptrs, lens, item_lens, layer_ids = pending_fn()
+            if ptrs:
+                add(StateType.QSA_PENDING, ptrs, lens, item_lens, layer_ids=layer_ids)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no
