@@ -9,7 +9,7 @@ operands live. ``benchmark/kernels/gemm/repro_cublas_bf16_fp32_sm80.py`` shows b
 with the time per call of each.
 
 This kernel accumulates in FP32 with ``tl.dot``. GEMMs with a long K and few
-output tiles are split along K into a fixed number of slices whose partials are
+output tiles (N < 4096) are split along K into a fixed number of slices whose partials are
 summed in a fixed order by a second kernel; no floating-point atomics. The tile
 and split choice (``_config``) depends only on (M, N, K), never on pointers, so
 equal inputs give equal bits. It is not batch-invariant: the tiles and split
@@ -24,18 +24,20 @@ import triton.language as tl
 
 # A K this long is split when the output has too few tiles to fill the GPU.
 SPLIT_MIN_K = 2560
+# An output this wide (an LM head) fills the GPU without a split.
+WIDE_COLUMNS = 4096
 
 
 def _config(rows: int, columns: int, k_size: int) -> tuple[int, int, int, int]:
     """(BM, BN, BK, split K) from a sweep on A100 over DeepSeek-V4.1 TP4 shapes
     (routers, indexer and compressor projections, LM head) at M = 1-4096."""
-    long_k = k_size >= SPLIT_MIN_K
+    long_k = k_size >= SPLIT_MIN_K and columns < WIDE_COLUMNS
     if columns <= 128:
         if rows > 1024:
             return 32, 64, 128, 1
         return (16 if rows <= 16 else 32), 32, 128, (8 if long_k and rows <= 64 else 1)
-    if columns >= 4096 and rows <= 48:  # LM-head-like: enough N tiles already
-        return (16, 64, 64, 1) if rows <= 16 else (32, 64, 128, 5 if long_k else 1)
+    if columns >= WIDE_COLUMNS and rows <= 48:
+        return (16, 64, 64, 1) if rows <= 16 else (32, 64, 128, 1)
     if rows <= 16:
         return 16, 32, 128, (8 if long_k else 1)
     if rows <= 96:
@@ -45,6 +47,18 @@ def _config(rows: int, columns: int, k_size: int) -> tuple[int, int, int, int]:
     if rows <= 1024:
         return 128, 64, 64, (4 if long_k else 1)
     return 128, 64, 64, 1
+
+
+def split_partials_bytes(max_rows: int, columns: int, k_size: int) -> int:
+    """Largest FP32 split-K workspace of any call with at most ``max_rows`` rows."""
+    # The split only changes at these row counts, so the workspace peaks at one.
+    steps = [r for r in (16, 48, 64, 96, 256, 1024) if r < max_rows] + [max_rows]
+    peak = 0
+    for rows in steps:
+        split = _config(rows, columns, k_size)[3]
+        if split > 1:
+            peak = max(peak, split * rows * columns * 4)
+    return peak
 
 
 @triton.jit
@@ -61,10 +75,14 @@ def _gemm_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     SPLIT: tl.constexpr,
+    INT64: tl.constexpr,
 ):
     m = tl.program_id(0) * BM + tl.arange(0, BM)
     n = tl.program_id(1) * BN + tl.arange(0, BN)
     m_ok, n_ok = m < rows, n < columns
+    part = tl.program_id(2)
+    if INT64:
+        m, n, part = m.to(tl.int64), n.to(tl.int64), part.to(tl.int64)
     acc = tl.zeros((BM, BN), tl.float32)
     # Slice s takes K tiles s, s + SPLIT, s + 2 * SPLIT, ...
     for tile in range(tl.program_id(2), tl.cdiv(k_size, BK), SPLIT):
@@ -82,7 +100,7 @@ def _gemm_kernel(
         )
         acc += tl.dot(a, tl.trans(w))
     tl.store(
-        out_ptr + tl.program_id(2) * rows * columns + m[:, None] * columns + n[None, :],
+        out_ptr + part * rows * columns + m[:, None] * columns + n[None, :],
         acc,
         mask=m_ok[:, None] & n_ok[None, :],
     )
@@ -90,11 +108,12 @@ def _gemm_kernel(
 
 @triton.jit
 def _reduce_kernel(part_ptr, out_ptr, size, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     ok = i < size
     acc = tl.zeros((BLOCK,), tl.float32)
     for part in range(0, SPLIT):  # fixed order
-        acc += tl.load(part_ptr + part * size + i, mask=ok, other=0.0)
+        offset = tl.cast(size, tl.int64) * part
+        acc += tl.load(part_ptr + offset + i, mask=ok, other=0.0)
     tl.store(out_ptr + i, acc, mask=ok)
 
 
@@ -128,6 +147,9 @@ def linear_bf16_fp32_triton(
     target = out
     if split > 1:
         target = torch.empty(split, rows, columns, dtype=torch.float32, device=x.device)
+    # Element offsets pass 2**31 for a long prompt over a full vocabulary. 64-bit
+    # offsets cost up to 7% at 4096 rows, so only use them then.
+    extent = max(rows * a.stride(0), columns * weight.stride(0), split * rows * columns)
     _gemm_kernel[(triton.cdiv(rows, bm), triton.cdiv(columns, bn), split)](
         a,
         weight,
@@ -141,6 +163,7 @@ def linear_bf16_fp32_triton(
         BN=bn,
         BK=bk,
         SPLIT=split,
+        INT64=extent >= 2**31,
         num_warps=4,
     )
     if split > 1:

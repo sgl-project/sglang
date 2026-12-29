@@ -6,6 +6,7 @@ import torch
 from packaging.version import Version
 
 from sglang.kernels.arch import current_arch
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 
 _linear_bf16_fp32_algo = envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.get()
@@ -145,6 +146,19 @@ def _linear_bf16_fp32_hpc(
     )
 
 
+def uses_triton_bf16_fp32(x: torch.Tensor, y: torch.Tensor) -> bool:
+    """Whether SGLANG_OPT_BF16_FP32_GEMM_ALGO=triton serves this BF16 GEMM.
+
+    Not in batch-invariant mode: the Triton tiles and K split change with the row
+    count, so torch.mm and its batch-invariant override must run instead."""
+    return (
+        _linear_bf16_fp32_algo == "triton"
+        and x.is_cuda
+        and x.dtype == y.dtype == torch.bfloat16
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
 def linear_bf16_fp32(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -161,11 +175,7 @@ def linear_bf16_fp32(
         if output is not None:
             return output
         return _linear_bf16_fp32_cublas(x, y)
-    elif (
-        _linear_bf16_fp32_algo == "triton"
-        and x.is_cuda
-        and x.dtype == y.dtype == torch.bfloat16
-    ):
+    elif uses_triton_bf16_fp32(x, y):
         # Bits independent of operand addresses; see bf16_fp32_triton.py.
         from sglang.kernels.ops.gemm.bf16_fp32_triton import linear_bf16_fp32_triton
 
