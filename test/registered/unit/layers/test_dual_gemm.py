@@ -147,7 +147,8 @@ class TestDualGemm(CustomTestCase):
     def setUp(self):
         # These small layers fill a fraction of one wave; test_wave_efficiency_gate covers it.
         self._wave_gate = patch(
-            "sglang.kernels.ops.gemm.quack_swiglu_gemm._MIN_PREFILL_WAVE_EFFICIENCY", 0
+            "sglang.kernels.ops.gemm.quack_swiglu_gemm.quack_swiglu_gemm_prefill_fills_waves",
+            lambda x, weight: True,
         )
         self._wave_gate.start()
         self.addCleanup(self._wave_gate.stop)
@@ -156,13 +157,13 @@ class TestDualGemm(CustomTestCase):
         """Above the token gate, QuACK still yields to the unfused path when its cluster
         tiles leave more than a quarter of the waves they take idle, or end in a nearly
         empty last wave within fewer than 8 waves."""
+        self._wave_gate.stop()
+        self.addCleanup(self._wave_gate.start)
         from sglang.kernels.ops.gemm.quack_swiglu_gemm import (
             _prefill_tiling,
             quack_swiglu_gemm_prefill_fills_waves,
         )
 
-        self._wave_gate.stop()
-        self.addCleanup(self._wave_gate.start)
         tile_m, tile_n, clusters = _prefill_tiling(torch.cuda.current_device())
         # A full wave; one tile over a wave; 3.5 waves (> 3/4, half-full last wave);
         # one tile over 4 waves (> 3/4, but 5 waves end on a single tile); and one

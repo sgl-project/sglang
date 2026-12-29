@@ -105,8 +105,14 @@ def quack_swiglu_gemm_prefill_fills_waves(
     path. Measured on SM10x only; SM90 is not gated."""
     if not current_arch().is_sm(10):
         return True
-    tile_m, tile_n, clusters = _prefill_tiling(x.device.index)
-    tiles = ceil_div(x.shape[0], tile_m) * ceil_div(weight.shape[0], tile_n)
+    return _prefill_fills_waves(x.shape[0], weight.shape[0], x.device.index)
+
+
+@cache_once
+def _prefill_fills_waves(m: int, n: int, device_index: int) -> bool:
+    # Cached: every MLP of a step asks with the same shape.
+    tile_m, tile_n, clusters = _prefill_tiling(device_index)
+    tiles = ceil_div(m, tile_m) * ceil_div(n, tile_n)
     waves = ceil_div(tiles, clusters)
     if tiles < _MIN_PREFILL_WAVE_EFFICIENCY * waves * clusters:
         return False
