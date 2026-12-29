@@ -555,6 +555,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
+        self.tp_split_min_scores = 0
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -2920,6 +2921,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         ):
             return None
+        if self.tp_split_min_scores:
+            scores = sum(
+                extend * (2 * seq - extend + 1) // 2
+                for seq, extend in zip(
+                    forward_batch.seq_lens_cpu.tolist(),
+                    forward_batch.extend_seq_lens_cpu,
+                )
+            )
+            if scores < self.tp_split_min_scores:
+                return None
         bounds = kv_balanced_row_bounds(
             forward_batch.seq_lens_cpu,
             forward_batch.extend_seq_lens_cpu,
@@ -3162,7 +3173,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         layer_id: int,
     ) -> None:
         """Write the indexer K cache for the batch's tokens without a top-k."""
-        # Only CUDA runs the KV-only draft pass (EagleDraftWorker), where
+        # Only CUDA runs the KV-only draft pass (EAGLEWorkerV2), where
         # forward_cuda quantizes with the Triton kernel.
         from sglang.kernels.ops.quantization.act_quant_triton import act_quant
 

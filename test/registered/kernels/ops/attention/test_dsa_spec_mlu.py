@@ -11,7 +11,7 @@ from sglang.srt.hardware_backend.mlu.attention.multi_step_backend import (
     MLUMultiStepDraftBackend,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+from sglang.srt.speculative.eagle_draft_extend import init_dsa_index_share_state
 from sglang.test.ci.ci_register import register_mlu_ci
 from sglang.test.kernels.dsa_indexer_mlu import (
     create_dsa_layer,
@@ -51,11 +51,10 @@ class TestMLUDSASpeculation(CustomTestCase):
                 hf.index_n_heads = 32 if glm else 64
                 hf.index_share_for_mtp_iteration = glm
                 # Only a fixed prefix on a single chain can reuse the seed.
-                worker = NS(draft_runner=runner, topk=1)
-                EagleDraftWorker._init_dsa_index_share_state(worker)
+                state = init_dsa_index_share_state(runner, topk=1)
                 reuse = glm and not own_chain
-                self.assertEqual(worker.index_share_for_mtp_iteration, reuse)
-                self.assertEqual(worker.seed_dsa_topk_from_draft_extend, reuse)
+                self.assertEqual(state.enabled, reuse)
+                self.assertEqual(state.seed_from_draft_extend, reuse)
                 wrapper = MLUMultiStepDraftBackend(
                     runner, topk=1, speculative_num_steps=3
                 )
