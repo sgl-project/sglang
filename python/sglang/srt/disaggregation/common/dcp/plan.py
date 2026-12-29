@@ -95,3 +95,54 @@ def dcp_pack_windows(
             (slice(first_page, end_page), src_page_offset + first_page, num_tokens)
         )
     return windows
+
+
+def build_glm_dcp_token_transfer_plan(
+    src_page_indices,
+    dst_page_indices,
+    *,
+    physical_page_size: int,
+    dcp_size: int,
+    dcp_rank: int,
+    src_page_offset: int = 0,
+    decode_prefix_len: int = 0,
+    num_kv_tokens: Optional[int] = None,
+    draft_rows_collapsed: bool = False,
+) -> DCPTokenTransferPlan:
+    """GLM hybrid pools keep global allocator pages, independent of DCP width.
+
+    The target full pool collapses each global destination slot; window and
+    index-K payloads use their own existing state-transfer path. A replicated
+    draft receives all rows in the global slot space.
+    """
+    if physical_page_size < 1 or dcp_size < 1 or not 0 <= dcp_rank < dcp_size:
+        raise ValueError("invalid GLM PD page size or DCP topology")
+    if decode_prefix_len % physical_page_size:
+        raise ValueError("GLM PD prefix must align to its allocator page")
+    src = np.asarray(src_page_indices, dtype=np.int64)
+    dst = np.asarray(dst_page_indices, dtype=np.int64)
+    count = src.size * physical_page_size if num_kv_tokens is None else num_kv_tokens
+    offsets = np.arange(count, dtype=np.int64)
+    positions = decode_prefix_len + src_page_offset * physical_page_size + offsets
+    if (
+        count < 0
+        or count > src.size * physical_page_size
+        or (count and positions[-1] // physical_page_size >= dst.size)
+    ):
+        raise ValueError("GLM PD transfer extends outside source/destination pages")
+    source = (
+        src[offsets // physical_page_size] * physical_page_size
+        + offsets % physical_page_size
+    )
+    destination = (
+        dst[positions // physical_page_size] * physical_page_size
+        + positions % physical_page_size
+    )
+    owned = destination % dcp_size == dcp_rank
+    target_src, target_dst = source[owned], destination[owned] // dcp_size
+    return DCPTokenTransferPlan(
+        target_src,
+        target_dst,
+        target_src.copy() if draft_rows_collapsed else source,
+        target_dst.copy() if draft_rows_collapsed else destination,
+    )

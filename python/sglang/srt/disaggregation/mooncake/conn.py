@@ -1207,7 +1207,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         num_entries = len(self.kv_args.kv_item_lens)
         dst_item_lens: List[Optional[int]]
-        if is_npu() and layout.kv_item_lens:
+        glm_global_pages = (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        )
+        if (is_npu() or glm_global_pages) and layout.kv_item_lens:
             if self.kv_args.kv_layer_ids or layout.kv_layer_ids:
                 dst_indices = resolve_dcp_dst_entry_indices(
                     self.kv_args.kv_layer_ids,
@@ -2024,6 +2029,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     @property
     def _dsa_index_k_relayout(self) -> bool:
+        if (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        ):
+            return False
         return not self.kv_args.dsa_index_k_replicated_on_decode
 
     def dsa_index_k_dcp_entries(self, peer: MooncakePeer) -> Optional[_DcpIndexK]:
@@ -2121,7 +2132,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         num_draft = self.kv_args.num_draft_entries
         num_target = len(src_kv_ptrs) - num_draft
 
-        plan = build_dcp_token_transfer_plan(
+        glm_global_pages = (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        )
+        plan_builder = build_dcp_token_transfer_plan
+        if glm_global_pages:
+            from sglang.srt.disaggregation.common.dcp.plan import (
+                build_glm_dcp_token_transfer_plan,
+            )
+
+            plan_builder = build_glm_dcp_token_transfer_plan
+        plan = plan_builder(
             prefill_kv_indices,
             dst_kv_indices,
             physical_page_size=physical_page_size,
@@ -2134,6 +2157,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         if plan.empty():
             return 0
+        if glm_global_pages:
+            logger.debug(
+                "GLM DCP PD owner=%s/%s full_rows=%s full_bytes=%s draft_rows=%s",
+                layout.dcp_rank,
+                layout.dcp_size,
+                plan.target_src_token_indices.size,
+                plan.target_src_token_indices.size
+                * sum(dcp_token_item_lens[:num_target]),
+                plan.draft_src_token_indices.size if num_draft else 0,
+            )
 
         # Other ranks of a TP-down group come here only for their draft heads.
         skip_target = num_draft > 0 and self._skips_replicated_target_kv(layout)
@@ -2317,12 +2350,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             plan.draft_src_token_indices, plan.draft_dst_token_indices
         )
         copies, slices = [], []
+        glm_global_pages = (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        )
         for entry in draft_entries:
             src_width = token_bytes[entry]
             dst_width = src_width
             if mapped_kv_item_lens:
                 draft_page_scale = self.kv_args.page_size * (
-                    1 if layout.draft_rows_dcp_collapsed else layout.dcp_size
+                    1
+                    if layout.draft_rows_dcp_collapsed or glm_global_pages
+                    else layout.dcp_size
                 )
                 dst_width, remainder = divmod(
                     mapped_kv_item_lens[entry], draft_page_scale

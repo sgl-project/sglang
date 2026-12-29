@@ -820,6 +820,11 @@ class CommonKVManager(BaseKVManager):
         src_token_lens = [
             item_len // page_size for item_len in self.kv_args.kv_item_lens
         ]
+        glm_global_pages = (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and self.is_mla_backend
+            and StateType.SWA in self.kv_args.state_types
+        )
         for i, dst_item_len in enumerate(dst_page_item_lens):
             if dst_item_len is None:
                 continue
@@ -831,7 +836,9 @@ class CommonKVManager(BaseKVManager):
                 src_token_lens[i] = 0
                 continue
             dst_page_scale = page_size * (
-                dst_dcp_size if is_draft_entry and not draft_rows_collapsed else 1
+                dst_dcp_size
+                if is_draft_entry and not draft_rows_collapsed and not glm_global_pages
+                else 1
             )
             if dst_item_len // dst_page_scale != src_token_lens[i]:
                 raise RuntimeError(

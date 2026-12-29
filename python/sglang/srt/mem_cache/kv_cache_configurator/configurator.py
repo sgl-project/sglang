@@ -16,6 +16,7 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.hybrid_arch import (
     hybrid_gdn_config,
     hybrid_kda_config,
@@ -2871,8 +2872,17 @@ class KVCacheConfigurator:
             PoolCls = dsa_pool_class
         if self.use_fabric_backend:
             pool_kwargs["use_fabric_backend"] = True
-        if self.loc_space_scale > 1:
+        glm_global_draft = (
+            self.is_draft_worker
+            and envs.SGLANG_GLM_LOOP_DCP.get()
+            and is_glm_loop_config(self.model_config.hf_config)
+        )
+        if self.loc_space_scale > 1 or glm_global_draft:
             pool_kwargs["dcp_replicated"] = True
+        if glm_global_draft:
+            pool_kwargs["index_page_size"] = self.pool_page_size // get_dsa_index_kpool(
+                self.model_config.hf_config
+            )
         if sizing_helpers.should_elide_dsa_index_k(
             is_draft_worker=self.is_draft_worker
         ):
@@ -2983,6 +2993,17 @@ class KVCacheConfigurator:
             "kv_lora_rank": self.model_config.swa_kv_lora_rank,
             "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
         }
+        if (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and is_glm_loop_config(self.model_config.hf_config)
+            and get_parallel().attn_dcp_size > 1
+            and not self.is_draft_worker
+        ):
+            # Full KV collapses global owner slots; the bounded SWA pool does not.
+            full_max_total_num_tokens = (
+                full_max_total_num_tokens + get_parallel().attn_dcp_size - 1
+            ) // get_parallel().attn_dcp_size
+            swa_pool_kwargs["dcp_replicated"] = True
         swa_row_width = sizing_helpers.calculate_swa_mla_kv_cache_dim(
             model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
         )
