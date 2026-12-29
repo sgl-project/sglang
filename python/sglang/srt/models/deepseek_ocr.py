@@ -22,7 +22,7 @@
 import copy
 import logging
 from array import array
-from functools import partial
+from functools import lru_cache, partial
 from typing import Iterable, List, Optional, Set, Tuple, Type, TypeAlias, Union
 
 import torch
@@ -748,6 +748,16 @@ class Block(nn.Module):
         return x
 
 
+@lru_cache(maxsize=1)
+def _npu_patch_embed():
+    """Return the NPU patch-embed op, or None when the kernel package lacks it."""
+    try:
+        from sgl_kernel_npu.operators.multimodal import patch_embed
+    except ImportError:
+        return None
+    return patch_embed
+
+
 class PatchEmbed(nn.Module):
     """
     Image to Patch Embedding.
@@ -777,15 +787,17 @@ class PatchEmbed(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Ascend's internal-format conv reads the C-to-16 padding: this 3-channel
-        # stem becomes an HBM-bound 68 ms call, the fused operator is 0.2 ms.
+        # stem becomes an HBM-bound 68 ms call, while the patch matmul is 0.2 ms.
+        # The operator is an optional optimization: older sgl-kernel-npu builds
+        # fall back to the regular projection below.
         if (
             is_npu()
             and self.proj.kernel_size == self.proj.stride
             and self.proj.padding == (0, 0)
         ):
-            from sgl_kernel_npu.operators.multimodal import patch_embed
-
-            return patch_embed(x, self.proj.weight, self.proj.bias)
+            patch_embed = _npu_patch_embed()
+            if patch_embed is not None:
+                return patch_embed(x, self.proj.weight, self.proj.bias)
         x = self.proj(x)
         # B C H W -> B H W C
         x = x.permute(0, 2, 3, 1)
