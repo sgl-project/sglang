@@ -1,5 +1,8 @@
 """w4a16_small_batch against a float64 reference over the decoded MXFP4 weights."""
 
+import sys
+from unittest import mock
+
 import pytest
 import torch
 
@@ -97,6 +100,23 @@ def test_matches_float64_reference(hidden, inter, rows, top_k):
     _assert_close(got, _reference(experts, x, ids, weights, inter))
 
 
+def test_scale_codes_at_both_ends():
+    from sglang.kernels.ops.moe.w4a16_small_batch import MAX_SCALE_CODE
+
+    hidden, inter, num_experts, top_k = 512, 64, 4, 2
+    ids, weights = _route(2, num_experts, top_k, seed=5)
+    for code, x_scale in ((0, 1.0), (MAX_SCALE_CODE, 2.0**-120)):
+        experts = _experts(num_experts, hidden, inter, seed=5)
+        # One group of every w13 row; the other groups stay in the usual range.
+        experts["s13"][:, :, 0] = code
+        x = torch.randn(2, hidden, device="cuda") * 0.5
+        x[:, :32] *= x_scale
+        x = x.to(torch.bfloat16)
+        got = _run(experts, x, ids, weights, inter)
+        assert torch.isfinite(got).all()
+        _assert_close(got, _reference(experts, x, ids, weights, inter))
+
+
 def test_other_rank_and_repeated_experts():
     hidden, inter, num_experts = 512, 160, 8
     experts = _experts(num_experts, hidden, inter, seed=7)
@@ -173,7 +193,7 @@ def test_rejects_layouts_it_cannot_read():
     )
 
 
-def _scheme(num_experts, hidden, inter, top_k):
+def _scheme(num_experts, hidden, inter, top_k, num_fused_shared_experts):
     from sglang.srt.layers.moe import MoeRunnerConfig
     from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
         QuarkW4A4MXFp4MoE,
@@ -194,48 +214,77 @@ def _scheme(num_experts, hidden, inter, top_k):
         layer.register_parameter(
             name, torch.nn.Parameter(experts[key], requires_grad=False)
         )
-    scheme.create_moe_runner(layer, MoeRunnerConfig(activation="silu", top_k=top_k))
+    scheme.create_moe_runner(
+        layer,
+        MoeRunnerConfig(
+            activation="silu",
+            top_k=top_k,
+            num_fused_shared_experts=num_fused_shared_experts,
+        ),
+    )
     scheme.process_weights_after_loading(layer)
     return scheme, layer
 
 
-@pytest.mark.parametrize(
-    "hidden,inter,routed,max_rows",
-    [
-        (2560, 160, 11, 32),  # Qwen3.8-Flash-Next at TP4, with its shared expert
-        (2048, 128, 8, 32),  # Qwen4-35B-A3B and Qwen3.5-35B-A3B at TP4
-        (2048, 256, 8, 32),  # at TP2
-        (2048, 512, 8, 16),  # at TP1
-    ],
-)
-@pytest.mark.parametrize("rows_of", ["one", "max", "past max"])
-def test_scheme_serves_small_batches_here(hidden, inter, routed, max_rows, rows_of):
+def _skip_unless_gfx942():
     pytest.importorskip("triton_kernels")
     from sglang.kernels.arch import current_arch
-    from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
-    from sglang.srt.layers.moe.topk import StandardTopKOutput
 
     hip = current_arch().hip
     if hip is None or hip.gcn_arch != "gfx942":
         pytest.skip("the scheme takes this path on gfx942 only")
-    num_experts, top_k = 16, routed
-    rows = {"one": 1, "max": max_rows, "past max": max_rows + 1}[rows_of]
-    scheme, layer = _scheme(num_experts, hidden, inter, top_k)
+
+
+@pytest.mark.parametrize(
+    "routed_experts,hidden,inter,top_k,shared,max_rows",
+    [
+        # Qwen3.8-Flash-Next at TP4 and TP2, with its fused shared expert
+        (512, 2560, 160, 11, 1, 32),
+        (512, 2560, 320, 11, 1, 32),
+        # Qwen4-35B-A3B and Qwen3.5-35B-A3B at TP4, TP2 and TP1
+        (256, 2048, 128, 8, 0, 32),
+        (256, 2048, 256, 8, 0, 32),
+        (256, 2048, 512, 8, 0, 16),
+    ],
+)
+def test_scheme_serves_small_batches_here(
+    routed_experts, hidden, inter, top_k, shared, max_rows
+):
+    _skip_unless_gfx942()
+    from sglang.kernels.ops.moe import w4a16_small_batch as kernel_module
+    from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+    num_experts = routed_experts + shared
+    scheme, layer = _scheme(num_experts, hidden, inter, top_k, shared)
     assert scheme._w4a16_small_batch_rows == max_rows
-    ids, weights = _route(rows, num_experts, top_k, seed=rows)
-    x = (torch.randn(rows, hidden, device="cuda") * 0.5).to(torch.bfloat16)
-    dispatch = StandardDispatchOutput(
-        hidden_states=x,
-        hidden_states_scale=None,
-        topk_output=StandardTopKOutput(
-            topk_weights=weights, topk_ids=ids, router_logits=None
-        ),
-    )
-    got = scheme.apply_weights(layer, dispatch).hidden_states
-    scheme._w4a16_small_batch_rows = 0
-    ref = scheme.apply_weights(layer, dispatch).hidden_states
-    if rows <= max_rows:
+    # 1, 2, 4 and more rows launch with different block sizes.
+    for rows in (1, 2, 4, max_rows, max_rows + 1):
+        ids, weights = _route(rows, num_experts, top_k, seed=rows)
+        x = (torch.randn(rows, hidden, device="cuda") * 0.5).to(torch.bfloat16)
+        dispatch = StandardDispatchOutput(
+            hidden_states=x,
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=weights, topk_ids=ids, router_logits=None
+            ),
+        )
+        with mock.patch.object(
+            kernel_module, "w4a16_small_batch", wraps=kernel_module.w4a16_small_batch
+        ) as kernel:
+            got = scheme.apply_weights(layer, dispatch).hidden_states
+        assert kernel.call_count == (rows <= max_rows), rows
+        with mock.patch.object(scheme, "_w4a16_small_batch_rows", 0):
+            ref = scheme.apply_weights(layer, dispatch).hidden_states
         err = (got.float() - ref.float()).abs().max() / ref.float().abs().max()
-        assert 0 < err < 2e-2, float(err)
-    else:
-        assert torch.equal(got, ref)
+        assert err < 2e-2, (rows, float(err))
+
+
+def test_scheme_keeps_unmeasured_expert_counts_on_triton_kernels():
+    _skip_unless_gfx942()
+    scheme, _ = _scheme(16, 2048, 256, 8, 0)
+    assert scheme._w4a16_small_batch_rows == 0
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

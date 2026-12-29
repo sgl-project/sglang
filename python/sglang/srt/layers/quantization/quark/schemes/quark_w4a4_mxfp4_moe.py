@@ -155,19 +155,21 @@ _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
 # it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
-# (hidden, intermediate a rank) -> the most rows gfx942 runs in moe.w4a16_small_batch,
-# which measured faster than triton_kernels at every batch up to them.
+# (routed experts, hidden, intermediate a rank) -> the most rows gfx942 runs in
+# moe.w4a16_small_batch, which measured faster than triton_kernels at every batch size
+# up to them.
 _W4A16_SMALL_BATCH_GFX942_MAX_ROWS = {
     # Qwen3.8-Flash-Next at TP4 and TP2, on MI325X
-    (2560, 160): 32,
-    (2560, 320): 32,
+    (512, 2560, 160): 32,
+    (512, 2560, 320): 32,
     # Qwen4-35B-A3B and Qwen3.5-35B-A3B at TP4, TP2 and TP1, on MI300X
-    (2048, 128): 32,
-    (2048, 256): 32,
-    (2048, 512): 16,
+    (256, 2048, 128): 32,
+    (256, 2048, 256): 32,
+    (256, 2048, 512): 16,
 }
 # An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
-# its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
+# its gate rows, then its up rows. moe.w4a16_experts_gfx942 and moe.w4a16_small_batch
+# take this order alone.
 _W4A16_W13_ROWS = "gate rows first"
 
 # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
@@ -1587,8 +1589,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # up rows. Which kernel serves a row depends on the batch size, so
         # deterministic inference keeps triton_kernels.
         hidden_size = 2 * layer.w13_weight.shape[2]  # fp4x2: two K a byte
+        shared_experts = self.moe_runner_config.num_fused_shared_experts or 0
         max_rows = _W4A16_SMALL_BATCH_GFX942_MAX_ROWS.get(
-            (hidden_size, self.intermediate_size), 0
+            (self.num_experts - shared_experts, hidden_size, self.intermediate_size), 0
         )
         if (
             _arch != "gfx942"

@@ -12,9 +12,9 @@ dominate a decode step. Each pair reads its expert's weights on its own, so the
 work grows with the rows, and the caller keeps triton_kernels for larger batches.
 
 Numerics. Products of an MXFP4 weight and a BF16 activation are exact in f32 and
-summed in f32 as triton_kernels does, in another order; the gate/up outputs and the
-weighted down outputs are rounded to x.dtype before SiLU and before the top-k sum,
-as on that path. A token's output does not depend on the other rows of the batch.
+summed in f32 as triton_kernels does, in another order. The gate/up outputs are
+rounded to x.dtype before SiLU, as on that path; the weighted down outputs are summed
+over the top-k slots in f32 and rounded once. A token's output does not depend on the other rows of the batch.
 """
 
 import math
@@ -26,10 +26,10 @@ import triton.language as tl
 
 __all__ = ["MAX_SCALE_CODE", "can_use_w4a16_small_batch", "w4a16_small_batch"]
 
-# 2^14: an fp16 subnormal's exponent offset; a scale code past this limit
-# would carry into the sign bit of the f32 scale.
+# The scale takes the 2^14 that the fp16 decode leaves out: a scale code past
+# MAX_SCALE_CODE would reach the f32 exponent 255, which is inf.
 _FP16_BIAS_SHIFT = tl.constexpr(14)
-MAX_SCALE_CODE = 255 - 14
+MAX_SCALE_CODE = 254 - 14
 
 
 @triton.jit
@@ -150,7 +150,7 @@ def _down_kernel(
         valid = expert >= 0
         expert = tl.maximum(expert, 0).to(tl.int64)
         a_row = act_ptr + pair * INTER
-        m = mask_h & valid
+        mask_n = mask_h & valid
         y = tl.zeros([BLOCK_H], dtype=tl.float32)
         for g0 in tl.static_range(0, NUM_G, BLOCK_G):
             offs_g = g0 + tl.arange(0, BLOCK_G)
@@ -176,8 +176,8 @@ def _down_kernel(
                 s_ptrs,
                 a_even.to(tl.float32),
                 a_odd.to(tl.float32),
-                m[:, None, None] & mask_g[None, :, None],
-                m[:, None] & mask_g[None, :],
+                mask_n[:, None, None] & mask_g[None, :, None],
+                mask_n[:, None] & mask_g[None, :],
             )
         acc += tl.where(valid, y * weight, 0.0)
     tl.store(
@@ -210,7 +210,7 @@ def can_use_w4a16_small_batch(
     if hidden_size % 256 or intermediate_size % 32:
         return False
     tensors = [_row_major(t) for t in (w13, s13, w2, s2)]
-    if any(t is None for t in tensors):
+    if any(t is None or t.numel() == 0 for t in tensors):
         return False
     w13, s13, w2, s2 = tensors
     e = w13.shape[0]
@@ -258,7 +258,7 @@ def w4a16_small_batch(
         TOP_K=top_k,
         BLOCK_N=block_n,
         BLOCK_K=math.gcd(512, hidden),
-        num_warps=cfg["warps_a"],
+        num_warps=cfg["gate_up_warps"],
     )
     block_h = cfg["block_h"]
     _down_kernel[(num_tokens, triton.cdiv(hidden, block_h))](
@@ -273,7 +273,7 @@ def w4a16_small_batch(
         TOP_K=top_k,
         BLOCK_H=block_h,
         BLOCK_G=triton.next_power_of_2(intermediate_size // 32),
-        num_warps=cfg["warps_b"],
+        num_warps=cfg["down_warps"],
     )
     return out
 
@@ -285,18 +285,18 @@ def _launch_config(rows: int, hidden: int, inter: int) -> dict:
         # 128, 256 or 512 intermediate columns a rank.
         if inter > 256:
             block_h = 4 if rows == 1 else 8 if rows == 2 else 16
-            return dict(block_n=16, warps_a=4, block_h=block_h, warps_b=4)
+            return dict(block_n=16, gate_up_warps=4, block_h=block_h, down_warps=4)
         if rows == 1:
-            return dict(block_n=2, warps_a=1, block_h=4, warps_b=1)
+            return dict(block_n=2, gate_up_warps=1, block_h=4, down_warps=1)
         if rows <= 4:
-            return dict(block_n=8, warps_a=4, block_h=4, warps_b=1)
+            return dict(block_n=8, gate_up_warps=4, block_h=4, down_warps=1)
         if inter > 128:
-            return dict(block_n=16, warps_a=4, block_h=16, warps_b=2)
-        return dict(block_n=16, warps_a=4, block_h=4, warps_b=1)
+            return dict(block_n=16, gate_up_warps=4, block_h=16, down_warps=2)
+        return dict(block_n=16, gate_up_warps=4, block_h=4, down_warps=1)
     # Fastest on MI325X for Qwen3.8-Flash-Next's experts (hidden 2560, 160 and
     # 320 intermediate columns a rank).
     if rows == 1:
-        return dict(block_n=2, warps_a=8, block_h=2, warps_b=4)
+        return dict(block_n=2, gate_up_warps=8, block_h=2, down_warps=4)
     if rows <= 4:
-        return dict(block_n=4, warps_a=4, block_h=4, warps_b=1)
-    return dict(block_n=8, warps_a=4, block_h=4, warps_b=1)
+        return dict(block_n=4, gate_up_warps=4, block_h=4, down_warps=1)
+    return dict(block_n=8, gate_up_warps=4, block_h=4, down_warps=1)
