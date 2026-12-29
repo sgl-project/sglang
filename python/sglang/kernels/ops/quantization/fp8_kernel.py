@@ -1325,6 +1325,10 @@ else:
             shape = (max(num_token_padding, input.shape[0]), shape[1])
         output = torch.empty(shape, device=input.device, dtype=fp8_dtype)
 
+        output_unpadded = (
+            output[: input.shape[0]] if output.shape[0] != input.shape[0] else output
+        )
+
         if scale is None:
             # Dynamic scaling
             if use_per_token_if_dynamic:
@@ -1335,7 +1339,7 @@ else:
             else:
                 scale = torch.zeros(1, device=input.device, dtype=torch.float32)
                 sgl_per_tensor_quant_fp8(
-                    input, output, scale, is_static=False
+                    input, output_unpadded, scale, is_static=False
                 )  # False for dynamic
         else:
             # Static scaling
@@ -1343,7 +1347,7 @@ else:
                 f"Expected scalar scale, got numel={scale.numel()}"
             )
             sgl_per_tensor_quant_fp8(
-                input, output, scale, is_static=True
+                input, output_unpadded, scale, is_static=True
             )  # True for static
 
         return output, scale

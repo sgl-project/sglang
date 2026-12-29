@@ -6,9 +6,8 @@ import pytest
 import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
-from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import (
-    per_tensor_quant_fp8,
-)
+from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import per_tensor_quant_fp8
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=16, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -96,6 +95,44 @@ def test_jit_per_tensor_quant_supports_3d(shape):
 
     torch.testing.assert_close(
         sglang_out.float(), torch_out.float(), rtol=1e-3, atol=1e-3
+    )
+
+
+def test_jit_per_tensor_quant_padded():
+    """num_token_padding > input.shape[0] must quantize only the unpadded rows."""
+    device = torch.device("cuda")
+    x = torch.randn((5, 32), dtype=torch.bfloat16, device=device)
+    y_dyn, s_dyn = scaled_fp8_quant(x, None, num_token_padding=17)
+    y_ref, s_ref = scaled_fp8_quant(x, None)
+    assert y_dyn.shape == (17, 32)
+    torch.testing.assert_close(s_dyn, s_ref)
+    torch.testing.assert_close(y_dyn[:5].float(), y_ref.float())
+
+    y_stat, _ = scaled_fp8_quant(x, s_ref, num_token_padding=17)
+    assert y_stat.shape == (17, 32)
+    torch.testing.assert_close(y_stat[:5].float(), y_ref.float())
+
+
+def test_jit_per_tensor_quant_subaligned_output():
+    """8B-aligned (non-16B) output_q for bf16 and 4B-aligned (non-8B) for fp32 succeed."""
+    device = torch.device("cuda")
+    scale = torch.ones(1, dtype=torch.float32, device=device)
+    out_buf = torch.empty(48, dtype=torch.float8_e4m3fn, device=device)
+
+    x_bf16 = torch.randn(32, dtype=torch.bfloat16, device=device)
+    out_8b = out_buf[8:40]
+    assert out_8b.data_ptr() % 16 == 8
+    per_tensor_quant_fp8(x_bf16, out_8b, scale, is_static=True)
+    torch.testing.assert_close(
+        out_8b.float(), torch_scaled_fp8_quant(x_bf16, scale).float()
+    )
+
+    x_fp32 = torch.randn(32, dtype=torch.float32, device=device)
+    out_4b = out_buf[4:36]
+    assert out_4b.data_ptr() % 8 == 4
+    per_tensor_quant_fp8(x_fp32, out_4b, scale, is_static=True)
+    torch.testing.assert_close(
+        out_4b.float(), torch_scaled_fp8_quant(x_fp32, scale).float()
     )
 
 
