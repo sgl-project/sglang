@@ -3153,9 +3153,6 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING": _DeprecatedEnv(
         note="Use SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS to tune the split threshold."
     ),
-    "SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL": _DeprecatedEnv(
-        note="Qwen MTP selects last-token prefill automatically for supported batches."
-    ),
     "SGLANG_ROCM_K3_FUSE_KDA_INPROJ": _DeprecatedEnv(
         note="Set SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS=0 for split projections."
     ),
