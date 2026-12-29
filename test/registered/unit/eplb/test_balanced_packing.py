@@ -112,6 +112,20 @@ class TestLocalityPacking(CustomTestCase):
         )
         self.assertTrue(torch.equal(layout, previous))
 
+    def test_retiring_replica_can_keep_the_surviving_copy_local(self):
+        # The flat proposal [0, 1, 2, 0] moves experts 1 and 2 off their
+        # owners. They can swap without touching either new copy of 0.
+        layout, _, _ = rebalance_experts(
+            torch.tensor([[[10, 6, 4]]]),
+            num_physical_experts=4,
+            num_local_physical_experts=1,
+            num_groups=None,
+            num_nodes=1,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=torch.tensor([[1, 2, 1, 0]]),
+        )
+        self.assertEqual(layout.tolist(), [[0, 2, 1, 0]])
+
     def test_migration_savings_preserve_peak_and_replica_indices(self):
         """The inverse must cover every slot exactly once after rank and slot swaps."""
         gen = torch.Generator().manual_seed(17)

@@ -203,17 +203,25 @@ def _reduce_migrations(
     slots = np.arange(plan.size)
     rank = slots // capacity
     copies = np.bincount(plan, minlength=weight.size)
-    unique = (copies == 1) & (np.bincount(old, minlength=weight.size) == 1)
-    old_slot = np.zeros(weight.size, dtype=np.int64)
-    old_slot[old] = slots  # Only read for singletons.
+    # Only the new layout must have one copy. Choose one previous owner
+    # per such expert: prefer the same slot, then the same rank, then the
+    # highest old slot. Replicated entries in proposed_rank are ignored.
+    proposed_rank = np.zeros(weight.size, dtype=np.int64)
+    proposed_rank[plan] = rank
+    old_slot = np.full(weight.size, -1, dtype=np.int64)
+    priority = slots + (proposed_rank[old] == rank) * slots.size
+    priority[old == plan] += slots.size
+    np.maximum.at(old_slot, old, priority)
+    unique = (copies == 1) & (old_slot >= 0)
+    old_slot %= slots.size
     owner = old_slot[plan] // capacity
     incoming = unique[plan] & (owner != rank)
     slot_load = weight.ravel()[plan] / copies[plan]
     load = slot_load.reshape(layers, num_gpus, capacity).sum(axis=2)
     room = (load.max(axis=1, keepdims=True) - load).ravel()
 
-    # Both slots must need a transfer. Swapping x back to its owner saves
-    # one transfer, or two if the other slot also returns to its owner.
+    # Consider only slots that initially need transfers. Each accepted
+    # exchange settles at least one expert on its chosen previous owner.
     x = slots[incoming]
     y = owner[x, None] * capacity + np.arange(capacity)
     delta = slot_load[x, None] - slot_load[y]
@@ -255,7 +263,7 @@ def _reduce_migrations(
         if owners[displaced] == b:
             settled[current] = 1
 
-    # Within each rank, reuse the old slot when it too holds a singleton.
+    # Reuse the chosen old slot if the new occupant is also movable.
     # Each restored slot removes one source and one destination on that rank.
     result = plan[at_slot]
     movable = unique[result]
