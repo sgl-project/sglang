@@ -46,7 +46,7 @@ def register_kv_shard_transfer_backend(name: str) -> None:
     _KV_SHARD_TRANSFER_BACKENDS.add(name)
 
 
-# Built-in HiCache storage backends that use ownership-filtered unified keys.
+# Built-in HiCache storage backends that support KV sharding.
 KV_SHARD_NATIVE_STORAGE_BACKENDS = frozenset({"file", "mooncake"})
 _KV_SHARD_STORAGE_BACKENDS: set[str] = set(KV_SHARD_NATIVE_STORAGE_BACKENDS)
 
@@ -140,6 +140,7 @@ def check_kv_shard_storage(
     storage_backend: str,
     host_memory_mode: str,
     key_scheme: str,
+    is_mla: bool = True,
 ) -> None:
     """Validate KV-sharded storage at launch and at runtime attach."""
     if not kv_shard_storage_backend_supported(storage_backend):
@@ -148,10 +149,23 @@ def check_kv_shard_storage(
         )
     if storage_backend not in KV_SHARD_NATIVE_STORAGE_BACKENDS:
         return
+    if host_memory_mode == "buffer_only":
+        if storage_backend != "mooncake":
+            raise ValueError(
+                "--enable-kv-cache-sharding requires --hicache-host-memory-mode "
+                f"cache with the {storage_backend} storage backend."
+            )
+        if not is_mla:
+            raise ValueError(
+                "--enable-kv-cache-sharding with Mooncake buffer_only storage "
+                "supports only MLA models: MHA keys name the TP rank, which "
+                "spans the shard axis."
+            )
+        return
     if host_memory_mode != "cache":
         raise ValueError(
             "--enable-kv-cache-sharding requires --hicache-host-memory-mode "
-            "cache with a storage backend."
+            "cache or buffer_only with a storage backend."
         )
     if key_scheme != "unified":
         raise ValueError(
@@ -248,17 +262,22 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
             storage_backend=storage_backend,
             host_memory_mode=cfg.hicache_host_memory_mode,
             key_scheme=cfg.hicache_storage_key_scheme,
+            is_mla=use_mla_backend(server_args),
         )
     if cfg.enable_hierarchical_cache and is_deepseek_dsa(
         model_config_of(server_args).hf_config
     ):
-        if storage_backend in KV_SHARD_NATIVE_STORAGE_BACKENDS:
+        if (
+            storage_backend in KV_SHARD_NATIVE_STORAGE_BACKENDS
+            and cfg.hicache_host_memory_mode != "buffer_only"
+        ):
             raise ValueError(
                 "--enable-kv-cache-sharding does not support "
-                "--hicache-storage-backend for DSA models: sharded storage "
-                "I/O covers only the KV host pool, not the indexer pool."
+                "--hicache-storage-backend for DSA models in cache mode: "
+                "sharded storage I/O covers only the KV host pool, not the "
+                "indexer pool."
             )
-        if cfg.hicache_host_memory_mode != "cache":
+        if storage_backend is None and cfg.hicache_host_memory_mode != "cache":
             raise ValueError("CP-sharded DSA HiCache requires host memory mode cache")
         if cfg.hicache_io_backend != "kernel" or cfg.hicache_mem_layout not in (
             "layer_first",

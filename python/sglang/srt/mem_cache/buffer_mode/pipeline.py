@@ -222,6 +222,24 @@ def validate_buffer_only_stack(
     (device-only ring, never offloaded) still has no staging path.
     """
     entry_map = host_pool_group.entry_map
+    if isinstance(host_pool_group.anchor_entry.host_pool, PageInterleaveHostPool):
+        kv_derived = {
+            spec.pool_name
+            for spec in sidecar_pool_specs
+            if spec.indices_from_pool == PoolName.KV
+        }
+        unsupported = [
+            entry.name
+            for entry in host_pool_group.entries
+            if entry is not host_pool_group.anchor_entry
+            and entry.name not in kv_derived
+        ]
+        if unsupported:
+            raise ValueError(
+                "--enable-kv-cache-sharding with --hicache-host-memory-mode "
+                "buffer_only supports only sidecar pools indexed by the KV "
+                f"anchor; got {unsupported}."
+            )
     for spec in sidecar_pool_specs:
         source = entry_map.get(spec.indices_from_pool)
         sidecar = entry_map.get(spec.pool_name)
@@ -232,6 +250,9 @@ def validate_buffer_only_stack(
                 f"indices_from_pool={spec.indices_from_pool}."
             )
         source_size = source.host_pool.logical_size
+        if isinstance(source.host_pool, PageInterleaveHostPool):
+            # A KV-sharded source's sidecars address its owner-local rows.
+            source_size = source.host_pool.size
         sidecar_size = sidecar.host_pool.logical_size
         if sidecar_size < source_size:
             raise ValueError(

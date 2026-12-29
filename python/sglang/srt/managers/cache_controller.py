@@ -767,17 +767,23 @@ class HiCacheController:
 
         kv_sharded = isinstance(self.storage_host_pool, PageInterleaveHostPool)
         if kv_sharded:
+            from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
             check_kv_shard_storage(
                 storage_backend=storage_backend,
                 host_memory_mode=self.host_memory_mode,
                 key_scheme=key_scheme,
+                is_mla=isinstance(
+                    self.storage_host_pool.host_pool, MLATokenToKVPoolHost
+                ),
             )
-        # Native backends use the controller's owner-filtered I/O. Registered
-        # out-of-tree backends handle page ownership in their own I/O paths.
-        kv_sharded_store = (
+        kv_sharded_native = (
             kv_sharded and storage_backend in KV_SHARD_NATIVE_STORAGE_BACKENDS
         )
-        kv_sharded_mooncake = kv_sharded_store and storage_backend == "mooncake"
+        # Cache mode filters v1 I/O in the controller; buffer_only Mooncake
+        # filters both v1 and v2 transfers inside MooncakeStore.
+        kv_sharded_store = kv_sharded_native and self.host_memory_mode == "cache"
+        kv_sharded_mooncake = kv_sharded_native and storage_backend == "mooncake"
         if kv_sharded_mooncake and (storage_backend_extra_config or {}).get(
             "tp_lcm_size"
         ):
@@ -791,6 +797,7 @@ class HiCacheController:
             model_name,
             storage_backend_extra_config,
             kv_sharded_store=kv_sharded_store,
+            kv_sharded_writer=kv_sharded_native,
         )
         self.storage_backend_type = storage_backend
         from sglang.srt.mem_cache.utils import get_hash_str
@@ -954,6 +961,7 @@ class HiCacheController:
         storage_backend_extra_config: Optional[dict] = None,
         *,
         kv_sharded_store: bool = False,
+        kv_sharded_writer: bool = False,
     ):
         if storage_backend_extra_config is None:
             storage_backend_extra_config = {}
@@ -1014,7 +1022,7 @@ class HiCacheController:
             model_name, self.storage_host_pool, getattr(anchor, "dtype", None)
         )
         storage_writer_override = None
-        if kv_sharded_store:
+        if kv_sharded_store or kv_sharded_writer:
             # CP ranks own disjoint pages. With MLA and CP, elect one attention
             # TP replica per CP owner. With plain-TP MLA, TP ranks own the pages.
             storage_writer_override = (

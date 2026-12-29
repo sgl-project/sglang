@@ -57,6 +57,7 @@ import math
 import shutil
 import tempfile
 import threading
+import types
 import unittest
 import unittest.mock
 from array import array
@@ -88,11 +89,14 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     MatchPrefixParams,
 )
+from sglang.srt.mem_cache.buffer_mode.pipeline import validate_buffer_only_stack
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import _evict_until_allocatable
 from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
     PoolName,
     PoolTransfer,
+    SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -116,7 +120,7 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveMLATokenToKVPool,
     _symmetric_scratch_layout,
 )
-from sglang.srt.mem_cache.pool_host import PoolEntry
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
@@ -125,6 +129,7 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage import StorageBackendFactory
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
@@ -2146,10 +2151,10 @@ class TestShardedStorageAttach(CustomTestCase):
     def test_mooncake_attach_rejects_unsupported_configs_before_creating_backend(self):
         for controller_args, attach_args, error, message in (
             (
-                {"host_memory_mode": "buffer_only"},
+                {"host_memory_mode": "buffer_only", "is_mla": False},
                 {},
                 ValueError,
-                "host-memory-mode cache",
+                "supports only MLA models",
             ),
             (
                 {"layout": "page_first"},
@@ -2324,6 +2329,195 @@ class TestPrefetchRotation(_TreeCoreBackendCase):
         self.assertEqual(_match_len(tree, list(range(8))), 8)
         self.assertEqual(core.rotation_phase_of(existing), 1)
         self.assertEqual(core.total_size(), sizes_before)
+
+
+def _fake_mooncake_modules():
+    class FakeStore:
+        def setup(self, *args, **kwargs):
+            return 0
+
+        def register_buffer(self, ptr, size):
+            return 0
+
+        def put(self, key, value, *args):
+            return 0
+
+        def is_exist(self, key):
+            return 1
+
+        def get(self, key):
+            return b"warmup"
+
+    class ReplicateConfig:
+        def __init__(self):
+            self.group_ids = None
+
+    mooncake = types.ModuleType("mooncake")
+    store = types.ModuleType("mooncake.store")
+    store.MooncakeDistributedStore = FakeStore
+    store.ReplicateConfig = ReplicateConfig
+    return {"mooncake": mooncake, "mooncake.store": store}
+
+
+class TestShardedMooncakeStorageIO(CustomTestCase):
+    def _store(self, host_pool, *, kv_sharded_store=False):
+        config = HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=N,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=True,
+            enable_storage_metrics=False,
+            is_page_first_layout=False,
+            model_name="model",
+            kv_sharded_store=kv_sharded_store,
+            extra_config={
+                "master_server_address": "127.0.0.1:50051",
+                "check_server": False,
+                "global_segment_size": 0,
+            },
+        )
+        with unittest.mock.patch.dict("sys.modules", _fake_mooncake_modules()):
+            store = MooncakeStore(config)
+        store.register_mem_pool_host(host_pool)
+        return store
+
+    def test_pages_of_other_owners_report_success(self):
+        pool = _host_pool(1)
+        host = pool.alloc(8 * PS, start_owner=1)
+        self.assertEqual(_page_classes(host), [1, 2, 3, 0, 1, 2, 3, 0])
+        keys = list("abcdefgh")
+        calls = []
+
+        def io(owned_keys, rows):
+            calls.append((owned_keys, rows))
+            return [True, False]
+
+        results = self._store(pool)._on_owned_pages(keys, host, io)
+        self.assertEqual(results, [True] * 4 + [False] + [True] * 3)
+        ((owned_keys, rows),) = calls
+        self.assertEqual(owned_keys, ["a", "e"])
+        owned = pool.placement.local_mask(host, 1)
+        self.assertTrue(torch.equal(rows, pool.placement.local_index(host[owned])))
+
+    def test_sidecars_follow_the_anchor_owners(self):
+        pool = _host_pool(2)
+        host = pool.alloc(4 * PS, start_owner=0)
+        transfers = [
+            PoolTransfer(name=name, keys=list("abcd"), host_indices=host)
+            for name in (PoolName.KV, PoolName.INDEXER)
+        ]
+        seen = {}
+
+        def io(owned):
+            seen.update({t.name: t.keys for t in owned})
+            return {t.name: [False] for t in owned}
+
+        results = self._store(pool)._on_owned_transfers(transfers, io)
+        self.assertEqual(seen, {PoolName.KV: ["c"], PoolName.INDEXER: ["c"]})
+        self.assertEqual(
+            results,
+            {
+                name: [True, True, False, True]
+                for name in (PoolName.KV, PoolName.INDEXER)
+            },
+        )
+
+    def test_empty_or_short_io_result_marks_owned_pages_failed(self):
+        """Unread owned pages must report False when backend I/O returns empty or short."""
+        pool = _host_pool(1)
+        host = pool.alloc(8 * PS, start_owner=1)
+        keys = list("abcdefgh")
+        store = self._store(pool)
+        self.assertEqual(
+            store._on_owned_pages(keys, host, lambda *_: []),
+            [False, True, True, True, False, True, True, True],
+        )
+        self.assertEqual(
+            store._on_owned_pages(keys, host, lambda *_: [True]),
+            [True, True, True, True, False, True, True, True],
+        )
+        transfer = PoolTransfer(name=PoolName.INDEXER, keys=keys, host_indices=host)
+        self.assertEqual(
+            store._on_owned_transfers([transfer], lambda *_: {}),
+            {PoolName.INDEXER: [False, True, True, True, False, True, True, True]},
+        )
+
+    def test_rejects_non_kv_derived_sidecars_under_sharding(self):
+        pool = _host_pool(0)
+        store = self._store(pool)
+        for transfer in (
+            PoolTransfer(name=PoolName.MAMBA, keys=["a"], host_indices=torch.zeros(1)),
+            PoolTransfer(
+                name=PoolName.INDEXER,
+                keys=["a"],
+                host_indices=torch.arange(PS),
+                indices_from_pool=PoolName.SWA,
+            ),
+        ):
+            with (
+                self.subTest(name=transfer.name),
+                self.assertRaisesRegex(ValueError, "KV anchor"),
+            ):
+                store._on_owned_transfers([transfer], lambda owned: {})
+
+        group = HostPoolGroup(
+            [
+                PoolEntry(
+                    name=PoolName.KV,
+                    host_pool=pool,
+                    device_pool=object(),
+                    layer_mapper=None,
+                    is_primary_index_anchor=True,
+                ),
+                PoolEntry(
+                    name=PoolName.MAMBA,
+                    host_pool=SimpleNamespace(
+                        layout="layer_first",
+                        page_size=1,
+                        device="cpu",
+                        size=32,
+                        logical_size=32,
+                        can_use_write_back_jit=True,
+                    ),
+                    device_pool=object(),
+                    layer_mapper=None,
+                ),
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "indexed by the KV anchor"):
+            validate_buffer_only_stack(
+                sidecar_pool_specs=[SidecarPoolSpec(pool_name=PoolName.MAMBA)],
+                host_pool_group=group,
+                swa_component=None,
+            )
+
+    def test_rank_without_owned_pages_issues_no_io(self):
+        pool = _host_pool(3)
+        host = pool.alloc(2 * PS, start_owner=0)
+        transfer = PoolTransfer(name=PoolName.KV, keys=["a", "b"], host_indices=host)
+        io = unittest.mock.Mock()
+        self.assertEqual(
+            self._store(pool)._on_owned_transfers([transfer], io),
+            {PoolName.KV: [True, True]},
+        )
+        io.assert_not_called()
+
+    def test_unsharded_or_controller_filtered_pool_passes_through(self):
+        for host_pool, kv_sharded_store in (
+            (SimpleNamespace(), False),
+            (_host_pool(0), True),
+        ):
+            with self.subTest(kv_sharded_store=kv_sharded_store):
+                io = unittest.mock.Mock(return_value=[True])
+                store = self._store(host_pool, kv_sharded_store=kv_sharded_store)
+                self.assertIsNone(store.kv_shard_host_pool)
+                self.assertEqual(
+                    store._on_owned_pages(["a"], torch.arange(PS), io), [True]
+                )
+                io.assert_called_once()
 
 
 class TestOwnerMatchedLoadBack(CustomTestCase):
