@@ -702,18 +702,18 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 
 On eight Ascend 950 NPUs, mixed precision kept all 40 DiT blocks resident and used MXFP4 for routed experts in 16 blocks. Streamed MXFP8 kept 32 blocks resident. Check video and audio quality against BF16 before switching profiles.
 
-<Accordion title="Ascend 950 at 102 frames (16 steps)">
-Use **Resident MXFP8** on eight Ascend 950 NPUs. The DiT stays resident with MXFP8 weights throughout. The text encoder and VAEs use component offload. Leave FP8 Ulysses communication disabled.
+### Ascend 950 at 102 frames with and without Cache-DiT
+
+These 16-step runs used eight Ascend 950 NPUs with **Resident MXFP8**, sparse attention at 0.8 and FP8 Ulysses communication disabled. Only the text encoder and VAEs used component offload. The measurements predate the CANN mHC and Eagle V2 integration.
 
 Set `num_frames` to `102` in the [waterfall request](#ascend-request) and omit `max_continuous_cached_steps`. For the uncached run, set `enable_cache_dit` to `false` and omit `cache_dit_params`. Restart the server between configurations and send each request twice. The first request is cold and the second is warm.
 
-| Cache-DiT | Cold pipeline (s) | Warm pipeline (s) | Cold peak (GiB) | Warm peak (GiB) |
-|---|---:|---:|---:|---:|
-| Off | 71.87 | 54.03 | 83.77 | 83.78 |
-| Adaptive | 50.35 | 31.14 | 84.36 | 86.46 |
+| Request | Cache-DiT off (s) | Adaptive Cache-DiT (s) | Speedup | Peak off (GiB) | Peak adaptive (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | 71.87 | 50.35 | 1.43× | 83.77 | 84.36 |
+| Warm | 54.03 | 31.14 | 1.74× | 83.78 | 86.46 |
 
-The adaptive run reused cached results on 8 of 16 steps. Warm latency fell by 42.4% and peak reserved memory rose by 2.68 GiB. The number of cached steps can vary with the input.
-</Accordion>
+Adaptive Cache-DiT reused cached results on 8 of 16 steps. Pipeline time fell by **29.9%** on the first request and **42.4%** on the second. Peak reserved memory increased by 0.59 GiB and 2.68 GiB, respectively. Each row compares one request per configuration. Cache reuse can vary with the input.
 
 <Accordion title="Verify Ascend mixed precision in the server log">
 
