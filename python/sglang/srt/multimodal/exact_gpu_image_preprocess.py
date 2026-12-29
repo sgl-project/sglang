@@ -69,14 +69,14 @@ _CHW_DATA_FORMATS = (None, *_EXPLICIT_CHW_DATA_FORMATS)
 _HWC_DATA_FORMATS = (None, *_EXPLICIT_HWC_DATA_FORMATS)
 _LUT_CACHE_MAX_SIZE = 64
 _LUT_CACHE: dict[tuple, Optional[torch.Tensor]] = {}
-# Bounded per-device GPU LUT cache (<= 64 * 3 KiB = 192 KiB total VRAM across all configs).
+# bounded per-device GPU LUT cache (<= 64 * 3 KiB = 192 KiB total VRAM across all configs)
 _DEVICE_LUT_CACHE_MAX_SIZE = 64
 _DEVICE_LUT_CACHE_LOCK = threading.Lock()
 _DEVICE_LUT_CACHE: OrderedDict[tuple, torch.Tensor] = OrderedDict()
-# Dedicated small per-device MemPools keep cached LUTs out of temporary fast-processor pools.
+# dedicated small per-device MemPools keep cached LUTs out of temporary fast-processor pools
 _DEVICE_LUT_MEM_POOLS: dict[int, torch.cuda.MemPool] = {}
 _DIRECT_OUTPUT_DTYPES = (torch.bfloat16, torch.float16)
-# Double-buffered thread-local pinned H2D staging for host RGB images (2 x 8 MiB = 16 MiB cap).
+# double-buffered thread-local pinned H2D staging for host RGB images (2 x 8 MiB = 16 MiB cap)
 _HOST_H2D_STAGING_SLOT_BYTES = 8 << 20
 _HOST_H2D_PIN_RETRY_DELAY_S = 30.0
 
@@ -240,7 +240,7 @@ def _device_normalization_table(
     target_dtype = (
         output_dtype if output_dtype in _DIRECT_OUTPUT_DTYPES else torch.float32
     )
-    # Keep CPU mock tests (fake CUDA tensors without a real CUDA device) on CPU LUTs.
+    # keep CPU mock tests (fake CUDA tensors without a real CUDA device) on CPU LUTs
     if device.type != "cuda" or not torch.cuda.is_available():
         return lut if target_dtype == torch.float32 else lut.to(target_dtype)
 
@@ -416,7 +416,7 @@ def _classify_fast_images(
                 or image.size > _MAX_INDEX
             ):
                 return None
-            # Match HF's infer_channel_dimension_format when shape[0] == shape[2] == 3.
+            # match HF's infer_channel_dimension_format when shape[0] == shape[2] == 3
             if (
                 image.shape[2] == 3
                 and (
@@ -448,9 +448,8 @@ def _materialize_cuda_hwc(
     specs: list[tuple[str, object]], target_device: torch.device
 ) -> list[torch.Tensor]:
     """Convert validated RGB uint8 inputs into CUDA HWC [H, W, 3] tensors without CHW roundtrips."""
-    # Pack contiguous host RGB HWC inputs into one double-buffered pinned DMA when
-    # they fit the fixed 8 MiB staging slot (avoids multiple pageable H2D stalls
-    # and extra read-only numpy copies).
+    # pack contiguous host RGB HWC inputs into one double-buffered pinned DMA when
+    # they fit the fixed 8 MiB staging slot to avoid pageable H2D stalls and extra copies
     host_hwc_indices: list[int] = []
     host_hwc_bytes = 0
     for idx, (kind, image) in enumerate(specs):
@@ -460,6 +459,9 @@ def _materialize_cuda_hwc(
         elif kind == "np_hwc" and image.flags.c_contiguous:
             host_hwc_indices.append(idx)
             host_hwc_bytes += image.nbytes
+        elif kind == "cpu_hwc" and image.is_contiguous():
+            host_hwc_indices.append(idx)
+            host_hwc_bytes += image.numel()
 
     staged_gpu: dict[int, torch.Tensor] = {}
     if host_hwc_indices:
@@ -476,9 +478,13 @@ def _materialize_cuda_hwc(
                     nbytes = len(raw)
                     ctypes.memmove(base_ptr + offset, raw, nbytes)
                     spans.append((idx, offset, nbytes, image.height, image.width))
-                else:
+                elif kind == "np_hwc":
                     nbytes = image.nbytes
                     ctypes.memmove(base_ptr + offset, image.ctypes.data, nbytes)
+                    spans.append((idx, offset, nbytes, image.shape[0], image.shape[1]))
+                else:  # cpu_hwc
+                    nbytes = image.numel()
+                    ctypes.memmove(base_ptr + offset, image.data_ptr(), nbytes)
                     spans.append((idx, offset, nbytes, image.shape[0], image.shape[1]))
                 offset += nbytes
             with torch.cuda.device(target_device):
@@ -947,6 +953,24 @@ class ExactGpuImageProcessorBase:
             tensor_type=None if return_tensors in _PT_TENSOR_TYPES else return_tensors,
         )
 
+    def preprocess(self, images, *args, **kwargs) -> BatchFeature:
+        fast = self._run_fast_batch_feature(images, args, kwargs)
+        if fast is not None:
+            return fast
+        return super().preprocess(images, *args, **kwargs)
+
+    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
+        return _preprocess(
+            self,
+            images,
+            args,
+            kwargs,
+            hf_preprocess=super()._preprocess,
+            canvas_of=self._exact_canvas_of(),
+            family=self._exact_family,
+            reads_size=self._exact_reads_size,
+        )
+
 
 class ExactGpuQwen2VLImageProcessor(
     ExactGpuImageProcessorBase, qwen2_vl.Qwen2VLImageProcessor
@@ -967,24 +991,6 @@ class ExactGpuQwen2VLImageProcessor(
     def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
         return _qwen2_vl_canvas
 
-    def preprocess(self, images, *args, **kwargs) -> BatchFeature:
-        fast = self._run_fast_batch_feature(images, args, kwargs)
-        if fast is not None:
-            return fast
-        return super().preprocess(images, *args, **kwargs)
-
-    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
-        return _preprocess(
-            self,
-            images,
-            args,
-            kwargs,
-            hf_preprocess=super()._preprocess,
-            canvas_of=_qwen2_vl_canvas,
-            family=self._exact_family,
-            reads_size=True,
-        )
-
 
 class ExactGpuGlm4vImageProcessor(
     ExactGpuImageProcessorBase, glm4v.Glm4vImageProcessor
@@ -1002,24 +1008,6 @@ class ExactGpuGlm4vImageProcessor(
 
     def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
         return _GLM4V_CANVAS
-
-    def preprocess(self, images, *args, **kwargs) -> BatchFeature:
-        fast = self._run_fast_batch_feature(images, args, kwargs)
-        if fast is not None:
-            return fast
-        return super().preprocess(images, *args, **kwargs)
-
-    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
-        return _preprocess(
-            self,
-            images,
-            args,
-            kwargs,
-            hf_preprocess=super()._preprocess,
-            canvas_of=_GLM4V_CANVAS,
-            family=self._exact_family,
-            reads_size=True,
-        )
 
 
 class ExactGpuGlm46VImageProcessor(
@@ -1039,24 +1027,6 @@ class ExactGpuGlm46VImageProcessor(
     def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
         return _GLM46V_CANVAS
 
-    def preprocess(self, images, *args, **kwargs) -> BatchFeature:
-        fast = self._run_fast_batch_feature(images, args, kwargs)
-        if fast is not None:
-            return fast
-        return super().preprocess(images, *args, **kwargs)
-
-    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
-        return _preprocess(
-            self,
-            images,
-            args,
-            kwargs,
-            hf_preprocess=super()._preprocess,
-            canvas_of=_GLM46V_CANVAS,
-            family=self._exact_family,
-            reads_size=True,
-        )
-
 
 class ExactGpuGlm5NextImageProcessor(
     ExactGpuImageProcessorBase, glm5_next.Glm5NextImageProcessor
@@ -1064,6 +1034,7 @@ class ExactGpuGlm5NextImageProcessor(
     """Glm5NextImageProcessor whose CUDA results equal its CPU results."""
 
     _exact_family = "glm5_next"
+    # Glm5Next ignores ``size``; min/max_image_tokens bound the canvas
     _exact_reads_size = False
 
     def _exact_config_signature(self) -> tuple:
@@ -1076,25 +1047,6 @@ class ExactGpuGlm5NextImageProcessor(
 
     def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
         return _glm5_next_canvas
-
-    def preprocess(self, images, *args, **kwargs) -> BatchFeature:
-        fast = self._run_fast_batch_feature(images, args, kwargs)
-        if fast is not None:
-            return fast
-        return super().preprocess(images, *args, **kwargs)
-
-    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
-        # Glm5Next ignores ``size``; min/max_image_tokens bound the canvas.
-        return _preprocess(
-            self,
-            images,
-            args,
-            kwargs,
-            hf_preprocess=super()._preprocess,
-            canvas_of=_glm5_next_canvas,
-            family=self._exact_family,
-            reads_size=False,
-        )
 
 
 _EXACT_CLASSES = {

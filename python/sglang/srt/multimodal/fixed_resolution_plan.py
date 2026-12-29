@@ -24,15 +24,15 @@ import torch
 
 from sglang.srt.multimodal.mrope_rope_index import get_image_mrope_positions
 
-# Metadata-only geometry cache bounds: 256 per-image plans + 64 batch plans stay well under 100 KiB.
+# metadata-only geometry cache bounds: 256 per-image plans + 64 batch plans stay under 100 KiB
 DEFAULT_IMAGE_PLAN_CACHE_MAX_ENTRIES = 256
 DEFAULT_BATCH_PLAN_CACHE_MAX_ENTRIES = 64
 
-# Bounded CPU M-RoPE template cache: caps worst-case footprint at 32 * 3 * 4096 * 8 B = 3 MiB.
+# bounded CPU M-RoPE template cache: caps worst-case footprint at 32 * 3 * 4096 * 8 B = 3 MiB
 DEFAULT_MROPE_TEMPLATE_CACHE_MAX_ENTRIES = 32
 DEFAULT_MROPE_TEMPLATE_MAX_SEQ_LEN = 4096
 
-# Conservative GPU working-set estimate per image pixel, matching qwen_vl.py.
+# conservative GPU working-set estimate per image pixel, matching qwen_vl.py
 _PREPROCESS_SOURCE_BYTES_PER_PIXEL = 18
 _PREPROCESS_TARGET_BYTES_PER_PIXEL = 24
 
@@ -313,6 +313,6 @@ class ImageMropeTemplateCache:
         return positions, delta
 
 
-# Shared process-wide bounded caches (deepcopy-safe across processor worker clones).
+# shared process-wide bounded caches (deepcopy-safe across processor worker clones)
 RESOLUTION_GEOMETRY_PLAN_CACHE = ResolutionGeometryPlanCache()
 IMAGE_MROPE_TEMPLATE_CACHE = ImageMropeTemplateCache()
