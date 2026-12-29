@@ -663,6 +663,34 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(frees, [("run", True)])
         self.assertEqual(scheduler.decode_offload_manager.ongoing_offload, {})
 
+    def test_only_inflight_length_finish_defers_retraction(self):
+        scheduler = self._new_scheduler()
+        self._publish_overlap(True)
+        scheduler.enable_skip_finishing_decode = True
+        scheduler.forward_ct = 1
+
+        for inflight in (True, False):
+            with self.subTest(inflight=inflight):
+                departing = self._make_req("departing", finished=not inflight)
+                departing.inflight_steps = int(inflight)
+                departing.sampling_params.max_new_tokens = 1
+                kept = self._make_req("kept")
+                batch = self._make_batch(
+                    scheduler, [departing, kept], ForwardMode.DECODE, with_tensors=True
+                )
+                batch.batch_is_full = True
+                batch.check_decode_mem = lambda: False
+
+                decision = scheduler._try_update_running_batch(batch)
+
+                self.assertEqual(batch.reqs, [kept])
+                self.assertEqual(batch.req_pool_indices.tolist(), [1])
+                if inflight:
+                    self.assertIsNone(decision)
+                    self.assertFalse(batch.batch_is_full)
+                else:
+                    self.assertTrue(decision.kv_full)
+
     def test_kv_full_retract_completes_offload_before_free(self):
         """A KV-full retract that aborts the last decode request must not free KV an
         offload copy is still reading."""
