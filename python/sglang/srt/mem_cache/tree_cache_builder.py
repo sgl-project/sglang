@@ -1,45 +1,20 @@
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING, Optional
 
-from sglang.srt.layers.dp_attention import get_dp_tp_group
-from sglang.srt.runtime_context import get_exec
+import msgspec
 
-logger = logging.getLogger(__name__)
-
-from dataclasses import dataclass
-from typing import Optional
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class TreeCacheBuildResult:
-    is_hybrid_swa: bool
-    is_hybrid_ssm: bool
-    sliding_window_size: Optional[int]
-    full_tokens_per_layer: Optional[int]
-    swa_tokens_per_layer: Optional[int]
-    req_to_token_pool: object
-    sampling_params_pool: object
-    token_to_kv_pool_allocator: object
-    disable_radix_cache: bool
-    tree_cache: object
-
-
-from typing import TYPE_CHECKING
-
-from sglang.srt.configs.hybrid_arch import (
-    glm5_next_config,
-    hybrid_gdn_config,
-    hybrid_lightning_config,
-    kimi_linear_config,
-    linear_attn_model_spec,
-    mamba2_config,
-)
+from sglang.srt.configs.hybrid_arch import uses_ssm_state
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
+from sglang.srt.disaggregation.kv_events import uses_dynamo_format
+from sglang.srt.disaggregation.utils import decode_offloads_kvcache
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.managers.mm_schedule import init_mm_embedding_cache
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.common import decode_retraction_max_tokens
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
@@ -70,19 +45,34 @@ from sglang.srt.multimodal.cache.prefix_identity import (
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
+    get_exec,
     get_memory,
+    get_observability,
     get_parallel,
     get_schedule,
+    get_spec,
     is_pure_pd_decode,
 )
-from sglang.srt.utils import ceil_align, is_hip, is_npu
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils import is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
     from sglang.srt.server_args import ServerArgs
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+logger = logging.getLogger(__name__)
+
+
+class TreeCacheBuildResult(msgspec.Struct, frozen=True, kw_only=True):
+    is_hybrid_swa: bool
+    is_hybrid_ssm: bool
+    sliding_window_size: Optional[int]
+    full_tokens_per_layer: Optional[int]
+    swa_tokens_per_layer: Optional[int]
+    disable_radix_cache: bool
+    tree_cache: object
 
 
 def prepare_hicache_staging(
@@ -127,9 +117,13 @@ def prepare_hicache_staging(
                     if pool.host_capacity_tokens is None
                     else pool.host_capacity_tokens
                 )
-                page_capacity = (
-                    int(capacity_tokens * memory.hicache_ratio) // page_size + 1
-                )
+                ratio = memory.hicache_ratio
+                if ratio is None:
+                    ratio = _compute_retraction_hicache_ratio(
+                        tp_worker,
+                        get_disagg().disaggregation_decode_retraction_backup,
+                    )
+                page_capacity = int(capacity_tokens * ratio) // page_size + 1
             elif not sidecar and not is_mla:
                 # MHA host pools store at least these bytes per token (scale
                 # buffers add to them), so they hold at most this many pages.
@@ -237,25 +231,6 @@ def maybe_register_hicache_draft(
 BACKUP_ONLY_HICACHE_RATIO = 0.2
 
 
-def decode_retraction_max_tokens(req_to_token_pool, kv_cache) -> int:
-    return ceil_align(
-        min(req_to_token_pool.row_width - 1, kv_cache.size), kv_cache.page_size
-    )
-
-
-def uses_ssm_state(model_config) -> bool:
-    """Whether the model keeps recurrent/conv state alongside its attention KV."""
-    spec = linear_attn_model_spec(model_config)
-    return (
-        hybrid_gdn_config(model_config) is not None
-        or mamba2_config(model_config) is not None
-        or (spec.uses_mamba_radix_cache if spec is not None else False)
-        or kimi_linear_config(model_config) is not None
-        or glm5_next_config(model_config) is not None
-        or hybrid_lightning_config(model_config) is not None
-    )
-
-
 def agree_on_stage_request_capacity(*, tp_worker: BaseTpWorker) -> None:
     """Once the pool is final, and before its request limits are read and the HiCache
     host pools are sized: pipeline stages serve the same requests, so every stage
@@ -265,110 +240,118 @@ def agree_on_stage_request_capacity(*, tp_worker: BaseTpWorker) -> None:
         allocator.agree_on_stage_shares(get_parallel().pp_group.cpu_group)
 
 
-def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
-    """Resolve the retraction backend onto the config bags and return it.
+def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
+    """Resolve the retraction backend onto the disagg bag and return it.
 
     The backend needs the built KV pool, so it cannot resolve in
-    ``ServerArgs.__post_init__``; it lands on the bags via ``override`` and
-    every reader goes through ``get_disagg()`` / ``get_memory()``.
+    ``ServerArgs.__post_init__``; it lands on the bag via ``override`` before
+    draft HiCache planning and CPU-retraction registration read it.
     """
     disagg = get_disagg()
     memory = get_memory()
-    fields = {}
-
     backend = disagg.disaggregation_decode_retraction_backup
+    if backend is not None:
+        return backend
+
     unified_hybrid_swa = memory.enable_unified_memory and tp_worker.is_hybrid_swa
-    if backend is None:
-        kv_cache = tp_worker.get_memory_pool()[1].get_kvcache()
-        full_tokens_per_layer = (
-            tp_worker.get_tokens_per_layer_info()[0]
-            if tp_worker.is_hybrid_swa
-            else None
-        )
-        # Host-pool retraction has no recurrent-state sidecar, so a model with
-        # recurrent state stays on cpu_tensor.
-        supports_host_pool = (
-            not unified_hybrid_swa
-            and not uses_ssm_state(tp_worker.model_runner.model_config)
-            and (
-                isinstance(kv_cache, MHATokenToKVPool)
-                or (
-                    kv_cache.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW)
-                    is not None
-                    and full_tokens_per_layer > 0
-                )
+    kv_cache = tp_worker.get_memory_pool()[1].get_kvcache()
+    full_tokens_per_layer = (
+        tp_worker.get_tokens_per_layer_info()[0] if tp_worker.is_hybrid_swa else None
+    )
+    # Host-pool retraction has no recurrent-state sidecar, so a model with
+    # recurrent state stays on cpu_tensor.
+    supports_host_pool = (
+        not unified_hybrid_swa
+        and not uses_ssm_state(tp_worker.model_runner.model_config)
+        and (
+            isinstance(kv_cache, MHATokenToKVPool)
+            or (
+                kv_cache.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
+                and full_tokens_per_layer > 0
             )
-            # The MHA host pool rejects the TOKEN scale layout (FP4), so those
-            # pools use the cpu_tensor backup.
-            and not has_per_token_kv_scales(kv_cache)
         )
-        schedule = get_schedule()
-        priority_preemption = (
-            schedule.enable_priority_scheduling
-            and not schedule.disable_priority_preemption
-        )
-        backend = (
-            "host_pool"
-            if disagg.disaggregation_mode == "decode"
-            # Large ROCm retraction restores can fault the GPU process. Keep
-            # host_pool opt-in on HIP until the retraction path is safe at scale.
-            and not is_hip()
-            and not get_parallel().dcp_enabled
-            and not disagg.disaggregation_decode_enable_radix_cache
-            # KV offload already owns a host pool; a second one double-books host memory.
-            and not disagg.disaggregation_decode_enable_offload_kvcache
-            and not priority_preemption
-            and supports_host_pool
-            else "cpu_tensor"
-        )
-        fields["disaggregation_decode_retraction_backup"] = backend
-
-    if memory.hicache_ratio is None:
-        # Only a decode server reaches resolution with the ratio unset. A
-        # backup-only pool fits at least one runnable request. Sharing the pool
-        # with prefix caching keeps the standard HiCache default.
-        if backend == "host_pool" and not memory.enable_hierarchical_cache:
-            ratio = BACKUP_ONLY_HICACHE_RATIO
-            if memory.hicache_size == 0:
-                req_pool, allocator, _ = tp_worker.get_memory_pool()
-                kv_pool = allocator.get_kvcache()
-                min_tokens = decode_retraction_max_tokens(req_pool, kv_pool)
-                if disagg.disaggregation_decode_host_receive_threshold < 1:
-                    # One request can receive while another is retracted.
-                    min_tokens *= 2
-                ratio = max(ratio, min_tokens / kv_pool.size)
-            fields["hicache_ratio"] = ratio
-        else:
-            fields["hicache_ratio"] = 2.0
-
-    source = "tree_cache_builder.decode_retraction"
-    get_context().override(source, **fields)
+        # The MHA host pool rejects the TOKEN scale layout (FP4), so those
+        # pools use the cpu_tensor backup.
+        and not has_per_token_kv_scales(kv_cache)
+    )
+    schedule = get_schedule()
+    priority_preemption = (
+        schedule.enable_priority_scheduling and not schedule.disable_priority_preemption
+    )
+    backend = (
+        "host_pool"
+        if disagg.disaggregation_mode == "decode"
+        # Large ROCm retraction restores can fault the GPU process. Keep
+        # host_pool opt-in on HIP until the retraction path is safe at scale.
+        and not is_hip()
+        and not get_parallel().dcp_enabled
+        and not disagg.disaggregation_decode_enable_radix_cache
+        # KV offload already owns a host pool; a second one double-books host memory.
+        and not disagg.disaggregation_decode_enable_offload_kvcache
+        and not priority_preemption
+        and supports_host_pool
+        else "cpu_tensor"
+    )
+    get_context().override(
+        "tree_cache_builder.decode_retraction",
+        disaggregation_decode_retraction_backup=backend,
+    )
     return backend
 
 
-def register_cpu_retraction_draft_pools(
-    *, allocator, draft_runners, exclude_pools: tuple[object, ...] = ()
-) -> None:
-    from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
-
+def _compute_retraction_hicache_ratio(tp_worker: BaseTpWorker, backend: str) -> float:
     disagg = get_disagg()
-    # Only PD decode with cpu_tensor backup copies KV to CPU; a rebootstrap
-    # pool recomputes it instead.
-    if not (
-        disagg.disaggregation_mode == "decode"
-        and disagg.disaggregation_decode_retraction_backup == "cpu_tensor"
-        and not get_memory().enable_unified_memory
-        and not retraction_needs_rebootstrap(allocator)
-    ):
+    memory = get_memory()
+    # Only a decode server reaches resolution with the ratio unset. A
+    # backup-only pool fits at least one runnable request. Sharing the pool
+    # with prefix caching keeps the standard HiCache default.
+    if backend == "host_pool" and not memory.enable_hierarchical_cache:
+        ratio = BACKUP_ONLY_HICACHE_RATIO
+        if memory.hicache_size == 0:
+            req_pool, allocator, _ = tp_worker.get_memory_pool()
+            kv_pool = allocator.get_kvcache()
+            min_tokens = decode_retraction_max_tokens(req_pool, kv_pool)
+            if disagg.disaggregation_decode_host_receive_threshold < 1:
+                # One request can receive while another is retracted.
+                min_tokens *= 2
+            ratio = max(ratio, min_tokens / kv_pool.size)
+        return ratio
+    return 2.0
+
+
+def configure_retraction_backup_fence(
+    *,
+    tree_cache,
+    allocator,
+    forward_stream,
+    enable_hierarchical_cache: bool,
+) -> None:
+    """Order host-pool retraction backups after the forwards queued before them,
+    and let them return before their copies end where page reuse follows the
+    forward stream."""
+    if get_disagg().disaggregation_decode_retraction_backup != "host_pool":
         return
-    excluded = {id(pool) for pool in exclude_pools}
-    draft_pools = tuple(
-        runner.token_to_kv_pool
-        for runner in draft_runners
-        if runner.owns_kv_pool and id(runner.token_to_kv_pool) not in excluded
+    cache_controller = tree_cache.cache_controller
+    # HiCache already wires this fence.
+    if not enable_hierarchical_cache:
+        cache_controller.write_fence_stream = forward_stream
+    # Without overlap, forwards run on the schedule stream, which the fence misses.
+    tree_cache.nonblocking_retraction_backup = (
+        get_schedule().launches_before_result
+        and allocator.frees_follow_forward_stream
+        and not any(
+            entry.host_pool.backup_needs_host_wait
+            for entry in tree_cache.host_pool_group.entries
+        )
     )
-    if draft_pools:
-        allocator.register_cpu_retraction_draft_pools(draft_pools)
+    logger.info(
+        "Host-pool retraction backups %s",
+        (
+            "return before their copies end"
+            if tree_cache.nonblocking_retraction_backup
+            else "wait for their copies on the host"
+        ),
+    )
 
 
 def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) -> bool:
@@ -462,17 +445,27 @@ def build_tree_cache(
     server_args: ServerArgs,
     model_config: ModelConfig,
     tp_worker: BaseTpWorker,
-    page_size: int,
-    spec_algorithm: SpeculativeAlgorithm,
-    enable_metrics: bool,
-    enable_kv_cache_events: bool,
-    enable_hierarchical_cache: bool,
-    hicache_draft_plan: Optional[HiCacheDraftPlan] = None,
-    dynamo_kv_event_format: bool = False,
+    draft_worker=None,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
-    draft_window_reaches: Optional[dict[str, int]] = None,
 ) -> TreeCacheBuildResult:
     parallel = get_parallel()
+    observability = get_observability()
+    page_size = get_schedule().page_size
+    spec_algorithm = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
+    enable_hierarchical_cache = get_memory().enable_hierarchical_cache
+    enable_kv_cache_events = bool(
+        observability.kv_events_config
+        and parallel.pp_rank == 0
+        and parallel.attn_tp_rank == 0
+        and parallel.attn_cp_rank == 0
+    )
+    dynamo_kv_event_format = uses_dynamo_format(observability.kv_events_config)
+    hicache_draft_plan = (
+        draft_worker.hicache_draft_plan if draft_worker is not None else None
+    )
+    draft_window_reaches = (
+        draft_worker.draft_window_reaches if draft_worker is not None else None
+    )
     sliding_window_size: Optional[int] = None
     full_tokens_per_layer: Optional[int] = None
     swa_tokens_per_layer: Optional[int] = None
@@ -488,16 +481,13 @@ def build_tree_cache(
     is_hybrid_ssm = uses_ssm_state(tp_worker.model_runner.model_config)
     is_dsa = is_deepseek_dsa(model_config.hf_config)
 
-    sliding_window_size = None
     if is_hybrid_swa:
         sliding_window_size = tp_worker.sliding_window_size
         full_tokens_per_layer, swa_tokens_per_layer = (
             tp_worker.get_tokens_per_layer_info()
         )
 
-    req_to_token_pool, token_to_kv_pool_allocator, sampling_params_pool = (
-        tp_worker.get_memory_pool()
-    )
+    req_to_token_pool, token_to_kv_pool_allocator, _ = tp_worker.get_memory_pool()
     # The tail a running request keeps of each window, which the prefix tree,
     # PD peers and admission read from the storage alone.
     kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
@@ -513,7 +503,14 @@ def build_tree_cache(
         token_to_kv_pool_allocator, token_to_kv_pool
     )
 
-    retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
+    retraction_backup = resolve_decode_retraction_backend(tp_worker=tp_worker)
+    if get_memory().hicache_ratio is None:
+        get_context().override(
+            "tree_cache_builder.decode_retraction",
+            hicache_ratio=_compute_retraction_hicache_ratio(
+                tp_worker, retraction_backup
+            ),
+        )
 
     disable_radix_cache = get_memory().disable_radix_cache or (
         model_config.is_multimodal and uses_transformers_backend
@@ -561,7 +558,7 @@ def build_tree_cache(
         pp_cache_group=parallel.pp_group.cpu_group,
         eviction_policy=get_memory().radix_eviction_policy,
         eviction_policy_config=get_memory().radix_eviction_policy_config,
-        enable_metrics=enable_metrics,
+        enable_metrics=observability.enable_metrics,
         enable_kv_cache_events=enable_kv_cache_events,
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names,
@@ -639,15 +636,41 @@ def build_tree_cache(
         host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
         init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
 
+    model_runner = tp_worker.model_runner
+    if enable_hierarchical_cache:
+        cache_controller = tree_cache.cache_controller
+        if cache_controller is not None:
+            cache_controller.load_fence_stream = model_runner.forward_stream
+            cache_controller.write_fence_stream = model_runner.forward_stream
+            # Overlap only: under PP a Mamba no_buffer state copy can still
+            # write a freed slot on the current stream.
+            cache_controller.forward_on_fence_stream = (
+                get_schedule().launches_before_result
+            )
+    configure_retraction_backup_fence(
+        tree_cache=tree_cache,
+        allocator=token_to_kv_pool_allocator,
+        forward_stream=model_runner.forward_stream,
+        enable_hierarchical_cache=enable_hierarchical_cache,
+    )
+    if (c := model_runner.canary_manager) is not None:
+        c.attach_radix_cache(tree_cache)
+
+    # Prefill read-done lets the schedule stream run ahead of the forward that
+    # writes a stashed chunk. The cache controller's fence streams above order
+    # its copies behind that forward; the decode offload controller has none.
+    model_runner.kv_offload_fenced_on_forward_stream = (
+        enable_hierarchical_cache
+        and tree_cache.cache_controller is not None
+        and not decode_offloads_kvcache()
+    )
+
     return TreeCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,
         is_hybrid_ssm=is_hybrid_ssm,
         sliding_window_size=sliding_window_size,
         full_tokens_per_layer=full_tokens_per_layer,
         swa_tokens_per_layer=swa_tokens_per_layer,
-        req_to_token_pool=req_to_token_pool,
-        sampling_params_pool=sampling_params_pool,
-        token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         disable_radix_cache=disable_radix_cache,
         tree_cache=tree_cache,
     )

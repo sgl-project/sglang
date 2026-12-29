@@ -54,7 +54,6 @@ class TestMlxRunnerPoolContract(CustomTestCase):
         runner.token_to_kv_pool_allocator = SimpleNamespace()
         worker = object.__new__(MlxTpModelWorker)
         worker._model_runner = runner
-        worker.model_runner_list = [runner]
         worker.model_config = SimpleNamespace(
             context_len=128,
             hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
