@@ -5921,36 +5921,21 @@ class DeepseekV4ForCausalLM(
             time.perf_counter() - tic - compile_secs,
         )
 
-    def _is_unused_checkpoint_weight(self, name: str, *, is_nextn: bool) -> bool:
-        num_hidden_layers = self.config.num_hidden_layers
-        remapped = remap_weight_name_to_dpsk_hf_format(
-            name,
-            is_nextn=is_nextn,
-            num_hidden_layers=num_hidden_layers,
-        )
-        if "rotary_emb.inv_freq" in remapped:
-            return True
-        if is_nextn:
-            if "shared_head.head" in remapped or "embed_tokens" in remapped:
-                return True
-            nextn_layer_id = 0 if num_hidden_layers == 1 else num_hidden_layers
-            return not remapped.startswith(f"model.layers.{nextn_layer_id}.")
-
-        if remapped.startswith("mtp."):
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if "rotary_emb.inv_freq" in name or name.startswith("mtp."):
             return True
         num_nextn_layers = getattr(self.config, "num_nextn_predict_layers", 0) or 0
-        if num_nextn_layers > 0 and remapped.startswith("model.layers."):
-            parts = remapped.split(".")
-            if (
-                len(parts) >= 3
-                and parts[2].isdigit()
-                and int(parts[2]) >= num_hidden_layers
-            ):
-                return True
+        if num_nextn_layers > 0:
+            layer_name = name.removeprefix("model.")
+            if layer_name.startswith("layers."):
+                parts = layer_name.split(".")
+                if (
+                    len(parts) >= 2
+                    and parts[1].isdigit()
+                    and int(parts[1]) >= self.config.num_hidden_layers
+                ):
+                    return True
         return False
-
-    def is_unused_checkpoint_weight(self, name: str) -> bool:
-        return self._is_unused_checkpoint_weight(name, is_nextn=False)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
         params_dict = dict(self.named_parameters())
@@ -5974,7 +5959,7 @@ class DeepseekV4ForCausalLM(
         weights = (
             (name, tensor)
             for name, tensor in weights
-            if not self._is_unused_checkpoint_weight(name, is_nextn=is_nextn)
+            if not self.is_unused_checkpoint_weight(name)
         )
 
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
