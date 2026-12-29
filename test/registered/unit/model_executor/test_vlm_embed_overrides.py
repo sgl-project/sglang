@@ -9,13 +9,17 @@ TypeError. CPU-only: no engine, GPU or weights.
 
 import asyncio
 import unittest
+from contextlib import ExitStack
+from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import torch
 from torch import nn
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
@@ -112,16 +116,49 @@ class TestVLMEmbedOverrides(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "not supported for PLE checkpoints"):
             asyncio.run(TokenizerManager._tokenize_one_request(manager, req))
 
-    def test_qwen4_ple_rejects_full_embeddings_but_accepts_positional_overrides(self):
+    def test_scheduler_rejects_full_embeddings_for_ple_before_admission(self):
+        scheduler = MagicMock(
+            disaggregation_mode=DisaggregationMode.NULL,
+            dllm_config=None,
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(ple_layer_ids=[1]),
+                hf_eos_token_id=None,
+                token_id_vocab_size=VOCAB,
+            ),
+        )
+        scheduler.validate_dllm_request.return_value = None
+        scheduler._reject_bad_request.side_effect = lambda req, message: (
+            Scheduler._reject_bad_request(scheduler, req, message)
+        )
+        req = MagicMock(return_logprob=False)
+        scheduler._create_generation_req.return_value = req
+        incoming = MagicMock(
+            session_params=None,
+            session_id=None,
+            mm_inputs=None,
+            input_embeds=[[0.0] * HIDDEN],
+            sampling_params=SimpleNamespace(beam_width=1),
+            bootstrap_port=1,
+            pp_prefetch_ticketed=False,
+        )
+        with ExitStack() as cleanup:
+            Scheduler._handle_generate_request(scheduler, incoming, cleanup)
+
+        (reason,) = req.finish_outside_step.call_args.args
+        self.assertEqual(reason.status_code, HTTPStatus.BAD_REQUEST)
+        self.assertEqual(
+            reason.message, "input_embeds is not supported for PLE checkpoints."
+        )
+        scheduler.request_retirer.retire_unadmitted.assert_called_once_with(req)
+        scheduler._add_request_to_queue.assert_not_called()
+
+    def test_qwen4_ple_accepts_positional_overrides(self):
         model = _stub_vlm(Qwen4ExpForConditionalGeneration, has_ple=True)
         token_ids = torch.arange(4)
         batch = _forward_batch(contains_mm_inputs=False, input_ids=token_ids)
-        input_embeds = torch.zeros(4, HIDDEN)
-        batch.input_embeds = input_embeds
-        with self.assertRaisesRegex(ValueError, "not supported for PLE checkpoints"):
-            model(token_ids, token_ids, batch, input_embeds=input_embeds)
-
-        batch.input_embeds = None
+        input_embeds = _FakeModelRunner()._extend_forward_kwargs(batch, None)[
+            "input_embeds"
+        ]
         self.assertIs(
             model(token_ids, token_ids, batch, input_embeds=input_embeds), input_embeds
         )

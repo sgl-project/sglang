@@ -2794,14 +2794,6 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         input_embeds: Optional[torch.Tensor] = None,
     ):
-        # Full embeddings lack the real token IDs needed for PLE n-grams.
-        # Graph buffers alone do not indicate a full-embedding request.
-        if (
-            input_embeds is not None
-            and forward_batch.input_embeds is not None
-            and getattr(self.model, "has_ple", False)
-        ):
-            raise ValueError("input_embeds is not supported for PLE checkpoints.")
         output = super().forward(
             input_ids=input_ids,
             positions=positions,
