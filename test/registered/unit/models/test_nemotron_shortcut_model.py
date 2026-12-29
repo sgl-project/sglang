@@ -30,6 +30,8 @@ from sglang.srt.configs.linear_attn_model_registry import (  # noqa: E402
     get_linear_attn_spec,
 )
 from sglang.srt.configs.mistral_large_5 import (  # noqa: E402
+    MISTRAL_LARGE_5_ARCH,
+    MISTRAL_LARGE_5_MTP_ARCH,
     MistralLarge5Config,
     mistral_large_5_config_dict,
     parse_hybrid_layer_pattern,
@@ -355,7 +357,12 @@ class TestIdleRank(CustomTestCase):
 
 class TestBoundaryReductionDefault(CustomTestCase):
     def test_auto_keeps_the_all_reduce_path(self):
-        for arch in ("Nemotron4ForConditionalGeneration", MTP_ARCH):
+        for arch in (
+            "Nemotron4ForConditionalGeneration",
+            MTP_ARCH,
+            MISTRAL_LARGE_5_ARCH,
+            MISTRAL_LARGE_5_MTP_ARCH,
+        ):
             with self.subTest(arch=arch):
                 config = SimpleNamespace(architectures=[arch])
                 self.assertEqual(model_boundary_reduction(config), "ar")
