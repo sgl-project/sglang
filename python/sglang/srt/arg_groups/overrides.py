@@ -267,7 +267,7 @@ def remote_instance_transfer_engine_of(cfg: Any, load_format: Any = None) -> boo
     if (load_format or cfg.load_format) != "remote_instance":
         return False
     backend = cfg.remote_instance_weight_loader_backend
-    return backend == "transfer_engine" or (
+    return backend in ("transfer_engine", "peer") or (
         backend == "modelexpress"
         and modelexpress_transport_of(cfg) == "transfer_engine"
     )

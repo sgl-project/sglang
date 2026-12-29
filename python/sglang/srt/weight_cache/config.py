@@ -123,9 +123,15 @@ def _weight_files(model_config: ModelConfig) -> str:
     """weight_files_of the checkpoint the loader reads (model_config's) with
     this process's --load-format. An engine loading over the weight cache
     stands for the disk load it replaces."""
-    return weight_files_of(
-        model_config.model_path, model_config.revision, get_model().load_format
-    )
+    model = get_model()
+    load_format = model.load_format
+    if (
+        load_format == "remote_instance"
+        and model.remote_instance_weight_loader_backend == "peer"
+    ):
+        # The reader replaces the seed's auto checkpoint load.
+        load_format = "auto"
+    return weight_files_of(model_config.model_path, model_config.revision, load_format)
 
 
 def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
@@ -415,6 +421,10 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
 
 def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
     """Restrict local VMM publications and readers to the verified layout."""
+    return qwen3_snapshot_support(spec)
+
+
+def qwen3_snapshot_support(spec: LoadSpec) -> Optional[str]:
     if not (
         spec.model_class == _QWEN3
         and current_platform.is_cuda()
@@ -426,7 +436,7 @@ def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
         == spec.attn_dcp_size
         == 1
     ):
-        return "Local VMM snapshots require dense CUDA BF16 Qwen3 with TP only"
+        return "Snapshots require dense CUDA BF16 Qwen3 with TP only"
     return snapshot_support(spec)
 
 

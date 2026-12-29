@@ -35,6 +35,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_resources,
     get_serving,
     get_spec,
     requested_model_path,
@@ -474,11 +475,24 @@ def load_model_with_memory_saver(
         GPU_MEMORY_TYPE_WEIGHTS,
         enable_cpu_backup=enable_cpu_backup,
     ):
-        loader = get_model_loader(
-            load_config=load_config,
-            model_config=model_config,
-        )
         device_config = DeviceConfig(device, gpu_id)
+        peer_seed = (
+            load_config.remote_instance_weight_loader_backend == "peer"
+            and get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+        )
+        if peer_seed:
+            from sglang.srt.weight_cache.sources.peer import create_peer_seed_loader
+
+            loader = create_peer_seed_loader(
+                load_config=load_config,
+                model_config=model_config,
+                device_config=device_config,
+            )
+        else:
+            loader = get_model_loader(
+                load_config=load_config,
+                model_config=model_config,
+            )
         if get_model().is_startup_weight_load_overlap:
             from sglang.srt.model_executor.model_runner_components.startup_weight_load import (
                 StartupWeightLoadManager,
@@ -497,6 +511,10 @@ def load_model_with_memory_saver(
                 model_config=model_config,
                 device_config=device_config,
             )
+        if peer_seed:
+            manifest = loader.publish_snapshot()
+            get_resources().peer_snapshot_version = manifest.version
+            logger.info("Published peer snapshot %s", manifest.version)
         if hasattr(loader, "remote_instance_transfer_engine_weight_info"):
             remote_instance_weight_info = (
                 loader.remote_instance_transfer_engine_weight_info

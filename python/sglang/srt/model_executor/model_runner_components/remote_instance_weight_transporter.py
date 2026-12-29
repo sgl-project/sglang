@@ -45,12 +45,18 @@ class RemoteInstanceWeightTransporter:
             return
         self.engine = TransferEngine()
         local_ip = get_local_ip_auto()
-        self.engine.initialize(
+        status = self.engine.initialize(
             local_ip,
             "P2PHANDSHAKE",
             envs.MOONCAKE_PROTOCOL.get(),
             envs.MOONCAKE_DEVICE.get(),
         )
+        if (
+            status != 0
+            and get_model().remote_instance_weight_loader_backend
+            == RemoteInstanceWeightLoaderBackend.PEER
+        ):
+            raise RuntimeError(f"Mooncake peer initialization failed ({status})")
         self.session_id = NetworkAddress(
             local_ip, self.engine.get_rpc_port()
         ).to_host_port_str()
@@ -58,11 +64,12 @@ class RemoteInstanceWeightTransporter:
     def maybe_register_and_publish_weight_info(self) -> None:
         if (
             remote_instance_transfer_engine_enabled()
-            # ModelExpress owns TransferEngine memory registration and metadata
-            # publishing for backend=modelexpress. Re-registering here would
-            # overlap the same weight buffers.
+            # Both backends manage their own memory registrations.
             and get_model().remote_instance_weight_loader_backend
-            != RemoteInstanceWeightLoaderBackend.MODELEXPRESS
+            not in (
+                RemoteInstanceWeightLoaderBackend.MODELEXPRESS,
+                RemoteInstanceWeightLoaderBackend.PEER,
+            )
             and self.engine is not None
             and self.weight_info is None
         ):

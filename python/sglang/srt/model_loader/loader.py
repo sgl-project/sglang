@@ -4883,6 +4883,16 @@ def get_model_loader(
         return RemoteModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.REMOTE_INSTANCE:
+        if (
+            load_config.remote_instance_weight_loader_backend
+            == RemoteInstanceWeightLoaderBackend.PEER
+        ):
+            from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+            from sglang.srt.weight_cache.sources.peer import PeerSource
+
+            return WeightSnapshotLoader(
+                load_config, sources=(PeerSource(load_config, required=True),)
+            )
         return RemoteInstanceModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.PRIVATE:

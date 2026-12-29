@@ -236,7 +236,27 @@ def handle_load_format(server_args: Any):
     if cfg.custom_weight_loader is None:
         declare_resolution(server_args, "_handle_load_format", custom_weight_loader=[])
 
-    if cfg.load_format == "remote_instance":
+    if cfg.remote_instance_weight_loader_backend == "peer":
+        if cfg.weight_cache_mode != "off" or cfg.startup_weight_load_mode == "overlap":
+            raise ValueError("Peer snapshots cannot use local IPC or startup overlap")
+        if not validate_transfer_engine(server_args):
+            raise ValueError(
+                "Peer snapshots require Mooncake with memory saver disabled"
+            )
+        if cfg.remote_instance_weight_loader_start_seed_via_transfer_engine:
+            if cfg.load_format != "auto" or cfg.nnodes != 1:
+                raise ValueError(
+                    "A peer snapshot seed requires --load-format auto on one node"
+                )
+        elif (
+            cfg.load_format != "remote_instance"
+            or not cfg.remote_instance_weight_loader_seed_instance_ip
+            or not cfg.remote_instance_weight_loader_seed_instance_service_port
+        ):
+            raise ValueError(
+                "A peer reader requires remote_instance and the seed IP and service port"
+            )
+    elif cfg.load_format == "remote_instance":
         if cfg.remote_instance_weight_loader_backend != "modelexpress" and (
             cfg.remote_instance_weight_loader_seed_instance_ip is None
             or cfg.remote_instance_weight_loader_seed_instance_service_port is None
@@ -275,7 +295,10 @@ def handle_load_format(server_args: Any):
             )
 
     # Check whether TransferEngine can be used when users want to start seed service that supports TransferEngine backend.
-    if cfg.remote_instance_weight_loader_start_seed_via_transfer_engine:
+    if (
+        cfg.remote_instance_weight_loader_start_seed_via_transfer_engine
+        and cfg.remote_instance_weight_loader_backend != "peer"
+    ):
         declare_resolution(
             server_args,
             "_handle_load_format",

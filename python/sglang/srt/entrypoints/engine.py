@@ -1036,6 +1036,14 @@ class Engine(EngineScoreMixin, EngineBase):
 
         def wait_for_ready():
             infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+            # Keep the seed's memory addresses out of public server_info.
+            if any("peer_shard" in info for info in infos):
+                from sglang.srt.weight_cache.peer_registry import PeerRegistry
+
+                port_args.peer_registry = PeerRegistry.from_shards(
+                    [info.pop("peer_shard") for info in infos],
+                    tp_size=get_parallel().tp_size,
+                )
             # Each PP stage reports only its own L3 pools; give every info the merged layout.
             merge_scheduler_info_layouts(infos)
             scheduler_infos.extend(infos)
@@ -1308,6 +1316,7 @@ class Engine(EngineScoreMixin, EngineBase):
             engine_info_bootstrap_server = None
             if (
                 get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+                and get_model().remote_instance_weight_loader_backend != "peer"
                 and get_parallel().node_rank == 0
             ):
                 bootstrap_port = get_model().engine_info_bootstrap_port

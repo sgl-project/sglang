@@ -188,6 +188,7 @@ from sglang.srt.arg_groups.fields.spec import (
     Spec,
 )
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
+from sglang.srt.weight_cache.peer_registry import PeerRegistry
 
 # Re-exported like the imports above, but resolved on first use: importing them
 # eagerly is what the choices helpers avoid, and most processes never read them.
@@ -926,6 +927,7 @@ class PortArgs:
     # Stable token shared by all processes in one server instance, used to
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
+    peer_registry: PeerRegistry | None = dataclasses.field(default=None, repr=False)
 
     @staticmethod
     def init_new(

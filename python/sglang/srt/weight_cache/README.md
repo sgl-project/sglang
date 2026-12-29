@@ -16,18 +16,19 @@ require a new model loader.
 WeightSnapshotLoader
 ├── SnapshotSource
 │   ├── LocalDaemonSource
-│   ├── PeerSource           (future)
+│   ├── PeerSource
 │   ├── StorageSource        (future)
 │   └── ModelExpressSource   (future)
 ├── SnapshotPublisher
 ├── WeightTransport
 │   ├── VmmTransport
-│   ├── MooncakeTransport    (future)
+│   ├── MooncakeTransport
 │   └── NixlTransport        (future)
 └── Checkpoint loader fallback
 ```
 
-The engine reads from [its local daemon](sources/local_daemon.py). The daemon
+The engine reads from [its local daemon](sources/local_daemon.py) or a
+[peer seed](sources/peer.py). The daemon
 can publish after a raw checkpoint load with no read sources. For example,
 a future owner with a peer and a persistent store could also write back a
 validated peer hit to the store.
@@ -354,6 +355,50 @@ CPU unit tests live in
 the same server args and fetches over a real socket; it fails when the two
 specs differ. Add a case there when you add a config step under rule 1, and a
 case that changes the new input under rule 2 and expects a different spec.
+
+## Qwen3 peer loading
+
+Use the Python HTTP server and the `peer` R-Fork backend on both instances.
+Install Mooncake Transfer Engine on both hosts and use a trusted network.
+The seed runs on one node and loads the checkpoint with `auto`. Both sides
+require dense unquantized CUDA BF16 `Qwen3ForCausalLM`, matching TP sizes
+and compatible load specs. For a local checkpoint, the reader also needs
+the same canonical directory and weight file names and sizes for the
+fingerprint. A shared model ID with a pinned revision avoids that dependency.
+
+For a two-GPU smoke test, start the seed, wait for HTTP readiness, then
+start the reader in another shell. Set `MC_FORCE_TCP=1` and
+`MOONCAKE_PROTOCOL=tcp` on both sides for a TCP-only test.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 python -m sglang.launch_server \
+    --model-path Qwen/Qwen3-0.6B --dtype bfloat16 --port 30000 \
+    --remote-instance-weight-loader-backend peer \
+    --remote-instance-weight-loader-start-seed-via-transfer-engine
+
+CUDA_VISIBLE_DEVICES=1 python -m sglang.launch_server \
+    --model-path Qwen/Qwen3-0.6B --dtype bfloat16 --port 30001 \
+    --load-format remote_instance --remote-instance-weight-loader-backend peer \
+    --remote-instance-weight-loader-seed-instance-ip 127.0.0.1 \
+    --remote-instance-weight-loader-seed-instance-service-port 30000
+```
+
+The seed registers parameter storage and takes private copies of mutable
+buffers before warmup. Its schedulers pass manifests and the leader's commit
+through the startup pipes. The HTTP process builds a read-only registry only
+when all TP shards share the committed version. The metadata endpoint
+`/remote_instance_snapshot` uses the same admin authentication policy as
+R-Fork. Configure matching keys on both servers. With a key, remote hosts
+require HTTPS and a trusted seed certificate.
+
+The reader checks the version again after skeleton preflight, then
+[Mooncake](mooncake_transport.py) copies the full storages. Each reader owns
+its weights and can continue after the seed exits. Check for the same version
+in `Published peer snapshot` and `Loaded model from peer snapshot` on all
+ranks. The CLI requires a hit and stops on a miss or failure. A programmatic
+`PeerSource(load_config)` permits the next source on a clean miss. Both
+instances reject live weight updates. Existing `transfer_engine`, `nccl`
+and `modelexpress` backends keep their original loading paths.
 
 ## Local daemon loading
 

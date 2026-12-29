@@ -2425,6 +2425,14 @@ class Scheduler(
             "startup_time": self.startup_time,
         }
 
+        if (
+            get_model().remote_instance_weight_loader_backend == "peer"
+            and get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+        ):
+            result_dict["peer_shard"] = (
+                self.tp_worker.model_runner.loader.publisher.startup_shard()
+            )
+
         if self.rust_server is not None:
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
