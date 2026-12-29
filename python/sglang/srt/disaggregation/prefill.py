@@ -226,7 +226,7 @@ class _SendPrefetch(NamedTuple):
     pages: torch.Tensor
     ledger_pages: torch.Tensor
     state: tuple  # (state_types, state_indices, ledger_state_indices)
-    event: Optional[torch.cuda.Event]  # None: the copies are complete
+    event: torch.cuda.Event
 
 
 def _sender_takes_host_indices(sender) -> bool:
@@ -527,23 +527,17 @@ def _send_page_indices(
     return async_d2h(pages), pages
 
 
-def _prefetch_last_send_indices(
-    scheduler: Scheduler, reqs: List[Req], rows_final: bool = False
-) -> None:
+def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> None:
     """Queue the host copies of the indices each request's last send takes
     before the forward that ends its input launches. Queued at the send, after
     the next forward's launch, they wait behind that forward's work on the
-    shared hardware queues, and the send waits for them. ``rows_final``: that
-    forward has ended, so a sender that needs completed copies takes them here
-    too. Unified memory may remap ids before the send: not there."""
-    if scheduler.enable_staging and not rows_final:
+    shared hardware queues, and the send waits for them. Unified memory may
+    remap ids before the send: not there."""
+    if scheduler.enable_staging:
         return
-    for req in reqs:
+    for req in batch.reqs:
         sender = getattr(req, "disagg_kv_sender", None)
-        if sender is None:
-            continue
-        host_indices = _send_takes_host_indices(sender)
-        if not (host_indices or rows_final):
+        if sender is None or not _send_takes_host_indices(sender):
             continue
         end = len(req.origin_input_ids)
         if (
@@ -553,13 +547,11 @@ def _prefetch_last_send_indices(
         ):
             continue
         start = req.start_send_idx
-        pages, ledger = _send_page_indices(scheduler, req, start, end, host_indices)
-        state = _send_state_indices(scheduler, req, host_indices)
+        pages, ledger = _send_page_indices(scheduler, req, start, end, True)
+        state = _send_state_indices(scheduler, req, True)
         sender.prefetch_send_indices(end)
-        event = None
-        if host_indices:
-            event = scheduler.device_module.Event()
-            event.record(scheduler.device_module.current_stream())
+        event = scheduler.device_module.Event()
+        event.record(scheduler.device_module.current_stream())
         req.disagg_send_prefetch = _SendPrefetch(
             start, end, req.disagg_decode_prefix_len, pages, ledger, state, event
         )
@@ -1617,7 +1609,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
-                    _prefetch_last_send_indices(self, batch.reqs)
+                    _prefetch_last_send_indices(self, batch)
                     batch_result = self.run_batch(batch)
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
@@ -2677,6 +2669,8 @@ class SchedulerDisaggregationPrefillMixin:
         if not (
             prefetched is not None
             and last
+            and host_indices
+            and not self.enable_staging
             and prefetched.end == end_idx
             and prefetched.decode_prefix_len == req.disagg_decode_prefix_len
             and start_idx >= prefetched.start
@@ -2746,17 +2740,13 @@ class SchedulerDisaggregationPrefillMixin:
 
         buffers = self.disagg_metadata_buffers
         metadata_on_device = isinstance(buffers, MetadataBuffers) and buffers.on_device
-        if metadata_on_device and prefetched is not None and not host_indices:
-            # This sender takes no event, and no index copy waited for the row.
-            self.device_module.current_stream().synchronize()
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
             indices_event = None
             if prefetched is not None:
                 skip = (seg_start - prefetched.start) // page_size
-                stop = -(-(seg_end - prefetched.start) // page_size)
-                page_indices = prefetched.pages[skip:stop]
-                ledger_page_indices = prefetched.ledger_pages[skip:stop]
+                page_indices = prefetched.pages[skip:]
+                ledger_page_indices = prefetched.ledger_pages[skip:]
                 if not metadata_on_device:
                     indices_event = prefetched.event
             else:

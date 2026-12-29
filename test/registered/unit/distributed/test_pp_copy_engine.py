@@ -107,7 +107,7 @@ def _ring(world_size, staging_bytes=4096):
             rank=rank,
             world_size=world_size,
             staging_bytes=staging_bytes,
-            forward_stream=_Stream(f"forward{rank}"),
+            send_stream=_Stream(f"send{rank}"),
             recv_stream=_Stream(f"recv{rank}"),
             device_module=_DeviceModule,
             driver=_Driver(),
@@ -135,10 +135,10 @@ class TestCopyEngineProtocol(CustomTestCase):
         sent = []
         for i in range(5):
             tensors = _message(i)
-            descriptor = sender.send(tensors)
+            descriptor, _ = sender.send(tensors, ready_event=_Event(done=True))
             sent.append((descriptor, tensors))
         # The sender's stream runs ahead first, as far as its flags allow.
-        blocked = _run([sender._forward_stream])
+        blocked = _run([sender._send_stream])
         self.assertEqual(
             [op[0] for _, op in blocked],
             ["wait"],
@@ -146,11 +146,11 @@ class TestCopyEngineProtocol(CustomTestCase):
         )
         for descriptor, tensors in sent:
             out, pulled = receiver.recv(descriptor, device="cpu")
-            _run([receiver._recv_stream, sender._forward_stream])
+            _run([receiver._recv_stream, sender._send_stream])
             self.assertTrue(pulled.done)
             for key, tensor in tensors:
                 torch.testing.assert_close(out[key], tensor, rtol=0, atol=0)
-        self.assertEqual(_run([sender._forward_stream, receiver._recv_stream]), [])
+        self.assertEqual(_run([sender._send_stream, receiver._recv_stream]), [])
 
     def test_zero_row_message_skips_its_copies_and_keeps_the_sequence(self):
         """An idle attention-DP rank sends a 0-row proxy: neither side may copy its
@@ -160,24 +160,24 @@ class TestCopyEngineProtocol(CustomTestCase):
             ("hidden_states", torch.zeros(0, 6, dtype=torch.bfloat16)),
             ("residual", torch.zeros(0, 6, dtype=torch.bfloat16)),
         ]
-        first = sender.send(empty)
+        first, _ = sender.send(empty, ready_event=_Event(done=True))
         out, _ = receiver.recv(first, device="cpu")
-        for stream in (sender._forward_stream, receiver._recv_stream):
+        for stream in (sender._send_stream, receiver._recv_stream):
             copies = [op for op in stream.ops if op[0] == "copy"]
             self.assertEqual([nbytes for *_, nbytes in copies], [4], "only the flag")
         self.assertEqual(out["hidden_states"].shape, (0, 6))
         tensors = _message(1)
-        second = sender.send(tensors)
+        second, _ = sender.send(tensors, ready_event=_Event(done=True))
         out, pulled = receiver.recv(second, device="cpu")
-        self.assertEqual(_run([sender._forward_stream, receiver._recv_stream]), [])
+        self.assertEqual(_run([sender._send_stream, receiver._recv_stream]), [])
         self.assertTrue(pulled.done)
         for key, tensor in tensors:
             torch.testing.assert_close(out[key], tensor, rtol=0, atol=0)
 
     def test_messages_must_be_received_in_send_order(self):
         sender, receiver = _ring(2)
-        first = sender.send(_message(0))
-        second = sender.send(_message(1))
+        first, _ = sender.send(_message(0), ready_event=_Event(done=True))
+        second, _ = sender.send(_message(1), ready_event=_Event(done=True))
         with self.assertRaises(RuntimeError):
             receiver.recv(second, device="cpu")
         receiver.recv(first, device="cpu")
@@ -188,17 +188,21 @@ class TestCopyEngineProtocol(CustomTestCase):
         visible to another GPU. The pull waits only on its own flag, never on an
         event (a forward), so it can be posted early."""
         sender, receiver = _ring(2)
-        descriptor = sender.send(_message(0))
+        forward_done = _Event()
+        descriptor, staged = sender.send(_message(0), ready_event=forward_done)
+        kinds = [op[0] for op in sender._send_stream.ops]
+        self.assertEqual(
+            kinds, ["wait_event", "copy", "copy", "write", "copy", "record"]
+        )
+        self.assertIs(staged.recorded_on, sender._send_stream)
         receiver.recv(descriptor, device="cpu")
-        kinds = [op[0] for op in sender._forward_stream.ops]
-        self.assertEqual(kinds, ["copy", "copy", "write", "copy"])
         kinds = [op[0] for op in receiver._recv_stream.ops]
         self.assertEqual(kinds, ["wait", "copy", "copy", "write", "copy", "record"])
         for stream, own, peer in (
-            (sender._forward_stream, sender._own_sent, receiver._own_full),
+            (sender._send_stream, sender._own_sent, receiver._own_full),
             (receiver._recv_stream, receiver._own_pulled, sender._own_empty),
         ):
-            write, flag = [op for op in stream.ops if op[0] != "record"][-2:]
+            write, flag = list(stream.ops)[-3:-1]
             self.assertEqual(write, ("write", own, 1))
             self.assertEqual(flag, ("copy", peer, own, 4))
         for rank in (sender, receiver):
@@ -210,9 +214,9 @@ class TestCopyEngineProtocol(CustomTestCase):
         left behind would stall the next copy-engine message."""
         sender, _ = _ring(2, staging_bytes=256 + 40)
         tensors = [(key, torch.zeros(10, dtype=torch.float32)) for key in "abc"]
-        self.assertIsNone(sender.send(tensors))
-        self.assertFalse(sender._forward_stream.ops)
-        descriptor = sender.send(tensors[:2])
+        self.assertIsNone(sender.send(tensors, ready_event=_Event(done=True)))
+        self.assertFalse(sender._send_stream.ops)
+        descriptor, _ = sender.send(tensors[:2], ready_event=_Event(done=True))
         self.assertEqual(descriptor.seq, 1)
         self.assertEqual([entry.offset for entry in descriptor.entries], [0, 256])
 
@@ -222,11 +226,13 @@ class _Transport:
         self.staged = staged
         self.sent, self.pulled = [], []
 
-    def send(self, tensors):
+    def send(self, tensors, ready_event):
         self.sent.append([k for k, _ in tensors])
         if not self.staged:
             return None
-        return ce.CopyEngineDescriptor(seq=len(self.sent), entries=())
+        return ce.CopyEngineDescriptor(
+            seq=len(self.sent), entries=()
+        ), f"staged{len(self.sent)}"
 
     def recv(self, descriptor, device):
         self.pulled.append(descriptor.seq)
@@ -261,10 +267,9 @@ def _scheduler(transport, inbound=()):
 
 
 class TestCopyEngineScheduling(CustomTestCase):
-    def test_next_forward_waits_for_no_event_of_a_staged_graph_output(self):
-        """A replayed graph overwrites its output buffers. They are staged on the
-        forward stream, so the next forward needs no event; one that waits until the
-        next stage pulled the message would stall every forward."""
+    def test_graph_outputs_wait_only_for_the_local_staging_copy(self):
+        """A replayed graph overwrites its output buffers; the next forward must wait
+        until they are staged, not until the next stage pulled this message."""
         transport = _Transport()
         scheduler, sent = _scheduler(transport)
         # Device tensors (meta: no data is touched); CPU tensors stay in the metadata.
@@ -278,15 +283,15 @@ class TestCopyEngineScheduling(CustomTestCase):
         )
         scheduler._pp_send_proxy_to_next_stage(result)
         scheduler._pp_commit_proxy_send_work()
-        self.assertIsNone(scheduler.pp_send_done_event)
+        self.assertEqual(scheduler.pp_send_done_event, "staged1")
         self.assertEqual(transport.sent, [["hidden_states", "residual"]])
         # Only the descriptor and plain values go on the CPU channel.
         self.assertFalse(any(isinstance(v, torch.Tensor) for v in sent[0].values()))
         self.assertIn(pp_mod._COPY_ENGINE_KEY, sent[0])
 
     def test_message_larger_than_the_staging_goes_over_nccl_with_its_tensors(self):
-        """A proxy that falls back to NCCL keeps its tensors and must not count as
-        staged, or the next graph replay overwrites what NCCL still reads."""
+        """A proxy that falls back to NCCL keeps its tensors and leaves no staging event,
+        or the next forward would be fenced on it instead of on the NCCL send."""
         transport = _Transport(staged=False)
         scheduler, sent = _scheduler(transport)
         scheduler._pp_send_dict_to_next_stage(
@@ -295,7 +300,7 @@ class TestCopyEngineScheduling(CustomTestCase):
         self.assertEqual(transport.sent, [["hidden_states"]])
         self.assertNotIn(pp_mod._COPY_ENGINE_KEY, sent[0])
         self.assertIsInstance(sent[0]["hidden_states"], torch.Tensor)
-        self.assertFalse(scheduler._pp_proxy_staged)
+        self.assertIsNone(scheduler._pp_copy_engine_proxy_staged)
 
     def test_proxies_are_pulled_when_received_while_outputs_stay_on_nccl(self):
         """Pulls must follow send order even when a proxy waits in the inbox for its
@@ -444,7 +449,6 @@ def _setup_worker(rank, store_path):
             world_size=2,
             staging_bytes=256,
             device=torch.device("cpu"),
-            forward_stream=None,
         )
     assert transport is None and refusal == "out of memory", (rank, refusal)
     dist.destroy_process_group()

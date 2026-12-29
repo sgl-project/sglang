@@ -174,7 +174,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, [req])
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
         req.start_send_idx = page_size
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         np.testing.assert_array_equal(np.asarray(sender.send.call_args.args[0]), [3, 4])
@@ -188,7 +188,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, [req])
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
         req.start_send_idx = req.disagg_decode_prefix_len = page_size
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertEqual(len(events), 3)
@@ -200,33 +200,11 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, [req])
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
         self.assertIsNotNone(req.disagg_send_prefetch)
         _drop_send_prefetch(req)
         self.assertIsNone(req.disagg_send_prefetch)
         sender.drop_prefetched_send_indices.assert_called_once_with()
-
-        # A staged send in two segments: each takes its own pages of the one copy.
-        scheduler.enable_staging = True
-        req.start_send_idx = req.disagg_decode_prefix_len = 0
-        sender.send.reset_mock()
-        with (
-            patch(
-                "sglang.srt.disaggregation.prefill.get_memory",
-                return_value=SimpleNamespace(enable_unified_memory=False),
-            ),
-            patch(
-                "sglang.srt.disaggregation.prefill.get_schedule",
-                return_value=SimpleNamespace(chunked_prefill_size=2 * page_size),
-            ),
-        ):
-            _prefetch_last_send_indices(scheduler, [req], rows_final=True)
-            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
-        segments = sender.send.call_args_list
-        self.assertEqual([call.args[0].tolist() for call in segments], [[2, 3], [4]])
-        self.assertTrue(
-            all(call.kwargs["indices_event"] is events[-1] for call in segments)
-        )
 
         # A metadata row on the GPU is written after the early copies: the transfer
         # must wait for that write too, or decode waits forever for the row's room.
@@ -239,13 +217,11 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             on_device=True,
             set_buf=lambda *_: order.append("row"),
         )
-        scheduler.enable_staging = False
-        req.start_send_idx = page_size
         with patch(
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, [req])
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
         sender.send.side_effect = lambda *_, **__: order.append("send")
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertEqual(order, ["event", "row", "event", "send"])

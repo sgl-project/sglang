@@ -78,16 +78,14 @@ class Parallel(msgspec.Struct):
     pp_transport_backend: A[
         str,
         Arg(
-            help="How a pipeline stage sends its hidden states to the next. "
-            "'auto' and 'copy_engine' use copy engines on a PD prefill server on "
-            "NVIDIA CUDA with attention TP size 1 when every pipeline rank reaches "
-            "the others over NVLink, and NCCL otherwise; 'auto' also keeps NCCL with "
-            "attention CP size above 1, and 'copy_engine' warns when it falls back. "
-            "A stage can send before the next one is ready to receive, which helps "
-            "most when their batches take different times, as with long prompts. The "
-            "copy engine takes a staging buffer the size of the largest "
-            "prefill chunk's stage message on every rank, before the KV cache is "
-            "sized, so the KV cache is slightly smaller. 'nccl' turns it off.",
+            help="How a pipeline stage sends hidden states to the next stage. "
+            "'auto' tries the copy engine for PD prefill on NVIDIA CUDA when "
+            "attention TP and CP sizes are both 1 and all pipeline ranks can "
+            "reach each other over NVLink. NCCL is the fallback. "
+            "'copy_engine' also allows attention CP above 1 and warns on fallback "
+            "to NCCL. The copy engine reserves space on each rank for the largest "
+            "prefill chunk's stage message before KV cache sizing. "
+            "'nccl' disables the copy engine.",
             choices=["auto", "nccl", "copy_engine"],
         ),
     ] = "auto"

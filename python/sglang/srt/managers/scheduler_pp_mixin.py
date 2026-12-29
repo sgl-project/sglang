@@ -13,10 +13,7 @@ import torch.distributed
 from sglang.srt.configs.model_config import dsa_kv_source_layers, is_deepseek_dsa
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
-from sglang.srt.disaggregation.prefill import (
-    _may_send_last_chunk_early,
-    _prefetch_last_send_indices,
-)
+from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     all_reduce_flags,
@@ -29,7 +26,6 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_copy_engine import (
     PPCopyEngineTransport,
     agree_on_copy_engine,
-    connect_nccl_neighbours,
     copy_engine_refusal,
     plan_layout,
     set_up_pp_copy_engine,
@@ -67,7 +63,6 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
-    get_context,
     get_disagg,
     get_exec,
     get_parallel,
@@ -234,9 +229,9 @@ class SchedulerPPMixin:
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # The copy-engine PP transport, when chosen (made before KV sizing, kept across
-    # loop re-entry), and whether it staged the proxy sent since the last commit.
+    # loop re-entry), and the staging-done event of the proxy sent since the last commit.
     pp_copy_engine: Optional[PPCopyEngineTransport] = None
-    _pp_proxy_staged: bool = False
+    _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
     # the stages compare, and their digest up to this iteration (`init_pp_loop_state`).
     _pp_checked_allocator: Optional[ChainAllocator] = None
@@ -535,34 +530,10 @@ class SchedulerPPMixin:
             elif not ready.query():
                 return
             pending.popleft()
-            self._pp_pd_copy_ended_send_indices([req for _, req in reqs])
             for i, req in reqs:
                 # Aborted since launch: its result retires it instead.
                 if not is_aborted(req):
                     self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
-
-    def _pp_pd_copy_ended_send_indices(
-        self: Scheduler, reqs: List[Req], chunked_req: Optional[Req] = None
-    ) -> None:
-        """With the copy engine, copy the indices that the last sends of these requests
-        take beside the forward stream, which already holds later forwards. The host saw
-        these requests' forwards end, so their rows are written; only ``chunked_req``
-        may have its last chunk in flight."""
-        if self.pp_copy_engine is None:
-            return
-        reqs = [
-            req
-            for req in reqs
-            if req is not chunked_req
-            and req.rid not in self.disagg_prefill_early_sent_rids
-            and not is_aborted(req)
-        ]
-        if not reqs:
-            return
-        with self.copy_stream_ctx:
-            _prefetch_last_send_indices(self, reqs, rows_final=True)
-        # Processing the result may rewrite the rows these copies read.
-        self.forward_stream.wait_stream(self.copy_stream)
 
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
@@ -649,8 +620,7 @@ class SchedulerPPMixin:
             return self._pp_make_skip_output_result(batch, mb_metadata)
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
-            if self._pp_output_copy_waits_schedule_stream():
-                self.copy_stream.wait_stream(self.schedule_stream)
+            self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
             copy_pp_prefill_result_to_host(
@@ -820,9 +790,6 @@ class SchedulerPPMixin:
                         # Its early sends must be made first; the queue is in
                         # launch order, so later forwards stay queued on the GPU.
                         self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
-                    self._pp_pd_copy_ended_send_indices(
-                        self.mbs[next_mb_id].reqs, self.mbs[next_mb_id].chunked_req
-                    )
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,
@@ -1228,11 +1195,10 @@ class SchedulerPPMixin:
         self.pp_send_done_event = None
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
-        # scheduler stream. Otherwise they stay on the current stream, which with the
-        # copy engine is the forward's: sampled outputs would then arrive behind it.
+        # scheduler stream. Otherwise they stay on the current stream.
         if (
             self.pp_comm_stream is None
-            and (envs.SGLANG_PP_COMM_OVERLAP.get() or self.pp_copy_engine is not None)
+            and envs.SGLANG_PP_COMM_OVERLAP.get()
             and torch.cuda.is_available()
             and str(self.device).startswith("cuda")
         ):
@@ -1377,8 +1343,6 @@ class SchedulerPPMixin:
         sizing measures free memory; collective over the PP group."""
         parallel = get_parallel()
         if parallel.pp_size == 1:
-            if parallel.pp_transport_backend == "copy_engine":
-                get_context().override("pp_copy_engine", pp_transport_backend="nccl")
             return
         model_runner = self.tp_worker.model_runner
         disaggregation_mode = get_disagg().disaggregation_mode
@@ -1406,7 +1370,6 @@ class SchedulerPPMixin:
                 world_size=parallel.pp_group.world_size,
                 staging_bytes=staging_bytes,
                 device=device,
-                forward_stream=model_runner.forward_stream,
             )
         if refusal is None:
             logger.info(
@@ -1418,23 +1381,6 @@ class SchedulerPPMixin:
         else:
             reason = f" ({refusal})" if disaggregation_mode == "prefill" else ""
             logger.info("PP transport: nccl%s", reason)
-        # Model code that avoids streams of its own beside the copy engine reads this.
-        get_context().override(
-            "pp_copy_engine",
-            pp_transport_backend="copy_engine" if refusal is None else "nccl",
-        )
-
-    def maybe_connect_pp_nccl_neighbours(self: Scheduler) -> None:
-        if self.pp_copy_engine is None:
-            return
-        model_runner = self.tp_worker.model_runner
-        pp_group = get_parallel().pp_group
-        connect_nccl_neighbours(
-            group=pp_group.device_group,
-            rank=pp_group.rank_in_group,
-            world_size=pp_group.world_size,
-            device=torch.device(model_runner.device, model_runner.gpu_id),
-        )
 
     def _pp_copy_engine_staging_bytes(self: Scheduler, model_runner) -> int:
         """Bytes of the largest proxy this stage receives: one prefill forward of
@@ -1467,6 +1413,8 @@ class SchedulerPPMixin:
     def _pp_send_proxy_by_copy_engine(
         self: Scheduler,
         tensor_dict: Dict[str, torch.Tensor],
+        *,
+        ready_event: torch.Event,
     ) -> Optional[List[P2PWork]]:
         """Stage the dict's device tensors for the next rank and send the rest, with
         the staging descriptor, on the CPU channel; None to use the NCCL path."""
@@ -1475,13 +1423,13 @@ class SchedulerPPMixin:
             for key, value in tensor_dict.items()
             if isinstance(value, torch.Tensor) and not value.is_cpu
         ]
-        descriptor = self.pp_copy_engine.send(tensors)
-        self._pp_proxy_staged = descriptor is not None
-        if descriptor is None:
+        staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
+        if staged is None:
             logger.warning_once(
                 "A PP proxy exceeds the copy-engine staging; sending it over NCCL."
             )
             return None
+        descriptor, self._pp_copy_engine_proxy_staged = staged
         message = {
             key: value
             for key, value in tensor_dict.items()
@@ -1520,12 +1468,15 @@ class SchedulerPPMixin:
     def _pp_commit_proxy_send_work(self: Scheduler) -> None:
         self._pp_commit_comm_work(
             self.send_proxy_work,
-            # A staged proxy was read on the forward stream, before the next forward.
-            fence_next_forward=(
-                self.send_proxy_requires_forward_fence and not self._pp_proxy_staged
-            ),
+            fence_next_forward=self.send_proxy_requires_forward_fence,
         )
-        self._pp_proxy_staged = False
+        if (
+            self.send_proxy_requires_forward_fence
+            and self._pp_copy_engine_proxy_staged is not None
+        ):
+            # The graph's output buffers are free once staged.
+            self.pp_send_done_event = self._pp_copy_engine_proxy_staged
+        self._pp_copy_engine_proxy_staged = None
         self.send_proxy_requires_forward_fence = False
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
@@ -1739,7 +1690,9 @@ class SchedulerPPMixin:
             )
         tensor_dict["__msg_type__"] = msg_type
         if self.pp_copy_engine is not None and msg_type == "proxy":
-            p2p_work = self._pp_send_proxy_by_copy_engine(tensor_dict)
+            p2p_work = self._pp_send_proxy_by_copy_engine(
+                tensor_dict, ready_event=ready_event
+            )
             if p2p_work is not None:
                 return p2p_work
         p2p_work = []
@@ -1881,9 +1834,7 @@ class SchedulerPPMixin:
         )
 
     def _pp_output_copy_waits_schedule_stream(self: Scheduler) -> bool:
-        # With the copy engine that is the forward's stream, where the next forward may
-        # already be queued; a received output then has its own event.
-        return self.pp_copy_engine is None
+        return True
 
     def _pp_result_done_event(
         self: Scheduler,

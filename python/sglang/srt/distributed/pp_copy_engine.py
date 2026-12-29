@@ -4,22 +4,20 @@ Each PP rank owns one staging buffer and its flag words in symmetric memory, map
 by every rank of the PP group, and sends its proxies to the next rank. The
 small sampled outputs stay on NCCL.
 
-    sender, message n:   wait own empty >= n - 1   (the previous message was pulled)
-    (forward stream)     copy the tensors into its staging buffer
+    sender, message n:   wait for its forward (event)
+                         wait own empty >= n - 1   (the previous message was pulled)
+                         copy the tensors into its staging buffer
                          write the receiver's full = n
     receiver, message n: wait own full >= n
-    (receive stream)     copy the sender's staging buffer into fresh tensors
+                         copy the sender's staging buffer into fresh tensors
                          write the sender's empty = n
 
 Copies run on copy engines (cuMemcpyDtoDAsync) and a wait is a stream memory operation,
 so a receive posted early holds no SM while the forward runs, unlike an NCCL receive
 kernel. A neighbour's flag is written as NCCL's copy-engine collectives do it: a fenced
 write to a word of this rank's own memory, then a copy of that word.
-No stream but the forward's holds compute work that waits for a forward: on Hopper such
-work can add over 1 us to the launch of each of the running forward's kernels. A copy
-within the GPU is compute work, so a send goes behind its forward on the same stream; a
-receive only waits, copies between GPUs and writes flags. The exception is the NCCL send
-of the last stage's outputs, for a batch whose outputs go around the ring.
+A graph replay that reuses the sent tensors waits for their staging copy, so at most
+until the receiver pulled the message before.
 The metadata of every message (keys, shapes, dtypes, offsets) travels on the PP group's
 CPU channel, in send order.
 """
@@ -154,7 +152,6 @@ def copy_engine_refusal(
         (not on_cuda, "not on NVIDIA CUDA"),
         # The NCCL path slices a message and all-gathers it over attention TP.
         (attn_tp_size > 1, "attention TP size > 1"),
-        # Not measured against NCCL there.
         (backend == "auto" and attn_cp_size > 1, "attention CP size > 1 under 'auto'"),
     )
     return next((reason for refused, reason in reasons if refused), None)
@@ -220,7 +217,7 @@ class PPCopyEngineTransport:
         rank: int,
         world_size: int,
         staging_bytes: int,
-        forward_stream: torch.cuda.Stream,
+        send_stream: torch.cuda.Stream,
         recv_stream: torch.cuda.Stream,
         device_module,
         driver=None,
@@ -228,7 +225,7 @@ class PPCopyEngineTransport:
         self._staging = staging
         self._flags = flags
         self._staging_bytes = staging_bytes
-        self._forward_stream = forward_stream
+        self._send_stream = send_stream
         self._recv_stream = recv_stream
         self._device_module = device_module
         self._driver = driver if driver is not None else _Driver()
@@ -252,18 +249,22 @@ class PPCopyEngineTransport:
         self._driver.copy(stream, peer_flag, own_word, self._flags.element_size())
 
     def send(
-        self, tensors: Sequence[Tuple[str, torch.Tensor]]
-    ) -> Optional[CopyEngineDescriptor]:
-        """Stage the last forward's `tensors` for the next rank, before anything later
-        on the forward stream reuses them. Returns the descriptor to send on the CPU
-        channel, or None when they do not fit."""
+        self,
+        tensors: Sequence[Tuple[str, torch.Tensor]],
+        *,
+        ready_event: torch.Event,
+    ) -> Optional[Tuple[CopyEngineDescriptor, torch.Event]]:
+        """Stage `tensors` for the next rank once `ready_event` fires. Returns the
+        descriptor to send on the CPU channel and the event after the staging copy
+        (the sources may be reused after it), or None when they do not fit."""
         entries, end = plan_layout(tensors)
         if end > self._staging_bytes:
             return None
         seq = self._send_seq + 1
         base = self._staging.data_ptr()
-        stream = self._forward_stream
+        stream = self._send_stream
         with self._device_module.stream(stream):
+            stream.wait_event(ready_event)
             if seq > 1:
                 self._driver.wait(stream, self._own_empty, seq - 1)
             for (_, source), entry in zip(tensors, entries):
@@ -271,8 +272,9 @@ class PPCopyEngineTransport:
                     # An idle attention-DP rank's proxy has 0 rows; the flags still go.
                     continue
                 tensor = source.contiguous()
-                if source.is_cuda:
-                    source.record_stream(stream)
+                for held in (source, tensor):
+                    if held.is_cuda:
+                        held.record_stream(stream)
                 self._driver.copy(
                     stream,
                     base + entry.offset,
@@ -282,8 +284,10 @@ class PPCopyEngineTransport:
             self._publish(
                 stream, own_word=self._own_sent, peer_flag=self._next_full, seq=seq
             )
+            done = self._device_module.Event()
+            done.record(stream)
         self._send_seq = seq
-        return CopyEngineDescriptor(seq=seq, entries=entries)
+        return CopyEngineDescriptor(seq=seq, entries=entries), done
 
     def recv(
         self, descriptor: CopyEngineDescriptor, *, device
@@ -321,7 +325,7 @@ class PPCopyEngineTransport:
         return out, done
 
 
-def connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
+def _connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
     """Create the PP ring's NCCL pair communicators now: NCCL creates one on first use
     and blocks the host until the peer joins, which a fallback would otherwise do
     mid-run, while the ring's gloo sends may wait on this host. One global pair order
@@ -387,7 +391,6 @@ def _check_ring(
     rank: int,
     world_size: int,
     device: torch.device,
-    forward_stream: torch.cuda.Stream,
 ) -> Tuple[Optional[PPCopyEngineTransport], Optional[str]]:
     """Send one small message around the ring through the real `send` / `recv` and
     compare it by content. A peer write the driver rejects (cross-node) raises at
@@ -407,14 +410,15 @@ def _check_ring(
             rank=rank,
             world_size=world_size,
             staging_bytes=staging_bytes,
-            forward_stream=forward_stream,
+            send_stream=driver.create_stream(device),
             recv_stream=driver.create_stream(device),
             device_module=torch.cuda,
             driver=driver,
         )
-        with torch.cuda.stream(forward_stream):
-            values = message(rank)
-        descriptor = transport.send([("ring_check", values)])
+        values = message(rank)
+        ready = torch.cuda.Event()
+        ready.record()
+        descriptor, _ = transport.send([("ring_check", values)], ready_event=ready)
     except Exception as e:
         refusal = f"PP rank {rank} could not send the ring check: {e!r}"
     sent = [None] * world_size
@@ -441,7 +445,6 @@ def set_up_pp_copy_engine(
     world_size: int,
     staging_bytes: int,
     device: torch.device,
-    forward_stream: torch.cuda.Stream,
 ) -> Tuple[Optional[PPCopyEngineTransport], Optional[str]]:
     """Collective over the PP group: allocate, map and check every rank's staging
     and flags, the ranks voting after each step. On a refusal every rank
@@ -459,6 +462,9 @@ def set_up_pp_copy_engine(
     refusal = _vote(cpu_group, refusal)
     if refusal is not None:
         return None, refusal
+    _connect_nccl_neighbours(
+        group=device_group, rank=rank, world_size=world_size, device=device
+    )
     transport, refusal = _check_ring(
         staging=staging,
         flags=flags,
@@ -468,7 +474,6 @@ def set_up_pp_copy_engine(
         rank=rank,
         world_size=world_size,
         device=device,
-        forward_stream=forward_stream,
     )
     refusal = _vote(cpu_group, refusal)
     if refusal is not None:

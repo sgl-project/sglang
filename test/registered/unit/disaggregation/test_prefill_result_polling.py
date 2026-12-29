@@ -1408,34 +1408,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 batch = _launched([req], 1)
                 self.assertFalse(stage._pp_pd_early_send_eligible(batch, req))
 
-    def test_copy_engine_copies_ended_rows_beside_the_forward_stream(self):
-        # Not the row a chunk in flight still extends, nor one whose send already left
-        # or never will. Later row writes, on the forward stream, wait for the copies.
-        stage = _PPEarlySendScheduler(is_last_rank=False)
-        ready, more, sent, gone = reqs = [
-            _early_req(rid, room)
-            for room, rid in enumerate(("ready", "more", "sent", "gone"))
-        ]
-        stage.disagg_prefill_early_sent_rids.add(sent.rid)
-        gone.to_finish = FINISH_ABORT("abort")
-        steps = []
-        stage.copy_stream, stage.copy_stream_ctx = "copy stream", nullcontext()
-        stage.forward_stream = SimpleNamespace(
-            wait_stream=lambda stream: steps.append(("wait for", stream))
-        )
-        with patch(
-            "sglang.srt.managers.scheduler_pp_mixin._prefetch_last_send_indices",
-            lambda _, reqs, rows_final: steps.append(
-                ("copy", [req.rid for req in reqs], rows_final)
-            ),
-        ):
-            for engine, batch in ((None, reqs), (Mock(), [sent]), (Mock(), reqs)):
-                stage.pp_copy_engine = engine
-                stage._pp_pd_copy_ended_send_indices(batch, chunked_req=more)
-        self.assertEqual(
-            steps, [("copy", [ready.rid], True), ("wait for", "copy stream")]
-        )
-
 
 class TestIntermediateChunkSend(CustomTestCase):
     def test_pp_chunk_send_waits_on_its_own_microbatch_forward(self):
