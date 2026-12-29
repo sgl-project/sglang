@@ -903,6 +903,9 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
             prompt_lens=prompt_lens,
             window=ring_window,
         )
+        # ring_write_slots never builds `seq_lens + 1`, so there is nothing to
+        # hand over and the consumer falls back to its own add.
+        seq_lens_next = None
     elif page_size == 1:
         # Non-paged allocation
         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
