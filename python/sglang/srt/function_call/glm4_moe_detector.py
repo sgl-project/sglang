@@ -279,12 +279,15 @@ def parse_arguments(
     # Strategy 3: ast.literal_eval
     try:
         parsed_value = safe_literal_eval(json_value)
-        # Only array schemas allow Python tuples as JSON argument arrays.
-        if not isinstance(parsed_value, tuple):
-            return parsed_value, True
-        if arg_type == "array":
-            return list(parsed_value), True
-    except (ValueError, SyntaxError):
+        # A comma in a scalar such as 1,000 also produces a Python tuple.
+        if isinstance(parsed_value, tuple):
+            if arg_type != "array":
+                return json_value, True
+            parsed_value = list(parsed_value)
+        # Tool arguments are sent as JSON, so Python-only literals fall back to text.
+        json.dumps(parsed_value)
+        return parsed_value, True
+    except (ValueError, SyntaxError, TypeError):
         pass
 
     # Strategy 4: Treat as string
@@ -687,6 +690,20 @@ class Glm4MoeDetector(BaseFormatDetector):
 
                 func_name = func_name_raw.strip()
                 func_args_raw = func_args_raw.strip() if func_args_raw else ""
+
+                # detect_and_parse drops a call to a tool the request does not
+                # define; stream nothing for it either, and drop its text once
+                # the call is closed.
+                if not self.current_tool_name_sent and self._drops_undefined_tool(
+                    func_name, tools
+                ):
+                    if is_tool_end == self.eot_token:
+                        logger.warning(
+                            "Model attempted to call undefined function: %s",
+                            func_name,
+                        )
+                        self._buffer = current_text[match_end:]
+                    return StreamingParseResult(normal_text="", calls=[])
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -1350,3 +1367,16 @@ def generate_glm_grammar(
         deduped_lines.append(line)
 
     return "\n".join(deduped_lines)
+
+
+@lru_cache(maxsize=1)
+def glm47_thinking_grammar_prefix() -> str:
+    grammar = generate_glm_grammar(
+        enable_thinking=True,
+        functions=None,
+        special_tokens=GlmSpecialTokenConfig(),
+        chat_template_version="glm47",
+        accommodate_chat_template=True,
+        allow_multiple_assistant_turns=False,
+    )
+    return grammar.split("\ntext_without_special_tokens ::=", 1)[0] + "\n"

@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 
 
 class KvMetrics(msgspec.Struct, tag=True, kw_only=True, array_like=True):
@@ -54,6 +55,10 @@ class SchedulerKvEventsPublisher:
     get_max_running_requests: Callable[[], int]
     max_total_num_tokens: int
     get_stats: Callable
+    # Records the snapshot endpoint's numbers; None without --enable-metrics.
+    metrics_collector: Optional[SchedulerMetricsCollector] = None
+    # This rank's Rust server relays the events over its gRPC port.
+    local_relay: bool = False
     enable_kv_cache_events: bool = False
     kv_event_publisher: Any = None
     metrics_drop_warned: bool = False
@@ -106,6 +111,7 @@ class SchedulerKvEventsPublisher:
                 select_kv_publisher_dp_rank(
                     parallel.attn_dp_size, parallel.attn_dp_rank, parallel.dp_rank
                 ),
+                local_relay=self.local_relay,
             )
             if owner_source is not None:
                 self._require_external_source()
@@ -126,9 +132,19 @@ class SchedulerKvEventsPublisher:
                 'to a wildcard or routable TCP endpoint, e.g. "tcp://*:5557".'
             )
 
+    def _log_snapshot_stats(self) -> None:
+        # The publisher thread only counts; Prometheus is written here, on the
+        # scheduler thread, as for every other scheduler metric.
+        if self.metrics_collector is None:
+            return
+        stats = self.kv_event_publisher.snapshot_stats()
+        if stats is not None:
+            self.metrics_collector.observe_kv_snapshot_stats(stats)
+
     def emit_kv_metrics(self):
         if not self.enable_kv_cache_events:
             return
+        self._log_snapshot_stats()
 
         kv_metrics = KvMetrics()
         kv_metrics.request_active_slots = self.get_stats().num_running_reqs.total
@@ -185,6 +201,14 @@ class SchedulerKvEventsPublisher:
             return []
         source["format"] = KVEventsConfig.from_cli(self.kv_events_config).format
         return [source]
+
+    def local_kv_event_relay(self, block_size: int) -> Optional[dict[str, Any]]:
+        if self.kv_event_publisher is None:
+            return None
+        endpoint = self.kv_event_publisher.local_relay_endpoint()
+        if endpoint is None:
+            return None
+        return {"endpoint": endpoint, "block_size": block_size}
 
     def publish_kv_events(self):
         if not self.enable_kv_cache_events:

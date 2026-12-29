@@ -8,16 +8,17 @@
 
 mod chat;
 mod completions;
-mod kimi_k3_tag;
 mod pieces;
 mod request;
+mod tag;
 mod wire;
 
 use serde::Deserialize;
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 
 pub use chat::{
-    ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias, lower_chat,
+    ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias,
+    lower_chat, lower_chat_value,
 };
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;

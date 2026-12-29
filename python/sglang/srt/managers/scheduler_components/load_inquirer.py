@@ -19,6 +19,9 @@ from sglang.srt.managers.load_snapshot import (
     QueueMetrics,
     SpeculativeMetrics,
 )
+from sglang.srt.managers.scheduler_components.memory_usage import (
+    combine_graph_memory_usage,
+)
 from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.common import prefill_load_tokens
 from sglang.srt.runtime_context import get_lora, get_parallel
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
     from sglang.srt.observability.metrics_collector import StorageMetricsCollector
+    from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
@@ -47,6 +51,7 @@ class SchedulerLoadInquirer:
     get_max_running_requests: Callable[[], int]
     pool_stats_observer: SchedulerPoolStatsObserver
     tp_worker: BaseTpWorker
+    spec_worker: BaseSpecWorker | None = None
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     spec_algorithm: SpeculativeAlgorithm
     get_running_batch: Callable
@@ -57,12 +62,16 @@ class SchedulerLoadInquirer:
     get_chunked_req: Callable
     get_request_lists: Callable
     get_disagg_decode_prealloc_queue: Callable
+    get_disagg_prefill_bootstrap_queue: Callable
     get_spec_total_num_accept_tokens: Callable
     get_spec_total_num_forward_ct: Callable
     get_total_prefill_uncached_tokens: Callable
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
     get_total_prefill_steps: Callable[[], int] | None = None
+    get_total_prefill_attention_pairs: Callable[[], int] | None = None
+    # The gang's decode moments; None except on attention-DP rank 0.
+    get_decode_moment_gang_totals: Callable[[], list[float] | None] | None = None
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
@@ -185,12 +194,20 @@ class SchedulerLoadInquirer:
 
         memory = None
         try:
+            graph_memory_usage = combine_graph_memory_usage(
+                self.tp_worker.graph_memory_usage,
+                (
+                    None
+                    if self.spec_worker is None
+                    else self.spec_worker.graph_memory_usage
+                ),
+            )
             memory = MemoryMetrics(
                 weight_gb=round(self.tp_worker.model_runner.weight_load_mem_usage, 3),
                 kv_cache_gb=round(
                     self.token_to_kv_pool_allocator.get_kvcache().mem_usage, 3
                 ),
-                graph_gb=round(sum(self.tp_worker.graph_memory_usage.values()), 3),
+                graph_gb=round(sum(graph_memory_usage.values()), 3),
                 token_capacity=int(self.max_total_num_tokens),
             )
         except (AttributeError, TypeError) as e:
@@ -218,7 +235,7 @@ class SchedulerLoadInquirer:
             )
 
         mode_str = "null"
-        prefill_bootstrap = prefill_inflight = 0
+        prefill_bootstrap = prefill_inflight = prefill_bootstrap_reserved = 0
         decode_prealloc = decode_transfer = decode_retracted = 0
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
@@ -230,6 +247,9 @@ class SchedulerLoadInquirer:
                 lists[ListKind.PD_ROOM_WAITERS]
             )
             prefill_inflight = len(lists[ListKind.PD_SENDING])
+            prefill_bootstrap_reserved = (
+                self.get_disagg_prefill_bootstrap_queue().num_reserved_reqs
+            )
         elif mode == DisaggregationMode.DECODE:
             mode_str = "decode"
             decode_prealloc = len(lists[ListKind.PD_PREALLOC])
@@ -260,6 +280,7 @@ class SchedulerLoadInquirer:
             kv_transfer_latency_ms=stats.kv_transfer_latency_ms,
             decode_host_pool_blocked=decode_host_pool_blocked,
             decode_host_staged_landed_reqs=decode_host_staged_landed,
+            prefill_bootstrap_reserved_reqs=prefill_bootstrap_reserved,
         )
 
         queues = QueueMetrics(
@@ -272,6 +293,12 @@ class SchedulerLoadInquirer:
 
         totals = self.get_decode_moment_totals()
         decode_moments = list(totals) if totals[0] > 0 else None
+        gang = (
+            self.get_decode_moment_gang_totals()
+            if self.get_decode_moment_gang_totals is not None
+            else None
+        )
+        decode_moments_gang = list(gang) if gang is not None and gang[0] > 0 else None
         received = (
             self.get_received() if self.get_received is not None else _NOTHING_RECEIVED
         )
@@ -324,6 +351,9 @@ class SchedulerLoadInquirer:
             disaggregation=disaggregation,
             queues=queues,
             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
+            total_prefill_attention_pairs=self.get_total_prefill_attention_pairs()
+            if self.get_total_prefill_attention_pairs
+            else 0,
             total_prefill_busy_us=self.get_total_prefill_busy_us(),
             total_received_reqs=received.reqs,
             total_received_tokens=received.tokens,
@@ -344,4 +374,5 @@ class SchedulerLoadInquirer:
             total_prefetch_busy_us=pf.total_prefetch_busy_us,
             total_prefetch_reqs=pf.total_prefetch_reqs,
             decode_moments=decode_moments,
+            decode_moments_gang=decode_moments_gang,
         )
