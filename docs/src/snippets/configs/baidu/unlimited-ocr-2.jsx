@@ -52,13 +52,13 @@ export const config = {
 }'`,
 
   dockerImages: {
-    l20: "lmsysorg/sglang:dev",
-    h100: "lmsysorg/sglang:dev",
-    h200: "lmsysorg/sglang:dev",
-    b200: "lmsysorg/sglang:dev",
-    b300: "lmsysorg/sglang:dev",
-    gb200: "lmsysorg/sglang:dev",
-    gb300: "lmsysorg/sglang:dev",
+    l20: "lmsysorg/sglang-nightly:dev",
+    h100: "lmsysorg/sglang-nightly:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
+    b300: "lmsysorg/sglang-nightly:dev",
+    gb200: "lmsysorg/sglang-nightly:dev",
+    gb300: "lmsysorg/sglang-nightly:dev",
   },
 
   github: {

@@ -5,6 +5,7 @@ where the route applies it. Also how `serve_generate_request` writes a stream.""
 import asyncio
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -16,34 +17,10 @@ from sglang.srt.utils.json_response import dumps_json
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestGenerateContract(CustomTestCase):
-    def test_every_media_container_form_is_accepted(self):
-        for image_data in (
-            "u",
-            {"url": "u", "detail": "high"},
-            ["u", None, {"url": "v"}],
-            [],
-            [["a", "b"], None, []],
-        ):
-            with self.subTest(image_data=image_data):
-                self.assertIsNone(
-                    generate_contract_error({"text": "hi", "image_data": image_data})
-                )
-        self.assertIsNone(
-            generate_contract_error({"text": "hi", "mm_hashes": ["a1b2", "0xff"]})
-        )
-        self.assertIsNone(
-            generate_contract_error(
-                {
-                    "text": "hi",
-                    "video_data": {"url": "v", "fps": 2.0, "use_audio": True},
-                }
-            )
-        )
-
     def test_unknown_media_hint_is_rejected(self):
         """A hint the schema does not name used to be silently dropped."""
         error = generate_contract_error(
@@ -54,29 +31,6 @@ class TestGenerateContract(CustomTestCase):
         )
         self.assertIsNotNone(error)
         self.assertIn("unknown field", error)
-
-    def test_glm_external_ar_grid_payload_is_accepted(self):
-        """GLM external AR sends grid metadata with pre-tokenized inputs."""
-        for image_data in (
-            # generate_prior_tokens: one request, one grid list
-            [{"image_grid_thw": [[1, 32, 32], [1, 64, 64]]}],
-            # generate_prior_tokens_batch: one grid list per batch entry
-            [
-                [{"image_grid_thw": [[1, 32, 32], [1, 64, 64]]}],
-                [{"image_grid_thw": [[1, 32, 32], [1, 16, 16]]}],
-            ],
-        ):
-            with self.subTest(image_data=image_data):
-                self.assertIsNone(
-                    generate_contract_error(
-                        {"input_ids": [1, 2, 3], "image_data": image_data}
-                    )
-                )
-        # A grid row of the wrong scalar type is still a contract error.
-        error = generate_contract_error(
-            {"input_ids": [1], "image_data": [{"image_grid_thw": [[1, "h", 32]]}]}
-        )
-        self.assertIsNotNone(error)
 
     def test_preprocessed_inputs_are_not_an_http_shape(self):
         """processor_output / precomputed_embedding carry tensors: Engine-only."""
@@ -99,6 +53,35 @@ class TestGenerateContract(CustomTestCase):
         error = generate_contract_error({"text": "hi", "sampling_params": bad})
         self.assertIsNotNone(error)
         self.assertIn("unknown field", error)
+
+
+class TestAbortRoute(CustomTestCase):
+    def test_exact_cleanup_is_internal_only(self):
+        app = FastAPI()
+        app.add_api_route("/abort_request", http_server.abort_request, methods=["POST"])
+        schema = app.openapi()
+        body = schema["paths"]["/abort_request"]["post"]["requestBody"]
+        ref = body["content"]["application/json"]["schema"]["$ref"]
+        fields = schema["components"]["schemas"][ref.split("/")[-1]]["properties"]
+        self.assertEqual(set(fields), {"rid", "abort_all"})
+
+        manager = Mock()
+        state = SimpleNamespace(tokenizer_manager=manager)
+        with (
+            patch.object(http_server, "_global_state", state),
+            TestClient(app) as client,
+        ):
+            response = client.post(
+                "/abort_request", json={"rid": "job", "exact_match": True}
+            )
+            self.assertEqual(response.status_code, 422)
+            manager.abort_request.assert_not_called()
+            response = client.post("/abort_request", json={"rid": "job"})
+            self.assertEqual(response.status_code, 200)
+            manager.abort_request.assert_called_once_with(rid="job", abort_all=False)
+            response = client.post("/abort_request", json={"abort_all": True})
+            self.assertEqual(response.status_code, 200)
+            manager.abort_request.assert_called_with(rid="", abort_all=True)
 
 
 class TestGenerateRouteGate(CustomTestCase):

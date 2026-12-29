@@ -8,13 +8,14 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import SamplingMaskOutput, SamplingMaskStatus
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
@@ -28,6 +29,10 @@ def validate_spec_sampling_mask_request(
 
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."
+
+    # These verifiers size capture from the request's finite top-k.
+    if req.sampling_params.top_k == TOP_K_ALL:
+        return "DFlash/DSpark sampling masks require a finite top_k."
 
     if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
         return (
@@ -74,10 +79,10 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
     ) -> SpeculativeSamplingMaskCapture | None:
         """Rebuild the verified target policy after acceptance; returns None
         when no request in the batch asked for sampling masks."""
-        if sampling_info is None or sampling_info.sampling_mask_batch_indices is None:
+        if sampling_info.sampling_mask_batch_indices is None:
             return None
         target_probs = None
-        if not sampling_info.is_all_greedy:
+        if not sampling_info.facts.all_greedy:
             target_probs = build_speculative_verify_target_probs(
                 next_token_logits=next_token_logits,
                 sampling_info=sampling_info,
@@ -97,12 +102,12 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
     def build_output(
         self,
         *,
-        out_tokens: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_tokens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> SamplingMaskOutput:
         batch_indices = self.batch_indices
-        output_tokens = out_tokens.index_select(0, batch_indices).clone()
-        num_accept_tokens = commit_lens.index_select(0, batch_indices).clone()
+        output_tokens = accept_tokens.index_select(0, batch_indices).clone()
+        num_accept_tokens = accept_lens.index_select(0, batch_indices).clone()
         greedy_mask = (
             None
             if self.greedy_mask is None
