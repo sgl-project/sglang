@@ -14,9 +14,9 @@
 //   * Intra-chunk:
 //     - GDN: fuse chunk-local cumsum, l2norm(q, k), factored exp(g[i] - g[j]) = exp(g[i] - g_ref) / exp(g[j] - g_ref)
 //       decay+mask (zero d_buf, 4 vector exps vs 136 when span <= 152), solve_tril, and recompute_w_u.
-//     - KDA: BC=16 sub-chunked Aqk/Akk via AMX BRGEMM (fusing off-diag + diag into 4 BRGEMMs/chunk when block
-//       gate span <= 76) with B_f32 exp(G) recurrence across sub-chunks; FP32 forward-substitution solve_tril;
-//       fuse qg/k_beta_g/v_beta directly into VNNI2 layout; reuse exp(G) in kg_T when min(g_last) >= -76.
+//     - KDA: midpoint-referenced BC=64 (1 BRGEMM) / BC=32 (2 BRGEMMs) intra-chunk Aqk/Akk when block gate
+//       span <= 152 (BC=16/exact fallback for extreme gates); FP32 forward-substitution solve_tril;
+//       fuse qg/k_beta_g/v_beta directly into VNNI2 layout; reuse d_sub in Step 6 & kg_T.
 //   * Inter-chunk (unified GDN / KDA):
 //     - Fuse state decay into VNNI2 pack_vnni2, fuse v2' = u - w @ S directly into VNNI2 v_packed, and fuse
 //       [w; qg] @ S into a single AMX BRGEMM.
@@ -1631,17 +1631,19 @@ struct kda_params {
 template <typename scalar_t, int D, int CHUNK_SIZE>
 struct kda_intra_buf {
   static constexpr int BC = 16;
+  static constexpr int BC32 = 32;
   alignas(64) scalar_t q_chunk[CHUNK_SIZE * D];
   alignas(64) scalar_t k_chunk[CHUNK_SIZE * D];
   alignas(64) float g_chunk[CHUNK_SIZE * D];
   alignas(64) float beta_chunk[CHUNK_SIZE];
-  alignas(64) float Aqk_f32[CHUNK_SIZE * CHUNK_SIZE];
-  alignas(64) float Akk_f32[CHUNK_SIZE * CHUNK_SIZE];
+  // Contiguous [Aqk; Akk] so whole-chunk BRGEMM writes both in a single call with zero memcpy
+  alignas(64) float Aqk_Akk_f32[2 * CHUNK_SIZE * CHUNK_SIZE];
   alignas(64) scalar_t attn2[CHUNK_SIZE * CHUNK_SIZE];
   alignas(64) scalar_t B_tmp[CHUNK_SIZE * D];
   alignas(64) scalar_t B_packed[CHUNK_SIZE * D];
-  // Per-sub-chunk exp(g[r] - g[s_i]) saved in Step 3 and reused in Steps 6 & 8
+  // Per-sub-chunk exp(g[r] - g_ref) saved in Step 3 and reused in Steps 6 & 8
   alignas(64) float d_sub[CHUNK_SIZE * D];
+  alignas(64) float g_ref_buf[2][D];
   // Step 3 (off-diag/diag BRGEMM) and Steps 6-7 (w/u GEMM) have disjoint lifetimes
   union {
     struct {
@@ -1650,13 +1652,20 @@ struct kda_intra_buf {
       alignas(64) float C_blk[2 * BC * CHUNK_SIZE];
     } s3;
     struct {
+      alignas(64) float B_f32[BC32 * D];
+      alignas(64) scalar_t A_blk[2 * BC32 * D];
+      alignas(64) float C_blk[2 * BC32 * CHUNK_SIZE];
+    } s3_32;
+    struct {
+      alignas(64) scalar_t A_blk[2 * CHUNK_SIZE * D];
+    } s3_full;
+    struct {
       alignas(64) float tmp_f32[CHUNK_SIZE * D];
     } s6;
   } u;
 
   void zero_init() {
-    fill_stub<float, CHUNK_SIZE * CHUNK_SIZE>(Aqk_f32, 0.f);
-    fill_stub<float, CHUNK_SIZE * CHUNK_SIZE>(Akk_f32, 0.f);
+    fill_stub<float, 2 * CHUNK_SIZE * CHUNK_SIZE>(Aqk_Akk_f32, 0.f);
     fill_stub<scalar_t, CHUNK_SIZE * CHUNK_SIZE>(attn2, 0.f);
     fill_stub<scalar_t, CHUNK_SIZE * D>(B_tmp, 0.f);
     fill_stub<scalar_t, CHUNK_SIZE * D>(B_packed, 0.f);
@@ -1759,6 +1768,15 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
       const int64_t tok = batch_offset + mb_start + r;
       const scalar_t* __restrict__ q_in = p.q + tok * p.q_strideT + h * p.q_strideH;
       const scalar_t* __restrict__ k_in = p.k + tok * p.k_strideT + h * p.k_strideH;
+      if (r + 4 < mb_size) {
+        const int64_t pf_tok = tok + 4;
+        const scalar_t* pf_q = p.q + pf_tok * p.q_strideT + h * p.q_strideH;
+        const scalar_t* pf_k = p.k + pf_tok * p.k_strideT + h * p.k_strideH;
+        Unroll<COLS32>{}([&](auto col) {
+          _mm_prefetch(reinterpret_cast<const char*>(pf_q + col * 32), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(pf_k + col * 32), _MM_HINT_T0);
+        });
+      }
       if (p.use_qk_l2norm) {
         l2norm_kernel<scalar_t, D, true>::apply(sc.q_chunk + r * D, q_in, p.eps, p.scale);
         l2norm_kernel<scalar_t, D, false>::apply(sc.k_chunk + r * D, k_in, p.eps);
@@ -1790,6 +1808,15 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
         const int64_t tok = batch_offset + mb_start + r;
         const g_t* __restrict__ g_row = p.g + tok * p.g_strideT + hv * p.g_strideH;
         float* __restrict__ g_dst = sc.g_chunk + r * D;
+        if (r + 4 < mb_size) {
+          const g_t* pf_g = p.g + (tok + 4) * p.g_strideT + hv * p.g_strideH;
+          Unroll<COLS32>{}([&](auto col) {
+            _mm_prefetch(reinterpret_cast<const char*>(pf_g + col * 32), _MM_HINT_T0);
+            if constexpr (std::is_same_v<g_t, float>) {
+              _mm_prefetch(reinterpret_cast<const char*>(pf_g + col * 32 + 16), _MM_HINT_T0);
+            }
+          });
+        }
 
         Unroll<COLS16>{}([&](auto c) {
           __m512 vg;
@@ -1823,207 +1850,466 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
       }
     }
 
-    // Step 3: Sub-chunked intra-chunk Aqk and Akk computation (BC = 16)
-    //   - Diagonal blocks with max_span <= 76.0f use AMX BRGEMM (exp(-76) ~ 9.8e-34 > FLT_MIN, rcp14 ~ 1e33 < FLT_MAX)
-    //   - Off-diagonal B_f32 uses recurrence exp(g_ref[ci] - g[j]) = exp(g_ref[ci] - g_ref[ci-1]) * B_f32[j],
-    //     reusing B_diag values from iteration ci-1 when fast_diag held
-    //   - For ci >= 1 with fast_diag, diagonal and off-diagonal share one fused BRGEMM (4 BRGEMMs total vs 7)
+    // Step 3: Intra-chunk Aqk and Akk computation
+    //   - Fast path A (whole-chunk BC=64, max_span <= 152.0f): midpoint g_ref = 0.5*(g_min+g_max) keeps
+    //     |g - g_ref| <= 76.0f so a SINGLE AMX BRGEMM computes both Aqk and Akk directly into Aqk_Akk_f32.
+    //   - Fast path B (2 sub-chunks BC=32, both spans <= 152.0f): 2 AMX BRGEMMs with midpoint recurrence.
+    //   - Fallback C (BC=16 / exact): handles extreme gate spans > 152.0f without overflow/NaN.
     constexpr float kMaxDiagSpan = 76.0f;
+    constexpr float kMaxMidSpan = 152.0f;
     constexpr int NUM_SUB_MAX = CHUNK_SIZE / BC;
     const int64_t num_sub = div_up((int)mb_size, BC);
-    bool prev_fast_diag = false;
     bool sub_has_d[NUM_SUB_MAX] = {false};
     bool sub_fast_diag[NUM_SUB_MAX] = {false};
+    const float* d_ref[NUM_SUB_MAX] = {nullptr};
 
-    // 3.a Diagonal block c = 0
-    {
-      const int64_t L_0 = std::min(mb_size, int64_t(BC));
-      const float* __restrict__ g_first = sc.g_chunk;
-      const float* __restrict__ g_end = sc.g_chunk + (L_0 - 1) * D;
-      __m512 vmax = _mm512_setzero_ps();
-      Unroll<COLS16>{}([&](auto col) {
-        vmax =
-            _mm512_max_ps(vmax, _mm512_sub_ps(_mm512_loadu_ps(g_first + col * 16), _mm512_loadu_ps(g_end + col * 16)));
-      });
-      if (_mm512_reduce_max_ps(vmax) <= kMaxDiagSpan) {
-        prev_fast_diag = true;
-        sub_has_d[0] = true;
-        sub_fast_diag[0] = true;
-        for (int64_t r = 0; r < L_0; ++r) {
-          const scalar_t* __restrict__ q_r = sc.q_chunk + r * D;
-          const scalar_t* __restrict__ k_r = sc.k_chunk + r * D;
-          const float* __restrict__ g_r = sc.g_chunk + r * D;
-          scalar_t* __restrict__ qa_dst = sc.u.s3.A_blk + r * D;
-          scalar_t* __restrict__ ka_dst = sc.u.s3.A_blk + (L_0 + r) * D;
-          scalar_t* __restrict__ kb_dst = sc.B_tmp + r * D;
-          float* __restrict__ bf = sc.u.s3.B_f32 + r * D;
-          float* __restrict__ ds = sc.d_sub + r * D;
+    float* __restrict__ Aqk_f32 = sc.Aqk_Akk_f32;
+    float* __restrict__ Akk_f32 = sc.Aqk_Akk_f32 + CHUNK_SIZE * CHUNK_SIZE;
 
-          Unroll<COLS32>{}([&](auto col) {
-            __m512 ep0 =
-                _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_first + col * 32)));
-            __m512 ep1 = _mm512_fexp_u20_ps(
-                _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_first + col * 32 + 16)));
-            _mm512_storeu_ps(ds + col * 32, ep0);
-            _mm512_storeu_ps(ds + col * 32 + 16, ep1);
-            __m512 en0 = _mm512_rcp14_ps(ep0);
-            __m512 en1 = _mm512_rcp14_ps(ep1);
-
-            __m512i q16 = _mm512_loadu_si512(q_r + col * 32);
-            __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), ep0);
-            __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), ep1);
-            _mm512_storeu_si512(qa_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
-
-            __m512i k16 = _mm512_loadu_si512(k_r + col * 32);
-            __m512 k0_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0));
-            __m512 k1_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1));
-            _mm512_storeu_si512(
-                ka_dst + col * 32,
-                (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, ep1), _mm512_mul_ps(k0_raw, ep0)));
-            __m512 kb0 = _mm512_mul_ps(k0_raw, en0);
-            __m512 kb1 = _mm512_mul_ps(k1_raw, en1);
-            _mm512_storeu_ps(bf + col * 32, kb0);
-            _mm512_storeu_ps(bf + col * 32 + 16, kb1);
-            _mm512_storeu_si512(kb_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(kb1, kb0));
-          });
-        }
-        pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, L_0, D, D, CHUNK_SIZE);
-        at::native::cpublas::brgemm(
-            2 * L_0, L_0, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3.A_blk, sc.B_packed, sc.u.s3.C_blk);
-        kda_store_diag_block<CHUNK_SIZE>(sc.Aqk_f32, sc.Akk_f32, sc.u.s3.C_blk, 0, L_0);
-      } else {
-        kda_diag_exact_fallback<scalar_t, D, CHUNK_SIZE>(
-            sc.Aqk_f32, sc.Akk_f32, sc.q_chunk, sc.k_chunk, sc.g_chunk, 0, L_0);
-      }
-    }
-
-    // 3.b Off-diagonal + diagonal blocks for ci = 1 .. num_sub - 1
-    for (int64_t ci = 1; ci < num_sub; ++ci) {
-      const int64_t s_i = ci * BC;
-      const int64_t L_i = std::min(mb_size - s_i, int64_t(BC));
-      const int64_t N_j = s_i;
-      const float* __restrict__ g_ref = sc.g_chunk + s_i * D;
-      const float* __restrict__ g_end = sc.g_chunk + (s_i + L_i - 1) * D;
-
-      __m512 vmax = _mm512_setzero_ps();
-      Unroll<COLS16>{}([&](auto col) {
-        vmax = _mm512_max_ps(vmax, _mm512_sub_ps(_mm512_loadu_ps(g_ref + col * 16), _mm512_loadu_ps(g_end + col * 16)));
-      });
-      const bool fast_diag = _mm512_reduce_max_ps(vmax) <= kMaxDiagSpan;
-      const bool need_save_bf = fast_diag && (ci + 1 < num_sub);
-      sub_has_d[ci] = true;
-      sub_fast_diag[ci] = fast_diag;
-
-      // Update prior sub-chunks via recurrence before overwriting B_f32[s_i..s_i+L_i-1]
-      const int64_t prev_end = (ci - 1) * BC;
-      const int64_t recur_end = prev_fast_diag ? N_j : prev_end;
-      if (recur_end > 0) {
-        const float* __restrict__ g_prev_ref = sc.g_chunk + prev_end * D;
-        __m512 step_dec[COLS16];
-        Unroll<COLS16>{}([&](auto c) {
-          step_dec[c] =
-              _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_ref + c * 16), _mm512_loadu_ps(g_prev_ref + c * 16)));
+    auto compute_mid_and_span = [&](int64_t r_start, int64_t r_len, float* __restrict__ g_mid_dst) -> float {
+      const __m512 vhalf = _mm512_set1_ps(0.5f);
+      __m512 vmax_span = _mm512_setzero_ps();
+      if (p.A_log != nullptr) {
+        // Activated gate is <= 0, so g_chunk is monotonically non-increasing along r
+        const float* __restrict__ g_first = sc.g_chunk + r_start * D;
+        const float* __restrict__ g_end = sc.g_chunk + (r_start + r_len - 1) * D;
+        Unroll<COLS16>{}([&](auto col) {
+          __m512 vhi = _mm512_loadu_ps(g_first + col * 16);
+          __m512 vlo = _mm512_loadu_ps(g_end + col * 16);
+          vmax_span = _mm512_max_ps(vmax_span, _mm512_sub_ps(vhi, vlo));
+          _mm512_storeu_ps(g_mid_dst + col * 16, _mm512_mul_ps(_mm512_add_ps(vhi, vlo), vhalf));
         });
-        for (int64_t j = 0; j < recur_end; ++j) {
-          float* __restrict__ bf = sc.u.s3.B_f32 + j * D;
-          scalar_t* __restrict__ b_dst = sc.B_tmp + j * D;
-          Unroll<COLS32>{}([&](auto col) {
-            __m512 v0 = _mm512_mul_ps(_mm512_loadu_ps(bf + col * 32), step_dec[col * 2]);
-            __m512 v1 = _mm512_mul_ps(_mm512_loadu_ps(bf + col * 32 + 16), step_dec[col * 2 + 1]);
-            _mm512_storeu_ps(bf + col * 32, v0);
-            _mm512_storeu_ps(bf + col * 32 + 16, v1);
-            _mm512_storeu_si512(b_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(v1, v0));
+      } else {
+        __m512 vhi[COLS16];
+        __m512 vlo[COLS16];
+        const float* __restrict__ g0 = sc.g_chunk + r_start * D;
+        Unroll<COLS16>{}([&](auto col) {
+          vhi[col] = _mm512_loadu_ps(g0 + col * 16);
+          vlo[col] = vhi[col];
+        });
+        for (int64_t r = 1; r < r_len; ++r) {
+          const float* __restrict__ gr = sc.g_chunk + (r_start + r) * D;
+          Unroll<COLS16>{}([&](auto col) {
+            __m512 v = _mm512_loadu_ps(gr + col * 16);
+            vhi[col] = _mm512_max_ps(vhi[col], v);
+            vlo[col] = _mm512_min_ps(vlo[col], v);
           });
         }
+        Unroll<COLS16>{}([&](auto col) {
+          vmax_span = _mm512_max_ps(vmax_span, _mm512_sub_ps(vhi[col], vlo[col]));
+          _mm512_storeu_ps(g_mid_dst + col * 16, _mm512_mul_ps(_mm512_add_ps(vhi[col], vlo[col]), vhalf));
+        });
       }
+      return _mm512_reduce_max_ps(vmax_span);
+    };
 
-      // Fallback: compute newest sub-chunk directly only if previous diagonal block skipped fast_diag
-      if (!prev_fast_diag) {
-        for (int64_t j = prev_end; j < N_j; ++j) {
-          const scalar_t* __restrict__ k_j = sc.k_chunk + j * D;
-          const float* __restrict__ g_j = sc.g_chunk + j * D;
-          float* __restrict__ bf = sc.u.s3.B_f32 + j * D;
-          scalar_t* __restrict__ b_dst = sc.B_tmp + j * D;
-
-          Unroll<COLS32>{}([&](auto col) {
-            __m512 d0 =
-                _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_ref + col * 32), _mm512_loadu_ps(g_j + col * 32)));
-            __m512 d1 = _mm512_fexp_u20_ps(
-                _mm512_sub_ps(_mm512_loadu_ps(g_ref + col * 32 + 16), _mm512_loadu_ps(g_j + col * 32 + 16)));
-            __m512i k16 = _mm512_loadu_si512(k_j + col * 32);
-            __m512 k0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0)), d0);
-            __m512 k1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1)), d1);
-            _mm512_storeu_ps(bf + col * 32, k0);
-            _mm512_storeu_ps(bf + col * 32 + 16, k1);
-            _mm512_storeu_si512(b_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(k1, k0));
-          });
-        }
+    const float full_span = compute_mid_and_span(0, mb_size, sc.g_ref_buf[0]);
+    if (full_span <= kMaxMidSpan) {
+      // Fast path A: whole-chunk single AMX BRGEMM (0 recurrence, 0 B_f32, 0 memcpy)
+      Akk_f32 = sc.Aqk_Akk_f32 + mb_size * CHUNK_SIZE;
+      const float* __restrict__ g_mid = sc.g_ref_buf[0];
+      for (int64_t ci = 0; ci < num_sub; ++ci) {
+        sub_has_d[ci] = true;
+        sub_fast_diag[ci] = true;
+        d_ref[ci] = g_mid;
       }
-
-      // Build A_blk = [q_g; k_g] of shape [2 * L_i, D] and (if fast_diag) append B_diag into B_tmp[s_i..s_i+L_i-1]
-      for (int64_t r = 0; r < L_i; ++r) {
-        const scalar_t* __restrict__ q_r = sc.q_chunk + (s_i + r) * D;
-        const scalar_t* __restrict__ k_r = sc.k_chunk + (s_i + r) * D;
-        const float* __restrict__ g_r = sc.g_chunk + (s_i + r) * D;
-        scalar_t* __restrict__ qa_dst = sc.u.s3.A_blk + r * D;
-        scalar_t* __restrict__ ka_dst = sc.u.s3.A_blk + (L_i + r) * D;
-        scalar_t* __restrict__ kb_dst = sc.B_tmp + (s_i + r) * D;
-        float* __restrict__ bf = sc.u.s3.B_f32 + (s_i + r) * D;
-        float* __restrict__ ds = sc.d_sub + (s_i + r) * D;
+      for (int64_t r = 0; r < mb_size; ++r) {
+        const scalar_t* __restrict__ q_r = sc.q_chunk + r * D;
+        const scalar_t* __restrict__ k_r = sc.k_chunk + r * D;
+        const float* __restrict__ g_r = sc.g_chunk + r * D;
+        scalar_t* __restrict__ qa_dst = sc.u.s3_full.A_blk + r * D;
+        scalar_t* __restrict__ ka_dst = sc.u.s3_full.A_blk + (mb_size + r) * D;
+        scalar_t* __restrict__ kb_dst = sc.B_tmp + r * D;
+        float* __restrict__ ds = sc.d_sub + r * D;
 
         Unroll<COLS32>{}([&](auto col) {
-          __m512 d0 =
-              _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_ref + col * 32)));
-          __m512 d1 = _mm512_fexp_u20_ps(
-              _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_ref + col * 32 + 16)));
-          _mm512_storeu_ps(ds + col * 32, d0);
-          _mm512_storeu_ps(ds + col * 32 + 16, d1);
+          __m512 ep0 =
+              _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_mid + col * 32)));
+          __m512 ep1 = _mm512_fexp_u20_ps(
+              _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_mid + col * 32 + 16)));
+          _mm512_storeu_ps(ds + col * 32, ep0);
+          _mm512_storeu_ps(ds + col * 32 + 16, ep1);
+          __m512 en0 = _mm512_rcp14_ps(ep0);
+          __m512 en1 = _mm512_rcp14_ps(ep1);
+
           __m512i q16 = _mm512_loadu_si512(q_r + col * 32);
-          __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), d0);
-          __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), d1);
+          __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), ep0);
+          __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), ep1);
           _mm512_storeu_si512(qa_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
 
           __m512i k16 = _mm512_loadu_si512(k_r + col * 32);
           __m512 k0_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0));
           __m512 k1_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1));
           _mm512_storeu_si512(
-              ka_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, d1), _mm512_mul_ps(k0_raw, d0)));
-          if (fast_diag) {
-            __m512 kb0 = _mm512_mul_ps(k0_raw, _mm512_rcp14_ps(d0));
-            __m512 kb1 = _mm512_mul_ps(k1_raw, _mm512_rcp14_ps(d1));
-            if (need_save_bf) {
-              _mm512_storeu_ps(bf + col * 32, kb0);
-              _mm512_storeu_ps(bf + col * 32 + 16, kb1);
-            }
-            _mm512_storeu_si512(kb_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(kb1, kb0));
-          }
+              ka_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, ep1), _mm512_mul_ps(k0_raw, ep0)));
+          _mm512_storeu_si512(
+              kb_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, en1), _mm512_mul_ps(k0_raw, en0)));
         });
       }
+      pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, mb_size, D, D, CHUNK_SIZE);
+      at::native::cpublas::brgemm(
+          2 * mb_size, mb_size, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3_full.A_blk, sc.B_packed, sc.Aqk_Akk_f32);
+    } else if (
+        mb_size > 32 && compute_mid_and_span(0, 32, sc.g_ref_buf[0]) <= kMaxMidSpan &&
+        compute_mid_and_span(32, mb_size - 32, sc.g_ref_buf[1]) <= kMaxMidSpan) {
+      // Fast path B: 2 sub-chunks (BC = 32) with midpoint reference -> 2 AMX BRGEMMs total
+      const float* __restrict__ g_mid0 = sc.g_ref_buf[0];
+      const float* __restrict__ g_mid1 = sc.g_ref_buf[1];
+      const int64_t L_1 = mb_size - 32;
+      sub_has_d[0] = sub_has_d[1] = true;
+      sub_fast_diag[0] = sub_fast_diag[1] = true;
+      d_ref[0] = d_ref[1] = g_mid0;
+      for (int64_t ci = 2; ci < num_sub; ++ci) {
+        sub_has_d[ci] = true;
+        sub_fast_diag[ci] = true;
+        d_ref[ci] = g_mid1;
+      }
 
-      if (fast_diag) {
-        // Single fused off-diag + diag BRGEMM
-        const int64_t N_tot = N_j + L_i;
-        pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, N_tot, D, D, CHUNK_SIZE);
-        at::native::cpublas::brgemm(
-            2 * L_i, N_tot, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3.A_blk, sc.B_packed, sc.u.s3.C_blk);
-        for (int64_t r = 0; r < L_i; ++r) {
-          std::memcpy(
-              sc.Aqk_f32 + (s_i + r) * CHUNK_SIZE, sc.u.s3.C_blk + r * CHUNK_SIZE, (N_j + r + 1) * sizeof(float));
-          std::memcpy(
-              sc.Akk_f32 + (s_i + r) * CHUNK_SIZE, sc.u.s3.C_blk + (L_i + r) * CHUNK_SIZE, (N_j + r) * sizeof(float));
+      // Sub-chunk 0 (rows 0..31)
+      for (int64_t r = 0; r < 32; ++r) {
+        const scalar_t* __restrict__ q_r = sc.q_chunk + r * D;
+        const scalar_t* __restrict__ k_r = sc.k_chunk + r * D;
+        const float* __restrict__ g_r = sc.g_chunk + r * D;
+        scalar_t* __restrict__ qa_dst = sc.u.s3_32.A_blk + r * D;
+        scalar_t* __restrict__ ka_dst = sc.u.s3_32.A_blk + (32 + r) * D;
+        scalar_t* __restrict__ kb_dst = sc.B_tmp + r * D;
+        float* __restrict__ bf = sc.u.s3_32.B_f32 + r * D;
+        float* __restrict__ ds = sc.d_sub + r * D;
+
+        Unroll<COLS32>{}([&](auto col) {
+          __m512 ep0 =
+              _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_mid0 + col * 32)));
+          __m512 ep1 = _mm512_fexp_u20_ps(
+              _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_mid0 + col * 32 + 16)));
+          _mm512_storeu_ps(ds + col * 32, ep0);
+          _mm512_storeu_ps(ds + col * 32 + 16, ep1);
+          __m512 en0 = _mm512_rcp14_ps(ep0);
+          __m512 en1 = _mm512_rcp14_ps(ep1);
+
+          __m512i q16 = _mm512_loadu_si512(q_r + col * 32);
+          __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), ep0);
+          __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), ep1);
+          _mm512_storeu_si512(qa_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
+
+          __m512i k16 = _mm512_loadu_si512(k_r + col * 32);
+          __m512 k0_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0));
+          __m512 k1_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1));
+          _mm512_storeu_si512(
+              ka_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, ep1), _mm512_mul_ps(k0_raw, ep0)));
+          __m512 kb0 = _mm512_mul_ps(k0_raw, en0);
+          __m512 kb1 = _mm512_mul_ps(k1_raw, en1);
+          _mm512_storeu_ps(bf + col * 32, kb0);
+          _mm512_storeu_ps(bf + col * 32 + 16, kb1);
+          _mm512_storeu_si512(kb_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(kb1, kb0));
+        });
+      }
+      pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, 32, D, D, CHUNK_SIZE);
+      at::native::cpublas::brgemm(
+          64, 32, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3_32.A_blk, sc.B_packed, sc.u.s3_32.C_blk);
+      kda_store_diag_block<CHUNK_SIZE>(Aqk_f32, Akk_f32, sc.u.s3_32.C_blk, 0, 32);
+
+      // Sub-chunk 1 (rows 32..mb_size-1): rebase B_f32[0..31] from g_mid0 to g_mid1 without writing B_f32 back
+      __m512 vmin_d = _mm512_set1_ps(1e30f);
+      __m512 vmax_d = _mm512_set1_ps(-1e30f);
+      Unroll<COLS16>{}([&](auto c) {
+        __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(g_mid1 + c * 16), _mm512_loadu_ps(g_mid0 + c * 16));
+        vmin_d = _mm512_min_ps(vmin_d, diff);
+        vmax_d = _mm512_max_ps(vmax_d, diff);
+      });
+      const float min_diff = _mm512_reduce_min_ps(vmin_d);
+      const float max_diff = _mm512_reduce_max_ps(vmax_d);
+      if (min_diff >= -kMaxDiagSpan && max_diff <= kMaxDiagSpan) {
+        __m512 step_dec[COLS16];
+        Unroll<COLS16>{}([&](auto c) {
+          step_dec[c] =
+              _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_mid1 + c * 16), _mm512_loadu_ps(g_mid0 + c * 16)));
+        });
+        for (int64_t j = 0; j < 32; ++j) {
+          const float* __restrict__ bf = sc.u.s3_32.B_f32 + j * D;
+          scalar_t* __restrict__ b_dst = sc.B_tmp + j * D;
+          Unroll<COLS32>{}([&](auto col) {
+            __m512 v0 = _mm512_mul_ps(_mm512_loadu_ps(bf + col * 32), step_dec[col * 2]);
+            __m512 v1 = _mm512_mul_ps(_mm512_loadu_ps(bf + col * 32 + 16), step_dec[col * 2 + 1]);
+            _mm512_storeu_si512(b_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(v1, v0));
+          });
+        }
+      } else if (min_diff >= -kMaxMidSpan && max_diff <= kMaxMidSpan) {
+        const __m512 vhalf = _mm512_set1_ps(0.5f);
+        __m512 half_dec[COLS16];
+        Unroll<COLS16>{}([&](auto c) {
+          __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(g_mid1 + c * 16), _mm512_loadu_ps(g_mid0 + c * 16));
+          half_dec[c] = _mm512_fexp_u20_ps(_mm512_mul_ps(diff, vhalf));
+        });
+        for (int64_t j = 0; j < 32; ++j) {
+          const float* __restrict__ bf = sc.u.s3_32.B_f32 + j * D;
+          scalar_t* __restrict__ b_dst = sc.B_tmp + j * D;
+          Unroll<COLS32>{}([&](auto col) {
+            __m512 h0 = half_dec[col * 2];
+            __m512 h1 = half_dec[col * 2 + 1];
+            __m512 v0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(bf + col * 32), h0), h0);
+            __m512 v1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(bf + col * 32 + 16), h1), h1);
+            _mm512_storeu_si512(b_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(v1, v0));
+          });
         }
       } else {
-        pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, N_j, D, D, CHUNK_SIZE);
-        at::native::cpublas::brgemm(
-            2 * L_i, N_j, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3.A_blk, sc.B_packed, sc.u.s3.C_blk);
-        for (int64_t r = 0; r < L_i; ++r) {
-          std::memcpy(sc.Aqk_f32 + (s_i + r) * CHUNK_SIZE, sc.u.s3.C_blk + r * CHUNK_SIZE, N_j * sizeof(float));
-          std::memcpy(sc.Akk_f32 + (s_i + r) * CHUNK_SIZE, sc.u.s3.C_blk + (L_i + r) * CHUNK_SIZE, N_j * sizeof(float));
+        for (int64_t j = 0; j < 32; ++j) {
+          const scalar_t* __restrict__ k_j = sc.k_chunk + j * D;
+          const float* __restrict__ g_j = sc.g_chunk + j * D;
+          scalar_t* __restrict__ b_dst = sc.B_tmp + j * D;
+          Unroll<COLS32>{}([&](auto col) {
+            __m512 d0 =
+                _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_mid1 + col * 32), _mm512_loadu_ps(g_j + col * 32)));
+            __m512 d1 = _mm512_fexp_u20_ps(
+                _mm512_sub_ps(_mm512_loadu_ps(g_mid1 + col * 32 + 16), _mm512_loadu_ps(g_j + col * 32 + 16)));
+            __m512i k16 = _mm512_loadu_si512(k_j + col * 32);
+            __m512 k0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0)), d0);
+            __m512 k1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1)), d1);
+            _mm512_storeu_si512(b_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(k1, k0));
+          });
         }
-        kda_diag_exact_fallback<scalar_t, D, CHUNK_SIZE>(
-            sc.Aqk_f32, sc.Akk_f32, sc.q_chunk, sc.k_chunk, sc.g_chunk, s_i, L_i);
       }
-      prev_fast_diag = fast_diag;
+
+      for (int64_t r = 0; r < L_1; ++r) {
+        const scalar_t* __restrict__ q_r = sc.q_chunk + (32 + r) * D;
+        const scalar_t* __restrict__ k_r = sc.k_chunk + (32 + r) * D;
+        const float* __restrict__ g_r = sc.g_chunk + (32 + r) * D;
+        scalar_t* __restrict__ qa_dst = sc.u.s3_32.A_blk + r * D;
+        scalar_t* __restrict__ ka_dst = sc.u.s3_32.A_blk + (L_1 + r) * D;
+        scalar_t* __restrict__ kb_dst = sc.B_tmp + (32 + r) * D;
+        float* __restrict__ ds = sc.d_sub + (32 + r) * D;
+
+        Unroll<COLS32>{}([&](auto col) {
+          __m512 ep0 =
+              _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_mid1 + col * 32)));
+          __m512 ep1 = _mm512_fexp_u20_ps(
+              _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_mid1 + col * 32 + 16)));
+          _mm512_storeu_ps(ds + col * 32, ep0);
+          _mm512_storeu_ps(ds + col * 32 + 16, ep1);
+          __m512 en0 = _mm512_rcp14_ps(ep0);
+          __m512 en1 = _mm512_rcp14_ps(ep1);
+
+          __m512i q16 = _mm512_loadu_si512(q_r + col * 32);
+          __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), ep0);
+          __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), ep1);
+          _mm512_storeu_si512(qa_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
+
+          __m512i k16 = _mm512_loadu_si512(k_r + col * 32);
+          __m512 k0_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0));
+          __m512 k1_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1));
+          _mm512_storeu_si512(
+              ka_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, ep1), _mm512_mul_ps(k0_raw, ep0)));
+          _mm512_storeu_si512(
+              kb_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, en1), _mm512_mul_ps(k0_raw, en0)));
+        });
+      }
+      pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, mb_size, D, D, CHUNK_SIZE);
+      at::native::cpublas::brgemm(
+          2 * L_1, mb_size, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3_32.A_blk, sc.B_packed, sc.u.s3_32.C_blk);
+      for (int64_t r = 0; r < L_1; ++r) {
+        std::memcpy(Aqk_f32 + (32 + r) * CHUNK_SIZE, sc.u.s3_32.C_blk + r * CHUNK_SIZE, (32 + r + 1) * sizeof(float));
+        std::memcpy(
+            Akk_f32 + (32 + r) * CHUNK_SIZE, sc.u.s3_32.C_blk + (L_1 + r) * CHUNK_SIZE, (32 + r) * sizeof(float));
+      }
+    } else {
+      // Fallback C: BC = 16 sub-chunked path for extreme gate spans (> 152 across 32 tokens)
+      bool prev_fast_diag = false;
+
+      // 3.a Diagonal block c = 0
+      {
+        const int64_t L_0 = std::min(mb_size, int64_t(BC));
+        const float* __restrict__ g_first = sc.g_chunk;
+        const float* __restrict__ g_end = sc.g_chunk + (L_0 - 1) * D;
+        __m512 vmax = _mm512_setzero_ps();
+        Unroll<COLS16>{}([&](auto col) {
+          vmax = _mm512_max_ps(
+              vmax, _mm512_sub_ps(_mm512_loadu_ps(g_first + col * 16), _mm512_loadu_ps(g_end + col * 16)));
+        });
+        if (_mm512_reduce_max_ps(vmax) <= kMaxDiagSpan) {
+          prev_fast_diag = true;
+          sub_has_d[0] = true;
+          sub_fast_diag[0] = true;
+          d_ref[0] = g_first;
+          for (int64_t r = 0; r < L_0; ++r) {
+            const scalar_t* __restrict__ q_r = sc.q_chunk + r * D;
+            const scalar_t* __restrict__ k_r = sc.k_chunk + r * D;
+            const float* __restrict__ g_r = sc.g_chunk + r * D;
+            scalar_t* __restrict__ qa_dst = sc.u.s3.A_blk + r * D;
+            scalar_t* __restrict__ ka_dst = sc.u.s3.A_blk + (L_0 + r) * D;
+            scalar_t* __restrict__ kb_dst = sc.B_tmp + r * D;
+            float* __restrict__ bf = sc.u.s3.B_f32 + r * D;
+            float* __restrict__ ds = sc.d_sub + r * D;
+
+            Unroll<COLS32>{}([&](auto col) {
+              __m512 ep0 = _mm512_fexp_u20_ps(
+                  _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_first + col * 32)));
+              __m512 ep1 = _mm512_fexp_u20_ps(
+                  _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_first + col * 32 + 16)));
+              _mm512_storeu_ps(ds + col * 32, ep0);
+              _mm512_storeu_ps(ds + col * 32 + 16, ep1);
+              __m512 en0 = _mm512_rcp14_ps(ep0);
+              __m512 en1 = _mm512_rcp14_ps(ep1);
+
+              __m512i q16 = _mm512_loadu_si512(q_r + col * 32);
+              __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), ep0);
+              __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), ep1);
+              _mm512_storeu_si512(qa_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
+
+              __m512i k16 = _mm512_loadu_si512(k_r + col * 32);
+              __m512 k0_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0));
+              __m512 k1_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1));
+              _mm512_storeu_si512(
+                  ka_dst + col * 32,
+                  (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, ep1), _mm512_mul_ps(k0_raw, ep0)));
+              __m512 kb0 = _mm512_mul_ps(k0_raw, en0);
+              __m512 kb1 = _mm512_mul_ps(k1_raw, en1);
+              _mm512_storeu_ps(bf + col * 32, kb0);
+              _mm512_storeu_ps(bf + col * 32 + 16, kb1);
+              _mm512_storeu_si512(kb_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(kb1, kb0));
+            });
+          }
+          pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, L_0, D, D, CHUNK_SIZE);
+          at::native::cpublas::brgemm(
+              2 * L_0, L_0, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3.A_blk, sc.B_packed, sc.u.s3.C_blk);
+          kda_store_diag_block<CHUNK_SIZE>(Aqk_f32, Akk_f32, sc.u.s3.C_blk, 0, L_0);
+        } else {
+          kda_diag_exact_fallback<scalar_t, D, CHUNK_SIZE>(
+              Aqk_f32, Akk_f32, sc.q_chunk, sc.k_chunk, sc.g_chunk, 0, L_0);
+        }
+      }
+
+      // 3.b Off-diagonal + diagonal blocks for ci = 1 .. num_sub - 1
+      for (int64_t ci = 1; ci < num_sub; ++ci) {
+        const int64_t s_i = ci * BC;
+        const int64_t L_i = std::min(mb_size - s_i, int64_t(BC));
+        const int64_t N_j = s_i;
+        const float* __restrict__ g_ref = sc.g_chunk + s_i * D;
+        const float* __restrict__ g_end = sc.g_chunk + (s_i + L_i - 1) * D;
+
+        __m512 vmax = _mm512_setzero_ps();
+        Unroll<COLS16>{}([&](auto col) {
+          vmax =
+              _mm512_max_ps(vmax, _mm512_sub_ps(_mm512_loadu_ps(g_ref + col * 16), _mm512_loadu_ps(g_end + col * 16)));
+        });
+        const bool fast_diag = _mm512_reduce_max_ps(vmax) <= kMaxDiagSpan;
+        const bool need_save_bf = fast_diag && (ci + 1 < num_sub);
+        sub_has_d[ci] = true;
+        sub_fast_diag[ci] = fast_diag;
+        d_ref[ci] = g_ref;
+
+        // Update prior sub-chunks via recurrence before overwriting B_f32[s_i..s_i+L_i-1]
+        const int64_t prev_end = (ci - 1) * BC;
+        const int64_t recur_end = prev_fast_diag ? N_j : prev_end;
+        if (recur_end > 0) {
+          const float* __restrict__ g_prev_ref = sc.g_chunk + prev_end * D;
+          __m512 step_dec[COLS16];
+          Unroll<COLS16>{}([&](auto c) {
+            step_dec[c] = _mm512_fexp_u20_ps(
+                _mm512_sub_ps(_mm512_loadu_ps(g_ref + c * 16), _mm512_loadu_ps(g_prev_ref + c * 16)));
+          });
+          for (int64_t j = 0; j < recur_end; ++j) {
+            float* __restrict__ bf = sc.u.s3.B_f32 + j * D;
+            scalar_t* __restrict__ b_dst = sc.B_tmp + j * D;
+            Unroll<COLS32>{}([&](auto col) {
+              __m512 v0 = _mm512_mul_ps(_mm512_loadu_ps(bf + col * 32), step_dec[col * 2]);
+              __m512 v1 = _mm512_mul_ps(_mm512_loadu_ps(bf + col * 32 + 16), step_dec[col * 2 + 1]);
+              if (ci + 1 < num_sub) {
+                _mm512_storeu_ps(bf + col * 32, v0);
+                _mm512_storeu_ps(bf + col * 32 + 16, v1);
+              }
+              _mm512_storeu_si512(b_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(v1, v0));
+            });
+          }
+        }
+
+        // Fallback: compute newest sub-chunk directly only if previous diagonal block skipped fast_diag
+        if (!prev_fast_diag) {
+          for (int64_t j = prev_end; j < N_j; ++j) {
+            const scalar_t* __restrict__ k_j = sc.k_chunk + j * D;
+            const float* __restrict__ g_j = sc.g_chunk + j * D;
+            float* __restrict__ bf = sc.u.s3.B_f32 + j * D;
+            scalar_t* __restrict__ b_dst = sc.B_tmp + j * D;
+
+            Unroll<COLS32>{}([&](auto col) {
+              __m512 d0 =
+                  _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_ref + col * 32), _mm512_loadu_ps(g_j + col * 32)));
+              __m512 d1 = _mm512_fexp_u20_ps(
+                  _mm512_sub_ps(_mm512_loadu_ps(g_ref + col * 32 + 16), _mm512_loadu_ps(g_j + col * 32 + 16)));
+              __m512i k16 = _mm512_loadu_si512(k_j + col * 32);
+              __m512 k0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0)), d0);
+              __m512 k1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1)), d1);
+              if (ci + 1 < num_sub) {
+                _mm512_storeu_ps(bf + col * 32, k0);
+                _mm512_storeu_ps(bf + col * 32 + 16, k1);
+              }
+              _mm512_storeu_si512(b_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(k1, k0));
+            });
+          }
+        }
+
+        // Build A_blk = [q_g; k_g] of shape [2 * L_i, D] and (if fast_diag) append B_diag into B_tmp[s_i..s_i+L_i-1]
+        for (int64_t r = 0; r < L_i; ++r) {
+          const scalar_t* __restrict__ q_r = sc.q_chunk + (s_i + r) * D;
+          const scalar_t* __restrict__ k_r = sc.k_chunk + (s_i + r) * D;
+          const float* __restrict__ g_r = sc.g_chunk + (s_i + r) * D;
+          scalar_t* __restrict__ qa_dst = sc.u.s3.A_blk + r * D;
+          scalar_t* __restrict__ ka_dst = sc.u.s3.A_blk + (L_i + r) * D;
+          scalar_t* __restrict__ kb_dst = sc.B_tmp + (s_i + r) * D;
+          float* __restrict__ bf = sc.u.s3.B_f32 + (s_i + r) * D;
+          float* __restrict__ ds = sc.d_sub + (s_i + r) * D;
+
+          Unroll<COLS32>{}([&](auto col) {
+            __m512 d0 =
+                _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_ref + col * 32)));
+            __m512 d1 = _mm512_fexp_u20_ps(
+                _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_ref + col * 32 + 16)));
+            _mm512_storeu_ps(ds + col * 32, d0);
+            _mm512_storeu_ps(ds + col * 32 + 16, d1);
+            __m512i q16 = _mm512_loadu_si512(q_r + col * 32);
+            __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), d0);
+            __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), d1);
+            _mm512_storeu_si512(qa_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
+
+            __m512i k16 = _mm512_loadu_si512(k_r + col * 32);
+            __m512 k0_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0));
+            __m512 k1_raw = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1));
+            _mm512_storeu_si512(
+                ka_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(_mm512_mul_ps(k1_raw, d1), _mm512_mul_ps(k0_raw, d0)));
+            if (fast_diag) {
+              __m512 kb0 = _mm512_mul_ps(k0_raw, _mm512_rcp14_ps(d0));
+              __m512 kb1 = _mm512_mul_ps(k1_raw, _mm512_rcp14_ps(d1));
+              if (need_save_bf) {
+                _mm512_storeu_ps(bf + col * 32, kb0);
+                _mm512_storeu_ps(bf + col * 32 + 16, kb1);
+              }
+              _mm512_storeu_si512(kb_dst + col * 32, (__m512i)_mm512_cvtne2ps_pbh(kb1, kb0));
+            }
+          });
+        }
+
+        if (fast_diag) {
+          const int64_t N_tot = N_j + L_i;
+          pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, N_tot, D, D, CHUNK_SIZE);
+          at::native::cpublas::brgemm(
+              2 * L_i, N_tot, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3.A_blk, sc.B_packed, sc.u.s3.C_blk);
+          for (int64_t r = 0; r < L_i; ++r) {
+            std::memcpy(
+                Aqk_f32 + (s_i + r) * CHUNK_SIZE, sc.u.s3.C_blk + r * CHUNK_SIZE, (N_j + r + 1) * sizeof(float));
+            std::memcpy(
+                Akk_f32 + (s_i + r) * CHUNK_SIZE, sc.u.s3.C_blk + (L_i + r) * CHUNK_SIZE, (N_j + r) * sizeof(float));
+          }
+        } else {
+          pack_vnni<scalar_t>(sc.B_packed, sc.B_tmp, N_j, D, D, CHUNK_SIZE);
+          at::native::cpublas::brgemm(
+              2 * L_i, N_j, D, D, CHUNK_SIZE, CHUNK_SIZE, false, sc.u.s3.A_blk, sc.B_packed, sc.u.s3.C_blk);
+          for (int64_t r = 0; r < L_i; ++r) {
+            std::memcpy(Aqk_f32 + (s_i + r) * CHUNK_SIZE, sc.u.s3.C_blk + r * CHUNK_SIZE, N_j * sizeof(float));
+            std::memcpy(Akk_f32 + (s_i + r) * CHUNK_SIZE, sc.u.s3.C_blk + (L_i + r) * CHUNK_SIZE, N_j * sizeof(float));
+          }
+          kda_diag_exact_fallback<scalar_t, D, CHUNK_SIZE>(
+              Aqk_f32, Akk_f32, sc.q_chunk, sc.k_chunk, sc.g_chunk, s_i, L_i);
+        }
+        prev_fast_diag = fast_diag;
+      }
     }
 
     // Step 4 & 5: Convert Aqk -> Aqk_out (lower incl. diag) and solve (I + L)^{-1} in FP32 -> sc.attn2 (BF16)
@@ -2032,14 +2318,14 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
       static_assert(CCOLS == 4);
       for (int64_t row = 0; row < mb_size; ++row) {
         const __m512 vneg_beta = _mm512_set1_ps(-sc.beta_chunk[row]);
-        float* __restrict__ akk_row = sc.Akk_f32 + row * CHUNK_SIZE;
+        float* __restrict__ akk_row = Akk_f32 + row * CHUNK_SIZE;
         Unroll<CCOLS>{}([&](auto col) {
           const int len_qk = std::max(0, std::min((int)row + 1 - (int)col * 16, 16));
           const int len_kk = std::max(0, std::min((int)row - (int)col * 16, 16));
           __m512 vqk = _mm512_setzero_ps();
           if (len_qk > 0) {
             const __mmask16 m_qk = static_cast<__mmask16>((1u << len_qk) - 1u);
-            vqk = _mm512_maskz_loadu_ps(m_qk, sc.Aqk_f32 + row * CHUNK_SIZE + col * 16);
+            vqk = _mm512_maskz_loadu_ps(m_qk, Aqk_f32 + row * CHUNK_SIZE + col * 16);
           }
           _mm256_storeu_si256(
               reinterpret_cast<__m256i*>(Aqk_out + row * CHUNK_SIZE + col * 16), (__m256i)_mm512_cvtneps_pbh(vqk));
@@ -2053,7 +2339,7 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
         });
       }
 
-      solve_tril_fp32_kernel<scalar_t, CHUNK_SIZE>::apply(sc.attn2, sc.Akk_f32, mb_size);
+      solve_tril_fp32_kernel<scalar_t, CHUNK_SIZE>::apply(sc.attn2, Akk_f32, mb_size);
     }
 
     // Emit gl_out = exp(g_last) for inter-chunk state decay
@@ -2062,24 +2348,34 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
         [&](auto col) { _mm512_storeu_ps(gl_out + col * 16, _mm512_fexp_u20_ps(_mm512_loadu_ps(g_last + col * 16))); });
 
     // Step 6: Compute qg = q * exp(G) and k_beta_g = k * beta * exp(G) directly into VNNI2 sc.B_packed, then w = A @
-    // k_beta_g. Reuses d_sub[r] = exp(G[r] - G[s_i]) from Step 3: exp(G[r]) = exp(G[s_i]) * d_sub[r].
+    // k_beta_g. Reuses d_sub[r] = exp(G[r] - d_ref[ci]) from Step 3: exp(G[r]) = exp(d_ref[ci]) * d_sub[r].
     {
       const __m512i vzero = _mm512_setzero_si512();
       const int64_t num_sub_pad = padded_mb_size / BC;
       for (int64_t ci = 0; ci < num_sub_pad; ++ci) {
         const int64_t s_i = ci * BC;
-        const bool has_d = (s_i < mb_size) && sub_has_d[ci];
+        bool has_d = (s_i < mb_size) && sub_has_d[ci];
         __m512 base_exp[COLS16];
         bool all_zero = (s_i >= mb_size);
-        if (has_d) {
-          const float* __restrict__ g_ref = sc.g_chunk + s_i * D;
-          __m512 vmax_g = _mm512_set1_ps(-1e30f);
-          Unroll<COLS16>{}([&](auto c) {
-            __m512 vg = _mm512_loadu_ps(g_ref + c * 16);
-            vmax_g = _mm512_max_ps(vmax_g, vg);
-            base_exp[c] = _mm512_fexp_u20_ps(vg);
-          });
-          all_zero = (_mm512_reduce_max_ps(vmax_g) < -88.0f);
+        if (s_i < mb_size) {
+          // Check if the entire sub-chunk has g < -88 (exp == 0)
+          const float* __restrict__ g_start = sc.g_chunk + s_i * D;
+          __m512 vmax_start = _mm512_set1_ps(-1e30f);
+          Unroll<COLS16>{}([&](auto c) { vmax_start = _mm512_max_ps(vmax_start, _mm512_loadu_ps(g_start + c * 16)); });
+          if (p.A_log != nullptr && _mm512_reduce_max_ps(vmax_start) < -88.0f) {
+            all_zero = true;
+          } else if (has_d) {
+            const float* __restrict__ g_ref = d_ref[ci];
+            __m512 vmin_ref = _mm512_set1_ps(1e30f);
+            Unroll<COLS16>{}([&](auto c) {
+              __m512 vg = _mm512_loadu_ps(g_ref + c * 16);
+              vmin_ref = _mm512_min_ps(vmin_ref, vg);
+              base_exp[c] = _mm512_fexp_u20_ps(vg);
+            });
+            if (_mm512_reduce_min_ps(vmin_ref) < -kMaxDiagSpan) {
+              has_d = false;
+            }
+          }
         }
 
         if (all_zero) {
@@ -2171,6 +2467,16 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
         const scalar_t* __restrict__ v_r1 =
             valid1 ? (p.v + (batch_offset + mb_start + r1) * p.v_strideT + hv * p.v_strideH) : nullptr;
         scalar_t* __restrict__ b_dst = sc.B_packed + kb * D * 2;
+        if (p.v_strideT > D && r0 + 4 < mb_size) {
+          const scalar_t* pf0 = p.v + (batch_offset + mb_start + r0 + 4) * p.v_strideT + hv * p.v_strideH;
+          const scalar_t* pf1 = p.v + (batch_offset + mb_start + r1 + 4) * p.v_strideT + hv * p.v_strideH;
+          Unroll<COLS32>{}([&](auto col) {
+            _mm_prefetch(reinterpret_cast<const char*>(pf0 + col * 32), _MM_HINT_T0);
+            if (r1 + 4 < mb_size) {
+              _mm_prefetch(reinterpret_cast<const char*>(pf1 + col * 32), _MM_HINT_T0);
+            }
+          });
+        }
 
         Unroll<COLS32>{}([&](auto col) {
           __m512i vs0 = vzero;
@@ -2198,7 +2504,7 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
     update_kernel<scalar_t, D>::apply(u_out, sc.u.s6.tmp_f32, mb_size, D, D);
 
     // Step 8: Emit kg_T = (k * exp(G_last - G))^T [D, CHUNK_SIZE]
-    // Reuses d_sub[r] = exp(G[r] - G[s_i]) from Step 3: exp(G_last - G[r]) = exp(G_last - G[s_i]) / d_sub[r].
+    // Reuses d_sub[r] = exp(G[r] - d_ref[mb]) from Step 3: exp(G_last - G[r]) = exp(G_last - d_ref[mb]) / d_sub[r].
     const int MB_pad = padded_mb_size / 16;
     __m256i va[16];
     const __m256i vzero256 = _mm256_setzero_si256();
@@ -2214,13 +2520,11 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
       }
       const int64_t end_r = std::min<int64_t>(s_i + 15, mb_size - 1);
       __m512 vmax_end = _mm512_set1_ps(-1e30f);
-      __m512 vmin_start = _mm512_setzero_ps();
       Unroll<COLS16>{}([&](auto kb) {
         __m512 vgl = _mm512_loadu_ps(g_last + kb * 16);
         vmax_end = _mm512_max_ps(vmax_end, _mm512_sub_ps(vgl, _mm512_loadu_ps(sc.g_chunk + end_r * D + kb * 16)));
-        vmin_start = _mm512_min_ps(vmin_start, _mm512_sub_ps(vgl, _mm512_loadu_ps(sc.g_chunk + s_i * D + kb * 16)));
       });
-      if (_mm512_reduce_max_ps(vmax_end) < -88.0f) {
+      if (p.A_log != nullptr && _mm512_reduce_max_ps(vmax_end) < -88.0f) {
         for (int kb = 0; kb < COLS16; ++kb) {
           scalar_t* __restrict__ kg_dst = kg_out + kb * 16 * CHUNK_SIZE + s_i;
           Unroll<16>{}(
@@ -2228,12 +2532,22 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
         }
         continue;
       }
-      const bool reuse_d = sub_fast_diag[mb] && (_mm512_reduce_min_ps(vmin_start) >= -kMaxDiagSpan);
+      const float* __restrict__ g_ref = d_ref[mb];
+      bool reuse_d = sub_fast_diag[mb] && (g_ref != nullptr);
+      if (reuse_d) {
+        __m512 vmin_ref = _mm512_set1_ps(1e30f);
+        __m512 vmax_ref = _mm512_set1_ps(-1e30f);
+        Unroll<COLS16>{}([&](auto kb) {
+          __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(g_last + kb * 16), _mm512_loadu_ps(g_ref + kb * 16));
+          vmin_ref = _mm512_min_ps(vmin_ref, diff);
+          vmax_ref = _mm512_max_ps(vmax_ref, diff);
+        });
+        reuse_d = (_mm512_reduce_min_ps(vmin_ref) >= -kMaxDiagSpan) && (_mm512_reduce_max_ps(vmax_ref) <= kMaxDiagSpan);
+      }
       for (int kb = 0; kb < COLS16; ++kb) {
         const __m512 vgl = _mm512_loadu_ps(g_last + kb * 16);
         const __m512 vbase =
-            reuse_d ? _mm512_fexp_u20_ps(_mm512_sub_ps(vgl, _mm512_loadu_ps(sc.g_chunk + s_i * D + kb * 16)))
-                    : _mm512_setzero_ps();
+            reuse_d ? _mm512_fexp_u20_ps(_mm512_sub_ps(vgl, _mm512_loadu_ps(g_ref + kb * 16))) : _mm512_setzero_ps();
         scalar_t* __restrict__ kg_dst = kg_out + kb * 16 * CHUNK_SIZE + s_i;
         Unroll<16>{}([&](auto m) {
           const int r = s_i + m;
@@ -2774,8 +3088,8 @@ at::Tensor chunk_kda_cpu(
   const int64_t fused_max_per_thread = div_up(num_tasks, num_threads);
   // Path A1 (Fully Fused): 0 MB global temp memory; ideal when [num_seqs * Hv] achieves >= 90% load balance
   // across threads (e.g. H=64 on 32/64 threads, or batched prefill), or for very short sequences (max_chunks < 4).
-  // Path A2 + B (Wave-Tiled + Dv-Split): caps wave buffer at <= 23.7 MB (below 32 MB glibc mmap threshold &
-  // L2/L3-resident), saturates all threads on intra, and splits inter along Dv when that improves load balance.
+  // Path A2 + B (Wave-Tiled via cpu::Workspace + Dv-Split): L3-resident 2 MB hugepage reuse, saturates all threads
+  // on intra without duplicating KDA intra work, and splits inter along Dv when num_tasks < num_threads.
   const bool use_fused = (num_tasks * 10 >= fused_max_per_thread * num_threads * 9) ||
                          (max_chunks < 4 && num_tasks * 4 >= num_threads * 3);
 
@@ -2836,11 +3150,14 @@ at::Tensor chunk_kda_cpu(
         std::vector<int32_t> wave_offsets;
         const int64_t first_wave_nt = prepare_wave_chunk_indices<kChunkSize>(
             cu_seqlens_ptr, num_seqs, 0, wave_chunks, wave_indices, wave_offsets);
-        at::Tensor wqg = at::empty({first_wave_nt, Hv, 2 * kChunkSize, D}, query.options());
-        at::Tensor u = at::empty({first_wave_nt, Hv, kChunkSize, Dv}, query.options());
-        at::Tensor Aqk = at::empty({first_wave_nt, Hv, kChunkSize, kChunkSize}, query.options());
-        at::Tensor kg_T = at::empty({first_wave_nt, Hv, D, kChunkSize}, query.options());
-        at::Tensor g_last_exp = at::empty({first_wave_nt, Hv, D}, query.options().dtype(at::kFloat));
+
+        cpu::Workspace ws;
+        const size_t off_wqg = ws.reserve<scalar_t>(first_wave_nt * Hv * 2 * kChunkSize * kHeadDim);
+        const size_t off_u = ws.reserve<scalar_t>(first_wave_nt * Hv * kChunkSize * kHeadDim);
+        const size_t off_Aqk = ws.reserve<scalar_t>(first_wave_nt * Hv * kChunkSize * kChunkSize);
+        const size_t off_kg_T = ws.reserve<scalar_t>(first_wave_nt * Hv * kHeadDim * kChunkSize);
+        const size_t off_g_last_exp = ws.reserve<float>(first_wave_nt * Hv * kHeadDim);
+        ws.allocate();
 
         for (int32_t w_start = 0; w_start < max_chunks; w_start += wave_chunks) {
           const int64_t wave_nt = (w_start == 0)
@@ -2851,11 +3168,11 @@ at::Tensor chunk_kda_cpu(
             continue;
           }
           chunk_kda_fwd_intra_kernel_impl<scalar_t, param_t, kHeadDim, kChunkSize>(
-              wqg.data_ptr<scalar_t>(),
-              u.data_ptr<scalar_t>(),
-              Aqk.data_ptr<scalar_t>(),
-              kg_T.data_ptr<scalar_t>(),
-              g_last_exp.data_ptr<float>(),
+              ws.ptr<scalar_t>(off_wqg),
+              ws.ptr<scalar_t>(off_u),
+              ws.ptr<scalar_t>(off_Aqk),
+              ws.ptr<scalar_t>(off_kg_T),
+              ws.ptr<float>(off_g_last_exp),
               p,
               wave_indices.data(),
               wave_nt);
@@ -2864,11 +3181,11 @@ at::Tensor chunk_kda_cpu(
               initial_state.data_ptr<float>(),
               initial_state.stride(0),
               initial_state_indices.data_ptr<int32_t>(),
-              wqg.data_ptr<scalar_t>(),
-              u.data_ptr<scalar_t>(),
-              Aqk.data_ptr<scalar_t>(),
-              kg_T.data_ptr<scalar_t>(),
-              g_last_exp.data_ptr<float>(),
+              ws.ptr<scalar_t>(off_wqg),
+              ws.ptr<scalar_t>(off_u),
+              ws.ptr<scalar_t>(off_Aqk),
+              ws.ptr<scalar_t>(off_kg_T),
+              ws.ptr<float>(off_g_last_exp),
               cu_seqlens_ptr,
               wave_offsets.data(),
               w_start,
