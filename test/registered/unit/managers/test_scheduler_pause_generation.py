@@ -182,7 +182,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.init_request_retirer()
         return scheduler
 
-<<<<<<< HEAD
     def test_normal_loop_honors_pause_state(self):
         """The normal loop must honor pauses without reading retired state."""
         for paused in (False, True):
@@ -193,7 +192,8 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                 scheduler.gracefully_exit = False
                 scheduler._sched_idled = False
                 scheduler.tp_worker = SimpleNamespace(
-                    enable_execution_lookahead=lambda: None
+                    enable_execution_lookahead=lambda: None,
+                    model_runner=SimpleNamespace(live_scale=None),
                 )
                 scheduler.increment_scheduler_iterations = MagicMock()
                 scheduler._record_scheduler_state_for_paused_engine = MagicMock()
@@ -214,12 +214,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                 self.assertEqual(scheduler._sched_idled, not paused)
                 self.assertEqual(scheduler.pause_state.paused, paused)
 
-    def _make_req(self, rid: str, finished: bool = False) -> Req:
-=======
     def _make_req(
         self, rid: str, finished: bool = False, *, return_logprob: bool = False
     ) -> Req:
->>>>>>> upstream/main
         req = Req(
             rid=rid,
             origin_input_text="",

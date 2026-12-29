@@ -21,8 +21,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_mlx_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_mlx_ci(est_time=5, suite="extra-unit-test-mlx")
 
@@ -128,7 +129,7 @@ class TestMetalCaptureProfilerMLX(unittest.TestCase):
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestSchedulerProfilerManagerMPS(unittest.TestCase):
+class TestSchedulerProfilerManagerMPS(CustomTestCase):
     """SchedulerProfilerManager._start_profile handles Metal capture failures.
 
     apply_metal_profiler_patches() dispatches on use_mlx(), which reads
@@ -139,6 +140,7 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
     """
 
     def setUp(self):
+        self.enterContext(get_context().override_server_args(device="mps"))
         patcher = patch(
             "sglang.srt.hardware_backend.mlx.profiler.use_mlx", return_value=False
         )

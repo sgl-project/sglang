@@ -592,7 +592,6 @@ POSITIONAL_FIELD_ORDER = (
     "inkling2_loop_share_cache",
     "inkling2_tool_call_author_name_mode",
     "disaggregation_decode_first_token_stream",
-    "mps_execution_backend",
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
@@ -647,5 +646,6 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_admission_max_wait_ms",
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
+    "mps_execution_backend",
 )
 # fmt: on

@@ -14,25 +14,13 @@ from sglang.kernels import spec
 from sglang.kernels.fused_op import register_cuda_fused_op
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-<<<<<<< HEAD
-from sglang.kernels.spec import (
-    CUDA_ONLY,
-    CapabilityRequirement,
-    DeviceType,
-    KernelBackend,
-    KernelSpec,
-)
-=======
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
->>>>>>> upstream/main
 
-register_kernel(
-    KernelSpec(
-        op="attention.mlx_radix_decode",
-        backend=KernelBackend.AOT,
-        target="sglang.kernels.ops.attention.mlx.radix_attention:radix_decode",
-        capabilities=frozenset({CapabilityRequirement(device=DeviceType.MPS)}),
-    )
+register_op(
+    "attention.mlx_radix_decode",
+    KernelBackend.AOT,
+    capabilities=frozenset({CapabilityRequirement(device=spec.DeviceType.MPS)}),
+    target="sglang.kernels.ops.attention.mlx.radix_attention:radix_decode",
 )
 
 if TYPE_CHECKING:

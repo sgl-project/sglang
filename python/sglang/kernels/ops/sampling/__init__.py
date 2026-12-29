@@ -10,18 +10,15 @@ from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
     CapabilityRequirement,
-    DeviceType,
     KernelBackend,
     PlatformInfo,
 )
 
-register_kernel(
-    KernelSpec(
-        op="sampling.mps_greedy_argmax",
-        backend=KernelBackend.TORCH,
-        target="sglang.kernels.ops.sampling.mps:greedy_argmax",
-        capabilities=frozenset({CapabilityRequirement(device=DeviceType.MPS)}),
-    )
+register_op(
+    "sampling.mps_greedy_argmax",
+    KernelBackend.TORCH,
+    capabilities=frozenset({CapabilityRequirement(device=spec.DeviceType.MPS)}),
+    target="sglang.kernels.ops.sampling.mps:greedy_argmax",
 )
 
 if TYPE_CHECKING:

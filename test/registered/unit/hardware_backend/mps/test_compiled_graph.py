@@ -4,7 +4,7 @@ import gc
 import importlib.util
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -19,6 +19,66 @@ register_mps_ci(est_time=30, suite="extra-unit-test-mps")
     "Requires Torch MPS and MLX",
 )
 class TestCompiledGraph(CustomTestCase):
+    def test_compiled_defaults_respect_explicit_phase_off_switches(self):
+        from sglang.srt.arg_groups.attention_hook import (
+            handle_attention_backend_compatibility,
+        )
+        from sglang.srt.arg_groups.cuda_graph_hook import parse_cuda_graph_config
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+        from sglang.srt.server_args import ServerArgs
+
+        for backend, flags, expected in (
+            ("eager", {}, ("disabled", "disabled")),
+            ("mlx-compiled", {}, ("full", "full")),
+            (
+                "mlx-compiled",
+                {"disable_prefill_cuda_graph": True},
+                ("disabled", "full"),
+            ),
+            ("mlx-compiled", {"disable_decode_cuda_graph": True}, ("full", "disabled")),
+            (
+                "mlx-compiled",
+                {"cuda_graph_backend_decode": "disabled"},
+                ("full", "disabled"),
+            ),
+            ("mlx-compiled", {"disable_cuda_graph": True}, ("disabled", "disabled")),
+            (
+                "mlx-compiled",
+                {"cuda_graph_config": {"decode": {"backend": "disabled"}}},
+                ("full", "disabled"),
+            ),
+        ):
+            with self.subTest(backend=backend, flags=flags):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="mps",
+                    attention_backend="torch_native",
+                    mps_execution_backend=backend,
+                    disable_overlap_schedule=True,
+                    **flags,
+                )
+                args._model_config = MagicMock(is_encoder_decoder=False)
+                parse_cuda_graph_config(args)
+                handle_attention_backend_compatibility(args)
+                config = resolved_view(args).cuda_graph_config
+                self.assertEqual(
+                    (config.prefill.backend, config.decode.backend), expected
+                )
+
+    def test_eager_does_not_load_the_compiled_allocator(self):
+        from sglang.srt.platforms.mps import MpsSRTPlatform
+        from sglang.srt.runtime_context import get_context
+
+        with (
+            get_context().override_server_args(
+                device="mps", mps_execution_backend="eager"
+            ),
+            patch.dict(
+                "sys.modules", {"sglang.srt.hardware_backend.mps.allocator": None}
+            ),
+        ):
+            self.assertIsNone(MpsSRTPlatform().get_paged_allocator_cls())
+
     def test_explicit_pending_kv_matches_exported_mlx_without_committing(self):
         from sglang.kernels.ops.attention.mlx.radix_attention import radix_decode
         from sglang.kernels.ops.attention.mlx.radix_attention_export import (

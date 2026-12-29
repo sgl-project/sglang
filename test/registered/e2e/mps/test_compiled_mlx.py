@@ -236,6 +236,68 @@ class TestPagedCompiledMlxServing(TestCompiledMlxServing):
     "Requires Torch MPS and MLX",
 )
 class TestDefaultCompiledMlxPrefill(CustomTestCase):
+    def test_explicit_graph_off_runs_eager(self):
+        """Explicit phase-off flags must prevent compiled runners and lookahead."""
+        log = self.enterContext(tempfile.TemporaryFile(mode="w+"))
+        process = popen_launch_server(
+            try_cached_model("Qwen/Qwen3-0.6B"),
+            DEFAULT_URL_FOR_TEST,
+            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            env=dict(os.environ, SGLANG_USE_MLX="0"),
+            device="mps",
+            return_stdout_stderr=(log, log),
+            other_args=[
+                "--device",
+                "mps",
+                "--dtype",
+                "bfloat16",
+                "--mps-execution-backend",
+                "mlx-compiled",
+                "--cuda-graph-backend-prefill",
+                "disabled",
+                "--cuda-graph-backend-decode",
+                "disabled",
+                "--context-length",
+                "1024",
+                "--max-total-tokens",
+                "4096",
+                "--max-running-requests",
+                "1",
+                "--page-size",
+                "1",
+                "--mem-fraction-static",
+                "0.6",
+            ],
+        )
+        try:
+            outputs = []
+            for repeat in range(2):
+                response = requests.post(
+                    DEFAULT_URL_FOR_TEST + "/generate",
+                    json={
+                        "input_ids": [42] * 31,
+                        "sampling_params": {
+                            "temperature": 0,
+                            "max_new_tokens": 8,
+                            "ignore_eos": True,
+                        },
+                    },
+                    timeout=180,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                self.assertEqual(len(payload["output_ids"]), 8)
+                outputs.append(payload["output_ids"])
+                if repeat:
+                    self.assertGreater(payload["meta_info"]["cached_tokens"], 0)
+            self.assertEqual(outputs[0], outputs[1])
+        finally:
+            terminate_and_kill_process_tree(process)
+        log.seek(0)
+        output = log.read()
+        self.assertNotIn("CompiledMlxRunner selected", output)
+        self.assertNotIn("Compiled MLX: executions=", output)
+
     def test_uncached_lengths_decode_and_prefix_hit(self):
         from sglang.srt.environ import envs
 

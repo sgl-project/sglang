@@ -102,31 +102,10 @@ logger = logging.getLogger(__name__)
 # (not ``forward_npu``) so the torch_npu *backend* method never collides with
 # the NPU *platform* method.
 BACKEND_METHODS: Dict[KernelBackend, str] = {
-<<<<<<< HEAD
-    KernelBackend.TORCH: "forward_native",
-    KernelBackend.TORCH_COMPILE: "forward_torch_compile",
-    KernelBackend.TRITON: "forward_triton",
-    KernelBackend.JIT: "forward_jit",
-    KernelBackend.AOT: "forward_aot",
-    KernelBackend.CUTE_DSL: "forward_cute_dsl",
-    KernelBackend.FLYDSL: "forward_flydsl",
-    KernelBackend.HELION: "forward_helion",
-    KernelBackend.TLX: "forward_tlx",
-    KernelBackend.KDA: "forward_kda",
-    KernelBackend.CAKE: "forward_cake",
-    KernelBackend.PLUGIN: "forward_plugin",
-    KernelBackend.FLASHINFER: "forward_flashinfer",
-    KernelBackend.DEEPGEMM: "forward_deepgemm",
-    KernelBackend.AITER: "forward_aiter",
-    KernelBackend.HALOPS: "forward_halops",
-    KernelBackend.TORCH_NPU: "forward_torch_npu",
-    KernelBackend.MLX: "forward_mlx",
-=======
     backend: "forward_native"
     if backend is KernelBackend.TORCH
     else f"forward_{backend.name.lower()}"
     for backend in KernelBackend
->>>>>>> upstream/main
 }
 
 _METHOD_BACKEND_LABELS: Dict[str, str] = {
