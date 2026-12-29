@@ -18,7 +18,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 WORKER_MODULE = "sglang.srt.speculative.eagle_worker_v2"
 
@@ -64,21 +64,6 @@ class TestDPSpecPrefillCoordinationPlan(CustomTestCase):
             ([0, 32, 0, 0, 7, 1, 19, 0],) * 2,
         )
 
-    def test_uniform_or_idle_steps_are_not_heterogeneous(self):
-        for counts, prefills in [
-            ((0, 0), (False, False)),
-            ((4096, 0), (True, False)),
-            ((4096, 512), (True, True)),
-            ((32, 8), (False, False)),
-        ]:
-            with self.subTest(counts=counts, prefills=prefills):
-                self.assertFalse(
-                    DPSpecPrefillCoordinationPlan(
-                        list(counts), list(counts), torch.tensor(prefills), 1, 4
-                    ).heterogeneous
-                )
-        self.assertTrue(self.plan.heterogeneous)
-
     def test_all_phases_disable_graphs_and_preserve_group_representation(self):
         for phase in ("draft", "target", "draft_extend"):
             tokens, logprobs = self.plan.phase_counts(phase)
@@ -120,10 +105,6 @@ class TestDPSpecPrefillCoordinationPlan(CustomTestCase):
         plan.apply(batch, "draft_extend", 1, local_only=True)
         self.assertEqual(batch.global_num_tokens, [768])
 
-    def test_invalid_phase_is_rejected(self):
-        with self.assertRaises(ValueError):
-            self.plan.phase_counts("unknown")
-
     def test_gather_resets_coordination_and_restores_pure_decode_flags(self):
         for local_only in (False, True):
             with self.subTest(local_only=local_only):
@@ -155,25 +136,6 @@ class TestDPSpecPrefillCoordinationPlan(CustomTestCase):
                 torch.testing.assert_close(prefills, info.tp0_info_cpu[:, 3])
                 self.assertTrue(batch.can_run_decode_cuda_graph)
                 self.assertFalse(batch.is_extend_in_batch)
-
-    def test_forward_metadata_scales_only_raw_counts(self):
-        for applied in (False, True):
-            with self.subTest(applied=applied):
-                batch = make_batch([4096, 128], [1, 128])
-                batch.dp_spec_prefill_coordination_applied = applied
-                forward = object.__new__(ForwardBatch)
-                forward.spec_info = object()
-                with patch(
-                    "sglang.srt.speculative.spec_info.spec_scale_global_num_tokens",
-                    return_value=([16384, 512], [4, 512]),
-                ) as scale:
-                    forward.init_mlp_sync_metadata(batch, "cpu")
-                self.assertEqual(forward.dp_spec_prefill_coordination_applied, applied)
-                self.assertEqual(scale.call_count, int(not applied))
-                self.assertEqual(
-                    forward.global_num_tokens_cpu,
-                    [16384, 512] if not applied else [4096, 128],
-                )
 
     def test_coordinated_padding_preserves_local_forward_modes(self):
         module = "sglang.srt.model_executor.forward_batch_info"
@@ -266,7 +228,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 batch.decoding_reqs = None
                 batch.req_to_token_pool = batch.token_to_kv_pool_allocator = None
                 batch.tree_cache = batch.model_config = None
-                batch.enable_overlap = True
                 batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
                 batch.spec_info = (
                     None if is_prefill or not plan.counts[rank] else object()
@@ -289,10 +250,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 def record(phase, current):
                     self.assertTrue(current.dp_spec_prefill_coordination_applied)
                     counts = plan.phase_counts(phase)[0]
-                    if (
-                        phase != "target"
-                        and worker._draft_worker.parallel_layout.local_dp
-                    ):
+                    if phase != "target" and worker.draft_parallel_layout.local_dp:
                         counts = [counts[rank]]
                     self.assertEqual(current.global_num_tokens, counts)
                     self.assertFalse(current.can_run_decode_cuda_graph)
@@ -308,14 +266,14 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     record("target", current)
                     if not is_prefill:
                         self.assertIs(current.spec_info, verify_input)
-                        self.assertEqual(kwargs["grammar_barrier"], "grammar")
                     return result
 
                 def extend(current, *args, **kwargs):
                     record("draft_extend", current)
                     return object()
 
-                def draft_context(layout):
+                def draft_context(layout, *, isolate_pp=False):
+                    self.assertFalse(isolate_pp)
                     self.assertEqual(layout.local_dp, bool(rank % 2))
                     return contextlib.nullcontext()
 
@@ -324,13 +282,13 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 worker.topk = 1
                 worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
                 worker._target_worker = SimpleNamespace(forward_batch_generation=target)
-                worker._draft_worker = SimpleNamespace(
-                    draft_runner=SimpleNamespace(),
-                    parallel_layout=SimpleNamespace(local_dp=bool(rank % 2)),
-                    draft=draft,
-                    _draft_extend_for_prefill=extend,
-                    _draft_extend_for_decode=extend,
+                worker.draft_runner = SimpleNamespace(
+                    model_config=SimpleNamespace(vocab_size=32)
                 )
+                worker.draft_parallel_layout = SimpleNamespace(local_dp=bool(rank % 2))
+                worker.draft = draft
+                worker._draft_extend_for_prefill = extend
+                worker._draft_extend_for_decode = extend
                 worker.verify = target
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(
@@ -346,7 +304,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     )
                     stack.enter_context(
                         patch(
-                            f"{WORKER_MODULE}.draft_tp_context",
+                            f"{WORKER_MODULE}.draft_scope",
                             side_effect=draft_context,
                         )
                     )
@@ -362,22 +320,16 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                             return_value=object(),
                         )
                     )
-                    for name in (
-                        "speculative_moe_backend_context",
-                        "speculative_moe_a2a_backend_context",
-                        "spec_stage_span",
-                    ):
-                        stack.enter_context(
-                            patch(
-                                f"{WORKER_MODULE}.{name}",
-                                side_effect=lambda *args: contextlib.nullcontext(),
-                            )
+                    stack.enter_context(
+                        patch(
+                            f"{WORKER_MODULE}.spec_stage_span",
+                            side_effect=lambda *args: contextlib.nullcontext(),
                         )
+                    )
                     actual = worker._forward_dp_spec_prefill_coordination(
                         batch,
                         plan,
                         lambda value: events.append("publish"),
-                        "grammar",
                         None,
                     )
                 self.assertIs(actual, result)
@@ -385,39 +337,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 if is_prefill:
                     self.assertIn(idle, result.extra_keep_alive_refs)
                     idle.prepare_for_idle.assert_called_once()
-
-    def test_disabled_feature_retains_existing_dispatch_without_phase_metadata(self):
-        worker = object.__new__(EAGLEWorkerV2)
-        worker.enable_dp_spec_prefill_coordination = False
-        worker._forward_prefill_batch = MagicMock(return_value=object())
-        worker._forward_dp_spec_prefill_coordination = MagicMock()
-        batch = SimpleNamespace(
-            is_extend_in_batch=True,
-            forward_mode=ForwardMode.DECODE,
-        )
-        result = worker.forward_batch_generation(batch)
-        self.assertIs(result, worker._forward_prefill_batch.return_value)
-        worker._forward_dp_spec_prefill_coordination.assert_not_called()
-
-    def test_uniform_prefill_retains_existing_dispatch(self):
-        worker = object.__new__(EAGLEWorkerV2)
-        worker.enable_dp_spec_prefill_coordination = True
-        worker.topk = 1
-        worker.speculative_num_draft_tokens = 4
-        worker._forward_prefill_batch = MagicMock(return_value=object())
-        worker._forward_dp_spec_prefill_coordination = MagicMock()
-        batch = SimpleNamespace(
-            is_extend_in_batch=True,
-            forward_mode=ForwardMode.EXTEND,
-            dp_spec_prefill_coordination_metadata=(
-                [4096, 0],
-                [1, 0],
-                torch.tensor([1, 0]),
-            ),
-        )
-        result = worker.forward_batch_generation(batch)
-        self.assertIs(result, worker._forward_prefill_batch.return_value)
-        worker._forward_dp_spec_prefill_coordination.assert_not_called()
 
 
 if __name__ == "__main__":

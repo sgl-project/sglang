@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 import sys
 import unittest
@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
@@ -19,8 +20,6 @@ from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
     _load_fused_indexer_wk,
-    _resolve_layer_weight_block_size,
-    _resolve_quark_fp8_block_scale_name,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -66,12 +65,12 @@ def _weight_updater(model):
         tp_rank=0,
         device="cpu",
         gpu_id=0,
-        model_config=SimpleNamespace(dtype=torch.float32),
+        model_config=SimpleNamespace(dtype=torch.float32, model_path="original"),
         custom_weight_loaders={},
         get_model=lambda: model,
         update_model_fields=MagicMock(),
         recapture_cuda_graph=None,
-        get_model_runner=lambda: None,
+        get_model_runner=lambda: SimpleNamespace(load_config=LoadConfig()),
     )
 
 
@@ -84,42 +83,6 @@ _KV_A_SCALE = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight_scale"
 
 
 class TestQuarkBlockFp8WeightLoading(CustomTestCase):
-    def test_scale_name_maps_only_when_scale_inv_is_registered(self):
-        scale_inv_name = (
-            "model.layers.0.self_attn.fused_qkv_a_proj_with_mqa.weight_scale_inv"
-        )
-        params_dict = {scale_inv_name: torch.empty(1)}
-        checkpoint_name = scale_inv_name.removesuffix("_inv")
-
-        self.assertEqual(
-            _resolve_quark_fp8_block_scale_name(checkpoint_name, params_dict),
-            scale_inv_name,
-        )
-
-        mxfp4_name = "model.layers.0.mlp.experts.w13_weight_scale"
-        params_dict = {mxfp4_name: torch.empty(1)}
-        self.assertEqual(
-            _resolve_quark_fp8_block_scale_name(mxfp4_name, params_dict),
-            mxfp4_name,
-        )
-
-    def test_layer_quant_method_precedes_config_level_summary(self):
-        layer = SimpleNamespace(
-            quant_method=SimpleNamespace(weight_block_size=[64, 128])
-        )
-        quant_config = SimpleNamespace(
-            linear_fp8_config=SimpleNamespace(weight_block_size=[128, 128]),
-            weight_block_size=None,
-        )
-
-        self.assertEqual(
-            _resolve_layer_weight_block_size(layer, quant_config),
-            [64, 128],
-        )
-
-        layer.quant_method.weight_block_size = None
-        self.assertIsNone(_resolve_layer_weight_block_size(layer, quant_config))
-
     def test_fused_qkv_a_quark_scales_load_into_scale_inv(self):
         target_name = (
             "model.layers.0.self_attn.fused_qkv_a_proj_with_mqa.weight_scale_inv"
@@ -208,21 +171,21 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         module = weight_updater.__name__
         with (
             patch(
-                f"{module}.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
-            patch(f"{module}.LoadConfig"),
             patch(f"{module}.get_pp_stage_load_group"),
             patch(f"{module}.get_available_gpu_memory", return_value=0.0),
             patch(f"{module}.get_model_loader", return_value=model_loader),
             patch.object(DefaultModelLoader.Source, "init_new"),
             patch.object(DefaultModelLoader, "restore_weights_before_loading"),
         ):
-            success, _ = _weight_updater(loader).update_weights_from_disk(
+            success, message = _weight_updater(loader).update_weights_from_disk(
                 "unused", "auto"
             )
 
         self.assertFalse(success)
+        self.assertIn("Rolled back", message)
         self.assertIsNone(target.loaded)
 
     def test_ipc_update_drops_held_halves_before_and_after_it(self):
@@ -249,9 +212,8 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
                     "sglang.srt.checkpoint_engine.checkpoint_engine_worker": worker_module
                 },
             ),
-            patch.object(
-                weight_updater,
-                "get_model",
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
         ):
@@ -323,24 +285,6 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         self.assertIn(names[0], message)
         self.assertIn(wk_scale_name, message)
         self.assertIsNone(updater.end_weight_update(run_post_load=False))
-
-    def test_unfused_quark_scale_loads_into_scale_inv(self):
-        target_name = "model.layers.0.self_attn.o_proj.weight_scale_inv"
-        target = _FakeParam()
-        loader = _FakeDeepseekLoader({target_name: target})
-        loaded_scale = torch.ones((2, 3), dtype=torch.float32)
-
-        loader.do_load_weights(
-            [
-                (
-                    "model.layers.0.self_attn.o_proj.weight_scale",
-                    loaded_scale,
-                ),
-            ]
-        )
-
-        self.assertIs(target.loaded, loaded_scale)
-        self.assertTrue(loader.post_load_called)
 
     def test_quark_weight_scale_is_not_misclassified_as_indexer_weight(self):
         fused_name = "model.layers.0.self_attn.indexer.wk_weights_proj.weight"

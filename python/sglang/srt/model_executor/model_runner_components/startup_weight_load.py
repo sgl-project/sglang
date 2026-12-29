@@ -45,22 +45,6 @@ _SUPPORTED_ARCHITECTURES = frozenset(
 _SUPPORTED_DTYPES = frozenset({torch.float16, torch.bfloat16})
 
 
-def _get_canonical_model_class(architecture: str):
-    if architecture == "LlamaForCausalLM":
-        from sglang.srt.models.llama import LlamaForCausalLM
-
-        return LlamaForCausalLM
-    if architecture == "Qwen2ForCausalLM":
-        from sglang.srt.models.qwen2 import Qwen2ForCausalLM
-
-        return Qwen2ForCausalLM
-    if architecture == "Qwen3ForCausalLM":
-        from sglang.srt.models.qwen3 import Qwen3ForCausalLM
-
-        return Qwen3ForCausalLM
-    raise ValueError(f"Unsupported startup-overlap architecture: {architecture}")
-
-
 class StartupWeightLoadState(str, enum.Enum):
     CREATED = "created"
     PREPARING = "preparing"
@@ -440,7 +424,10 @@ class StartupWeightLoadManager:
         )
         if (
             resolved_architecture != architecture
-            or resolved_model_class is not _get_canonical_model_class(architecture)
+            # Read from the class itself: a subclass does not inherit support.
+            or not resolved_model_class.__dict__.get(
+                "supports_startup_weight_overlap", False
+            )
         ):
             return "the native SGLang model implementation is required"
         return None

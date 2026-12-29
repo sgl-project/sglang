@@ -71,6 +71,11 @@ class BuildSpec(msgspec.Struct, frozen=True):
     def wrappers(self) -> Tuple[Tuple[str, str], ...]:
         return self.cpp_wrappers + self.cuda_wrappers
 
+    @property
+    def has_device_code(self) -> bool:
+        """Whether the device compiler runs at all; a host-only module never invokes it."""
+        return any(unit.is_cuda for unit in self.translation_units())
+
     def translation_units(self) -> List[TranslationUnit]:
         """What the compiler is actually invoked on.
 
@@ -146,13 +151,16 @@ def _unit_source(files: Tuple[str, ...], defines: Tuple[str, ...]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def resolve_sources(files: List[str] | None) -> Tuple[str, ...]:
+def resolve_sources(files: list[str] | None) -> tuple[str, ...]:
     """Absolute paths pass through; anything else is relative to ``csrc/``."""
+    # Build a list first so concurrent gc.get_objects() cannot crash tuple resize.
     return tuple(
-        str(
-            path.resolve()
-            if path.is_absolute()
-            else (KERNEL_PATH / "csrc" / path).resolve()
-        )
-        for path in map(pathlib.Path, files or [])
+        [
+            str(
+                path.resolve()
+                if path.is_absolute()
+                else (KERNEL_PATH / "csrc" / path).resolve()
+            )
+            for path in map(pathlib.Path, files or [])
+        ]
     )
