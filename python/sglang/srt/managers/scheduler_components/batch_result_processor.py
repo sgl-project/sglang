@@ -851,13 +851,26 @@ class SchedulerBatchResultProcessor:
             for i in range(batch_ids.shape[0]):
                 embeddings[batch_ids[i].item()][token_ids[i].item()] = values[i].item()
         else:
-            keep_tensors = any(
+            keep_rows = [
                 row_still_in_batch
                 and req.encoding_format is not None
                 and req.encoding_format.lower() != "float"
                 for req, row_still_in_batch in zip(batch.reqs, still_in_batch_rows)
-            )
-            if keep_tensors:
+            ]
+            keep_tensors = any(keep_rows)
+            if (
+                keep_tensors
+                and isinstance(embeddings, torch.Tensor)
+                and embeddings.dtype != torch.bfloat16  # NumPy has no bfloat16
+            ):
+                # Rows of one batch tensor share its storage, and pickling a torch
+                # row view serializes that whole storage on every process hop.
+                # NumPy rows pickle as just their own bytes.
+                rows = embeddings.detach().cpu().numpy()
+                embeddings = [
+                    row if keep else row.tolist() for row, keep in zip(rows, keep_rows)
+                ]
+            elif keep_tensors:
                 embeddings = [tensor.detach().cpu() for tensor in embeddings]
             elif isinstance(embeddings, torch.Tensor):
                 embeddings = embeddings.tolist()
@@ -872,7 +885,9 @@ class SchedulerBatchResultProcessor:
     ) -> Union[torch.Tensor, List[float]]:
         if encoding_format is not None and encoding_format.lower() != "float":
             return embedding
-        return embedding.tolist() if isinstance(embedding, torch.Tensor) else embedding
+        if isinstance(embedding, (torch.Tensor, np.ndarray)):
+            return embedding.tolist()
+        return embedding
 
     def move_logprobs_to_cpu(
         self,
