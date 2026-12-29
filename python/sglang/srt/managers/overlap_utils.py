@@ -147,13 +147,11 @@ def pre_upload_prefill_input_ids(batch: ScheduleBatch) -> None:
 
 def resolve_forward_inputs(
     batch: ScheduleBatch, future_map: Optional[FutureMap]
-) -> bool:
+) -> None:
     """Materialize input_ids at forward entry. Two sources:
 
     - Prefill: H2D copy from pinned CPU staging (prefill_input_ids_cpu).
     - Decode/spec_v2: gather from FutureMap (last iter's sampled token).
-
-    return whether a decode graph owns input resolution and sequence-length publication
     """
     # future_map is None for standalone prefill callers (e.g. the LLaDA-Image
     # conditioning stage), which have no deferred relay to flush.
@@ -197,7 +195,6 @@ def resolve_forward_inputs(
     # synchronous (non-overlap) V2 path installs next_draft_input directly.
     if not batch.spec_algorithm.is_none() and get_schedule().launches_before_result:
         future_map._resolve_spec_extras(batch)
-    return False
 
 
 CONFIDENCE_RELAY_RING_LAG: int = 2
