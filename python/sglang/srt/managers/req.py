@@ -700,10 +700,9 @@ class Req(ReqDllmMixin):
         )
         self.return_sampling_logprobs = return_sampling_logprobs
         self.return_sampling_mask = return_sampling_mask
-        filters_sampling = sampling_params.filters_sampling()
-        self.captures_sampling = filters_sampling and (
+        self.captures_sampling = (
             return_sampling_logprobs or return_sampling_mask
-        )
+        ) and sampling_params.filters_sampling()
         self.return_flat_raw_top_logprobs = return_flat_raw_top_logprobs
 
         # Logprobs (return values)
