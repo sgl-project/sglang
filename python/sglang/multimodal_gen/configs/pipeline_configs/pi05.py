@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
@@ -27,6 +27,7 @@ class Pi05PipelineConfig(PipelineConfig):
 
     # OpenPI pi0.5 public checkpoint layout.
     pi05: bool = True
+    enable_subtask_decoding: ClassVar[bool] = False
     paligemma_variant: str = "gemma_2b"
     action_expert_variant: str = "gemma_300m"
     max_token_len: int = 200
