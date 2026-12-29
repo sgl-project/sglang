@@ -158,8 +158,22 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
     // unpack lo/hi gives bf16 pairs but leaves each 32-col group as acc[0] = cols {0-3,8-11,16-19,24-27} and
     // acc[1] = cols {4-7,12-15,20-23,28-31}; bias and per-channel scales are permuted in, the result permuted back.
     const __m512i vlut = _mm512_broadcast_i32x4(_mm_setr_epi8(
-        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, (char)0xC0, (char)0xC1, (char)0xC2, (char)0xC3, (char)0xC4,
-        (char)0xC5, (char)0xC6, (char)0xC7));
+        0x40,
+        0x41,
+        0x42,
+        0x43,
+        0x44,
+        0x45,
+        0x46,
+        0x47,
+        (char)0xC0,
+        (char)0xC1,
+        (char)0xC2,
+        (char)0xC3,
+        (char)0xC4,
+        (char)0xC5,
+        (char)0xC6,
+        (char)0xC7));
     const __m512i vmask_lo4 = _mm512_set1_epi8(0x0F);
     const __m512i vmask_hi4 = _mm512_set1_epi8((char)0xF0);
     const __m512i vidx_acc0 = _mm512_set_epi32(27, 26, 25, 24, 19, 18, 17, 16, 11, 10, 9, 8, 3, 2, 1, 0);
