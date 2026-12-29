@@ -354,6 +354,8 @@ class TestExtendAttention(CustomTestCase):
             encoder_lens,
             sinks if has_sink else None,
             None,  # tree_mask
+            None,  # kv_index_mapping
+            1,  # kv_mapping_page_size
             is_causal,
         )
 
@@ -419,6 +421,64 @@ class TestExtendAttention(CustomTestCase):
                     b_seq_len_extend=extend,
                     kv_from_cache=True,
                 )
+
+    def test_swa_index_mapping_prefix_reads(self):
+        """SWA extend translates full-pool prefix indices before cache reads."""
+        num_heads, head_size, prefix_len, extend_len = 2, 32, 4, 1
+        seq_len = prefix_len + extend_len
+        dtype = torch.bfloat16
+        query = torch.randn(extend_len, num_heads, head_size, dtype=dtype)
+        key_cache = torch.randn(6, num_heads, head_size, dtype=dtype)
+        value_cache = torch.randn_like(key_cache)
+        req_to_token = torch.tensor([[12, 13, 14, 15, 16]], dtype=torch.int32)
+        req_pool_indices = torch.tensor([0], dtype=torch.int64)
+        seq_lens = torch.tensor([seq_len], dtype=torch.int64)
+        extend_seq_lens = torch.tensor([extend_len], dtype=torch.int32)
+        extend_start_loc = torch.tensor([0], dtype=torch.int32)
+        mapping = torch.full((17,), -1, dtype=torch.int64)
+        mapped_tokens = torch.tensor([2, 0, 4, 1, 3], dtype=torch.int64)
+        mapping[12:17] = mapped_tokens
+        output = torch.empty_like(query)
+        sm_scale = 1.0 / (head_size**0.5)
+
+        torch.ops.sgl_kernel.extend_attention_cpu(
+            query,
+            None,
+            None,
+            output,
+            key_cache,
+            value_cache,
+            1.0,
+            1.0,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            extend_seq_lens,
+            extend_start_loc,
+            extend_len,
+            sm_scale,
+            0.0,
+            False,
+            0,
+            None,
+            None,
+            None,
+            mapping,
+            1,
+            True,
+        )
+
+        expected = (
+            scaled_dot_product_attention(
+                query.transpose(0, 1).unsqueeze(0),
+                key_cache[mapped_tokens].transpose(0, 1).unsqueeze(0),
+                value_cache[mapped_tokens].transpose(0, 1).unsqueeze(0),
+                scale=sm_scale,
+            )
+            .squeeze(0)
+            .transpose(0, 1)
+        )
+        torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
 
     def test_extend_attention_large_seq_causal_mask(self):
         self._test_extend_attention_once(
