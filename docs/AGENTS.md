@@ -42,6 +42,7 @@ Run before submitting changes under `docs/`:
 
 ```bash
 node docs/scripts/gen_cookbook_model_index.mjs --check
+python3 docs/scripts/gen_metrics_reference.py --check
 node docs/scripts/check_cookbook_configs.mjs
 cd docs && mint validate && mint broken-links
 ```

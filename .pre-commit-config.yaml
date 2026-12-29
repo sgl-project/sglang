@@ -151,6 +151,12 @@ repos:
         language: system
         files: ^docs/(docs\.json|cookbook/.*\.mdx|src/snippets/cookbook/model-index\.jsx|scripts/gen_cookbook_model_index\.mjs)$
         pass_filenames: false
+      - id: generate-metrics-reference
+        name: regenerate the Production Metrics table from metrics_collector.py
+        entry: python3 docs/scripts/gen_metrics_reference.py
+        language: system
+        files: ^(python/sglang/srt/observability/(metrics_collector|scheduler_stage_metrics)\.py|docs/docs/references/production_metrics\.mdx|docs/scripts/gen_metrics_reference\.py)$
+        pass_filenames: false
       - id: check-registered-tests
         name: validate registered test CI registries
         entry: python3 scripts/lint/check_registered_tests.py
