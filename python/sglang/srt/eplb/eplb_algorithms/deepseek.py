@@ -190,7 +190,11 @@ def rebalance_experts_hierarchical(
 
 
 def _reduce_migrations(
-    previous: np.ndarray, proposed: np.ndarray, weight: np.ndarray, num_gpus: int
+    previous: np.ndarray,
+    proposed: np.ndarray,
+    weight: np.ndarray,
+    num_gpus: int,
+    num_nodes: int,
 ) -> np.ndarray:
     """Keep singleton experts local without increasing any layer's peak load."""
     layers, width = proposed.shape
@@ -263,10 +267,23 @@ def _reduce_migrations(
         if owners[displaced] == b:
             settled[current] = 1
 
-    # Reuse the chosen old slot if the new occupant is also movable.
-    # Each restored slot removes one source and one destination on that rank.
     result = plan[at_slot]
     movable = unique[result]
+    if num_nodes > 1 and num_gpus % num_nodes == 0:
+        per_node = width // num_nodes
+        # Only traffic that already crosses nodes is eligible. A unique old
+        # owner makes the source unambiguous even after the rank swaps.
+        cross = movable & (np.bincount(old, minlength=weight.size)[result] == 1)
+        cross &= old_slot[result] // per_node != slots // per_node
+        dst = slots[cross]
+        ids = result[dst]
+        keys = (weight.ravel()[ids], dst // width)
+        # Within each (layer, load) tie, pair destinations in rank order
+        # with experts in old rank order. No rank changes its load.
+        result[dst[np.lexsort(keys)]] = ids[np.lexsort((old_slot[ids], *keys))]
+
+    # Reuse the chosen old slot if the new occupant is also movable.
+    # Each restored slot removes one source and one destination on that rank.
     original = old_slot[result]
     local = movable & movable[original] & (original // capacity == rank)
     free = movable.copy()
@@ -329,7 +346,7 @@ def rebalance_experts(
         for start in range(0, num_layers, batch):
             part = slice(start, start + batch)
             proposed[part] = _reduce_migrations(
-                old[part], proposed[part], weight[part].numpy(), num_gpus
+                old[part], proposed[part], weight[part].numpy(), num_gpus, num_nodes
             )
     maxlogcnt = logcnt.max().item()
     log2phy: torch.Tensor = torch.full(

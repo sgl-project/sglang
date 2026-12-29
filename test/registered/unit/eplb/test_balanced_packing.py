@@ -126,6 +126,32 @@ class TestLocalityPacking(CustomTestCase):
         )
         self.assertEqual(layout.tolist(), [[0, 2, 1, 0]])
 
+    def test_equal_load_ties_can_avoid_cross_node_transfers(self):
+        gen = torch.Generator().manual_seed(42)
+        counts = torch.randint(0, 8, (1, 8, 64), generator=gen)
+        previous = torch.arange(72).remainder(64).repeat(8, 1)
+
+        def plan(nodes):
+            layout, _, copies = rebalance_experts(
+                counts,
+                num_physical_experts=72,
+                num_local_physical_experts=9,
+                num_groups=None,
+                num_nodes=nodes,
+                algorithm=EplbAlgorithm.deepseek_locality,
+                previous_layout=previous,
+            )
+            loads = (counts[0].double() / copies).gather(1, layout)
+            old = previous.view(8, 2, 36)
+            cross = (layout.view(8, 2, 36, 1) != old.unsqueeze(-2)).all(-1)
+            return loads.view(8, 8, 9).sort(-1).values, cross.sum(-1).sum(-1)
+
+        before, flat_cross = plan(1)
+        after, node_cross = plan(2)
+        self.assertTrue(torch.equal(after, before))
+        self.assertTrue(torch.all(node_cross <= flat_cross))
+        self.assertLess(node_cross.sum(), flat_cross.sum())
+
     def test_migration_savings_preserve_peak_and_replica_indices(self):
         """The inverse must cover every slot exactly once after rank and slot swaps."""
         gen = torch.Generator().manual_seed(17)
