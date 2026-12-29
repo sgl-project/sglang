@@ -45,7 +45,11 @@ def simulation_mode_log_message(mode: SimulationMode) -> str:
 
 
 def _notify_offline_l3_clock(
-    scheduler, *, starting: bool = False, finished: bool = False
+    scheduler,
+    *,
+    starting: bool = False,
+    finished: bool = False,
+    sync_from_leader: bool = False,
 ) -> None:
     if not getattr(scheduler, "enable_hicache_storage", False):
         return
@@ -56,7 +60,8 @@ def _notify_offline_l3_clock(
     backend = getattr(backend, "_backend", backend)
     hook = getattr(backend, "on_offline_clock", None)
     if hook is not None:
-        hook(StateManager.get_global_clock(), starting=starting, finished=finished)
+        clock = 0.0 if sync_from_leader else StateManager.get_global_clock()
+        hook(clock, starting=starting, finished=finished)
 
 
 def _extract_simulation_timing(result):
@@ -830,18 +835,23 @@ class C_SchedulerHook(BaseHook):
                     StateManager.set_last_real_time_ts(now)
             _notify_offline_l3_clock(scheduler)
 
+        def _sync_idle_pp_l3_clock(scheduler) -> None:
+            if (
+                not is_pp_rank_zero()
+                and not scheduler.running_batch.reqs
+                and not any(mb is not None for mb in getattr(scheduler, "mbs", ()))
+            ):
+                _notify_offline_l3_clock(scheduler, sync_from_leader=True)
+
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
+            _sync_idle_pp_l3_clock(self)
             start = time.perf_counter()
             result = original_get_new_batch_prefill(self, *args, **kwargs)
             C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST = (
                 time.perf_counter() - start
             )
             if not is_pp_rank_zero():
-                if not self.running_batch.reqs and not any(
-                    mb is not None for mb in getattr(self, "mbs", ())
-                ):
-                    StateManager.set_global_clock(0.0)
-                    _notify_offline_l3_clock(self)
+                _sync_idle_pp_l3_clock(self)
                 return result
 
             # Accept both a plan wrapper and a direct batch return value.
@@ -888,11 +898,12 @@ class C_SchedulerHook(BaseHook):
             return new_batch
 
         def wrapped_prefetch_kvcache(self, req, *args, **kwargs):
-            original_prefetch_kvcache(self, req, *args, **kwargs)
+            ret = original_prefetch_kvcache(self, req, *args, **kwargs)
             if is_pp_rank_zero():
                 req_stats = request_stats_manager.get_req_stats(req.rid)
                 req_stats.recv_device_hit_len = req.prefix_len
                 req_stats.recv_host_hit_len = req.host_hit_length
+            return ret
 
         def wrapped_run_batch(self, batch, *args, **kwargs):
             record_early_sends = (

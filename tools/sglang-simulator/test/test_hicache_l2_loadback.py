@@ -614,7 +614,7 @@ def test_profile_metrics_use_visible_l2_load_latency(
             batch.reqs[0].output_ids.append(1)
 
         def _prefetch_kvcache(self, *args, **kwargs):
-            return None
+            return getattr(self, "_prefetch_ret", True)
 
         def init_request_dispatcher(self):
             self._request_dispatcher = SimpleNamespace(
@@ -761,6 +761,17 @@ def test_profile_metrics_use_visible_l2_load_latency(
         assert C_SchedulerHook.REQ_DISPATCHER.profile_active is False
         assert backup_stage[0] == 0
         assert pp_local_flushes == ["writing_check:True", "drain_backup"]
+        assert (
+            sched._prefetch_kvcache(
+                SimpleNamespace(rid="r_pp_ticket", prefix_len=256, host_hit_length=64)
+            )
+            is True
+        )
+        ticket_stats = request_stats_manager.get_req_stats("r_pp_ticket")
+        assert (ticket_stats.recv_device_hit_len, ticket_stats.recv_host_hit_len) == (
+            256,
+            64,
+        )
 
 
 @pytest.mark.parametrize(
