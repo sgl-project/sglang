@@ -9,6 +9,10 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_decode_ahead,
+    get_spec_decode_headroom,
+)
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import (
@@ -24,11 +28,17 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
     StateSlots,
+    window_retirement,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.utils import get_num_new_pages
-from sglang.srt.runtime_context import get_disagg, get_memory
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_memory,
+    get_spec,
+    max_speculative_num_draft_tokens,
+)
 from sglang.srt.utils import ceil_align
 
 if TYPE_CHECKING:
@@ -98,6 +108,10 @@ class DecodeLoad(msgspec.Struct, kw_only=True):
 
     active: int
     prebuilt: int
+    # At most this many of them decode at once.
+    max_running: Optional[int] = None
+    # Failed transfers that keep their rows until a deferred release.
+    unreleased: int = 0
     running: Sequence[Req]
     retracted: Iterable[Req]
     credit: Optional[RunningCredit]
@@ -171,6 +185,43 @@ class DecodePreallocator:
         )
         return {name: tails.get(name, max(seq_len, 0)) for name in names}
 
+    def _decode_window_ceilings(self) -> Dict[str, int]:
+        """The most rows of each window a decoding request holds, where a retraction
+        aborts it (no backup) and admission must hold them all back. Empty where a
+        retraction resumes, or the windows are priced otherwise."""
+        if get_disagg().disaggregation_decode_retraction_backup != "none":
+            return {}
+        allocator = self.allocator
+        if (
+            self.tree_cache.supports_prefix_sharing()
+            or not self.bind_window_tails
+            or self.hisparse is not None
+            or shares_memory(allocator)
+            or is_swa_req_ring(allocator)
+            or isinstance(allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+        ):
+            return {}
+        page_size = allocator.page_size
+        retirement = window_retirement(shares_prefixes=False)
+        # The capacity check precedes the step's retirement, so it still counts
+        # the rows the last step committed.
+        committed = 1
+        if get_spec().speculative_algorithm:
+            committed = max_speculative_num_draft_tokens() or 1
+        headroom = get_spec_decode_headroom(page_size)
+        retained = self.storage().retained_window_lengths()
+        return {
+            name: retirement.kept_bound(
+                retained[name],
+                page_size,
+                ahead=retirement.decode_retire_lag + committed,
+                checkpoint_interval=0,
+            )
+            + headroom
+            for name in allocator.window_pool_names()
+            if retained.get(name)
+        }
+
     def demand(
         self,
         req: Req,
@@ -197,6 +248,19 @@ class DecodePreallocator:
             windows = dict.fromkeys(allocator.window_pool_names(), full_tokens)
         if window_tokens is not None:
             windows.update(window_tokens)
+        ceilings = self._decode_window_ceilings() if reserved else {}
+        if ceilings:
+            # The most `_pending_reservations` can hold back for the request, less
+            # what its own length, or the pool, can never reach.
+            reach = ceil_align(
+                pre_alloc_fill_len(req)
+                + req.sampling_params.max_new_tokens
+                + get_decode_ahead(),
+                page_size,
+            )
+            for name, ceiling in ceilings.items():
+                pool, _ = allocator.window_capacity_and_available(name)
+                windows[name] = max(windows[name], min(ceiling, reach, pool))
         # The preallocation binds a request row unless the request holds one.
         request_rows = int(
             bool(allocator.request_allocators) and req.kv.req_pool_idx is None
@@ -335,6 +399,18 @@ class DecodePreallocator:
         )
         return reserved, prebuilt_reserved
 
+    def _window_ceiling_reservation(
+        self, ceiling: int, window_size: int, used: int, load: DecodeLoad
+    ) -> int:
+        # The requests that can decode at once grow to the ceiling; the others, and
+        # failed transfers until their release, keep the tail they were given.
+        held = load.active + load.prebuilt
+        decoding = held if load.max_running is None else min(held, load.max_running)
+        page_size = self.allocator.page_size
+        tail = ceil_align(window_size + page_size - 1, page_size)
+        tails = held - decoding + load.unreleased
+        return max(0, decoding * ceiling + tails * tail - used)
+
     def _window_retractable_lens(self, req: Req) -> Dict[str, int]:
         """What retracting ``req`` frees in each window sub-pool, by name."""
         if not self.bind_window_tails:
@@ -416,10 +492,17 @@ class DecodePreallocator:
             if load.single_windows is None:
                 load.single_windows = self._single_windows(load, clip)
             retained = self.storage().retained_window_lengths()
+            ceilings = self._decode_window_ceilings()
             for name, used in used_windows.items():
-                reserved, prebuilt = self._window_decode_reservations(
-                    retained.get(name) or 0, used, n_active, active, prebuilt_n
-                )
+                if name in ceilings:
+                    prebuilt = 0
+                    reserved = self._window_ceiling_reservation(
+                        ceilings[name], retained[name], used, load
+                    )
+                else:
+                    reserved, prebuilt = self._window_decode_reservations(
+                        retained.get(name) or 0, used, n_active, active, prebuilt_n
+                    )
                 pending_windows[name] = (
                     max(reserved, load.single_windows[name])
                     + prebuilt

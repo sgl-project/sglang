@@ -2467,7 +2467,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> DecodeLoad:
         running = self.scheduler.running_batch.reqs
         transfers = sum(not r.host_staged for r in self.transfer_queue.queue.items())
-        return DecodeLoad(
+        load = DecodeLoad(
             active=len(running)
             + transfers
             + len(self.scheduler.waiting_queue)
@@ -2478,6 +2478,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             credit=credit,
             restore_tokens=restore_tokens,
         )
+        if get_disagg().disaggregation_decode_retraction_backup == "none":
+            load.max_running = self.scheduler.max_running_requests
+            load.unreleased = self.transfer_queue.num_pending_deferred_releases()
+        return load
 
     def _admission_budget(
         self,
