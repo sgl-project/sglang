@@ -1609,11 +1609,10 @@ impl MmSpec {
     /// The spec of the checkpoint at `model_path`; `nemotron` is a
     /// [`sglang_processor::NemotronValues`] as JSON.
     #[staticmethod]
-    #[pyo3(signature = (*, model_path, revision, resample, feature_shm, nemotron))]
+    #[pyo3(signature = (*, model_path, revision, feature_shm, nemotron))]
     fn from_model_dir(
         model_path: &str,
         revision: Option<&str>,
-        resample: MmResample,
         feature_shm: bool,
         nemotron: Option<&str>,
     ) -> pyo3::PyResult<Self> {
@@ -1625,9 +1624,8 @@ impl MmSpec {
         let dir = std::path::Path::new(&config)
             .parent()
             .expect("a file has a parent");
-        let (pipeline, video) =
-            sglang_processor::spec_from_model_dir(dir, resample.into(), nemotron)
-                .map_err(|e| invalid(e.to_string()))?;
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(dir, nemotron)
+            .map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
             feature_shm,
             pipeline,

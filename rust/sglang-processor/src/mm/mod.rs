@@ -157,7 +157,6 @@ impl MmProcessor {
         self.video.as_ref()
     }
 
-    /// Whether the family takes audio items in [`Self::process_media`].
     pub fn takes_audio(&self) -> bool {
         self.family.capabilities().supports(Modality::Audio)
     }
@@ -199,7 +198,8 @@ impl MmProcessor {
 
     /// Expand a prompt for media decoded elsewhere. The n-th placeholder of a
     /// modality takes that modality's n-th item. Video frames are used as given:
-    /// SGLang's frame sampling and pre-resize run only in [`Self::process_media`].
+    /// SGLang's prompt rewrite, frame sampling and pre-resize run only in
+    /// [`Self::process_media`].
     pub fn process_decoded(
         &self,
         input_ids: &[i32],

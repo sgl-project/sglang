@@ -226,7 +226,6 @@ class TestRustMmGate(CustomTestCase):
                     ),
                 )
                 spec = host.resolve_spec()
-                self.assertIsNotNone(spec)
                 self.assertEqual(spec.video is not None, video)
                 if video:
                     self.assertEqual(spec.video.video_token_id, 2)
@@ -254,7 +253,10 @@ class TestRustMmGate(CustomTestCase):
             ("llama4", override, '{"image_token_id": 5}', True),
         )
         for family, name, value, refused in cases:
-            with self.subTest(family=family, **{name: value}):
+            with (
+                self.subTest(family=family, **{name: value}),
+                envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(True),
+            ):
                 spec = model_dir_host(family, **{name: value}).resolve_spec()
                 self.assertEqual(spec is None, refused)
 
@@ -262,12 +264,11 @@ class TestRustMmGate(CustomTestCase):
         """The ids can differ from hf_config's: GLM expands a video into image tokens, the
         renderer sets Inkling's image token, and the tokenizer sets Muse Spark's ids."""
         cases = (
-            ("glm5_next", "aten_u8", dict(im_token_id=1, video_token_id=1)),
-            ("deepseek_v41", "pil", dict(im_token_id=129264)),
-            ("inkling", "pil", dict(im_token_id=-101)),
+            ("glm5_next", dict(im_token_id=1, video_token_id=1)),
+            ("deepseek_v41", dict(im_token_id=129264)),
+            ("inkling", dict(im_token_id=-101)),
             (
                 "muse_spark",
-                "pil",
                 dict(
                     im_token_id=200092,
                     im_start_id=200080,
@@ -278,22 +279,23 @@ class TestRustMmGate(CustomTestCase):
                     audio_end_id=201464,
                 ),
             ),
-            ("kimi_k25", "pil", dict(im_token_id=163605)),
+            ("kimi_k25", dict(im_token_id=163605)),
             (
                 "llama4",
-                "aten_u8",
                 dict(im_token_id=200092, im_start_id=200080, im_end_id=200081),
             ),
         )
-        for family, resample, token_ids in cases:
-            with self.subTest(family=family):
+        for family, token_ids in cases:
+            with (
+                self.subTest(family=family),
+                envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(True),
+            ):
                 self.assertEqual(
                     model_dir_host(family).resolve_spec(),
                     RustMmModelDirSpec(
                         feature_shm=False,
                         model_path="dummy",
                         revision="r1",
-                        resample=resample,
                         token_ids=token_ids,
                     ),
                 )
@@ -307,6 +309,8 @@ class TestRustMmGate(CustomTestCase):
         ):
             with self.subTest(family=family):
                 self.assertIsNone(model_dir_host(family, config=config).resolve_spec())
+        # Its tokenizer has the audio delimiters, and Rust audio is opt-in.
+        self.assertIsNone(model_dir_host("muse_spark").resolve_spec())
 
     def test_nemotron_spec_takes_the_python_processor_values(self):
         """Unset, --context-length is 8192 and hf_config samples 2 fps and 128 frames; the
@@ -326,7 +330,6 @@ class TestRustMmGate(CustomTestCase):
                     feature_shm=False,
                     model_path="dummy",
                     revision="r1",
-                    resample="pil",
                     token_ids=dict(
                         im_token_id=18, im_start_id=19, im_end_id=20, video_token_id=18
                     ),

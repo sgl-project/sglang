@@ -1610,9 +1610,7 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../sglang-processor/tests/fixtures/mm_parity")
             .join(name);
-        let resample = crate::message::config::MmResample::Pil.into();
-        let (pipeline, video) =
-            sglang_processor::spec_from_model_dir(&dir, resample, None).unwrap();
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(&dir, None).unwrap();
         MmSpec {
             feature_shm: false,
             pipeline,
@@ -1644,10 +1642,9 @@ mod tests {
             "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
         });
         let kimi = MmSpec {
-            feature_shm: false,
             pipeline: serde_json::from_value(kimi).unwrap(),
             video: None,
-            audio: None,
+            ..checkpoint("glm-5.3-flash")
         };
         let [glm, kimi, muse] =
             [glm, kimi, muse].map(|spec| MmContext::new(spec, Some(tokenizer())).unwrap());

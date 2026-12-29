@@ -1627,20 +1627,20 @@ class RustServer:
                 max_bytes=spec.max_bytes,
                 max_frames=spec.max_frames,
             )
-        resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
-            spec.resample
-        ]
         if isinstance(spec, RustMmModelDirSpec):
             nemotron = spec.nemotron and msgspec.json.encode(spec.nemotron).decode()
             return ext.MmSpec.from_model_dir(
                 model_path=spec.model_path,
                 revision=spec.revision,
-                resample=resample,
                 feature_shm=spec.feature_shm,
                 nemotron=nemotron,
             )
+        family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
+        resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
+            spec.resample
+        ]
         return ext.MmSpec(
-            family={"qwen_vl": ext.MmFamily.QwenVl}[spec.family],
+            family=family,
             feature_shm=spec.feature_shm,
             image_token_id=spec.image_token_id,
             patch_size=spec.patch_size,

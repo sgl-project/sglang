@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use sglang_processor::dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb};
 use sglang_processor::dynamo_multimodal::image::resize::Resample;
-use sglang_processor::dynamo_multimodal::models::qwen_vl::Resampler;
 use sglang_processor::dynamo_multimodal::processor::Modality;
 use sglang_processor::dynamo_multimodal::processor::{
     DecodedMedia, PositionOutput, TensorData, TextEncoder,
@@ -23,8 +22,8 @@ use sglang_processor::dynamo_multimodal::video_decode::{
 };
 use sglang_processor::dynamo_multimodal::{MmError, content_hash_bytes};
 use sglang_processor::{
-    MmDecoded, MmOutput, MmProcessor, MmVideo, NemotronValues, NoText, SourceFrames, VideoHints,
-    VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
+    MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, NemotronValues, NoText, SourceFrames,
+    VideoHints, VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
 };
 use sha2::{Digest, Sha256};
 
@@ -355,18 +354,8 @@ fn decoded_items_must_fill_the_placeholders() {
     let ids: Vec<i32> = (case["input_ids"].as_array().unwrap().iter())
         .map(|id| id.as_i64().unwrap() as i32)
         .collect();
-    let video = MmDecoded {
-        media: DecodedMedia::Video {
-            rgb: vec![0; 2 * 32 * 32 * 3],
-            height: 32,
-            width: 32,
-            frame_indices: vec![0, 1],
-            fps: 1.0,
-        },
-        hash: 0,
-    };
     let items = vec![
-        video,
+        black_video((32, 32, 1.0), &[0, 1]),
         decode_image(&image).unwrap(),
         decode_image(&image).unwrap(),
     ];
@@ -388,6 +377,10 @@ impl TextEncoder for Texts {
     fn encode(&self, _text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
         Ok(vec![0])
     }
+
+    fn decode(&self, _ids: &[i32]) -> sglang_processor::dynamo_multimodal::Result<String> {
+        Ok("hi<video>there<video>".into())
+    }
 }
 
 /// Values from Python's GLM processor: a request's videos share one token budget, so the
@@ -396,7 +389,7 @@ impl TextEncoder for Texts {
 fn glm_videos_match_python() {
     let dir = fixtures().join("glm-5.3-flash");
     let run = |patch: Value, clips: Value, fps| {
-        let (spec, video) = spec_from_model_dir(&dir, Resampler::AtenU8, None).unwrap();
+        let (spec, video) = spec_from_model_dir(&dir, None).unwrap();
         let spec = spec.merge_patch(patch.as_object().unwrap()).unwrap();
         let hints = VideoHints {
             fps,
@@ -424,18 +417,6 @@ fn glm_videos_match_python() {
     );
 }
 
-/// `--image-processor-backend` can load another class than the checkpoint
-/// declares; the class SGLang loaded picks the resampler.
-#[test]
-fn glm_resampler_follows_the_class_sglang_loaded() {
-    let dir = fixtures().join("glm-5.3-flash");
-    let resolved = spec_from_model_dir(&dir, Resampler::Pil, None);
-    let Ok((ProcessorSpec::Glm5NextImage(spec), _)) = resolved else {
-        panic!("{resolved:?}");
-    };
-    assert_eq!(spec.resample, Resampler::Pil);
-}
-
 /// The Nemotron checkpoint with SGLang's values at `--context-length 16384`.
 fn nemotron(video_target_num_patches: u32) -> (ProcessorSpec, Option<VideoPolicy>) {
     let values = NemotronValues {
@@ -447,7 +428,17 @@ fn nemotron(video_target_num_patches: u32) -> (ProcessorSpec, Option<VideoPolicy
         max_frames: 128,
     };
     let dir = fixtures().join("nemotron-3.5-super-vl");
-    spec_from_model_dir(&dir, Resampler::AtenU8, Some(values)).unwrap()
+    spec_from_model_dir(&dir, Some(values)).unwrap()
+}
+
+/// An item's int64 kwargs, each as `[name, shape, values]`.
+fn kwargs(item: &MmOutputItem) -> Vec<Value> {
+    (item.aux.iter())
+        .map(|(name, tensor)| match &tensor.data {
+            TensorData::I64(values) => json!([name, tensor.shape, values]),
+            _ => panic!("{name} is not int64"),
+        })
+        .collect()
 }
 
 /// A black clip of the `picked` frames.
@@ -479,32 +470,32 @@ fn nemotron_merges_a_requests_videos_as_python() {
         let [item] = &output.items[..] else {
             panic!("{} items", output.items.len());
         };
-        let counts: Vec<(&str, Vec<i64>)> = (item.aux.iter())
-            .map(|(name, tensor)| match &tensor.data {
-                TensorData::I64(values) => (name.as_str(), values.clone()),
-                _ => panic!("{name} is not an int tensor"),
-            })
-            .collect();
         let spans: Vec<u32> = (item.offsets.iter())
             .map(|(start, end)| end - start + 1)
             .collect();
-        Ok((item.feature.shape.clone(), spans, format!("{counts:?}")))
+        Ok(json!([item.feature.shape, spans, kwargs(item)]))
     };
     assert_eq!(
         run(1024, vec![wide(), wide_b]),
-        Ok((
-            vec![7, 3, 384, 672],
-            vec![126; 4],
-            r#"[("frames_per_video", [4, 3]), ("frame_groups", [2, 2])]"#.to_owned()
-        ))
+        Ok(json!([
+            [7, 3, 384, 672],
+            [126, 126, 126, 126],
+            [
+                ["frames_per_video", [2], [4, 3]],
+                ["frame_groups", [2], [2, 2]]
+            ]
+        ]))
     );
     assert_eq!(
         run(0, vec![wide(), portrait()]),
-        Ok((
-            vec![9, 3, 224, 224],
-            vec![24, 25, 16, 16, 17],
-            r#"[("frames_per_video", [4, 5]), ("frame_groups", [2, 3])]"#.to_owned()
-        ))
+        Ok(json!([
+            [9, 3, 224, 224],
+            [24, 25, 16, 16, 17],
+            [
+                ["frames_per_video", [2], [4, 5]],
+                ["frame_groups", [2], [2, 3]]
+            ]
+        ]))
     );
     // Python: "Videos in one request must resize to the same frame size".
     assert_eq!(
@@ -517,35 +508,14 @@ fn nemotron_merges_a_requests_videos_as_python() {
     );
 }
 
-/// A tokenizer with one id per space-separated word.
-struct Words(&'static [&'static str]);
-
-impl TextEncoder for Words {
-    fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
-        (text.split_whitespace())
-            .map(|word| {
-                (self.0.iter().position(|known| *known == word))
-                    .map(|id| id as i32)
-                    .ok_or_else(|| MmError::invalid_input(format!("no id for {word:?}")))
-            })
-            .collect()
-    }
-
-    fn decode(&self, ids: &[i32]) -> sglang_processor::dynamo_multimodal::Result<String> {
-        let words: Vec<&str> = ids.iter().map(|&id| self.0[id as usize]).collect();
-        Ok(words.join(" "))
-    }
-}
-
 /// `nano_nemotron_vl.py`'s text path: each of the request's videos takes the
 /// next `<video>` as the image token (18), and the text between encodes alone.
 #[test]
 fn nemotron_rewrites_one_video_placeholder_per_video() {
     let (spec, video) = nemotron(0);
     let processor = MmProcessor::from_spec(spec, video).unwrap();
-    let words = Words(&["<s>", "hi", "<video>", "there"]);
-    let rewrite = |videos| processor.rewrite_prompt(&[0, 1, 2, 3, 2], videos, &words);
-    assert_eq!(rewrite(2).unwrap(), Some(vec![0, 1, 18, 3, 18]));
+    let rewrite = |videos| processor.rewrite_prompt(&[], videos, &Texts);
+    assert_eq!(rewrite(2).unwrap(), Some(vec![0, 18, 0, 18, 0]));
     assert_eq!(
         rewrite(1).unwrap_err().to_string(),
         "Prompt has 2 video placeholders but 1 video inputs were provided"
@@ -567,7 +537,7 @@ fn nemotron_server_values_replace_the_checkpoint_values() {
             desired_fps: 1.0,
             max_frames: 64,
         };
-        spec_from_model_dir(&dir, Resampler::Pil, Some(values))
+        spec_from_model_dir(&dir, Some(values))
     };
     let (ProcessorSpec::NemotronVl(spec), policy) = resolve(0.0).unwrap() else {
         panic!("a Nemotron spec");
@@ -611,7 +581,7 @@ fn python_only_inputs_are_client_errors() {
     let (spec, video) = nemotron(0);
     let nemotron = MmProcessor::from_spec(spec, video).unwrap();
     let dir = fixtures().join("muse-spark-open-816b-a42b-quark-mxfp4");
-    let (spec, video) = spec_from_model_dir(&dir, Resampler::Pil, None).unwrap();
+    let (spec, video) = spec_from_model_dir(&dir, None).unwrap();
     let muse = MmProcessor::from_spec(spec, video).unwrap();
     let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
     let webm = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
@@ -681,15 +651,7 @@ fn items_bind_as_python_items() {
             .process(ids, &[&image])
             .unwrap();
         (output.items.iter())
-            .map(|item| {
-                let kwargs: Vec<Value> = (item.aux.iter())
-                    .map(|(name, tensor)| match &tensor.data {
-                        TensorData::I64(values) => json!([name, tensor.shape, values]),
-                        _ => panic!("{name} is not int64"),
-                    })
-                    .collect();
-                json!([item.offsets, item.feature.shape, kwargs])
-            })
+            .map(|item| json!([item.offsets, item.feature.shape, kwargs(item)]))
             .collect::<Vec<Value>>()
     };
     let kimi_ids = [

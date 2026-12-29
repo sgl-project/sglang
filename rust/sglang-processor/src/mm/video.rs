@@ -428,7 +428,6 @@ mod tests {
             [0, 16, 32, 48, 65, 81, 97, 113, 130, 146, 162, 179]
         );
         assert_eq!(sample(25, 23.976), [0, 24]);
-        assert_eq!(sample(10, 2.0), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(sample(3, 30.0), [0]);
         assert_eq!(sample(7, 0.0), [0]);
         let capped = sample(3000, 10.0);

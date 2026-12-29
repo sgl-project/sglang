@@ -149,9 +149,6 @@ class RustMmModelDirSpec(msgspec.Struct, frozen=True, kw_only=True):
     feature_shm: bool
     model_path: str
     revision: Optional[str]
-    # The resampler of the class SGLang loaded: --image-processor-backend can
-    # pick another class than the checkpoint declares (see RustMmSpec.resample).
-    resample: str
     # The ``MultimodalProcessorOutput`` ids the family's Python processor sets.
     token_ids: Dict[str, Optional[int]]
     nemotron: Optional[RustMmNemotronSpec] = None
@@ -298,8 +295,6 @@ def _resolve_qwen3_asr_spec(
 def _resolve_nemotron_vl_fields(
     *, processor: Any, hf_config: Any
 ) -> Optional[Dict[str, Any]]:
-    """The values and token ids ``NanoNemotronVLImageProcessor.__init__`` and
-    ``process_mm_data_async`` read; a video expands into image tokens."""
     from sglang.srt.multimodal.processors.nano_nemotron_vl import (
         _resolve_video_sampling,
         _resolve_video_sizing,
@@ -358,14 +353,24 @@ def _resolve_inkling_fields(
     return dict(token_ids=dict(im_token_id=image_token_id))
 
 
-def _resolve_muse_spark_fields(*, processor: Any, hf_config: Any) -> Dict[str, Any]:
-    """The ids ``MuseSpark1xOmniMultimodalProcessor`` reads from its tokenizer
-    and hands the scheduler."""
+def _resolve_muse_spark_fields(
+    *, processor: Any, hf_config: Any
+) -> Optional[Dict[str, Any]]:
     from sglang.srt.hf_transformers import get_tokenizer_from_processor
     from sglang.srt.multimodal.processors.muse_spark_omni import _optional_token_id
 
     tokenizer = get_tokenizer_from_processor(processor)
     token_id = tokenizer.convert_tokens_to_ids
+    audio_start_id = _optional_token_id(tokenizer, "<|soft_audio_start|>")
+    audio_end_id = _optional_token_id(tokenizer, "<|soft_audio_end|>")
+    takes_audio = None not in (audio_start_id, audio_end_id)
+    if takes_audio and not envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.get():
+        # Rust takes 24 kHz WAV and FLAC only; Python resamples every container.
+        logger.warning(
+            "rust server: a muse_spark checkpoint with audio needs "
+            "SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO"
+        )
+        return None
     return dict(
         token_ids=dict(
             im_token_id=token_id("<|patch|>"),
@@ -373,8 +378,8 @@ def _resolve_muse_spark_fields(*, processor: Any, hf_config: Any) -> Dict[str, A
             im_end_id=token_id("<|image_end|>"),
             video_token_id=token_id("<|video|>"),
             audio_token_id=token_id("<|audio|>"),
-            audio_start_id=_optional_token_id(tokenizer, "<|soft_audio_start|>"),
-            audio_end_id=_optional_token_id(tokenizer, "<|soft_audio_end|>"),
+            audio_start_id=audio_start_id,
+            audio_end_id=audio_end_id,
         )
     )
 
@@ -763,13 +768,11 @@ class RustMmProcessor:
         if family.audio_resolver is not None:
             return family.audio_resolver(processor=self._processor, hf_config=hf_config)
         image_processor = getattr(self._processor, "image_processor", None)
-        resample = "pil"  # Rust ignores it for a family without `image_processors`.
-        if family.image_processors:
-            resample = family.image_processors.get(type(image_processor).__name__)
-            if resample is None:
-                return None
+        resample = family.image_processors.get(type(image_processor).__name__)
+        if family.image_processors and resample is None:
+            return None
         if family.model_dir_resolver is not None:
-            return self._resolve_model_dir_spec(family, hf_config, resample)
+            return self._resolve_model_dir_spec(family, hf_config)
         # The Rust pipeline always resizes, rescales by 1/255 and normalizes;
         # Rust's fused normalize constants assume that factor. Anything else
         # would silently produce different features.
@@ -816,10 +819,10 @@ class RustMmProcessor:
             return None
 
     def _resolve_model_dir_spec(
-        self, family: RustMmFamily, hf_config, resample: str
+        self, family: RustMmFamily, hf_config
     ) -> Optional[RustMmModelDirSpec]:
-        """Rust reads the processor settings from the checkpoint, so a server
-        override of them would not reach it."""
+        # Rust reads the processor settings from the checkpoint, so a server
+        # override of them would not reach it.
         overrides = msgspec.json.decode(get_model().json_model_override_args or "{}")
         mm_process_config = get_mm().mm_process_config or {}
         refused = None
@@ -844,7 +847,6 @@ class RustMmProcessor:
             feature_shm=self._use_feature_shm(),
             model_path=self.model_config.model_path,
             revision=self.server_args.revision,
-            resample=resample,
             **fields,
         )
 
@@ -1035,8 +1037,8 @@ class RustMmProcessor:
 def _nemotron_model_kwargs(
     *, spec: RustMmNemotronSpec, item: MultimodalDataItem, input_ids
 ) -> Dict[str, Any]:
-    """The ``model_specific_data`` of ``nano_nemotron_vl.py::_create_visual_items``
-    and ``EVSProcessor.static_size_data_items`` for one item of one request."""
+    # The ``model_specific_data`` of ``nano_nemotron_vl.py::_create_visual_items``
+    # and ``EVSProcessor.static_size_data_items``.
     if not item.is_video():
         # The Rust family refuses SGLang's tile path, so every image is dynamic.
         num_tokens = sum(end - start + 1 for start, end in item.offsets)

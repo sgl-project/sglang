@@ -4,7 +4,6 @@
 use std::path::Path;
 
 use dynamo_multimodal::models::muse_spark::MuseSparkOmniSpec;
-use dynamo_multimodal::models::qwen_vl::Resampler;
 use dynamo_multimodal::registry::{self, ProcessorSpec, build_processor};
 use serde_json::json;
 
@@ -22,19 +21,18 @@ pub struct NemotronValues {
     pub max_frames: u32,
 }
 
-/// The spec of the checkpoint in `dir`, with the image `resample` of the processor SGLang
-/// loaded, and how SGLang samples its videos (`None`: no video). Nemotron needs `nemotron`.
+/// The spec of the checkpoint in `dir`, and how SGLang samples its videos (`None`: no
+/// video). Nemotron needs `nemotron`.
 pub fn spec_from_model_dir(
     dir: &Path,
-    resample: Resampler,
     nemotron: Option<NemotronValues>,
 ) -> Result<(ProcessorSpec, Option<VideoPolicy>), ProcessorError> {
     let spec = registry::spec_from_model_dir(dir).map_err(mm_error)?;
     let (patch, frames) = match (&spec, nemotron) {
-        // `--image-processor-backend` can load another class than the checkpoint declares,
+        // The launch takes only `Glm5NextImageProcessor`, whatever the checkpoint declares,
         // and `glm4v.py` splits `max_image_tokens` across a request's videos.
         (ProcessorSpec::Glm5NextImage(spec), _) => (
-            json!({"resample": resample, "video": {"budget": "split"}}),
+            json!({"resample": "aten_u8", "video": {"budget": "split"}}),
             (spec.planner.video.as_ref()).map(|video| SourceFrames::Glm {
                 fps: video.fps,
                 max_frames: video.max_frames,
@@ -60,19 +58,13 @@ pub fn spec_from_model_dir(
         (ProcessorSpec::NemotronVl(_), None) => return Err("Nemotron needs its values".into()),
         (
             ProcessorSpec::MuseSparkOmni(MuseSparkOmniSpec {
-                video: Some(video),
-                audio: Some(_),
-                ..
+                video: Some(video), ..
             }),
             _,
         ) => (json!({}), Some(SourceFrames::Muse(video.clone()))),
         (ProcessorSpec::MuseSparkOmni(_) | ProcessorSpec::MuseSpark(_), _) => {
-            return Err(
-                "muse_spark: SGLang needs the checkpoint's video and audio settings".into(),
-            );
+            return Err("muse_spark: SGLang needs the checkpoint's video settings".into());
         }
-        // Python resizes the others with one kernel under every `--image-processor-backend`,
-        // so `resample` does not apply.
         _ => (json!({}), None),
     };
     let patch = patch.as_object().expect("every patch is a JSON object");
