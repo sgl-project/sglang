@@ -1,15 +1,11 @@
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 import torch
 from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import (
-    NPUACLFormat,
-    get_grouped_matmul_swiglu_quant,
-    npu_format_cast,
-)
+from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 
 if TYPE_CHECKING:
@@ -194,6 +190,18 @@ class _NPUMoEMethodBase(FusedMoEMethodBase):
     ):
         super().__init__()
         self.quant_config = quant_config
+
+    def restore_weights_before_loading(
+        self, layer: torch.nn.Module, weight_prefix: str
+    ) -> None:
+        """No-op for quantized kernels.
+
+        Only ``NPUUnquantMoEMethod`` needs to restore the ND format tag;
+        quantized variants (W4A8, W4A4, Int8, etc.) either re-quantize from
+        BF16 on every reload or do not use FRACTAL_NZ, so there is nothing
+        to undo here.
+        """
+        return
 
     @staticmethod
     def _set_moe_dispatch_dtype(layer: torch.nn.Module, dtype) -> None:
@@ -444,6 +452,48 @@ class NPUW4A4MXFP4MoEMethod(_NPUMoEMethodBase):
     ) -> None:
         self._validate_weight_prefix(layer, weight_prefix)
 
+        # Only the ascend_ops dispatcher selects the MegaMoE weight layout.
+        from sglang.srt.layers.moe.utils import AscendOpsConfig
+
+        config = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
+        fused = isinstance(config, AscendOpsConfig) and config.uses_fused_op
+        customize_dtype = None
+        if fused:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if (
+                not is_npu_arch35()
+                or config.prefill != "fused_op"
+                or config.decode != "fused_op"
+                or layer.moe_tp_size != 1
+            ):
+                raise ValueError(
+                    "W4A4 MegaMoE requires Arch35, MoE TP=1, and fused_op "
+                    "in both phases because its W2 layout differs from ordinary GMM"
+                )
+            if type(layer.w13_kernel) is not type(layer.w2_kernel):
+                raise ValueError(
+                    "Arch35 W4A4 MegaMoE requires homogeneous W13/W2 formats"
+                )
+            if any(
+                getattr(layer, f"{weight_prefix}_{suffix}", None) is not None
+                for suffix in (
+                    "bias",
+                    "weight_bias",
+                    "scale_bias",
+                    "weight_offset",
+                    "weight_scale_second",
+                )
+            ):
+                raise ValueError("W4A4 MegaMoE requires unbiased MXFP4 expert weights")
+            if type(self.hidden_states_quantizer.quant_dtype) is not int:
+                raise RuntimeError("W4A4 MegaMoE requires the torch_npu FP4 enum")
+            # CANN consumes packed NZ for W13 and unpacked NZ for W2.
+            if weight_prefix == "w2":
+                customize_dtype = torch.float8_e4m3fn
+
         weight = getattr(layer, f"{weight_prefix}_weight")
         if weight.dtype != torch.uint8:
             # Only packed uint8 is an offline checkpoint, not arbitrary dtypes.
@@ -460,9 +510,23 @@ class NPUW4A4MXFP4MoEMethod(_NPUMoEMethodBase):
             )
 
         weight_scale = getattr(layer, f"{weight_prefix}_weight_scale")
-        weight.data, weight_scale.data = prepare_mxfp4_moe_weight(
-            weight.data, weight_scale.data, customize_dtype=None
+        prepared_weight, prepared_scale = prepare_mxfp4_moe_weight(
+            weight.data, weight_scale.data, customize_dtype=customize_dtype
         )
+        if fused:
+            import torch_npu
+
+            weight_format = torch_npu.get_npu_format(prepared_weight)
+            expected_formats = (29, 50, 51) if weight_prefix == "w2" else (29,)
+            if (
+                int(getattr(weight_format, "value", weight_format))
+                not in expected_formats
+            ):
+                raise RuntimeError(
+                    f"W4A4 MegaMoE {weight_prefix} requires NZ format "
+                    f"{expected_formats}, got {weight_format}"
+                )
+        weight.data, weight_scale.data = prepared_weight, prepared_scale
 
         # There is no FP4 dispatch path, including under DeepEP low latency.
         # Keep BF16 dispatch and quantize immediately before each GMM.
@@ -661,7 +725,7 @@ class NPUW4A4Int4MoEMethod(_NPUMoEMethodBase):
 
 
 class _NPUInt8MoEMethod(_NPUMoEMethodBase):
-    def try_apply_fused_gmm1_swiglu(
+    def apply_fused_int8_gmm1_swiglu(
         self,
         quant_info: "AscendQuantInfo",
         hidden_states: torch.Tensor,
@@ -669,21 +733,27 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
         pertoken_scale: Optional[torch.Tensor],
         group_list_type: int,
         swiglu_limit: float,
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        fused_op: Callable,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """Return requantized activations and scales, or None for an empty rank."""
         w4a8 = isinstance(self, NPUW4A8Int8MoEMethod)
-        fused = get_grouped_matmul_swiglu_quant(require_w4a8=w4a8)
         device = hidden_states.device
+        if hidden_states.ndim != 2:
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant requires a 2D activation "
+                f"tensor, got shape {tuple(hidden_states.shape)}"
+            )
         if (
-            fused is None
-            or hidden_states.ndim != 2
-            or hidden_states.shape[0] == 0
-            or expert_tokens is None
+            expert_tokens is None
             or expert_tokens.ndim != 1
             or expert_tokens.device != device
             or expert_tokens.dtype != torch.int64
             or group_list_type not in (0, 1)
         ):
-            return None
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant requires a 1D INT64 expert group list "
+                f"on {device} and group_list_type 0 or 1, got {group_list_type=}"
+            )
 
         weight = quant_info.w13_weight
         weight_scale = quant_info.w13_weight_scale
@@ -696,7 +766,14 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
             or weight_scale is None
             or weight_scale.device != device
         ):
-            return None
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant requires contiguous 3D weights with "
+                f"zero storage offset and matching scales on {device}. Expected "
+                f"{'packed INT32' if w4a8 else 'INT8'} weights, got "
+                f"{weight.dtype} {tuple(weight.shape)} on {weight.device}, "
+                f"offset={weight.storage_offset()}, contiguous={weight.is_contiguous()}, "
+                f"scale device={weight_scale.device if weight_scale is not None else None}"
+            )
 
         experts, k, n = weight.shape
         if w4a8:
@@ -709,13 +786,23 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
             or n % (64 if w4a8 else 32) != 0
             or not 0 < expert_tokens.numel() <= experts
         ):
-            return None
+            raise RuntimeError(
+                "Unsupported grouped_matmul_swiglu_quant dimensions or alignment: "
+                f"{k=}, {n=}, input width={hidden_states.shape[1]}, {experts=}, "
+                f"group list length={expert_tokens.numel()}"
+            )
 
-        if torch.ops.npu.get_npu_format(weight) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
-            return None
+        weight_format = torch.ops.npu.get_npu_format(weight)
+        if weight_format != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant requires FRACTAL_NZ weights, "
+                f"got NPU format {weight_format}"
+            )
 
         if quant_info.w13_weight_bias is not None:
-            return None
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant does not support w13_weight_bias"
+            )
         compensation = quant_info.w13_scale_bias
         fused_kwargs = {}
         if w4a8:
@@ -726,7 +813,12 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
                 or weight_scale.shape[0] != experts
                 or weight_scale.shape[-1] != n
             ):
-                return None
+                raise RuntimeError(
+                    "W4A8 grouped_matmul_swiglu_quant requires w13_scale_bias and "
+                    f"INT64 scales shaped [{experts}, {n}] or [{experts}, groups, {n}]. "
+                    f"Got w13_scale_bias present={compensation is not None}, "
+                    f"scales={weight_scale.dtype} {tuple(weight_scale.shape)}"
+                )
             num_scale_groups = weight_scale.shape[1] if weight_scale.ndim == 3 else 1
             if (
                 num_scale_groups == 0
@@ -735,33 +827,58 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
                 or compensation.dtype != torch.float32
                 or compensation.device != device
             ):
-                return None
+                raise RuntimeError(
+                    "W4A8 grouped_matmul_swiglu_quant requires K divisible by "
+                    "64 * scale groups and FP32 compensation shaped [experts, N] "
+                    f"on {device}. Got {k=}, groups={num_scale_groups}, "
+                    f"compensation={compensation.dtype} {tuple(compensation.shape)} "
+                    f"on {compensation.device}"
+                )
             fused_kwargs["weight_assist_matrix"] = compensation
         elif (
             compensation is not None
             or weight_scale.shape != (experts, n)
             or weight_scale.dtype not in (torch.bfloat16, torch.float16, torch.float32)
         ):
-            return None
+            raise RuntimeError(
+                "W8A8 grouped_matmul_swiglu_quant requires FP16/BF16/FP32 "
+                f"per-channel scales shaped [{experts}, {n}] and no compensation. "
+                f"Got scales={weight_scale.dtype} {tuple(weight_scale.shape)}, "
+                f"w13_scale_bias present={compensation is not None}"
+            )
 
+        rows = hidden_states.shape[0]
         if pertoken_scale is None:
             if hidden_states.dtype not in (torch.float16, torch.bfloat16):
-                return None
-            hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
+                raise RuntimeError(
+                    "grouped_matmul_swiglu_quant requires FP16/BF16 activations "
+                    f"when per-token scales are absent, got {hidden_states.dtype}"
+                )
         else:
-            rows = hidden_states.shape[0]
             if (
                 hidden_states.dtype != torch.int8
                 or pertoken_scale.dtype != torch.float32
                 or pertoken_scale.device != device
                 or pertoken_scale.shape not in ((rows,), (rows, 1))
             ):
-                return None
+                raise RuntimeError(
+                    "grouped_matmul_swiglu_quant requires INT8 activations with "
+                    f"FP32 per-token scales shaped [{rows}] or [{rows}, 1] on "
+                    f"{device}. Got {hidden_states.dtype} activations and "
+                    f"{pertoken_scale.dtype} {tuple(pertoken_scale.shape)} scales "
+                    f"on {pertoken_scale.device}"
+                )
             if pertoken_scale.ndim == 2:
                 pertoken_scale = pertoken_scale.squeeze(-1)
 
+        if rows == 0:
+            return None
+
+        if pertoken_scale is None:
+            hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
+
         group_list = expert_tokens.cumsum(0) if group_list_type == 1 else expert_tokens
-        return fused(
+        return fused_op(
             hidden_states,
             weight,
             weight_scale,
@@ -836,8 +953,17 @@ class NPUW8A8Int8MoEMethod(_NPUInt8MoEMethod):
         # Process weight
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        if prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data):
-            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+        config = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
+        # The stacked weight is dead only when both phases run the fused op;
+        # allgather/alltoallv prefill and low_latency decode consume it.
+        if (
+            prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data)
+            and config is not None
+            and config.prefill == "fused_op"
+            and config.decode == "fused_op"
+        ):
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
             weight.data = npu_format_cast(weight.data)
@@ -943,13 +1069,13 @@ class NPUW4A8Int8MoEMethod(_NPUInt8MoEMethod):
 
         # Process weight
         weight = getattr(layer, f"{weight_prefix}_weight")
-        weight.data = weight.data.transpose(1, 2).contiguous()
         if prepare_mega_moe_arch22_weights(
-            layer, weight_prefix, weight.data, packed_int4=True
+            layer, weight_prefix, weight.data.transpose(1, 2), packed_int4=True
         ):
             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
+            weight.data = weight.data.transpose(1, 2).contiguous()
             weight.data = npu_format_cast(weight.data)
             weight.data = self._pack_to_int32(weight.data)
 
@@ -1208,6 +1334,31 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
     def __init__(self):
         super().__init__(quant_config=None)
         self.matmul = GroupedMatmul()
+
+    def restore_weights_before_loading(
+        self, layer: torch.nn.Module, weight_prefix: str
+    ) -> None:
+        # In-place weight reloads (e.g. RL weight updates from frameworks
+        # such as slime) write ND-linear bytes into the existing w13/w2
+        # storage. If that storage is currently tagged FRACTAL_NZ (set by
+        # process_weights_after_loading), restore the tag to ND first:
+        # MoE kernels would otherwise interpret the new bytes with the NZ
+        # layout and every expert weight would be corrupted. The post-update
+        # process_weights_after_loading re-packs the weights to NZ again.
+        #
+        # We assign weight.data directly instead of copy_(): copying an ND
+        # tensor into FRACTAL_NZ storage is either a no-op or raises
+        # RuntimeError(ERR01007) on Ascend 950.  Since
+        # process_weights_after_loading reallocates weight.data anyway,
+        # the data_ptr change is expected.  ACLGraph callers must treat
+        # update_weights_from_tensor / end_weight_update as a graph-
+        # invalidation boundary (the subsequent process_weights_after_loading
+        # also reallocates, so the graph would need recapture regardless).
+        weight = getattr(layer, f"{weight_prefix}_weight", None)
+        if weight is not None and weight.numel() > 0:
+            weight.data = npu_format_cast(
+                weight.data, NPUACLFormat.ACL_FORMAT_ND
+            )
 
     def process_weights_after_loading(
         self, layer: torch.nn.Module, weight_prefix: str
