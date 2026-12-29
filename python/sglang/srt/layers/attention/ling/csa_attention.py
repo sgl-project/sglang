@@ -8,7 +8,7 @@ from sglang.srt.layers.attention.ling.csa_ops import update_verify_pending
 from sglang.srt.layers.attention.ling.csa_pending import LingCSAPendingCache
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_context import get_kv_layers
-from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.runtime_context import get_spec
 
 
 class LingCSAVerifyWorkspace(msgspec.Struct):
@@ -41,16 +41,11 @@ class LingCSABackend(base.AttentionBackend):
         self.runner_ids = runner.runner_ids
         self.kv_cache_dtype, self.data_type = runner.kv_cache_dtype, runner.dtype
         full_pool = getattr(pool, "full_kv_pool", pool)
-        self.pending_cache = cache = getattr(full_pool, "_indexpool_ring", None)
+        self.pending_cache = cache = full_pool.request_tail_cache
         if not isinstance(cache, LingCSAPendingCache):
             raise RuntimeError("Ling CSA requires a request tail cache")
-        cache.config.validate_page_size(pool.page_size)
-        kernel = get_exec().kernel
-        self.use_fa3 = (
-            kernel.attention_backend != "fa3" and kernel.dsa_decode_backend == "fa3"
-        )
-        self.num_splits = int(get_exec().deterministic.enable_deterministic_inference)
-
+        if pool.page_size != 64 or runner.dtype != torch.bfloat16:
+            raise ValueError("Ling CSA requires page_size=64 and BF16 activations")
         spec = get_spec()
         if spec.speculative_algorithm == "DSPARK":
             self.verify_window = window = spec.speculative_num_draft_tokens
@@ -111,30 +106,7 @@ class LingCSABackend(base.AttentionBackend):
             loc = KVWriteLoc.for_layer(forward_batch, layer)
             layers.layer(layer.layer_id).store_mla(layer, loc, k, k_rope)
         kv = layers.read(layer.layer_id).key()
-        meta = forward_batch.ling_csa_metadata
-        if not self.use_fa3 or not (meta.is_decode or meta.verify_window):
-            return _flash_sparse(q, q_rope, kv, topk_indices, layer.scaling)
-
-        from sglang.kernels.ops.attention.flash_attention import flash_attn_with_kvcache
-
-        lengths = meta.valid_counts
-        cu_k = lengths.cumsum(0, dtype=torch.int32)
-        latent = layer.v_head_dim
-        return flash_attn_with_kvcache(
-            q=q_rope,
-            qv=q,
-            k_cache=kv[:, :, latent:].unsqueeze(1),
-            v_cache=kv[:, :, :latent].unsqueeze(1),
-            page_table=topk_indices,
-            cache_seqlens=lengths,
-            cu_seqlens_q=torch.arange(len(q) + 1, dtype=torch.int32, device=q.device),
-            cu_seqlens_k_new=torch.nn.functional.pad(cu_k, (1, 0)),
-            max_seqlen_q=1,
-            softmax_scale=layer.scaling,
-            causal=True,
-            softcap=layer.logit_cap,
-            num_splits=self.num_splits,
-        )
+        return _flash_sparse(q, q_rope, kv, topk_indices, layer.scaling)
 
     forward_decode = forward_extend
 

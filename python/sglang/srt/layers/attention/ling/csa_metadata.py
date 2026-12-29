@@ -4,8 +4,6 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.layers.attention.dsa.utils import compute_dsa_seqlens
-
 
 class LingCSAWritePlan(msgspec.Struct):
     # Members index the flattened carried blocks followed by this chunk.
@@ -54,7 +52,6 @@ def _extend_write_plan(batch_size, prefixes, lengths, active, ratio, device):
 
 class LingCSAIndexerMetadata:
     def __init__(self, batch, config, table, generations, query_rows, window=0):
-        self.config = config
         self.request_slots = slots = batch.req_pool_indices
         self.request_generations = generations[slots]
         self.verify_window = window
@@ -109,13 +106,6 @@ class LingCSAIndexerMetadata:
         pages = table[slots[:, None], starts] // 64
         pages = torch.where(starts < lengths[:, None] + window, pages, 0)
         self.real_page_table = pages.repeat_interleave(window, 0) if window else pages
-
-    @property
-    def valid_counts(self):
-        c = self.config
-        return compute_dsa_seqlens(
-            self.visible_lengths, c.token_budget, c.compress_ratio
-        )
 
 
 def metadata_for_batch(batch, backend, layer_id, rows):
