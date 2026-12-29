@@ -26,11 +26,14 @@ _L20_CONFIGS = [
 ]
 
 
+def _config_table():
+    return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+
+
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-    return next(cfg for limit, cfg in table if total_q <= limit)
+    return next(cfg for limit, cfg in _config_table() if total_q <= limit)
 
 
 @triton.jit
@@ -800,7 +803,8 @@ def sparse_gqa_decode_splitk_triton(
     return out
 
 
-@triton.jit
+# slot_rows and st_m vary per batch; do not recompile on them.
+@triton.jit(do_not_specialize=["slot_rows", "st_m"])
 def _resolve_prefill_slots(
     indices,
     slots,
@@ -924,6 +928,27 @@ def sparse_gqa_paged_prefill_triton(
         num_stages=stages,
     )
     return out
+
+
+def precompile_sparse_gqa_paged_prefill(
+    k_cache, v_cache, num_q_heads: int, head_dim: int, topk: int, q_dtype, offsets_dtype
+) -> None:
+    """Run every tile config of ``_get_best_config`` once, on rows that select nothing."""
+    device = k_cache.device
+    kv_lens = torch.zeros(1, dtype=torch.int32, device=device)
+    slot_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    for total_q in [1] + [limit + 1 for limit, _ in _config_table()[:-1]]:
+        sparse_gqa_paged_prefill_triton(
+            torch.zeros((total_q, num_q_heads, head_dim), dtype=q_dtype, device=device),
+            k_cache,
+            v_cache,
+            slot_table,
+            torch.full((total_q, topk), -1, dtype=torch.int32, device=device),
+            torch.tensor([0, total_q], dtype=offsets_dtype, device=device),
+            kv_lens,
+            1.0,
+            max_q=total_q,
+        )
 
 
 @triton.jit
