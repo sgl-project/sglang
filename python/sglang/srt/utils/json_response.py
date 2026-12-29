@@ -3,6 +3,7 @@
 import dataclasses
 import importlib
 import json
+from collections import defaultdict
 from enum import Enum
 from typing import Any, Dict, List, Union
 
@@ -83,14 +84,14 @@ class CumulativeRowsEncoder:
 
     def __init__(self, field: str):
         self._field = field
-        self._rows: Dict[str, List[meteorjson.Fragment]] = {}
+        self._rows: Dict[str, List[meteorjson.Fragment]] = defaultdict(list)
 
     def encode(self, out: Dict[str, Any]) -> Dict[str, Any]:
         meta_info = out["meta_info"]
         rows = meta_info.get(self._field)
         if rows is None:
             return out
-        encoded = self._rows.setdefault(meta_info["id"], [])
+        encoded = self._rows[meta_info["id"]]
         encoded.extend(
             meteorjson.Fragment(dumps_json(row)) for row in rows[len(encoded) :]
         )

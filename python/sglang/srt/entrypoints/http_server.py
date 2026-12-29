@@ -1039,8 +1039,11 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             # normalizes a copy leaves it unset, which reads as a batch.
             done_sent = False
             mask_rows = None
+            returns_mask = obj.return_sampling_mask
+            if isinstance(returns_mask, list):
+                returns_mask = any(returns_mask)
             if (
-                obj.return_sampling_mask
+                returns_mask
                 and not _global_state.tokenizer_manager.incremental_streaming_output
             ):
                 mask_rows = CumulativeRowsEncoder("output_sampling_mask_logprobs")
