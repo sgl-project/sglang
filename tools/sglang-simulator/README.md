@@ -773,6 +773,16 @@ The Autobench trace format uses timestamps in milliseconds:
 Random and ShareGPT workloads are also supported by the runner API and serving
 benchmark paths.
 
+## Attention–FFN disaggregation (AFD)
+
+SGLang Simulator includes a native single-process `AFDTimePredictor` powered by
+a pure-Python discrete event-graph model (`VirtualAFDAdapter`) and cached live
+`aisimulate` pricing. Add a top-level `"afd"` block to a standard `aisimulate`
+simulator config (see `examples/sim_configs/aisimulate_afd_silicon.json`) to
+run AFD directly on `main` with ordinary `launch_server` and zero external
+runtime checkout dependency. See [AFD.md](AFD.md) for usage, cost contracts,
+and scope.
+
 ## Validation
 
 Run the CPU compatibility and unit tests from the repository root, with the

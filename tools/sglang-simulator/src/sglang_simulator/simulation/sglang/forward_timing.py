@@ -132,6 +132,10 @@ class ForwardTiming:
     blocked_load_wall: float = 0.0
     ignore_cpu_overhead: bool = False
     synchronized: bool = False
+    compute_start: float = 0.0
+    uses_virtual_event_time: bool = False
+    request_completion_offsets: dict[str, float] | None = None
+    afd_step_summary: dict | None = None
 
     def record(self, *args, **kwargs):
         # An async D2H worker may still be recording the native copy event.

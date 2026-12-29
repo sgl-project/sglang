@@ -1,3 +1,4 @@
+from sglang_simulator.time_predictor.afd import AFDTimePredictor
 from sglang_simulator.time_predictor.base import (
     InferTimePredictor,
     ScheduleBatch,
@@ -10,6 +11,7 @@ __all__ = (
     "ScheduleRequest",
     "ScheduleBatch",
     "InferTimePredictor",
+    "AFDTimePredictor",
     "AISimulateTimePredictor",
     "MLTimePredictor",
     "ReplayTimePredictor",
