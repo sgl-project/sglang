@@ -27,9 +27,10 @@ import logging
 import math
 import time
 import uuid
+from http import HTTPStatus
 from typing import TYPE_CHECKING, AsyncGenerator, List, Optional, Union
 
-from fastapi import Request, WebSocket
+from fastapi import HTTPException, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
 
 from sglang.srt.entrypoints.openai.audio_chunking import split_audio_energy_aware
@@ -473,6 +474,23 @@ class OpenAIServingTranscription(OpenAIServingBase):
             background=self.tokenizer_manager.create_abort_task(adapted_request),
         )
 
+    def _streaming_http_error(self, *, status: int, message: str) -> str:
+        return self.create_streaming_error_response(
+            message=message,
+            err_type=status.name if isinstance(status, HTTPStatus) else str(status),
+            status_code=status,
+        )
+
+    def _abort_error(self, finish_reason: dict) -> Optional[str]:
+        if finish_reason["type"] != "abort":
+            return None
+        status = finish_reason.get("status_code")
+        if status is None or not 400 <= status < 600:
+            return None
+        return self._streaming_http_error(
+            status=status, message=finish_reason.get("message", "Generation aborted.")
+        )
+
     async def _generate_transcription_stream(
         self,
         adapted_request: GenerateReqInput,
@@ -508,6 +526,9 @@ class OpenAIServingTranscription(OpenAIServingBase):
                 adapted_request, raw_request
             ):
                 finish_reason = content["meta_info"]["finish_reason"]
+                if finish_reason and (error := self._abort_error(finish_reason)):
+                    yield f"data: {error}\n\n"
+                    break
                 finish_reason_type = finish_reason["type"] if finish_reason else None
 
                 chunk_text = content.get("text", "")
@@ -598,7 +619,8 @@ class OpenAIServingTranscription(OpenAIServingBase):
         Chunks are transcribed sequentially (one streaming request at a
         time, like ``_generate_chunked_asr_stream``), so the client sees
         the transcript in audio order with a single finish frame after the
-        last chunk. The first abnormal chunk finish_reason (length/abort)
+        last chunk. Scheduler errors end the stream immediately.
+        Otherwise, the first abnormal chunk finish_reason (length/abort)
         wins so a truncated non-final chunk isn't masked by later chunks
         stopping cleanly. Fused auto-detect applies per chunk; the reported
         language is the first non-empty chunk's detection. Disconnect is
@@ -645,6 +667,11 @@ class OpenAIServingTranscription(OpenAIServingBase):
                     in_flight, raw_request
                 ):
                     finish_reason = content["meta_info"]["finish_reason"]
+                    if finish_reason and (error := self._abort_error(finish_reason)):
+                        in_flight = None
+                        yield f"data: {error}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
                     chunk_finish_reason = (
                         finish_reason["type"] if finish_reason else None
                     )
@@ -794,6 +821,12 @@ class OpenAIServingTranscription(OpenAIServingBase):
 
         except asyncio.CancelledError:
             raise
+        except HTTPException as e:
+            # Each ASR chunk runs non-streaming, so a scheduler refusal raises.
+            error = self._streaming_http_error(
+                status=e.status_code, message=str(e.detail)
+            )
+            yield f"data: {error}\n\n"
         except Exception as e:
             logger.exception("[streaming_asr] unrecoverable error")
             error = self.create_streaming_error_response(str(e))
