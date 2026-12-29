@@ -290,6 +290,53 @@ class TestMonokernelFramework(CustomTestCase):
             widths=WIDTHS, tokens_per_request=6, sizes=[1, 2, 3, 4, 8]
         )
         self.assertEqual(sizes, [1, 2, 3, 4, 8])
+        # without padding, sparse widths keep existing exact sizes and union covered ones
+        exact = covered_capture_sizes(
+            widths=(1, 8, 96),
+            tokens_per_request=8,
+            sizes=list(range(1, 13)),
+            preserve_existing=True,
+        )
+        self.assertEqual(exact, list(range(1, 13)))
+        partial_exact = covered_capture_sizes(
+            widths=(8, 16, 96),
+            tokens_per_request=8,
+            sizes=[1, 3, 12],
+            preserve_existing=True,
+        )
+        self.assertEqual(partial_exact, [1, 2, 3, 12])
+
+    def test_handle_monokernel_preserves_exact_decode_sizes_when_padding_disabled(self):
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[ARCH], model_type="fake"),
+            dtype="bfloat16",
+        )
+        exact_graph = with_phase(
+            default_cuda_graph_config(),
+            Phase.DECODE,
+            backend=Backend.FULL,
+            bs=list(range(1, 13)),
+            max_bs=12,
+        )
+        for disable_padding, want_bs in (
+            (True, list(range(1, 13))),
+            (False, [1, 2, 4, 6, 12]),
+        ):
+            with self.subTest(disable_cuda_graph_padding=disable_padding):
+                sa = server_args(disable_cuda_graph_padding=disable_padding)
+                declare_resolution(sa, "cuda_graph_hook", cuda_graph_config=exact_graph)
+                with (
+                    patch.object(binding, "model_config_of", return_value=model_config),
+                    patch.object(binding, "device_isa", return_value="gfx950"),
+                ):
+                    binding.handle_monokernel(sa)
+                self.assertEqual(
+                    resolving_view(sa).cuda_graph_config.decode.bs, want_bs
+                )
 
     def test_the_switch_routes_by_graph_key(self):
         lm, _ = switched()
