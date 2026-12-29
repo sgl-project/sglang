@@ -81,10 +81,16 @@ class TestSSA2(CustomTestCase):
 
     def test_partial_query_tile_omitted_mass(self):
         """An odd count of K64 blocks must retain the last half of a Q128 tile."""
-        blocks, keep = 3375, 844
-        qkv = torch.zeros((60, 45, 80, 8, 3, 128), device="cuda", dtype=torch.bfloat16)
+        frame_tokens = 45 * 80
+        blocks, keep = 63 * frame_tokens // 64, 886
+        qkv = torch.zeros((blocks * 64, 8, 3, 128), device="cuda", dtype=torch.bfloat16)
         qkv[..., 2, :].fill_(1)
-        plan = ssa2_prepare(qkv, keep)
+        plan = ssa2_prepare(
+            qkv, keep, frame_tokens=frame_tokens, temporal_anchors=False
+        )
+        # All scores tie. Any forced temporal block would displace an early ID.
+        first = torch.arange(keep, device=qkv.device, dtype=torch.int32)
+        self.assertTrue(torch.equal(plan.indices, first.expand_as(plan.indices)))
         # With zero logits, each omitted token contributes exactly one to the
         # normalizer. Padded keys and queries must contribute nothing.
         tail = plan.missed_lse[:, -64:]

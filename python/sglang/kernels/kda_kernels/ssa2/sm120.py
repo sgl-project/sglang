@@ -877,7 +877,7 @@ def _select(
     Keep,
     C,
     CB,
-    PF,
+    PF: tl.constexpr,
     NORM,
     BLOCK: tl.constexpr,
     COMPACT: tl.constexpr,
@@ -890,7 +890,9 @@ def _select(
     h = tl.program_id(1)
     idx = tl.arange(0, BLOCK)
     valid = idx < CB
-    if BLOCK <= 256:
+    if PF == 0:
+        s = tl.load(F + SCO + (h * CB + blk) * CB + idx, valid, -float("inf"))
+    elif BLOCK <= 256:
         s = tl.load(F + SCO + (h * CB + blk) * CB + idx, valid, -float("inf"))
         prot = tl.zeros((BLOCK,), tl.int1)
         for jj in tl.static_range(12):
@@ -1003,7 +1005,7 @@ def _select_split(
     Keep,
     C,
     CB,
-    PF,
+    PF: tl.constexpr,
     B0: tl.constexpr,
     B1: tl.constexpr,
     COMPACT: tl.constexpr,
@@ -1020,15 +1022,16 @@ def _select_split(
     v0 = i0 < CB
     v1 = i1 < CB
 
-    j = tl.arange(0, 16)
-    cell = tl.load(OQ + h * C * 16 + blk * 64 + (j & 3) * 16 + 8, j < 12, 0).to(
-        tl.int32
-    )
-    tgt = cell + (j // 4 - 1) * PF * 16
-    protected = (j < 12) & (tgt >= 0) & (tgt < C * 16)
-    col = tl.load(Inv + h * C * 16 + tgt, protected, 0).to(tl.int32)
-    tl.store(F + SCO + row + col, float("inf"), protected)
-    tl.debug_barrier()
+    if PF:
+        j = tl.arange(0, 16)
+        cell = tl.load(OQ + h * C * 16 + blk * 64 + (j & 3) * 16 + 8, j < 12, 0).to(
+            tl.int32
+        )
+        tgt = cell + (j // 4 - 1) * PF * 16
+        protected = (j < 12) & (tgt >= 0) & (tgt < C * 16)
+        col = tl.load(Inv + h * C * 16 + tgt, protected, 0).to(tl.int32)
+        tl.store(F + SCO + row + col, float("inf"), protected)
+        tl.debug_barrier()
     s0 = tl.load(F + SCO + row + i0, v0, -float("inf"))
     s1 = tl.load(F + SCO + row + i1, v1, -float("inf"))
     b0 = s0.to(tl.int32, bitcast=True)
@@ -1801,13 +1804,27 @@ class Runner:
         compiled, g0, g1, g2, function, metadata = entry
         compiled.run(g0, g1, g2, stream, function, metadata, None, None, None, *args)
 
-    def run(self, qkv, basis, keep, sq, sk, sv, iq, ik, ids, missed, lse):
-        t, y, x, h = qkv.shape[:4]
-        n = t * y * x
+    def run(
+        self,
+        qkv,
+        basis,
+        keep,
+        sq,
+        sk,
+        sv,
+        iq,
+        ik,
+        ids,
+        missed,
+        lse,
+        frame_tokens,
+        temporal_anchors,
+    ):
+        n, h = qkv.shape[:2]
         cb = n >> 6
         c = n >> 4
         h2 = h << 1
-        spatial = y * x
+        spatial = frame_tokens
         pf = spatial >> 4
         step = (n + 1023) >> 10
         ns = (n + step - 1) // step
@@ -2259,6 +2276,7 @@ class Runner:
                 8,
                 score_stages,
             )
+        anchor_pf = pf if temporal_anchors else 0
         if select_covnorm:
             # This family is already sequential.  Producing covariance before
             # selection lets the selector normalize it without another launch.
@@ -2298,7 +2316,7 @@ class Runner:
                     keep,
                     c,
                     cb,
-                    pf,
+                    anchor_pf,
                     SB0,
                     SB1,
                     compact,
@@ -2310,7 +2328,7 @@ class Runner:
                     28,
                     n,
                     h,
-                    spatial,
+                    anchor_pf,
                     keep,
                     SB0,
                     SB1,
@@ -2347,7 +2365,7 @@ class Runner:
                     keep,
                     c,
                     cb,
-                    pf,
+                    anchor_pf,
                     norm,
                     BLK,
                     compact,
@@ -2360,7 +2378,7 @@ class Runner:
                     8,
                     n,
                     h,
-                    spatial,
+                    anchor_pf,
                     keep,
                     compact,
                     short_list,

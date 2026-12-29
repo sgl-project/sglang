@@ -18,9 +18,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_att
 _SCALE = 128**-0.5
 
 
-def _pack(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, grid: tuple[int, int, int]
-) -> torch.Tensor:
+def _pack(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Reuse a packed Ulysses allocation when the three views are interleaved."""
     n, h, d = q.shape
     if (
@@ -33,8 +31,8 @@ def _pack(
         == k.untyped_storage().data_ptr()
         == v.untyped_storage().data_ptr()
     ):
-        return q.as_strided((n, h, 3, d), (h * 3 * d, 3 * d, d, 1)).view(*grid, h, 3, d)
-    return torch.stack((q, k, v), dim=2).view(*grid, h, 3, d)
+        return q.as_strided((n, h, 3, d), (h * 3 * d, 3 * d, d, 1))
+    return torch.stack((q, k, v), dim=2)
 
 
 @lru_cache(maxsize=1)
@@ -124,13 +122,12 @@ def video_attention(
     """
     from sglang.srt.runtime_context import get_stream
 
-    if sinks is not None:
-        # Keep complete frames for the temporal neighbours. The residual
-        # frames join the dense suffix as both queries and keys.
-        frames, height, width = grid
-        period = 64 // math.gcd(height * width, 64)
-        grid = (frames - frames % period, height, width)
     n = math.prod(grid)
+    frame_tokens = grid[1] * grid[2]
+    if sinks is not None:
+        # Base uses every complete video block, including blocks in the last
+        # frame. F sampling still needs the original frame stride.
+        n -= n % 64
     q_heads, kv_heads = q.shape[1], k.shape[1]
     chunk = 8 if sinks is not None else q_heads
     group = q_heads // kv_heads
@@ -147,7 +144,7 @@ def video_attention(
         or (sinks is None and group != 1)
         or not n < valid_tokens <= q.shape[0]
         or n % 64
-        or grid[1] * grid[2] % 16
+        or frame_tokens % 16
         or not 12 <= keep < blocks
         or chunk * blocks * blocks >= 2**31
         or (
@@ -197,9 +194,11 @@ def video_attention(
             kv = slice(start // group, (start + chunk) // group)
             q_part = q[:n, heads]
             packed = _pack(
-                q_part, k[:n, kv].expand_as(q_part), v[:n, kv].expand_as(q_part), grid
+                q_part, k[:n, kv].expand_as(q_part), v[:n, kv].expand_as(q_part)
             )
-            plan = ssa2_prepare(packed, keep)
+            plan = ssa2_prepare(
+                packed, keep, frame_tokens=frame_tokens, temporal_anchors=sinks is None
+            )
             selected, lse, centering = _selected(plan)
             if start == 0:
                 current.wait_stream(aux)

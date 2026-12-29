@@ -258,7 +258,9 @@ def _select(
     # selection, so patch the protected keys in place for every wide row.
     # Avoiding twelve BLOCK-wide equality vectors is especially useful for
     # the 4096-lane selector used by the longest measured sequences.
-    if BLOCK >= 1024:
+    if PF == 0:
+        ukey = tl.load(srow + idx, valid, 0.0).to(tl.uint32, bitcast=True)
+    elif BLOCK >= 1024:
         a_ = tl.arange(0, 16)
         cell = tl.load(
             OQ + OOFF + h * C * 16 + blk * 64 + (a_ % 4) * 16 + 8, a_ < 12, 0
@@ -1528,13 +1530,20 @@ class Runner:
         hist = scratch[hist_off:]
         state = scratch[state_off:]
         counts = scratch[count_off:]
-        common_protect = (score, soff, order, ord_i, inv, c, cb, pf)
-        if hot:
-            self._raw(P, 40, common_protect)
-        else:
-            self._lau(
-                P, 40, _wide_protect, (cb, nrow // cb), common_protect, (), num_warps=1
-            )
+        if pf:
+            common_protect = (score, soff, order, ord_i, inv, c, cb, pf)
+            if hot:
+                self._raw(P, 40, common_protect)
+            else:
+                self._lau(
+                    P,
+                    40,
+                    _wide_protect,
+                    (cb, nrow // cb),
+                    common_protect,
+                    (),
+                    num_warps=1,
+                )
         for p, shift in enumerate((24, 16, 8, 0)):
             first = p == 0
             clear_args = (hist, state, keep, nrow)
@@ -1614,9 +1623,8 @@ class Runner:
                 num_warps=4,
             )
 
-    def _mkplan(self, shape, keep):
-        t, y, x, h = shape[:4]
-        n = t * y * x
+    def _mkplan(self, shape, keep, frame_tokens):
+        n, h = shape[:2]
         cb, c, h2, hn = n // 64, n // 16, 2 * h, h * n
         step = (n + 1023) // 1024
         ns = (n + step - 1) // step
@@ -1696,7 +1704,7 @@ class Runner:
             soff,
             cov_b,
             tsize,
-            y * x // 16,
+            frame_tokens // 16,
             bm,
             bn,
             triton.next_power_of_2(cb) if not wide else 1024,
@@ -1925,13 +1933,28 @@ class Runner:
                     num_warps=2 if blk <= 1024 else (4 if blk <= 2048 else 8),
                 )
 
-    def run(self, qkv, basis, keep, sq, sk, sv, iq, ik, ids, missed, lse):
-        key = (qkv.shape, keep)
+    def run(
+        self,
+        qkv,
+        basis,
+        keep,
+        sq,
+        sk,
+        sv,
+        iq,
+        ik,
+        ids,
+        missed,
+        lse,
+        frame_tokens,
+        temporal_anchors,
+    ):
+        key = (qkv.shape, keep, frame_tokens, temporal_anchors)
         P = self._PLANS.get(key)
         if P is None:
-            P = self._mkplan(qkv.shape, keep)
+            P = self._mkplan(qkv.shape, keep, frame_tokens)
             self._PLANS[key] = P
-            _h0 = qkv.shape[3]
+            _h0 = qkv.shape[1]
             if _h0 > 1 and self._cs_init():
                 _ws = _h0 * 6400 + ((_h0 + 63) // 64) * 64
                 _sz = self._cs_bytes(_h0, sq.data_ptr())
@@ -2236,6 +2259,7 @@ class Runner:
 
         # Residual covariance and routing scores depend on disjoint reorder
         # products.  Run covariance on a side stream, then join before Q1.
+        anchor_pf = pf if temporal_anchors else 0
         if overlap:
             L["ready_event"].record(main_stream)
             aux_stream.wait_event(L["ready_event"])
@@ -2291,13 +2315,15 @@ class Runner:
                     keep,
                     c,
                     cb,
-                    pf,
+                    anchor_pf,
                     nchunk,
                     nrow,
                 )
             else:
                 self._raw(
-                    L, 10, (tb, soff, tb, ids, missed, ord_i, lse, keep, c, cb, pf, cb)
+                    L,
+                    10,
+                    (tb, soff, tb, ids, missed, ord_i, lse, keep, c, cb, anchor_pf, cb),
                 )
         else:
             self._score_select(
@@ -2318,7 +2344,7 @@ class Runner:
                 ord_i,
                 inv,
                 keep,
-                pf,
+                anchor_pf,
                 blk,
                 g_sc,
                 g_sel,

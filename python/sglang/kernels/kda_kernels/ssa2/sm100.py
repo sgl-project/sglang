@@ -2540,8 +2540,23 @@ class Runner:
         else:
             ent(*args)
 
-    def run(self, qkv, basis, keep, sq, sk, sv, iq, ik, ids, missed, lse):
-        t, y, x, h = qkv.shape[:4]
+    def run(
+        self,
+        qkv,
+        basis,
+        keep,
+        sq,
+        sk,
+        sv,
+        iq,
+        ik,
+        ids,
+        missed,
+        lse,
+        frame_tokens,
+        temporal_anchors,
+    ):
+        n, h = qkv.shape[:2]
         # Torch as_strided offsets are relative to storage, not to the logical
         # tensor data pointer. Rebase every scratch view for padded output views.
         sqoff = sq.storage_offset()
@@ -2549,18 +2564,25 @@ class Runner:
         ikoff = ik.storage_offset()
         misbuf_off = missed.storage_offset()
         lseoff = lse.storage_offset()
-        sig = (t, y, x, h, keep, qkv.device.type, qkv.device.index)
+        sig = (
+            n,
+            h,
+            frame_tokens,
+            temporal_anchors,
+            keep,
+            qkv.device.type,
+            qkv.device.index,
+        )
         plan = self._LC.get(sig)
         if plan is None:
             plan = [None] * _NK
             self._LC[sig] = plan
         geom = plan[47]
         if geom is None:
-            n = t * y * x
             cb, c, h2 = n // 64, n // 16, 2 * h
             step = (n + 1023) // 1024
             ns = (n + step - 1) // step
-            pf = y * x // 16
+            pf = frame_tokens // 16
             axoff = h2 * c * 128
             sample_in_sq = h2 * ns <= h * n
             WK = h * 4176
@@ -3731,7 +3753,8 @@ class Runner:
         else:
             plan[10](missed, qpoff, kmoff, sbase, soff, c, cb, BM, BN)
         itemp = temp
-        if external_protect:
+        inline_protect = temporal_anchors and not external_protect
+        if temporal_anchors and external_protect:
             if plan[11] is None:
                 self._lx(
                     plan,
@@ -3782,7 +3805,7 @@ class Runner:
                             cb,
                             pf,
                             BLK,
-                            not external_protect,
+                            inline_protect,
                             BLK >= 256,
                         ),
                         self._SELW(BLK),
@@ -3799,7 +3822,7 @@ class Runner:
                         cb,
                         pf,
                         BLK,
-                        not external_protect,
+                        inline_protect,
                         BLK >= 256,
                     )
                 if plan[46] is None:
@@ -3864,7 +3887,7 @@ class Runner:
                             ucap,
                             h,
                             BLK,
-                            not external_protect,
+                            inline_protect,
                             BLK >= 256,
                         ),
                         min(8, max(2, BLK // 256)),
@@ -3888,7 +3911,7 @@ class Runner:
                         ucap,
                         h,
                         BLK,
-                        not external_protect,
+                        inline_protect,
                         BLK >= 256,
                     )
         elif split_select:
@@ -3946,7 +3969,7 @@ class Runner:
                         pf,
                         nmiss,
                         BLK,
-                        not external_protect,
+                        inline_protect,
                         BLK >= 256,
                     ),
                     self._SELW(BLK),
@@ -3966,7 +3989,7 @@ class Runner:
                     pf,
                     nmiss,
                     BLK,
-                    not external_protect,
+                    inline_protect,
                     BLK >= 256,
                 )
         if cov_stream is not None:

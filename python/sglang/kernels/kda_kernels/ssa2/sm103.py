@@ -384,6 +384,26 @@ def _scores_cov(
             )
 
 
+@triton.jit
+def _anchor_columns(OQ, Inv, h, blk, C: tl.constexpr, PF: tl.constexpr):
+    ob = h * C * 16
+    lim = C * 16
+    j = tl.arange(0, 16)
+    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
+    tgt = anchor + (j // 4 - 1) * (PF * 16)
+    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
+    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
+    return col, okm
+
+
+@triton.jit
+def _protect_row(row, OQ, Inv, h, blk, C: tl.constexpr, PF: tl.constexpr):
+    if PF:
+        col, okm = _anchor_columns(OQ, Inv, h, blk, C, PF)
+        tl.store(row + col, tl.full((16,), float("inf"), tl.float32), okm)
+        tl.debug_barrier()
+
+
 @triton.jit(do_not_specialize=["Keep"])
 def _select(
     S,
@@ -412,25 +432,11 @@ def _select(
         h = h.to(tl.int64)
     idx = tl.arange(0, BLOCK)
     valid = idx < CB
-    ob = h * C * 16
-    lim = C * 16
-    j = tl.arange(0, 16)
-    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
-    tgt = anchor + (j // 4 - 1) * (PF * 16)
-    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
-    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
-    if SCATTER:
-        # This score row is private to the selector CTA.  Twelve protected
-        # stores plus a CTA fence are cheaper than zeroing and reading a
-        # BLOCK-bin histogram on multi-head wide selectors.
-        tl.store(
-            S + S_OFF + (h * CB + blk) * SSP + col,
-            tl.full((16,), float("inf"), tl.float32),
-            okm,
-        )
-        tl.debug_barrier()
+    if PF and SCATTER:
+        _protect_row(S + S_OFF + (h * CB + blk) * SSP, OQ, Inv, h, blk, C, PF)
     s = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx, valid, -float("inf"))
-    if not SCATTER:
+    if PF and not SCATTER:
+        col, okm = _anchor_columns(OQ, Inv, h, blk, C, PF)
         prot = tl.histogram(tl.where(okm, col, 0), BLOCK, mask=okm) > 0
         s = tl.where(prot, float("inf"), s)
     bits = s.to(tl.int32, bitcast=True)
@@ -572,18 +578,8 @@ def _select576(
     valid0 = idx0 < CB
     valid1 = idx1 < CB
 
-    ob = h * C * 16
-    lim = C * 16
-    j = tl.arange(0, 16)
-    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
-    tgt = anchor + (j // 4 - 1) * (PF * 16)
-    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
-    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
-    # Each selector CTA owns its score row.  Protect the temporal anchors in
-    # place, exactly as the wide direct-scatter selector does.
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    tl.store(score_row + col, tl.full((16,), float("inf"), tl.float32), okm)
-    tl.debug_barrier()
+    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -691,22 +687,11 @@ def _select_1280(
     valid0 = idx0 < CB
     valid1 = idx1 < CB
 
-    ob = h * C * 16
-    lim = C * 16
-    j = tl.arange(0, 16)
-    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
-    tgt = anchor + (j // 4 - 1) * (PF * 16)
-    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
-    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
-    tl.store(
-        S + S_OFF + (h * CB + blk) * SSP + col,
-        tl.full((16,), float("inf"), tl.float32),
-        okm,
-    )
-    tl.debug_barrier()
+    score_row = S + S_OFF + (h * CB + blk) * SSP
+    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
-    s0 = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx0, valid0, -float("inf"))
-    s1 = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx1, valid1, -float("inf"))
+    s0 = tl.load(score_row + idx0, valid0, -float("inf"))
+    s1 = tl.load(score_row + idx1, valid1, -float("inf"))
     bits0 = s0.to(tl.int32, bitcast=True)
     bits1 = s1.to(tl.int32, bitcast=True)
     key0 = bits0 ^ ((bits0 >> 31) | (-2147483648))
@@ -809,25 +794,11 @@ def _select_3k(
     valid0 = idx0 < CB
     valid1 = idx1 < CB
 
-    ob = h * C * 16
-    lim = C * 16
-    j = tl.arange(0, 16)
-    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
-    tgt = anchor + (j // 4 - 1) * (PF * 16)
-    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
-    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
-    # CB=2880 uses the established direct protected-column scatter.  The row
-    # is private to this selector CTA, and the barrier orders the stores before
-    # both score chunks are loaded.
-    tl.store(
-        S + S_OFF + (h * CB + blk) * SSP + col,
-        tl.full((16,), float("inf"), tl.float32),
-        okm,
-    )
-    tl.debug_barrier()
+    score_row = S + S_OFF + (h * CB + blk) * SSP
+    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
-    s0 = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx0, valid0, -float("inf"))
-    s1 = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx1, valid1, -float("inf"))
+    s0 = tl.load(score_row + idx0, valid0, -float("inf"))
+    s1 = tl.load(score_row + idx1, valid1, -float("inf"))
     bits0 = s0.to(tl.int32, bitcast=True)
     bits1 = s1.to(tl.int32, bitcast=True)
     key0 = bits0 ^ ((bits0 >> 31) | (-2147483648))
@@ -928,16 +899,8 @@ def _select_1792(
     valid1 = idx1 < CB
     valid2 = idx2 < CB
 
-    ob = h * C * 16
-    lim = C * 16
-    j = tl.arange(0, 16)
-    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
-    tgt = anchor + (j // 4 - 1) * (PF * 16)
-    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
-    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    tl.store(score_row + col, tl.full((16,), float("inf"), tl.float32), okm)
-    tl.debug_barrier()
+    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -1068,16 +1031,8 @@ def _select_1920(
     valid2 = idx2 < CB
     valid3 = idx3 < CB
 
-    ob = h * C * 16
-    lim = C * 16
-    j = tl.arange(0, 16)
-    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
-    tgt = anchor + (j // 4 - 1) * (PF * 16)
-    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
-    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    tl.store(score_row + col, tl.full((16,), float("inf"), tl.float32), okm)
-    tl.debug_barrier()
+    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -1223,16 +1178,8 @@ def _select_896(
     valid1 = idx1 < CB
     valid2 = idx2 < CB
 
-    ob = h * C * 16
-    lim = C * 16
-    j = tl.arange(0, 16)
-    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
-    tgt = anchor + (j // 4 - 1) * (PF * 16)
-    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
-    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    tl.store(score_row + col, tl.full((16,), float("inf"), tl.float32), okm)
-    tl.debug_barrier()
+    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -3016,8 +2963,23 @@ class Runner:
                 *args,
             )
 
-    def run(self, qkv, basis, keep, sq, sk, sv, iq, ik, ids, missed, lse):
-        t, y, x, h, _, _ = qkv.shape
+    def run(
+        self,
+        qkv,
+        basis,
+        keep,
+        sq,
+        sk,
+        sv,
+        iq,
+        ik,
+        ids,
+        missed,
+        lse,
+        frame_tokens,
+        temporal_anchors,
+    ):
+        n, h = qkv.shape[:2]
         dev = qkv.get_device()
         stream = self._current_stream(dev)
         sm_count = self._SMCOUNT.get(dev)
@@ -3026,11 +2988,10 @@ class Runner:
                 qkv.device
             ).multi_processor_count
             self._SMCOUNT[dev] = sm_count
-        fit_sms = self._fit_sm_count(stream) if t * y * x > 4096 and h < 8 else sm_count
-        launch_key = (t, y, x, h, sm_count, fit_sms)
+        fit_sms = self._fit_sm_count(stream) if n > 4096 and h < 8 else sm_count
+        launch_key = (n, h, frame_tokens, temporal_anchors, sm_count, fit_sms)
         plan = self._PLAN.get(launch_key)
         if plan is None:
-            n = t * y * x
             cb, c, h2 = n // 64, n // 16, 2 * h
             cbp = ((cb + 127) // 128) * 128
             step = (n + 1023) // 1024
@@ -3100,7 +3061,7 @@ class Runner:
             cov_start = center_elems + 2 * score_pad
             rows = count * 16
             block = triton.next_power_of_2(cb)
-            pf = y * x // 16
+            pf = frame_tokens // 16
             project_b = 128
             project_warps = 8
             project_grid = triton.cdiv(n, project_b)
@@ -3565,6 +3526,7 @@ class Runner:
             maxnreg=score_rmax,
             launch_pdl=reorder_gdc,
         )
+        anchor_pf = pf if temporal_anchors else 0
         use_gdc = cb >= 128
         scatter_select = BLK >= 512
         selector1280 = (
@@ -3594,7 +3556,7 @@ class Runner:
                     cb,
                     sp,
                     2 * sp,
-                    pf,
+                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3619,7 +3581,7 @@ class Runner:
                     cb,
                     sp,
                     2 * sp,
-                    pf,
+                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3644,7 +3606,7 @@ class Runner:
                     cb,
                     sp,
                     2 * sp,
-                    pf,
+                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3669,7 +3631,7 @@ class Runner:
                     cb,
                     sp,
                     2 * sp,
-                    pf,
+                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3694,7 +3656,7 @@ class Runner:
                     cb,
                     sp,
                     2 * sp,
-                    pf,
+                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3719,7 +3681,7 @@ class Runner:
                     cb,
                     sp,
                     2 * sp,
-                    pf,
+                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3744,7 +3706,7 @@ class Runner:
                     cb,
                     sp,
                     2 * sp,
-                    pf,
+                    anchor_pf,
                     score_off,
                     2 * score_off,
                     BLK,
