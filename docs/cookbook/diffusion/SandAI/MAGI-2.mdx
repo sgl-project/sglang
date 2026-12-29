@@ -126,9 +126,11 @@ Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal
 
 ### Prepare the checkpoint
 
+For [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4), follow the [GPTQ download steps](#gptq-int4-experts) instead of downloading the full BF16 Base.
+
 Point `MODEL_PATH` at the directory containing `base/` (recognized via `base/model.safetensors.index.json` regardless of directory name). Budget about 1 TB of disk for the assembled weights plus download cache. The Base model and Turbo VAE decoder require separate downloads. Check that you have access to both. Record the Base and decoder revisions separately. The tables below identify the weights used for each run.
 
-For **GPTQ INT4**, use the [RadixArk V1 download](#gptq-int4-experts) instead of the BF16 Base download. For a prequantized **NVFP4** checkpoint, follow the [Blackwell instructions](#nvfp4-experts-on-blackwell). Keep each checkpoint in a separate directory.
+For a prequantized **NVFP4** checkpoint, follow the [Blackwell instructions](#nvfp4-experts-on-blackwell). Keep each checkpoint in a separate directory.
 
 <Accordion title="Assemble the model, text encoder and codecs">
 ```bash Official BF16 Base only
@@ -272,10 +274,10 @@ On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload
 
 ### GPTQ INT4 experts
 
-Download [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) V1 to local NVMe. The 41 Base shards and index occupy about 271 GiB. V1 packs expert weights into asymmetric INT4 groups of 64. The loader cannot convert BF16 to GPTQ at startup.
+Download [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) V1 into a fresh directory on local NVMe. The 41 Base shards and index occupy about 271 GiB. V1 packs expert weights into asymmetric INT4 groups of 64. The loader cannot convert BF16 to GPTQ at startup.
 
 ```bash Download and verify the GPTQ INT4 checkpoint
-export INT4_DIR=/data/MAGI-2-GPTQ
+export INT4_DIR=/data/magi2-gptq
 export MODEL_PATH="$INT4_DIR/v1/MAGI-2-int4"
 hf download RadixArk/MAGI-2-INT4 --revision f40a2bb8c427bf91c435bab9a0bdda5f8ce08f21 \
   --include 'v1/MAGI-2-int4/base/*' LICENSE NOTICE --local-dir "$INT4_DIR"
