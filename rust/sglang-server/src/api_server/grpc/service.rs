@@ -1549,6 +1549,203 @@ mod tests {
             .map_or(&[], |ids| ids.ids.as_slice())
     }
 
+    /// gRPC Responses must apply the caller's sampling extensions before
+    /// normalizing them, so greedy and `top_k=-1` keep Python's semantics.
+    async fn responses_sampling_after_scheduler_normalize(
+        temperature: Option<f64>,
+        top_k: Option<i64>,
+        model_temperature: Option<f64>,
+        min_p: Option<f64>,
+        repetition_penalty: Option<f64>,
+    ) -> crate::message::sampling::SamplingParams {
+        let mut harness = Harness::new(8, false, Duration::from_secs(10));
+        harness.service.chat_formatter =
+            Some(sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap());
+        let args = Arc::get_mut(&mut harness.service.server_args).expect("unshared args");
+        args.served_model_name = "test-model".into();
+        args.model_config.default_sampling_params.temperature = model_temperature;
+        let request = api::OpenAiResponsesRequest {
+            model: Some("test-model".into()),
+            input: Some(r#""hello""#.into()),
+            max_output_tokens: Some(10),
+            store: Some(false),
+            temperature,
+            top_p: Some(1.0),
+            top_k,
+            min_p,
+            repetition_penalty,
+            stop: Some(one_string("END")),
+            ..Default::default()
+        };
+        let service = harness.service.open_ai_responses(Request::new(request));
+        let inspect = async {
+            let intake = harness.next_generation().await;
+            assert!(intake.admission.try_accept());
+            let mut sampling = intake.request.sampling_params.clone();
+            let stops_before = sampling.stop_strs.clone();
+            assert!(stops_before.iter().any(|stop| stop == "END"));
+            intake
+                .sink
+                .try_send(ResponseItem::Done(chunk(&intake.rid, "ok", 1, true)))
+                .unwrap();
+            // Exercise the same second normalize as tokenizer_manager::to_scheduler.
+            sampling
+                .normalize(false, 1000)
+                .expect("scheduler normalization");
+            assert_eq!(
+                sampling.stop_strs, stops_before,
+                "a second normalization must preserve all stops"
+            );
+            sampling
+        };
+        let (response, sampling) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(service, inspect)
+        })
+        .await
+        .expect("gRPC request must complete");
+        response.expect("gRPC Responses must succeed");
+        assert!(sampling.is_normalized);
+        sampling
+    }
+
+    #[tokio::test]
+    async fn responses_grpc_greedy_top_k_is_normalized_before_submission() {
+        for (temperature, top_k, model_temperature) in [
+            (Some(0.0), Some(10), None),
+            (Some(0.0), Some(-1), None),
+            (Some(0.0), Some(0), None),
+            (Some(0.0), Some(-2), None),
+            (Some(0.0), Some(1), None),
+            (Some(0.0), None, None),
+            (Some(1e-12), Some(10), None),
+            (None, Some(10), Some(0.0)),
+        ] {
+            let sampling = responses_sampling_after_scheduler_normalize(
+                temperature,
+                top_k,
+                model_temperature,
+                Some(0.25),
+                Some(1.25),
+            )
+            .await;
+            assert_eq!(
+                sampling.temperature, 1.0,
+                "temperature={temperature:?}, top_k={top_k:?}"
+            );
+            assert_eq!(
+                sampling.top_k, 1,
+                "temperature={temperature:?}, top_k={top_k:?}"
+            );
+            assert_eq!(sampling.min_p, 0.25);
+            assert_eq!(sampling.repetition_penalty, 1.25);
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_grpc_greedy_threshold_uses_proto_f64_temperature() {
+        let epsilon = 1e-6_f64;
+        for (temperature, expected_temperature, expected_top_k) in [
+            (epsilon.next_down(), 1.0, 1),
+            (epsilon, epsilon, 10),
+            (epsilon.next_up(), epsilon.next_up(), 10),
+        ] {
+            let sampling = responses_sampling_after_scheduler_normalize(
+                Some(temperature),
+                Some(10),
+                None,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(sampling.temperature, expected_temperature);
+            assert_eq!(sampling.top_k, expected_top_k);
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_grpc_negative_one_top_k_disables_the_limit() {
+        let sampling =
+            responses_sampling_after_scheduler_normalize(Some(0.7), Some(-1), None, None, None)
+                .await;
+        assert!((sampling.temperature - 0.7).abs() < 1e-6);
+        assert_eq!(sampling.top_k, 1 << 30);
+    }
+
+    #[tokio::test]
+    async fn responses_grpc_non_greedy_preserves_explicit_sampling() {
+        for (min_p, repetition_penalty) in [(0.0, 1.0), (0.25, 1.25), (1.0, 2.0)] {
+            let sampling = responses_sampling_after_scheduler_normalize(
+                Some(0.7),
+                Some(10),
+                None,
+                Some(min_p),
+                Some(repetition_penalty),
+            )
+            .await;
+            assert!((sampling.temperature - 0.7).abs() < 1e-6);
+            assert_eq!(sampling.top_k, 10);
+            assert_eq!(sampling.min_p, min_p);
+            assert_eq!(sampling.repetition_penalty, repetition_penalty);
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_grpc_rejects_invalid_sampling_before_admission() {
+        for (temperature, top_k, min_p, repetition_penalty) in [
+            (0.7, Some(0), None, None),
+            (0.7, Some(-2), None, None),
+            (1e-6, Some(0), None, None),
+            (1e-6, Some(-2), None, None),
+            (0.7, None, Some(-0.1), None),
+            (0.7, None, Some(2.0), None),
+            (0.7, None, Some(f64::NAN), None),
+            (0.7, None, None, Some(0.0)),
+            (0.7, None, None, Some(2.1)),
+            (0.7, None, None, Some(f64::NAN)),
+            (-1e-50, None, None, None),
+            (f64::NAN, None, None, None),
+            (f64::INFINITY, None, None, None),
+            (f64::NEG_INFINITY, None, None, None),
+        ] {
+            let mut harness = Harness::new(8, false, Duration::from_secs(10));
+            harness.service.chat_formatter = Some(
+                sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap(),
+            );
+            Arc::get_mut(&mut harness.service.server_args)
+                .expect("unshared args")
+                .served_model_name = "test-model".into();
+            let request = api::OpenAiResponsesRequest {
+                model: Some("test-model".into()),
+                input: Some(r#""hello""#.into()),
+                max_output_tokens: Some(10),
+                store: Some(false),
+                temperature: Some(temperature),
+                top_p: Some(1.0),
+                top_k,
+                min_p,
+                repetition_penalty,
+                ..Default::default()
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                harness.service.open_ai_responses(Request::new(request)),
+            )
+            .await
+            .expect("invalid sampling must not wait for scheduler");
+            assert_eq!(
+                result.expect_err("invalid sampling must fail").code(),
+                Code::InvalidArgument
+            );
+            assert!(
+                matches!(
+                    harness.intake_rx.try_recv(),
+                    Err(flume::TryRecvError::Empty)
+                ),
+                "invalid request must not reach core intake"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn generate_streams_cumulative_frames_for_a_text_prompt() {
         let harness = Harness::new(2, false, Duration::from_secs(1));

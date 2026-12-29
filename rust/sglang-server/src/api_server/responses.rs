@@ -23,7 +23,7 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt, served_chat_model,
+    OutputParsing, SamplingDefaults, prepare_chat_prompt, prepare_chat_sampling, served_chat_model,
     starts_in_reasoning, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
@@ -1156,7 +1156,7 @@ impl Responses<'_> {
         }
         let reasoning_parser = self.server_args.reasoning_parser.clone();
         let tools = (!chat_tools.is_empty()).then_some(chat_tools);
-        let mut sampling = chat_sampling(
+        let mut sampling = prepare_chat_sampling(
             &chat_request,
             SamplingDefaults::RESPONSES,
             parser.as_deref(),
@@ -1166,6 +1166,11 @@ impl Responses<'_> {
             self.server_args,
         )
         .map_err(ResponsesFailure::invalid)?;
+        // The typed Chat request stores temperature as f32; preserve the gRPC
+        // request's f64 value before testing the greedy threshold.
+        if let Some(temperature) = request.temperature {
+            sampling.temperature = temperature;
+        }
         if let Some(top_k) = request.top_k {
             sampling.top_k = top_k;
         }
@@ -1175,6 +1180,14 @@ impl Responses<'_> {
         if let Some(repetition_penalty) = request.repetition_penalty {
             sampling.repetition_penalty = repetition_penalty;
         }
+        // Normalize once, after applying Responses-specific fields. In particular,
+        // greedy temperature must take precedence over the caller's top_k.
+        sampling
+            .normalize(
+                self.server_args.skip_tokenizer_init,
+                self.server_args.model_config.vocab_size,
+            )
+            .map_err(|error| ResponsesFailure::invalid(error.to_string()))?;
         if let Some(schema) = plan.json_schema.clone() {
             sampling.json_schema = Some(schema);
         }
