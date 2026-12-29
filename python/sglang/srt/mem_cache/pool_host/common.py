@@ -648,10 +648,11 @@ def alloc_padded_pages(
         **kwargs,
     )
     pages = raw[:, : math.prod(page_dims)].unflatten(1, page_dims)
-    # destroy() unregisters the view it holds, so it needs the allocation's ranges.
-    registered_ranges = getattr(raw, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
-    if registered_ranges is not None:
-        setattr(pages, _CUDA_HOST_REGISTERED_RANGES_ATTR, registered_ranges)
+    # destroy() unregisters and munlocks through the view, so carry both ranges.
+    for attr in (_CUDA_HOST_REGISTERED_RANGES_ATTR, _HOST_LOCKED_RANGE_ATTR):
+        value = getattr(raw, attr, None)
+        if value is not None:
+            setattr(pages, attr, value)
     return pages
 
 

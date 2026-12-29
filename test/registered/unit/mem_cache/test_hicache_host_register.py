@@ -36,6 +36,22 @@ class _FakeBuffer:
         return 1
 
 
+class _FakeLibc:
+    def __init__(self):
+        self.locked_ranges: set[tuple[int, int]] = set()
+
+    def mlock(self, ptr: ctypes.c_void_p, size: ctypes.c_size_t) -> int:
+        span = (int(ptr.value or 0), int(size.value))
+        if span in self.locked_ranges:
+            raise AssertionError(f"duplicate mlock for {span}")
+        self.locked_ranges.add(span)
+        return 0
+
+    def munlock(self, ptr: ctypes.c_void_p, size: ctypes.c_size_t) -> int:
+        self.locked_ranges.remove((int(ptr.value or 0), int(size.value)))
+        return 0
+
+
 class _FakeCudart:
     def __init__(self, fail_on_registration: int | None = None):
         self.registrations = []
@@ -155,6 +171,39 @@ class TestHiCacheHostRegister(unittest.TestCase):
             _cuda_host_register(buffer)
 
         self.assertEqual(cudart.registrations, [(base, total, 0)])
+
+    def test_padded_pages_unregister_unlocks_full_allocation(self):
+        """Unregistering a padded-page view must munlock the full padded backing allocation once."""
+        cudart = _FakeCudart()
+        libc = _FakeLibc()
+        with (
+            envs.SGLANG_HUGEPAGE_MODE.override("off"),
+            mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+            mock.patch.object(host_common, "_libc", return_value=libc),
+            mock.patch.object(host_common.resource, "getrlimit", return_value=(0, 0)),
+        ):
+            pages = host_common.alloc_padded_pages(
+                host_common.alloc_with_host_register,
+                (3, 5),
+                page_num=4,
+                page_stride_bytes=64,
+                dtype=torch.float32,
+                device="cpu",
+                pin_memory=True,
+                allocator=host_common.HostTensorAllocator(),
+            )
+            base_ptr = pages.data_ptr()
+            self.assertEqual(pages.shape, (4, 3, 5))
+            self.assertEqual(cudart.registrations, [(base_ptr, 256, 0)])
+            self.assertEqual(libc.locked_ranges, {(base_ptr, 256)})
+
+            _cuda_host_unregister(pages)
+            self.assertEqual(cudart.unregistrations, [base_ptr])
+            self.assertEqual(libc.locked_ranges, set())
+
+            _cuda_host_unregister(pages)
+            self.assertEqual(cudart.unregistrations, [base_ptr])
+            self.assertEqual(libc.locked_ranges, set())
 
     def test_registration_boundaries_honor_page_copy_granularity(self):
         mib = 1024**2
