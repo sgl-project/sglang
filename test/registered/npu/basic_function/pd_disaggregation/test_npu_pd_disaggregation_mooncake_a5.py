@@ -3,21 +3,19 @@
 One 4-card A5 standard-card machine runs a 2-card prefill worker (cards 0-1)
 and a 2-card decode worker (cards 2-3) with Qwen3.6-35B-A3B-FP8 (matching the
 A5 block-FP8 case's ``QWEN36_FP8_MODEL_PATH`` convention). KV cache is handed
-off with the Mooncake backend over TENT + MemFabric (host RDMA path), and
-sgl-router fronts both workers so requests exercise the prefill -> decode
-transfer.
+off with the Mooncake backend over TENT + MemFabric, and sgl-router fronts
+both workers so requests exercise the prefill -> decode transfer.
 
-The Mooncake/TENT environment follows the A5 Atlas 350 sample script:
-``MC_USE_TENT=1``, ``MF_PROTOCOL=host_rdma``, ``MF_HYBM_USE_VMM_SEGMENT=1``,
-``MF_TRANSFER_TIMEOUT=10000``, ``SGLANG_MOONCAKE_TRANSFER_ENGINE=te``, an
-``MC_TENT_CONF`` whose MemFabric transport carries ``nic_url``, and
-``MOONCAKE_LOCAL_HOSTNAME`` set to this host's IP.
+The Mooncake/TENT environment uses the A5-documented MemFabric device_urma
+transport by default: ``MC_USE_TENT=1``, ``MF_PROTOCOL=device_urma``,
+``ASCEND_MF_TRANSFER_PROTOCOL=device_urma``, ``MF_HYBM_USE_VMM_SEGMENT=1``,
+``MF_TRANSFER_TIMEOUT=10000``, ``SGLANG_MOONCAKE_TRANSFER_ENGINE=te``,
+``MOONCAKE_LOCAL_HOSTNAME`` set to this host's IP, and ``MC_TENT_CONF`` pointing
+at the MemFabric TENT config.
 
-Set ``SGLANG_HOST_IP`` to the RDMA/bond NIC address (e.g. the ``bond1`` IP used
-by the sample) when the auto-detected local IP is not the one MemFabric should
-export. Export ``PD_HCA`` with a per-card HCA JSON mapping for the decode cards
-(for example ``{"2": "mlx5_bond_1", "3": "mlx5_bond_2"}``) when decode needs
-explicit HCA selection.
+Set ``SGLANG_MF_PROTOCOL=host_rdma`` on hosts that expose RDMA NICs (the A5
+Atlas 350 sample's host-RDMA path); that mode writes the MemFabric ``nic_url``
+into ``MC_TENT_CONF`` and honours ``SGLANG_HOST_IP`` and ``PD_HCA``.
 """
 
 import json
@@ -66,15 +64,16 @@ def _resolve_host_ip() -> str:
     return get_local_ip_auto(fallback=resolve_local_ip())
 
 
-def _write_tent_conf(path: str, host_ip: str) -> str:
-    """Write the sample's TENT config with the MemFabric nic_url filled in."""
+def _write_tent_conf(path: str, host_ip: str, *, with_nic_url: bool) -> str:
+    """Write the TENT config; host_rdma mode adds the sample's nic_url."""
     conf_path = write_memfabric_tent_conf(path)
     with open(conf_path, encoding="utf-8") as f:
         conf = json.load(f)
     conf["rpc_server_hostname"] = host_ip
-    conf["transports"]["memfabric"]["nic_url"] = (
-        f"tcp://{host_ip}:{TENT_MEMFABRIC_NIC_PORT}"
-    )
+    if with_nic_url:
+        conf["transports"]["memfabric"]["nic_url"] = (
+            f"tcp://{host_ip}:{TENT_MEMFABRIC_NIC_PORT}"
+        )
     with open(conf_path, "w", encoding="utf-8") as f:
         json.dump(conf, f, indent=4)
     return conf_path
@@ -101,9 +100,14 @@ class TestNpuPDDisaggregationMooncakeA5(TestDisaggregationBase):
         cls.decode_nccl_port = str(base_port + 400)
 
         cls.host_ip = _resolve_host_ip()
+        # The A5 CI runner container has no host RDMA devices, so default to
+        # the A5-documented device_urma transport; host_rdma is opt-in.
+        cls.mf_protocol = os.environ.get("SGLANG_MF_PROTOCOL", "device_urma")
         cls.temp_dir = tempfile.mkdtemp(prefix="a5_pd_mooncake_")
         cls.tent_conf = _write_tent_conf(
-            os.path.join(cls.temp_dir, "memfabric_tent.json"), cls.host_ip
+            os.path.join(cls.temp_dir, "memfabric_tent.json"),
+            cls.host_ip,
+            with_nic_url=cls.mf_protocol == "host_rdma",
         )
 
         cls._cleared_env = {
@@ -129,11 +133,11 @@ class TestNpuPDDisaggregationMooncakeA5(TestDisaggregationBase):
             # The prefill -> decode bootstrap handshake can outlast the default.
             "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1800",
             "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1800",
-            # Mooncake + TENT + MemFabric over host RDMA, per the A5 sample.
+            # Mooncake + TENT + MemFabric (A5 device_urma by default).
             "SGLANG_MOONCAKE_TRANSFER_ENGINE": "te",
             "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "1",
             "MC_USE_TENT": "1",
-            "MF_PROTOCOL": "host_rdma",
+            "MF_PROTOCOL": cls.mf_protocol,
             "MF_HYBM_USE_VMM_SEGMENT": "1",
             "MF_LOG_LEVEL": "2",
             "MF_TRANSFER_TIMEOUT": "10000",
@@ -143,6 +147,8 @@ class TestNpuPDDisaggregationMooncakeA5(TestDisaggregationBase):
                 ("memfabric_hybrid", "lib"), ("mooncake", None)
             ),
         }
+        if cls.mf_protocol == "device_urma":
+            cls.extra_env["ASCEND_MF_TRANSFER_PROTOCOL"] = "device_urma"
 
         cls.start_prefill()
         cls.start_decode()
