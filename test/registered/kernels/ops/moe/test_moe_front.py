@@ -177,6 +177,29 @@ class TestMoeFront(CustomTestCase):
                 torch.testing.assert_close(actual.topk_ids, expected, rtol=0, atol=0)
                 torch.testing.assert_close(actual.topk_weights, weights, rtol=0, atol=0)
                 torch.testing.assert_close(routed, ref_routed, rtol=0, atol=0)
+
+                with (
+                    get_exec().moe.override(ep_dispatch_algorithm=None),
+                    forward_context(
+                        ForwardContext(attn_backend=object()), forward_batch=batch
+                    ),
+                ):
+                    KimiK3MoE._ep_front(layer, hidden)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        actual, routed = KimiK3MoE._ep_front(layer, hidden)
+                for live in (0, tokens, tokens - 1):
+                    batch.num_token_non_padded.fill_(live)
+                    graph.replay()
+                    expected = logical_ids.clone()
+                    expected[live:] = -1
+                    torch.testing.assert_close(
+                        actual.topk_ids, expected, rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        actual.topk_weights, weights, rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(routed, ref_routed, rtol=0, atol=0)
             finally:
                 get_resources().expert_location_metadata = previous
 

@@ -366,6 +366,7 @@ struct MoEFrontTrait : moe::radix::RadixSelectBase {
 };
 
 struct MoEFrontParams {
+  const int32_t* __restrict__ num_token_non_padded;
   const fp32_t* __restrict__ bias;    // [E] fp32 correction bias
   const fp32_t* __restrict__ logits;  // [M, logits_stride] fp32, gate slice first
   fp32_t* __restrict__ out_w;         // [M, topk] fp32
@@ -536,7 +537,8 @@ SGL_DEVICE void fgt_select_topk(
     if (params.renormalize) wv = wv / norm;
     if (params.apply_scale) wv = wv * params.routed_scaling_factor;
     params.out_w[m * params.out_w_stride + tx] = wv;
-    params.out_i[m * params.out_i_stride + tx] = id;
+    const bool valid = !params.num_token_non_padded || m < *params.num_token_non_padded;
+    params.out_i[m * params.out_i_stride + tx] = valid ? id : -1;
   }
   __syncthreads();  // smem reuse across the token loop
 }
@@ -666,7 +668,8 @@ struct FusedFrontEpilogueKernel {
       int64_t topk,
       double routed_scaling_factor,
       bool renormalize,
-      bool apply_scale) {
+      bool apply_scale,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded) {
     using namespace host;
 
     auto M_ = SymbolicSize{"num_tokens"};
@@ -715,6 +718,12 @@ struct FusedFrontEpilogueKernel {
     if (M == 0) return;
 
     auto params = MoEFrontParams{};
+    if (num_token_non_padded.has_value()) {
+      const auto count = num_token_non_padded.value();
+      CHECK_HOST(count.numel() == 1 && is_type<int32_t>(count.dtype()));
+      CHECK_HOST(count.device().device_type == kDLCUDA && count.device().device_id == merged.device().device_id);
+      params.num_token_non_padded = static_cast<const int32_t*>(count.data_ptr());
+    }
     params.bias = static_cast<const fp32_t*>(bias.data_ptr());
     params.logits = static_cast<fp32_t*>(merged.data_ptr());
     params.out_w = static_cast<fp32_t*>(out_w.data_ptr());

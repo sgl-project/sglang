@@ -1366,6 +1366,8 @@ class KimiK3MoE(nn.Module):
         ):
             return None
 
+        num_token_non_padded, dispatch_info = self.topk.routing_inputs()
+        front_count = num_token_non_padded if dispatch_info is None else None
         w, i, routed = moe_front.fused_front(
             hidden_states,
             self._front_w,
@@ -1375,6 +1377,7 @@ class KimiK3MoE(nn.Module):
             renormalize=cfg.renormalize,
             routed_scaling_factor=cfg.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=cfg.apply_routed_scaling_factor_on_output,
+            num_token_non_padded=front_count,
         )
 
         global _EP_FRONT_LOGGED
@@ -1386,7 +1389,6 @@ class KimiK3MoE(nn.Module):
                 self.layer_idx,
                 hidden_states.shape[0],
             )
-        num_token_non_padded, dispatch_info = self.topk.routing_inputs()
         return (
             build_precomputed_topk_output(
                 w,
@@ -1395,6 +1397,7 @@ class KimiK3MoE(nn.Module):
                 self.layer_idx,
                 num_token_non_padded=num_token_non_padded,
                 expert_location_dispatch_info=dispatch_info,
+                padded_rows_masked=front_count is not None,
             ),
             routed,
         )

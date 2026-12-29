@@ -3643,6 +3643,7 @@ def build_precomputed_topk_output(
     *,
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+    padded_rows_masked: bool = False,
 ) -> StandardTopKOutput:
     """Finish precomputed logical routes through select_experts' post-processing.
 
@@ -3662,6 +3663,7 @@ def build_precomputed_topk_output(
         layer_id=layer_id,
         num_token_non_padded=num_token_non_padded,
         expert_location_dispatch_info=expert_location_dispatch_info,
+        padded_rows_masked=padded_rows_masked,
     )
     if recorder_topk_ids is not None:
         get_global_expert_distribution_recorder().on_select_experts(

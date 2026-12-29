@@ -197,11 +197,13 @@ def fused_front(
     routed_scaling_factor: float = 1.0,
     apply_routed_scaling_factor_on_output: bool = False,
     config: Optional[dict] = None,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Merged front GEMM + fused top-k/cast epilogue.
 
     Returns ``(topk_weights [M, topk] fp32, topk_ids [M, topk] int32,
-    routed_input [M, latent] bf16)``.
+    routed_input [M, latent] bf16)``. The optional int32 device count
+    sets padded expert IDs to -1 without changing weights or latents.
     """
     M = hidden_states.shape[0]
     device = hidden_states.device
@@ -230,5 +232,6 @@ def fused_front(
         float(routed_scaling_factor if routed_scaling_factor is not None else 1.0),
         bool(renormalize),
         bool(apply_routed_scaling_factor_on_output),
+        num_token_non_padded,
     )
     return weights, ids, routed
