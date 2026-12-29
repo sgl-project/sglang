@@ -6,14 +6,14 @@ A **snapshot** captures the already post-processed state of one rank after raw c
 
 ## Snapshot sources, publishers and transports
 
-[`SnapshotLoader`](snapshot_loader.py) coordinates source selection, installation,
+[`WeightSnapshotLoader`](snapshot_loader.py) coordinates source selection, installation,
 validation and optional publication across ranks. Each source discovers a
 committed snapshot and supplies the transport for that read. The publisher
 chooses its own export transport. Adding a source or transport should not
 require a new model loader.
 
 ```text
-SnapshotLoader
+WeightSnapshotLoader
 ├── SnapshotSource
 │   ├── LocalDaemonSource
 │   ├── PeerSource           (future)
@@ -33,7 +33,7 @@ a future owner with a peer and a persistent store could also write back a
 validated peer hit to the store.
 
 ```python
-loader = SnapshotLoader(load_config, sources=[peer, store], publisher=store)
+loader = WeightSnapshotLoader(load_config, sources=[peer, store], publisher=store)
 model = loader.load_model(model_config=model_config, device_config=device_config)
 # Before any mutation, persist the validated weights if needed.
 manifest = loader.publish_snapshot()
@@ -357,7 +357,7 @@ case that changes the new input under rule 2 and expects a different spec.
 ## Local daemon loading
 
 For `IPC_CACHE`, the engine creates
-`SnapshotLoader(load_config, sources=(LocalDaemonSource(load_config),))`.
+`WeightSnapshotLoader(load_config, sources=(LocalDaemonSource(load_config),))`.
 The loader owns source order, rank agreement, checkpoint fallback and
 validation. A future peer, ModelExpress or storage adapter can join the same
 list. Only the selected source supplies a reader transport. A publisher can

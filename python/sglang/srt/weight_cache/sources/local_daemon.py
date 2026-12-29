@@ -296,7 +296,7 @@ class LocalDaemonPublisher(SnapshotPublisher):
         self.spec_digest: str | None = None
 
     def get_export_transport(self) -> VmmTransport:
-        # SnapshotLoader includes preparation failures in the publication vote.
+        # WeightSnapshotLoader includes preparation failures in the publication vote.
         if self.model is not None:
             current_platform.synchronize()
             _release_vmm_model(self)

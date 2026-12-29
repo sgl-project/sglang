@@ -260,7 +260,7 @@ class _SnapshotBackend(ABC):
 class SnapshotSource(_SnapshotBackend):
     """Rank-local reads. Each backend must enforce its own I/O timeouts.
 
-    SnapshotLoader owns all collectives and budgets retries on Pending.
+    WeightSnapshotLoader owns all collectives and budgets retries on Pending.
     It cannot interrupt an in-flight marker read or manifest lookup.
     """
 
@@ -357,7 +357,7 @@ def _backend_id(backend: _SnapshotBackend) -> str:
     )
 
 
-class SnapshotLoader(BaseModelLoader):
+class WeightSnapshotLoader(BaseModelLoader):
     """Coordinate a snapshot read, checkpoint load and optional publication.
 
     Sources are tried in order until all ranks find the same version. A
@@ -1233,7 +1233,7 @@ class SnapshotLoader(BaseModelLoader):
             fallback_load_format=LoadFormat.AUTO,
         )
         loader = get_model_loader(raw_config, model_config)
-        if isinstance(loader, SnapshotLoader):
+        if isinstance(loader, WeightSnapshotLoader):
             raise ValueError(f"{raw_config.load_format} is not a raw load format")
         if self.publisher is None:
             return (

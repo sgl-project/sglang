@@ -68,7 +68,7 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
     (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
     (LOADER, "*.load_model"): Stage.WEIGHTS,
     (EXPERT_PACK_LOADER, "ExpertPackModelLoader.load_model"): Stage.WEIGHTS,
-    (SNAPSHOT_LOADER, "SnapshotLoader.load_model"): Stage.WEIGHTS,
+    (SNAPSHOT_LOADER, "WeightSnapshotLoader.load_model"): Stage.WEIGHTS,
     (WEIGHT_DAEMON, "WeightCacheDaemon.load"): Stage.WEIGHTS,
     (LOADER, "*.load_weights_and_postprocess"): Stage.WEIGHTS,
     # Startup weight-load overlap (disallowed in v1, but explicitly mapped to

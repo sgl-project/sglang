@@ -8,4 +8,4 @@
 # symbols from their submodules instead, e.g.
 #     from sglang.srt.weight_cache.schema import LoadSpec
 #     from sglang.srt.weight_cache.daemon import launch_weight_cache_daemons
-#     from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+#     from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader

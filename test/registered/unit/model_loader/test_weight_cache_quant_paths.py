@@ -36,7 +36,7 @@ from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.weight_cache import daemon as daemon_mod
 from sglang.srt.weight_cache.protocol import UnsupportedQuantForIPCError
-from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
 from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -207,7 +207,7 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                     loader = loader_mod.get_model_loader(
                         load_config=load_config, model_config=model_config
                     )
-                    self.assertIsInstance(loader, SnapshotLoader)
+                    self.assertIsInstance(loader, WeightSnapshotLoader)
                     self.assertIsInstance(loader.sources[0], LocalDaemonSource)
                     self.assertEqual(loader.load_config.weight_cache_mode, mode)
                     self.assertEqual(
@@ -309,7 +309,7 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
             loader_mod.get_model_loader(
                 load_config=_engine_load_config("client"), model_config=online
             ),
-            SnapshotLoader,
+            WeightSnapshotLoader,
         )
         # Unquantized: unchanged.
         self.assertIsInstance(
@@ -317,7 +317,7 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                 load_config=_engine_load_config("client"),
                 model_config=ModelConfig(model_path=plain),
             ),
-            SnapshotLoader,
+            WeightSnapshotLoader,
         )
 
 

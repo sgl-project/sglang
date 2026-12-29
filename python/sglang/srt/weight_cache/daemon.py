@@ -488,9 +488,9 @@ class WeightCacheDaemon:
         # No runner selects this model's values: bind its layout for the build.
         shared_experts = resolve_model_shared_experts(model_config, load_config)
         if is_snapshot:
-            from .snapshot_loader import SnapshotLoader
+            from .snapshot_loader import WeightSnapshotLoader
 
-            loader = SnapshotLoader(
+            loader = WeightSnapshotLoader(
                 dataclasses.replace(
                     load_config, fallback_load_format=load_config.load_format
                 ),

@@ -814,7 +814,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
 
     def test_snapshot_lookup_rejects_invalid_metadata_before_construction(self):
         from sglang.srt.weight_cache.schema import SnapshotManifest
-        from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+        from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
 
         publisher = self.daemon.publisher = LocalDaemonPublisher(mock.Mock())
         with (
@@ -823,7 +823,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 "sglang.srt.weight_cache.sources.local_daemon.vmm_snapshot_support",
                 return_value=None,
             ),
-            mock.patch.object(SnapshotLoader, "_build_skeleton") as build,
+            mock.patch.object(WeightSnapshotLoader, "_build_skeleton") as build,
             mock.patch.object(loader, "_load_raw") as fallback,
             mock.patch.object(LegacyIpcReader, "install") as legacy,
         ):
@@ -933,7 +933,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             ),
             mock.patch.object(DefaultModelLoader, "load_weights", side_effect=load),
             mock.patch.object(
-                snapshot_loader.SnapshotLoader,
+                snapshot_loader.WeightSnapshotLoader,
                 "_build_skeleton",
                 side_effect=lambda _: build().to("meta"),
             ),
@@ -946,7 +946,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
         ):
             group.rank_in_group = 0
             publisher = LocalDaemonPublisher(VmmTransport(storage))
-            owner = snapshot_loader.SnapshotLoader(
+            owner = snapshot_loader.WeightSnapshotLoader(
                 LoadConfig(load_group=None),
                 publisher=publisher,
                 spec=spec,

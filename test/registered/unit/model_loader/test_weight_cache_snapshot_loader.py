@@ -265,7 +265,7 @@ class _MemoryStore(_MemorySource):
 
 def _loader(load_config, found=None, owner=False, *, max_pending_wait=300.0, **kwargs):
     source = _MemorySource(found, **kwargs)
-    return snapshot_loader.SnapshotLoader(
+    return snapshot_loader.WeightSnapshotLoader(
         load_config,
         sources=[source],
         publisher=source if owner else None,
@@ -326,7 +326,7 @@ def _sync_failing_at(failing_call=None, peer_payload=None, *, peer_payload_at=No
     return sync_ranks
 
 
-class TestSnapshotLoader(CustomTestCase):
+class TestWeightSnapshotLoader(CustomTestCase):
     def setUp(self):
         env_patcher = mock.patch.dict(os.environ)
         env_patcher.start()
@@ -400,12 +400,16 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_loader_requires_a_source_or_publisher(self):
         with self.assertRaisesRegex(ValueError, "source or a publisher"):
-            snapshot_loader.SnapshotLoader(_load_config())
+            snapshot_loader.WeightSnapshotLoader(_load_config())
 
     def test_publisher_can_start_from_a_checkpoint_without_a_source(self):
         publisher = _MemoryStore(checkpoint_id="raw")
-        loader = snapshot_loader.SnapshotLoader(_load_config(), publisher=publisher)
-        reader = snapshot_loader.SnapshotLoader(_load_config(), sources=[publisher])
+        loader = snapshot_loader.WeightSnapshotLoader(
+            _load_config(), publisher=publisher
+        )
+        reader = snapshot_loader.WeightSnapshotLoader(
+            _load_config(), sources=[publisher]
+        )
         with (
             self._owner_parts(),
             _topology(),
@@ -424,7 +428,7 @@ class TestSnapshotLoader(CustomTestCase):
         peer = _MemorySource(checkpoint_id="rev1")
         store = _MemoryStore(checkpoint_id="rev2")
         for sources, publisher in (([peer, store], None), ([peer], store)):
-            loader = snapshot_loader.SnapshotLoader(
+            loader = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=sources, publisher=publisher
             )
             sync = _sync_failing_at()
@@ -595,7 +599,7 @@ class TestSnapshotLoader(CustomTestCase):
             weight_cache_socket="/nonexistent/sglang_weight_cache.sock",
         )
         local = LocalDaemonSource(config)
-        loader = snapshot_loader.SnapshotLoader(
+        loader = snapshot_loader.WeightSnapshotLoader(
             config, sources=[local, peer, store], publisher=store
         )
         with (
@@ -630,7 +634,7 @@ class TestSnapshotLoader(CustomTestCase):
                 torch.testing.assert_close(store.publish_transport.published[key], data)
 
             # On restart the peer is gone. Use the stored version without rewriting it.
-            restarted = snapshot_loader.SnapshotLoader(
+            restarted = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=[store], publisher=store
             )
             restarted.load_model(model_config=_model_config(), device_config=_CPU)
@@ -657,7 +661,7 @@ class TestSnapshotLoader(CustomTestCase):
             ):
                 peer = _MemorySource(peer_version("old", original))
                 store = _MemoryStore()
-                loader = snapshot_loader.SnapshotLoader(
+                loader = snapshot_loader.WeightSnapshotLoader(
                     _load_config(), sources=[peer, store], publisher=store
                 )
                 loader.load_model(model_config=_model_config(), device_config=_CPU)
@@ -776,7 +780,9 @@ class TestSnapshotLoader(CustomTestCase):
         reader, disk = _MemoryTransport(), _MemoryTransport()
         peer = _MemorySource((_manifest(), reader))
         store = _MemoryStore((_manifest(version="disk"), disk))
-        loader = snapshot_loader.SnapshotLoader(_load_config(), sources=[peer, store])
+        loader = snapshot_loader.WeightSnapshotLoader(
+            _load_config(), sources=[peer, store]
+        )
         sync = _sync_failing_at(
             peer_payload=msgspec.msgpack.encode(LookupStatus(found=False)),
             peer_payload_at=2,
@@ -800,7 +806,9 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_all_sources_miss_before_checkpoint_load(self):
         peer, store = _MemorySource(), _MemoryStore()
-        loader = snapshot_loader.SnapshotLoader(_load_config(), sources=[peer, store])
+        loader = snapshot_loader.WeightSnapshotLoader(
+            _load_config(), sources=[peer, store]
+        )
         with (
             self._owner_parts(),
             _topology(),
@@ -824,7 +832,7 @@ class TestSnapshotLoader(CustomTestCase):
             peer = _MemorySource(None if stage == "veto" else (_manifest(), reader))
             peer.validate_fallback = mock.Mock(side_effect=RuntimeError("veto"))
             store = _MemoryStore()
-            loader = snapshot_loader.SnapshotLoader(
+            loader = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=[peer, store], publisher=store
             )
             with (
@@ -852,7 +860,7 @@ class TestSnapshotLoader(CustomTestCase):
             ([store, peer], store),
             ([peer, store], peer),
         ):
-            loader = snapshot_loader.SnapshotLoader(
+            loader = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=sources, publisher=publisher
             )
             sync = _sync_failing_at(1)
@@ -1130,7 +1138,7 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_core_loader_has_no_snapshot_hooks(self):
         self.assertFalse(hasattr(loader_mod.BaseModelLoader, "close"))
-        self.assertTrue(hasattr(snapshot_loader.SnapshotLoader, "close"))
+        self.assertTrue(hasattr(snapshot_loader.WeightSnapshotLoader, "close"))
         self.assertFalse(hasattr(loader_utils, "on_model_constructed"))
         self.assertFalse(hasattr(loader_utils, "notify_model_constructed"))
 
@@ -1550,10 +1558,10 @@ class TestSnapshotLoader(CustomTestCase):
     def test_an_unknown_attestation_format_stops_every_rank_before_fetch(self):
         with (
             mock.patch.object(
-                snapshot_loader.SnapshotLoader,
+                snapshot_loader.WeightSnapshotLoader,
                 "_build_skeleton",
                 autospec=True,
-                side_effect=snapshot_loader.SnapshotLoader._build_skeleton,
+                side_effect=snapshot_loader.WeightSnapshotLoader._build_skeleton,
             ) as build,
             self.assertRaisesRegex(RuntimeError, "attestation format 9"),
         ):
@@ -1805,7 +1813,7 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_ambiguous_sources_fail_before_lookup(self):
         sources = [_MemorySource(), _MemorySource()]
-        loader = snapshot_loader.SnapshotLoader(_load_config(), sources=sources)
+        loader = snapshot_loader.WeightSnapshotLoader(_load_config(), sources=sources)
         with (
             self._owner_parts(),
             _topology(),
@@ -1957,7 +1965,7 @@ class TestSnapshotLoader(CustomTestCase):
             }
             peer = _MemorySource((_manifest(storages=metadata), reader))
             store = _MemoryStore()
-            loader = snapshot_loader.SnapshotLoader(
+            loader = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=[peer], publisher=store
             )
             with (
