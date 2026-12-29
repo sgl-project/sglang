@@ -786,6 +786,17 @@ def _glm5_next_canvas(height: int, width: int, kwargs: dict) -> _Canvas:
     )
 
 
+def _make_batch_feature(
+    pixel_values: torch.Tensor,
+    image_grid_thw: torch.Tensor,
+    return_tensors,
+) -> BatchFeature:
+    return BatchFeature(
+        data={"pixel_values": pixel_values, "image_grid_thw": image_grid_thw},
+        tensor_type=None if return_tensors in _PT_TENSOR_TYPES else return_tensors,
+    )
+
+
 def _resize_on_gpu(
     image_processor,
     images: list[torch.Tensor],
@@ -793,11 +804,8 @@ def _resize_on_gpu(
     canvas_of: Callable[[int, int, dict], _Canvas],
     *,
     family: str,
-    lut: Optional[torch.Tensor] = None,
-    lut_computed: bool = False,
 ) -> BatchFeature:
-    if not lut_computed:
-        lut = _normalization_table(image_processor, kwargs)
+    lut = _normalization_table(image_processor, kwargs)
     lut_key = _normalization_table_key(image_processor, kwargs)
     shapes = tuple((int(image.shape[-2]), int(image.shape[-1])) for image in images)
     geo_key = _geometry_config_key(image_processor, kwargs, family=family)
@@ -808,22 +816,15 @@ def _resize_on_gpu(
         patch_size=kwargs["patch_size"],
         merge_size=kwargs["merge_size"],
     )
-    hwc_images = [image.permute(1, 2, 0) for image in images]
     pixel_values, image_grid_thw = _resize_hwc_on_gpu_with_plan(
-        hwc_images,
+        [image.permute(1, 2, 0) for image in images],
         batch_plan=batch_plan,
         kwargs=kwargs,
         lut=lut,
         lut_key=lut_key,
     )
-    return_tensors = kwargs.get("return_tensors")
-    return BatchFeature(
-        data={
-            "pixel_values": pixel_values,
-            "image_grid_thw": image_grid_thw,
-        },
-        # pixel_values and image_grid_thw are already torch.Tensors; skip HF conversion pass
-        tensor_type=None if return_tensors in _PT_TENSOR_TYPES else return_tensors,
+    return _make_batch_feature(
+        pixel_values, image_grid_thw, kwargs.get("return_tensors")
     )
 
 
@@ -909,13 +910,10 @@ class ExactGpuImageProcessorBase:
         if result is None:
             return None
         pixel_values, image_grid_thw, _, resolved = result
-        return_tensors = kwargs.get("return_tensors", resolved.get("return_tensors"))
-        return BatchFeature(
-            data={
-                "pixel_values": pixel_values,
-                "image_grid_thw": image_grid_thw,
-            },
-            tensor_type=None if return_tensors in _PT_TENSOR_TYPES else return_tensors,
+        return _make_batch_feature(
+            pixel_values,
+            image_grid_thw,
+            kwargs.get("return_tensors", resolved.get("return_tensors")),
         )
 
     def preprocess(self, images, *args, **kwargs) -> BatchFeature:

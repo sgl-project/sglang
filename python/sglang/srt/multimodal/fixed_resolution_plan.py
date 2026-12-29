@@ -75,6 +75,15 @@ class BatchResizePlan(msgspec.Struct, frozen=True):
     total_estimated_gpu_bytes: int
 
 
+def _lru_put(cache: OrderedDict, key: tuple, value, max_entries: int) -> None:
+    if key in cache:
+        cache.move_to_end(key)
+    else:
+        while len(cache) >= max_entries:
+            cache.popitem(last=False)
+    cache[key] = value
+
+
 class ResolutionGeometryPlanCache:
     """Thread-safe, entry-bounded LRU cache for fixed-resolution image geometry plans."""
 
@@ -105,21 +114,6 @@ class ResolutionGeometryPlanCache:
             self._image_plans.clear()
             self._batch_plans.clear()
 
-    def _get_image_plan_locked(self, key: tuple) -> Optional[ImageGeometryPlan]:
-        plan = self._image_plans.get(key)
-        if plan is not None:
-            self._image_plans.move_to_end(key)
-        return plan
-
-    def _put_image_plan_locked(self, key: tuple, plan: ImageGeometryPlan) -> None:
-        if key in self._image_plans:
-            self._image_plans.move_to_end(key)
-            self._image_plans[key] = plan
-            return
-        while len(self._image_plans) >= self._max_image_entries:
-            self._image_plans.popitem(last=False)
-        self._image_plans[key] = plan
-
     def get_or_build_image_plan(
         self,
         height: int,
@@ -133,8 +127,9 @@ class ResolutionGeometryPlanCache:
         """Return cached geometry plan for (height, width, config_key), building on miss."""
         key = (height, width, config_key)
         with self._lock:
-            cached = self._get_image_plan_locked(key)
+            cached = self._image_plans.get(key)
             if cached is not None:
+                self._image_plans.move_to_end(key)
                 return cached
 
         content_h, content_w, pad_bottom, pad_right = compute_canvas(height, width)
@@ -143,11 +138,6 @@ class ResolutionGeometryPlanCache:
         grid_h = canvas_h // patch_size
         grid_w = canvas_w // patch_size
         num_patches = grid_h * grid_w
-        merge_area = merge_size * merge_size
-        estimated_gpu_bytes = (
-            height * width * _PREPROCESS_SOURCE_BYTES_PER_PIXEL
-            + canvas_h * canvas_w * _PREPROCESS_TARGET_BYTES_PER_PIXEL
-        )
         plan = ImageGeometryPlan(
             source_height=height,
             source_width=width,
@@ -159,11 +149,14 @@ class ResolutionGeometryPlanCache:
             canvas_width=canvas_w,
             grid_thw=(1, grid_h, grid_w),
             num_patches=num_patches,
-            num_tokens=num_patches // merge_area,
-            estimated_gpu_bytes=estimated_gpu_bytes,
+            num_tokens=num_patches // (merge_size * merge_size),
+            estimated_gpu_bytes=(
+                height * width * _PREPROCESS_SOURCE_BYTES_PER_PIXEL
+                + canvas_h * canvas_w * _PREPROCESS_TARGET_BYTES_PER_PIXEL
+            ),
         )
         with self._lock:
-            self._put_image_plan_locked(key, plan)
+            _lru_put(self._image_plans, key, plan, self._max_image_entries)
         return plan
 
     def get_or_build_batch_plan(
@@ -230,13 +223,7 @@ class ResolutionGeometryPlanCache:
             total_estimated_gpu_bytes=sum(plan.estimated_gpu_bytes for plan in plans),
         )
         with self._lock:
-            if batch_key in self._batch_plans:
-                self._batch_plans.move_to_end(batch_key)
-                self._batch_plans[batch_key] = batch_plan
-            else:
-                while len(self._batch_plans) >= self._max_batch_entries:
-                    self._batch_plans.popitem(last=False)
-                self._batch_plans[batch_key] = batch_plan
+            _lru_put(self._batch_plans, batch_key, batch_plan, self._max_batch_entries)
         return batch_plan
 
 
@@ -303,12 +290,9 @@ class ImageMropeTemplateCache:
 
         if cacheable:
             with self._lock:
-                if cache_key in self._entries:
-                    self._entries.move_to_end(cache_key)
-                else:
-                    while len(self._entries) >= self._max_entries:
-                        self._entries.popitem(last=False)
-                self._entries[cache_key] = (positions, delta)
+                _lru_put(
+                    self._entries, cache_key, (positions, delta), self._max_entries
+                )
             return positions.clone(), delta.clone()
         return positions, delta
 
