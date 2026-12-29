@@ -1,9 +1,4 @@
-"""One-launch DSA indexer head-gate scaling for ROCm decode.
-
-out[m, h, 0] = (float(gate[m, h]) * q_scale[m, h, 0]) * c in fp32, the same
-rounding sequence as the eager ``gate.float().unsqueeze(-1) * q_scale`` then
-``mul_(c)`` (three launches: cast, broadcast multiply, scalar multiply).
-"""
+"""Scale gfx950 DSA head gates and query scales in FP32."""
 
 from typing import Optional
 

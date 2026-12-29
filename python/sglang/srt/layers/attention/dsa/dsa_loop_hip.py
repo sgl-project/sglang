@@ -27,8 +27,7 @@ def split_prep_applies(
     rotary_emb,
     positions: torch.Tensor,
 ) -> bool:
-    """``split_prep_applies`` on ROCm: a decode-phase call of the ``triton`` DSA route
-    over an unscaled bf16 or e4m3 pool, GLM-interleaved MRoPE on adjacent pairs."""
+    """Check for Triton decode with interleaved MRoPE and unscaled BF16 or E4M3 KV."""
     from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
     k_scale = getattr(layer, "k_scale_float", None)
@@ -67,10 +66,7 @@ def run_split_prep(
     positions: torch.Tensor,
     q_absorb: Optional[tuple] = None,
 ):
-    """``run_split_prep`` on ROCm: resolve the layer's store to one plain row scatter of
-    these very tensors (no cast copy, unpaged bf16 / e4m3 buffer), else None with
-    nothing written. With ``q_absorb`` (see ``glm_loop_decode_prep_triton``) the same
-    launch also absorbs the query: ``(q_pe rotated, [H, B, N] absorbed q_nope)``."""
+    """Rotate query and key, store the KV row and optionally absorb the query."""
     from sglang.kernels.ops.attention.glm_loop_decode_prep_triton import (
         glm_loop_decode_prep_triton,
     )
@@ -134,9 +130,7 @@ def fused_current_bank_window(
     dtype: torch.dtype,
     leading_in_range: bool,
 ):
-    """_current_bank_window's build in one launch
-    or None outside the supported shapes:
-    decode / target-verify without prefill CP, slots needing no id translation."""
+    """Gather current-bank slots when decode or target verification needs no translation."""
     from sglang.kernels.ops.attention.dsa.loop_window_slots import loop_window_slots
 
     mode = forward_batch.forward_mode
@@ -194,12 +188,7 @@ def forward_dual_bank_triton(
     prefix_slots: torch.Tensor,
     sm_scale: float,
 ) -> torch.Tensor:
-    """``[rows, heads, 512]``: both banks of a later cycle on the ROCm ``triton``
-    DSA backend, in one softmax.
-
-    Up to ``TRITON_DUAL_BANK_FUSED_MAX_ROWS`` rows run both banks in one split-K
-    launch; more run each bank on the single-bank split-K and merge the LSEs.
-    """
+    """Attend over both banks with a shared softmax, merging per-bank LSEs for larger batches."""
     from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
         triton_sparse_mla_decode_splitk,
     )

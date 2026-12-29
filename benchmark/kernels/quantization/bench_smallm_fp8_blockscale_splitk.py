@@ -9,16 +9,13 @@ over enough weight copies (> 2x the 256 MB MALL) that every call reads its weigh
 """
 
 import argparse
-import os
 from unittest.mock import patch
 
-os.environ.setdefault("SGLANG_USE_AITER", "1")
+import torch
+from aiter.ops.shuffle import shuffle_weight
 
-import torch  # noqa: E402
-from aiter.ops.shuffle import shuffle_weight  # noqa: E402
-
-from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as smallm  # noqa: E402
-from sglang.srt.layers.quantization import fp8_utils  # noqa: E402
+from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as smallm
+from sglang.srt.layers.quantization import fp8_utils
 
 FP8 = torch.float8_e4m3fn
 # (N, K, producer-quantized input): fused_qkv_a, indexer wk, q_b TP8, o_proj TP8,

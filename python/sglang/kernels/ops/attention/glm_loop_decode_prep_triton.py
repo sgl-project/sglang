@@ -1,17 +1,4 @@
-"""GLM LoopLM decode prep in one Triton launch (ROCm ``triton`` DSA route).
-
-The MRoPE of the query's and the key's RoPE parts and the store of the latent KV row
-``[k_nope | rotate(k_rope)]`` into the pool, which the unfused path runs as
-``_triton_mrope_forward_fused`` (one program per token) plus
-``set_mla_kv_buffer(_fp8_quant)_kernel``. Program ``(t, 0)`` writes token ``t``'s KV
-row; programs ``(t, 1 + b)`` rotate its query heads ``[b * BLOCK_QH, (b + 1) *
-BLOCK_QH)``, so a 64-head rank spreads over more than one program per token.
-
-Bit for bit the unfused path: the rotation is ``_triton_mrope_forward_fused``'s
-(adjacent pairs, GLM axis map, arithmetic in the cos/sin cache dtype), the rotated
-key is rounded to the key dtype before the pool's cast on store, as
-``set_mla_kv_buffer_fp8_quant_kernel`` casts the rotated bf16 key.
-"""
+"""Fuse GLM LoopLM MRoPE, KV storage and optional query absorption on ROCm."""
 
 from __future__ import annotations
 

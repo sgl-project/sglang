@@ -1,9 +1,6 @@
-"""`maybe_lamport_fused_allreduce_rmsnorm` gives the
-residual of aiter's fused all-reduce + residual + RMSNorm kernel bit for bit and its normed output
-to within one BF16 ulp, eagerly and under CUDA-graph replay, on 8 gfx950 ranks."""
+"""Compare Lamport all-reduce and RMSNorm with AITER on eight gfx950 ranks."""
 
 import multiprocessing
-import socket
 import time
 import unittest
 
@@ -11,6 +8,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -19,12 +17,6 @@ register_amd_ci(est_time=20, stage="base-c", runner_config="large-8-gpu-amd-mi35
 WORLD_SIZE = 8
 HIDDEN = 6144
 EPS = 1e-5
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
 
 
 def _run(rank: int, port: int) -> None:
@@ -95,7 +87,7 @@ class TestLamportArRmsnormHip(CustomTestCase):
         "needs eight gfx950 GPUs",
     )
     def test_matches_fused_allreduce_rmsnorm(self):
-        port = _get_open_port()
+        port = get_free_port()
         context = multiprocessing.get_context("spawn")
         processes = [
             context.Process(target=_run, args=(rank, port))

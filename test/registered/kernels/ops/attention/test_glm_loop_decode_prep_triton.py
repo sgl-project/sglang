@@ -1,9 +1,4 @@
-"""`glm_loop_decode_prep_triton` (ROCm GLM LoopLM decode prep) must match the launches it replaces.
-
-The fused MRoPE + KV row store gives byte-identical KV rows and a query within one bf16 ulp
-(fp32 fma vs mul+sub per kernel); with ``q_absorb`` the absorbed query is bit-identical to
-aiter's batched GEMM as ``rocm_absorb_q_bmm`` calls it.
-"""
+"""Check fused decode preparation against separate MRoPE, KV store and AITER calls."""
 
 import unittest
 from types import SimpleNamespace
@@ -18,7 +13,7 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _IS_ROCM = is_hip() and torch.cuda.is_available()
-_IS_GFX950 = _IS_ROCM and "gfx950" in torch.cuda.get_device_properties(0).gcnArchName
+_IS_GFX950 = _IS_ROCM and torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] == "gfx950"
 
 
 def _rope():

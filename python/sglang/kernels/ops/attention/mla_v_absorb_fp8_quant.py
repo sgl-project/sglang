@@ -1,15 +1,4 @@
-"""MLA value absorb (``attn_output @ w_vc``) with the o_proj fp8 group quant fused.
-
-On gfx950 decode the ROCm MLA path runs ``attn_output @ w_vc`` as aiter's
-``batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant`` into a
-bf16 ``[M, H, V]`` buffer, then ``fused_flatten_fp8_group_quant`` turns that into the
-fp8 ``[M, H * V]`` input of a block-scale o_proj plus its ``[M, H * V / 128]`` fp32
-scale. This kernel does both in one launch: it is aiter's batched-GEMM body
-(per-token 128-group activation quant, one 16x16x128 MFMA per K step) with
-``BLOCK_SIZE_N == 128`` so that each program owns whole output quant groups, and an
-epilogue that rounds the tile to bf16 (as the stored buffer) and quantizes it with
-the expression of aiter's ``_fp8_quant_op``. Bit for bit the two-launch path.
-"""
+"""Fuse MLA value absorption and FP8 group quantization for the output projection."""
 
 from __future__ import annotations
 

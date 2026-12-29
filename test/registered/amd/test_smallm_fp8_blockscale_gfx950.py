@@ -1,10 +1,9 @@
-import os
 import unittest
-from unittest import mock
 
 import torch
 
 from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as B
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -33,7 +32,7 @@ def _w(w):
     torch.version.hip
     and fp8_utils._use_aiter_bpreshuffle_gfx95
     and torch.cuda.is_available()
-    and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"),
+    and torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] == "gfx950",
     "gfx950 (MI35x) with AITER bpreshuffle only",
 )
 class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
@@ -82,7 +81,7 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
             (x, wq.view(torch.uint8).view(wq.dtype)),
         ):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, ws))
-        with mock.patch.dict(os.environ, {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}):
+        with envs.SGLANG_ROCM_SMALLM_FP8_BS.override(False):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
 
     def test_graph_replay(self):
@@ -130,7 +129,7 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
         self.assertIsNone(B.try_splitk_fp8_bs_linear(_x(33, k), wq, ws))  # M > 32
         self.assertIsNone(B.try_splitk_fp8_bs_linear(xq, wq, ws))  # fp8 needs a scale
         self.assertIsNone(B.try_splitk_fp8_bs_linear(xq, wq, ws, x_scale=xs[:, :1]))
-        with mock.patch.dict(os.environ, {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}):
+        with envs.SGLANG_ROCM_SMALLM_FP8_BS.override(False):
             self.assertIsNone(B.try_splitk_fp8_bs_linear(x, wq, ws))
         # N not a multiple of 128 (fused_qkv_a): its own M cap
         n, k = 2624, 6144

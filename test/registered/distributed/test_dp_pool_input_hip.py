@@ -1,12 +1,6 @@
-"""MoE combine and FFN-input RMSNorm written into aiter's input pool
-must reduce-scatter / all-gather bit-identically to the copy-in path, eagerly and in a graph.
-
-8 gfx950 ranks (DP attention 8, TP 8, MAX_LEN padding); the test spawns them itself.
-"""
+"""Compare direct AITER pool writes with the copy path in eager and graph execution."""
 
 import multiprocessing
-import os
-import socket
 import time
 import unittest
 from contextlib import nullcontext
@@ -15,7 +9,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -24,12 +20,6 @@ register_amd_ci(est_time=30, stage="base-c", runner_config="large-8-gpu-amd-mi35
 WORLD_SIZE = 8
 HIDDEN = 6144
 GRAPH_CALLS = 3
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
 
 
 def _replay_in_graph(fn, ca_comm):
@@ -112,7 +102,7 @@ def _check_rows(rows: int) -> None:
 
 def _run(rank: int, port: int) -> None:
     # the aiter RMSNorm path (as in ROCm serving) is picked at import
-    os.environ["SGLANG_USE_AITER"] = "1"
+    envs.SGLANG_USE_AITER.set(True)
     from sglang.srt.distributed import parallel_state as ps
     from sglang.srt.layers.dp_attention import (
         init_dp_gathered_buffer,
@@ -160,7 +150,7 @@ class TestDpPoolInputHip(CustomTestCase):
         "needs eight gfx950 GPUs",
     )
     def test_pool_input_matches_copy_in(self):
-        port = _get_open_port()
+        port = get_free_port()
         context = multiprocessing.get_context("spawn")
         processes = [
             context.Process(target=_run, args=(rank, port))

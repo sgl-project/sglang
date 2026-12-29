@@ -1,8 +1,4 @@
-"""`try_enter_region` must reproduce `_enter_region`'s eager blend,
-damp gate and clone bit for bit.
-
-beta is bit-exact on these inputs only: rms_norm and the gate GEMV sum in a different fp32 order.
-"""
+"""Check fused region entry against the eager blend, gate and residual copy."""
 
 import types
 import unittest

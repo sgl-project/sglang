@@ -1,15 +1,4 @@
-"""One-launch GLM LoopLM region entry (glm_loop.GlmLoopDecoderLayer._enter_region).
-
-Per token row, in the eager order and bf16 roundings of
-
-    h     = x + beta * (z - x)                      # blend_cycle_output (optional)
-    beta' = sigmoid(gate(rms_norm(h, eps=None)))    # damp_beta (optional)
-    copy  = h.clone()                               # (optional)
-
-which the eager path runs as up to eight launches (sub, mul, add, rms_norm, bias
-copy, hipBLASLt GEMV, sigmoid, clone). The blend and the clone are bit-identical;
-rms_norm and the 1-output gate differ only in fp32 summation order.
-"""
+"""Fuse the GLM LoopLM cycle blend, damp gate and optional residual copy on ROCm."""
 
 from typing import Optional, Tuple
 
