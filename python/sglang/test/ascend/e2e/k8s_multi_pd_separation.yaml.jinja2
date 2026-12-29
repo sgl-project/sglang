@@ -290,6 +290,17 @@ spec:
           ring-controller.atlas: ascend-1980
       spec:
         hostNetwork: True
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                - key: volcano.sh/task-spec
+                  operator: In
+                  values:
+                  - sgl-router
+                  - sglang-node
+              topologyKey: kubernetes.io/hostname
         containers:
         - image: {{ image }}
           imagePullPolicy: Always

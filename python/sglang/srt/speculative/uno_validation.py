@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 from sglang.srt.sampling.penalties import uses_penalty
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 def validate_uno_request(req: Req) -> Optional[str]:

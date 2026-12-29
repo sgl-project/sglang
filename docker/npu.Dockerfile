@@ -48,16 +48,12 @@ ARG PYTORCH_VERSION="2.13.0"
 ARG TORCHVISION_VERSION="0.28.0"
 ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
-ARG TORCH_NPU_WHEEL_URL_AARCH64="https://gitcode.com/Ascend/pytorch/releases/download/v26.2.0-pytorch2.13.0/torch_npu-2.13.0-cp312-cp312-manylinux_2_28_aarch64.whl"
-ARG TORCH_NPU_WHEEL_URL_X86_64="https://gitcode.com/Ascend/pytorch/releases/download/v26.2.0-pytorch2.13.0/torch_npu-2.13.0-cp312-cp312-manylinux_2_28_x86_64.whl"
+ARG MINDIESD_VERSION="3.3.4"
 ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
-
-ARG TRITON_AARCH64="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl"
-ARG TRITON_X86_64="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_34_x86_64.whl"
 
 ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.11.0.post15
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post11
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -127,6 +123,25 @@ ENV LC_ALL=en_US.UTF-8
 
 RUN git lfs install --system
 
+RUN ${PIP_INSTALL} \
+    wheel==0.45.1 \
+    pybind11 \
+    decorator \
+    attrs \
+    evalscope \
+    pytest \
+    msgpack \
+    cannbot-dsl==0.8.5
+
+### Install PyTorch and PTA
+RUN set -eux; \
+    ${PIP_INSTALL} torch==${PYTORCH_VERSION} \
+        torchvision==${TORCHVISION_VERSION} \
+        torchaudio==${TORCHAUDIO_VERSION} \
+        --index-url https://download.pytorch.org/whl/cpu; \
+    ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+        --index-url "${TORCH_NPU_INDEX_URL}"
+
 ### Install MemFabric
 RUN set -eux; \
     case "$DEVICE_TYPE" in \
@@ -136,45 +151,29 @@ RUN set -eux; \
            exit 1 ;; \
     esac; \
     ${PIP_INSTALL} \
-        "memfabric-hybrid==1.5.0.dev20261124" \
+        "memfabric-hybrid==1.5.0.dev20261214" \
         -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
-    mfcli kernel install --soc-version "$MF_SOC_VERSION"
-
-RUN ${PIP_INSTALL} \
-    wheel==0.45.1 \
-    pybind11 \
-    decorator \
-    attrs \
-    evalscope \
-    pytest \
-    msgpack \
-    cannbot-dsl==0.8.0
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
-### Install PyTorch and PTA
-RUN set -eux; \
-    case "$TARGETARCH" in \
-      arm64) TORCH_NPU_WHEEL="${TORCH_NPU_WHEEL_URL_AARCH64}" ;; \
-      amd64) TORCH_NPU_WHEEL="${TORCH_NPU_WHEEL_URL_X86_64}" ;; \
-      *) echo "Unsupported architecture: $TARGETARCH" >&2; \
-         exit 1 ;; \
-    esac; \
-    ${PIP_INSTALL} torch==${PYTORCH_VERSION} \
-        torchvision==${TORCHVISION_VERSION} \
-        torchaudio==${TORCHAUDIO_VERSION} \
-        --index-url https://download.pytorch.org/whl/cpu; \
-    ${PIP_INSTALL} "${TORCH_NPU_WHEEL}"
-
+### Install MindIE-SD without replacing the pinned Torch/TorchNPU stack.
+RUN ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}"
 ## Install triton-ascend
-RUN if [ "$TARGETARCH" = "arm64" ]; then \
-        ${PIP_INSTALL} "${TRITON_AARCH64}"; \
-    elif [ "$TARGETARCH" = "amd64" ]; then \
-        ${PIP_INSTALL} "${TRITON_X86_64}"; \
-    else \
-        echo "Unsupported architecture: $TARGETARCH"; \
-        exit 1; \
+RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
+
+# Install after pinned PyTorch so tilelang reuses torch==${PYTORCH_VERSION}+cpu.
+RUN ${PIP_INSTALL} \
+    apache-tvm-ffi==0.1.12 \
+    tilelang==0.1.15
+
+RUN if [ "${TARGETARCH}" = "arm64" ]; then \
+        ${PIP_INSTALL} \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/deep_select-1.1.0%2Be90f113.20261222.63804-cp312-cp312-linux_aarch64.whl \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/flash_mla-1.0.0%2Bd19c68a-cp310-abi3-linux_aarch64.whl \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/sgl_deepgemm_ascend-0.1.6%2Bsgl.e6f54c1d3b4e.torch2.13.0.cann92.nosyrk-cp312-cp312-linux_aarch64.whl \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/tile_kernels-2.2.0-py3-none-any.whl; \
     fi
 
 #Install SGLang
@@ -218,7 +217,6 @@ RUN set -eux; \
     ${PIP_INSTALL} \
         ./sgl_kernel_npu*.whl \
         ./deep_ep*.whl \
-        ./attentions*.whl \
         ./torch_memory_saver*.whl; \
     cd "$(python3 -m pip show deep-ep | awk '/^Location:/ {print $2}')"; \
     ln -sf deep_ep/deep_ep_cpp*.so; \

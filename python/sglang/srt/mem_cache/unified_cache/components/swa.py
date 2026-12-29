@@ -48,7 +48,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.kv.plan import TreeSlot
     from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -71,6 +71,9 @@ class SWAComponent(TreeComponent):
     """
 
     family = TREE_WINDOW
+    # The window-boundary uuids mark the node's older edge, which a split moves
+    # to the parent; both tiers migrate with it.
+    split_boundary_keys = ("uuid", "host_uuid")
 
     @property
     def window_sub_pool(self) -> str:
@@ -617,70 +620,26 @@ class SWAComponent(TreeComponent):
     def redistribute_on_node_split(
         self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
     ):
-        new_parent.component_data[self.component_type].lock_ref = child.component_data[
-            self.component_type
-        ].lock_ref
-        new_parent.component_data[
-            self.component_type
-        ].host_lock_ref = child.component_data[self.component_type].host_lock_ref
-        new_parent.component_data[
-            self.component_type
-        ].session_ref = child.component_data[self.component_type].session_ref
-        assert new_parent.component_data[self.component_type].session_ids is None
-
-        child_swa_value = child.component_data[self.component_type].value
-        if child_swa_value is not None:
-            split_len = len(new_parent.key)
-            new_parent.component_data[self.component_type].value = child_swa_value[
-                :split_len
-            ].clone()
-            child.component_data[self.component_type].value = child_swa_value[
-                split_len:
-            ].clone()
-        else:
-            new_parent.component_data[self.component_type].value = None
-
-        child_swa_host_value = child.component_data[self.component_type].host_value
-        if child_swa_host_value is not None:
-            split_len = len(new_parent.key)
-            new_parent.component_data[
-                self.component_type
-            ].host_value = child_swa_host_value[:split_len].clone()
-            child.component_data[self.component_type].host_value = child_swa_host_value[
-                split_len:
-            ].clone()
-            parent_swa_data = new_parent.component_data[self.component_type]
-            child_swa_data = child.component_data[self.component_type]
-            parent_swa_data.host_lock_ref = child_swa_data.host_lock_ref
-
-            host_lru = self.tree_core.host_lru_lists[self.component_type]
-            # Host-locked halves stay out of the host LRU: in-flight IO
-            # holds them, and host acquire removed the node at 0->1.
-            if (
-                new_parent.component_data[self.component_type].value is None
-                and parent_swa_data.host_lock_ref == 0
-            ):
-                if host_lru.in_list(child):
-                    host_lru.insert_after(child, new_parent)
-                else:
-                    host_lru.insert_mru(new_parent)
-            if (
-                child.component_data[self.component_type].value is None
-                and child_swa_data.host_lock_ref == 0
-                and not host_lru.in_list(child)
-            ):
-                host_lru.insert_mru(child)
-
-        # The window-boundary uuids mark the node's older edge, which the
-        # split moves to the parent — both tiers migrate with it.
-        new_parent.component_data[self.component_type].metadata["uuid"] = (
-            child.component_data[self.component_type].metadata.get("uuid")
-        )
-        child.component_data[self.component_type].metadata.pop("uuid", None)
-        new_parent.component_data[self.component_type].metadata["host_uuid"] = (
-            child.component_data[self.component_type].metadata.get("host_uuid")
-        )
-        child.component_data[self.component_type].metadata.pop("host_uuid", None)
+        super().redistribute_on_node_split(new_parent, child)
+        ct = self.component_type
+        parent_cd = new_parent.component_data[ct]
+        child_cd = child.component_data[ct]
+        if parent_cd.host_value is None:
+            return
+        host_lru = self.tree_core.host_lru_lists[ct]
+        # Host-locked halves stay out of the host LRU: in-flight IO
+        # holds them, and host acquire removed the node at 0->1.
+        if parent_cd.value is None and parent_cd.host_lock_ref == 0:
+            if host_lru.in_list(child):
+                host_lru.insert_after(child, new_parent)
+            else:
+                host_lru.insert_mru(new_parent)
+        if (
+            child_cd.value is None
+            and child_cd.host_lock_ref == 0
+            and not host_lru.in_list(child)
+        ):
+            host_lru.insert_mru(child)
 
     def evict_component(
         self,
@@ -1034,22 +993,40 @@ class SWAComponent(TreeComponent):
         insert_params.swa_branching_seqlen = branching_seqlen
         return effective_cache_len
 
-    def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
+    def _free_out_of_window_slots(
+        self,
+        req: Req,
+        pre_len: int,
+        *,
+        retain_from: Optional[int] = None,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
+    ) -> None:
+        floor = self.cache.swa_retain_floor(req, window=self.sliding_window_size)
+        if retain_from is not None:
+            floor = retain_from if floor is None else min(floor, retain_from)
         self.cache.kv_storage().advance(
             req,
             pre_len,
             window=self.sliding_window_size,
-            retain_floor=self.cache.swa_retain_floor(
-                req, window=self.sliding_window_size
-            ),
+            retain_floor=floor,
             window_sub_pool=self.window_sub_pool,
+            reprefill_tail_tokens=self.cache.window_reprefill_tail_tokens(req),
             shares_prefixes=True,
+            retain_ranges=retain_ranges,
         )
 
     def free_out_of_window_slots(
-        self, req: Req, pre_len: int, insert_params: InsertParams
+        self,
+        req: Req,
+        pre_len: int,
+        insert_params: InsertParams,
+        *,
+        retain_from: Optional[int] = None,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
-        self._free_out_of_window_slots(req, pre_len)
+        self._free_out_of_window_slots(
+            req, pre_len, retain_from=retain_from, retain_ranges=retain_ranges
+        )
         insert_params.set_evicted_seqlen(
             self.component_type, req.kv.get_evicted_seqlen(self.window_sub_pool)
         )
@@ -1064,7 +1041,9 @@ class SWAComponent(TreeComponent):
         if insert_result is not None and insert_result.swa_branch_inserted:
             req.swa_branching_seqlen = None
 
-        # Free unused SWA slots after inserting the branch.
+        # Free unused SWA slots after inserting the branch, but not the window
+        # of an interior resume point above the branch that the same checkpoint
+        # (or the unpublished advance that follows) still inserts or keeps.
         if (
             not is_finished
             and insert_result is not None
@@ -1072,6 +1051,7 @@ class SWAComponent(TreeComponent):
             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
         ):
             forward_key_len = len(req.get_fill_ids()) - int(self.tree_core.is_eagle)
+            forward_key_len = self.cache.swa_branch_free_frontier(forward_key_len)
             self._free_out_of_window_slots(req, forward_key_len - 1)
 
     # ---- HiCache Hooks ----
