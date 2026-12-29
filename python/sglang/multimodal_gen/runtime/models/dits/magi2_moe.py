@@ -2304,8 +2304,14 @@ class Magi2MultiHeadMoE(nn.Module):
         if fp4 is not None:
             if not request_allows("high"):
                 raise ValueError("NVFP4 experts require quality='high'")
-            if self.ep_size == 1:
+            packed = release = None
+            if self.ep_size in (1, 2):
+                from sglang.multimodal_gen.runtime.models.dits.magi2_prefetch import (
+                    acquire_experts,
+                )
+
                 # SM120 consumes head-local IDs directly from the Base router.
+                packed, release = acquire_experts(fp4)
                 ids, weights, _, _ = self.router.route_base_ranked(owned)
                 tokens = owned
             else:
@@ -2319,7 +2325,7 @@ class Magi2MultiHeadMoE(nn.Module):
             if mixed:
                 step = get_forward_context().current_timestep
                 early = step is not None and 0 <= step < fp4.w4a16_early_steps
-            return fp4(
+            result = fp4(
                 tokens,
                 ids,
                 weights,
@@ -2328,7 +2334,11 @@ class Magi2MultiHeadMoE(nn.Module):
                 if mixed
                 else 0,
                 nonvideo_tail_ranges=_resolved_tail_ranges if mixed else None,
+                **({"packed": packed} if packed is not None else {}),
             )
+            if release is not None:
+                release(packed)
+            return result
         if self.experts.fp32_combine:
             if self.use_grouped_base(owned):
                 if not (

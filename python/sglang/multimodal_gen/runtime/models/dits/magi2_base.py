@@ -217,8 +217,12 @@ class Magi2BaseTierSpec:
                 raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
             sm120 = is_cuda_cap(12, 0, None if device.type == "cpu" else device)
             if sm120:
-                if ep_size != 1:
-                    raise ValueError("SM120 NVFP4 experts require a single GPU")
+                if ep_size != 1 and not (
+                    ep_size == 2 and self.nvfp4_activation in ("w4a4", "mixed")
+                ):
+                    raise ValueError(
+                        "SM120 NVFP4 requires EP1, or EP2 with nvfp4_cost or nvfp4_w4a4"
+                    )
                 from flashinfer.fused_moe.cute_dsl import B12xMoEWrapper  # noqa: F401
 
                 return

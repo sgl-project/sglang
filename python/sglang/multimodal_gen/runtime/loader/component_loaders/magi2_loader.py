@@ -2398,6 +2398,9 @@ def load_magi2_base_dit(
                 "Prequantized MAGI-2 NVFP4 requires SGLANG_MAGI2_BASE_TIER="
                 "nvfp4_cost, nvfp4_w4a4 or nvfp4_w4a16"
             )
+        stream_nvfp4 = nvfp4 and shard.ep_size == 2
+        if stream_nvfp4 and not comfy:
+            raise ValueError("SM120 EP2 requires prequantized NVFP4 experts")
         packed = gptq or (nvfp4 and shard.ep_size == 1) or comfy
         if not packed:
             plan = _base_read_plan(model, weights, shard, tp_widths=tp_widths)
@@ -2438,10 +2441,13 @@ def load_magi2_base_dit(
             reader = Magi2PackedCheckpoint(weights, shard, device)
             if gptq:
                 reader.stream_heads = stream_heads
+            elif stream_nvfp4:
+                reader.stream_heads = True
+            if comfy and (dense_dir := envs.SGLANG_MAGI2_NVFP4_DENSE_DIR):
+                reader.use_bf16_dense(_read_weight_map(dense_dir))
             reader.load(model, resolved_tier, _base_checkpoint_key)
             if (
-                gptq
-                and envs.SGLANG_MAGI2_EXPERT_PREFETCH
+                envs.SGLANG_MAGI2_EXPERT_PREFETCH
                 and reader.stream_heads
                 and shard.ep_size in (2, 4)
                 and is_cuda_cap(12, 0, reader.compute)
@@ -2450,11 +2456,17 @@ def load_magi2_base_dit(
                     ExpertPrefetch,
                 )
 
+                experts = [
+                    model.blocks[i].mlp.moe_mlp.experts
+                    for i in sorted(model.config.moe_layers)
+                ]
                 model._expert_prefetch = ExpertPrefetch(
-                    [
-                        model.blocks[i].mlp.moe_mlp.experts._gptq_int4
-                        for i in sorted(model.config.moe_layers)
-                    ]
+                    [e._gptq_int4 if gptq else e._blackwell_fp4 for e in experts]
+                )
+                logger.info(
+                    "[magi2] enabled expert prefetch (tier=%s, EP=%d)",
+                    resolved_tier.name,
+                    shard.ep_size,
                 )
         except BaseException as exc:
             error = exc

@@ -206,6 +206,7 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_SM103_EP_OVERLAP: bool
     SGLANG_MAGI2_BASE_TIER: str
     SGLANG_MAGI2_EXPERT_PREFETCH: bool
+    SGLANG_MAGI2_NVFP4_DENSE_DIR: str | None
     SGLANG_MAGI2_SM103_FP8_MOE: bool
     SGLANG_MAGI2_FAST_LOAD: bool
     SGLANG_MAGI2_CPU_PARALLEL_LOAD: bool
@@ -612,6 +613,8 @@ _register_bool("SGLANG_MAGI2_SM103_EP_OVERLAP")
 _register_str("SGLANG_MAGI2_BASE_TIER", "")
 # Two GPU expert slots per rank for CPU-backed MAGI-2 experts on SM120.
 _register_bool("SGLANG_MAGI2_EXPERT_PREFETCH")
+# Optional local Base index with original BF16 projections for NVFP4 checkpoints.
+_register_str("SGLANG_MAGI2_NVFP4_DENSE_DIR")
 # Experimental W8A8 for high-quality Base requests. Retains BF16 weights and
 # caches FP8 per block (~109 GiB/rank extra at EP4). Requires immutable weights.
 _register_bool("SGLANG_MAGI2_SM103_FP8_MOE", default=False)

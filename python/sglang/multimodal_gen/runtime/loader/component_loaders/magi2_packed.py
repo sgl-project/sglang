@@ -71,6 +71,20 @@ class Magi2PackedCheckpoint:
             else torch.device("cuda", torch.cuda.current_device())
         )
 
+    def use_bf16_dense(self, files: dict[str, str]) -> None:
+        # Only override quantized projections. The regular loader checks BF16 shapes
+        # and dtypes, and still reads the experts and routers from the NVFP4 index.
+        for key in tuple(self.files):
+            if not key.endswith(".comfy_quant") or ".moe_mlp." in key:
+                continue
+            prefix = key.removesuffix("comfy_quant")
+            weight = prefix + "weight"
+            if weight not in files:
+                raise ValueError(f"Missing MAGI-2 BF16 projection {weight}")
+            self.files[weight] = files[weight]
+            for suffix in ("comfy_quant", "weight_scale", "weight_scale_2"):
+                del self.files[prefix + suffix]
+
     def _file(self, key):
         path = self.files.pop(key)
         if path not in self.handles:
@@ -162,7 +176,7 @@ class Magi2PackedCheckpoint:
         packed = []
         for suffix, m, k in (("W_gate_up", 2 * i, d), ("W_down", d, i)):
             name = prefix + suffix
-            if self.stream_heads and name in self.files:
+            if self.shard.ep_size == 1 and name in self.files:
                 from sglang.kernels.ops.diffusion.gemm.magi2_moe_fp4_sm120 import (
                     Magi2Sm120Experts,
                 )
