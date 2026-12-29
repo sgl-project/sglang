@@ -26,6 +26,7 @@ class LeaseRefresher(Generic[KeyT]):
             raise ValueError("lease_refresh_interval_s must be finite and positive")
         self.interval = interval
         self.renew = renew
+        self.dropped_pages = 0
         self._recent: OrderedDict[KeyT, float] = OrderedDict()
         self._queue: Queue[list[KeyT] | None] = Queue(maxsize=64)
         self._worker = threading.Thread(
@@ -46,7 +47,8 @@ class LeaseRefresher(Generic[KeyT]):
             try:
                 self._queue.put_nowait(pages)
             except Full:
-                return
+                self.dropped_pages += len(pages)
+                continue
             for h in pages:
                 self._recent[h] = now + self.interval
                 self._recent.move_to_end(h)
@@ -71,9 +73,11 @@ class LeaseRefresher(Generic[KeyT]):
         # renewals and wait only for the batch already owned by the worker.
         while True:
             try:
-                self._queue.get_nowait()
+                pending = self._queue.get_nowait()
             except Empty:
                 break
+            if pending is not None:
+                self.dropped_pages += len(pending)
             self._queue.task_done()
         self._queue.join()
         self._recent.clear()

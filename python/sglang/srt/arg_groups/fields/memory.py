@@ -301,6 +301,8 @@ class Memory(msgspec.Struct):
                 "The default policy is timeout. In Mooncake prefetch mode, set "
                 "lease_refresh_interval_s to a positive number of seconds to "
                 "renew device hits (default 0 disables renewal). "
+                "Use an interval shorter than the Mooncake master's lease "
+                "(10 seconds by default in Mooncake 0.3.14). "
                 "Built-in storage backends accept storage options directly. "
                 "Supernode requires prefetch and defaults "
                 "to prefetch_async_lookup=true. Its peer.transport selects nvlink_ipc "

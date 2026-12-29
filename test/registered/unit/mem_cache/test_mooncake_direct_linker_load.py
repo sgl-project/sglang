@@ -176,6 +176,7 @@ class TestLeaseRefresh(CustomTestCase):
                 reset.result(timeout=3)
 
         self.assertEqual(renewed, [["active"]])
+        self.assertEqual(worker.dropped_pages, 1)
         worker.submit(["active", "pending"])
         worker._queue.join()
         self.assertEqual(renewed, [["active"], ["active", "pending"]])
@@ -197,7 +198,8 @@ class TestLeaseRefresh(CustomTestCase):
         self.assertTrue(blocked.wait(3))
         for i in range(worker._queue.maxsize):
             worker.submit([str(i)])
-        worker.submit(["dropped"])
+        worker.submit(["dropped", "first"])
+        self.assertEqual(worker.dropped_pages, 1)
         release.set()
         worker._queue.join()
         self.assertNotIn("dropped", result)
@@ -247,13 +249,19 @@ class TestLeaseRefresh(CustomTestCase):
             page_size=2,
         )
         batches = []
+        linker.stats = defaultdict(int)
+
+        def check_keys(keys):
+            batches.append(list(keys))
+            return [1] * len(keys) if len(batches) == 1 else [0, -1]
+
         linker.storage = SimpleNamespace(
             _get_hybrid_page_component_keys=lambda hashes, child: (
                 [f"{child.name}:{h}" for h in hashes],
                 1,
             ),
             _tag_keys=lambda keys: ["ns/" + k for k in keys],
-            _batch_exist=lambda keys: batches.append(list(keys)),
+            _batch_exist=check_keys,
         )
         linker._leases = LeaseRefresher(120, linker._renew_pages)
         self.addCleanup(linker._leases.close)
@@ -289,6 +297,15 @@ class TestLeaseRefresh(CustomTestCase):
             )
             linker._leases._queue.join()
 
+        self.assertEqual(linker.stats["lease_calls"], 2)
+        self.assertEqual(linker.stats["renewed_keys"], 7)
+        self.assertEqual(linker.stats["missing_keys"], 1)
+        self.assertEqual(linker.stats["failed_keys"], 1)
+        with patch.object(linker.storage, "_batch_exist", side_effect=OSError):
+            with self.assertRaises(OSError):
+                linker._renew_pages([(PoolName.KV, "d")])
+        self.assertEqual(linker.stats["lease_calls"], 3)
+        self.assertEqual(linker.stats["failed_keys"], 2)
         self.assertEqual(
             batches,
             [

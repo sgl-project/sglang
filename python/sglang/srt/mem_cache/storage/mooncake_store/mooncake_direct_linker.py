@@ -387,6 +387,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.start()
 
         self.refresh_device_hits = bool(refresh_s and self.offload_pools)
+        if self.refresh_device_hits:
+            self.stats.update(
+                lease_calls=0, renewed_keys=0, missing_keys=0, failed_keys=0
+            )
         self._leases = (
             LeaseRefresher(refresh_s, self._renew_pages)
             if self.refresh_device_hits
@@ -423,7 +427,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
             keys.extend(self.storage._tag_keys(component_keys))
         if keys:
-            self.storage._batch_exist(keys)
+            self.stats["lease_calls"] += 1
+            try:
+                results = self.storage._batch_exist(keys)
+            except Exception:
+                self.stats["failed_keys"] += len(keys)
+                raise
+            renewed, missing = results.count(1), results.count(0)
+            self.stats["renewed_keys"] += renewed
+            self.stats["missing_keys"] += missing
+            self.stats["failed_keys"] += len(keys) - renewed - missing
 
     def register_buffers(self) -> None:
         from sglang.srt.mem_cache.memory_pool import KVCache
@@ -1236,6 +1249,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             except Empty:
                 break
         self.layer_done_counter.reset()
+        if self.refresh_device_hits:
+            # A logical page can expand into multiple store keys after dequeue.
+            self.stats["dropped_pages"] = self._leases.dropped_pages
+            logger.info("Mooncake direct linker stats: %s", self.stats)
 
     def close(self) -> None:
         self.reset()
@@ -1248,9 +1265,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_thread.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()
-        logger.info("Mooncake direct linker stats: %s", self.stats)
         if self.refresh_device_hits:
             self._leases.close()
+        else:
+            logger.info("Mooncake direct linker stats: %s", self.stats)
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()
