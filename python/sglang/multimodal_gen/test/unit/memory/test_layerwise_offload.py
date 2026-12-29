@@ -3448,6 +3448,76 @@ def test_parking_happens_when_the_headroom_is_small(monkeypatch):
     assert comp._parked_non_layer_weights
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    "pin_fails", [False, True], ids=["pinned_async", "pin_fallback_sync"]
+)
+def test_non_layer_parking_pin_and_restore_mode(monkeypatch, pin_fails):
+    """Opt-in pinned parking pins copies for async restore and falls back to sync."""
+    comp = _ParkableResidentComponent(4).cuda()
+    comp.configure_layerwise_offload(
+        _server_args(performance_mode="memory", pin_cpu_memory=True)
+    )
+    comp.pin_parked_non_layer_weights = True
+    _headroom(monkeypatch, 0)
+    with torch.no_grad():
+        comp.non_layer.copy_(torch.tensor([1.5, -2.25], device=comp.non_layer.device))
+    original = comp.non_layer.detach().clone()
+
+    pin_attempts = 0
+    if pin_fails:
+
+        def fail_pin_memory(_tensor, *args, **kwargs):
+            nonlocal pin_attempts
+            pin_attempts += 1
+            raise RuntimeError("pinning unavailable")
+
+        monkeypatch.setattr(torch.Tensor, "pin_memory", fail_pin_memory)
+
+    comp.park_non_layer_weights()
+    host_tensor = comp._parked_non_layer_weights["non_layer"]
+    assert host_tensor.device.type == "cpu"
+    assert host_tensor.is_pinned() is (not pin_fails)
+    if pin_fails:
+        assert pin_attempts == 1
+
+    non_blocking_calls = []
+    original_to = torch.Tensor.to
+
+    def record_transfer(tensor, *args, **kwargs):
+        if tensor is host_tensor:
+            non_blocking_calls.append(bool(kwargs.get("non_blocking", False)))
+        return original_to(tensor, *args, **kwargs)
+
+    syncs = 0
+    orig_current_stream = torch.cuda.current_stream
+
+    class _StreamProxy:
+        def __init__(self, stream):
+            self._stream = stream
+
+        def synchronize(self):
+            nonlocal syncs
+            syncs += 1
+            return self._stream.synchronize()
+
+        def __getattr__(self, name):
+            return getattr(self._stream, name)
+
+    monkeypatch.setattr(torch.Tensor, "to", record_transfer)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device=None: _StreamProxy(orig_current_stream(device)),
+    )
+
+    comp.restore_non_layer_weights()
+    assert non_blocking_calls == [not pin_fails]
+    assert syncs == (0 if pin_fails else 1)
+    assert comp.non_layer.device == original.device
+    assert torch.equal(comp.non_layer, original)
+
+
 def test_host_copies_are_given_back_when_room_appears(monkeypatch):
     """Skipping must not leave host memory held for a park that will not happen."""
     comp = _ParkableResidentComponent(4)
