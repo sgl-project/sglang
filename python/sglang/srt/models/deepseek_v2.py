@@ -52,6 +52,7 @@ from sglang.kernels.ops.moe.fused_router_gate import (
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags, compute_overlap_args
 from sglang.srt.batch_overlap.two_batch_overlap import (
     MaybeTboDeepEPDispatcher,
@@ -71,6 +72,9 @@ from sglang.srt.configs.model_config import (
     mla_attention_dcp_size,
 )
 from sglang.srt.distributed import divide
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    is_symmetric_memory_enabled,
+)
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -97,7 +101,6 @@ from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dcp.planner import (
     prepare_decode_context_parallel_metadata,
 )
-from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
     SumGroup,
@@ -1085,15 +1088,13 @@ class DeepseekV2MoE(nn.Module):
                 self.shared_experts._enable_nvfp4_gemm_swiglu_fusion = True
                 self.shared_experts.down_proj._accepts_prequantized_fp4 = True
             self._shared_expert_tp1 = _shared_expert_use_tp1
-            is_packed_weight = (
-                hasattr(self.shared_experts.gate_up_proj.quant_method, "quant_config")
-                and self.shared_experts.gate_up_proj.quant_method.quant_config.get_name()
-                in {
-                    "awq",
-                    "awq_marlin",
-                    "moe_wna16",
-                }
-            )
+            is_packed_weight = hasattr(
+                self.shared_experts.gate_up_proj.quant_method, "quant_config"
+            ) and self.shared_experts.gate_up_proj.quant_method.quant_config.get_name() in {
+                "awq",
+                "awq_marlin",
+                "moe_wna16",
+            }
             shared_gate_up_weight = getattr(
                 self.shared_experts.gate_up_proj, "weight", None
             )
@@ -1125,7 +1126,9 @@ class DeepseekV2MoE(nn.Module):
                         self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
                         == self.shared_experts.down_proj.quant_method.quant_config.weight_block_size
                     )
-                    self.shared_experts_weight_block_size = self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
+                    self.shared_experts_weight_block_size = (
+                        self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
+                    )
 
         self.top_k = config.num_experts_per_tok
 
@@ -1588,14 +1591,16 @@ class DeepseekV2MoE(nn.Module):
         self, hidden_states: torch.Tensor
     ) -> Optional[TopKOutput]:
         if (
-            not _is_cuda
-            or not torch.backends.cuda.matmul.allow_tf32
+            self.gate.weight.dtype != torch.float32
+            or not _is_cuda
+            or self.is_hash
+            or torch.compiler.is_compiling()
             or get_exec().deterministic.enable_deterministic_inference
-            or getattr(self, "is_hash", False)
+            or is_batch_invariant_mode_enabled()
             or not isinstance(self.topk, TopK)
             or self.topk.enable_waterfill
             or self.topk.waterfill_balancer is not None
-            or is_allocation_symmetric()
+            or is_symmetric_memory_enabled()
         ):
             return None
         tc = self.topk.topk_config
@@ -1610,8 +1615,10 @@ class DeepseekV2MoE(nn.Module):
             or not can_postprocess_precomputed_topk(tc)
         ):
             return None
-        if has_forward_context() and get_forward_context().moe_dp_real_rows is not None:
-            return None
+        if has_forward_context():
+            get_dp_real_rows = get_forward_context().moe_dp_real_rows
+            if get_dp_real_rows is not None and get_dp_real_rows() is not None:
+                return None
         num_group = tc.num_expert_group if tc.use_grouped_topk else 1
         topk_group = tc.topk_group if tc.use_grouped_topk else 1
         if not can_use_fused_fp32_router_gate(
@@ -1972,13 +1979,8 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
-            # router_logits: (num_tokens, n_experts)
-            topk_output = self._try_fused_fp32_gate_topk(hidden_states)
-            router_logits = (
-                None
-                if topk_output is not None
-                else self.gate(hidden_states, forward_batch=forward_batch)
-            )
+            # Launch shared experts on alt_stream first so fused gate+topk (or
+            # fallback gate+topk) overlaps with shared experts.
             if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
@@ -1995,12 +1997,10 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
+            topk_output = self._try_fused_fp32_gate_topk(hidden_states)
             if topk_output is None:
-                topk_kwargs = (
-                    {"input_ids": input_ids_global}
-                    if getattr(self, "is_hash", False)
-                    else {}
-                )
+                router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+                topk_kwargs = {"input_ids": input_ids_global} if self.is_hash else {}
                 topk_output = self.topk(
                     hidden_states,
                     router_logits,
@@ -2978,18 +2978,18 @@ class DeepseekV2AttentionMLA(
                 not get_attn_tp_context().input_scattered
                 and hidden_states[0].shape[0] == 0
             ):
-                assert not self.o_proj.reduce_results, (
-                    "short-circuiting allreduce will lead to hangs"
-                )
+                assert (
+                    not self.o_proj.reduce_results
+                ), "short-circuiting allreduce will lead to hangs"
                 return hidden_states[0]
         else:
             if (
                 not get_attn_tp_context().input_scattered
                 and hidden_states.shape[0] == 0
             ):
-                assert not self.o_proj.reduce_results, (
-                    "short-circuiting allreduce will lead to hangs"
-                )
+                assert (
+                    not self.o_proj.reduce_results
+                ), "short-circuiting allreduce will lead to hangs"
                 return hidden_states, None, forward_batch, None
 
         attn_forward_method = self.dispatch_attn_forward_method(forward_batch)
@@ -3849,9 +3849,9 @@ class DeepseekV2Model(nn.Module):
                     gemm_output_zero_allocator,
                     llama_4_scaling,
                     prev_topk_indices=index_topk_share.topk_indices,
-                    captured_last_layer_outputs=aux_hidden_states
-                    if i in self.layers_to_capture
-                    else None,
+                    captured_last_layer_outputs=(
+                        aux_hidden_states if i in self.layers_to_capture else None
+                    ),
                     next_full_attention_layer_id=self.next_full_attention_layer_id.get(
                         i
                     ),

@@ -16,8 +16,9 @@
 Targets SM90+ small-M decode batches (``1 <= M <= 64``) where ``MoEGate.weight``
 is FP32 and ``hidden_states`` is BF16. Replaces the unfused
 ``hidden_states.float() -> F.linear -> biased_grouped_topk`` chain with a
-16-way split-K TF32 GEMM (reading BF16 activations directly without materializing
-an FP32 copy) followed by a fused split-K reduction + biased sigmoid top-k.
+16-way split-K TF32x3 GEMM (reading BF16 activations directly without
+materializing an FP32 copy while preserving FP32 accuracy) followed by a fused
+split-K reduction + biased sigmoid top-k.
 """
 
 from __future__ import annotations
@@ -38,7 +39,9 @@ _RENORM_EPS = tl.constexpr(1e-20)
 
 @functools.lru_cache(maxsize=None)
 def _is_sm90_plus(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index) >= (9, 0)
+    return torch.version.hip is None and torch.cuda.get_device_capability(
+        device_index
+    ) >= (9, 0)
 
 
 def _is_pow2(n: int) -> bool:
@@ -66,6 +69,7 @@ def can_use_fused_fp32_router_gate(
         return False
     if (
         not weight.is_cuda
+        or weight.device != hidden_states.device
         or weight.dtype != torch.float32
         or weight.ndim != 2
         or not weight.is_contiguous()
@@ -73,6 +77,7 @@ def can_use_fused_fp32_router_gate(
         return False
     if (
         not correction_bias.is_cuda
+        or correction_bias.device != hidden_states.device
         or correction_bias.ndim != 1
         or not correction_bias.is_contiguous()
         or correction_bias.dtype not in (torch.float32, torch.bfloat16)
@@ -105,6 +110,9 @@ def can_use_fused_fp32_router_gate(
 
 @triton.jit
 def _fp32_to_ordered_u32(x):
+    # Order NaN last (matching moe_fused_gate) and canonicalize -0.0 -> +0.0.
+    x = tl.where(x == x, x, -1e30)
+    x = tl.where(x == 0.0, 0.0, x)
     bits = x.to(tl.uint32, bitcast=True)
     sign_mask = tl.where((bits & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
     return bits ^ sign_mask
@@ -140,7 +148,7 @@ def _fp32_router_gemm_partial_kernel(
             other=0.0,
         ).to(tl.float32)
         w = tl.load(w_ptr + offs_e[:, None] * stride_we + offs_k[None, :])
-        acc = tl.dot(x, tl.trans(w), acc, input_precision="tf32")
+        acc = tl.dot(x, tl.trans(w), acc, input_precision="tf32x3")
 
     part_base = pid_s * M * NUM_EXPERTS
     tl.store(
@@ -182,6 +190,7 @@ def _fp32_router_reduce_topk_kernel(
     scores = tl.sigmoid(logits)
     bias = tl.load(bias_ptr + offs_e, mask=mask_e, other=0.0).to(tl.float32)
     choice = tl.where(mask_e, scores + bias, float("-inf"))
+    choice = tl.where(choice == choice, choice, -1e30)
 
     if NUM_GROUP > 1:
         E_PER_G: tl.constexpr = NUM_EXPERTS // NUM_GROUP
@@ -192,30 +201,44 @@ def _fp32_router_reduce_topk_kernel(
         g_key = (_fp32_to_ordered_u32(group_scores).to(tl.uint64) << 16) | (
             NUM_GROUP - 1 - g_idx
         ).to(tl.uint64)
-        top_g = tl.topk(g_key, TOPK_GROUP)
-        top_g_ids = (NUM_GROUP - 1 - (top_g & 0xFFFF)).to(tl.int32)
         group_of_e = offs_e // E_PER_G
-        in_top_g = (
-            tl.sum((group_of_e[:, None] == top_g_ids[None, :]).to(tl.int32), axis=1) > 0
-        )
+        if TOPK_GROUP == 1:
+            top_g_id = (NUM_GROUP - 1 - (tl.max(g_key, axis=0) & 0xFFFF)).to(tl.int32)
+            in_top_g = group_of_e == top_g_id
+        else:
+            top_g = tl.topk(g_key, TOPK_GROUP)
+            top_g_ids = (NUM_GROUP - 1 - (top_g & 0xFFFF)).to(tl.int32)
+            in_top_g = (
+                tl.sum((group_of_e[:, None] == top_g_ids[None, :]).to(tl.int32), axis=1)
+                > 0
+            )
         choice = tl.where(in_top_g, choice, float("-inf"))
 
     key = (_fp32_to_ordered_u32(choice).to(tl.uint64) << 16) | (E_PAD - 1 - offs_e).to(
         tl.uint64
     )
-    top_packed = tl.topk(key, TOP_K)
-    top_ids = (E_PAD - 1 - (top_packed & 0xFFFF)).to(tl.int32)
+    key = tl.where(mask_e, key, tl.zeros((E_PAD,), dtype=tl.uint64))
+    if TOP_K == 1:
+        top_id = (E_PAD - 1 - (tl.max(key, axis=0) & 0xFFFF)).to(tl.int32)
+        w_sel = tl.sum(tl.where(offs_e == top_id, scores, 0.0), axis=0)
+        if RENORM:
+            w_sel = w_sel / (w_sel + _RENORM_EPS)
+        tl.store(weights_ptr + m, w_sel * routed_scaling_factor)
+        tl.store(ids_ptr + m, top_id)
+    else:
+        top_packed = tl.topk(key, TOP_K)
+        top_ids = (E_PAD - 1 - (top_packed & 0xFFFF)).to(tl.int32)
 
-    w_sel = tl.sum(
-        tl.where(offs_e[:, None] == top_ids[None, :], scores[:, None], 0.0), axis=0
-    )
-    if RENORM:
-        w_sel = w_sel / (tl.sum(w_sel, axis=0) + _RENORM_EPS)
-    w_sel = w_sel * routed_scaling_factor
+        w_sel = tl.sum(
+            tl.where(offs_e[:, None] == top_ids[None, :], scores[:, None], 0.0), axis=0
+        )
+        if RENORM:
+            w_sel = w_sel / (tl.sum(w_sel, axis=0) + _RENORM_EPS)
+        w_sel = w_sel * routed_scaling_factor
 
-    offs_k = tl.arange(0, TOP_K)
-    tl.store(weights_ptr + m * TOP_K + offs_k, w_sel)
-    tl.store(ids_ptr + m * TOP_K + offs_k, top_ids)
+        offs_k = tl.arange(0, TOP_K)
+        tl.store(weights_ptr + m * TOP_K + offs_k, w_sel)
+        tl.store(ids_ptr + m * TOP_K + offs_k, top_ids)
 
 
 def fused_fp32_router_gate(
@@ -230,6 +253,14 @@ def fused_fp32_router_gate(
     topk_group: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute FP32-weight router GEMM and biased sigmoid (grouped) top-k."""
+    assert can_use_fused_fp32_router_gate(
+        hidden_states,
+        weight,
+        correction_bias,
+        top_k=top_k,
+        num_expert_group=num_expert_group,
+        topk_group=topk_group,
+    ), "Inputs do not satisfy fused_fp32_router_gate preconditions"
     m = hidden_states.shape[0]
     num_experts, hidden_size = weight.shape
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
