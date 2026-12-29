@@ -73,8 +73,10 @@ def _receiver(connection_pool, entries):
     receiver.kv_mgr = SimpleNamespace(
         connection_pool=connection_pool,
         connection_lock=threading.Lock(),
+        note_stale_route=lambda addr, room: None,
     )
     receiver._connection_pool_entries = entries
+    receiver.bootstrap_addr = "prefill:8998"
     return receiver
 
 
@@ -348,6 +350,32 @@ class TestReceiverControlMessages(CustomTestCase):
 
         self.assertNotIn("prefill:8998", mgr.prefill_info_table)
         self.assertEqual(len(sent), 6)
+
+    def test_a_timed_out_room_renegotiates_the_route(self):
+        """Bootstrapped, sent, then silence: the peer at this address may no
+        longer speak the version the cached answer negotiated, and only a fresh
+        /route can say. Dropping the endpoints alone leaves the version."""
+        receiver, _ = self._make_receiver("mooncake")
+        mgr = receiver.kv_mgr
+        mgr.prefill_info_table["prefill:8998"] = object()
+        mgr.connection_pool, mgr.connection_lock = {}, threading.Lock()
+        mgr.waiting_timeout = 0.0
+        mgr.record_failure = Mock()
+        mgr.update_status = Mock()
+        sibling = CommonKVReceiver(mgr, "prefill:8998", 18)
+        for room in (receiver, sibling):
+            room.init_time = 0.0
+            room.abort_notified = True
+            self.assertEqual(room._check_waiting_timeout(), KVPoll.Failed)
+
+        # Both timed out against the same answer, so the first one out leaves
+        # it for the other; the last one drops it.
+        receiver.clear()
+        self.assertIn("prefill:8998", mgr.prefill_info_table)
+
+        sibling.clear()
+
+        self.assertNotIn("prefill:8998", mgr.prefill_info_table)
 
     def test_mori_validates_aux_layout_once_per_peer(self):
         sender, _ = self._make_receiver("mori")
