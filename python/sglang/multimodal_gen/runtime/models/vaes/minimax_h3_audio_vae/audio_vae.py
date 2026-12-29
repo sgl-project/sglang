@@ -140,20 +140,15 @@ def WNConv1d(*args, **kwargs):
     return weight_norm(nn.Conv1d(*args, **kwargs))
 
 
-def snake(x, alpha):
-    # profiling JIT changes rounding after the first call when it fuses this graph
-    from sglang.kernels.ops.diffusion import fused_snake_bitexact
-
-    return fused_snake_bitexact(x, alpha)
-
-
 class Snake1d(nn.Module):
     def __init__(self, channels):
         super().__init__()
         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
 
     def forward(self, x):
-        return snake(x, self.alpha)
+        from sglang.kernels.ops.diffusion import fused_snake_bitexact
+
+        return fused_snake_bitexact(x, self.alpha)
 
 
 class ResidualUnit(nn.Module):

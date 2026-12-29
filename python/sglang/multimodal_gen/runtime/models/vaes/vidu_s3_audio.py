@@ -42,19 +42,15 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 
-def _snake(x: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
-    from sglang.kernels.ops.diffusion import fused_snake_bitexact
-
-    return fused_snake_bitexact(x, alpha)
-
-
 class Snake1d(nn.Module):
     def __init__(self, channels: int):
         super().__init__()
         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _snake(x, self.alpha)
+        from sglang.kernels.ops.diffusion import fused_snake_bitexact
+
+        return fused_snake_bitexact(x, self.alpha)
 
 
 def _conv(*args, **kwargs) -> nn.Conv1d:
