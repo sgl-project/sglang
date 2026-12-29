@@ -15,7 +15,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
+from transformers import (
+    PreTrainedTokenizerBase,
+    Qwen2VLImageProcessor,
+    Qwen3VLVideoProcessor,
+)
 from transformers.models.qwen2_vl import Qwen2VLVideoProcessor
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -212,7 +216,7 @@ def resolve(
 ):
     hf_config = SimpleNamespace(architectures=[arch], model_type=model_type, **fields)
     model_config = SimpleNamespace(hf_config=hf_config)
-    processor.tokenizer.init_kwargs = dict(tokenizer_options)
+    processor.tokenizer = Mock(init_kwargs=dict(tokenizer_options))
     with tempfile.TemporaryDirectory() as path:
         for name, body in (files or {}).items():
             Path(path, name).write_text(json.dumps(body))
@@ -261,19 +265,20 @@ class TestResolveMediaSettings(CustomTestCase):
                 self.assertEqual(settings["image"], expected)
                 self.assertEqual(settings["video"]["config_patches"], video_patch)
 
-    def test_qwen2_vl_has_the_size_of_the_loaded_image_processor(self):
+    def test_qwen2_vl_has_the_size_of_the_loaded_processor(self):
+        size = {"shortest_edge": 3136, "longest_edge": 401408}
         settings = resolve(
             "Qwen2VLForConditionalGeneration",
             model_type="qwen2_vl",
             processor=Mock(
-                image_processor=Qwen2VLImageProcessor(max_pixels=401408),
-                video_processor=Qwen2VLVideoProcessor(),
+                image_processor=Qwen2VLImageProcessor(size=size),
+                video_processor=Qwen2VLVideoProcessor(size=size),
             ),
+            tokenizer_options={"size": size},
         )
-        patch = {"min_pixels": 3136, "max_pixels": 401408, "size": None}
-        for modality in ("image", "video"):
-            patches = {"preprocessor_config.json": patch}
-            self.assertEqual(settings[modality]["config_patches"], patches)
+        patch = {"size": None, "min_pixels": 3136, "max_pixels": 401408}
+        for got in settings.values():
+            self.assertEqual(got["config_patches"], {"preprocessor_config.json": patch})
 
     def test_qwen_video(self):
         # Above the token-space limit, which only that route applies.
@@ -289,11 +294,9 @@ class TestResolveMediaSettings(CustomTestCase):
             **qwen_video({"fps": 1, "rounding": "round_f32"}, token_space_fit),
         }
         floor = {"min_pixels": 1000000, "max_pixels": 1050000}
-        qwen2 = Mock(video_processor=Qwen2VLVideoProcessor())
-        qwen2_5 = {"model_type": "qwen2_5_vl", "processor": qwen2}
         cases = [
             ({"token_space": True}, config, token_space_video),
-            ({"token_space": True, **qwen2_5}, {}, qwen_video()),
+            ({"token_space": True, "model_type": "qwen2_5_vl"}, {}, qwen_video()),
             ({}, config, qwen_video({"fps": 1}, {"max_pixels": 2000000})),
             ({}, {"min_pixels": 1000000}, qwen_video(fit=floor)),
             ({}, {"nframes": 16}, INEXACT),
@@ -301,7 +304,8 @@ class TestResolveMediaSettings(CustomTestCase):
             ({}, {"max_pixels": 0.5}, INEXACT),
             ({}, {"fps": float("inf")}, INEXACT),
             ({"mm_spec": Mock(spec=RustMmSpec, video=None)}, {}, INEXACT),
-            ({"tokenizer_options": {"max_pixels": 401408}}, {}, INEXACT),
+            ({"tokenizer_options": {"do_resize": False}}, {}, INEXACT),
+            ({"processor": Mock(spec=PreTrainedTokenizerBase)}, {}, INEXACT),
             ({"model_type": "qwen2_5_vl"}, {}, INEXACT),
         ]
         for model, config, video in cases:

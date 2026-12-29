@@ -4037,8 +4037,8 @@ pub struct GetModelInfoResponse {
     pub media_settings: ::core::option::Option<MediaSettings>,
 }
 /// What the engine runs beyond the checkpoint's processor, its class defaults
-/// included, for media that sets no options of its own. A router applies it so
-/// that it counts media tokens as the engine does. A modality with a file, kind,
+/// included and tokenizer options excluded, for media that sets no options of its
+/// own. A router applies it so that it counts media tokens as the engine does. A modality with a file, kind,
 /// rule or param that the router does not know is inexact to it.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MediaSettings {

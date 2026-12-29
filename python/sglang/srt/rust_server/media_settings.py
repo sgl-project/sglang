@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+from transformers import PreTrainedTokenizerBase
 
 from sglang.api.v1 import api_types as api
 from sglang.srt.hf_transformers.common import (
@@ -49,33 +51,22 @@ def resolve_media_settings(
     image_config = mm_config.get("image", {})
     video_config = mm_config.get("video", {})
     image = video = _INEXACT
-    if name in (_QWEN_VL_PROCESSOR, _QWEN_TOKEN_SPACE_STRATEGY):
-        # HF merges media options in tokenizer_config.json into only some calls.
-        options = {"fps", "min_pixels", "max_pixels"}
-        merged = processor.tokenizer.init_kwargs.keys() & options
-        loaded = {}
-        if hf_config.model_type == "qwen2_vl":
-            # get_processor replaces the size, and HF uses the image size for video too.
-            size = processor.image_processor.size
-            loaded = {
-                "size": None,
-                "min_pixels": size["shortest_edge"],
-                "max_pixels": size["longest_edge"],
-            }
-        if not merged and _sets_only(image_config, "min_pixels", "max_pixels"):
-            config = {**loaded, **image_config}
-            image = _patched(modality="image", config=config, stages=[])
+    is_qwen = name in (_QWEN_VL_PROCESSOR, _QWEN_TOKEN_SPACE_STRATEGY)
+    if is_qwen and _runs_unchanged(processor):
+        if _sets_only(image_config, "min_pixels", "max_pixels"):
+            size = _loaded_size(
+                model_type=hf_config.model_type, processor=processor.image_processor
+            )
+            image = _patched(modality="image", config=size | image_config, stages=[])
         # A Rust pipeline without a video spec refuses video.
-        refused = isinstance(mm_spec, RustMmSpec) and mm_spec.video is None
-        if not merged and not refused:
+        if not (isinstance(mm_spec, RustMmSpec) and mm_spec.video is None):
             video = _qwen_video(
                 model_type=hf_config.model_type,
-                config=loaded,
                 video_processor=processor.video_processor,
                 video_config=video_config,
                 token_space=name == _QWEN_TOKEN_SPACE_STRATEGY,
             )
-    elif name == _GLM_PROCESSOR:
+    elif name == _GLM_PROCESSOR and _runs_unchanged(processor):
         image = _INEXACT if image_config else api.ModalitySettings()
         video = _glm_video(
             video_processor=processor.video_processor, video_config=video_config
@@ -89,6 +80,29 @@ def resolve_media_settings(
     return json.dumps(settings.to_json_value())
 
 
+def _runs_unchanged(processor: Any) -> bool:
+    """Whether every HF call runs the media processors with their own options."""
+    if isinstance(processor, PreTrainedTokenizerBase):
+        # The tokenizer path holds no processor files.
+        return False
+    parts = (processor.video_processor, processor.image_processor)
+    # HF merges these into only some calls. get_processor adds the size for Qwen2-VL.
+    merged = {
+        key: value
+        for key, value in processor.tokenizer.init_kwargs.items()
+        if any(key in part.valid_kwargs.__annotations__ for part in parts)
+    }
+    return not merged or all(merged == {"size": part.size} for part in parts)
+
+
+def _loaded_size(*, model_type: str, processor: Any) -> dict:
+    if model_type != "qwen2_vl":
+        return {}
+    # get_processor replaces the size.
+    low, high = processor.size["shortest_edge"], processor.size["longest_edge"]
+    return {"size": None, "min_pixels": low, "max_pixels": high}
+
+
 def _sets_only(config: dict, *keys: str) -> bool:
     """Whether ``config`` holds only ``keys``, as whole numbers or a decimal ``fps``."""
     # JSON readers keep a number exact up to 2**53; an infinity is above it.
@@ -98,9 +112,7 @@ def _sets_only(config: dict, *keys: str) -> bool:
     )
 
 
-def _patched(
-    *, modality: str, config: dict, stages: List[api.MediaStage]
-) -> api.ModalitySettings:
+def _patched(*, modality: str, config: dict, stages: list) -> api.ModalitySettings:
     """Settings with ``config`` as a patch on the file that transformers loads it from."""
     if not config:
         return api.ModalitySettings(stages=stages)
@@ -121,7 +133,6 @@ def _patched(
 def _qwen_video(
     *,
     model_type: str,
-    config: dict,
     video_processor: Any,
     video_config: dict,
     token_space: bool,
@@ -137,9 +148,10 @@ def _qwen_video(
     if not _sets_only(video_config, "fps", "min_frames", "max_frames", *limits):
         return _INEXACT
     is_qwen3 = model_type not in media.PRE_QWEN3_VL_MODEL_TYPES
-    if not is_qwen3 and video_processor.do_sample_frames:
+    if not (token_space or is_qwen3) and video_processor.do_sample_frames:
         # HF samples the selected frames again.
         return _INEXACT
+    config = _loaded_size(model_type=model_type, processor=video_processor)
     qwen3_token_space = token_space and is_qwen3
     if qwen3_token_space:
         # The engine turns off the HF processor's own resize.
