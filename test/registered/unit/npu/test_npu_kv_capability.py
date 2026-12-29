@@ -37,6 +37,7 @@ _device_utils.is_npu = lambda: False
 _utils.is_npu = _device_utils.is_npu
 try:
     from sglang.srt.hardware_backend.npu import kv_capability, memory_pool_npu
+    from sglang.srt.hardware_backend.npu.attention import ascend_backend
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
         ForwardMetadata,
@@ -63,12 +64,14 @@ try:
         sizing_helpers,
     )
     from sglang.srt.mem_cache.kv_cache_dtype import (
+        QUANT_MODE_MXFP4,
         QUANT_MODE_TOKEN_FP8,
         QUANT_MODE_TOKEN_INT8,
         configure_kv_cache_dtype,
         resolve_indexer_quant_mode,
     )
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.runtime_context import get_context, override_platform
 finally:
     _device_utils.is_npu = _real_is_npu
@@ -105,15 +108,22 @@ class _NpuPatchedTestCase(CustomTestCase):
 
 
 class TestResolveKvCapability(CustomTestCase):
-    @override_platform(is_npu=True)
     def test_mxfp4_keeps_fp8_indexer(self):
         cap = resolve_kv_capability(
             kv_cache_dtype=torch.uint8, is_arch35=True, soc_name="A5"
         )
         self.assertTrue(cap.main_kv_packed)
-        self.assertEqual(
-            resolve_indexer_quant_mode(None, torch.uint8), QUANT_MODE_TOKEN_FP8
-        )
+        with override_platform(is_npu=True):
+            self.assertEqual(
+                resolve_indexer_quant_mode(None, torch.uint8), QUANT_MODE_TOKEN_FP8
+            )
+            self.assertEqual(
+                resolve_indexer_quant_mode("fp4_e2m1", torch.uint8), QUANT_MODE_MXFP4
+            )
+            with self.assertRaisesRegex(ValueError, "incompatible with MXFP4"):
+                resolve_indexer_quant_mode("int8", torch.uint8)
+        with override_platform(is_npu=False):
+            self.assertIsNone(resolve_indexer_quant_mode(None, torch.uint8))
         self.assertEqual(cap.main_kv_scale_dtype, torch.uint8)
         self.assertEqual(cap.indexer_kv_dtype, torch.float8_e4m3fn)
         self.assertEqual(cap.indexer_scale_dtype, torch.float32)
@@ -169,6 +179,9 @@ class TestMlaKvCacheDim(CustomTestCase):
         """The packed record is the one-byte quantized dtype's row width."""
         with patch.object(sizing_helpers, "_is_npu", True):
             self.assertEqual(self._dim(torch.uint8), 400)
+            self.assertEqual(self._dim(INT8), PACKED_KV_CACHE_DIM)
+        with patch.object(sizing_helpers, "_is_npu", False):
+            self.assertEqual(self._dim(torch.uint8), 576)
         self.assertEqual(self._dim(FP8), PACKED_KV_CACHE_DIM)
         self.assertEqual(self._dim(INT8), PACKED_KV_CACHE_DIM)
         self.assertEqual(self._dim(torch.float8_e5m2), 576)
@@ -220,6 +233,12 @@ def _build_pool(
 
 
 class TestNpuMlaPoolLayout(CustomTestCase):
+    def test_mxfp4_rejects_unpaired_scales_and_wrong_row_width(self):
+        with self.assertRaisesRegex(ValueError, "multiple of 64"):
+            kv_capability.mxfp4_dsa_row_bytes(544, 64)
+        with self.assertRaisesRegex(ValueError, "kv_cache_dim=400"):
+            _build_pool(torch.uint8, page_size=16, kv_cache_dim=399)
+
     def test_mxfp4_record_layout(self):
         pool = _build_pool(torch.uint8, page_size=16, kv_cache_dim=400)
         latent = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
@@ -243,26 +262,38 @@ class TestNpuMlaPoolLayout(CustomTestCase):
 
         cache = torch.zeros(4, 128, 1, 400, dtype=torch.uint8)
         cache[..., :256] = torch.arange(1, 5).view(4, 1, 1, 1)
+        cache[..., 272:].view(torch.bfloat16)[..., 0] = torch.tensor(
+            [2, 1, -1, 3]
+        ).view(4, 1, 1)
         table = torch.tensor([[2, 0, -1], [1, 3, -1]], dtype=torch.int32)[:, :2]
         # The first query cannot see token 128. The second batch spans two chunks.
         idx = torch.tensor([[127, 128, -1]], dtype=torch.int32).repeat(66, 1)
         idx[-1].fill_(-1)
         q = torch.zeros(66, 1, 512, dtype=torch.float16)
+        q[..., 0] = 0.5
+        q_rope = torch.zeros(66, 1, 64, dtype=q.dtype)
+        q_rope[..., 0] = 1
         with patch("torch_npu.npu_anti_mx_quant", side_effect=unpack):
             result = AscendAttnBackend._forward_mxfp4_sparse(
                 q,
-                q[..., :64],
+                q_rope,
                 cache,
                 idx,
                 table,
                 torch.tensor([2, 66]),
                 torch.tensor([129, 192]),
-                1.0,
+                0.5,
             )
-        expected = torch.full_like(q, 3)
-        expected[1] = 2
+        # FP32 reference for the two visible page pairs, in logical order.
+        values = torch.tensor([[3.0, 1.0], [2.0, 4.0]])
+        rope = torch.tensor([[-1.0, 2.0], [1.0, 3.0]])
+        weights = ((0.5 * values + rope) * 0.5).softmax(-1)
+        expected = (weights * values).sum(-1).repeat_interleave(torch.tensor([2, 64]))
+        expected[0] = 3
         expected[-1] = 0
-        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            result.float(), expected[:, None, None].expand_as(q), rtol=1e-3, atol=0
+        )
 
     def assertLayerIdsAlign(self, pool, expected, expected_state):
         ptrs, _, item_lens = pool.get_contiguous_buf_infos()
@@ -1214,7 +1245,48 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         self.assertIs(kwargs["block_table"], block_table)
         self.assertFalse(kwargs["return_softmax_lse"])
 
-    def _decode(self, pool, *, qk_rope_head_dim=QK_ROPE_HEAD_DIM, block_table=None):
+    def test_mxfp4_prefill_budget_and_padding(self):
+        pool = _build_pool(torch.uint8, page_size=16, kv_cache_dim=400)
+        backend = self._sparse_backend(pool, QK_ROPE_HEAD_DIM, None)
+        backend.kv_cache_is_mxfp4 = True
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens=torch.ones(2, dtype=torch.int32),
+            npu_dsa_token_shard_plan=None,
+            attn_dcp_metadata=None,
+        )
+        q = torch.ones(2, 4, KV_LORA_RANK, dtype=torch.bfloat16)
+        indices = torch.zeros(2, 16, dtype=torch.int32)
+        indices[1].fill_(-1)
+        # Two 16-row pages. Only the second budget admits the full pool.
+        with (
+            patch.object(
+                ascend_backend, "is_dsa_enable_prefill_cp", return_value=False
+            ),
+            patch(
+                "torch_npu.npu_anti_mx_quant", return_value=q.new_ones(32, KV_LORA_RANK)
+            ),
+            patch.object(
+                backend, "_forward_unquantized_sparse", return_value=q.clone()
+            ) as sfa,
+        ):
+            for limit in (31, 32):
+                backend.mxfp4_prefill_max_rows = limit
+                out = backend.forward_sparse(
+                    q,
+                    None,
+                    None,
+                    SimpleNamespace(layer_id=1, scaling=0.1),
+                    batch,
+                    save_kv_cache=False,
+                    q_rope=q[..., :64],
+                    topk_indices=indices,
+                )
+                self.assertEqual(sfa.called, limit == 32)
+                torch.testing.assert_close(out[0], q[0])
+                torch.testing.assert_close(out[1], torch.zeros_like(q[1]))
+
+    def _sparse_backend(self, pool, qk_rope_head_dim, block_table):
         backend = object.__new__(AscendAttnBackend)
         backend.kv_lora_rank = KV_LORA_RANK
         backend.kv_cache_is_mxfp4 = False
@@ -1230,6 +1302,10 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
             ),
             actual_seq_lengths_kv=torch.tensor([5, 6], dtype=torch.int32),
         )
+        return backend
+
+    def _decode(self, pool, *, qk_rope_head_dim=QK_ROPE_HEAD_DIM, block_table=None):
+        backend = self._sparse_backend(pool, qk_rope_head_dim, block_table)
         tokens, heads = 2, 4
         layer = SimpleNamespace(
             layer_id=1, tp_k_head_num=1, tp_q_head_num=heads, scaling=0.1
