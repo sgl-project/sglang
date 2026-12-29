@@ -1450,11 +1450,9 @@ def _chain_accept(
 
 
 def _broadcast_verify_outputs(predict, accept_index, num_correct_drafts, verify_out):
-    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.layers.dp_attention import get_dp_tp_group
 
-    parallel = get_parallel()
-    group = parallel.attn_tp_group if is_dp_attention_enabled() else parallel.tp_group
+    group = get_dp_tp_group()
     if group.world_size > 1:
         if verify_out is not None:
             group.broadcast(verify_out, src=0)

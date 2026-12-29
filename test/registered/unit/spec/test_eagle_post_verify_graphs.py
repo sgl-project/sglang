@@ -476,36 +476,18 @@ class TestPostVerifyGraphs(CustomTestCase):
             offset += view.numel()
         self.assertEqual(offset, buffer.numel())
 
-    def test_broadcast_uses_the_packed_buffer_or_each_view(self):
-        for packed in (False, True):
-            outputs = eagle_utils._verify_outputs(
-                rows=14, bs=2, depth=7, device="cpu", packed=packed
-            )
-            for use_dp in (False, True):
-                sent = []
-                group = SimpleNamespace(
-                    world_size=2,
-                    broadcast=lambda tensor, src: sent.append((tensor, src)),
+    def test_broadcast_updates_all_verify_outputs(self):
+        group = SimpleNamespace(
+            world_size=2, broadcast=lambda tensor, src: tensor.fill_(42 + src)
+        )
+        with patch("sglang.srt.layers.dp_attention.get_dp_tp_group", return_value=group):
+            for packed in (False, True):
+                outputs = eagle_utils._verify_outputs(
+                    rows=14, bs=2, depth=7, device="cpu", packed=packed
                 )
-                parallel = SimpleNamespace(
-                    attn_tp_group=group if use_dp else None,
-                    tp_group=None if use_dp else group,
-                )
-                with (
-                    patch(
-                        "sglang.srt.runtime_context.get_parallel", return_value=parallel
-                    ),
-                    patch(
-                        "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
-                        return_value=use_dp,
-                    ),
-                ):
-                    eagle_utils._broadcast_verify_outputs(*outputs)
-                expected = outputs[3:] if packed else outputs[:3]
-                self.assertEqual(len(sent), len(expected))
-                for (tensor, src), original in zip(sent, expected):
-                    self.assertIs(tensor, original)
-                    self.assertEqual(src, 0)
+                eagle_utils._broadcast_verify_outputs(*outputs)
+                for tensor in outputs[:3]:
+                    self.assertTrue(torch.all(tensor == 42))
 
     def test_one_launch_load_stages_what_the_per_dtype_copies_stage(self):
         """With SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD a round's inputs and its forced length go to
