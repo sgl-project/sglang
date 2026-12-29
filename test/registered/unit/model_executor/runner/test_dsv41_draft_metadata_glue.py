@@ -85,6 +85,56 @@ class TestGlueCaptureFailure(CustomTestCase):
             self._run_through_capture(glue)
         self.assertFalse(glue.disabled)
 
+    def _run_npu_capture(self, glue, fake_npu):
+        backend = mock.Mock(attn_backend_list=None, requires_eager_metadata=False)
+        backend.requires_eager_metadata_for.return_value = False
+        with (
+            mock.patch(
+                "sglang.srt.model_executor.runner.metadata_glue_graph.torch.device",
+                return_value=SimpleNamespace(type="npu"),
+            ),
+            mock.patch.object(torch, "npu", fake_npu, create=True),
+        ):
+            for _ in range(glue.NUM_WARMUP + 1):
+                glue.run(backend, fb_view=SimpleNamespace(forward_mode=None), key=1)
+        return backend
+
+    def test_npu_init_failure_falls_back_when_non_strict(self):
+        for failing_attr in ("Stream", "NPUGraph"):
+            with self.subTest(failing_attr=failing_attr):
+                fake_npu = mock.MagicMock()
+                getattr(fake_npu, failing_attr).side_effect = RuntimeError(
+                    f"{failing_attr} failed"
+                )
+                glue = MetadataGlueGraph("npu:0", strict=False)
+                backend = self._run_npu_capture(glue, fake_npu)
+                self.assertTrue(glue.disabled)
+                self.assertEqual(glue.eager, 1)
+                self.assertFalse(glue.is_captured(1))
+                self.assertEqual(
+                    backend.init_forward_metadata_out_graph.call_count,
+                    glue.NUM_WARMUP + 1,
+                )
+
+    def test_npu_init_failure_raises_when_strict(self):
+        fake_npu = mock.MagicMock()
+        fake_npu.NPUGraph.side_effect = RuntimeError("NPUGraph failed")
+        glue = MetadataGlueGraph("npu:0", strict=True)
+        with self.assertRaisesRegex(RuntimeError, "NPUGraph failed"):
+            self._run_npu_capture(glue, fake_npu)
+        self.assertFalse(glue.disabled)
+
+    def test_npu_replay_error_not_swallowed_when_non_strict(self):
+        fake_npu = mock.MagicMock()
+        fake_graph = mock.MagicMock()
+        fake_graph.replay.side_effect = RuntimeError("replay failed")
+        fake_npu.NPUGraph.return_value = fake_graph
+        glue = MetadataGlueGraph("npu:0", strict=False)
+        with self.assertRaisesRegex(RuntimeError, "replay failed"):
+            self._run_npu_capture(glue, fake_npu)
+        self.assertFalse(glue.disabled)
+        self.assertTrue(glue.is_captured(1))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1569,6 +1569,9 @@ class Envs:
     SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
     # DeepSeek-V4.1 DSpark draft metadata glue: build SWA-ring replay metadata
     # in one graph-capturable Triton launch instead of the PyTorch op chain.
+    # Requires bounded SWA ring mode (--enable-encoder-swa-bounded-replay; not
+    # supported on PD decode workers). When unset or skipped, the draft
+    # metadata glue graph still captures the unfused PyTorch op chain.
     SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED = EnvBool(False)
 
     # ===================================================================

@@ -3258,6 +3258,7 @@ class DeepseekV4AscendAttnBackend(
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
     _draft_glue_failed = False
+    _draft_glue_skip_logged = False
     _dsv41_device_seq_lens = False
 
     def __new__(cls, model_runner=None, *args, **kwargs):
@@ -5223,6 +5224,16 @@ class DeepseekV4AscendAttnBackend(
 
         self.forward_metadata = ctx.fm
 
+    def _log_draft_glue_skip_once(self, reason: str) -> None:
+        if not self._draft_glue_skip_logged and self._is_dspark_draft_worker:
+            self._draft_glue_skip_logged = True
+            logger.warning(
+                "SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED is enabled, but fused "
+                "draft metadata glue is skipped (%s); falling back to the "
+                "unfused PyTorch metadata chain.",
+                reason,
+            )
+
     def _draft_metadata_glue_enabled(self, ctx) -> bool:
         """Whether this replay can use the fused draft metadata launch."""
         if not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get():
@@ -5231,20 +5242,34 @@ class DeepseekV4AscendAttnBackend(
         if self._draft_glue_failed:
             return False
 
-        if self.glue_draft_metadata():
-            return False
-
         if not ctx.graph_mode.is_target_verify() or ctx.is_idle_replay:
             return False
 
-        if ctx.ragged_layout is not None or self._draft_swa_ring_size is None:
+        why = self.glue_draft_metadata()
+        if why:
+            self._log_draft_glue_skip_once(why)
+            return False
+
+        if ctx.ragged_layout is not None:
+            self._log_draft_glue_skip_once("ragged verify layout")
+            return False
+
+        if self._draft_swa_ring_size is None:
+            self._log_draft_glue_skip_once(
+                "draft SWA ring is off (requires --enable-encoder-swa-bounded-replay)"
+            )
             return False
 
         if getattr(ctx.fm, "draft_metadata_plan", None) is None:
+            self._log_draft_glue_skip_once("no draft metadata plan")
             return False
 
         positions = ctx.forward_batch.positions
-        return positions is not None and positions.numel() == ctx.bs * ctx.tokens_per_bs
+        if positions is None or positions.numel() != ctx.bs * ctx.tokens_per_bs:
+            self._log_draft_glue_skip_once("positions shape mismatch")
+            return False
+
+        return True
 
     def _refresh_draft_metadata_glue(self, ctx) -> bool:
         """One fused launch for the draft replay metadata."""
