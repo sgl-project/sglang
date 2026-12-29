@@ -10,8 +10,10 @@ import gc
 import os
 import pickle
 import socket
+from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import weakref
@@ -633,6 +635,70 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
                 sc._remover.drain()
             st = sc.stats()
             assert (st["promotions"], st["skips_over_budget"]) == (12, 0)
+
+    def test_demotion_failure_does_not_stall_shm_remover(self):
+        """A failed host demotion must not skip unlink, drop queued jobs, or kill the worker."""
+        t1, t2 = _tensor(201), _tensor(202)
+        pc = MultimodalPreprocessCache(
+            max_size_bytes=4 * t1.nbytes, admission=ADMIT_ALL
+        )
+        pc.put("a1", _DummyArtifact("a1", t1))
+        pc.put("a2", _DummyArtifact("a2", t2))
+        sw1, sw2 = pc.get("a1").feature, pc.get("a2").feature
+        first = os.path.join(self.shm_dir, "first")
+        second = os.path.join(self.shm_dir, "second")
+        Path(first).touch()
+        Path(second).touch()
+
+        real_replace = pc.replace_feature_tensor
+        first_entered, proceed, second_done = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+
+        def demote_once(old, new):
+            if old is sw1:
+                first_entered.set()
+                assert proceed.wait(5)
+                raise RuntimeError("simulated host allocation failure")
+            return real_replace(old, new)
+
+        remover = psc._ShmRemover(name="mm-shm-test-remover")
+        try:
+            with patch.object(pc, "replace_feature_tensor", side_effect=demote_once):
+                remover.submit(
+                    psc._RemovalJob(
+                        first, None, None, sw1, lambda: pc.demote_feature_tensor(sw1)
+                    )
+                )
+                assert first_entered.wait(5)
+                remover.submit(
+                    psc._RemovalJob(
+                        second,
+                        None,
+                        None,
+                        sw2,
+                        lambda: pc.demote_feature_tensor(sw2),
+                        on_done=second_done.set,
+                    )
+                )
+                proceed.set()
+                remover.drain(timeout_s=5)
+        finally:
+            proceed.set()
+            if remover._queue is not None and remover._thread.is_alive():
+                remover._queue.put(None)
+            if remover._thread is not None:
+                remover._thread.join(2)
+
+        assert not os.path.exists(first)
+        assert not os.path.exists(second)
+        assert second_done.is_set()
+        dm = pc.get("a2").feature
+        assert dm is not sw2 and torch.equal(dm, t2)
+        dm[0, 0] = -1.0
+        assert float(dm[0, 0]) == -1.0
 
     @unittest.skipUnless(
         sys.platform == "linux" and dist.is_available() and os.path.isdir("/dev/shm"),
