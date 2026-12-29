@@ -376,6 +376,14 @@ def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:
         )
 
 
+def handle_mm_global_cache(server_args: Any) -> None:
+    from sglang.srt.mem_cache.storage.mooncake_store.mm_cache_config import (
+        validate_mm_global_cache_args,
+    )
+
+    validate_mm_global_cache_args(server_args)
+
+
 def handle_encoder_disaggregation(server_args: Any):
     from sglang.srt.arg_groups.model_hook import handle_language_model_only
     from sglang.srt.arg_groups.validation_hook import validate_ib_devices

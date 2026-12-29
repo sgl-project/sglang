@@ -132,6 +132,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
+    from sglang.srt.arg_groups.pd_disaggregation_hook import handle_mm_global_cache
+
+    run_hook(handle_mm_global_cache, server_args)
     # Model-independent: reads only the schedule, pipeline and dLLM flags.
     run_post_process_pass(server_args, _shortest_prefill_age_cap_default)
     if cfg.model_path.lower() in ["none", "dummy"]:

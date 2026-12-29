@@ -1118,6 +1118,12 @@ class Envs:
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")
     MOONCAKE_TE_META_DATA_SERVER = EnvStr("P2PHANDSHAKE")
     MOONCAKE_GLOBAL_SEGMENT_SIZE = EnvStr("4gb")
+    # Share of free GPU HBM on --encoder-only servers mounted directly into
+    # MooncakeDistributedStore as a native RDMA segment (e.g. "85%", "180gb", or "0").
+    MOONCAKE_GPU_SEGMENT_SIZE = EnvStr("85%")
+    # Minimum GPU HBM headroom (GiB number like "16"/"16.5" or byte size string like
+    # "16gb"; "0" disables) reserved for ViT activations and PyTorch CachingAllocator.
+    MOONCAKE_GPU_MIN_HEADROOM_GB = EnvStr("16")
     MOONCAKE_PROTOCOL = EnvStr("rdma")
     MOONCAKE_DEVICE = EnvStr("")
     MOONCAKE_MASTER_METRICS_PORT = EnvInt(9003)
@@ -2323,6 +2329,15 @@ class Envs:
     # Persistent receiver-side GPU embedding pool size for mooncake EPD transport.
     # 0 disables (per-request register/deregister). 4096 = 4GB default per TP
     SGLANG_EMBEDDING_POOL_SIZE_MB = EnvInt(4096)
+    # Contiguous pre-registered GPU staging ring size (MiB) per Mooncake encoder.
+    MOONCAKE_GPU_STAGING_RING_MB = EnvInt(2048)
+    # Unified multimodal global cache & per-node 0-GPU Host DRAM donor settings.
+    # SGLANG_MM_GLOBAL_CACHE_DRAM_SIZE is per local GPU (explicit byte size,
+    # e.g. '25gb' on an 8-GPU node mounts 200 GiB total, '192gb' on a 1-GPU
+    # --encoder-only node mounts 192 GiB; percentages are rejected).
+    SGLANG_MM_GLOBAL_CACHE_MOONCAKE_MASTER = EnvStr("")
+    SGLANG_MM_GLOBAL_CACHE_DRAM_SIZE = EnvStr("")
+    SGLANG_MM_GLOBAL_CACHE_BACKEND_EXTRA_CONFIG = EnvStr("")
     SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT = EnvInt(64)
 
     # ===================================================================

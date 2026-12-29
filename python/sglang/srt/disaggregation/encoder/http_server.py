@@ -79,7 +79,10 @@ dp_dispatcher: Optional["DPDispatcher"] = None
 async def _lifespan(app: FastAPI):
     if dp_dispatcher is not None:
         dp_dispatcher.start()
-        yield
+        try:
+            yield
+        finally:
+            await dp_dispatcher.stop()
         return
     if local_runtime is not None:
         local_runtime.start()
@@ -199,32 +202,48 @@ def _unregister_encoder_url_from_bootstrap():
 def launch_server(server_args: ServerArgs):
     global dp_dispatcher, encoder, encoder_scheduler, local_runtime, send_sockets
 
+    from sglang.srt.mem_cache.storage.mooncake_store.segment_donor import (
+        maybe_launch_mm_dram_donor,
+    )
+
     configure_logger(server_args, prefix=" encode_server")
     publish(server_args, role="encoder")
-    if get_parallel().num_dp_ranks > 1:
-        dp_dispatcher = launch_dp_runtime(server_args)
-        # runtime initializes multiprocess metrics before spawning;
-        # HTTP only exposes their endpoint.
-        if get_observability().enable_metrics:
-            add_prometheus_middleware(app)
-    else:
-        local_runtime = launch_local_runtime(server_args)
-        # Compatibility aliases for the existing HTTP request path. Runtime is
-        # now the sole constructor and lifecycle owner of these objects.
-        encoder = local_runtime.encoder
-        encoder_scheduler = local_runtime.scheduler
-        send_sockets = local_runtime.send_sockets
-        if get_observability().enable_metrics:
-            add_prometheus_middleware(app)
+    with maybe_launch_mm_dram_donor(server_args):
+        try:
+            if get_parallel().num_dp_ranks > 1:
+                dp_dispatcher = launch_dp_runtime(server_args)
+                # runtime initializes multiprocess metrics before spawning;
+                # HTTP only exposes their endpoint.
+                if get_observability().enable_metrics:
+                    add_prometheus_middleware(app)
+            else:
+                local_runtime = launch_local_runtime(server_args)
+                # Compatibility aliases for the existing HTTP request path. Runtime is
+                # now the sole constructor and lifecycle owner of these objects.
+                encoder = local_runtime.encoder
+                encoder_scheduler = local_runtime.scheduler
+                send_sockets = local_runtime.send_sockets
+                if get_observability().enable_metrics:
+                    add_prometheus_middleware(app)
 
-    # Register this encoder's URL with prefill server(s) if configured.
-    if get_disagg().encoder_register_urls:
-        import atexit
+            # Register this encoder's URL with prefill server(s) if configured.
+            if get_disagg().encoder_register_urls:
+                import atexit
 
-        _register_encoder_url_with_bootstrap()
-        atexit.register(_unregister_encoder_url_from_bootstrap)
+                _register_encoder_url_with_bootstrap()
+                atexit.register(_unregister_encoder_url_from_bootstrap)
 
-    uvicorn.run(app, host=get_serving().host, port=get_serving().port)
+            uvicorn.run(app, host=get_serving().host, port=get_serving().port)
+        finally:
+            if dp_dispatcher is not None:
+                asyncio.run(dp_dispatcher.stop())
+                dp_dispatcher = None
+            if local_runtime is not None:
+                asyncio.run(local_runtime.stop())
+                local_runtime = None
+                encoder = None
+                encoder_scheduler = None
+                send_sockets = []
 
 
 def _summarise_dp_broadcast(results: List[dict]) -> Response:
