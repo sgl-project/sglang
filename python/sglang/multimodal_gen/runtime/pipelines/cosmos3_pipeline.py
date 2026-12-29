@@ -39,6 +39,7 @@ class Cosmos3Pipeline(LoRAPipeline, ComposedPipelineBase):
     # back-compat alias below).
     pipeline_name = "Cosmos3OmniPipeline"
     is_video_pipeline = True
+    supports_skip_load = True
 
     _required_config_modules = [
         "text_tokenizer",
