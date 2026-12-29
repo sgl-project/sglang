@@ -2971,21 +2971,18 @@ class AscendAttnBackend(AttentionBackend):
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: torch.Tensor = None,
     ):
-
         is_prefill = (
             forward_batch.forward_mode.is_extend()
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and not forward_batch.forward_mode.is_target_verify()
         )
 
-        # A PP stage may start on a shared-index DSA layer. It receives top-k
-        # indices from the previous stage before running a local indexer, so
-        # prepare the rank-local CP metadata before sparse attention consumes it.
+        # A PP stage may reuse top-k indices from the previous stage
+        # before running its first local indexer.
         if (
             is_prefill
-            and forward_batch.attn_cp_metadata is not None
             and not getattr(forward_batch, "dsa_cp_metadata_prepared", False)
-            and is_dsa_enable_prefill_cp()
+            and dsa_use_prefill_cp(forward_batch)
         ):
             self.prepare_dsa_cp_metadata(forward_batch)
 

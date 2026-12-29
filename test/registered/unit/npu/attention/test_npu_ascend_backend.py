@@ -1456,6 +1456,40 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
             attn_cp_metadata=cp_metadata,
         )
 
+    def test_pp_shared_topk_prepares_local_metadata_once(self):
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_dsa = True
+        backend.qk_rope_head_dim = 64
+        backend.token_to_kv_pool = MagicMock()
+        backend.token_to_kv_pool.get_kv_buffer.return_value = (None, None)
+        backend.forward_metadata = ForwardMetadata(
+            block_tables=torch.tensor([[11], [21]], dtype=torch.int32)
+        )
+        topk = torch.zeros((6, 1), dtype=torch.int32)
+        with (
+            patch.object(ascend_backend, "dsa_use_prefill_cp", return_value=True),
+            patch.object(ascend_backend, "is_dsa_enable_prefill_cp", return_value=True),
+            patch.object(ascend_backend, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(backend, "do_cp_balance_attn") as attend,
+        ):
+            for layer_id in (3, 4):
+                backend.forward_sparse(
+                    torch.empty(6, 1),
+                    None,
+                    None,
+                    SimpleNamespace(layer_id=layer_id),
+                    self.batch,
+                    save_kv_cache=False,
+                    topk_indices=topk,
+                )
+                q_lens, kv_lens = attend.call_args.args[-2:]
+                self.assertEqual(q_lens.tolist(), [1, 2, 3, 4, 5, 6])
+                self.assertEqual(kv_lens.tolist(), [8, 15, 17, 19, 1, 1])
+                self.assertEqual(
+                    backend.forward_metadata.block_tables.flatten().tolist(),
+                    [11, 21, 21, 21, 11, 11],
+                )
+
     def test_indexer_reads_each_query_at_its_original_causal_boundary(self):
         """Interleaved queries cross a request boundary and an 8-token pool."""
         backend_cls = ascend_dsa_backend.AscendDSAAttnBackend
