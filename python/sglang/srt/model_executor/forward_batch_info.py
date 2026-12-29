@@ -1344,6 +1344,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if ret.positions is None:
                 ret.positions = clamp_position(batch.seq_lens)
         else:
+            # Whether positions can be built from the host lengths and staged
+            # without waiting for queued device work.
+            stage_positions_on_host = False
             if isinstance(extend_seq_lens, list):
                 # Main path: H2D from host lists; populate *_cpu mirrors.
                 assert isinstance(extend_prefix_lens, list)
@@ -1365,6 +1368,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ret.extend_prefix_lens = torch.tensor(
                         extend_prefix_lens, dtype=torch.int32, pin_memory=pin_memory
                     ).to(device, non_blocking=True)
+                    stage_positions_on_host = (
+                        pin_memory or torch.device(device).type == "cpu"
+                    )
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
             else:
@@ -1374,23 +1380,21 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens = extend_prefix_lens
             ret.extend_num_tokens = batch.extend_num_tokens
             if extend_position_info is None:
-                if (
-                    ret.extend_seq_lens_cpu is not None
-                    and not (
-                        support_triton(model_runner.prefill_attention_backend_str)
-                        or _kernel_writes_metadata(device)
+                if support_triton(model_runner.prefill_attention_backend_str):
+                    positions, ret.extend_start_loc = compute_position_triton(
+                        ret.extend_prefix_lens,
+                        ret.extend_seq_lens,
+                        ret.extend_num_tokens,
                     )
-                    and (
-                        torch.device(device).type == "cpu"
-                        or is_pin_memory_available(device)
-                    )
-                ):
+                elif stage_positions_on_host:
                     positions, ret.extend_start_loc = compute_position_host(
-                        ret.extend_prefix_lens_cpu, ret.extend_seq_lens_cpu, device
+                        ret.extend_prefix_lens_cpu,
+                        ret.extend_seq_lens_cpu,
+                        device,
+                        pin_memory=pin_memory,
                     )
                 else:
-                    positions, ret.extend_start_loc = compute_position(
-                        model_runner.prefill_attention_backend_str,
+                    positions, ret.extend_start_loc = compute_position_torch(
                         ret.extend_prefix_lens,
                         ret.extend_seq_lens,
                         ret.extend_num_tokens,
@@ -2817,13 +2821,17 @@ def compute_position(
 
 
 def compute_position_host(
-    extend_prefix_lens: List[int], extend_seq_lens: List[int], device
+    extend_prefix_lens: List[int],
+    extend_seq_lens: List[int],
+    device,
+    pin_memory: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``compute_position`` from the host copies of the lengths. Building the
     positions on the host takes no device ops, and the pinned non-blocking copies
     do not wait for the forward in flight. Callers on a non-CPU device must have
     pinned memory; otherwise the copies are synchronous."""
-    pin_memory = is_pin_memory_available(device)
+    if pin_memory is None:
+        pin_memory = is_pin_memory_available(device)
     start_loc = list(accumulate(extend_seq_lens, initial=0))
     num_tokens = start_loc.pop()
     extend_start_loc = torch.tensor(start_loc, dtype=torch.int32, pin_memory=pin_memory)
