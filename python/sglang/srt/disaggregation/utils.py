@@ -487,7 +487,7 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
-def kv_layout_signature(kv_args: KVArgs) -> int:
+def kv_layout_signature(kv_args: KVArgs, *, dcp_size: int = 1) -> int:
     """Identify the KV layout a checksum digests.
 
     Two sides can compare digests only if they cover the same bytes. A prefill
@@ -509,6 +509,10 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
         [list(lens) for lens in kv_args.state_item_lens],
         list(getattr(kv_args, "state_window_tails", None) or ()),
     )
+    # Equal page widths can cover different sets of pages. Keep dense and
+    # legacy token-striped signatures unchanged for mixed-version peers.
+    if dcp_size > 1 and kv_args.dcp_interleave > 1:
+        layout += (dcp_size, kv_args.dcp_interleave)
     raw = hashlib.blake2b(repr(layout).encode(), digest_size=8).digest()
     return int.from_bytes(raw, "big") >> 1 | 1
 

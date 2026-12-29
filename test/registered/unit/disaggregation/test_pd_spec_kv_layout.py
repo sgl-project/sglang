@@ -17,6 +17,7 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import get_spec_kv_layout
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -162,6 +163,48 @@ class TestSpecKVLayout(CustomTestCase):
                 )
                 self.assertEqual("peer" in manager.prefill_info_table, local == remote)
 
+    def test_bad_page_peer_does_not_prevent_a_later_decode(self):
+        """Reject incompatible routes per address, even with the same auto label."""
+        manager = decode_manager(None)
+        manager.transfer_backend = "nixl"
+        manager.supported_versions = NixlKVManager.supported_versions
+        manager.attn_tp_size = manager.dcp_size = 2
+        manager.kv_args.dcp_interleave = PAGE
+        manager.kv_args.num_draft_entries = 0
+        manager.kv_args.state_types = []
+        manager.kv_args.kv_storage_dtype = "torch.bfloat16"
+        manager.kv_cache_dtype_str = "auto"
+        dense = dict(
+            transfer_backend="nixl",
+            header_vers=[0, 1],
+            transport_vers=[[0, 0], [1, 3]],
+            dcp_layout=[1, 1],
+            kv_storage_dtype="torch.bfloat16",
+            kv_cache_dtype="auto",
+        )
+        with patch("sglang.srt.disaggregation.common.conn.requests.get") as get:
+            for fields in (
+                dict(transport_vers=[[0, 0], [1, 2]]),
+                dict(dcp_layout=None),
+                dict(dcp_layout=[None, PAGE]),
+                dict(dcp_layout=[3, PAGE]),
+                dict(kv_storage_dtype=None),
+                dict(kv_storage_dtype="torch.float16"),
+                dict(enable_kv_cache_sharding=True),
+                dict(enable_cp_tp_group_sharing=True),
+                dict(attn_cp_size=2),
+            ):
+                with self.subTest(fields=fields):
+                    get.return_value = prefill_info(None, **(dense | fields))
+                    self.assertFalse(manager.try_ensure_parallel_info("bad"))
+                    self.assertNotIn("bad", manager.prefill_info_table)
+            # Different labels can resolve to the same storage dtype.
+            get.return_value = prefill_info(
+                None, **(dense | dict(kv_cache_dtype="bf16"))
+            )
+            self.assertTrue(manager.try_ensure_parallel_info("good"))
+            self.assertEqual(manager.prefill_info_table["good"].target_tp_ranks, [0])
+
     def test_decode_ignores_fields_it_does_not_know(self):
         manager = decode_manager({})
         with patch(
@@ -213,15 +256,24 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
     def test_dcp_layout_must_agree_before_publishing_routes(self):
         """A rank with token striping must not overwrite a whole-page registration."""
         server = bootstrap_server()
-        layout = [2, PAGE]
-        self.assertEqual(register(server, self.row, dcp_layout=layout).status, 200)
-        conflict = register(server, self.row, pp_rank=1, dcp_layout=[2, 1])
-        self.assertEqual(conflict.status, 400)
-        self.assertEqual(route(server)[0], 503)
-        self.assertEqual(
-            register(server, self.row, pp_rank=1, dcp_layout=layout).status, 200
-        )
-        self.assertEqual(route(server)[1]["dcp_layout"], layout)
+        fields = dict(dcp_layout=[2, PAGE], kv_storage_dtype="torch.bfloat16")
+        row = self.row | fields
+        self.assertEqual(register(server, row).status, 200)
+        for conflict in (
+            dict(dcp_layout=[2, 1]),
+            dict(kv_storage_dtype="torch.float16"),
+            dict(enable_kv_cache_sharding=True),
+            dict(enable_cp_tp_group_sharing=True),
+        ):
+            with self.subTest(conflict=conflict):
+                self.assertEqual(
+                    register(server, row, pp_rank=1, **conflict).status, 400
+                )
+                self.assertEqual(route(server)[0], 503)
+        self.assertEqual(register(server, row, pp_rank=1).status, 200)
+        payload = route(server)[1]
+        for key, value in fields.items():
+            self.assertEqual(payload[key], value)
 
     def test_a_retried_registration_counts_once(self):
         server = bootstrap_server()

@@ -15,7 +15,12 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KVArgs,
+    KVPoll,
+    KVTransferMetric,
+    StateType,
+)
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -2346,21 +2351,28 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             decode_prefix_len=req.decode_prefix_len or 0,
             num_kv_tokens=chunk.num_kv_tokens,
         )
+        # All chunks of a room run on one worker. Count each destination's
+        # selected pages, including partial final stripes and head slices.
+        record = chunk.send_record
+        if record.page_transfer_bytes is None:
+            record.page_transfer_bytes = 0
         if not len(src):
             return
         # A head-major source page contains head_slices contiguous decode pages.
         src_indices = src.astype(np.int64) * plan.head_slices + plan.head_slice
         indices = peer.dcp_dst_region_indices
+        widths = [peer.layout.kv_item_lens[j] for j in indices]
         self._transfer_copies(
             peer,
             _dcp_entry_copies(
                 sources=[(key, 0) for key in self._local_keys.kv],
                 dst_keys=[peer.keys.kv[j] for j in indices],
-                token_bytes=[peer.layout.kv_item_lens[j] for j in indices],
+                token_bytes=widths,
                 src_token_indices=src_indices,
                 dst_token_indices=dst.astype(np.int64),
             ),
         )
+        record.page_transfer_bytes += len(src) * sum(widths)
 
     def _send_kvcache_dcp_windows(
         self,
@@ -3868,6 +3880,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
 
 class NixlKVSender(CommonKVSender):
+    def get_transfer_metric(self) -> KVTransferMetric:
+        # Page routes can partition the KV among multiple bootstrap peers.
+        record = (self.kv_mgr._send_records or {}).get(self.bootstrap_room)
+        if record is not None and record.page_transfer_bytes is not None:
+            self._transfer_metric.transfer_total_bytes = record.page_transfer_bytes
+            return self._transfer_metric
+        return super().get_transfer_metric()
+
     @property
     def supports_host_tensor_indices(self) -> bool:
         # Enable only for the whole-entry path; other layouts may inspect or

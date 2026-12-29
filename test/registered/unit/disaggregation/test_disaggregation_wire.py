@@ -76,7 +76,7 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
-from sglang.srt.disaggregation.nixl.conn import NixlKVManager
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVSender
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
 )
@@ -4352,6 +4352,7 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         manager.dcp_size = 4
         manager.kv_layout = None
         manager.kv_args.dcp_interleave = 16
+        manager.kv_args.kv_storage_dtype = "torch.bfloat16"
         manager.kv_args.state_types = []
         manager.kv_args.num_draft_entries = 0
         info = PrefillServerInfo(
@@ -4365,6 +4366,7 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
             transfer_backend="nixl",
             transport_ver=3,
             dcp_layout=(2, 16),
+            kv_storage_dtype="torch.bfloat16",
         )
         sources = []
         for rank in range(8):
@@ -4420,6 +4422,7 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
             prefill_kv_indices=np.array([3, 6, 2], dtype=np.int32),
             index_slice=slice(0, 3),
             num_kv_tokens=11,
+            send_record=prefill.send_record(1),
             prefill_aux_index=0,
             state_indices=None,
             is_last_chunk=True,
@@ -4427,8 +4430,69 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         req = SimpleNamespace(dst_kv_indices=np.array([5, 1]), decode_prefix_len=0)
         prefill._send_dcp_pages(peer, req, chunk)
         expected = np.zeros(128, dtype=np.uint8)
+        self.assertEqual(chunk.send_record.page_transfer_bytes, 4)
         expected[20:24] = [52, 53, 54, 55]
         np.testing.assert_array_equal(memory[128:], expected)
+
+    def test_striped_mla_counts_only_transferred_pages(self):
+        """DCP 2 to 4 splits a sender's pages across two bootstrap peers."""
+        prefill = self._prefill_manager()
+        prefill.is_mla_backend = True
+        prefill.attn_tp_size = prefill.dcp_size = 2
+        prefill.dcp_rank = 1
+        prefill.kv_args = SimpleNamespace(
+            engine_rank=1,
+            page_size=4,
+            dcp_interleave=4,
+            state_types=[],
+            num_draft_entries=0,
+            kv_layer_ids=[0],
+            kv_item_lens=[4],
+        )
+        prefill.is_dummy_cp_rank = False
+        prefill.update_status = Mock()
+        with get_context().override_server_args(dp_size=1, enable_trace=False):
+            sender = NixlKVSender(prefill, "unused", 1)
+        prefill.resolve_kv_replica_factor(
+            {"decode": SimpleNamespace(required_dst_info_num=2)}
+        )
+        # The last virtual page contains a stripe for rank 0 only.
+        chunk = TransferKVChunk(
+            room=1,
+            prefill_kv_indices=np.array([3, 6, 2], dtype=np.int32),
+            index_slice=slice(0, 3),
+            num_kv_tokens=17,
+            prefill_aux_index=0,
+            state_indices=None,
+            is_last_chunk=True,
+            send_record=prefill.send_record(1),
+        )
+        memory = np.arange(256, dtype=np.uint8)
+        for rank, page in [(1, 3), (3, 6)]:
+            attach_nixl_transport(
+                prefill,
+                _MemcpyNixlAgent(memory),
+                kv=[0],
+                peers=("decode",),
+                peer_kv=[128],
+                peer_layout=nixl_peer_layout(
+                    attn_tp_size=4,
+                    tp_rank=rank,
+                    dcp_size=4,
+                    dcp_rank=rank,
+                    dcp_interleave=4,
+                    kv_layer_ids=[0],
+                    kv_item_lens=[4],
+                ),
+            )
+            peer = prefill._prepare_payload_xfer(prefill._peers["decode"])
+            req = SimpleNamespace(dst_kv_indices=np.array([rank]), decode_prefix_len=0)
+            prefill._send_dcp_pages(peer, req, chunk)
+            offset = 128 + 4 * rank
+            np.testing.assert_array_equal(
+                memory[offset : offset + 4], memory[4 * page : 4 * page + 4]
+            )
+        self.assertEqual(sender.get_transfer_metric().transfer_total_bytes, 8)
 
     def test_page_interleave_cannot_silently_downgrade_to_token_striping(self):
         """An older export cannot tell the sender which rank owns a whole page."""

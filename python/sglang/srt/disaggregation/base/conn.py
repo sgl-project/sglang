@@ -70,6 +70,8 @@ class KVArgs:
     kv_item_lens: List[int]
     kv_layer_ids: List[int]
     kv_cache_dtype_str: str
+    # Resolved dtype of the KV values even when the launch label is "auto".
+    kv_storage_dtype: Optional[str] = None
     # KV byte layout both PD roles must share; None for pools with only one.
     kv_layout: Optional[str] = None
     # Target DSA latent row encoding, independent of padding between host pages.
