@@ -36,13 +36,18 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
     _Unsupported,
     ipc_shareable_zeros,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    export_peer_tensor,
+    open_peer_tensor,
+)
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 
 # Group counts tried, in order, when the caller leaves the choice to the
 # transport: MiniMax-H3's 56 heads give 28, 14 and 7 per rank at Ulysses 2, 4
 # and 8, and 7 groups divide all three; Wan's 40 and 12 heads need 5 and 3.
-_AUTO_PIPELINE_GROUPS = (7, 5, 4, 3, 2)
+_AUTO_PIPELINE_GROUPS = (7, 6, 5, 4, 3, 2)
 # Each group's attention call must fill this many waves of 128-row tiles: below
 # it the call's tail costs more than the overlap saves (cuDNN SDPA on B300 runs
 # Wan 1.3B at Ulysses 4 in three one-head groups, 1.7 waves, 44% slower than
@@ -141,21 +146,23 @@ def _device_capability(device: int) -> tuple[int, int] | None:
 # FlashInfer cute-dsl beats cuDNN for H >= 4 while regressing for H < 4.
 # Measured 4xB200 H3 (14 local heads) is 0.25s faster at 3 groups (4, 5, 5) than
 # 2 groups (7, 7) by shrinking exposed first/last A2A while keeping every group
-# at >= 4 heads. For local_heads >= 8, take up to 4 groups with >= 4 heads/group
-# (e.g. 28 -> (7,7,7,7), 20 -> (5,5,5,5), 14 -> (4,5,5), 10 -> (5,5), 8 -> (4,4));
-# for local_heads < 8, rescue small/prime counts with up to 3 groups of >= 2 heads
-# (e.g. 7 -> (2,3,2), 5 -> (2,3), 4 -> (2,2)). Explicit
+# at >= 4 heads. At world == 2 with high local head counts (>= 24, e.g. 2xB200
+# MiniMax-H3 with 28 local heads), a single NVLink peer transfer (~0.45 ms) is
+# fully hidden behind 2 larger serialized FMHA groups while avoiding extra FMHA
+# waves, per-group QKNorm+RoPE launches, and inter-rank wait stalls: measured
+# 2xB200 H3 shows 2 groups (14, 14) beats 3 groups (9, 10, 9), 4 groups
+# (7, 7, 7, 7), and sequential (0 groups) with bit-exact outputs. Other
+# local_heads >= 8 cases keep up to 4 groups with >= 4 heads/group (e.g.
+# 20 -> (5,5,5,5), 14 -> (4,5,5), 10 -> (5,5), 8 -> (4,4)); local_heads < 8
+# rescues small/prime counts with up to 3 groups of >= 2 heads (e.g.
+# 7 -> (2,3,2), 5 -> (2,3), 4 -> (2,2)). Explicit
 # SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS still tests any count in [2, local_kv_heads].
+_SM100_WORLD2_MAX_AUTO_PIPELINE_GROUPS = 2
+_SM100_WORLD2_TWO_GROUP_MIN_HEADS = 24
 _SM100_MAX_AUTO_PIPELINE_GROUPS = 4
 _SM100_MIN_GROUP_HEADS = 4
 _SM100_SMALL_HEAD_MAX_GROUPS = 3
 _SM100_SMALL_HEAD_MIN_HEADS = 2
-
-
-def _is_sm100_family(capability: tuple[int, int] | None) -> bool:
-    """True for SM100-class datacenter Blackwell GPUs (SM100/SM103) that run
-    2-CTA attention kernels; excludes SM120 workstation Blackwell."""
-    return capability is not None and capability[0] == 10
 
 
 def _serialize_group_attention() -> bool:
@@ -164,7 +171,7 @@ def _serialize_group_attention() -> bool:
         return override
     if not torch.cuda.is_available():
         return False
-    return _is_sm100_family(_device_capability(torch.cuda.current_device()))
+    return _device_capability(torch.cuda.current_device()) == (10, 0)
 
 
 @dataclass(frozen=True)
@@ -191,21 +198,68 @@ class _PipelinePlan:
     # Per-group query head counts when non-uniform (e.g. (2, 3, 2) for 7
     # heads/rank on 8xB200); empty means uniform ``heads[part] // (world * groups)``.
     group_sizes: tuple[int, ...] = ()
+    # Per-rank sequence shard lengths when ranks hold uneven counts (e.g.
+    # sharded text tokens whose count is not divisible by ``world``); empty
+    # means every rank holds ``s_local`` rows. When non-empty, ``s_local`` is
+    # ``max(seq_lens)`` so pool sizing and cache keys stay identical on all ranks.
+    seq_lens: tuple[int, ...] = ()
 
     @property
     def is_uniform(self) -> bool:
         return not self.group_sizes or len(set(self.group_sizes)) == 1
 
+    @property
+    def kv_shared(self) -> bool:
+        """True when multiple query groups share a local KV head (e.g. GQA
+        with H_q=64, H_kv=8 at world=8 -> 8 Q / 1 KV per rank)."""
+        return self.heads[1] < self.heads[0] and self.groups > self.local_heads(1)
+
     def local_heads(self, part: int) -> int:
         return self.heads[part] // self.world
+
+    def group_kv_range(self, group: int) -> tuple[int, int]:
+        """``(kv_start, kv_count)`` within one rank's local KV heads needed by
+        query group ``group``."""
+        if self.heads[1] == self.heads[0]:
+            return self.group_head_offset(0, group), self.group_heads(0, group)
+        ratio = self.heads[0] // self.heads[1]
+        q0 = self.group_head_offset(0, group)
+        q1 = q0 + self.group_heads(0, group)
+        kv0 = q0 // ratio
+        kv1 = (q1 - 1) // ratio + 1
+        return kv0, kv1 - kv0
+
+    def kv_exchange_groups(self) -> tuple[tuple[int, int, int], ...]:
+        """Unique ``(kv_start, kv_count, first_q_group)`` spans exchanged for
+        K and V, ordered by first consuming query group."""
+        seen: dict[tuple[int, int], int] = {}
+        spans: list[tuple[int, int, int]] = []
+        for g in range(self.groups):
+            key = self.group_kv_range(g)
+            if key not in seen:
+                seen[key] = len(spans)
+                spans.append((key[0], key[1], g))
+        return tuple(spans)
+
+    def group_kv_slot(self, group: int) -> int:
+        """Index into ``kv_exchange_groups()`` serving query group ``group``."""
+        target = self.group_kv_range(group)
+        for idx, (kv0, kvc, _) in enumerate(self.kv_exchange_groups()):
+            if (kv0, kvc) == target:
+                return idx
+        raise ValueError(f"no KV exchange slot for group {group}")
 
     def part_group_sizes(self, part: int) -> tuple[int, ...]:
         """Number of heads in each group for ``part`` (0=q, 1=k, 2=v)."""
         if not self.group_sizes:
+            if part > 0 and self.kv_shared:
+                return tuple(self.group_kv_range(g)[1] for g in range(self.groups))
             gh = self.heads[part] // (self.world * self.groups)
             return (gh,) * self.groups
         if self.heads[part] == self.heads[0]:
             return self.group_sizes
+        if self.kv_shared:
+            return tuple(self.group_kv_range(g)[1] for g in range(self.groups))
         ratio = self.heads[0] // self.heads[part]
         return tuple(size // ratio for size in self.group_sizes)
 
@@ -225,16 +279,24 @@ class _PipelinePlan:
             return group * (self.heads[part] // (self.world * self.groups))
         return sum(self.part_group_sizes(part)[:group])
 
+    def rank_rows(self, rank: int) -> int:
+        return self.seq_lens[rank] if self.seq_lens else self.s_local
+
+    def total_shard_rows(self) -> int:
+        return sum(self.seq_lens) if self.seq_lens else self.world * self.s_local
+
     def rows(self, part: int) -> int:
-        return self.replicated[part] + self.world * self.s_local
+        return self.replicated[part] + self.total_shard_rows()
 
     def shard_row(self, part: int, rank: int) -> int:
-        return (self.replicated[part] if self.replicated_first else 0) + (
-            rank * self.s_local
-        )
+        offset = sum(self.seq_lens[:rank]) if self.seq_lens else rank * self.s_local
+        return (self.replicated[part] if self.replicated_first else 0) + offset
 
     def replicated_row(self, part: int) -> int:
-        return 0 if self.replicated_first else self.world * self.s_local
+        return 0 if self.replicated_first else self.total_shard_rows()
+
+    def out_rows_for(self, rank: int) -> int:
+        return self.replicated[0] + self.rank_rows(rank)
 
     @property
     def out_rows(self) -> int:
@@ -275,15 +337,38 @@ def _balanced_head_partition(total: int, groups: int) -> tuple[int, ...]:
     return tuple(sizes)
 
 
-def _explicit_pipeline_group_sizes(plan: _PipelinePlan, groups: int) -> tuple[int, ...]:
-    """Per-group query head counts for an explicit ``groups >= 2``, or ``()``
-    when the request cannot be partitioned cleanly.
+def _partition_shared_kv_q_groups(
+    hq_local: int, hk_local: int, groups: int
+) -> tuple[int, ...]:
+    """Partition ``hq_local`` query heads into ``groups`` (> ``hk_local``)
+    sub-groups such that no query group straddles a KV head boundary."""
+    if (
+        hk_local <= 0
+        or hq_local % hk_local != 0
+        or groups <= hk_local
+        or groups > hq_local
+    ):
+        return ()
+    ratio = hq_local // hk_local
+    if hk_local == 1:
+        return _balanced_head_partition(hq_local, groups)
+    sub_counts = tuple(reversed(_balanced_head_partition(groups, hk_local)))
+    sizes: list[int] = []
+    for sub in sub_counts:
+        if sub > ratio:
+            return ()
+        if sub == 1:
+            sizes.append(ratio)
+        else:
+            sizes.extend(_balanced_head_partition(ratio, sub))
+    return tuple(sizes)
 
-    Divisible counts remain uniform; non-divisible counts in
-    ``[2, local_kv_heads]`` use ``_balanced_head_partition`` so callers can A/B
-    e.g. ``GROUPS=3`` on 14 local heads ``(4, 5, 5)`` or 7 local heads
-    ``(2, 3, 2)``.
-    """
+
+def _explicit_pipeline_group_sizes(
+    plan: _PipelinePlan, groups: int, *, allow_shared_kv: bool = False
+) -> tuple[int, ...]:
+    """Per-group query head counts for an explicit ``groups >= 2``, or ``()``
+    when the request cannot be partitioned cleanly."""
     if groups < 2 or plan.world <= 0 or any(h % plan.world != 0 for h in plan.heads):
         return ()
     split = plan.world * groups
@@ -292,16 +377,15 @@ def _explicit_pipeline_group_sizes(plan: _PipelinePlan, groups: int) -> tuple[in
     hq_local = plan.heads[0] // plan.world
     hk_local = plan.heads[1] // plan.world
     hv_local = plan.heads[2] // plan.world
-    if (
-        hk_local != hv_local
-        or hk_local <= 0
-        or hq_local % hk_local != 0
-        or groups > hk_local
-    ):
+    if hk_local != hv_local or hk_local <= 0 or hq_local % hk_local != 0:
         return ()
-    ratio = hq_local // hk_local
-    kv_sizes = _balanced_head_partition(hk_local, groups)
-    return tuple(size * ratio for size in kv_sizes)
+    if groups <= hk_local:
+        ratio = hq_local // hk_local
+        kv_sizes = _balanced_head_partition(hk_local, groups)
+        return tuple(size * ratio for size in kv_sizes)
+    if allow_shared_kv and groups <= hq_local:
+        return _partition_shared_kv_q_groups(hq_local, hk_local, groups)
+    return ()
 
 
 _UNSET = object()
@@ -317,14 +401,17 @@ def _auto_pipeline_group_sizes(
     """Per-group query head counts whose calls each fill at least
     ``min_waves`` waves of 128-row tiles, or ``()`` for none.
 
-    On SM100 (B200): when ``local_heads >= 8``, chooses ``min(4, ...)`` groups
-    subject to both ``>= 4`` query heads per group (hitting FlashInfer cute-dsl
-    and avoiding cga2x1x1 contention) and the wave floor (e.g. 14 -> ``(4,5,5)``,
-    10 -> ``(5,5)``, 8 -> ``(4,4)``, 20 -> ``(5,5,5,5)``, 28 -> ``(7,7,7,7)``);
+    On SM100 (B200): at ``world == 2`` with ``local_heads >= 24`` (e.g. 28 ->
+    ``(14,14)``), caps at 2 groups since a single NVLink peer transfer is
+    hidden behind two larger serialized FMHA groups; for other
+    ``local_heads >= 8`` cases, chooses ``min(4, ...)`` groups subject to both
+    ``>= 4`` query heads per group (hitting FlashInfer cute-dsl and avoiding
+    cga2x1x1 contention) and the wave floor (e.g. 20 -> ``(5,5,5,5)``,
+    14 -> ``(4,5,5)``, 10 -> ``(5,5)``, 8 -> ``(4,4)``);
     when ``local_heads < 8``, rescues prime/small counts with up to 3 groups of
     ``>= 2`` heads (e.g. 7 -> ``(2,3,2)``, 5 -> ``(2,3)``).
 
-    On other GPUs (SM80/SM90/SM103/SM120): prefers the largest uniform group count in
+    On other GPUs (SM80/SM90/SM103): prefers the largest uniform group count in
     ``_AUTO_PIPELINE_GROUPS`` meeting the wave floor, falling back to a balanced
     non-uniform partition when no uniform split fits.
     """
@@ -356,6 +443,8 @@ def _auto_pipeline_group_sizes(
         else:
             min_q_heads = max(_SM100_SMALL_HEAD_MIN_HEADS, min_q_wave)
             cap = _SM100_SMALL_HEAD_MAX_GROUPS
+        if plan.world == 2 and hq_local >= _SM100_WORLD2_TWO_GROUP_MIN_HEADS:
+            cap = min(cap, _SM100_WORLD2_MAX_AUTO_PIPELINE_GROUPS)
         min_kv_heads = -(-min_q_heads // ratio)
         n_groups = min(cap, hk_local // min_kv_heads)
         if n_groups < 2:
@@ -447,7 +536,7 @@ def _member_devices_and_profile(
     planning gathered in the same collective."""
     world_size = dist.get_world_size(group=group)
     members: list = [None] * world_size
-    dist.all_gather_object(
+    gather_values(
         members,
         (socket.gethostname(), device, _local_device_profile(device)),
         group=group,
@@ -723,6 +812,7 @@ class IpcA2AMultiState:
         self.ops = None
         # insertion-ordered so eviction is identical on every rank
         self.staging = OrderedDict()
+        self._captured_staging: set[tuple[int, torch.dtype]] = set()
         self.flags = None
         self.peer_flags = None
         self.seq = None
@@ -738,8 +828,6 @@ class IpcA2AMultiState:
         self.inited = False
         self.memops = None
         self.pipe_in = None
-        self.pipe_in_peers = []
-        self.pipe_out_peers = []
         self.pipe_group_streams = []
         # pipeline shapes whose buffers did not fit on some rank; agreed by all
         self.declined = set()
@@ -770,7 +858,10 @@ class IpcA2AMultiState:
             return
         if torch.cuda.is_available():
             torch.cuda.synchronize()
-        self.staging.clear()
+        # A graph may outlive the warmup probe. Group reset releases its mappings.
+        for key in list(self.staging):
+            if key not in self._captured_staging:
+                del self.staging[key]
         self.pools.clear()
         if torch.cuda.is_available():
             torch.cuda.ipc_collect()
@@ -793,29 +884,19 @@ class IpcA2AMultiState:
         frees `t` only once that count is back to zero, so one handle opened by
         world - 1 peers never frees it (every dropped pool or staging buffer
         stayed allocated)."""
-        from torch.multiprocessing.reductions import reduce_tensor
 
         mine = [
-            None if member == self.rank else reduce_tensor(t)
+            None if member == self.rank else export_peer_tensor(t)
             for member in range(self.world)
         ]
         handles: list = [None] * self.world
-        dist.all_gather_object(handles, mine, group=group)
-        dev = torch.cuda.current_device()
+        gather_values(handles, mine, group=group)
         out = []
         for member, theirs in enumerate(handles):
             if member == self.rank:
                 out.append(t)
                 continue
-            fn, args = theirs[self.rank]
-            args = list(args)
-            for i, v in enumerate(args):
-                if isinstance(v, torch.device):
-                    args[i] = torch.device(f"cuda:{dev}")
-                elif isinstance(v, int) and i == 6:
-                    # rebuild_cuda_tensor positional device index
-                    args[i] = dev
-            out.append(fn(*args))
+            out.append(open_peer_tensor(theirs[self.rank]))
         return out
 
     def init(self, group) -> int:
@@ -916,26 +997,48 @@ class IpcA2AMultiState:
         return bool(agreed.item())
 
     def get_staging(self, chunk: int, dtype: torch.dtype) -> list[torch.Tensor] | None:
-        """Every member's two-slot `[2, world, chunk]` receive buffer (mine at
-        my rank). Creation is a group collective, so every rank must reach a
-        new key at the same call site; a miss during capture returns None."""
-        key = (chunk, dtype)
-        buffers = self.staging.get(key)
-        if buffers is None:
-            if torch.cuda.is_current_stream_capturing():
-                return None
-            local = ipc_shareable_zeros(2, self.world, chunk, dtype=dtype)
-            buffers = self._share(local, self.group)
-            self._insert(key, buffers)
-        return buffers
+        """Share two receive slots per dtype across plain equal-split exchanges.
 
-    def _insert(self, key, value) -> None:
-        if len(self.staging) >= self.max_buffers:
-            # queued copies may still target the evicted peer mappings
-            torch.cuda.synchronize()
-            self.staging.popitem(last=False)
-            self._release_shared()
-        self.staging[key] = value
+        Growth replaces the last allocation unless a graph captured its address.
+        Allocation and eviction are collective and only allowed outside capture.
+        """
+        capturing = torch.cuda.is_current_stream_capturing()
+        key = next((k for k in reversed(self.staging) if k[1] == dtype), None)
+        if key is None or chunk > key[0]:
+            if capturing or not self._reserve_staging(key):
+                return None
+            key = (chunk, dtype)
+            local = ipc_shareable_zeros(2, self.world, chunk, dtype=dtype)
+            self.staging[key] = self._share(local, self.group)
+
+        if capturing:
+            self._captured_staging.add(key)
+        buffers = self.staging[key]
+        if chunk == key[0]:
+            return buffers
+        # Trim each slot's contiguous prefix, preserving the second slot's offset.
+        return [
+            b.flatten(1)[:, : self.world * chunk].view(2, self.world, chunk)
+            for b in buffers
+        ]
+
+    def _reserve_staging(self, previous: tuple[int, torch.dtype] | None) -> bool:
+        if previous is not None and previous not in self._captured_staging:
+            victim = previous
+        elif len(self.staging) < self.max_buffers:
+            return True
+        else:
+            victim = next(
+                (k for k in self.staging if k not in self._captured_staging), None
+            )
+            if victim is None:
+                return False
+
+        # Queued copies may still target the old peer mappings.
+        torch.cuda.synchronize()
+        del self.staging[victim]
+        self._release_shared()
+        return True
 
     def pipelined_attention(
         self,
@@ -951,6 +1054,7 @@ class IpcA2AMultiState:
         replicated_first: bool = True,
         attend_into=None,
         fill_all=None,
+        seq_lens=None,
     ):
         """Ulysses attention with the head exchange pipelined against it.
 
@@ -1013,6 +1117,7 @@ class IpcA2AMultiState:
         replicated = tuple(replicated)
         batch, s_local, _, head_dim = q.shape
         auto = groups < 0
+        seq_lens_key = None if seq_lens is None else tuple(int(s) for s in seq_lens)
         shapes = (
             q.shape,
             k.shape,
@@ -1021,10 +1126,11 @@ class IpcA2AMultiState:
             replicated_first,
             groups,
             filled,
+            seq_lens_key,
         )
         if shapes not in self.plans:
             self.plans[shapes] = self._plan(
-                q, k, v, replicated, replicated_first, groups, filled
+                q, k, v, replicated, replicated_first, groups, filled, seq_lens_key
             )
         plan = self.plans[shapes]
         if plan is None:
@@ -1101,31 +1207,6 @@ class IpcA2AMultiState:
         pool.calls += 1
         call = pool.calls
         peers = [(r + step) % world for step in range(1, world)]
-        n_peers = len(peers)
-        if isinstance(cin, torch.cuda.Stream):
-            if not self.pipe_in_peers:
-                self.pipe_in_peers = [cin]
-            while len(self.pipe_in_peers) < n_peers:
-                self.pipe_in_peers.append(torch.cuda.Stream())
-            in_streams = self.pipe_in_peers[:n_peers]
-            if n_peers > 1:
-                while len(self.pipe_out_peers) < n_peers:
-                    self.pipe_out_peers.append(torch.cuda.Stream())
-                out_streams = self.pipe_out_peers[:n_peers]
-            else:
-                out_streams = None
-        else:
-            in_streams = (
-                self.pipe_in_peers[:n_peers]
-                if len(self.pipe_in_peers) >= n_peers
-                else [cin] * n_peers
-            )
-            out_streams = (
-                self.pipe_out_peers[:n_peers]
-                if len(self.pipe_out_peers) >= n_peers
-                else None
-            )
-        distinct_in_streams = list(dict.fromkeys(in_streams))
         esz = q.element_size()
         head_bytes = head_dim * esz
         group_row_bytes = slots.group_row_bytes
@@ -1247,41 +1328,34 @@ class IpcA2AMultiState:
             own = [main.record_event()] * groups
         elif fill is not None:
             # group by group: the peers' blocks first, so their copies start
-            # while this rank fills the remaining peers and its own slot
+            # while this rank fills its own block straight into its slot
             own_rows = lambda part, g: slots.slot(pool, r, g, part)[
                 0, my_shard_row[part] : my_shard_row[part] + s_local
             ]
-            per_peer_events = len(distinct_in_streams) > 1
             for g in range(groups):
                 hg = plan.group_heads(0, g)
-                peer_evs = []
                 for p in peers:
                     qk = slots.send_block(pool, p, g)
                     fill(start(p, g, 0), hg, qk[0], qk[1])
-                    if per_peer_events:
-                        peer_evs.append(main.record_event())
-                sent.append(peer_evs if per_peer_events else main.record_event())
+                sent.append(main.record_event())
                 fill(start(r, g, 0), hg, own_rows(0, g), own_rows(1, g))
                 own.append(main.record_event())
-        for ps in distinct_in_streams:
-            ps.wait_event(ready)
-        # Enqueue group g across all peer streams before group g+1 so every peer's
-        # first group starts transferring immediately in parallel on NVLink CEs.
-        for g in range(groups):
-            chunk = s_local * group_row_bytes[0][g]
-            for pi, p in enumerate(peers):
-                ps = in_streams[pi]
-                with torch.cuda.stream(ps):
-                    send_rows(ps, 2, p, g)
+        cin.wait_event(ready)
+        with torch.cuda.stream(cin):
+            for g in range(groups):
+                for p in peers:
+                    send_rows(cin, 2, p, g)
                     if not filled:
-                        send_rows(ps, 0, p, g)
-                        send_rows(ps, 1, p, g)
-                    elif fill_all is not None:
-                        # q, then k as soon as its pass is done
-                        for part in range(2):
-                            ps.wait_event(sent[part])
+                        send_rows(cin, 0, p, g)
+                        send_rows(cin, 1, p, g)
+                chunk = s_local * group_row_bytes[0][g]
+                if fill_all is not None:
+                    # q, then k as soon as its pass is done
+                    for part in range(2):
+                        cin.wait_event(sent[part])
+                        for p in peers:
                             mem.copy2d(
-                                ps,
+                                cin,
                                 slots.slot_ptr(pool, p, g, part, 0, my_shard_row[part]),
                                 chunk,
                                 slots.send_block(pool, p, g).data_ptr() + part * chunk,
@@ -1289,14 +1363,14 @@ class IpcA2AMultiState:
                                 chunk,
                                 1,
                             )
-                    else:
-                        ev = sent[g][pi] if isinstance(sent[g], list) else sent[g]
-                        ps.wait_event(ev)
+                elif filled:
+                    cin.wait_event(sent[g])
+                    for p in peers:
                         q_slot = slots.slot_ptr(pool, p, g, 0, 0, my_shard_row[0])
                         k_slot = slots.slot_ptr(pool, p, g, 1, 0, my_shard_row[1])
                         # q then k: two rows of `chunk`, one part apart in the slot
                         mem.copy2d(
-                            ps,
+                            cin,
                             q_slot,
                             k_slot - q_slot,
                             slots.send_block(pool, p, g).data_ptr(),
@@ -1304,11 +1378,12 @@ class IpcA2AMultiState:
                             chunk,
                             2,
                         )
-                    mem.write(ps, pool.fin_ptr[p] + 4 * r, base + g + 1)
+                for p in peers:
+                    mem.write(cin, pool.fin_ptr[p] + 4 * r, base + g + 1)
         # Head block b = p * groups + g of the output is group g of rank p's
-        # heads. Group streams run pure attention while peer output transfers
-        # run concurrently on per-peer copy streams, and the final merge uses
-        # vectorized Triton head-group copies on `main` (zero DtoD copy2d calls).
+        # heads. Each group stream writes its blocks as soon as they exist, so
+        # the merge overlaps the groups still attending instead of trailing them.
+        # zero-copy output: every row of every head, this rank's rows returned
         into = (
             attend_into is not None
             and not squeeze
@@ -1318,10 +1393,11 @@ class IpcA2AMultiState:
                 for g in range(1 if plan.is_uniform else groups)
             )
         )
+        my_out_rows = plan.out_rows_for(r)
         if into:
             full = torch.empty(
                 batch,
-                world * s_local,
+                plan.total_shard_rows(),
                 plan.heads[0],
                 head_dim,
                 dtype=q.dtype,
@@ -1331,7 +1407,7 @@ class IpcA2AMultiState:
         else:
             merged = torch.empty(
                 batch,
-                plan.out_rows,
+                my_out_rows,
                 plan.heads[0],
                 head_dim,
                 dtype=q.dtype,
@@ -1342,53 +1418,7 @@ class IpcA2AMultiState:
         shard_out, rep_out = plan.out_shard_row, plan.out_replicated_row
         n_rep, rep_row = plan.replicated[0], plan.replicated_row(0)
         done = []
-        attended_events = []
-        own_outs = []
-
-        def push_peer_out(
-            target_stream, peer_rank, group_idx, group_out, out_row, block_batch
-        ):
-            if into:
-                src_rows = group_out[:, plan.shard_row(0, peer_rank) :]
-                for b in range(batch):
-                    mem.copy2d(
-                        target_stream,
-                        slots.out_block_ptr(pool, peer_rank, r, group_idx)
-                        + b * block_batch,
-                        out_row,
-                        src_rows[b].data_ptr(),
-                        merged_row,
-                        out_row,
-                        s_local,
-                    )
-            else:
-                out_ptr = group_out.data_ptr()
-                out_batch = group_out.stride(0) * esz
-                block = slots.out_block_ptr(pool, peer_rank, r, group_idx)
-                runs = [(shard_out, plan.shard_row(0, peer_rank), s_local)]
-                if n_rep:
-                    runs.append((rep_out, rep_row, n_rep))
-                for dst_row, src_row, n in runs:
-                    mem.copy2d(
-                        target_stream,
-                        block + dst_row * out_row,
-                        block_batch,
-                        out_ptr + src_row * out_row,
-                        out_batch,
-                        n * out_row,
-                        batch,
-                    )
-            mem.write(
-                target_stream,
-                pool.fout_ptr[peer_rank] + 4 * (group_idx * world + r),
-                call,
-            )
-
         serialize_attn = _serialize_group_attention()
-        # Keep per-group overlapped copy2d merges on 2-GPU concurrent attention
-        # without zero-copy output (e.g. 2x H200 SM90 FA3), where deferring all
-        # group merges onto `main` after the last group serializes output copies.
-        defer_merge = into or serialize_attn or world > 2
         prev_attend_done = None
         for g in range(groups):
             stream = self.pipe_group_streams[g]
@@ -1398,136 +1428,141 @@ class IpcA2AMultiState:
                     # bounded: a peer that sends nothing this call expires here
                     self.wait_peers(pool.fin_ptr[r], base + 1, TIMEOUT_PIPELINE_INPUT)
                 else:
-                    # front-end waits hold no SM while earlier groups attend;
-                    # a peer that stops after its first group expires in the
-                    # bounded output wait below
+                    # front-end waits hold no SM while earlier groups attend (a
+                    # wait kernel per group slowed the q/k-filled call 1.2% at
+                    # 11648 rows per rank on B300); a peer that stops after its
+                    # first group expires in the output wait
                     for p in peers:
                         mem.wait(stream, pool.fin_ptr[r] + 4 * p, base + g + 1)
                 if serialize_attn and prev_attend_done is not None:
                     # Serialize attention kernels across group streams so 2-CTA
-                    # SM100/SM103 kernels do not self-contend on SMs, while peer
-                    # input/output copies stay overlapped on copy streams.
+                    # SM100 kernels do not self-contend on SMs, while input/output
+                    # peer copies stay overlapped on cin / prior group streams.
                     stream.wait_event(prev_attend_done)
                 hq = plan.group_heads(0, g)
                 out_row = group_row_bytes[0][g]
-                block_batch = plan.out_rows * out_row
                 views = [slots.slot(pool, r, g, part) for part in range(3)]
-                if not defer_merge:
-                    if squeeze:
-                        out = attend(*(t[0] for t in views)).contiguous()[None]
-                    else:
-                        out = attend(*views).contiguous()
-                    out_ptr = out.data_ptr()
-                    out_batch = out.stride(0) * esz
-                    for p in peers:
-                        push_peer_out(stream, p, g, out, out_row, block_batch)
-                    own_head = merged_ptr + start(r, g, 0) * head_bytes
-                    for b in range(batch):
-                        runs = [(shard_out, my_shard_row[0], s_local)]
-                        if n_rep:
-                            runs.append((rep_out, rep_row, n_rep))
-                        for dst_row, src_row, n in runs:
-                            mem.copy2d(
-                                stream,
-                                own_head + (b * plan.out_rows + dst_row) * merged_row,
-                                merged_row,
-                                out_ptr + b * out_batch + src_row * out_row,
-                                out_row,
-                                out_row,
-                                n,
-                            )
-                    if g < groups - 1:
-                        for p in peers:
-                            mem.wait(
-                                stream, pool.fout_ptr[r] + 4 * (g * world + p), call
-                            )
-                    else:
-                        self.wait_peers(
-                            pool.fout_ptr[r], call, TIMEOUT_PIPELINE_OUTPUT, rows=groups
-                        )
-                    for p in peers:
-                        mem.copy2d(
-                            stream,
-                            merged_ptr + start(p, g, 0) * head_bytes,
-                            merged_row,
-                            slots.out_block_ptr(pool, r, p, g),
-                            out_row,
-                            out_row,
-                            batch * plan.out_rows,
-                        )
-                    done.append(stream.record_event())
-                    continue
                 if into:
                     out = full[:, :, start(r, g, 0) : start(r, g, 0) + hq]
                     attend_into(*views, out)
-                    owner = full
-                else:
-                    if squeeze:
-                        out = attend(*(t[0] for t in views)).contiguous()[None]
-                    else:
-                        out = attend(*views).contiguous()
-                    owner = out
-                    own_outs.append((g, out))
-                attended = stream.record_event()
-                attended_events.append(attended)
-                if serialize_attn:
-                    prev_attend_done = attended
-
-                if out_streams is not None:
-                    for pi, p in enumerate(peers):
-                        os_p = out_streams[pi]
-                        os_p.wait_event(attended)
-                        if isinstance(os_p, torch.cuda.Stream):
-                            owner.record_stream(os_p)
-                        with torch.cuda.stream(os_p):
-                            push_peer_out(os_p, p, g, out, out_row, block_batch)
-                else:
+                    attended = stream.record_event()
+                    if serialize_attn:
+                        prev_attend_done = attended
                     for p in peers:
-                        push_peer_out(stream, p, g, out, out_row, block_batch)
+                        # the peer's rows of this group, out of the token-major buffer
+                        peer_s = plan.rank_rows(p)
+                        peer_block_batch = peer_s * out_row
+                        src_rows = out[:, plan.shard_row(0, p) :]
+                        for b in range(batch):
+                            mem.copy2d(
+                                stream,
+                                slots.out_block_ptr(pool, p, r, g)
+                                + b * peer_block_batch,
+                                out_row,
+                                src_rows[b].data_ptr(),
+                                merged_row,
+                                out_row,
+                                peer_s,
+                            )
+                    for p in peers:
+                        mem.write(stream, pool.fout_ptr[p] + 4 * (g * world + r), call)
                     done.append(stream.record_event())
+                    continue
+                if squeeze:
+                    out = attend(*(t[0] for t in views)).contiguous()[None]
+                else:
+                    out = attend(*views).contiguous()
+                if serialize_attn:
+                    prev_attend_done = stream.record_event()
+                out_ptr = out.data_ptr()
+                out_batch = out.stride(0) * esz
+                for p in peers:
+                    # this peer's rows and the replicated rows every rank needs,
+                    # one contiguous run per batch row
+                    peer_s = plan.rank_rows(p)
+                    peer_block_batch = plan.out_rows_for(p) * out_row
+                    block = slots.out_block_ptr(pool, p, r, g)
+                    runs = [(shard_out, plan.shard_row(0, p), peer_s)]
+                    if n_rep:
+                        runs.append((rep_out, rep_row, n_rep))
+                    for dst_row, src_row, n in runs:
+                        mem.copy2d(
+                            stream,
+                            block + dst_row * out_row,
+                            peer_block_batch,
+                            out_ptr + src_row * out_row,
+                            out_batch,
+                            n * out_row,
+                            batch,
+                        )
+                for p in peers:
+                    mem.write(stream, pool.fout_ptr[p] + 4 * (g * world + r), call)
+                own_head = merged_ptr + start(r, g, 0) * head_bytes
+                for b in range(batch):
+                    runs = [(shard_out, my_shard_row[0], s_local)]
+                    if n_rep:
+                        runs.append((rep_out, rep_row, n_rep))
+                    for dst_row, src_row, n in runs:
+                        mem.copy2d(
+                            stream,
+                            own_head + (b * my_out_rows + dst_row) * merged_row,
+                            merged_row,
+                            out_ptr + b * out_batch + src_row * out_row,
+                            out_row,
+                            out_row,
+                            n,
+                        )
+                if g < groups - 1:
+                    # front-end waits: a wait kernel here holds an SM while the
+                    # next group attends (FA3, Ulysses 4 on H200: +2% denoise)
+                    for p in peers:
+                        mem.wait(stream, pool.fout_ptr[r] + 4 * (g * world + p), call)
+                else:
+                    # bounded, over every group's blocks, once this rank is done
+                    # attending
+                    self.wait_peers(
+                        pool.fout_ptr[r], call, TIMEOUT_PIPELINE_OUTPUT, rows=groups
+                    )
+                for p in peers:
+                    # the block and the merged output both have one row pitch
+                    # across the batch, so a single copy covers every batch row
+                    mem.copy2d(
+                        stream,
+                        merged_ptr + start(p, g, 0) * head_bytes,
+                        merged_row,
+                        slots.out_block_ptr(pool, r, p, g),
+                        out_row,
+                        out_row,
+                        batch * my_out_rows,
+                    )
 
-        def copy_peer_blocks(first: int, stop: int) -> None:
+                done.append(stream.record_event())
+
+        def gather(first: int, stop: int) -> None:
+            # the peers' blocks of this rank's rows for groups [first, stop), one pass each
+            for g in range(first, stop):
+                self.wait_peers(
+                    pool.fout_ptr[r] + 4 * g * world, call, TIMEOUT_PIPELINE_OUTPUT
+                )
             outb = pool.outb[r]
-            out_rows = plan.out_rows
             if plan.is_uniform:
                 hq = plan.group_heads(0)
                 width = hq * head_dim
-                n_grp = stop - first
-                if first == 0 and stop == groups:
-                    # Peers before r and after r are each contiguous across
-                    # both outb and merged, cutting world-1 launches to 1-2.
-                    for p_lo, p_hi in ((0, r), (r + 1, world)):
-                        n_p = p_hi - p_lo
-                        if n_p <= 0:
-                            continue
-                        total_blocks = n_p * groups
-                        blocks = outb.as_strided(
-                            (total_blocks, batch, out_rows, width),
-                            (slots.out_numel, out_rows * width, width, 1),
-                            outb.storage_offset() + p_lo * slots.out_source_numel,
-                        )
-                        h0 = start(p_lo, 0, 0)
-                        heads = merged[:, :, h0 : h0 + total_blocks * hq]
-                        copy_head_groups(
-                            blocks,
-                            heads.unflatten(2, (total_blocks, hq))
-                            .flatten(3)
-                            .permute(2, 0, 1, 3),
-                        )
-                    return
                 for p in peers:
                     blocks = outb.as_strided(
-                        (n_grp, batch, out_rows, width),
-                        (slots.out_numel, out_rows * width, width, 1),
+                        (stop - first, batch, my_out_rows, width),
+                        (slots.out_numel, my_out_rows * width, width, 1),
                         outb.storage_offset()
                         + p * slots.out_source_numel
                         + slots.group_out_offset[first],
                     )
                     h0 = start(p, first, 0)
-                    heads = merged[:, :, h0 : h0 + n_grp * hq]
+                    heads = merged[:, :, h0 : h0 + (stop - first) * hq]
                     copy_head_groups(
                         blocks,
-                        heads.unflatten(2, (n_grp, hq)).flatten(3).permute(2, 0, 1, 3),
+                        heads.unflatten(2, (stop - first, hq))
+                        .flatten(3)
+                        .permute(2, 0, 1, 3),
                     )
                 return
             for p in peers:
@@ -1535,8 +1570,8 @@ class IpcA2AMultiState:
                     hq = plan.group_heads(0, g)
                     width = hq * head_dim
                     block = outb.as_strided(
-                        (1, batch, out_rows, width),
-                        (slots.group_out_numel[g], out_rows * width, width, 1),
+                        (1, batch, my_out_rows, width),
+                        (slots.group_out_numel[g], my_out_rows * width, width, 1),
                         outb.storage_offset()
                         + p * slots.out_source_numel
                         + slots.group_out_offset[g],
@@ -1546,65 +1581,18 @@ class IpcA2AMultiState:
                         block, merged[:, :, h0 : h0 + hq].flatten(2).unsqueeze(0)
                     )
 
-        if defer_merge:
-            # Wait for local attention kernels only (not outbound P2P transfers)
-            # so local head copies overlap with the last group's outbound peer
-            # copies.
-            if serialize_attn:
-                main.wait_event(attended_events[-1])
-            else:
-                for ev in attended_events:
-                    main.wait_event(ev)
-            if not into:
-                for g, out in own_outs:
-                    hq = plan.group_heads(0, g)
-                    h0 = start(r, g, 0)
-                    shard_src = out[:, my_shard_row[0] : my_shard_row[0] + s_local]
-                    shard_dst = merged[:, shard_out : shard_out + s_local, h0 : h0 + hq]
-                    copy_head_groups(
-                        shard_src.flatten(2).unsqueeze(0),
-                        shard_dst.flatten(2).unsqueeze(0),
-                    )
-                    if n_rep:
-                        rep_src_t = out[:, rep_row : rep_row + n_rep]
-                        rep_dst_t = merged[:, rep_out : rep_out + n_rep, h0 : h0 + hq]
-                        copy_head_groups(
-                            rep_src_t.flatten(2).unsqueeze(0),
-                            rep_dst_t.flatten(2).unsqueeze(0),
-                        )
-            if into and groups > 1:
-                # Earlier groups already arrived during the final group's
-                # attention; gather them on SMs while the final group's blocks
-                # are still on CEs.
-                self.wait_peers(
-                    pool.fout_ptr[r], call, TIMEOUT_PIPELINE_OUTPUT, rows=groups - 1
-                )
-                copy_peer_blocks(0, groups - 1)
-                self.wait_peers(
-                    pool.fout_ptr[r] + 4 * (groups - 1) * world,
-                    call,
-                    TIMEOUT_PIPELINE_OUTPUT,
-                    rows=1,
-                )
-                copy_peer_blocks(groups - 1, groups)
-            else:
-                # Single bounded wait over every group's output flags (2
-                # wait_peers calls total per pipelined_attention call, zero SM
-                # contention).
-                self.wait_peers(
-                    pool.fout_ptr[r], call, TIMEOUT_PIPELINE_OUTPUT, rows=groups
-                )
-                copy_peer_blocks(0, groups)
-        # Drain all outbound peer copy streams before returning so inputs (v),
-        # send_block, and per-group outputs remain live until every copy retires.
-        if out_streams is not None:
-            for os_p in out_streams:
-                main.wait_stream(os_p)
-        else:
-            for event in done:
-                main.wait_event(event)
-        for ps in distinct_in_streams:
-            main.wait_stream(ps)
+        if into and groups > 1:
+            # once the last group has attended, the SMs gather the earlier groups
+            # while the last group's blocks are still on the copy engines
+            main.wait_event(attended)
+            gather(0, groups - 1)
+        for event in done:
+            main.wait_event(event)
+        if into:
+            gather(groups - 1 if groups > 1 else 0, groups)
+        # the next call's fill rewrites `send` and the caller may free `v`, both
+        # read by the copy stream
+        main.wait_stream(cin)
         if squeeze:
             merged = merged[0]
         if check is not None:
@@ -1664,12 +1652,28 @@ class IpcA2AMultiState:
         dev = torch.cuda.current_device()
         return (_sm_count(dev), _device_capability(dev))
 
-    def _plan(self, q, k, v, replicated, replicated_first, groups, filled):
+    def _plan(
+        self, q, k, v, replicated, replicated_first, groups, filled, seq_lens=None
+    ):
         """The plan these shapes pipeline with, or None; agreed across the group."""
         world = self.world
         batch, s_local, _, head_dim = q.shape
         parts = (q, k, v)
         rows = tuple(0 if t is None else t.shape[1] for t in replicated)
+        plan_seq_lens: tuple[int, ...] = ()
+        plan_s_local = s_local
+        if seq_lens is not None:
+            if (
+                len(seq_lens) != world
+                or any(s <= 0 for s in seq_lens)
+                or seq_lens[self.rank] != s_local
+            ):
+                return None
+            if len(set(seq_lens)) > 1:
+                if filled or any(rows):
+                    return None
+                plan_seq_lens = seq_lens
+                plan_s_local = max(seq_lens)
         if (
             world < 2
             or k.shape != v.shape
@@ -1686,13 +1690,14 @@ class IpcA2AMultiState:
             return None
         plan = _PipelinePlan(
             batch=batch,
-            s_local=s_local,
+            s_local=plan_s_local,
             heads=tuple(t.shape[2] for t in parts),
             head_dim=head_dim,
             replicated=rows,
             replicated_first=replicated_first,
             world=world,
             groups=groups,
+            seq_lens=plan_seq_lens,
         )
         auto = groups < 0
         if auto:
@@ -1888,6 +1893,10 @@ def plain_exchange_ready(group, nbytes: int) -> bool:
             and nbytes >= threshold
             and current_platform.is_blackwell()
         )
+    # Replay cannot advance the Python slot counter. Use NCCL even if
+    # eager warmup already initialized the plain IPC transport.
+    if enabled and torch.cuda.is_current_stream_capturing():
+        return False
     return ipc_a2a_multi_ready(group, enabled)
 
 
@@ -1904,14 +1913,44 @@ def ulysses_pipelined_attention(
     replicated_first: bool = True,
     attend_into=None,
     fill_all=None,
+    seq_lens=None,
 ):
     """Pipelined Ulysses attention over the copy-engine transport, or None
     when the Ulysses group cannot use it (the caller keeps its NCCL path).
     See ``IpcA2AMultiState.pipelined_attention`` for the arguments."""
     from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
+    from sglang.multimodal_gen.runtime.platforms import current_platform
 
     group = get_sp_group().ulysses_group
-    if group is None or not ipc_a2a_multi_ready(group, enabled=True):
+    if group is None:
+        return None
+    if current_platform.is_rocm():
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+            sdma_a2a_ready,
+        )
+
+        if (
+            torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or not sdma_a2a_ready(group)
+        ):
+            return None
+        return SDMA_A2A.pipelined_attention(
+            q,
+            k,
+            v,
+            attend,
+            groups,
+            fill=fill,
+            sequential=sequential,
+            signature=signature,
+            replicated=replicated,
+            replicated_first=replicated_first,
+            attend_into=attend_into,
+            fill_all=fill_all,
+        )
+    if not ipc_a2a_multi_ready(group, enabled=True):
         return None
     return IPC_A2A_MULTI.pipelined_attention(
         q,
@@ -1926,4 +1965,5 @@ def ulysses_pipelined_attention(
         replicated_first=replicated_first,
         attend_into=attend_into,
         fill_all=fill_all,
+        seq_lens=seq_lens,
     )
