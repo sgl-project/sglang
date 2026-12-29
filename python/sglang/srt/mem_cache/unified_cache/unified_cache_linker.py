@@ -525,9 +525,8 @@ class UnifiedCacheLinkerWrapper:
             for component in cache._components_tuple
             if not any(component is window for window in self._skipped_windows)
         )
-        self._prefetch_windows = tuple(
-            window for window in self._windows if window not in self._skipped_windows
-        )
+        swa = cache.components.get(ComponentType.SWA)
+        self._prefetch_swa = swa if swa not in self._skipped_windows else None
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
@@ -1131,9 +1130,12 @@ class UnifiedCacheLinkerWrapper:
         demand = {ComponentType.FULL: pages * cache.page_size}
         if ComponentType.MAMBA in cache.components:
             demand[ComponentType.MAMBA] = 1
-        for window in self._prefetch_windows:
-            window_pages = min(pages, window.full_window_pages)
-            demand[window.component_type] = window_pages * cache.page_size
+        # Static pools have at most one SWA window.
+        swa = self._prefetch_swa
+        if swa is not None:
+            demand[ComponentType.SWA] = (
+                min(pages, swa.full_window_pages) * cache.page_size
+            )
 
         stalled = False
         while True:
@@ -1163,10 +1165,11 @@ class UnifiedCacheLinkerWrapper:
                 EvictParams(
                     num_tokens=eviction_targets[ComponentType.FULL],
                     mamba_num=eviction_targets.get(ComponentType.MAMBA, 0),
-                    window_num_tokens={
-                        window.window_sub_pool: eviction_targets[window.component_type]
-                        for window in self._prefetch_windows
-                    },
+                    window_num_tokens=(
+                        {swa.window_sub_pool: eviction_targets[ComponentType.SWA]}
+                        if swa is not None
+                        else {}
+                    ),
                 )
             )
             # A peer-pinned victim leaves the tree before its slot becomes reusable.
