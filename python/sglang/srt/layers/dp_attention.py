@@ -870,6 +870,18 @@ def _use_dp_gather_fp8() -> bool:
 
 
 def _get_dp_gather_fp8_bufs(rows: int, hidden: int, device: torch.device):
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        # Allocate graph-owned buffers during CUDA Graph capture so later
+        # grow-only reallocations on eager steps cannot free pointers baked
+        # into a captured graph.
+        return (
+            torch.empty((rows, hidden), dtype=torch.uint8, device=device),
+            torch.empty(
+                (rows, hidden // _DP_GATHER_FP8_GROUP),
+                dtype=torch.float32,
+                device=device,
+            ),
+        )
     key = str(device)
     bufs = _dp_gather_fp8_bufs.get(key)
     if bufs is None or bufs[0].shape[0] < rows:
