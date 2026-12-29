@@ -2690,10 +2690,12 @@ class ModelConfig:
         # every layer; only the MTP depths, appended after the trunk as
         # model.layers.<num_hidden_layers + i>, describe the draft itself.
         draft_prefixes = tuple(
-            f"model.layers.{self.hf_text_config.num_hidden_layers + i}."
+            f"{root}layers.{self.hf_text_config.num_hidden_layers + i}."
             for i in range(
                 getattr(self.hf_text_config, "num_nextn_predict_layers", None) or 1
             )
+            # Both spellings the NextN loader takes for the same checkpoint layer.
+            for root in ("model.", "model.language_model.")
         )
         draft_excluded = [
             name

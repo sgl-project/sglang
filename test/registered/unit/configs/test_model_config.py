@@ -254,6 +254,17 @@ class TestDraftModelConfig(CustomTestCase):
             (bf16_layer, {"model.layers.23.self_attn.o_*": {}}, True, True),
             (bf16_layer, {"model.layers.2[0-9].self_attn.o_proj": {}}, True, True),
             (bf16_layer, {"model.layers.78.self_attn.o_proj": {}}, True, False),
+            # The NextN loader takes model.language_model.layers.<n> as well.
+            (bf16_layer, {"model.language_model.layers.78.o_proj": {}}, True, False),
+            (
+                [
+                    "model.language_model.layers.78.mlp.experts.0.gate_proj",
+                    "model.language_model.layers.78.self_attn.q_b_proj",
+                ],
+                {},
+                True,
+                True,
+            ),
             (bf16_layer, {"*.self_attn.o_proj": {}}, True, False),
             (bf16_layer, {"model.layers.7?.self_attn.o_proj": {}}, True, False),
         ]
