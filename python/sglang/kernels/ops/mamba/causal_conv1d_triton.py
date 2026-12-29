@@ -651,7 +651,9 @@ def _causal_conv1d_fn_triton(
     elif out.dim() == 2:
         stride_o_seq = 0
         stride_o_dim = out.stride(0)
-        stride_o_token = out.stride(1)
+        # empty_like keeps the pitch of x for a single token and packs the rest;
+        # a kernel is compiled per pitch.
+        stride_o_token = out.stride(1) if cu_seqlen > 1 else dim
     else:
         stride_o_seq = out.stride(0)
         stride_o_dim = out.stride(1)
