@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -158,81 +160,87 @@ void qknorm_rope_impl(
     tvm::ffi::TensorView w3,
     tvm::ffi::TensorView cos_sin_cache,
     tvm::ffi::TensorView positions,
-    int64_t off0,
-    int64_t cnt0,
-    int64_t off1,
-    int64_t cnt1,
-    int64_t off2,
-    int64_t cnt2,
-    int64_t off3,
-    int64_t cnt3,
-    int64_t num_groups,
-    double eps,
+    int32_t off0,
+    int32_t cnt0,
+    int32_t off1,
+    int32_t cnt1,
+    int32_t off2,
+    int32_t cnt2,
+    int32_t off3,
+    int32_t cnt3,
+    int32_t num_groups,
+    float eps,
     const tvm::ffi::TensorView* fp8_group_a,
-    int64_t fp8_group_a_id,
+    int32_t fp8_group_a_id,
     const tvm::ffi::TensorView* fp8_group_b,
-    int64_t fp8_group_b_id) {
+    int32_t fp8_group_b_id) {
   using namespace host;
   auto N = SymbolicSize{"num_tokens"};
   auto device = SymbolicDevice{};
   constexpr auto D = HEAD_DIM;
   constexpr auto R = ROTARY_DIM;
   device.set_options<kDLGPU>();
-  TensorMatcher({N, -1}).with_dtype<bf16_t>().with_device(device).verify(qkv);
+
+  TensorMatcher({N, -1}).with_strides({-1, 1}).with_dtype<bf16_t>().with_device(device).verify(qkv);
   TensorMatcher({D}).with_dtype<bf16_t>().with_device(device).verify(w0).verify(w1).verify(w2).verify(w3);
   TensorMatcher({-1, R}).with_dtype<fp32_t>().with_device(device).verify(cos_sin_cache);
   TensorMatcher({N}).with_dtype<PosT>().with_device(device).verify(positions);
 
-  RuntimeCheck(num_groups >= 1 && num_groups <= kMaxGroups);
+  const auto num_tokens = N.unwrap();
+  const auto qkv_cols = qkv.size(1);
+  CHECK_HOST(num_groups >= 1 && num_groups <= kMaxGroups) << num_groups;
 
   const tvm::ffi::TensorView weights[kMaxGroups] = {w0, w1, w2, w3};
-  const int64_t offsets[kMaxGroups] = {off0, off1, off2, off3};
-  const int64_t counts[kMaxGroups] = {cnt0, cnt1, cnt2, cnt3};
+  const int32_t offsets[kMaxGroups] = {off0, off1, off2, off3};
+  const int32_t counts[kMaxGroups] = {cnt0, cnt1, cnt2, cnt3};
 
   auto params = FusedGemmaQKNormParams{};
   params.qkv = static_cast<bf16_t*>(qkv.data_ptr());
   params.cos_sin_cache = static_cast<const float*>(cos_sin_cache.data_ptr());
   params.positions = positions.data_ptr();
-  params.num_tokens = static_cast<uint32_t>(N.unwrap());
   params.num_groups = static_cast<uint32_t>(num_groups);
-  params.token_stride = static_cast<int64_t>(qkv.stride(0));
-  params.eps = static_cast<float>(eps);
+  params.token_stride = qkv.stride(0);
+  params.eps = eps;
 
-  uint32_t total_heads = 0;
-  for (int64_t i = 0; i < kMaxGroups; ++i) {
-    const auto cnt = (i < num_groups) ? counts[i] : 0;
+  int64_t total_heads = 0;
+  for (int32_t i = 0; i < num_groups; ++i) {
+    CHECK_HOST(offsets[i] >= 0 && counts[i] > 0) << i << ' ' << offsets[i] << ' ' << counts[i];
+    const auto end_head = static_cast<int64_t>(offsets[i]) + counts[i];
+    CHECK_HOST(end_head * D <= qkv_cols) << i << ' ' << end_head * D << ' ' << qkv_cols;
     params.weight[i] = static_cast<const bf16_t*>(weights[i].data_ptr());
-    params.group_offset[i] = static_cast<uint32_t>(i < num_groups ? offsets[i] : 0);
-    params.group_count[i] = static_cast<uint32_t>(cnt);
-    total_heads += static_cast<uint32_t>(cnt);
+    params.group_offset[i] = static_cast<uint32_t>(offsets[i]);
+    params.group_count[i] = static_cast<uint32_t>(counts[i]);
+    total_heads += counts[i];
   }
-  params.total_heads = total_heads;
 
-  auto bind_fp8 = [&](const tvm::ffi::TensorView* out, int64_t group_id) {
+  auto bind_fp8 = [&](const tvm::ffi::TensorView* out, int32_t group_id) {
     if (out == nullptr) return;
-    CHECK_HOST(group_id >= 0 && group_id < num_groups)
-        << "fp8 output names group " << group_id << " but only " << num_groups << " are active";
-    auto G = SymbolicSize{"fp8_heads"};
-    TensorMatcher({N, G, D})  //
+    CHECK_HOST(group_id >= 0 && group_id < num_groups) << group_id << ' ' << num_groups;
+    CHECK_HOST(params.fp8_out[group_id] == nullptr) << group_id;
+    TensorMatcher({N, counts[group_id], D})  //
         .with_strides({-1, D, 1})
         .with_dtype<fp8_e4m3_t>()
         .with_device(device)
         .verify(*out);
-    CHECK_HOST(G.unwrap() == counts[group_id])
-        << "fp8 output has " << G.unwrap() << " heads, group " << group_id << " has " << counts[group_id];
     params.fp8_out[group_id] = static_cast<fp8_e4m3_t*>(out->data_ptr());
     params.fp8_token_stride[group_id] = out->stride(0);
   };
   bind_fp8(fp8_group_a, fp8_group_a_id);
   bind_fp8(fp8_group_b, fp8_group_b_id);
 
+  if (num_tokens == 0) return;
+  CHECK_HOST(cos_sin_cache.size(0) > 0);
+
   using Trait = FusedTrait<PosT, HEAD_DIM, ROTARY_DIM, kUsePDL>;
-  const auto needed_threads = static_cast<int64_t>(params.num_tokens) * total_heads * device::kWarpThreads;
-  RuntimeCheck(needed_threads < std::numeric_limits<uint32_t>::max());
-  if (needed_threads == 0) return;
-  const uint32_t block_size = 256u;
-  const uint32_t num_blocks = div_ceil(static_cast<uint32_t>(needed_threads), block_size);
-  LaunchKernel(num_blocks, block_size, device.unwrap())  //
+  constexpr uint32_t kBlockSize = 256u;
+  const auto needed_threads = num_tokens * total_heads * device::kWarpThreads;
+  CHECK_HOST(needed_threads < std::numeric_limits<uint32_t>::max()) << needed_threads;
+  const auto num_blocks = div_ceil(needed_threads, kBlockSize);
+
+  params.num_tokens = static_cast<uint32_t>(num_tokens);
+  params.total_heads = static_cast<uint32_t>(total_heads);
+
+  LaunchKernel(static_cast<uint32_t>(num_blocks), kBlockSize, device.unwrap())  //
       .enable_pdl(kUsePDL)(fused_gemma_qknorm_rope_kernel<Trait>, params);
 }
 
@@ -248,16 +256,16 @@ void fused_gemma_qknorm_rope(
     tvm::ffi::TensorView w3,
     tvm::ffi::TensorView cos_sin_cache,
     tvm::ffi::TensorView positions,
-    int64_t off0,
-    int64_t cnt0,
-    int64_t off1,
-    int64_t cnt1,
-    int64_t off2,
-    int64_t cnt2,
-    int64_t off3,
-    int64_t cnt3,
-    int64_t num_groups,
-    double eps) {
+    int32_t off0,
+    int32_t cnt0,
+    int32_t off1,
+    int32_t cnt1,
+    int32_t off2,
+    int32_t cnt2,
+    int32_t off3,
+    int32_t cnt3,
+    int32_t num_groups,
+    float eps) {
   details::qknorm_rope_impl<PosT, HEAD_DIM, ROTARY_DIM, kUsePDL>(
       qkv,
       w0,
@@ -298,18 +306,18 @@ void fused_gemma_qknorm_rope_fp8(
     tvm::ffi::TensorView positions,
     tvm::ffi::TensorView fp8_a,
     tvm::ffi::TensorView fp8_b,
-    int64_t off0,
-    int64_t cnt0,
-    int64_t off1,
-    int64_t cnt1,
-    int64_t off2,
-    int64_t cnt2,
-    int64_t off3,
-    int64_t cnt3,
-    int64_t num_groups,
-    int64_t group_a,
-    int64_t group_b,
-    double eps) {
+    int32_t off0,
+    int32_t cnt0,
+    int32_t off1,
+    int32_t cnt1,
+    int32_t off2,
+    int32_t cnt2,
+    int32_t off3,
+    int32_t cnt3,
+    int32_t num_groups,
+    int32_t group_a,
+    int32_t group_b,
+    float eps) {
   details::qknorm_rope_impl<PosT, HEAD_DIM, ROTARY_DIM, kUsePDL>(
       qkv,
       w0,

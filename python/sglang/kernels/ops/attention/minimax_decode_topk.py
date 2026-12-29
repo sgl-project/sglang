@@ -29,13 +29,24 @@ from sglang.kernels.jit.utils import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-# Must match TopKTrait::kMaxNumBlocks in minimax_decode_topk.cuh.
-_MAX_NUM_BLOCKS = 16384
+_SUPPORTED_SEQ_DTYPES = (torch.int32, torch.int64)
 
 
 @cache_once
-def _jit_module(seq_dtype: torch.dtype) -> Module:
-    args = make_cpp_args(seq_dtype, is_arch_support_pdl())  # SeqLenT, kUsePDL
+def _jit_module(seq_dtype: torch.dtype, early_release: bool = False) -> Module:
+    if seq_dtype not in _SUPPORTED_SEQ_DTYPES:
+        raise ValueError(f"seq_lens dtype must be int32 or int64, got {seq_dtype}")
+    use_pdl = is_arch_support_pdl()
+    if early_release:
+        # SeqLenT, kUsePDL, kEarlyRelease = true (block-id output only)
+        args = make_cpp_args(seq_dtype, use_pdl, True)
+        return load_jit(
+            "minimax_decode_topk_early_release",
+            *args,
+            cuda_files=["minimax/minimax_decode_topk.cuh"],
+            cuda_wrappers=[("minimax_decode_topk", f"minimax_decode_topk<{args}>")],
+        )
+    args = make_cpp_args(seq_dtype, use_pdl)  # SeqLenT, kUsePDL
     return load_jit(
         "minimax_decode_topk",
         *args,
@@ -50,18 +61,6 @@ def _jit_module(seq_dtype: torch.dtype) -> Module:
     )
 
 
-@cache_once
-def _jit_module_early_release(seq_dtype: torch.dtype) -> Module:
-    # SeqLenT, kUsePDL, kEarlyRelease = true (block-id output only)
-    args = make_cpp_args(seq_dtype, is_arch_support_pdl(), True)
-    return load_jit(
-        "minimax_decode_topk_early_release",
-        *args,
-        cuda_files=["minimax/minimax_decode_topk.cuh"],
-        cuda_wrappers=[("minimax_decode_topk", f"minimax_decode_topk<{args}>")],
-    )
-
-
 def minimax_decode_topk(
     score: torch.Tensor,  # [num_heads, batch, max_seqblock] fp32
     seq_lens: torch.Tensor,  # [batch] int32/int64
@@ -73,34 +72,13 @@ def minimax_decode_topk(
     """``early_release``: trivial rows (<= topk blocks) skip the PDL wait on the
     score producer and selecting CTAs trigger their PDL dependents after it (same
     output). Only valid when the score producer does not write ``seq_lens``."""
-    assert score.is_cuda and score.dtype == torch.float32 and score.dim() == 3
-    assert seq_lens.is_cuda and seq_lens.dim() == 1
-    assert seq_lens.dtype in (torch.int32, torch.int64)
-    num_heads, batch, max_seqblock = score.shape
-    assert seq_lens.shape[0] == batch
-    assert max_seqblock <= _MAX_NUM_BLOCKS, (
-        f"max_seqblock={max_seqblock} exceeds kMaxNumBlocks={_MAX_NUM_BLOCKS}"
-    )
-
-    if not score.is_contiguous():
-        score = score.contiguous()
-    if not seq_lens.is_contiguous():
-        seq_lens = seq_lens.contiguous()
-
+    module = _jit_module(seq_lens.dtype, early_release)
     if out is None:
+        num_heads, batch, _ = score.shape
         out = torch.empty(
             (num_heads, batch, topk), dtype=torch.int32, device=score.device
         )
-    else:
-        assert out.shape == (num_heads, batch, topk)
-        assert out.dtype == torch.int32 and out.is_cuda
-        assert out.is_contiguous()
-
-    if early_release:
-        module = _jit_module_early_release(seq_lens.dtype)
-    else:
-        module = _jit_module(seq_lens.dtype)
-    module.minimax_decode_topk(score, seq_lens, out, int(block_size), int(topk))
+    module.minimax_decode_topk(score, seq_lens, out, block_size, topk)
     return out
 
 
@@ -127,20 +105,8 @@ def minimax_decode_topk_page_table(
     into an HND cache ``[num_pages, nkv, ps, D]`` reshaped to
     ``[num_pages*nkv, 1, ps, D]``; num_kv_heads==1 reproduces the single-kv-head
     TP>=4 behavior (page index == base_page)."""
-    assert score.is_cuda and score.dtype == torch.float32 and score.dim() == 3
-    num_heads, batch, max_seqblock = score.shape
-    assert max_seqblock <= _MAX_NUM_BLOCKS, (
-        f"max_seqblock={max_seqblock} exceeds kMaxNumBlocks={_MAX_NUM_BLOCKS}"
-    )
-    assert block_size % page_size == 0
-    assert req_to_token.dtype == torch.int32 and slot_ids.dtype == torch.int64
-    if not score.is_contiguous():
-        score = score.contiguous()
-    if not seq_lens.is_contiguous():
-        seq_lens = seq_lens.contiguous()
-    if not slot_ids.is_contiguous():
-        slot_ids = slot_ids.contiguous()
-
+    module = _jit_module(seq_lens.dtype)
+    num_heads, batch, _ = score.shape
     max_sparse_pages = topk * (block_size // page_size)
     page_table = torch.empty(
         (batch * num_heads, max_sparse_pages), dtype=torch.int32, device=score.device
@@ -148,8 +114,6 @@ def minimax_decode_topk_page_table(
     real_seq_lens = torch.empty(
         (batch * num_heads,), dtype=torch.int32, device=score.device
     )
-
-    module = _jit_module(seq_lens.dtype)
     module.minimax_decode_topk_page_table(
         score,
         seq_lens,
@@ -157,8 +121,8 @@ def minimax_decode_topk_page_table(
         slot_ids,
         page_table,
         real_seq_lens,
-        int(block_size),
-        int(topk),
-        int(page_size),
+        block_size,
+        topk,
+        page_size,
     )
     return page_table, real_seq_lens

@@ -34,10 +34,13 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _MAX_GROUPS = 4
+_SUPPORTED_POS_DTYPES = (torch.int32, torch.int64)
 
 
 @cache_once
-def _jit_module(pos_dtype, head_dim, rope_dim) -> Module:
+def _jit_module(pos_dtype: torch.dtype, head_dim: int, rope_dim: int) -> Module:
+    if pos_dtype not in _SUPPORTED_POS_DTYPES:
+        raise ValueError(f"positions dtype must be int32 or int64, got {pos_dtype}")
     args = make_cpp_args(pos_dtype, head_dim, rope_dim, is_arch_support_pdl())
     return load_jit(
         "fused_gemma_qknorm_rope",
@@ -151,16 +154,17 @@ def _pad_groups(groups: Sequence[Tuple[torch.Tensor, int, int]]):
     slot_of = []
     kept = 0
     for _, _, cnt in groups:
+        if cnt < 0:
+            raise ValueError(f"group head_count must be >= 0, got {cnt}")
         slot_of.append(kept if cnt > 0 else -1)
         kept += 1 if cnt > 0 else 0
     groups = [(w, off, cnt) for (w, off, cnt) in groups if cnt > 0]
     num_groups = len(groups)
-    assert 1 <= num_groups <= _MAX_GROUPS, (
-        f"need 1..{_MAX_GROUPS} groups, got {num_groups}"
-    )
+    if not (1 <= num_groups <= _MAX_GROUPS):
+        raise ValueError(f"need 1..{_MAX_GROUPS} groups, got {num_groups}")
     weights: List[torch.Tensor] = [g[0] for g in groups]
-    offsets: List[int] = [int(g[1]) for g in groups]
-    counts: List[int] = [int(g[2]) for g in groups]
+    offsets: List[int] = [g[1] for g in groups]
+    counts: List[int] = [g[2] for g in groups]
     # Pad weight slots up to 4 with a dummy (group 0's weight); the kernel never
     # reads padded slots because num_groups bounds the in-kernel group scan.
     while len(weights) < _MAX_GROUPS:
@@ -189,8 +193,13 @@ def minimax_qknorm_rope_grouped_fp8(
     BF16 result cast to FP8. The BF16 write-back is unchanged.
     """
     num_groups, weights, offsets, counts, slot_of = _pad_groups(groups)
+    if not (0 <= group_a < len(slot_of)) or not (0 <= group_b < len(slot_of)):
+        raise ValueError(
+            f"group_a ({group_a}) and group_b ({group_b}) must be in [0, {len(slot_of)})"
+        )
     slot_a, slot_b = slot_of[group_a], slot_of[group_b]
-    assert slot_a >= 0 and slot_b >= 0, "an FP8 output names an empty group"
+    if slot_a < 0 or slot_b < 0:
+        raise ValueError("an FP8 output names an empty group")
     _fused_gemma_qknorm_rope_fp8(
         qkv,
         weights[0],
