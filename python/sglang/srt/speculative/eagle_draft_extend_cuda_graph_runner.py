@@ -53,18 +53,25 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
-from sglang.srt.speculative.sharded_verify import sharded_target_tokens
 from sglang.srt.speculative.spec_utils import (
     draft_top1_proposal,
     resolve_num_tokens_per_req,
 )
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_gfx95_supported
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
+
+if is_gfx95_supported():
+    from sglang.srt.speculative.sharded_verify_hip import sharded_draft_tokens
+else:
+    from sglang.srt.speculative.sharded_verify import (
+        sharded_target_tokens as sharded_draft_tokens,
+    )
+
 
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
@@ -664,7 +671,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 and self.eagle_worker.topk == 1
                 and not get_spec().speculative_use_rejection_sampling
             ):
-                ret.next_token_sharded_argmax = sharded_target_tokens(
+                ret.next_token_sharded_argmax = sharded_draft_tokens(
                     ret.next_token_logits,
                     vocab_shard,
                     get_parallel().tp_group,

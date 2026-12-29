@@ -95,6 +95,12 @@ def create_attention_graph_variants(
             or get_dsa_index_kpool(hf_config) > 1
         ):
             return None
+        # DP ranks would pick variants from their own batches and replay different
+        # graphs around the shared MoE collectives; the sparse one serves any length.
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+
+        if is_dp_attention_enabled():
+            return None
 
         index_topk = get_dsa_index_topk(hf_config)
         logger.info(

@@ -2341,11 +2341,19 @@ def aiter_w8a8_block_fp8_linear(
     # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled at load.
     use_bp_gemm = _use_aiter_bpreshuffle_gfx95 or bpreshuffled
 
-    # decode-sized M on gfx950: the 1x128 activation quant fused into the GEMM
-    if _use_aiter_bpreshuffle_gfx95 and input_scale is None and bias is None:
+    # decode-sized M on gfx950: the 1x128 activation quant fused into the GEMM, and
+    # split-K GEMMs for shapes the bpreshuffle default runs on too few workgroups
+    if _use_aiter_bpreshuffle_gfx95 and bias is None:
         from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as smallm
 
-        out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)
+        if input_scale is None:
+            out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)
+            if out is None:
+                out = smallm.try_splitk_fp8_bs_linear(input_2d, weight, weight_scale)
+        else:
+            out = smallm.try_splitk_fp8_bs_linear(
+                input_2d, weight, weight_scale, x_scale=input_scale
+            )
         if out is not None:
             return out.view(*output_shape)
 

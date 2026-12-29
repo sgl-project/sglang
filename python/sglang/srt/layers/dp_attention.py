@@ -963,6 +963,7 @@ def _mask_dp_pad_topk_ids_kernel(
     topk_ids_ptr,
     counts_ptr,
     max_len,
+    fill_value,
     TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -972,7 +973,7 @@ def _mask_dp_pad_topk_ids_kernel(
     valid = pos < tl.load(counts_ptr + rank)
     if valid == 0:
         offs = tl.arange(0, BLOCK)
-        tl.store(topk_ids_ptr + row * TOPK + offs, -1, mask=offs < TOPK)
+        tl.store(topk_ids_ptr + row * TOPK + offs, fill_value, mask=offs < TOPK)
 
 
 @triton.jit
@@ -1024,8 +1025,12 @@ def mask_zero_hidden_moe_topk_ids(
     )
 
 
-def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
+def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor, fill_value: int = -1) -> None:
     """Set MAX_LEN pad rows' (post-translation, local) topk_ids to -1 in place.
+
+    ``fill_value`` overrides the sentinel for runners without a -1 drop
+    convention: the aiter runner keeps global ids and drops whatever its
+    expert_mask zeroes, so it passes a global id owned by another EP rank.
 
     Under dp-attention MAX_LEN padding the gathered MoE buffer is
     [num_dp_ranks * max_len, hidden] with rank r's real rows at
@@ -1038,21 +1043,32 @@ def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
     per-batch state is read only from the replay-updated
     global_num_tokens_gpu tensor.
     """
-    counts = _DpGatheredBufferWrapper.get_dp_global_num_tokens_gpu()
-    if counts is None:
+    layout = dp_pad_layout(topk_ids.shape[0])
+    if layout is None:
         return
-    max_len = _DpGatheredBufferWrapper.get_local_dp_buffer_len()
+    counts, max_len = layout
     rows, topk = topk_ids.shape
-    if max_len <= 0 or rows != counts.shape[0] * max_len:
-        # Layout mismatch (e.g. non-DP or logits-path caller): do nothing.
-        return
     _mask_dp_pad_topk_ids_kernel[(rows,)](
         topk_ids,
         counts,
         max_len,
+        fill_value,
         TOPK=topk,
         BLOCK=triton.next_power_of_2(topk),
     )
+
+
+def dp_pad_layout(rows: int) -> Optional[Tuple[torch.Tensor, int]]:
+    """``(counts, max_len)`` of a MAX_LEN-padded gathered MoE buffer of ``rows`` rows
+    (rank r's real rows are ``[r * max_len, r * max_len + counts[r])``), or None for
+    any other layout. ``counts`` is the replay-updated device tensor, so capture-safe."""
+    counts = _DpGatheredBufferWrapper.get_dp_global_num_tokens_gpu()
+    if counts is None:
+        return None
+    max_len = _DpGatheredBufferWrapper.get_local_dp_buffer_len()
+    if max_len <= 0 or rows != counts.shape[0] * max_len:
+        return None
+    return counts, max_len
 
 
 def _dp_gather_via_all_gatherv_fp8(

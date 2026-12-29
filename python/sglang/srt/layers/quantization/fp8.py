@@ -3401,7 +3401,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
                 layer._derived_weight_cache_error = PRIMS_TS_ONLINE_UPDATE_ERROR
 
-        if _is_hip and _is_gfx95_supported and get_moe_runner_backend().is_aiter():
+        # "auto" may have resolved to AITER for this layer. Its MXFP8 kernels
+        # need interleaved weights and scales, while Triton reads canonical rows.
+        if (
+            _is_hip
+            and _is_gfx95_supported
+            and self.runner is not None
+            and self.runner.runner_backend.is_aiter()
+        ):
             from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
             from aiter.utility import fp4_utils
 
@@ -4471,19 +4478,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
             AiterQuantType,
+            aiter_mxfp8_activation,
         )
 
         w13_weight = layer.w13_weight
         w2_weight = layer.w2_weight
 
         if self.use_mxfp8:
-            gemm1_alpha = self.moe_runner_config.gemm1_alpha
-            if gemm1_alpha != 1.702:
-                raise NotImplementedError(
-                    f"AITER MXFP8 MoE only supports swiglu-oai "
-                    f"alpha=1.702, got {gemm1_alpha=}."
-                )
-            from aiter import ActivationType
             from aiter.ops.flydsl.moe_common import GateMode
 
             return AiterMoeQuantInfo(
@@ -4499,7 +4500,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 hidden_pad=getattr(layer, "hidden_pad", 0),
                 intermediate_pad=getattr(layer, "intermediate_pad", 0),
                 fused_moe_kwargs={
-                    "activation": ActivationType.Swiglu,
+                    "activation": aiter_mxfp8_activation(self.moe_runner_config),
                     "gate_mode": GateMode.INTERLEAVE.value,
                 },
             )

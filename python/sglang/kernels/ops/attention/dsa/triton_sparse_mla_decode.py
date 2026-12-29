@@ -21,6 +21,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _cu_count,
     _gfx950_sparse_mla_kv_splits,
     _gfx950_sparse_mla_num_warps,
+    _is_gfx950_decode_fp8_64h,
     _is_gfx950_sparse_mla_fp8,
     _kv_splits_heuristic,
     _next_pow2,
@@ -33,8 +34,16 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _sparse_mla_fused_kernel,
     _sparse_mla_reduce_kernel,
     _sparse_mla_split_k_kernel,
+    _triton_sparse_mla_fwd_splitk,
 )
 from sglang.srt.utils import is_gfx95_supported
+
+# 64-head plan: 16-wide d slices at 4 warps in the PARTIAL_DQ reduce (8 programs a row
+# at the 64-wide default)
+_H64_REDUCE_DQ_CHUNK = 16
+# 64-head plan at 8 splits: a 4-deep KV-tile pipeline in the partial loop, bitwise equal
+_H64_SPLIT_STAGES = 4
+
 
 _SplitKWorkspace = list[tuple[torch.Tensor, torch.Tensor]]
 _splitk_bufs: dict[tuple[torch.device, int], _SplitKWorkspace] = {}
@@ -72,6 +81,24 @@ def _gfx950_sparse_mla_decode_tile_config(
         if base_ctas == 1:
             max_kv_splits = 64
     return block_k, max_kv_splits
+
+
+def _gfx950_h64_decode_plan_splits(rows: int, topk: int) -> int | None:
+    """KV splits of the BLOCK_H == H decode plan for a 64-head raw-fp8 decode call of
+    ``rows`` query rows, or None where the BLOCK_H=16 split-K is faster (<= 8 rows)."""
+    if rows <= 8 or topk < 1024 or topk % _PREFERRED_BLOCK_K:
+        return None
+    return 8 if rows <= 32 else 4
+
+
+def _bank_b_splits(
+    indices: torch.Tensor, indices_b: torch.Tensor | None, splits_a: int
+) -> int:
+    """Splits for a second bank: no more keys a split than bank A's."""
+    if indices_b is None:
+        return 0
+    per_split = -(-indices.shape[-1] // splits_a)
+    return max(1, -(-indices_b.shape[-1] // per_split))
 
 
 def _get_splitk_bufs(
@@ -118,10 +145,18 @@ def triton_sparse_mla_decode_splitk(
     lengths: torch.Tensor | None = None,
     expected_topk: int | None = None,
     natural_lse: bool = False,
+    kv_b: torch.Tensor | None = None,
+    indices_b: torch.Tensor | None = None,
+    valid_rows: torch.Tensor | None = None,
     kv_format: str = "auto",
     attn_sink: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Split-K Triton sparse MLA decode (DSv4 pattern).
+
+    kv_b / indices_b [bs, topk_b]: a second KV bank (same row layout, topk_b a
+    multiple of 64) attended in the same softmax, its splits in the same launch
+    and the same reduce (GLM LoopLM's prefix + window banks); output only, no
+    ``lengths``. valid_rows [bs] (bool / int): rows where it is 0 come back zero.
 
     q_nope:  [bs, H, d_v] fp8/bf16
     q_rope:  [bs, H, d_tail] fp8/bf16
@@ -159,6 +194,46 @@ def triton_sparse_mla_decode_splitk(
             f"{lengths.dtype}"
         )
         assert indices.dtype == torch.int32
+    two_banks = kv_b is not None
+    if two_banks:
+        assert indices_b is not None and lengths is None and not return_lse
+        indices_b = indices_b.reshape(q_nope.shape[0], -1)
+        assert indices_b.dtype == torch.int32 and indices_b.is_contiguous()
+    if valid_rows is not None:
+        valid_rows = valid_rows.reshape(-1)
+    if (
+        kv_splits is None
+        and lengths is None
+        and use_fp8_dot
+        and _is_gfx950_decode_fp8_64h(
+            kv.dtype, q_nope.shape[1], d_v, q_rope.shape[-1], kv.shape[-1]
+        )
+    ):
+        plan_splits = _gfx950_h64_decode_plan_splits(q_nope.shape[0], indices.shape[-1])
+        if plan_splits is not None and two_banks:
+            # Bank B takes one of the program slots, so the grid keeps to one wave.
+            plan_splits -= 1
+        if plan_splits is not None:
+            return _triton_sparse_mla_fwd_splitk(
+                q_nope,
+                q_rope,
+                kv,
+                indices,
+                sm_scale,
+                d_v,
+                kv_splits=plan_splits,
+                decode_tuned=True,
+                return_lse=return_lse,
+                natural_lse=natural_lse,
+                reduce_dq_chunk=_H64_REDUCE_DQ_CHUNK,
+                # 4-deep only where the splits divide the tiles evenly: at 5-7
+                # splits it returns wrong partials
+                split_stages=_H64_SPLIT_STAGES if plan_splits == 8 else None,
+                kv_b=kv_b,
+                indices_b=indices_b,
+                splits_b=_bank_b_splits(indices, indices_b, plan_splits),
+                valid_rows=valid_rows,
+            )
     idx_flat = indices.squeeze(1).contiguous()
     # The kernels address q by explicit row strides, so a packed [N, H, D] layout
     # is not required -- only a unit-stride last dim. Callers that pass an
@@ -218,6 +293,8 @@ def triton_sparse_mla_decode_splitk(
             )
     else:
         kv_splits = min(kv_splits, max_kv_splits)
+    if two_banks and kv_splits > 2:
+        kv_splits -= 1  # bank B's split takes one of the slots
 
     qk_scale = float(sm_scale) * _LOG2E
     lse = (
@@ -227,6 +304,8 @@ def triton_sparse_mla_decode_splitk(
     )
     topk_length = lengths if lengths is not None else idx_flat
 
+    if kv_splits == 1 and (two_banks or valid_rows is not None):
+        kv_splits = 2
     if kv_splits == 1:
         fused_num_warps = 4
         if optimize_gfx950_fp8:
@@ -287,6 +366,12 @@ def triton_sparse_mla_decode_splitk(
         # the host; every split stores a partial and the reduce masks the empty
         # ones by their LSE.
         active_splits = kv_splits
+    splits_b = 0
+    if two_banks:
+        # Bank A keeps only its active splits; bank B's follow, all stored.
+        splits_b = _bank_b_splits(indices, indices_b, active_splits)
+        kv_splits = active_splits + splits_b
+        active_splits = kv_splits
     split_num_warps = 4
     if optimize_gfx950_fp8:
         split_num_warps = _gfx950_sparse_mla_num_warps(base_ctas, active_splits, num_cu)
@@ -331,6 +416,10 @@ def triton_sparse_mla_decode_splitk(
             topk_length_ptr=topk_length,
             USE_TOPK_LENGTH=lengths is not None,
             KV_SCALED=kv_scaled,
+            kv_b_ptr=kv_b,
+            idx_b_ptr=indices_b,
+            TOPK_B=indices_b.shape[-1] if two_banks else 0,
+            SPLITS_B=splits_b,
             num_warps=split_num_warps,
             num_stages=2,
         )
@@ -353,6 +442,8 @@ def triton_sparse_mla_decode_splitk(
         NATURAL_LSE=natural_lse,
         sink_ptr=attn_sink,
         HAS_SINK=attn_sink is not None,
+        valid_ptr=valid_rows,
+        HAS_VALID=valid_rows is not None,
         num_warps=4,
     )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)

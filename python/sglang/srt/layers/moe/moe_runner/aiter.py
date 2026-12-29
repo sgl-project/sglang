@@ -150,6 +150,25 @@ def aiter_deterministic_moe_covers(config: MoeRunnerConfig) -> bool:
     return True
 
 
+def aiter_mxfp8_activation(config: MoeRunnerConfig):
+    from aiter import ActivationType
+
+    if config.gemm1_alpha == _AITER_SWIGLU_OAI_ALPHA:
+        return ActivationType.Swiglu
+    if (
+        config.activation == "silu"
+        and config.is_gated
+        and config.gemm1_alpha is None
+        and config.gemm1_beta is None
+        and config.gemm1_clamp_limit is None
+        and not config.swiglu_limit
+    ):
+        return ActivationType.Silu
+    raise NotImplementedError(
+        "AITER MXFP8 MoE requires gated SiLU or SwiGLU-OAI with alpha=1.702."
+    )
+
+
 def _aiter_activation(config: MoeRunnerConfig):
     from aiter import ActivationType
 
@@ -691,9 +710,8 @@ def resolve_aiter_dispatch_format(
 
     activation = _aiter_activation(runner_config)
     if use_mxfp8 and is_gfx95_supported():
-        from aiter import ActivationType
-
-        activation = ActivationType.Swiglu
+        activation = aiter_mxfp8_activation(runner_config)
+        interleave = True
 
     q_dtype_a = resolve_activation_dtype(
         _aiter_quant_type(quant_type),

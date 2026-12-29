@@ -105,11 +105,12 @@ def handle_context_parallelism(server_args: Any):
         if (
             cfg.enable_prefill_cp
             and get_platform().is_hip
-            and model_arch != "DeepseekV4ForCausalLM"
+            and model_arch
+            not in ("DeepseekV4ForCausalLM", "GlmLoopForConditionalGeneration")
         ):
             raise ValueError(
-                "Prefill CP on HIP is only supported for "
-                f"DeepseekV4ForCausalLM, got {model_arch!r}."
+                "Prefill CP on HIP is only supported for DeepseekV4ForCausalLM "
+                f"and GlmLoopForConditionalGeneration, got {model_arch!r}."
             )
         if (
             cfg.enable_prefill_cp

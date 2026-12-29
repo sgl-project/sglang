@@ -415,7 +415,13 @@ def get_rope_wrapper(
     device: Optional[str] = None,
 ):
     if device != "cpu":
-        use_aiter_rope = _use_aiter and not _keeps_sglang_rope_modules()
+        # aiter's MRoPE has no GLM lane layout (mrope_interleaved_glm), so it
+        # would rotate image tokens on the wrong axes.
+        use_aiter_rope = (
+            _use_aiter
+            and not _keeps_sglang_rope_modules()
+            and not (rope_scaling or {}).get("mrope_interleaved_glm", False)
+        )
         wrapper = aiter_get_rope if use_aiter_rope else get_rope
         return wrapper(
             head_size,

@@ -986,10 +986,6 @@ def _tree_accept(
     local_keys: Optional[LocalKeysFn],
 ):
     """Publishes gathered full logits to ``logits_output`` when logprobs need them."""
-    from sglang.srt.layers.dp_attention import (
-        is_dp_attention_enabled,
-    )
-    from sglang.srt.runtime_context import get_parallel
     from sglang.srt.speculative.spec_utils import (
         SIMULATE_ACC_LEN,
         SIMULATE_ACC_TOKEN_MODE,
@@ -1111,19 +1107,11 @@ def _tree_accept(
             )
 
         if _is_hip:
-            # On ROCm, the per-rank draft tokens can differ, so ranks accept a
-            # different number of drafts, desynchronize the committed seq_lens, and
-            # deadlock the next TP collective. Broadcast from rank 0 to ensure
-            # consistency, the same way the sampling branch below does.
-            tp_group = (
-                get_parallel().attn_tp_group
-                if is_dp_attention_enabled()
-                else get_parallel().tp_group
+            # Different greedy picks on ROCm can desynchronize TP sequence
+            # lengths. The HIP tree verifier writes the output views in place.
+            _broadcast_verify_outputs(
+                predict, accept_index, num_correct_drafts, verify_out
             )
-            if tp_group.world_size > 1:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
     elif vocab_shard is not None:
         # temperature-only rows: a Gumbel-max target sample per row, then the greedy
         # check against it (exact for a topk-1 chain, whose drafts are deterministic)
@@ -1189,18 +1177,7 @@ def _tree_accept(
                 target_predict=target_predict,
             )
 
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
-        if tp_group.world_size > 1:
-            if verify_out is not None:
-                tp_group.broadcast(verify_out, src=0)
-            else:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
+        _broadcast_verify_outputs(predict, accept_index, num_correct_drafts, verify_out)
     else:
         if next_token_logits.device.type == "mlu":
             from sglang.srt.hardware_backend.mlu.speculative.sampling import (
@@ -1330,18 +1307,7 @@ def _tree_accept(
         # produce slightly different target_probs due to floating-point
         # non-determinism in softmax/top_k/top_p, causing different
         # sampled tokens. Broadcast from rank 0 to ensure consistency.
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
-        if tp_group.world_size > 1:
-            if verify_out is not None:
-                tp_group.broadcast(verify_out, src=0)
-            else:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
+        _broadcast_verify_outputs(predict, accept_index, num_correct_drafts, verify_out)
 
     if SIMULATE_ACC_LEN > 0 and accept_lens is None:
         # Do simulation. The helper builds (and returns) a replacement
@@ -1481,6 +1447,21 @@ def _chain_accept(
         verify=target_predict is not None,
         finish=finish,
     )
+
+
+def _broadcast_verify_outputs(predict, accept_index, num_correct_drafts, verify_out):
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    group = parallel.attn_tp_group if is_dp_attention_enabled() else parallel.tp_group
+    if group.world_size > 1:
+        if verify_out is not None:
+            group.broadcast(verify_out, src=0)
+        else:
+            group.broadcast(predict, src=0)
+            group.broadcast(accept_index, src=0)
+            group.broadcast(num_correct_drafts, src=0)
 
 
 def _verify_outputs(

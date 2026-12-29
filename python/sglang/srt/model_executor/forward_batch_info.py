@@ -1021,15 +1021,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         global_num_tokens_source = batch.global_num_tokens
         global_num_tokens_for_logprob_source = batch.global_num_tokens_for_logprob
         # A DP spec/prefill coordination plan already wrote this phase's counts.
-        if (
+        draft_counts = (
             is_draft_worker
             and batch.draft_global_num_tokens is not None
             and not batch.dp_spec_prefill_coordination_applied
-        ):
+        )
+        if draft_counts:
             global_num_tokens_source = batch.draft_global_num_tokens
             global_num_tokens_for_logprob_source = (
                 batch.draft_global_num_tokens_for_logprob
             )
+        if (
+            is_draft_worker
+            and batch.is_extend_in_batch
+            and not batch.dp_spec_prefill_coordination_applied
+        ):
+            # the draft extend keeps one logits row per request, whatever input
+            # logprobs the target returns; the synced round flag keeps every rank agreed
+            batch_sizes = (
+                batch.draft_global_batch_size
+                if draft_counts
+                else batch.global_batch_size
+            )
+            if batch_sizes is not None:
+                global_num_tokens_for_logprob_source = batch_sizes
 
         if global_num_tokens_source is None:
             return

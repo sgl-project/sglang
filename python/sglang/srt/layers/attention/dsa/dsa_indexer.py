@@ -228,6 +228,9 @@ if _is_xpu:
 
 if _use_aiter:
     from aiter.ops.cache import indexer_k_quant_and_cache
+if _is_gfx95_supported:
+    from sglang.kernels.ops.attention.dsa_head_gate_scale import dsa_head_gate_scale
+
 if _is_gfx95_supported or _use_aiter_gfx942:
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
@@ -691,7 +694,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # torch's build lock -- for models the shape gate then rejects anyway.
         self.use_gfx950_fused_indexer = (
             not self.use_dsa_indexer_fusion
-            and not uses_mrope
+            # MRoPE reaches the fused qk kernel as per-token cos/sin rows
+            # (_gfx950_fused_decode), exact for any T / H / W positions.
+            and (
+                not uses_mrope
+                or hasattr(self.rotary_emb, "cos_sin_rows_and_indices")
+            )
             and gfx950_shape_ok
             and gfx950_weights_ok
             and gfx950_fused_indexer_runtime_ok()
@@ -1008,7 +1016,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # batch-invariant dispatcher back to batch-variant cuBLAS.
             weights = self._project_head_gates(x) * (self.n_heads**-0.5)
             return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+        if _is_gfx95_supported:
+            return self._get_logits_head_gate_fp32_hip(x, q_scale)
         return self._get_logits_head_gate_fp32(x, q_scale)
+
+    def _get_logits_head_gate_fp32_hip(
+        self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]], q_scale: torch.Tensor
+    ):
+        # Eager, three same-dtype elementwise kernels. The compiled variant guards
+        # on the layer instance and falls back to eager past the recompile limit,
+        # where the bf16 x fp32 broadcast takes the slow cast-on-load kernel
+        # (~22 us a layer on gfx950). Scaling in fp32 matches the CUDA rounding.
+        gate = self._project_head_gates(x)
+        if _is_gfx95_supported:
+            out = dsa_head_gate_scale(
+                gate, q_scale, self.n_heads**-0.5 * self.softmax_scale
+            )
+            if out is not None:
+                return out
+        weights = gate.float().unsqueeze(-1)
+        return (weights * q_scale).mul_(self.n_heads**-0.5 * self.softmax_scale)
 
     def _bf16_head_gate(self, x: torch.Tensor) -> torch.Tensor:
         # Eager: torch.compile may drop the intermediate bf16 rounding.
@@ -1386,6 +1413,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return None
         if not page_table_64.is_contiguous() or page_table_64.dtype != torch.int32:
             return None
+        rope_rows = None
+        if positions.ndim == 2:
+            # MRoPE: one fp32 [cos | sin] row per token from its T / H / W
+            # positions, indexed by arange(tokens) (built once per forward).
+            rope_rows, positions = self._fused_rope_args(positions)
+            if rope_rows is None or rope_rows.shape[-1] != 2 * (
+                self.rope_head_dim // 2
+            ):
+                return None
         out_cache_loc = forward_batch.out_cache_loc
         if (
             out_cache_loc.dtype != torch.int64
@@ -1433,6 +1469,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             row_ends_int32=seqlens,
             page_table_64=page_table_64,
             rows=rows,
+            rope_rows=rope_rows,
         )
 
     def _should_skip_logits_computation(self, forward_batch: ForwardBatch) -> bool:

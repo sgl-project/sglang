@@ -223,12 +223,11 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             "an alias slot holds the cycle-0 storage, so offloading it would "
             "move the same weights twice",
         )
-    if cfg.enable_aiter_allreduce_fusion:
+    if cfg.enable_aiter_allreduce_fusion and not get_platform().is_gfx95:
         reject(
             "--enable-aiter-allreduce-fusion",
             True,
-            "the fused allreduce + norm path is not validated on ROCm for the "
-            "loop region's boundaries",
+            "GLM loop region boundaries support AITER all-reduce fusion on gfx950 only",
         )
 
     if text_config.loop_cycles <= 1:
@@ -257,6 +256,26 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             cfg.attention_backend,
             "the loop slots run DSA sparse attention",
         )
+
+    if get_platform().is_hip:
+        for flag, backend in (
+            ("--dsa-prefill-backend", cfg.dsa_prefill_backend),
+            ("--dsa-decode-backend", cfg.dsa_decode_backend),
+        ):
+            if backend != "triton":
+                reject(
+                    flag,
+                    backend,
+                    f"ROCm dual-bank attention requires {flag} triton. "
+                    "Omit the flag to use the default",
+                )
+        if cfg.kv_cache_dtype not in ("bf16", "bfloat16", "fp8_e4m3"):
+            reject(
+                "--kv-cache-dtype",
+                cfg.kv_cache_dtype,
+                "the ROCm dual-bank read takes a bf16 or raw fp8_e4m3 KV cache",
+            )
+        return
     two_bank_backends = ("flashmla_sparse", "trtllm", "prims_ts")
     for flag, backend in (
         ("--dsa-prefill-backend", cfg.dsa_prefill_backend),

@@ -186,6 +186,8 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    # Requests in this rank's batch: the rows a draft extend keeps for its logits.
+    batch_size: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -201,6 +203,7 @@ class MLPSyncBatchInfo:
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
     global_attention_pairs: list[int] = None
+    global_batch_size: list[int] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -227,6 +230,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                self.batch_size,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -254,6 +258,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                0,  # batch_size
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -270,6 +275,7 @@ class MLPSyncBatchInfo:
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
+        self.global_batch_size = [self.batch_size]
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         self.any_full_gc_vote = self.full_gc_vote
@@ -368,6 +374,7 @@ class MLPSyncBatchInfo:
         self.any_profiler_decode_hold = bool(global_info_cpu[..., 15].max())
         self.global_extension_words = global_info_cpu[..., 16]
         self.global_rank_num_tokens = global_info_cpu[..., 0]
+        self.global_batch_size = tp0_info_cpu[:, 17].tolist()
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -405,11 +412,13 @@ def _update_gather_batch(
     if not require_mlp_tp_gather:
         batch.global_num_tokens = [mlp_sync_info.num_tokens]
         batch.global_num_tokens_for_logprob = [mlp_sync_info.num_tokens_for_logprob]
+        batch.global_batch_size = [mlp_sync_info.batch_size]
     else:
         batch.global_num_tokens = mlp_sync_info.global_num_tokens
         batch.global_num_tokens_for_logprob = (
             mlp_sync_info.global_num_tokens_for_logprob
         )
+        batch.global_batch_size = mlp_sync_info.global_batch_size
     # Reuse the same all-gather result for a draft model whose A2A backend
     # requires a different local/full token-count representation.
     if draft_require_mlp_tp_gather is not None:
@@ -418,11 +427,13 @@ def _update_gather_batch(
             batch.draft_global_num_tokens_for_logprob = (
                 mlp_sync_info.global_num_tokens_for_logprob
             )
+            batch.draft_global_batch_size = mlp_sync_info.global_batch_size
         else:
             batch.draft_global_num_tokens = [mlp_sync_info.num_tokens]
             batch.draft_global_num_tokens_for_logprob = [
                 mlp_sync_info.num_tokens_for_logprob
             ]
+            batch.draft_global_batch_size = [mlp_sync_info.batch_size]
     if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
         # Fresh counts have not yet been adjusted by the coordination plan.
         batch.dp_spec_prefill_coordination_applied = False
@@ -901,6 +912,13 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        batch_size=(
+            0
+            if local_batch is None
+            or local_batch.forward_mode.is_prebuilt()
+            or local_batch.forward_mode.is_idle()
+            else local_batch.batch_size()
+        ),
     )
 
     if num_dp_ranks == 1:

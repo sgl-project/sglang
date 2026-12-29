@@ -48,6 +48,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     inverse_transform_scale_ue8m0,
     normalize_e4m3fn_to_e4m3fnuz,
     quant_weight_ue8m0,
+    unshuffle_aiter_fp8_weight,
 )
 from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
@@ -855,6 +856,9 @@ class DeepseekV2WeightLoaderMixin:
                 )
             else:
                 w = self_attn.kv_b_proj.weight
+                # GLM LoopLM re-derives w_kc / w_vc after the AITER preshuffle
+                if getattr(self_attn.kv_b_proj, "aiter_bpreshuffled", False):
+                    w = unshuffle_aiter_fp8_weight(w)
 
             # NOTE(HandH1998): Since `bmm_fp8` only supports per-tensor scale, we have to requantize `self_attn.kv_b_proj`.
             # This may affect the accuracy of fp8 model.
@@ -909,7 +913,18 @@ class DeepseekV2WeightLoaderMixin:
                             weight_scale, mn=weight.shape[-2]
                         )
 
-                    if _is_cuda and is_ue8m0_uint8 and weight_block_size == [1, 32]:
+                    # On HIP a layer converted to block FP8 will rebuild the
+                    # same buffers as FP8 when GLM rebinds its shared weights.
+                    native_hip_mxfp8 = _is_hip and not getattr(
+                        self_attn.kv_b_proj.quant_method,
+                        "convert_mxfp8_to_block",
+                        False,
+                    )
+                    if (
+                        (_is_cuda or native_hip_mxfp8)
+                        and is_ue8m0_uint8
+                        and weight_block_size == [1, 32]
+                    ):
                         # Absorbed MLA reads BF16 weights directly. Preserve the MX
                         # groups instead of requantizing the whole matrix to one scale.
                         w = block_quant_dequant(

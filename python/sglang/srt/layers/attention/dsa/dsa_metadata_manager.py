@@ -11,7 +11,7 @@ from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_draft_extend_metadata,
     fused_dsa_target_verify_metadata,
 )
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
@@ -24,6 +24,11 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
 _is_hip = is_hip()
+_is_gfx95 = is_gfx95_supported()
+
+if _is_gfx95:
+    from sglang.srt.layers.attention.dsa import dsa_backend_hip
+
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +154,11 @@ class DSAMetadataManagementMixin:
                 print(
                     f"Warning: Fused metadata copy kernel failed with error: {e}, falling back to individual copies."
                 )
+
+        if not fused_kernel_succeeded and _is_gfx95:
+            fused_kernel_succeeded = dsa_backend_hip.grouped_replay_copy(
+                metadata, precomputed, forward_mode
+            )
 
         # Fallback to individual copy operations if the fused kernel is unavailable
         # or fails at runtime.

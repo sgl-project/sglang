@@ -97,6 +97,73 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(out, eager))
 
+    def test_splitk_matches_aiter(self):
+        from aiter import gemm_a8w8_blockscale_bpreshuffle as gemm
+
+        q = fp8_utils.aiter_per1x128_quant
+        materialize = fp8_utils.materialize_bpreshuffle_fp8_scale
+        for (n, k), rows in B.SPLITK_SHAPES.items():
+            wq = _w(torch.randn(n, k, device="cuda") * 0.5)
+            ws = torch.rand((n + 127) // 128, k // 128, device="cuda") * 1e-2 + 1e-3
+            max_m = max(r[0] for r in rows)
+            ms = {1, 3, 4, 16, 17, 32, 33, 64, max_m // 2 + 1, max_m}
+            for m in sorted(m for m in ms if m <= max_m):
+                x = _x(m, k)
+                xq, xs = q(x, quant_dtype=torch.float8_e4m3fn, transpose_scale=False)
+                ref = gemm(xq, wq, materialize(xs), ws, dtype=torch.bfloat16)
+                # bf16 input (quantized in the kernel), producer-quantized input with
+                # a row-major and a column-major (bpreshuffle) scale
+                for out in (
+                    B.try_splitk_fp8_bs_linear(x, wq, ws),
+                    B.try_splitk_fp8_bs_linear(xq, wq, ws, x_scale=xs),
+                    B.try_splitk_fp8_bs_linear(xq, wq, ws, x_scale=materialize(xs)),
+                ):
+                    self.assertIsNotNone(out, f"{n=} {k=} {m=}")
+                    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+    def test_splitk_fallback(self):
+        n, k = 16384, 2048
+        wq = _w(torch.zeros(n, k, device="cuda"))
+        ws = torch.ones(n // 128, k // 128, device="cuda")
+        x = _x(4, k)
+        xq, xs = fp8_utils.aiter_per1x128_quant(x, quant_dtype=torch.float8_e4m3fn)
+        self.assertIsNone(B.try_splitk_fp8_bs_linear(_x(33, k), wq, ws))  # M > 32
+        self.assertIsNone(B.try_splitk_fp8_bs_linear(xq, wq, ws))  # fp8 needs a scale
+        self.assertIsNone(B.try_splitk_fp8_bs_linear(xq, wq, ws, x_scale=xs[:, :1]))
+        with mock.patch.dict(os.environ, {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}):
+            self.assertIsNone(B.try_splitk_fp8_bs_linear(x, wq, ws))
+        # N not a multiple of 128 (fused_qkv_a): its own M cap
+        n, k = 2624, 6144
+        wq = _w(torch.zeros(n, k, device="cuda"))
+        ws = torch.ones((n + 127) // 128, k // 128, device="cuda")
+        self.assertIsNotNone(B.try_splitk_fp8_bs_linear(_x(4, k), wq, ws))
+        self.assertIsNone(B.try_splitk_fp8_bs_linear(_x(33, k), wq, ws))
+
+    def test_splitk_graph_replay(self):
+        # every shape twice in one graph, replayed many times: the cross-block split-K
+        # (bs3) kernels share a per-shape workspace and must re-arm their tile counters
+        ops = []
+        for (n, k), rows in B.SPLITK_SHAPES.items():
+            wq = _w(torch.randn(n, k, device="cuda") * 0.5)
+            ws = torch.rand((n + 127) // 128, k // 128, device="cuda") * 1e-2
+            for m in (1, min(4, rows[0][0])):
+                x = _x(m, k)
+                ops.append((n, k, x, wq, ws, B.try_splitk_fp8_bs_linear(x, wq, ws)))
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            outs = [
+                [B.try_splitk_fp8_bs_linear(x, wq, ws) for _ in range(2)]
+                for _, _, x, wq, ws, _ in ops
+            ]
+        for _ in range(20):
+            g.replay()
+            torch.cuda.synchronize()
+            for (n, k, x, _, _, eager), pair in zip(ops, outs):
+                for out in pair:
+                    self.assertTrue(
+                        torch.equal(out, eager), f"{n=} {k=} m={x.shape[0]}"
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

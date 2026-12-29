@@ -3,6 +3,7 @@
 import math
 import sys
 import unittest
+from unittest import mock
 from types import SimpleNamespace as NS
 
 import pytest
@@ -12,6 +13,7 @@ from sglang.kernels.ops.attention.glm_loop_fp8_dual_bank_decode_h64 import (
     sparse_mla_dual_bank_decode_fp8_h64,
 )
 from sglang.kernels.ops.attention.glm_loop_sparse_decode import SparseDecodeWorkspace
+from sglang.srt.layers.attention.dsa import dsa_loop, dsa_loop_hip
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     FUSED_H64_SINGLE_BANK_MAX_ROWS,
     FUSED_H64_SPLITS,
@@ -33,11 +35,13 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils.device import is_hip
+from sglang.test.ci.ci_register import register_cuda_ci, register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 def _prims_ts_available() -> bool:
@@ -57,7 +61,7 @@ def _prims_ts_available() -> bool:
 
 _HAS_PRIMS_TS = _prims_ts_available()
 _requires_sm100 = unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+    not is_hip() and torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
     "Requires SM100/SM103 GPU",
 )
 
@@ -175,6 +179,8 @@ class TestGlmLoopAttention(CustomTestCase):
         )
         b, lyr, sc = self.backend, self.layer, 256**-0.5
         lyr.tp_q_head_num, lyr.v_head_dim = query.shape[1], 512
+        if route == "triton":
+            return self._run_triton(batch, query, prefix)
         if route == "flashmla_sparse":
             b.forward_metadata = NS(
                 dsa_cache_seqlens_int32=(prefix >= 0).sum(-1, dtype=torch.int32)
@@ -228,13 +234,160 @@ class TestGlmLoopAttention(CustomTestCase):
             sm_scale=sc,
         )
 
+    def _run_triton(self, batch, query, prefix):
+        self.layer.tp_q_head_num = query.shape[1]
+        self.layer.v_head_dim = 512
+        return dsa_loop_hip.forward_dual_bank_triton(
+            self.backend,
+            layer=self.layer,
+            forward_batch=batch,
+            q_nope=query[..., :512],
+            q_rope=query[..., 512:],
+            prefix_slots=prefix,
+            sm_scale=256**-0.5,
+        )
+
+    def _use_triton_backend(self):
+        self.backend.loop_split_decode_workspace = SparseDecodeWorkspace()
+        self.backend.loop_bank_workspaces = {}
+        self.backend.loop_split_decode_workspace.reserve(
+            entries=dsa_loop.split_decode_workspace_entries(64),
+            d_v=512,
+            device=self.device,
+        )
+
+    @unittest.skipUnless(is_hip(), "ROCm dual-bank backend validation")
+    def test_rocm_dual_bank_requires_triton(self):
+        dsa_loop.check_dual_bank_supported(
+            layer=self.layer, dsa_impl="triton", fused_topk_is_ragged=False
+        )
+        with self.assertRaisesRegex(NotImplementedError, "triton.*tilelang"):
+            dsa_loop.check_dual_bank_supported(
+                layer=self.layer, dsa_impl="tilelang", fused_topk_is_ragged=False
+            )
+
+    @unittest.skipUnless(is_hip(), "the triton dual-bank route serves ROCm")
+    def test_triton_two_banks_equal_one_softmax(self):
+        """The ROCm triton route reads both banks in one softmax for every
+        forward mode and local head count, on the fused split-K (few rows) and on
+        the per-bank split-K with an LSE merge (more rows), and zeroes the padding
+        row."""
+        self._use_triton_backend()
+        for fused_max_rows in (dsa_loop_hip.TRITON_DUAL_BANK_FUSED_MAX_ROWS, 0):
+            for num_heads in (8, 16, 32, 64):
+                for mode in (
+                    ForwardMode.DECODE,
+                    ForwardMode.EXTEND,
+                    ForwardMode.TARGET_VERIFY,
+                ):
+                    with (
+                        self.subTest(
+                            mode=mode,
+                            num_heads=num_heads,
+                            fused_max_rows=fused_max_rows,
+                        ),
+                        mock.patch.object(
+                            dsa_loop_hip,
+                            "TRITON_DUAL_BANK_FUSED_MAX_ROWS",
+                            fused_max_rows,
+                        ),
+                    ):
+                        batch, query, prefix, positions, owners = self._inputs(
+                            mode, num_heads
+                        )
+                        actual = self._run_triton(batch, query, prefix)
+                        expected = self._reference(query, prefix, positions, owners)
+                        torch.testing.assert_close(
+                            actual, expected, atol=0.008, rtol=0.02
+                        )
+                        self.assertEqual(actual[-1].count_nonzero().item(), 0)
+
+    @unittest.skipUnless(is_hip(), "the triton dual-bank route serves ROCm")
+    def test_triton_two_banks_read_a_raw_fp8_cache(self):
+        """Both banks of a raw fp8_e4m3 cache (576-wide rows, no scales), as ROCm
+        stores them. The fused split-K upcasts the keys and keeps the bf16 query, so
+        it matches the reference on the same fp8 values as closely as bf16 does. The
+        per-bank split-K runs fp8 dots, as the regular slots do, and the query
+        rounding bounds its error."""
+        self._use_triton_backend()
+        bf16_kv = self.kv
+        fp8_kv = [kv.to(torch.float8_e4m3fn) for kv in bf16_kv]
+        for fused_max_rows in (dsa_loop_hip.TRITON_DUAL_BANK_FUSED_MAX_ROWS, 0):
+            for num_heads in (8, 64):
+                for mode in (ForwardMode.DECODE, ForwardMode.EXTEND):
+                    with (
+                        self.subTest(
+                            mode=mode,
+                            num_heads=num_heads,
+                            fused_max_rows=fused_max_rows,
+                        ),
+                        mock.patch.object(
+                            dsa_loop_hip,
+                            "TRITON_DUAL_BANK_FUSED_MAX_ROWS",
+                            fused_max_rows,
+                        ),
+                    ):
+                        batch, query, prefix, positions, owners = self._inputs(
+                            mode, num_heads
+                        )
+                        self.kv = fp8_kv
+                        actual = self._run_triton(batch, query, prefix)
+                        self.kv = [kv.bfloat16() for kv in fp8_kv]
+                        expected = self._reference(query, prefix, positions, owners)
+                        self.kv = bf16_kv
+                        self.assertEqual(actual[-1].count_nonzero().item(), 0)
+                        # at 64 heads ROCm runs the per-bank split-K up to 8 rows too
+                        if fused_max_rows and num_heads < 64:
+                            torch.testing.assert_close(
+                                actual, expected, atol=0.008, rtol=0.02
+                            )
+                        else:
+                            error = (actual - expected)[:-1].float().norm()
+                            scale = expected[:-1].float().norm()
+                            self.assertLess((error / scale).item(), 0.06)
+
+    @unittest.skipUnless(is_hip(), "the triton dual-bank route serves ROCm")
+    def test_triton_decode_graph_replay_reads_new_queries_and_positions(self):
+        """A captured step replays new queries and positions on both routes; the
+        fused route keeps the workspace reserved before capture."""
+        for fused_max_rows in (dsa_loop_hip.TRITON_DUAL_BANK_FUSED_MAX_ROWS, 0):
+            with (
+                self.subTest(fused_max_rows=fused_max_rows),
+                mock.patch.object(
+                    dsa_loop_hip, "TRITON_DUAL_BANK_FUSED_MAX_ROWS", fused_max_rows
+                ),
+            ):
+                self._use_triton_backend()
+                reserved = self.backend.loop_split_decode_workspace.acc.data_ptr()
+                batch, query, prefix, positions, owners = self._inputs(
+                    ForwardMode.DECODE, 8
+                )
+                self._run_triton(batch, query, prefix)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    output = self._run_triton(batch, query, prefix)
+                self.assertEqual(
+                    self.backend.loop_split_decode_workspace.acc.data_ptr(), reserved
+                )
+                query.copy_(torch.randn_like(query))
+                positions[1] -= 1
+                batch.positions[1] -= 1
+                prefix[1, prefix[1] == self.table[owners[1], positions[1] + 1]] = -1
+                graph.replay()
+                expected = self._reference(query, prefix, positions, owners)
+                torch.testing.assert_close(output, expected, atol=0.008, rtol=0.02)
+
     def test_window_pool_and_dense_parity_across_routes(self):
         b = self.backend
         b.dsa_index_kpool, b.hisparse_coordinator, b.attn_dcp_size = 1, None, 1
         b.loop_split_decode_workspace = SparseDecodeWorkspace()
         modes = (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.TARGET_VERIFY)
-        cases = [("flashmla_sparse", torch.bfloat16, m) for m in modes]
-        if torch.cuda.get_device_capability()[0] == 10:
+        route = "triton" if is_hip() else "flashmla_sparse"
+        cases = [(route, torch.bfloat16, m) for m in modes]
+        if is_hip():
+            self._use_triton_backend()
+        elif torch.cuda.get_device_capability()[0] == 10:
             cases += [("trtllm", torch.float8_e4m3fn, m) for m in modes]
             cases += [
                 ("split_decode", torch.float8_e4m3fn, m)

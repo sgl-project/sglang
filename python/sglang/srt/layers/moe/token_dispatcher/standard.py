@@ -30,9 +30,13 @@ from sglang.srt.layers.moe.utils import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.runtime_context import get_lora, get_parallel
-from sglang.srt.utils.device import get_device, is_hip
+from sglang.srt.utils.device import get_device, is_gfx95_supported, is_hip
 
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+_MASK_AITER_PAD = is_gfx95_supported() and _MASK_DP_PAD_MOE
+if _MASK_AITER_PAD:
+    from sglang.srt.layers.moe.topk_hip import mask_dp_pad_aiter
+
 _MASK_DP_PAD_TOPK_HIP = is_hip() and _envs.SGLANG_HIP_DP_MASK_PAD_TOPK.get()
 
 if TYPE_CHECKING:
@@ -271,18 +275,22 @@ class StandardDispatcher(BaseDispatcher):
                     .to(torch.int32)
                     .to(device="cuda")
                 )
+            mask_ep_pad = _MASK_AITER_PAD and self.moe_ep_size > 1
             if (
                 self.use_aiter_moe_runner
-                and _MASK_DP_PAD_TOPK_HIP
+                and (_MASK_DP_PAD_TOPK_HIP or mask_ep_pad)
                 and is_dp_max_padding()
                 and TopKOutputChecker.format_is_standard(topk_output)
             ):
                 # Any routed id outside this rank's local range is masked off by
                 # expert_mask_gpu; aiter's sort reads the mask unchecked, so -1 is unsafe.
                 pad_id = 0 if self.moe_ep_rank > 0 else self.num_local_routed_experts
-                mask_zero_hidden_moe_topk_ids(
-                    hidden_states, topk_output.topk_ids, pad_id
-                )
+                if mask_ep_pad:
+                    mask_dp_pad_aiter(topk_output.topk_ids, pad_id)
+                else:
+                    mask_zero_hidden_moe_topk_ids(
+                        hidden_states, topk_output.topk_ids, pad_id
+                    )
             elif not self.use_aiter_moe_runner:
                 if TopKOutputChecker.format_is_standard(topk_output):
                     topk_ids_local = _map_topk_ids_to_local_experts(

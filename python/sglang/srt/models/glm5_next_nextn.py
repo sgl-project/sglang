@@ -16,14 +16,15 @@ import logging
 
 import torch
 
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported
 
 logger = logging.getLogger(__name__)
 
-_is_gfx95 = is_hip() and is_gfx95_supported()
+_is_gfx95 = is_gfx95_supported()
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
@@ -76,9 +77,28 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         if not _is_gfx95:
             return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
-        return Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason(
+        reason = Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason(
             hf_config, quant_config
         )
+        if reason:
+            return reason
+        text_config = getattr(hf_config, "text_config", hf_config)
+        n = text_config.num_hidden_layers
+        raw = getattr(hf_config, "quantization_config", None) or {}
+        if hasattr(raw, "to_dict"):
+            raw = raw.to_dict()
+        ignored = raw.get("ignore", []) if isinstance(raw, dict) else []
+        if f"model.layers.{n}.*" in ignored:
+            return "The NextN layer is unquantized while the target's experts are not."
+        if quant_config is not None:
+            ignored_layers = getattr(quant_config, "ignored_layers", None) or []
+            packed_mapping = getattr(quant_config, "packed_modules_mapping", {})
+            for module in ("experts", "shared_experts"):
+                if is_layer_skipped(
+                    f"model.layers.{n}.mlp.{module}", ignored_layers, packed_mapping
+                ):
+                    return "The NextN layer's routed and shared experts use different layouts."
+        return None
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:

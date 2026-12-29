@@ -119,6 +119,8 @@ def _glm_loop_overrides(server_args: Any, hf_config: Any) -> dict:
         if kv_cache_dtype == "fp8_e4m3" and not _is_hopper_sm90()
         else "flashmla_sparse"
     )
+    if get_platform().is_hip:
+        backend = "triton"
     prefill_backend = (
         "prims_ts"
         if cfg.dsa_prefill_backend is None

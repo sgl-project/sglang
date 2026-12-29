@@ -225,6 +225,26 @@ def capture_mla_row_writes():
         _captured_writes.reset(token)
 
 
+def _capture_write(
+    kv_buffer: torch.Tensor,
+    loc: torch.Tensor,
+    cache_k_nope: torch.Tensor,
+    cache_k_rope: Optional[torch.Tensor],
+    reserved_skip_index: int,
+    dcp_world_size: int,
+) -> bool:
+    """Record the write instead of launching it inside ``capture_mla_row_writes``."""
+    captured = _captured_writes.get()
+    if captured is None:
+        return False
+    if dcp_world_size != 1:
+        raise RuntimeError("a captured MLA row write cannot select DCP owners")
+    captured.append(
+        MLARowWrite(kv_buffer, loc, cache_k_nope, cache_k_rope, reserved_skip_index)
+    )
+    return True
+
+
 def _row_addressing(kv_buffer: torch.Tensor, dcp_world_size: int):
     """``(row_stride, {PAGE_SIZE, PAGE_STRIDE})`` for set_mla_kv_buffer_kernel to
     address token rows in ``kv_buffer``, flat or paged (``paged_layout``)."""
@@ -438,6 +458,10 @@ def set_mla_kv_buffer_cast_triton(
 ):
     """Scatter bf16 rows into a lower-precision buffer (raw fp8), casting on
     store: one kernel instead of a cast per input plus the copy."""
+    if _capture_write(
+        kv_buffer, loc, cache_k_nope, cache_k_rope, reserved_skip_index, dcp_world_size
+    ):
+        return
     nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
     row_stride, page_kwargs = _row_addressing(kv_buffer, dcp_world_size)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
@@ -749,6 +773,15 @@ def set_mla_kv_buffer_triton_fp8_quant(
     are written, at row ``loc // dcp_world_size``.
     """
     kv_buffer_fp8 = kv_buffer.view(fp8_dtype)
+    if _capture_write(
+        kv_buffer_fp8,
+        loc,
+        cache_k_nope,
+        cache_k_rope,
+        reserved_skip_index,
+        dcp_world_size,
+    ):
+        return
 
     nope_dim = cache_k_nope.shape[-1]
     rope_dim = cache_k_rope.shape[-1]

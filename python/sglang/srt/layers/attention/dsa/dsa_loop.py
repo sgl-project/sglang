@@ -40,6 +40,7 @@ from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
 from sglang.srt.layers.cp.utils import cp_shard_position_ids, is_cp_active
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -1058,6 +1059,23 @@ def _current_bank_window(
     ):
         return shared.slots, shared.valid_rows, shared.lengths
     window = layer.loop_window
+    fused = None
+    if get_platform().is_gfx95:
+        from sglang.srt.layers.attention.dsa import dsa_loop_hip
+
+        fused = dsa_loop_hip.fused_current_bank_window(
+            backend,
+            layer=layer,
+            forward_batch=forward_batch,
+            num_rows=num_rows,
+            dtype=dtype,
+            leading_in_range=leading_in_range,
+        )
+    if fused is not None:
+        if shared is not None:
+            shared.slots, shared.valid_rows, shared.lengths = fused
+            shared.leading_in_range = leading_in_range
+        return fused
     mode = forward_batch.forward_mode
     runner_ids = backend.runner_ids
     if (
@@ -1515,10 +1533,15 @@ def check_dual_bank_supported(
     follow it only over a packed cache, which flashmla_sparse dequantizes
     in that same row order (``_ragged_banks``).
     """
-    if dsa_impl not in ("flashmla_sparse", "trtllm", "prims_ts"):
+    supported = (
+        ("triton",)
+        if get_platform().is_hip
+        else ("flashmla_sparse", "trtllm", "prims_ts")
+    )
+    if dsa_impl not in supported:
         raise NotImplementedError(
-            "GLM LoopLM later cycles run on flashmla_sparse, trtllm or prims_ts; "
-            f"got {dsa_impl!r} for layer {layer.layer_id}"
+            f"GLM LoopLM later cycles run on {' or '.join(supported)}; got "
+            f"{dsa_impl!r} for layer {layer.layer_id}"
         )
     if fused_topk_is_ragged and not (packed_kv and dsa_impl == "flashmla_sparse"):
         raise NotImplementedError(

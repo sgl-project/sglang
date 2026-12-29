@@ -612,6 +612,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The draft model can use a different MoE A2A backend than the target.
     draft_global_num_tokens: Optional[List[int]] = None
     draft_global_num_tokens_for_logprob: Optional[List[int]] = None
+    # Requests per attention-DP rank: a draft extend keeps one logits row per
+    # request, whatever input logprobs the target batch returns.
+    global_batch_size: Optional[List[int]] = None
+    draft_global_batch_size: Optional[List[int]] = None
     # Full DP token vector retained for Aiter MegaMoE even when the normal MLP
     # TP gather path stores only this rank's token count.
     global_spec_verify_tier_num_tokens: Optional[List[int]] = None

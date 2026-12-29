@@ -42,6 +42,9 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 def _mock_model_runner(seq_len_fill_value: int = 1) -> MagicMock:
     runner = MagicMock()
+    runner.attn_backend.get_cpu_graph_seq_len_fill_value.return_value = (
+        seq_len_fill_value
+    )
     runner.attn_backend.get_cuda_graph_seq_len_fill_value.return_value = (
         seq_len_fill_value
     )
@@ -174,6 +177,67 @@ class TestMlpSyncPadUnpad(CustomTestCase):
         self.assertIsNone(fb.global_num_tokens_for_logprob_gpu)
         self.assertTrue(fb.can_run_decode_cuda_graph)
         self.assertFalse(fb.can_run_dp_draft_cuda_graph)
+
+    def test_draft_extend_gathers_one_logits_row_per_request(self):
+        """Rank 1's target prefill returns input logprobs (257 rows); the draft
+        extend of the same round keeps one row per request, so its DP gather must
+        count requests on every rank, idle ranks included, not the target's
+        logprob rows."""
+
+        def draft_extend(batch):
+            fb = ForwardBatch(
+                forward_mode=batch.forward_mode,
+                batch_size=1,
+                input_ids=torch.arange(257),
+                req_pool_indices=torch.tensor([0]),
+                seq_lens=torch.tensor([257]),
+                out_cache_loc=torch.arange(257),
+                seq_lens_sum=257,
+                positions=torch.arange(257),
+                spec_info=SimpleNamespace(
+                    num_tokens_per_req=1, num_tokens_for_logprob_per_req=1
+                ),
+            )
+            fb.init_mlp_sync_metadata(batch, torch.device("cpu"), is_draft_worker=True)
+            return fb
+
+        def batch(**overrides):
+            fields = dict(
+                forward_mode=ForwardMode.EXTEND,
+                is_extend_in_batch=True,
+                dp_all_num_tokens=[40, 257, 0],
+                global_num_tokens=[40, 257, 0],
+                global_num_tokens_for_logprob=[2, 257, 0],
+                global_batch_size=[2, 1, 0],
+                draft_global_num_tokens=None,
+                can_run_decode_cuda_graph=False,
+                can_run_dp_draft_cuda_graph=False,
+                dp_spec_prefill_coordination_applied=False,
+            )
+            return SimpleNamespace(**{**fields, **overrides})
+
+        fb = draft_extend(batch())
+        self.assertEqual(fb.global_num_tokens_cpu, [40, 257, 0])
+        self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [2, 1, 0])
+        self.assertIsNone(fb.global_num_tokens_for_logprob_gpu)
+
+        # The idle rank 2 sizes the same gather.
+        fb = draft_extend(batch(forward_mode=ForwardMode.IDLE))
+        self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [2, 1, 0])
+
+        # Decode rounds keep the synced counts.
+        fb = draft_extend(batch(is_extend_in_batch=False))
+        self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [2, 257, 0])
+
+        # A draft with its own MoE A2A representation reads its own counts.
+        fb = draft_extend(
+            batch(
+                draft_global_num_tokens=[257],
+                draft_global_num_tokens_for_logprob=[257],
+                draft_global_batch_size=[1],
+            )
+        )
+        self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [1])
 
     def test_draft_graph_gate_has_an_independent_dp_vote(self):
         sync_info = MLPSyncBatchInfo(
@@ -556,6 +620,7 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
             dp_all_num_tokens=global_num_tokens,
             draft_global_num_tokens=draft_global_num_tokens,
             draft_global_num_tokens_for_logprob=draft_global_num_tokens_for_logprob,
+            is_extend_in_batch=False,
             dp_spec_prefill_coordination_applied=coordination_applied,
             dp_spec_prefill_coordination_prefills=coordination_prefills,
             can_run_decode_cuda_graph=can_run_decode_cuda_graph,

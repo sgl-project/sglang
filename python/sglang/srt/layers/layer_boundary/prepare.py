@@ -13,7 +13,7 @@
 # ==============================================================================
 """Complete pending output, update the residual, and read the consumer input."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Callable, Optional, Tuple, Union
 
@@ -63,10 +63,15 @@ from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
+    is_gfx95_supported,
     is_npu,
 )
 
 _is_npu = is_npu()
+_is_gfx95 = is_gfx95_supported()
+
+if _is_gfx95:
+    from sglang.srt.layers.dp_attention_hip import dp_gather_pool_view, norm_output_into
 
 
 if _is_npu:
@@ -211,9 +216,14 @@ def _reduce_update_read_dp_gather(
                 if group is SumGroup.ATTN_TP
                 else _sum_group(group).all_reduce(hidden_states)
             )
-        with use_symmetric_memory(
-            get_parallel().tp_group,
-            disabled=not is_allocation_symmetric(),
+        with (
+            use_symmetric_memory(
+                get_parallel().tp_group,
+                disabled=not is_allocation_symmetric(),
+            ),
+            norm_output_into(dp_gather_pool_view(hidden_states, forward_batch))
+            if _is_gfx95
+            else nullcontext(),
         ):
             hidden_states, residual = read.update_and_read(
                 update, hidden_states, residual, norm

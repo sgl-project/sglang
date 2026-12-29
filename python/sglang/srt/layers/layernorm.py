@@ -38,6 +38,7 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
     is_flashinfer_available,
+    is_gfx95_supported,
     is_hip,
     is_mlu,
     is_musa,
@@ -50,6 +51,7 @@ from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
 _is_hip = is_hip()
+_is_gfx95 = is_gfx95_supported()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_mlu = is_mlu()
@@ -976,7 +978,12 @@ class RMSNorm(BaseFusedOp):
             return result
         if residual is not None:
             residual_out = torch.empty_like(x)
-            output = torch.empty_like(x)
+            if _is_gfx95:
+                from sglang.srt.layers.dp_attention_hip import take_norm_output
+
+                output = take_norm_output(x)
+            else:
+                output = torch.empty_like(x)
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
             fused_add_rms_norm(
