@@ -1265,11 +1265,10 @@ fn dumps_hold_the_chat_prompt() {
         .unwrap();
     let mut request = GenerateRequest {
         rid: "chat".into(),
-        chat_prompt: Some(Box::new(crate::message::request::RenderedChat {
-            prompt: sglang_processor::dynamo_renderer::RenderedPrompt::text("<user>hi".into()),
-            continuation: " there".into(),
-            ids: None,
-        })),
+        chat_prompt: Some(Box::new(crate::message::request::RenderedChat::new(
+            sglang_processor::dynamo_renderer::RenderedPrompt::text("<user>hi".into()),
+            " there".into(),
+        ))),
         ..Default::default()
     };
     let log = control.current().unwrap();
