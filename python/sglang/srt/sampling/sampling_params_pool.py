@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence
 import numpy as np
 import torch
 
-from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasRows, LogitBiasStore
 from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -31,7 +31,7 @@ from sglang.srt.sampling.watermarking.runtime import (
     num_watermark_fields,
     watermark_pool_values,
 )
-from sglang.srt.utils.device import async_h2d_tensor
+from sglang.srt.utils.device import async_h2d_tensor, is_cuda, is_hip
 from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
@@ -58,6 +58,10 @@ class SamplingRows(NamedTuple):
     watermark: Optional[WatermarkRows]
     # The rows' logit_bias entries, None unless some row has a logit_bias.
     logit_bias: Optional[LogitBiasRows]
+    # Mixed seeded/unseeded row indices (host-derived, non-deterministic top-k/p only).
+    seeded_row_indices: Optional[torch.Tensor] = None
+    unseeded_row_indices: Optional[torch.Tensor] = None
+    unseeded_row_indices_i64: Optional[torch.Tensor] = None
 
     @classmethod
     def empty(cls, device) -> SamplingRows:
@@ -235,21 +239,51 @@ class SamplingParamsPool:
         values = self.table.values.index_select(1, req_pool_indices)
         floats = values.view(torch.float32)
         seeds = None
-        if _deterministic() or _any_row_with_seed(self.has_seed_host[slots], top_ks):
+        seeded_row_indices = None
+        unseeded_row_indices = None
+        unseeded_row_indices_i64 = None
+        facts = SamplingFacts.from_top_ks(
+            lo,
+            hi,
+            need_top_p=bool(self.uses_top_p_host[slots].any()),
+            need_min_p=bool(self.uses_min_p_host[slots].any()),
+        )
+        deterministic = _deterministic()
+        seeded_mask = (
+            None if deterministic else _seeded_mask(self.has_seed_host[slots], top_ks)
+        )
+        if deterministic or seeded_mask is not None:
             seeds = _join_seed_halves(
                 values[self.table.SEED_LO], values[self.table.SEED_HI]
             )
+            if (
+                seeded_mask is not None
+                and not facts.any_greedy
+                and not facts.need_min_p
+                and (facts.need_top_k or facts.need_top_p)
+                and _can_pack_mixed_seeded(self.table.values.device)
+            ):
+                n_s = int(seeded_mask.sum())
+                # Split only when seeded rows are a minority (<= half the batch):
+                # copying nearly-full probs (e.g. S=127/128) inflates peak VRAM
+                # while saving almost no PyTorch full-sort latency.
+                if 0 < n_s and n_s * 2 <= slots.size:
+                    s_np = np.flatnonzero(seeded_mask).astype(np.int32)
+                    u_np = np.flatnonzero(~seeded_mask).astype(np.int32)
+                    packed = async_h2d_tensor(
+                        torch.from_numpy(np.concatenate((s_np, u_np))),
+                        self.table.values.device,
+                    )
+                    packed_i64 = packed.long()
+                    seeded_row_indices = packed_i64[:n_s]
+                    unseeded_row_indices = packed[n_s:]
+                    unseeded_row_indices_i64 = packed_i64[n_s:]
         return SamplingRows(
             temperatures=floats[self.table.TEMPERATURE].view(-1, 1),
             top_ps=floats[self.table.TOP_P],
             top_ks=values[self.table.TOP_K],
             min_ps=floats[self.table.MIN_P],
-            facts=SamplingFacts.from_top_ks(
-                lo,
-                hi,
-                need_top_p=bool(self.uses_top_p_host[slots].any()),
-                need_min_p=bool(self.uses_min_p_host[slots].any()),
-            ),
+            facts=facts,
             sampling_seeds=seeds,
             penalties=PenaltyRows.build(
                 self.penalty_state_pool,
@@ -264,6 +298,9 @@ class SamplingParamsPool:
                 values[self.table.LOGIT_BIAS_OFFSET],
                 values[self.table.LOGIT_BIAS_COUNT],
             ),
+            seeded_row_indices=seeded_row_indices,
+            unseeded_row_indices=unseeded_row_indices,
+            unseeded_row_indices_i64=unseeded_row_indices_i64,
         )
 
 
@@ -284,19 +321,31 @@ def _seed(req: Req, deterministic: bool) -> int:
     return seed
 
 
-def _any_row_with_seed(has_seed: np.ndarray, top_ks: np.ndarray) -> bool:
-    """Whether some row samples with its request's own seed, when deterministic
-    mode is off (it seeds every row).
+def _can_pack_mixed_seeded(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and is_cuda()
+        and not is_hip()
+        and get_exec().kernel.sampling_backend == "flashinfer"
+        and get_parallel().tp_size == 1
+    )
 
-    False under speculative decoding, whose draft graphs have seed buffers only in
-    deterministic mode. A greedy row never draws, so its seed does not count.
+
+def _seeded_mask(has_seed: np.ndarray, top_ks: np.ndarray) -> Optional[np.ndarray]:
+    """Boolean mask of rows that sample with their request's own seed, or None
+    when no row does (deterministic mode handles seeding separately).
+
+    Returns None under speculative decoding, whose draft graphs have seed
+    buffers only in deterministic mode. A greedy row never draws, so its seed
+    does not count.
     """
-    if not (has_seed & (top_ks > 1)).any():
-        return False
+    mask = has_seed & (top_ks > 1)
+    if not mask.any():
+        return None
     if get_spec().speculative_algorithm is not None:
         print_warning_once(
             "sampling_seed is ignored with speculative decoding unless "
             "--enable-deterministic-inference is set."
         )
-        return False
-    return True
+        return None
+    return mask

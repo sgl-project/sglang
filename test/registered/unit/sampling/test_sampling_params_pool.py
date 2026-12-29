@@ -1,14 +1,19 @@
 import dataclasses
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers import sampler as sampler_module
 from sglang.srt.sampling.logit_bias import LogitBiasEntries, apply_logit_bias
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool, SamplingRows
+from sglang.srt.sampling.sampling_params_pool import (
+    SamplingParamsPool,
+    SamplingRows,
+    _can_pack_mixed_seeded,
+)
 from sglang.srt.sampling.watermarking.gumbel import adapter as gumbel_adapter
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -404,6 +409,167 @@ class TestWatermarkFields(_PoolTestCase):
         self.assertEqual(rows.candidates_host, [False, False, True, True])
 
         self.assertIsNone(_gather(pool, [4, 3]).watermark)
+
+
+class _SplitTestTensor(torch.Tensor):
+    __new__ = staticmethod(lambda cls, x: torch.Tensor._make_subclass(cls, x, False))
+    is_cuda = property(lambda self: True)
+
+    def long(self, *a, **kw):
+        raise AssertionError("u_idx.long() must not run")
+
+    def index_select(self, *a, **kw):
+        if self.ndim == 1:
+            raise AssertionError("min_ps.index_select() must not run")
+        return super().index_select(*a, **kw)
+
+
+class TestMixedSeededSplit(_PoolTestCase):
+    def test_pack_gate_and_gather(self):
+        ns, i32, i64 = SimpleNamespace, torch.int32, torch.int64
+        # CPU pools short-circuit before reading get_exec().kernel or get_parallel().
+        self.assertFalse(_can_pack_mixed_seeded(torch.device("cpu")))
+        for cuda, hip, backend, tp, want in (
+            (True, False, "flashinfer", 1, True),
+            (False, False, "flashinfer", 1, False),
+            (True, True, "flashinfer", 1, False),
+            (True, False, "pytorch", 1, False),
+            (True, False, "flashinfer", 2, False),
+        ):
+            self.exec_ns.kernel = ns(sampling_backend=backend)
+            with patch.multiple(
+                POOL,
+                is_cuda=lambda c=cuda: c,
+                is_hip=lambda h=hip: h,
+                get_parallel=lambda t=tp: ns(tp_size=t),
+            ):
+                self.assertEqual(_can_pack_mixed_seeded(torch.device("cuda")), want)
+        pool = _make_pool()
+        pool.write(
+            [
+                _req(1, seed=7, top_k=50),
+                _req(2, top_k=50),
+                _req(3, seed=9, top_k=50),
+                _req(4, top_k=1),
+                _req(5, top_k=50, min_p=0.05),
+                _req(6, seed=8),
+                _req(7),
+            ]
+        )
+        h2d, f_idx = Mock(side_effect=lambda t, d: t.to(d)), SamplingRows._fields[-3:]
+        with patch.multiple(
+            POOL, _can_pack_mixed_seeded=lambda _: True, async_h2d_tensor=h2d
+        ):
+            r = _gather(pool, [2, 1, 2, 2])  # S=1/4
+            ts = [getattr(r, f) for f in f_idx]
+            self.assertEqual(h2d.call_count, 1)
+            self.assertEqual([x.tolist() for x in ts], [[1], [0, 2, 3], [0, 2, 3]])
+            self.assertEqual([x.dtype for x in ts], [i64, i32, i64])
+            self.assertIs(r.for_another_launch().unseeded_row_indices_i64, ts[2])
+            h = _gather(pool, [2, 1, 2, 3])  # boundary 2*S == B
+            self.assertEqual(
+                [getattr(h, f).tolist() for f in f_idx], [[1, 3], [0, 2], [0, 2]]
+            )
+        for slots, gate, det in (
+            ([1, 1, 1, 2], True, False),  # majority
+            ([1, 1], True, False),  # all seeded
+            ([1, 2, 4], True, False),  # any_greedy
+            ([1, 2, 5], True, False),  # need_min_p
+            ([6, 7], True, False),  # no top_k/top_p
+            ([1, 2], True, True),  # deterministic
+            ([1, 2], False, False),  # gate disabled
+        ):
+            self.exec_ns = _exec(deterministic=det)
+            h2d.reset_mock()
+            with patch.multiple(
+                POOL, _can_pack_mixed_seeded=lambda _, g=gate: g, async_h2d_tensor=h2d
+            ):
+                r = _gather(pool, slots)
+            h2d.assert_not_called()
+            self.assertEqual([getattr(r, f) for f in f_idx], [None, None, None])
+
+    def test_sampler_split_short_circuit_and_fallbacks(self):
+        t, ns, i32, i64 = torch.tensor, SimpleNamespace, torch.int32, torch.int64
+        probs = _SplitTestTensor(torch.softmax(torch.randn(6, 16), dim=-1))
+        pos, z6 = torch.arange(6, dtype=i64), torch.zeros(6, dtype=i32)
+        u32 = _SplitTestTensor(t([0, 2, 3, 5], dtype=i32))
+        base = SamplingBatchInfo(
+            vocab_size=16,
+            device="cpu",
+            top_ps=torch.full((6,), 0.9),
+            top_ks=torch.full((6,), 8, dtype=i32),
+            min_ps=_SplitTestTensor(torch.zeros(6)),
+            sampling_seeds=torch.arange(6, dtype=i64),
+            seeded_row_indices=t([1, 4], dtype=i64),
+            unseeded_row_indices=u32,
+            unseeded_row_indices_i64=t([0, 2, 3, 5], dtype=i64),
+            facts=SamplingFacts(need_top_k=True, need_top_p=True, max_top_k=8),
+        )
+        self.enterContext(
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False)
+        )
+
+        def _env(backend="flashinfer", tp=1, fi=None, pt=None):
+            ex = ns(kernel=ns(sampling_backend=backend))
+            kw = {"top_k_top_p_sampling_from_probs": fi} if fi else {}
+            if pt:
+                kw["top_k_top_p_min_p_sampling_from_probs_torch"] = pt
+            return patch.multiple(
+                sampler_module,
+                get_exec=lambda: ex,
+                get_parallel=lambda: ns(tp_size=tp),
+                is_cuda=lambda: True,
+                _is_hip=False,
+                create=True,
+                **kw,
+            )
+
+        # Unseeded Sampler.__new__(Sampler) short-circuits before enable_deterministic.
+        Sampler = sampler_module.Sampler
+        with _env(fi=lambda *a, **kw: z6):
+            toks, cap = Sampler.__new__(Sampler)._sample_from_probs(
+                probs, dataclasses.replace(base, sampling_seeds=None), pos, False
+            )
+        self.assertEqual((toks.shape, cap), ((6,), None))
+        # Unmocked torch sampler accepts min_ps=None when need_min_p=False.
+        out = sampler_module.top_k_top_p_min_p_sampling_from_probs_torch(
+            probs.clone(), base.top_ks, base.top_ps, None, False, None, pos, max_top_k=8
+        )
+        self.assertEqual((out.shape, out.dtype), ((6,), i32))
+        # Split path skips min_ps.index_select and u_idx.long() and scatters cleanly.
+        sampler = Sampler.__new__(Sampler)
+        sampler.enable_deterministic = False
+        s_mock = Mock(return_value=t([101, 104], dtype=i32))
+        fi_mock = Mock(return_value=t([200, 202, 203, 205], dtype=i32))
+        with _env(pt=s_mock, fi=fi_mock):
+            toks, cap = sampler._sample_from_probs(probs, base, pos, False)
+        sa, fk = s_mock.call_args.args, fi_mock.call_args.kwargs
+        self.assertEqual((cap, sa[0].shape[0], sa[3], sa[4]), (None, 2, None, False))
+        self.assertEqual(
+            (fk["indices"] is u32, fk["filter_apply_order"]), (True, "joint")
+        )
+        self.assertIsInstance(fk["generator"], torch.Generator)
+        self.assertEqual(toks.tolist(), [200, 101, 202, 203, 104, 205])
+        # Fallbacks: pytorch, TP2, min_p, deterministic, missing i64.
+        min_p = SamplingFacts(need_top_k=True, need_min_p=True)
+        no_fi = Mock(side_effect=AssertionError("split ran"))
+        for backend, tp, det, kw in (
+            ("pytorch", 1, False, {}),
+            ("flashinfer", 2, False, {}),
+            ("flashinfer", 1, False, {"facts": min_p}),
+            ("flashinfer", 1, True, {}),
+            ("flashinfer", 1, False, {"unseeded_row_indices_i64": None}),
+        ):
+            sampler.enable_deterministic = det
+            mt = Mock(return_value=z6)
+            with _env(backend, tp, pt=mt, fi=no_fi):
+                sampler._sample_from_probs(
+                    probs,
+                    dataclasses.replace(base, min_ps=torch.zeros(6), **kw),
+                    pos,
+                    False,
+                )
+            self.assertEqual((mt.call_count, mt.call_args.args[0].shape[0]), (1, 6))
 
 
 if __name__ == "__main__":
