@@ -20,12 +20,12 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MiniMaxH3AdalnCache,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
-    _record_adaln_cache_stats,
-)
 from sglang.multimodal_gen.runtime.observability.perf_logger import (
     PerformanceLogger,
     RequestMetrics,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
+    _record_adaln_cache_stats,
 )
 
 

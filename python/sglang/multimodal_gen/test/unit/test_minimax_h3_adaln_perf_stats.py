@@ -27,6 +27,12 @@ from sglang.multimodal_gen.runtime.models.dits import (
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MiniMaxH3AdalnCache,
 )
+from sglang.multimodal_gen.runtime.observability import perf_logger
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    PerformanceLogger,
+    RequestMetrics,
+    RequestPerfRecord,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
     MiniMaxH3DenoiseBranch,
@@ -37,12 +43,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
     MiniMaxH3DenoisingStage,
     _record_adaln_cache_stats,
-)
-from sglang.multimodal_gen.runtime.observability import perf_logger
-from sglang.multimodal_gen.runtime.observability.perf_logger import (
-    PerformanceLogger,
-    RequestMetrics,
-    RequestPerfRecord,
 )
 from sglang.test.test_utils import CustomTestCase
 
