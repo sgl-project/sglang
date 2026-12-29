@@ -82,6 +82,62 @@ class TestImageWrapper(CustomTestCase):
         resize.assert_called_once()
         self.assertEqual(out["pixel_values"].shape[-2:], (4, 12))
 
+    def test_fixed_point_bicubic_matches_torchvision(self):
+        from torchvision.transforms.v2.functional import InterpolationMode, resize
+
+        from sglang.srt.hardware_backend.npu.modules.qwen_vl_resize import (
+            resize_bicubic_u8,
+        )
+
+        rng = torch.Generator().manual_seed(42)
+        for h, w in [(96, 64), (97, 64), (96, 65), (93, 65), (192, 128)]:
+            with self.subTest(h=h, w=w):
+                x = torch.randint(256, (2, 3, h, w), generator=rng, dtype=torch.uint8)
+                before = x.clone()
+                ref = resize(x, [96, 64], InterpolationMode.BICUBIC, antialias=True)
+                torch.testing.assert_close(
+                    resize_bicubic_u8(x, 96, 64), ref, rtol=0, atol=0
+                )
+                self.assertTrue(torch.equal(x, before))
+
+    def test_grouped_image_processor_parity(self):
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+            Qwen2VLImageProcessor,
+        )
+
+        processor = Qwen2VLImageProcessor(
+            patch_size=16, image_mean=[0.5] * 3, image_std=[0.5] * 3
+        )
+        rng = torch.Generator().manual_seed(0)
+        images = [
+            torch.randint(256, (3, h, w), dtype=torch.uint8, generator=rng)
+            for h, w in [(95, 64), (65, 97), (95, 64)]
+        ]
+        refs = [processor(x, return_tensors="pt") for x in images]
+        devices = ["cpu"]
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            devices.append("npu")
+        with (
+            mod.envs.SGLANG_USE_NPU_QWEN_VL_FIXED_POINT_RESIZE.override(True),
+            patch.object(
+                Qwen2VLImageProcessor,
+                "_preprocess",
+                mod.npu_wrapper_preprocess(Qwen2VLImageProcessor._preprocess),
+            ),
+        ):
+            for device in devices:
+                actual = processor(
+                    images, device=device, disable_grouping=False, return_tensors="pt"
+                )
+                for key in ("image_grid_thw", "pixel_values"):
+                    with self.subTest(device=device, key=key):
+                        torch.testing.assert_close(
+                            actual[key].cpu(),
+                            torch.cat([ref[key] for ref in refs]),
+                            rtol=0,
+                            atol=0,
+                        )
+
 
 class TestVideoWrapper(CustomTestCase):
     def _call(self, do_resize=False, frames=1, temporal_patch_size=1):

@@ -18,6 +18,7 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
 from transformers.utils import TensorType
 from transformers.video_utils import group_videos_by_shape, reorder_videos
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import apply_module_patch
 
 
@@ -98,14 +99,33 @@ def npu_wrapper_preprocess(func):
                     min_pixels=size.shortest_edge,
                     max_pixels=size.longest_edge,
                 )
-                # Qwen-specific resize overrides differ across Transformers
-                # versions. Pass explicit dimensions to the common backend.
-                stacked_images = TorchvisionBackend.resize(
-                    self,
-                    image=stacked_images,
-                    size=SizeDict(height=resized_height, width=resized_width),
-                    resample=resample,
-                )
+                if (
+                    stacked_images.device.type == "npu"
+                    and envs.SGLANG_USE_NPU_QWEN_VL_FIXED_POINT_RESIZE.get()
+                    and stacked_images.dtype == torch.uint8
+                    and stacked_images.ndim == 4
+                    and stacked_images.shape[1] == 3
+                    and resample
+                    in (PILImageResampling.BICUBIC, tvF.InterpolationMode.BICUBIC)
+                    and height <= 2 * resized_height
+                    and width <= 2 * resized_width
+                ):
+                    from sglang.srt.hardware_backend.npu.modules.qwen_vl_resize import (
+                        resize_bicubic_u8,
+                    )
+
+                    stacked_images = resize_bicubic_u8(
+                        stacked_images, resized_height, resized_width
+                    )
+                else:
+                    # Qwen-specific resize overrides differ across Transformers
+                    # versions. Pass explicit dimensions to the common backend.
+                    stacked_images = TorchvisionBackend.resize(
+                        self,
+                        image=stacked_images,
+                        size=SizeDict(height=resized_height, width=resized_width),
+                        resample=resample,
+                    )
             resized_images_grouped[shape] = stacked_images
         resized_images = reorder_images(resized_images_grouped, grouped_images_index)
 

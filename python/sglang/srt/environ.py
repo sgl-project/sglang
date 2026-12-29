@@ -1513,6 +1513,7 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    SGLANG_USE_NPU_QWEN_VL_FIXED_POINT_RESIZE = EnvBool(False)
     # Use FlashKDA for supported NPU KDA prefill shapes.
     SGLANG_NPU_FLASH_KDA = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
