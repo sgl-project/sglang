@@ -555,6 +555,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
+        self.tp_split_min_scores = 0
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -1254,6 +1255,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Draft rows share their request's table; broadcast into the
         # preallocated buffer, since no allocation is legal under capture.
         n_pt, blocks = page_table_64.shape
+        # Consecutive rows that belong to one request (the verify rows of MTP);
+        # the logits kernel shares their K page loads.
+        rows_per_request = 1
+        bs = forward_batch.batch_size
+        if forward_batch.forward_mode.is_target_verify() and bs and rows % bs == 0:
+            rows_per_request = rows // bs
         if n_pt < rows:
             if rows % n_pt or rows * blocks > state.workspace.page_table.numel():
                 return None
@@ -1279,6 +1286,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             row_ends_int32=seqlens,
             page_table_64=page_table_64,
             rows=rows,
+            rows_per_request=rows_per_request,
         )
 
     def _should_skip_logits_computation(self, forward_batch: ForwardBatch) -> bool:
@@ -2913,6 +2921,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         ):
             return None
+        if self.tp_split_min_scores:
+            scores = sum(
+                extend * (2 * seq - extend + 1) // 2
+                for seq, extend in zip(
+                    forward_batch.seq_lens_cpu.tolist(),
+                    forward_batch.extend_seq_lens_cpu,
+                )
+            )
+            if scores < self.tp_split_min_scores:
+                return None
         bounds = kv_balanced_row_bounds(
             forward_batch.seq_lens_cpu,
             forward_batch.extend_seq_lens_cpu,
@@ -3155,7 +3173,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         layer_id: int,
     ) -> None:
         """Write the indexer K cache for the batch's tokens without a top-k."""
-        # Only CUDA runs the KV-only draft pass (EagleDraftWorker), where
+        # Only CUDA runs the KV-only draft pass (EAGLEWorkerV2), where
         # forward_cuda quantizes with the Triton kernel.
         from sglang.kernels.ops.quantization.act_quant_triton import act_quant
 

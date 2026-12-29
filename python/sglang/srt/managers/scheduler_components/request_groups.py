@@ -70,6 +70,8 @@ class AdvanceEpochDecision(msgspec.Struct, kw_only=True, frozen=True):
 
 
 class AdmitGroupDecision(msgspec.Struct, kw_only=True, frozen=True):
+    group_id: str
+    tick: float
     admitted: bool
     ordinal: int = -1
     floor_epoch: int
@@ -251,9 +253,13 @@ class RequestGroupTable:
     ) -> AdmitGroupDecision:
         """Check one arrival without consuming a lane or refreshing the group."""
         rec = self._groups.get(group.id)
+        if rec is not None and self._is_expired(rec, now_tick, active_group_ids):
+            rec = None
 
         def reject(status: int, err_type: str, message: str) -> AdmitGroupDecision:
             return AdmitGroupDecision(
+                group_id=group.id,
+                tick=now_tick,
                 admitted=False,
                 floor_epoch=rec.floor_epoch if rec else 0,
                 abort_timestamp_ns=timestamp_ns,
@@ -262,7 +268,7 @@ class RequestGroupTable:
                 reject_status_code=status,
             )
 
-        if rec is None or self._is_expired(rec, now_tick, active_group_ids):
+        if rec is None:
             return reject(
                 404, "unknown_request_group", "Unknown or expired request group"
             )
@@ -278,6 +284,8 @@ class RequestGroupTable:
             peers = [m.rid for m in ordered if m.epoch == group.epoch]
             victims = tuple(peers[: max(0, len(peers) + 1 - rec.max_inflight)])
         return AdmitGroupDecision(
+            group_id=group.id,
+            tick=now_tick,
             admitted=True,
             ordinal=rec.next_ordinal,
             floor_epoch=group.epoch,
@@ -285,13 +293,11 @@ class RequestGroupTable:
             abort_timestamp_ns=timestamp_ns,
         )
 
-    def commit_admission(
-        self, group_id: str, decision: AdmitGroupDecision, now_tick: float
-    ) -> None:
+    def commit_admission(self, decision: AdmitGroupDecision) -> None:
         """Commit a successful plan in the same scheduler turn that produced it."""
-        rec = self._groups[group_id]
+        rec = self._groups[decision.group_id]
         assert decision.admitted and decision.ordinal == rec.next_ordinal
         assert decision.floor_epoch >= rec.floor_epoch
         rec.floor_epoch = decision.floor_epoch
         rec.next_ordinal += 1
-        rec.last_active_tick = now_tick
+        rec.last_active_tick = decision.tick

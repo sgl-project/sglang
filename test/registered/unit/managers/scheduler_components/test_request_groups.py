@@ -66,7 +66,7 @@ def _admit(
         live_members=live,
     )
     if decision.admitted:
-        table.commit_admission(group_id, decision, tick)
+        table.commit_admission(decision)
     return decision
 
 

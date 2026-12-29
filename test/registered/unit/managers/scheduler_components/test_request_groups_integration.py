@@ -29,6 +29,7 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
     _GenerationStreamAccumulator,
 )
+from sglang.srt.managers.scheduler_components.request_frame import RequestHeader
 from sglang.srt.managers.scheduler_components.request_groups import (
     RequestGroupParams,
 )
@@ -93,6 +94,9 @@ class _IntakeScheduler(Scheduler):
         self.server_args = server_args
         empty_request_lists(self)
         self.request_groups = None
+        self.request_receiver = SimpleNamespace(
+            last_header=RequestHeader(clock_ns=1000)
+        )
         self.model_config = SimpleNamespace(
             hf_eos_token_id={0}, token_id_vocab_size=128
         )
@@ -134,9 +138,7 @@ class _IntakeScheduler(Scheduler):
         return set(self.running_reqs)
 
 
-def _make_tokenized_req(
-    rid: str, group_id: str, epoch: int, tick: float, ts_ns: int
-) -> TokenizedGenerateReqInput:
+def _make_tokenized_req(rid: str, epoch: int) -> TokenizedGenerateReqInput:
     return TokenizedGenerateReqInput(
         rid=rid,
         input_text="p",
@@ -150,9 +152,7 @@ def _make_tokenized_req(
         top_logprobs_num=0,
         token_ids_logprob=None,
         stream=True,
-        request_group=RequestGroupParams(id=group_id, epoch=epoch),
-        group_tick=tick,
-        group_timestamp_ns=ts_ns,
+        request_group=RequestGroupParams(id="grp-live", epoch=epoch),
     )
 
 
@@ -173,8 +173,6 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
                 max_inflight=max_inflight,
                 create=True,
                 close=False,
-                group_tick=10.0,
-                group_timestamp_ns=1000,
             )
         )
         self.assertIsNotNone(created)
@@ -199,13 +197,11 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
                 scheduler = self._open_group()
                 retired = []
                 scheduler.request_retirer.release_observer = retired.append
-                scheduler.handle_generate_request(
-                    _make_tokenized_req("live", "grp-live", 1, 11.0, 1100)
-                )
+                scheduler.handle_generate_request(_make_tokenized_req("live", 1))
                 (live,) = scheduler.waiting_queue
                 move([live], scheduler.running_reqs)
 
-                incoming = _make_tokenized_req("bad", "grp-live", epoch, 12.0, 1200)
+                incoming = _make_tokenized_req("bad", epoch)
                 if case == "length":
                     incoming.input_ids = array("q", [1]) * (
                         scheduler.max_req_input_len + 1
@@ -240,9 +236,7 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
 
                 scheduler.init_req_max_new_tokens.reset_mock(side_effect=True)
                 scheduler.max_queued_requests = None
-                scheduler.handle_generate_request(
-                    _make_tokenized_req("next", "grp-live", 1, 13.0, 1300)
-                )
+                scheduler.handle_generate_request(_make_tokenized_req("next", 1))
                 successor = scheduler.waiting_queue[-1]
                 self.assertEqual(successor.rid, "next")
                 self.assertEqual(successor.request_group_ordinal, 1)
@@ -252,13 +246,9 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
         """The waiting lane being superseded can supply the incoming request's slot."""
         scheduler = self._open_group()
         scheduler.max_queued_requests = 1
-        scheduler.handle_generate_request(
-            _make_tokenized_req("old", "grp-live", 1, 11.0, 1100)
-        )
+        scheduler.handle_generate_request(_make_tokenized_req("old", 1))
         (old,) = scheduler.waiting_queue
-        scheduler.handle_generate_request(
-            _make_tokenized_req("new", "grp-live", 2, 12.0, 1200)
-        )
+        scheduler.handle_generate_request(_make_tokenized_req("new", 2))
         (new,) = scheduler.waiting_queue
         self.assertEqual(new.rid, "new")
         self.assertTrue(old.finished_reason.is_superseded())
@@ -266,12 +256,8 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
 
     def test_advance_admit_pending_abort_grammar_and_deferred_isolation(self):
         scheduler = self._open_group(max_inflight=2)
-        scheduler.handle_generate_request(
-            _make_tokenized_req("r0", "grp-live", 1, 11.0, 1100)
-        )
-        scheduler.handle_generate_request(
-            _make_tokenized_req("r1", "grp-live", 1, 12.0, 1200)
-        )
+        scheduler.handle_generate_request(_make_tokenized_req("r0", 1))
+        scheduler.handle_generate_request(_make_tokenized_req("r1", 1))
         r0, r1 = scheduler.waiting_queue
         move([r0, r1], scheduler.running_reqs)
         r0.output_ids.append(11)
@@ -280,8 +266,9 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
         gram_future = Future()
         backend = scheduler.grammar_manager.grammar_backend = Mock()
         backend.get_cached_or_future_value.return_value = (gram_future, False)
-        incoming = _make_tokenized_req("r2", "grp-live", 1, 13.0, 1300)
+        incoming = _make_tokenized_req("r2", 1)
         incoming.sampling_params.regex = "a"
+        scheduler.request_receiver.last_header = RequestHeader(clock_ns=1300)
         scheduler.handle_generate_request(incoming)
         (r2,) = scheduler.grammar_manager.grammar_queue
         self.assertEqual(r2.request_group_ordinal, 2)
@@ -318,6 +305,7 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
         # Advance epoch to 2: r2 retires cleanly from grammar queue without [0] rewrite,
         # r1 preserves its first cause while gaining suppress_unsent_output + discard,
         # and rank-local r_def is cancelled without inflating replicated num_aborted.
+        scheduler.request_receiver.last_header = RequestHeader(clock_ns=1400)
         advanced = scheduler.handle_advance_epoch(
             AdvanceEpochReqInput(
                 rid="ctrl-adv",
@@ -326,8 +314,6 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
                 max_inflight=1,
                 create=False,
                 close=False,
-                group_tick=14.0,
-                group_timestamp_ns=1400,
             )
         )
         self.assertIsNone(advanced.error)
@@ -459,8 +445,8 @@ class TestFencedOutputStreamerAndDecodeDiscard(CustomTestCase):
             decode_offload_manager=None,
             metrics_collector=None,
             metrics_reporter=metrics_reporter,
-            draft_worker=None,
-            model_worker=Mock(),
+            tp_worker=Mock(),
+            spec_worker=None,
             logprob_result_processor=None,
             output_streamer=Mock(),
             beam_coordinator=Mock(),
