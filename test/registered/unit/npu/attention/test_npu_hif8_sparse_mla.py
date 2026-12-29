@@ -11,9 +11,9 @@ from sglang.srt.hardware_backend.npu.kv_capability import resolve_kv_capability
 from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
     ModelSlimQKHiF8PerTensorScheme,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_npu_ci(est_time=4, suite="extra-a-test-npu")
 
 
 def _layer(index, q_scale=0.5, k_scale=0.25):
@@ -123,15 +123,39 @@ def test_hif8_dtype_is_limited_to_npu_kpool(monkeypatch):
 
 
 def test_dsa_storage():
-    cap = resolve_kv_capability(
+    from sglang.srt.mem_cache.kv_cache_dtype import (
+        QUANT_MODE_TOKEN_FP8,
+        resolve_indexer_quant_mode,
+    )
+
+    # A byte storage dtype alone must not select the HiF8 indexer recipe.
+    raw = resolve_kv_capability(
         kv_cache_dtype=torch.uint8, is_arch35=True, soc_name="950"
     )
+    assert not raw.is_hif8 and not raw.indexer_quant
+    assert resolve_indexer_quant_mode(None, torch.uint8, kpool_compressed=True) is None
+    assert (
+        resolve_indexer_quant_mode(
+            None, torch.uint8, main_kv_cache_dtype_str="hif8", kpool_compressed=True
+        )
+        == QUANT_MODE_TOKEN_FP8
+    )
+    cap = resolve_kv_capability(
+        kv_cache_dtype=torch.uint8,
+        kv_cache_dtype_str="hif8",
+        is_arch35=True,
+        soc_name="950",
+    )
+    assert cap.is_hif8
     assert cap.supported and not cap.main_kv_packed
     assert cap.main_kv_scale_dtype is None
     assert cap.indexer_quant and cap.indexer_kv_dtype == torch.float8_e4m3fn
     assert cap.indexer_scale_dtype == torch.float32
     assert not resolve_kv_capability(
-        kv_cache_dtype=torch.uint8, is_arch35=False, soc_name="A3"
+        kv_cache_dtype=torch.uint8,
+        kv_cache_dtype_str="hif8",
+        is_arch35=False,
+        soc_name="A3",
     ).supported
     fp8 = resolve_kv_capability(
         kv_cache_dtype=torch.float8_e4m3fn, is_arch35=True, soc_name="950"

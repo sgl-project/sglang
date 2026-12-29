@@ -271,6 +271,7 @@ def resolve_indexer_quant_mode(
     indexer_kv_cache_dtype: Optional[str],
     main_kv_cache_dtype: torch.dtype,
     *,
+    main_kv_cache_dtype_str: Optional[str] = None,
     kpool_compressed: bool = False,
 ) -> Optional[int]:
     """Map --indexer-kv-cache-dtype to a quantized-indexer recipe for the
@@ -296,7 +297,7 @@ def resolve_indexer_quant_mode(
     """
     if indexer_kv_cache_dtype is None:
         # HiF8 stores the main latent as bytes, but KPool still uses FP8 keys.
-        if kpool_compressed and main_kv_cache_dtype == torch.uint8:
+        if kpool_compressed and main_kv_cache_dtype_str == "hif8":
             return QUANT_MODE_TOKEN_FP8
         if main_kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
             return QUANT_MODE_TOKEN_FP8 if kpool_compressed else QUANT_MODE_MXFP8

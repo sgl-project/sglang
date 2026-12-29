@@ -25,7 +25,7 @@ DSA_KV_QUANT_BLOCK_SIZE = 128
 _NPU_NON_ARCH35_KV_CACHE_DTYPES = (
     "bf16, bfloat16, int8, or auto with a non-FP8 checkpoint"
 )
-_NPU_ARCH35_KV_CACHE_DTYPES = "bf16, bfloat16, fp8_e4m3, or auto"
+_NPU_ARCH35_KV_CACHE_DTYPES = "bf16, bfloat16, fp8_e4m3, hif8, or auto"
 
 
 class PackedQuantKvCapability(msgspec.Struct, frozen=True, kw_only=True):
@@ -38,6 +38,7 @@ class PackedQuantKvCapability(msgspec.Struct, frozen=True, kw_only=True):
     indexer_quant: bool
     indexer_kv_dtype: torch.dtype
     indexer_scale_dtype: Optional[torch.dtype]
+    is_hif8: bool = False
     unsupported_reason: Optional[str] = None
 
     @property
@@ -74,8 +75,9 @@ def resolve_kv_capability(
     kv_cache_dtype: torch.dtype,
     is_arch35: bool,
     soc_name: str,
+    kv_cache_dtype_str: Optional[str] = None,
 ) -> PackedQuantKvCapability:
-    if kv_cache_dtype == torch.uint8:
+    if kv_cache_dtype_str == "hif8":
         # HiF8 latents carry no inline scales. KPool keeps token-wise FP8 keys.
         return PackedQuantKvCapability(
             kv_cache_dtype=kv_cache_dtype,
@@ -84,6 +86,7 @@ def resolve_kv_capability(
             indexer_quant=True,
             indexer_kv_dtype=torch.float8_e4m3fn,
             indexer_scale_dtype=torch.float32,
+            is_hif8=True,
             unsupported_reason=None
             if is_arch35
             else f"HiF8 requires Ascend 950, got {soc_name}",
@@ -156,11 +159,14 @@ def _get_npu_soc_name() -> str:
         return "unknown SoC"
 
 
-def resolve_npu_kv_capability(kv_cache_dtype: torch.dtype) -> PackedQuantKvCapability:
+def resolve_npu_kv_capability(
+    kv_cache_dtype: torch.dtype, *, kv_cache_dtype_str: Optional[str] = None
+) -> PackedQuantKvCapability:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     return resolve_kv_capability(
         kv_cache_dtype=kv_cache_dtype,
+        kv_cache_dtype_str=kv_cache_dtype_str,
         is_arch35=is_npu_arch35(),
         soc_name=_get_npu_soc_name(),
     )
