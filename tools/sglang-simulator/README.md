@@ -480,8 +480,27 @@ Supported predictors:
 | `ml` | A trained sklearn-compatible batch or grouped-step latency model. |
 | `replay` | Exact or nearest-neighbor batch-composition replay. |
 
-Relative predictor paths are resolved from the simulator configuration location.
-Environment variables in paths use `${NAME}` syntax.
+For a relative predictor `database_path`, the simulator checks the working
+directory first, then the configuration file's directory and each parent in
+turn. The first existing path wins. Use an absolute path to select the same
+table from different working directories. The `ml` loader expands `${NAME}`
+in paths. For `replay`, supply the expanded path in the configuration file.
+
+### Replay table keys
+
+The [example table](examples/assets/replay_table.json) maps each batch to
+its latency in seconds. To generate a key, collect one
+`[extend_length, past_kv_length]` pair per request and use
+`json.dumps(sorted(pairs))` with Python's default separators.
+
+Exact lookup compares the entire key string, including spaces. For a batch of
+one request adding a token to a three-token prefix, `"[[1, 3]]"` matches the
+example entry and returns 0.001 seconds. Changing the key to `"[[1,3]]"` gives
+a miss and returns 0.0 seconds with the default settings. Indenting the outer
+JSON object leaves the key unchanged.
+
+Check `replay_fallback_rate` when comparing runs. It measures the fraction of
+lookups that missed, including those handled by `knn`.
 
 ## Collect baselines and train an ML predictor
 
