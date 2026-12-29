@@ -29,16 +29,17 @@ const DFLASH2_NOTE =
   "DFlash2 loads its draft from RadixArk/Minimax-M3.1-Flash-Dflash2 and runs in colocated serving only "
   + "(no PD disaggregation).";
 
-// B300 Low-Latency: the MSA-V1 MonoKernel serves single-request DSpark steps
-// at TP4 on sm_103 only. B300 is measured; the GB300 cell runs the same command.
-// B200 and GB200 (sm_100) are not offered for now.
-// SGLANG_FORCE_COARSE_WAR_BARRIER=1 enables canonical
-// MegaAttention placement (~3-4% faster), which traps if another process holds SMs.
-// Measured on 4x B300 at batch size 1, acceptance fixed at 5: 1028 tok/s at 1K, 919 at
-// 256K, 723 at 1M; GSM8K 0.97 with real acceptance.
+// B300 Low-Latency: sgl-nvidia-mega's minimax_m31 MonoKernel serves DSpark verify
+// steps of 1-16 requests at TP4 on sm_103 only. B300 is measured; the GB300 cell runs
+// the same command. B200 and GB200 (sm_100) are not offered for now.
+// SGLANG_FORCE_COARSE_WAR_BARRIER=1 is required: MegaAttention keeps all its CTAs
+// resident, so no kernel of the next batch may run beside it.
+// Measured with the earlier MSA plugin on 4x B300 at batch size 1, acceptance fixed at
+// 5: 1028 tok/s at 1K, 919 at 256K, 723 at 1M; GSM8K 0.97 with real acceptance.
+// minimax_m31 runs the same core kernels at batch size 1.
 const MONOKERNEL_NOTE =
-  "The MonoKernel serves batch-size-1 steps only (larger batches take the standard path), and canonical "
-  + "MegaAttention placement needs the GPUs to itself; see [MonoKernel](#monokernel).";
+  "The MonoKernel serves decode steps of 1 to 16 requests (prefill takes the standard path) and needs "
+  + "the GPUs to itself; see [MonoKernel](#monokernel).";
 
 const cfg = {
   modelName: "MiniMax-M3.1-Flash",
@@ -315,7 +316,7 @@ const cfg = {
       match: { hw: "b300", variant: "flash", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
       verified: true,
       warn: MONOKERNEL_NOTE,
-      env: ["FMHA_SM100_ALLOW_JIT=1", "ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
+      env: ["FMHA_SM100_ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -398,7 +399,7 @@ const cfg = {
       match: { hw: "gb300", variant: "flash", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
       verified: true,
       warn: MONOKERNEL_NOTE,
-      env: ["FMHA_SM100_ALLOW_JIT=1", "ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
+      env: ["FMHA_SM100_ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -799,7 +800,7 @@ function cellAttnDp(s) {
   return flag ? parseInt(flag.split(/\s+/)[1], 10) : 1;
 }
 
-// Whether the showing cell runs the MSA-V1 MonoKernel (--enable-megakernel).
+// Whether the showing cell runs the MonoKernel (--enable-megakernel).
 function cellMonokernel(s) {
   const cell = cfg.cells.find((c) => Object.entries(c.match).every(([k, v]) => s[k] === v));
   return !!cell && cell.flags.some((f) => f === "--enable-megakernel");

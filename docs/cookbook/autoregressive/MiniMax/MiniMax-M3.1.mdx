@@ -68,7 +68,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 
 Pick your hardware + recipe to generate the launch command. The serving strategies cover the common operating points:
 
-- **Low-Latency** — fastest responses with a few users at once. On B300, GB300, B200 and GB200 it serves one request at a time through the MSA-V1 MonoKernel; on AMD it is a TP4 recipe for up to about 32 concurrent requests.
+- **Low-Latency** — fastest responses with a few users at once. On B300 and GB300 it serves up to 8 requests at a time through the [MonoKernel](#monokernel); on AMD it is a TP4 recipe for up to about 32 concurrent requests.
 - **Balanced** — good speed with several users at once. Use for typical multi-user serving.
 - **High-Throughput** — most tokens per second across many users. Best for batch jobs and many concurrent agent sessions.
 
@@ -124,13 +124,12 @@ import { agentx } from "/src/snippets/agentx/MiniMaxAI/minimax-m3.1.jsx";
 
 ### MonoKernel (Low-Latency)
 
-The B300 **Low-Latency** recipe serves batch-size-1 decode through the MSA-V1 MonoKernel plugin with `--enable-megakernel`. It runs on Blackwell sm_103 (B300 / GB300) at `--tp 4` only and has been measured on B300. It is not offered on B200 / GB200 (sm_100) for now. Each MoE layer of the DSpark verify step runs as two persistent kernels, MegaAttention then the token-parallel MoE, each fused with its TP4 all-reduce. The DSpark draft step runs as one cooperative kernel per rank. On 4x B300 with the acceptance length fixed at 5, decode reaches 1028 tokens/s at 1K context, 919 at 256K and 723 at 1M, against 479, 465 and 408 on the standard path.
+The B300 **Low-Latency** recipe serves decode through the MonoKernel with `--enable-megakernel`. The MonoKernel is the `minimax_m31` megakernel of sgl-nvidia-mega, which SGLang's Docker images include. It runs on Blackwell sm_103 (B300 / GB300) at `--tp 4` only and has been measured on B300. It is not offered on B200 / GB200 (sm_100) for now. Each MoE layer of the DSpark verify step runs as two persistent kernels, MegaAttention then the token-parallel MoE, each fused with its TP4 all-reduce. The DSpark draft step runs as one cooperative kernel per rank. On 4x B300 at batch size 1 with the acceptance length fixed at 5, decode reached 1028 tokens/s at 1K context, 919 at 256K and 723 at 1M, against 479, 465 and 408 on the standard path. These numbers were measured with the earlier MSA plugin; `minimax_m31` runs the same core kernels at batch size 1, so they should be close.
 
-- **Batch size 1 only.** Prefill, plain decode and batches of more than one request run on the standard path, so throughput under concurrency is lower than the Balanced recipe. The recipe caps `--max-running-requests` at 8.
-- **Required flags.** The plugin needs `--page-size 128`, a DSpark chain of 8 draft tokens (`--speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 8 --speculative-dspark-block-size 7`), and `--disable-attn-tp-gather`; without the last one SGLang pads the 7-row draft block and the server refuses to start. At startup the server lists every unsupported setting it finds, and the log confirms the plugin with `NVIDIA megakernel: active (minimax_m3_msa_v1: ...; widths [8]; ...)`.
-- **`ALLOW_JIT=1`** lets the MonoKernel kernels compile on first launch; set `CACHE_DIR` to keep the compiled kernels across restarts.
-- **`SGLANG_FORCE_COARSE_WAR_BARRIER=1`** runs MegaAttention in canonical cluster placement, about 3–4% faster end to end. Canonical placement faults if another kernel holds SMs when MegaAttention launches, so the server must have the GPUs to itself. Without the variable, the server keeps cluster placement on, which is safe and slightly slower. The log prints `cluster placement off (canonical)` or `cluster placement on`.
-- **Memory.** The plugin keeps its own copy of the routed experts (54.1 GiB per rank), so at `--mem-fraction-static 0.8` the KV pool holds about 6.5M tokens instead of 10.4M.
+- **1 to 16 requests a step.** DSpark verify steps of 1 to 16 requests run on the MonoKernel; prefill and plain decode run on the standard path. The recipe caps `--max-running-requests` at 8, so for throughput under load pick Balanced.
+- **Required flags.** The MonoKernel needs `--page-size 128`, a DSpark chain of 8 draft tokens (`--speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 8 --speculative-dspark-block-size 7`), and `--disable-attn-tp-gather`; without the last one SGLang pads the 7-row draft block and the server refuses to start. At startup the server lists every unsupported setting it finds, and the log confirms the MonoKernel with `NVIDIA megakernel: active (MiniMax-M3.1: ...)`.
+- **`SGLANG_FORCE_COARSE_WAR_BARRIER=1`** is required. MegaAttention keeps all its thread blocks resident, so no kernel of the next batch may run beside it; without the variable (or `--disable-overlap-schedule`) the server refuses to start. For the same reason the server must have the GPUs to itself.
+- **Memory.** The MonoKernel keeps its own copy of the routed experts (54.1 GiB per rank), so at `--mem-fraction-static 0.8` the KV pool holds about 6.5M tokens instead of 10.4M.
 - DFlash2 is not available with this recipe.
 
 ### Memory and workload tuning
