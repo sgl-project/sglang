@@ -1491,16 +1491,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         kv_chunk.wait_event.synchronize()
                     kv_chunk.wait_event = None
 
-                if (
-                    kv_chunk.indices_event is not None
-                    and self.check_status(room) != KVPoll.Failed
-                ):
-                    if not device_bound:
-                        torch.get_device_module(get_device().device).set_device(
-                            self.kv_args.gpu_id
-                        )
-                        device_bound = True
-                    kv_chunk.indices_event.synchronize()
+                if kv_chunk.indices_event is not None:
+                    if self.check_status(room) != KVPoll.Failed:
+                        if not device_bound:
+                            torch.get_device_module(get_device().device).set_device(
+                                self.kv_args.gpu_id
+                            )
+                            device_bound = True
+                        kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
                 if self.check_status(room) == KVPoll.Failed:
                     self.note_send_finished(room, kv_chunk.send_record)
@@ -3751,11 +3749,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
 
 class NixlKVSender(CommonKVSender):
-    @property
-    def supports_host_tensor_indices(self) -> bool:
-        # Enable only for the whole-entry path; other layouts may inspect or
-        # filter host indices on the scheduler before their copy has finished.
-        return self.kv_mgr.enable_unified_memory
+    supports_host_tensor_indices = True
 
 
 class NixlKVReceiver(CommonKVReceiver):

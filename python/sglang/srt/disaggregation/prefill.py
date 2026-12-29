@@ -47,7 +47,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     staging_grid_tokens,
 )
 from sglang.srt.disaggregation.decode_readiness import DecodeReadinessPacer
-from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
+from sglang.srt.disaggregation.minimax import minimax_index_transfer_tokens
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_PEER,
@@ -204,43 +204,36 @@ def _uses_write_through_cache(cache: object) -> bool:
 
 def _send_takes_host_indices(sender) -> bool:
     """Whether a send takes host-tensor indices: the sender waits on their copy's
-    event itself (the schedule stream may wait on the in-flight forward). CP and
-    shard filtering read the indices on the scheduler before that wait, so those
-    paths need a completed host copy even with CP-TP group sharing, unless the
-    sender filters a shard's indices itself once they land."""
+    event itself (the schedule stream may wait on the in-flight forward). Shard
+    filtering reads page values on the scheduler before that wait unless the
+    sender filters a shard's indices itself once they land; CP rank filtering
+    slices by position only."""
     return getattr(sender, "supports_host_tensor_indices", False) and (
-        getattr(sender, "filters_shard_indices_after_copy", False)
-        if sender.kv_mgr.kv_shard_size > 1
-        else not (
-            sender.kv_mgr.enable_all_cp_ranks_for_transfer
-            and not get_parallel().enable_dsa_cache_layer_split
-        )
+        sender.kv_mgr.kv_shard_size <= 1
+        or getattr(sender, "filters_shard_indices_after_copy", False)
     )
 
 
 class _SendPrefetch(NamedTuple):
-    """A last send's indices, host copies queued before its forward launched."""
+    """A send's indices, host copies queued before its forward launched."""
 
     start: int
     end: int
+    last: bool
     decode_prefix_len: int
     pages: torch.Tensor
     ledger_pages: torch.Tensor
-    state: tuple  # (state_types, state_indices, ledger_state_indices)
+    state: Optional[tuple]  # (state_types, state_indices, ledger_state_indices)
     event: torch.cuda.Event
 
 
 def _sender_takes_host_indices(sender) -> bool:
     """Whether sender takes host-tensor indices and waits on their copy's event
-    itself. CP and shard filtering read the indices on the scheduler before that
-    wait, so those paths need a completed host copy even with CP-TP group sharing."""
+    itself. Shard filtering reads page values on the scheduler before that wait;
+    CP rank filtering slices by position only."""
     return (
         getattr(sender, "supports_host_tensor_indices", False)
         and sender.kv_mgr.kv_shard_size <= 1
-        and not (
-            sender.kv_mgr.enable_all_cp_ranks_for_transfer
-            and not get_parallel().enable_dsa_cache_layer_split
-        )
     )
 
 
@@ -390,10 +383,12 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         )
 
     def _minimax_payload():
-        return minimax_index_transfer_pages(
-            scheduler.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
-            page_size=page_size,
-            prefix_len=req.disagg_decode_prefix_len,
+        return state_page_indices(
+            minimax_index_transfer_tokens(
+                scheduler.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
+                page_size=page_size,
+                prefix_len=req.disagg_decode_prefix_len,
+            )
         )
 
     def _dsa_pages_payload():
@@ -528,42 +523,119 @@ def _send_page_indices(
     return async_d2h(pages), pages
 
 
-def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> None:
-    """Queue the host copies of the indices each request's last send takes
-    before the forward that ends its input launches. Queued at the send, after
-    the next forward's launch, they wait behind that forward's work on the
-    shared hardware queues, and the send waits for them. Unified memory may
-    remap ids before the send: not there."""
+def _align_non_last_send_end(scheduler: Scheduler, req: Req, end_idx: int) -> int:
+    """Align a non-last send end to a page boundary (and staging grid slot)."""
+    page_size = scheduler.token_to_kv_pool_allocator.page_size
+    end_idx = end_idx - end_idx % page_size
     if scheduler.enable_staging:
-        return
+        grid_tokens = staging_grid_tokens(
+            get_schedule().chunked_prefill_size, page_size
+        )
+        base = req.disagg_decode_prefix_len
+        end_idx = base + ((end_idx - base) // grid_tokens) * grid_tokens
+    return end_idx
+
+
+def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> None:
+    """Queue the host copies of the indices each request's send takes before its
+    forward launches. Queued at the send, after the next forward's launch under
+    overlap, they would wait behind that forward's work on the shared stream.
+    Intermediate chunked-prefill steps may keep two forwards of the same request
+    in flight, so entries are retained in launch order. Unified memory may remap
+    ids before the send: not there."""
     for req in batch.reqs:
         sender = getattr(req, "disagg_kv_sender", None)
         if sender is None or not _send_takes_host_indices(sender):
             continue
-        end = len(req.origin_input_ids)
-        if (
-            req.extend_end is None
-            or req.extend_end < end
-            or get_memory().enable_unified_memory
-        ):
+        if req.extend_end is None or get_memory().enable_unified_memory:
             continue
+        transfer_input_len = len(req.origin_input_ids)
+        raw_end = min(req.extend_end, transfer_input_len)
+        last = raw_end == transfer_input_len
         start = req.start_send_idx
+        end = raw_end if last else _align_non_last_send_end(scheduler, req, raw_end)
+        if start > end or (not last and end <= start):
+            continue
         pages, ledger = _send_page_indices(scheduler, req, start, end, True)
-        state = _send_state_indices(scheduler, req, True)
-        sender.prefetch_send_indices(end)
+        if last:
+            state = _send_state_indices(scheduler, req, True)
+            sender.prefetch_send_indices(end)
+        else:
+            state = None
         event = scheduler.device_module.Event()
         event.record(scheduler.device_module.current_stream())
-        req.disagg_send_prefetch = _SendPrefetch(
-            start, end, req.disagg_decode_prefix_len, pages, ledger, state, event
+        entry = _SendPrefetch(
+            start, end, last, req.disagg_decode_prefix_len, pages, ledger, state, event
         )
+        existing = getattr(req, "disagg_send_prefetch", None)
+        if isinstance(existing, list):
+            queue = [p for p in existing if p.end < end]
+        elif isinstance(existing, _SendPrefetch) and existing.end < end:
+            queue = [existing]
+        else:
+            queue = []
+        queue.append(entry)
+        req.disagg_send_prefetch = queue
 
 
 def _drop_send_prefetch(req: Req) -> None:
-    """Forget a request's queued last-send indices: the send copies them."""
-    if getattr(req, "disagg_send_prefetch", None) is None:
+    """Forget a request's queued send indices: the send copies them."""
+    existing = getattr(req, "disagg_send_prefetch", None)
+    if existing is None:
         return
+    entries = existing if isinstance(existing, list) else [existing]
     req.disagg_send_prefetch = None
-    req.disagg_kv_sender.drop_prefetched_send_indices()
+    if any(getattr(p, "last", True) for p in entries):
+        req.disagg_kv_sender.drop_prefetched_send_indices()
+
+
+def _take_send_prefetch(
+    scheduler: Scheduler,
+    req: Req,
+    *,
+    start_idx: int,
+    raw_target_end: int,
+    end_idx: int,
+    last: bool,
+    host_indices: bool,
+) -> Optional[_SendPrefetch]:
+    """Consume or borrow the prefetched indices matching this send range."""
+    existing = getattr(req, "disagg_send_prefetch", None)
+    if existing is None:
+        return None
+    queue = list(existing) if isinstance(existing, list) else [existing]
+    cand: Optional[_SendPrefetch] = None
+    if last:
+        req.disagg_send_prefetch = None
+        for p in queue:
+            if p.last:
+                cand = p
+    else:
+        while queue and not queue[0].last and queue[0].end < raw_target_end:
+            queue.pop(0)
+        if queue:
+            head = queue[0]
+            if not head.last and head.end == raw_target_end:
+                cand = queue.pop(0)
+            elif head.end > raw_target_end:
+                cand = head
+        req.disagg_send_prefetch = queue or None
+
+    page_size = scheduler.token_to_kv_pool_allocator.page_size
+    if not (
+        cand is not None
+        and host_indices
+        and cand.decode_prefix_len == req.disagg_decode_prefix_len
+        and start_idx >= cand.start
+        and end_idx <= cand.end
+        and (start_idx - cand.start) % page_size == 0
+        and (
+            not scheduler.enable_staging
+            or (req.disagg_decode_prefix_len - cand.start) % page_size == 0
+        )
+    ):
+        return None
+    return cand
 
 
 def max_bootstrap_input_len(*, capacity: int, page_size: int, shard_size: int) -> int:
@@ -1222,6 +1294,7 @@ class SchedulerDisaggregationPrefillMixin:
         """Release a retiring request's KV send and its metadata buffer.
         ``abort_sender`` aborts a live sender and clears its room; a failed one
         already concluded through ``failure_exception``."""
+        _drop_send_prefetch(req)
         if abort_sender and req.disagg_kv_sender is not None:
             try:
                 req.disagg_kv_sender.abort()
@@ -2662,20 +2735,26 @@ class SchedulerDisaggregationPrefillMixin:
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
         last = end_idx == transfer_input_len
+        raw_target_end = (
+            end_idx if last else _align_non_last_send_end(self, req, end_idx)
+        )
 
         if not last:
             end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
-            # if not the last send and the last page is partial, delay the last partial page to the next send
-            end_idx = end_idx - end_idx % page_size
-            if self.enable_staging:
-                # Staging identifies chunks positionally against a uniform
-                # prefetched grid, so non-last sends must end on a grid
-                # boundary; the remainder rides with the next send.
-                grid_tokens = staging_grid_tokens(
-                    get_schedule().chunked_prefill_size, page_size
-                )
-                base = req.disagg_decode_prefix_len
-                end_idx = base + ((end_idx - base) // grid_tokens) * grid_tokens
+            # Delay any partial page (or partial staging grid slot) to the next send.
+            end_idx = _align_non_last_send_end(self, req, end_idx)
+
+        sender = req.disagg_kv_sender
+        host_indices = _send_takes_host_indices(sender)
+        prefetched = _take_send_prefetch(
+            self,
+            req,
+            start_idx=start_idx,
+            raw_target_end=raw_target_end,
+            end_idx=end_idx,
+            last=last,
+            host_indices=host_indices,
+        )
 
         if end_idx < start_idx:
             logger.debug(
@@ -2685,26 +2764,6 @@ class SchedulerDisaggregationPrefillMixin:
                 end_idx,
             )
             return
-
-        sender = req.disagg_kv_sender
-        host_indices = _send_takes_host_indices(sender)
-        # Indices queued before this request's last forward launched (only for
-        # the last send, from start_send_idx then; a later page-aligned start
-        # takes their tail).
-        prefetched = getattr(req, "disagg_send_prefetch", None) if last else None
-        if prefetched is not None:
-            req.disagg_send_prefetch = None
-        if not (
-            prefetched is not None
-            and last
-            and host_indices
-            and not self.enable_staging
-            and prefetched.end == end_idx
-            and prefetched.decode_prefix_len == req.disagg_decode_prefix_len
-            and start_idx >= prefetched.start
-            and (start_idx - prefetched.start) % page_size == 0
-        ):
-            prefetched = None
 
         state_indices: Optional[List] = None
         ledger_state_indices: Optional[List] = None
@@ -2733,7 +2792,7 @@ class SchedulerDisaggregationPrefillMixin:
 
             state_types, state_indices, ledger_state_indices = (
                 prefetched.state
-                if prefetched is not None
+                if prefetched is not None and prefetched.state is not None
                 else _send_state_indices(self, req, host_indices)
             )
             computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
@@ -2770,12 +2829,14 @@ class SchedulerDisaggregationPrefillMixin:
         metadata_on_device = isinstance(buffers, MetadataBuffers) and buffers.on_device
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
+            segment_is_last = last and is_final_segment
             indices_event = None
             if prefetched is not None:
                 skip = (seg_start - prefetched.start) // page_size
-                page_indices = prefetched.pages[skip:]
-                ledger_page_indices = prefetched.ledger_pages[skip:]
-                if not metadata_on_device:
+                seg_pages = kv_to_page_num(seg_end - seg_start, page_size)
+                page_indices = prefetched.pages[skip : skip + seg_pages]
+                ledger_page_indices = prefetched.ledger_pages[skip : skip + seg_pages]
+                if not (segment_is_last and metadata_on_device):
                     indices_event = prefetched.event
             else:
                 page_indices, ledger_page_indices = _send_page_indices(
@@ -2786,7 +2847,6 @@ class SchedulerDisaggregationPrefillMixin:
                 # read too early, its unset room leaves decode waiting forever.
                 indices_event = self.device_module.Event()
                 indices_event.record(self.device_module.current_stream())
-            segment_is_last = last and is_final_segment
             # The last send goes out even when empty: it carries the metadata
             # and state, and the sender concludes on it.
             if len(page_indices) == 0 and not segment_is_last:
@@ -2862,6 +2922,7 @@ class SchedulerDisaggregationPrefillMixin:
         # The checkpoint above already handed the prefill KV to the tree; the
         # request is not finished, so the release only frees the rest.
         release_kv_cache(req, self.tree_cache, checkpoint=False)
+        _drop_send_prefetch(req)
         req.discard_unsent_output()
         req.reset_for_retract()
         req.start_send_idx = 0

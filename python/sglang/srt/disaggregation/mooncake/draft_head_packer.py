@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import queue
+from contextlib import nullcontext
 from typing import Callable, List, Optional, Tuple
 
 import msgspec
@@ -17,6 +18,8 @@ import numpy.typing as npt
 import torch
 
 from sglang.srt.disaggregation.transport.base import BufferKey, Copy
+from sglang.srt.utils import device_stream_context
+from sglang.srt.utils.device import async_h2d_tensor
 
 # Arbitrary; bounds the staging memory, not the request length.
 _MAX_PAGES_PER_BATCH = 256
@@ -115,10 +118,19 @@ class DraftHeadPacker:
         num_pages = len(src_pages)
         copies = []
         offset = 0
-        with torch.cuda.device(self._device), torch.cuda.stream(buffer.stream):
-            pages = torch.from_numpy(src_pages.astype(np.int64)).to(
-                self._device, non_blocking=True
-            )
+        pages_cpu = torch.as_tensor(src_pages, dtype=torch.int64)
+        device_ctx = (
+            torch.cuda.device(self._device)
+            if self._device.type == "cuda"
+            else nullcontext()
+        )
+        stream_ctx = (
+            device_stream_context(buffer.stream)
+            if buffer.stream is not None
+            else nullcontext()
+        )
+        with device_ctx, stream_ctx:
+            pages = async_h2d_tensor(pages_cpu, self._device)
             for job in jobs:
                 tensor = self._tensors[job.entry]
                 whole_pages = tensor.shape[0] // self._page_size * self._page_size
@@ -143,5 +155,6 @@ class DraftHeadPacker:
                 ranges[:, 2] = page_bytes
                 copies.append(Copy(src=buffer.key, dst=job.dst_key, ranges=ranges))
                 offset += num_pages * page_bytes
-            buffer.stream.synchronize()
+            if buffer.stream is not None:
+                buffer.stream.synchronize()
         return copies

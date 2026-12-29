@@ -21,7 +21,7 @@ def _copy_mla_rows_into_pack_kernel(
     src_address = tl.load(src_metadata + metadata_offset)
     src = src_address.to(pack.dtype)
     row_nbytes = tl.load(src_metadata + metadata_offset + 1)
-    pack_offset = tl.load(src_metadata + metadata_offset + 2)
+    pack_offset = tl.load(src_metadata + metadata_offset + 2) * num_rows.to(tl.int64)
     src_row_stride = tl.load(src_metadata + metadata_offset + 3)
 
     # Byte data with an 8-byte-aligned source, destination, width, and
@@ -52,13 +52,11 @@ def _copy_mla_rows_into_pack_kernel(
     tl.store(pack + pack_offset + offsets, values, mask=mask)
 
 
-def copy_mla_rows_into_pack(
+def build_mla_pack_metadata(
     kv_data_ptrs: Sequence[int],
-    row_indices: torch.Tensor,
-    pack: torch.Tensor,
     token_item_lens: Sequence[int],
     src_token_item_lens: Optional[Sequence[int]] = None,
-) -> None:
+) -> list[int]:
     if src_token_item_lens is None:
         src_token_item_lens = token_item_lens
     if not (len(kv_data_ptrs) == len(token_item_lens) == len(src_token_item_lens)):
@@ -66,23 +64,40 @@ def copy_mla_rows_into_pack(
             "KV pointers, copy widths, and source strides length mismatch: "
             f"{len(kv_data_ptrs)}, {len(token_item_lens)}, {len(src_token_item_lens)}"
         )
-    if not kv_data_ptrs:
-        return
-
-    n = int(row_indices.numel())
-    metadata = []
-    offset = 0
+    metadata: list[int] = []
+    unit_offset = 0
     for ptr, item_len, src_item_len in zip(
         kv_data_ptrs, token_item_lens, src_token_item_lens
     ):
         item_len = int(item_len)
         if item_len <= 0:
             raise ValueError(f"MLA token item length must be positive, got {item_len}")
-        metadata.extend((int(ptr), item_len, offset, int(src_item_len)))
-        offset += n * item_len
+        metadata.extend((int(ptr), item_len, unit_offset, int(src_item_len)))
+        unit_offset += item_len
+    return metadata
 
-    # Pack through uint64: an XPU USM pointer sets bit 63, which int64 rejects.
-    src_metadata = make_ptr_table(metadata, device=pack.device)
+
+def copy_mla_rows_into_pack(
+    kv_data_ptrs: Sequence[int],
+    row_indices: torch.Tensor,
+    pack: torch.Tensor,
+    token_item_lens: Sequence[int],
+    src_token_item_lens: Optional[Sequence[int]] = None,
+    *,
+    src_metadata: Optional[torch.Tensor] = None,
+) -> None:
+    if src_metadata is None:
+        metadata = build_mla_pack_metadata(
+            kv_data_ptrs, token_item_lens, src_token_item_lens
+        )
+        if not metadata:
+            return
+        # Pack through uint64: an XPU USM pointer sets bit 63, which int64 rejects.
+        src_metadata = make_ptr_table(metadata, device=pack.device)
+    elif not kv_data_ptrs:
+        return
+
+    n = int(row_indices.numel())
     max_item_len = max(int(item_len) for item_len in token_item_lens)
     grid = (len(kv_data_ptrs), triton.cdiv(n * max_item_len, 1024))
     _copy_mla_rows_into_pack_kernel[grid](

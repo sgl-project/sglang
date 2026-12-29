@@ -3,12 +3,18 @@
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import torch
 from numpy.testing import assert_array_equal
 
 from sglang.srt.disaggregation import prefill as pf
+from sglang.srt.disaggregation.common import staging_buffer as sb
+from sglang.srt.disaggregation.common.conn import CommonKVSender
+from sglang.srt.disaggregation.mooncake import draft_head_packer, tp_up_gather
+from sglang.srt.disaggregation.nixl.conn import NixlKVSender
+from sglang.srt.disaggregation.nixl.packed import PackedKVSender
 from sglang.srt.disaggregation.utils import MetadataBuffers, metadata_buffer_device
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
@@ -251,6 +257,300 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 torch.cuda.synchronize()
             self.assertEqual((ev, res.next_token_ids.tolist()), ("done", [7]))
             self.assertEqual(res.prefill_draft_host is not None, want)
+
+    def test_send_kv_minimax_index_k_zerosync(self):
+        st = pf.StateType
+        r2t = (torch.arange(256, dtype=torch.int32, device=_DEV) + 64).view(1, 256)
+        for host in (True, False):
+            s = Mock(enable_staging=False, kv_checksum_computer=None)
+            if _DEV.type == "cuda":
+                s.device_module = torch.cuda
+            a = s.token_to_kv_pool_allocator
+            a.page_size, a.translate_kv_indices_for_transfer = 64, lambda x: x
+            a.storage.wire_entries.return_value = []
+            s.req_to_token_pool.req_to_token = r2t
+            kv_args = s.disagg_prefill_bootstrap_queue.kv_manager.kv_args
+            kv_args.state_types, kv_args.state_sub_pools = [st.MINIMAX_INDEX_K], [None]
+            sender = Mock(supports_host_tensor_indices=host)
+            sender.kv_mgr = NS(kv_shard_size=1, enable_all_cp_ranks_for_transfer=False)
+            r = Mock(
+                origin_input_ids=range(256),
+                extend_end=256,
+                start_send_idx=128,
+                disagg_decode_prefix_len=128,
+                disagg_kv_sender=sender,
+                disagg_send_prefetch=None,
+                kv=NS(req_pool_idx=0),
+            )
+            with (
+                patch.object(pf, "async_d2h", wraps=pf.async_d2h) as d2h_spy,
+                patch.object(
+                    pf, "record_network_transfer", wraps=pf.record_network_transfer
+                ) as ledger_spy,
+            ):
+                pf.SchedulerDisaggregationPrefillMixin._send_kv(s, r, end_idx=256)
+            args, kw = sender.send.call_args
+            self.assertEqual(kw.get("indices_event") is not None, host)
+            self.assertEqual(d2h_spy.call_count, 2 if host else 0)
+            ledger_state = ledger_spy.call_args.kwargs["state_indices"][0]
+            if host:
+                self.assertIsInstance(ledger_state, torch.Tensor)
+                self.assertEqual(ledger_state.device, _DEV)
+                kw["indices_event"].synchronize()
+            else:
+                self.assertIsInstance(ledger_state, np.ndarray)
+            assert_array_equal(args[1][0], [3, 4])
+
+            # Invalid prefix alignment must fail even on the zero-sync _DeviceRows path.
+            r.disagg_decode_prefix_len = 100
+            with self.assertRaisesRegex(ValueError, "page-aligned"):
+                pf._send_state_indices(s, r, host)
+
+    def test_cp_and_nixl_host_tensor_indices_gating(self):
+        kv_mgr = NS(
+            sender_trace_module=None,
+            deferred_bootstrap=None,
+            update_status=Mock(),
+            enable_unified_memory=False,
+            kv_shard_size=1,
+            enable_all_cp_ranks_for_transfer=True,
+            attn_cp_size=2,
+            attn_cp_rank=1,
+            is_dummy_cp_rank=False,
+            prepare_send_state_indices=lambda s: s,
+            add_transfer_request=Mock(),
+            kv_item_lens_sum=64,
+            get_kv_replica_factor=lambda: 1,
+            kv_args=NS(state_types=[], state_item_lens=[]),
+        )
+        with get_context().override_server_args():
+            nixl_sender = NixlKVSender(kv_mgr, "127.0.0.1:8998", 77)
+            self.assertTrue(nixl_sender.supports_host_tensor_indices)
+            self.assertTrue(pf._send_takes_host_indices(nixl_sender))
+            self.assertTrue(pf._sender_takes_host_indices(nixl_sender))
+
+            nixl_sender.kv_mgr.kv_shard_size = 2
+            self.assertFalse(pf._send_takes_host_indices(nixl_sender))
+            self.assertFalse(pf._sender_takes_host_indices(nixl_sender))
+            nixl_sender.kv_mgr.kv_shard_size = 1
+
+            # CommonKVSender.send under CP slices the 1D host tensor without numpy sync.
+            nixl_sender.aux_index = 3
+            nixl_sender.num_kv_indices = 4
+            host_pages = torch.tensor([10, 11, 12, 13], dtype=torch.int32)
+            ev = object()
+            CommonKVSender.send(
+                nixl_sender, host_pages, num_kv_tokens=16, indices_event=ev
+            )
+            queued_args = nixl_sender.kv_mgr.add_transfer_request.call_args
+            sliced_pages = queued_args.args[1]
+            self.assertIsInstance(sliced_pages, torch.Tensor)
+            self.assertEqual(sliced_pages.tolist(), [12, 13])
+            self.assertEqual(queued_args.args[2], slice(2, 4))
+            self.assertIs(queued_args.kwargs["indices_event"], ev)
+
+    def test_gather_and_pack_stream_scoped_h2d_and_ptr_table_cache(self):
+        # 1. staging_buffer._gather_all_layers_torch & _gather_all_layers_triton
+        k0 = torch.arange(8 * 4 * 2, dtype=torch.float16).view(8, 4, 2)
+        v0 = (torch.arange(8 * 4 * 2, dtype=torch.float16) + 100).view(8, 4, 2)
+        raw_buf = torch.zeros(256, dtype=torch.uint8)
+        gather_stream = Mock()
+        fake_staging = NS(
+            buffer=raw_buf,
+            device=torch.device("cpu"),
+            device_module=NS(set_device=Mock()),
+            get_gather_stream=lambda: gather_stream,
+            producer_stream=lambda: Mock(),
+            get_ptr=lambda: raw_buf.data_ptr(),
+            get_size=lambda: raw_buf.numel(),
+        )
+        in_stream = False
+        events = []
+
+        class _StreamCtx:
+            def __enter__(self):
+                nonlocal in_stream
+                in_stream = True
+                events.append("enter")
+
+            def __exit__(self, *exc):
+                nonlocal in_stream
+                in_stream = False
+                events.append("exit")
+
+        def _checked_h2d(t, dev):
+            self.assertTrue(in_stream, "async_h2d_tensor ran outside gather stream")
+            events.append("h2d")
+            return (
+                sb.async_h2d_tensor.__wrapped__(t, dev)
+                if hasattr(sb.async_h2d_tensor, "__wrapped__")
+                else t.to(dev)
+            )
+
+        with (
+            patch.object(sb, "device_stream_context", lambda _s: _StreamCtx()),
+            patch.object(sb, "async_h2d_tensor", side_effect=_checked_h2d),
+        ):
+            written = sb._gather_all_layers_torch(
+                [k0], [v0], np.array([1, 3], dtype=np.int32), fake_staging, 1, 2, 2
+            )
+        self.assertEqual(events, ["enter", "h2d", "exit"])
+        per_layer = 4 * 2 * 2 * 2
+        self.assertEqual(written, 2 * per_layer)
+        gathered_k = raw_buf[:per_layer].view(torch.float16).view(4, 2, 2)
+        self.assertTrue(torch.equal(gathered_k, k0[[2, 3, 6, 7], 1:3, :]))
+
+        events.clear()
+        ptr_calls = []
+
+        def _checked_ptr_table(rows, device):
+            self.assertTrue(in_stream, "make_ptr_table ran outside gather stream")
+            ptr_calls.append(tuple(rows))
+            return torch.tensor(rows, dtype=torch.uint64, device=device).view(
+                torch.int64
+            )
+
+        kernel_mock = MagicMock()
+        with (
+            patch.object(sb, "device_stream_context", lambda _s: _StreamCtx()),
+            patch.object(sb, "async_h2d_tensor", side_effect=_checked_h2d),
+            patch.object(sb, "make_ptr_table", side_effect=_checked_ptr_table),
+            patch.object(sb, "_fused_gather_to_staging_kernel", kernel_mock),
+        ):
+            sb._gather_all_layers_triton(
+                [k0], [v0], np.array([1], dtype=np.int32), fake_staging, 0, 2, 2
+            )
+            sb._gather_all_layers_triton(
+                [k0], [v0], np.array([2], dtype=np.int32), fake_staging, 0, 2, 2
+            )
+        self.assertEqual(len(ptr_calls), 1)
+
+        # 2. PackedKVSender._gather & tp_up_gather._gather cache make_ptr_table
+        with (
+            patch(
+                "sglang.srt.disaggregation.nixl.packed.StagingBuffer",
+                return_value=fake_staging,
+            ),
+            patch(
+                "sglang.srt.disaggregation.nixl.packed.get_device",
+                return_value=NS(device="cpu"),
+            ),
+        ):
+            packer = PackedKVSender(
+                transport=Mock(),
+                layout="test",
+                gpu_id=0,
+                size_bytes=256,
+                register_memory=lambda _ptr, _size: "buf_key",
+            )
+        ptr_calls.clear()
+        with (
+            patch(
+                "sglang.srt.disaggregation.nixl.packed.device_stream_context",
+                lambda _s: _StreamCtx(),
+            ),
+            patch(
+                "sglang.srt.disaggregation.nixl.packed.async_h2d_tensor",
+                side_effect=_checked_h2d,
+            ),
+            patch.object(sb, "async_h2d_tensor", side_effect=_checked_h2d),
+            patch.object(sb, "make_ptr_table", side_effect=_checked_ptr_table),
+            patch(
+                "sglang.srt.disaggregation.nixl.packed._fused_gather_to_staging_kernel",
+                kernel_mock,
+            ),
+        ):
+            for pages in ([0, 1], [2, 3]):
+                packer._gather(
+                    src_ptrs=[0x1000, 0x2000],
+                    pages=pages,
+                    page_size=2,
+                    src_token_bytes=16,
+                    dst_token_bytes=8,
+                    head_offset_bytes=0,
+                )
+        self.assertEqual(len(ptr_calls), 1)
+
+        tp_scratch = NS(
+            buffer=raw_buf,
+            device=torch.device("cpu"),
+            device_module=NS(),
+            get_gather_stream=lambda: gather_stream,
+            producer_stream=lambda: Mock(),
+        )
+        ptr_calls.clear()
+        with (
+            patch.object(
+                tp_up_gather, "device_stream_context", lambda _s: _StreamCtx()
+            ),
+            patch.object(tp_up_gather, "async_h2d_tensor", side_effect=_checked_h2d),
+            patch.object(sb, "async_h2d_tensor", side_effect=_checked_h2d),
+            patch.object(sb, "make_ptr_table", side_effect=_checked_ptr_table),
+            patch.object(tp_up_gather, "_launch_gather") as launch_mock,
+        ):
+            tp_up_gather._gather(
+                tp_scratch,
+                src_ptrs=[0x3000, 0x4000],
+                src_items=np.array([1, 2], dtype=np.int32),
+                tokens_per_item=2,
+                src_token_bytes=16,
+                head_offset_bytes=0,
+                token_bytes=8,
+            )
+            tp_up_gather._gather(
+                tp_scratch,
+                src_ptrs=[0x3000, 0x4000],
+                src_items=np.array([0], dtype=np.int32),
+                tokens_per_item=2,
+                src_token_bytes=16,
+                head_offset_bytes=0,
+                token_bytes=8,
+            )
+        self.assertEqual(len(ptr_calls), 1)
+        self.assertEqual(launch_mock.call_count, 2)
+
+        # 3. DraftHeadPacker._pack uploads pages via async_h2d_tensor inside stream
+        draft_tensor = torch.arange(8 * 4 * 2, dtype=torch.uint8).view(8, 4, 2)
+        with patch.object(
+            draft_head_packer.torch.cuda, "Stream", return_value=gather_stream
+        ):
+            dp = draft_head_packer.DraftHeadPacker(
+                tensors=[draft_tensor],
+                page_size=2,
+                window_pages=0,
+                register=lambda regs: ["src_key"] * len(regs),
+            )
+        dp_buf = NS(
+            data=torch.zeros(64, dtype=torch.uint8),
+            stream=gather_stream,
+            key="src_key",
+        )
+        job = draft_head_packer.DraftEntryJob(
+            entry=0, dst_key="dst_key", head_start=1, num_heads=2
+        )
+        events.clear()
+        with (
+            patch.object(
+                draft_head_packer, "device_stream_context", lambda _s: _StreamCtx()
+            ),
+            patch.object(
+                draft_head_packer, "async_h2d_tensor", side_effect=_checked_h2d
+            ),
+        ):
+            copies = dp._pack(
+                buffer=dp_buf,
+                src_pages=np.array([2, 0], dtype=np.int32),
+                dst_pages=np.array([5, 7], dtype=np.int32),
+                jobs=[job],
+            )
+        self.assertEqual(events, ["enter", "h2d", "exit"])
+        self.assertEqual(len(copies), 1)
+        expected_draft = torch.cat(
+            [draft_tensor[4:6, 1:3, :], draft_tensor[0:2, 1:3, :]], dim=0
+        ).reshape(-1)
+        self.assertTrue(
+            torch.equal(dp_buf.data[: expected_draft.numel()], expected_draft)
+        )
 
 
 if __name__ == "__main__":

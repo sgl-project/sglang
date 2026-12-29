@@ -1394,19 +1394,26 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertEqual(len(last.disagg_prefill_early_send_pending), 1)
 
     def test_sender_without_host_indices_keeps_the_result_path(self):
-        # CP all-rank transfer or KV sharding reads the indices on the scheduler,
-        # which an early send right after launch would block on.
+        # KV sharding (or a sender without host-tensor support) reads indices on
+        # the scheduler, which an early send right after launch would block on;
+        # CP all-rank transfer slices by position only and stays eligible.
         self.enterContext(published_topology(pp_size=2))
         stage = _PPEarlySendScheduler(is_last_rank=False)
-        for field, value in (
-            ("enable_all_cp_ranks_for_transfer", True),
-            ("kv_shard_size", 2),
+        for target, field, value, want in (
+            ("sender", "supports_host_tensor_indices", False, False),
+            ("kv_mgr", "kv_shard_size", 2, False),
+            ("kv_mgr", "enable_all_cp_ranks_for_transfer", True, True),
         ):
             with self.subTest(field=field):
                 req = _early_req("r", 1)
-                setattr(req.disagg_kv_sender.kv_mgr, field, value)
+                obj = (
+                    req.disagg_kv_sender
+                    if target == "sender"
+                    else req.disagg_kv_sender.kv_mgr
+                )
+                setattr(obj, field, value)
                 batch = _launched([req], 1)
-                self.assertFalse(stage._pp_pd_early_send_eligible(batch, req))
+                self.assertEqual(stage._pp_pd_early_send_eligible(batch, req), want)
 
 
 class TestIntermediateChunkSend(CustomTestCase):

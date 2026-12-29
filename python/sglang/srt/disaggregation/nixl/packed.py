@@ -4,14 +4,15 @@ import numpy as np
 import torch
 import triton
 
-from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingBuffer,
     _fused_gather_to_staging_kernel,
+    cached_ptr_table,
 )
 from sglang.srt.disaggregation.nixl.transport import NixlTransferError, StridedRun
 from sglang.srt.runtime_context import get_device
 from sglang.srt.utils import device_stream_context
+from sglang.srt.utils.device import async_h2d_tensor
 
 
 def _gather_is_aligned_16(
@@ -59,7 +60,7 @@ class PackedKVSender:
         self._buffer_key = register_memory(
             self.buffer.get_ptr(), self.buffer.get_size()
         )
-        self._src_pointers: dict[tuple[int, ...], torch.Tensor] = {}
+        self._ptr_tables: dict[tuple, torch.Tensor] = {}
 
     def _gather(
         self,
@@ -73,17 +74,18 @@ class PackedKVSender:
     ):
         num_tokens = len(pages) * page_size
         tensor_bytes = num_tokens * dst_token_bytes
-        self.buffer.device_module.set_device(self.gpu_id)
+        if (
+            getattr(self.buffer, "device_module", None) is not None
+            and self.buffer.device.index is not None
+        ):
+            self.buffer.device_module.set_device(self.gpu_id)
+        pages_cpu = torch.as_tensor(pages, dtype=torch.int64)
         stream = self.buffer.get_gather_stream()
         # The transfer worker already waited for the producer; keep uploads off
         # the default stream, which prefill CUDA graph capture may be using.
         with device_stream_context(stream):
-            indices = torch.tensor(pages, dtype=torch.int64, device=self.buffer.device)
-            pointers = self._src_pointers.get(tuple(src_ptrs))
-            if pointers is None:
-                # XPU addresses set bit 63, which a plain int64 tensor rejects.
-                pointers = make_ptr_table(src_ptrs, device=self.buffer.device)
-                self._src_pointers[tuple(src_ptrs)] = pointers
+            indices = async_h2d_tensor(pages_cpu, self.buffer.device)
+            pointers = cached_ptr_table(self, src_ptrs, self.buffer.device)
             aligned_16 = _gather_is_aligned_16(
                 src_ptrs=src_ptrs,
                 staging_ptr=self.buffer.get_ptr(),

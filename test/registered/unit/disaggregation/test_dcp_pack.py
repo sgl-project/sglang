@@ -6,6 +6,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
+from sglang.kernels.ops.kvcache.pd_dcp_gather import build_mla_pack_metadata
+from sglang.srt.disaggregation.common import staging_buffer as sb
+from sglang.srt.disaggregation.common.dcp import pack as dcp_pack_mod
 from sglang.srt.disaggregation.common.dcp.pack import (
     dcp_pack_buffer_bytes,
     try_pack_dcp_src,
@@ -20,8 +23,10 @@ from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
     _drop_send_prefetch,
     _prefetch_last_send_indices,
+    _send_page_indices,
 )
 from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
@@ -226,6 +231,269 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertEqual(order, ["event", "row", "event", "send"])
 
+    def test_overlapping_inflight_chunks_preserve_each_chunks_prefetch(self):
+        """Two overlapping chunk forwards of one request must keep distinct prefetches."""
+        page_size, total = 4, 26
+        manager = SimpleNamespace(
+            enable_all_cp_ranks_for_transfer=False,
+            kv_shard_size=1,
+            kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
+        )
+        sender = SimpleNamespace(
+            supports_host_tensor_indices=True,
+            kv_mgr=manager,
+            send=Mock(),
+            prefetch_send_indices=Mock(),
+            drop_prefetched_send_indices=Mock(),
+        )
+        req = SimpleNamespace(
+            rid="chunked-overlap",
+            bootstrap_host="10.0.0.1",
+            kv=SimpleNamespace(req_pool_idx=0, cache_protected_len=total),
+            origin_input_ids=[0] * total,
+            extend_end=10,
+            start_send_idx=0,
+            disagg_decode_prefix_len=0,
+            disagg_kv_sender=sender,
+            skip_radix_cache_insert=True,
+        )
+        events = []
+        scheduler = SimpleNamespace(
+            enable_staging=False,
+            tree_cache=SimpleNamespace(
+                supports_prefix_sharing=lambda: False,
+            ),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                page_size=page_size,
+                translate_kv_indices_for_transfer=lambda x: x,
+                storage=None,
+            ),
+            # Pages 10..16 across 26 tokens.
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.arange(40, 40 + total).reshape(1, -1)
+            ),
+            # Even with metadata_on_device=True, non-last chunks write no metadata row
+            # and must keep their prefetched event instead of recording behind batch t+1.
+            disagg_metadata_buffers=Mock(spec=MetadataBuffers, on_device=True),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
+            disagg_prefill_pending_chunk_rids=set(),
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            transfer_backend=TransferBackend.NIXL,
+            kv_checksum_computer=None,
+            device_module=SimpleNamespace(
+                Event=lambda: events.append(Mock()) or events[-1],
+                current_stream=Mock(),
+            ),
+        )
+        no_unified = patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        )
+        with no_unified:
+            # Batch t launches chunk 1 (extend_end=10 -> aligned 8).
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            self.assertEqual(len(events), 1)
+            sender.prefetch_send_indices.assert_not_called()
+
+            # Before chunk 1's result is processed, batch t+1 launches chunk 2
+            # (extend_end=18 -> aligned 16, start_send_idx is still 0).
+            req.extend_end = 18
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            self.assertEqual(len(events), 2)
+            self.assertEqual(len(req.disagg_send_prefetch), 2)
+            sender.prefetch_send_indices.assert_not_called()
+
+            # Chunk 1 result runs send_kv(end_idx=10): consumes P1, keeps P2.
+            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, 10)
+            self.assertEqual(req.start_send_idx, 8)
+            self.assertEqual(len(events), 2)
+            np.testing.assert_array_equal(
+                np.asarray(sender.send.call_args.args[0]), [10, 11]
+            )
+            self.assertIs(sender.send.call_args.kwargs["indices_event"], events[0])
+            self.assertEqual(len(req.disagg_send_prefetch), 1)
+
+            # Batch t+2 launches final chunk 3 (extend_end=26, start_send_idx=8)
+            # while chunk 2 is still in flight.
+            req.extend_end = total
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            self.assertEqual(len(events), 3)
+            self.assertEqual(len(req.disagg_send_prefetch), 2)
+            sender.prefetch_send_indices.assert_called_once_with(total)
+
+            # Chunk 2 result runs send_kv(end_idx=18): slices P2 tail [8, 16), keeps P3.
+            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, 18)
+            self.assertEqual(req.start_send_idx, 16)
+            self.assertEqual(len(events), 3)
+            np.testing.assert_array_equal(
+                np.asarray(sender.send.call_args.args[0]), [12, 13]
+            )
+            self.assertIs(sender.send.call_args.kwargs["indices_event"], events[1])
+            self.assertEqual(len(req.disagg_send_prefetch), 1)
+
+            # Final chunk 3 with metadata_on_device=True records a fresh event after set_buf.
+            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+            self.assertEqual(req.start_send_idx, total)
+            self.assertIsNone(req.disagg_send_prefetch)
+            self.assertEqual(len(events), 4)
+            np.testing.assert_array_equal(
+                np.asarray(sender.send.call_args.args[0]), [14, 15, 16]
+            )
+            self.assertIs(sender.send.call_args.kwargs["indices_event"], events[3])
+
+    def test_staging_multi_segment_send_reuses_prefetched_pages_and_state(self):
+        page_size, total = 4, 22
+        manager = SimpleNamespace(
+            enable_all_cp_ranks_for_transfer=False,
+            kv_shard_size=1,
+            kv_args=SimpleNamespace(
+                state_types=[NixlKVManager.StateType.REQUEST_ROW]
+                if hasattr(NixlKVManager, "StateType")
+                else [],
+                state_sub_pools=[],
+            ),
+        )
+        from sglang.srt.disaggregation.base.conn import StateType
+
+        manager.kv_args.state_types = [StateType.REQUEST_ROW]
+        manager.kv_args.state_sub_pools = [None]
+        for on_device in (False, True):
+            sender = SimpleNamespace(
+                supports_host_tensor_indices=True,
+                kv_mgr=manager,
+                send=Mock(),
+                prefetch_send_indices=Mock(),
+                drop_prefetched_send_indices=Mock(),
+            )
+            req = SimpleNamespace(
+                rid="staged-prefetch",
+                bootstrap_host="10.0.0.1",
+                kv=SimpleNamespace(req_pool_idx=3),
+                origin_input_ids=[0] * total,
+                extend_end=total,
+                start_send_idx=0,
+                disagg_decode_prefix_len=0,
+                disagg_kv_sender=sender,
+                skip_radix_cache_insert=True,
+            )
+            events = []
+            scheduler = SimpleNamespace(
+                enable_staging=True,
+                tree_cache=SimpleNamespace(supports_prefix_sharing=lambda: False),
+                token_to_kv_pool_allocator=SimpleNamespace(
+                    page_size=page_size,
+                    translate_kv_indices_for_transfer=lambda x: x,
+                    storage=None,
+                ),
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.arange(100, 100 + 4 * 32).reshape(4, 32)
+                ),
+                disagg_metadata_buffers=Mock(spec=MetadataBuffers, on_device=on_device),
+                disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
+                disagg_prefill_pending_chunk_rids=set(),
+                disaggregation_mode=DisaggregationMode.PREFILL,
+                transfer_backend=TransferBackend.NIXL,
+                kv_checksum_computer=None,
+                device_module=SimpleNamespace(
+                    Event=lambda: events.append(Mock()) or events[-1],
+                    current_stream=Mock(),
+                ),
+            )
+            with (
+                get_context().override_server_args(chunked_prefill_size=8),
+                patch(
+                    "sglang.srt.disaggregation.prefill.get_memory",
+                    return_value=SimpleNamespace(enable_unified_memory=False),
+                ),
+            ):
+                _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+                self.assertEqual(len(events), 1)
+                SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+
+            self.assertEqual(sender.send.call_count, 3)
+            for idx, (seg_start, seg_end) in enumerate(((0, 8), (8, 16), (16, 22))):
+                call = sender.send.call_args_list[idx]
+                expected_pages, _ = _send_page_indices(
+                    scheduler, req, seg_start, seg_end, False
+                )
+                np.testing.assert_array_equal(np.asarray(call.args[0]), expected_pages)
+                if idx < 2:
+                    self.assertIsNone(call.args[1])
+                    self.assertIs(call.kwargs["indices_event"], events[0])
+                else:
+                    np.testing.assert_array_equal(call.args[1][0], [3])
+                    expected_ev = events[1] if on_device else events[0]
+                    self.assertIs(call.kwargs["indices_event"], expected_ev)
+            self.assertEqual(len(events), 2 if on_device else 1)
+
+    def test_drop_send_prefetch_on_intermediate_and_release(self):
+        manager = SimpleNamespace(
+            enable_all_cp_ranks_for_transfer=False,
+            kv_shard_size=1,
+            kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
+        )
+        sender = SimpleNamespace(
+            supports_host_tensor_indices=True,
+            kv_mgr=manager,
+            send=Mock(),
+            prefetch_send_indices=Mock(),
+            drop_prefetched_send_indices=Mock(),
+            abort=Mock(),
+            clear=Mock(),
+        )
+        req = SimpleNamespace(
+            rid="drop-check",
+            bootstrap_host="10.0.0.1",
+            kv=SimpleNamespace(req_pool_idx=0, row_rebound=None),
+            origin_input_ids=[0] * 16,
+            extend_end=8,
+            start_send_idx=0,
+            disagg_decode_prefix_len=0,
+            disagg_kv_sender=sender,
+            metadata_buffer_index=-1,
+            pending_bootstrap=False,
+        )
+        scheduler = SimpleNamespace(
+            enable_staging=False,
+            tree_cache=Mock(),
+            req_to_metadata_buffer_idx_allocator=Mock(),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                page_size=4,
+                translate_kv_indices_for_transfer=lambda x: x,
+                storage=None,
+            ),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.arange(16).reshape(1, 16)
+            ),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
+            device_module=SimpleNamespace(
+                Event=lambda: Mock(),
+                current_stream=Mock(),
+            ),
+        )
+        no_unified = patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        )
+        with no_unified:
+            # Dropping an intermediate-only prefetch does not call drop_prefetched_send_indices.
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            self.assertIsNotNone(req.disagg_send_prefetch)
+            _drop_send_prefetch(req)
+            self.assertIsNone(req.disagg_send_prefetch)
+            sender.drop_prefetched_send_indices.assert_not_called()
+
+            # release_prefill_sender drops a queued final-send prefetch and notifies sender.
+            req.extend_end = 16
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            self.assertIsNotNone(req.disagg_send_prefetch)
+            scheduler._wait_sends_drained = Mock()
+            SchedulerDisaggregationPrefillMixin.release_prefill_sender(
+                scheduler, req, abort_sender=True
+            )
+            self.assertIsNone(req.disagg_send_prefetch)
+            sender.drop_prefetched_send_indices.assert_called_once_with()
+
 
 class TestTryDcpPack(CustomTestCase):
     def test_try_pack_uses_requested_region_and_dense_indices(self):
@@ -320,6 +588,75 @@ class TestTryDcpPack(CustomTestCase):
         np.testing.assert_array_equal(indices, [0, 1])
         self.assertEqual(copy_mock.call_args.args[0], [0xA000, 0xC000])
         self.assertEqual(copy_mock.call_args.args[3], [8, 12])
+
+    def test_try_pack_streams_row_indices_and_caches_ptr_table_across_lengths(self):
+        self.assertEqual(
+            build_mla_pack_metadata([0xA000, 0xC000], [8, 12], [16, 24]),
+            [0xA000, 8, 0, 16, 0xC000, 12, 8, 24],
+        )
+        pack = torch.zeros(128, dtype=torch.uint8)
+        gather_stream = Mock()
+        buf = type(
+            "Buf",
+            (),
+            {
+                "buffer": pack,
+                "fits": lambda self, n: n <= pack.numel(),
+                "get_ptr": lambda self: 0x2000,
+                "get_size": lambda self: pack.numel(),
+                "get_gather_stream": lambda self: gather_stream,
+                "producer_stream": lambda self: Mock(),
+            },
+        )()
+        in_stream = False
+        ptr_calls = []
+
+        class _StreamCtx:
+            def __enter__(self):
+                nonlocal in_stream
+                in_stream = True
+
+            def __exit__(self, *exc):
+                nonlocal in_stream
+                in_stream = False
+
+        def _checked_h2d(t, dev):
+            self.assertTrue(in_stream, "async_h2d_tensor ran outside gather stream")
+            return t.to(dev)
+
+        def _checked_ptr_table(rows, device):
+            self.assertTrue(in_stream, "make_ptr_table ran outside gather stream")
+            ptr_calls.append(tuple(rows))
+            return torch.tensor(rows, dtype=torch.uint64, device=device).view(
+                torch.int64
+            )
+
+        with (
+            patch.object(
+                dcp_pack_mod, "device_stream_context", lambda _s: _StreamCtx()
+            ),
+            patch.object(dcp_pack_mod, "async_h2d_tensor", side_effect=_checked_h2d),
+            patch.object(sb, "async_h2d_tensor", side_effect=_checked_h2d),
+            patch.object(sb, "make_ptr_table", side_effect=_checked_ptr_table),
+            patch.object(dcp_pack_mod, "copy_mla_rows_into_pack") as copy_mock,
+        ):
+            try_pack_dcp_src(
+                pack_buffer=buf,
+                kv_data_ptrs=[0xA000, 0xC000],
+                src_token_indices=np.array([1, 3, 5, 7], dtype=np.int64),
+                token_item_lens=[8, 12],
+            )
+            try_pack_dcp_src(
+                pack_buffer=buf,
+                kv_data_ptrs=[0xA000, 0xC000],
+                src_token_indices=np.array([2, 4], dtype=np.int64),
+                token_item_lens=[8, 12],
+            )
+        self.assertEqual(len(ptr_calls), 1)
+        self.assertIs(
+            copy_mock.call_args_list[0].kwargs["src_metadata"],
+            copy_mock.call_args_list[1].kwargs["src_metadata"],
+        )
 
 
 class TestDcpTransferPlanPartitionsAcrossDecodeRanks(CustomTestCase):
