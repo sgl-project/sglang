@@ -96,6 +96,10 @@ class MuseSpark1xRMSNorm(nn.Module):
                 output_norm_gain_center_type, residual_id
             )
 
+    def effective_weight(self) -> Optional[torch.Tensor]:
+        """Public for plugins; None for a weightless norm."""
+        return self._get_effective_weight()
+
     def _get_effective_weight(self) -> Optional[torch.Tensor]:
         if self.weight is None or not self.zero_centered_gamma:
             return self.weight

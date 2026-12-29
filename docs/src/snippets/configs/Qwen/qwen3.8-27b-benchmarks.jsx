@@ -15,7 +15,7 @@
 // random dataset, ISL=1024 / OSL=1024, --random-range-ratio 1, request-rate inf,
 // max_concurrency 1/16/64, n=64/64/256 respectively) on a single GB300 GPU
 // (Blackwell Ultra SM103, 288GB HBM) on 2026-08-14. SGLang binary:
-// lmsysorg/sglang:dev resolving to commit c4271c3fe1262fc2adbd162c33b25de5255251c5.
+// lmsysorg/sglang-nightly:dev resolving to commit c4271c3fe1262fc2adbd162c33b25de5255251c5.
 // With no --attention-backend pin, that commit on GB300 resolves attention to
 // triton; a newer sglang (c7c03ec+) resolves trtllm_mha. Same binary and
 // protocol for all six cells so the numbers are apples-to-apples. MTP rows
@@ -31,7 +31,7 @@
 export const benchmarks = [
   {
     match: { hw: "gb300", variant: "default", quant: "nvfp4-fp4-head", strategy: "balanced", nodes: "single" },
-    sglang_version: "lmsysorg/sglang:dev @ c4271c3fe",
+    sglang_version: "lmsysorg/sglang-nightly:dev @ c4271c3fe",
     speed: [
       { workload: { dataset: "random", isl: 1024, osl: 1024, max_concurrency: 1, num_prompts: 64 },
         ttft_ms: 79, tpot_ms: 6.4, tokens_per_sec_per_gpu: 155 },
@@ -41,11 +41,11 @@ export const benchmarks = [
         ttft_ms: 1216, tpot_ms: 13.6, tokens_per_sec_per_gpu: 4316 },
     ],
     accuracy: { gsm8k_pct: 96.44 },
-    notes: "NVFP4 = RadixArk W4A4-0811 (private). KV auto fp8_e4m3 from ckpt-declared kv_cache_quant_algo. GSM8K fp8-KV = 96.44 / bf16-KV = 96.82 (sgl-eval, `c7c03ec`, sibling experiment on `/scratch/qwen38-w4a4-kv-ab-0814` on `qwen38-27b-nvfp4-convert-0812`); both stop_rate 100% / truncated 0% on full 1319.",
+    notes: "NVFP4 = RadixArk W4A4-0811 (private). KV auto fp8_e4m3 from ckpt-declared kv_cache_quant_algo. GSM8K fp8-KV = 96.44 / bf16-KV = 96.82 (sgl-eval `c7c03ec`, KV dtype A/B on `qwen38-27b-nvfp4-convert-0812`); both stop_rate 100% / truncated 0% on full 1319.",
   },
   {
     match: { hw: "gb300", variant: "default", quant: "nvfp4-fp4-head", strategy: "high-throughput", nodes: "single" },
-    sglang_version: "lmsysorg/sglang:dev @ c4271c3fe",
+    sglang_version: "lmsysorg/sglang-nightly:dev @ c4271c3fe",
     speed: [
       { workload: { dataset: "random", isl: 1024, osl: 1024, max_concurrency: 1, num_prompts: 64 },
         ttft_ms: 73, tpot_ms: 2.3, tokens_per_sec_per_gpu: 415 },
@@ -59,7 +59,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "gb300", variant: "default", quant: "fp8", strategy: "balanced", nodes: "single" },
-    sglang_version: "lmsysorg/sglang:dev @ c4271c3fe",
+    sglang_version: "lmsysorg/sglang-nightly:dev @ c4271c3fe",
     speed: [
       { workload: { dataset: "random", isl: 1024, osl: 1024, max_concurrency: 1, num_prompts: 64 },
         ttft_ms: 73, tpot_ms: 8.2, tokens_per_sec_per_gpu: 121 },
@@ -73,7 +73,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "gb300", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
-    sglang_version: "lmsysorg/sglang:dev @ c4271c3fe",
+    sglang_version: "lmsysorg/sglang-nightly:dev @ c4271c3fe",
     speed: [
       { workload: { dataset: "random", isl: 1024, osl: 1024, max_concurrency: 1, num_prompts: 64 },
         ttft_ms: 74, tpot_ms: 3.2, tokens_per_sec_per_gpu: 302 },
@@ -87,7 +87,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "gb300", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
-    sglang_version: "lmsysorg/sglang:dev @ c4271c3fe",
+    sglang_version: "lmsysorg/sglang-nightly:dev @ c4271c3fe",
     speed: [
       { workload: { dataset: "random", isl: 1024, osl: 1024, max_concurrency: 1, num_prompts: 64 },
         ttft_ms: 72, tpot_ms: 10.3, tokens_per_sec_per_gpu: 97 },
@@ -101,7 +101,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "gb300", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
-    sglang_version: "lmsysorg/sglang:dev @ c4271c3fe",
+    sglang_version: "lmsysorg/sglang-nightly:dev @ c4271c3fe",
     speed: [
       { workload: { dataset: "random", isl: 1024, osl: 1024, max_concurrency: 1, num_prompts: 64 },
         ttft_ms: 76, tpot_ms: 4.0, tokens_per_sec_per_gpu: 245 },

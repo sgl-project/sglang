@@ -22,7 +22,17 @@ import warnings
 from argparse import ArgumentParser
 from dataclasses import asdict, replace
 from datetime import datetime
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Type, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+)
 
 import msgspec
 import numpy as np
@@ -30,9 +40,20 @@ import requests
 from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
+from sglang.benchmark.cache_report import calculate_cache_report, print_cache_report
 from sglang.benchmark.datasets import DatasetRow, get_dataset
-from sglang.benchmark.datasets.mooncake import get_mooncake_request_over_time
-from sglang.benchmark.goodput import calculate_goodput, print_goodput
+from sglang.benchmark.datasets.mooncake import (
+    get_mooncake_request_over_time,
+    mooncake_session_rows,
+)
+from sglang.benchmark.goodput import GoodputMetrics, calculate_goodput, print_goodput
+from sglang.benchmark.result_table import (
+    Row,
+    print_end,
+    print_rows,
+    print_section,
+    print_title,
+)
 from sglang.benchmark.steady_state import (
     calculate_steady_state_metrics,
     print_steady_state_metrics,
@@ -42,11 +63,10 @@ from sglang.benchmark.traffic_args import (
     dataset_specific_args,
     validate_parsed_gsp_args,
 )
-from sglang.benchmark.traffic_metrics import calculate_metrics
+from sglang.benchmark.traffic_metrics import BenchmarkMetrics, calculate_metrics
 from sglang.benchmark.traffic_requests import (
     ASYNC_REQUEST_FUNCS,
     BACKEND_API_PATHS,
-    DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT,
     EMBEDDING_BACKENDS,
     RequestFuncInput,
     RequestFuncOutput,
@@ -56,12 +76,14 @@ from sglang.benchmark.traffic_requests import (
     call_profile_pd,
     flush_server_cache,
     get_auth_headers,
+    get_server_info,
+    server_accept_length,
     wait_for_endpoint,
 )
 from sglang.benchmark.utils import get_tokenizer, set_ulimit
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.environ import envs
-from sglang.srt.utils.network import resolve_base_url, resolve_host_port
+from sglang.srt.utils.network import resolve_base_url
 
 # Names this module defined before they moved; importing one from here warns
 # for one release.
@@ -70,7 +92,6 @@ _MOVED_NAMES = {
     "TERM_PLOTLIB_AVAILABLE": "sglang.benchmark.traffic_metrics",
     **dict.fromkeys(
         (
-            "async_request_gserver",
             "async_request_openai_chat_completions",
             "async_request_openai_completions",
             "async_request_openai_embeddings",
@@ -98,7 +119,7 @@ def __getattr__(name: str):
     return getattr(importlib.import_module(module), name)
 
 
-_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu", "mooncake"}
+_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu"}
 
 
 async def get_request(
@@ -216,39 +237,22 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
 
 
 async def benchmark(
-    backend: str,
     api_url: str,
     base_url: str,
     model_id: str,
     tokenizer: PreTrainedTokenizerBase,
     input_requests: List[Union[DatasetRow, Dict[str, Any]]],
-    request_rate: float,
-    max_concurrency: Optional[int],
-    disable_tqdm: bool,
-    lora_names: List[str],
-    lora_request_distribution: Optional[str],
-    lora_zipf_alpha: Optional[float],
     extra_request_body: Dict[str, Any],
-    profile: bool,
-    pd_separated: bool = False,
-    flush_cache: bool = False,
-    flush_cache_timeout: float = DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT,
-    warmup_requests: int = 1,
-    use_trace_timestamps: bool = False,
-    mooncake_slowdown_factor=1.0,
-    mooncake_num_rounds=1,
-    profile_prefill_url: Optional[List[str]] = None,
-    profile_decode_url: Optional[List[str]] = None,
     args: Optional[TrafficArgs] = None,
     *,
     get_request: Callable = get_request,
     calculate_metrics: Callable = calculate_metrics,
 ):
     args = args_or_global(args)
-    if backend in ASYNC_REQUEST_FUNCS:
-        request_func = ASYNC_REQUEST_FUNCS[backend]
+    if args.backend in ASYNC_REQUEST_FUNCS:
+        request_func = ASYNC_REQUEST_FUNCS[args.backend]
     else:
-        raise ValueError(f"Unknown backend: {backend}")
+        raise ValueError(f"Unknown backend: {args.backend}")
 
     is_mooncake = args.dataset_name == "mooncake"
     # Multi-turn iff prompt[0] is a valid per-round payload. Single-shot
@@ -265,11 +269,13 @@ async def benchmark(
             and _normalize_round_messages(first_prompt[0]) is not None
         )
     if is_multi_turn:
-        request_func = wrap_multi_turn_request_func(request_func, backend=backend)
+        request_func = wrap_multi_turn_request_func(request_func, backend=args.backend)
 
     # Limit concurrency
     # From https://github.com/vllm-project/vllm/pull/9390
-    semaphore = asyncio.Semaphore(max_concurrency) if max_concurrency else None
+    semaphore = (
+        asyncio.Semaphore(args.max_concurrency) if args.max_concurrency else None
+    )
 
     async def limited_request_func(request_func_input, pbar):
         if semaphore is None:
@@ -278,39 +284,18 @@ async def benchmark(
             return await request_func(request_func_input=request_func_input, pbar=pbar)
 
     # Warmup
-    print(f"Starting warmup with {warmup_requests} sequences...")
+    print(f"Starting warmup with {args.warmup_requests} sequences...")
 
     # Handle the data structure difference for the warmup request
     if is_mooncake:
-        # For mooncake, input_requests is a list of dicts.
-        # We need to build a temporary DatasetRow for the warmup phase.
-        warmup_record = input_requests[0]
-
-        # Build prompt from hash_ids, just like in the async generator
-        hash_ids = warmup_record.get("hash_ids", [])
-        prompt_text = ""
-        for hash_id in hash_ids:
-            prompt_text += f"{hash_id}" + " ".join(["hi"] * 512)
-        prompt_text += "Can you tell me a detailed story in 1000 words?"
-
-        output_len = warmup_record.get("output_length", 32)
-        prompt_len = len(tokenizer.encode(prompt_text))
-
-        # Create a temporary DatasetRow object for warmup
-        test_request = DatasetRow(
-            prompt=prompt_text,
-            prompt_len=prompt_len,
-            output_len=output_len,
-            image_data=None,  # Mooncake doesn't have image data
-        )
+        # Mooncake rows are raw trace records: warm up with the first
+        # record's first round, built as the replay below builds it.
+        test_request = next(mooncake_session_rows(input_requests[0], tokenizer, 1))
     else:
         # For all other datasets, input_requests is a list of DatasetRow objects
         test_request = input_requests[0]
 
-    if lora_names is not None and len(lora_names) != 0:
-        lora_name = lora_names[0]
-    else:
-        lora_name = None
+    lora_name = args.lora_name[0] if args.lora_name else None
 
     # Create the test input once
     test_input = RequestFuncInput(
@@ -329,7 +314,7 @@ async def benchmark(
     warmup_tasks = []
     # Keep warmup at the same concurrency as the measured run. Otherwise,
     # --warmup-requests also becomes an unbounded warmup burst.
-    for _ in range(warmup_requests):
+    for _ in range(args.warmup_requests):
         warmup_tasks.append(
             asyncio.create_task(
                 limited_request_func(
@@ -344,7 +329,9 @@ async def benchmark(
         warmup_outputs = [x for output in warmup_outputs for x in output]
 
     # Check if at least one warmup request succeeded
-    if warmup_requests > 0 and not any(output.success for output in warmup_outputs):
+    if args.warmup_requests > 0 and not any(
+        output.success for output in warmup_outputs
+    ):
         raise ValueError(
             "Warmup failed - Please make sure benchmark arguments "
             f"are correctly specified. Error: {warmup_outputs[0].error}"
@@ -358,13 +345,13 @@ async def benchmark(
     # request-local prefix reuse. vLLM exposes a different, development-mode
     # endpoint for the same purpose.
     should_flush_cache = (
-        "sglang" in backend and envs.SGLANG_IS_IN_CI.get()
-    ) or flush_cache
+        "sglang" in args.backend and envs.SGLANG_IS_IN_CI.get()
+    ) or args.flush_cache
     if should_flush_cache:
         flush_server_cache(
             base_url,
-            backend,
-            flush_cache_timeout,
+            args.backend,
+            args.flush_cache_timeout,
             args.admin_api_key,
         )
 
@@ -372,8 +359,10 @@ async def benchmark(
 
     # Build profile URLs for PD separated mode (do this once at the beginning)
     pd_profile_urls = []
-    if profile and pd_separated:
-        pd_profile_urls = build_profile_urls(profile_prefill_url, profile_decode_url)
+    if args.profile and args.pd_separated:
+        pd_profile_urls = build_profile_urls(
+            args.profile_prefill_url, args.profile_decode_url
+        )
         if not pd_profile_urls:
             print(
                 "Warning: PD separated mode requires --profile-prefill-url or --profile-decode-url"
@@ -381,8 +370,8 @@ async def benchmark(
             print("Skipping profiler start. Please specify worker URLs for profiling.")
 
     # Start profiler
-    if profile:
-        if pd_separated:
+    if args.profile:
+        if args.pd_separated:
             if pd_profile_urls:
                 await call_profile_pd(pd_profile_urls, "start", args)
         else:
@@ -397,53 +386,32 @@ async def benchmark(
     benchmark_start_time = time.perf_counter()
     tasks: List[asyncio.Task] = []
     pbar_total = len(input_requests)
-    if (
-        backend == "sglang" and is_mooncake
-    ):  # Assuming mooncake is mainly for sglang or similar backends
+    if is_mooncake:
         print("Using time-based Mooncake request scheduler, ignoring --request-rate.")
         request_generator = get_mooncake_request_over_time(
-            input_requests, tokenizer, mooncake_slowdown_factor, mooncake_num_rounds
+            input_requests,
+            tokenizer,
+            args.mooncake_slowdown_factor,
+            args.mooncake_num_rounds,
         )
         print(
-            f"Starting Mooncake trace replay. Sessions: {len(input_requests)}, Rounds per session: {mooncake_num_rounds}. Slowdown factor: {mooncake_slowdown_factor}"
+            f"Starting Mooncake trace replay. Sessions: {len(input_requests)}, Rounds per session: {args.mooncake_num_rounds}. Slowdown factor: {args.mooncake_slowdown_factor}"
         )
         pbar_total *= args.mooncake_num_rounds
     else:
         request_generator = get_request(
             input_requests,
-            request_rate,
-            use_trace_timestamps=use_trace_timestamps,
-            slowdown_factor=mooncake_slowdown_factor,
+            args.request_rate,
+            use_trace_timestamps=args.use_trace_timestamps,
+            slowdown_factor=args.mooncake_slowdown_factor,
         )
 
-    # Prepare LoRA request distribution parameters
-    if lora_request_distribution == "distinct":
-        lora_idx = 0
-    elif lora_request_distribution == "skewed":
-        weights = np.array([lora_zipf_alpha**-i for i in range(len(lora_names))])
-        lora_probs = weights / np.sum(weights)
-    else:
-        lora_idx = None
-        lora_probs = None
-
-    pbar = None if disable_tqdm else tqdm(total=pbar_total)
+    sampled_lora_names = args.sample_lora_names() if args.lora_name else None
+    pbar = None if args.disable_tqdm else tqdm(total=pbar_total)
     benchmark_requests: List[DatasetRow] = []
     async for request in request_generator:
         benchmark_requests.append(request)
-        if lora_names is not None and len(lora_names) != 0:
-            if lora_request_distribution == "uniform":
-                lora_name = random.choice(lora_names)
-            elif lora_request_distribution == "distinct":
-                lora_name = lora_names[lora_idx]
-                lora_idx = (lora_idx + 1) % len(lora_names)
-            else:
-                assert lora_request_distribution == "skewed", (
-                    f"Unexpected lora_request_distribution: {lora_request_distribution}. Expected 'skewed'."
-                )
-
-                lora_name = np.random.choice(lora_names, p=lora_probs)
-        else:
-            lora_name = None
+        lora_name = next(sampled_lora_names) if sampled_lora_names is not None else None
 
         # Merge global extra_request_body with per-request extras
         # Per-request parameters take precedence over global ones
@@ -473,8 +441,8 @@ async def benchmark(
         outputs = [x for output in outputs for x in output]
 
     # Stop profiler (only if profile_steps was not provided, as it auto-stops)
-    if profile and args.profile_steps is None:
-        if pd_separated:
+    if args.profile and args.profile_steps is None:
+        if args.pd_separated:
             if pd_profile_urls:
                 await call_profile_pd(pd_profile_urls, "stop", args)
         else:
@@ -489,27 +457,13 @@ async def benchmark(
     if pbar is not None:
         pbar.close()
 
-    if "sglang" in backend:
-        server_info = requests.get(
-            base_url + "/server_info", headers=get_auth_headers()
-        )
-        if server_info.status_code == 200:
-            server_info_json = server_info.json()
-            if "decode" in server_info_json:
-                server_info_json = server_info_json["decode"][0]
-            if (
-                "internal_states" in server_info_json
-                and server_info_json["internal_states"]
-            ):
-                accept_length = server_info_json["internal_states"][0].get(
-                    "avg_spec_accept_length", None
-                )
-            else:
-                accept_length = None
-        else:
-            accept_length = None
-    else:
-        accept_length = None
+    server_info = None
+    if "sglang" in args.backend:
+        try:
+            server_info = get_server_info(base_url)
+        except requests.HTTPError:
+            pass  # A server without /server_info: the run is reported without it.
+    accept_length = server_accept_length(server_info) if server_info else None
 
     # Compute metrics and print results
     benchmark_duration = time.perf_counter() - benchmark_start_time
@@ -519,7 +473,7 @@ async def benchmark(
         outputs=outputs,
         dur_s=benchmark_duration,
         tokenizer=tokenizer,
-        backend=backend,
+        backend=args.backend,
         accept_length=accept_length,
         plot_throughput=args.plot_throughput,
     )
@@ -542,253 +496,78 @@ async def benchmark(
             # No successful request or no window: still report the full run.
             print(f"Steady-state report skipped: {e}")
 
-    print("\n{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
-    print("{:<40} {:<10}".format("Backend:", backend))
-    print(
-        "{:<40} {:<10}".format(
-            "Traffic request rate:", "trace" if use_trace_timestamps else request_rate
-        )
+    cache_report = calculate_cache_report(outputs) if args.cache_report else None
+    print_traffic_result(
+        args,
+        metrics,
+        benchmark_duration=benchmark_duration,
+        accept_length=accept_length,
+        goodput=goodput,
+        cache_report=cache_report,
     )
-    print(
-        "{:<40} {:<10}".format(
-            "Max request concurrency:",
-            max_concurrency if max_concurrency else "not set",
-        )
-    )
-    print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
-    print("{:<40} {:<10.2f}".format("Benchmark duration (s):", benchmark_duration))
-    print("{:<40} {:<10}".format("Total input tokens:", metrics.total_input))
-    print("{:<40} {:<10}".format("Total input text tokens:", metrics.total_input_text))
-    if args.dataset_name in ["image", "mmmu"]:
-        print(
-            "{:<40} {:<10}".format(
-                "Total input vision tokens:", metrics.total_input_vision
-            )
-        )
-    is_embedding = backend in EMBEDDING_BACKENDS
-    if not is_embedding:
-        print("{:<40} {:<10}".format("Total generated tokens:", metrics.total_output))
-        print(
-            "{:<40} {:<10}".format(
-                "Total generated tokens (retokenized):",
-                metrics.total_output_retokenized,
-            )
-        )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Request throughput (req/s):", metrics.request_throughput
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Input token throughput (tok/s):", metrics.input_throughput
-        )
-    )
-    if not is_embedding:
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Output token throughput (tok/s):", metrics.output_throughput
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Peak output token throughput (tok/s):",
-                metrics.max_output_tokens_per_s,
-            )
-        )
-    print(
-        "{:<40} {:<10}".format(
-            "Peak concurrent requests:", metrics.max_concurrent_requests
-        )
-    )
-    if not is_embedding:
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Total token throughput (tok/s):", metrics.total_throughput
-            )
-        )
-    print("{:<40} {:<10.2f}".format("Concurrency:", metrics.concurrency))
-    if accept_length:
-        print("{:<40} {:<10.2f}".format("Accept length:", accept_length))
-    if goodput:
-        print_goodput(goodput)
-    print("{s:{c}^{n}}".format(s="End-to-End Latency", n=50, c="-"))
-    print(
-        "{:<40} {:<10.2f}".format("Mean E2E Latency (ms):", metrics.mean_e2e_latency_ms)
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Median E2E Latency (ms):", metrics.median_e2e_latency_ms
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format("P90 E2E Latency (ms):", metrics.p90_e2e_latency_ms)
-    )
-    print(
-        "{:<40} {:<10.2f}".format("P95 E2E Latency (ms):", metrics.p95_e2e_latency_ms)
-    )
-    print(
-        "{:<40} {:<10.2f}".format("P99 E2E Latency (ms):", metrics.p99_e2e_latency_ms)
-    )
-    if not is_embedding:
-        print("{s:{c}^{n}}".format(s="Time to First Token", n=50, c="-"))
-        print("{:<40} {:<10.2f}".format("Mean TTFT (ms):", metrics.mean_ttft_ms))
-        print("{:<40} {:<10.2f}".format("Median TTFT (ms):", metrics.median_ttft_ms))
-        print("{:<40} {:<10.2f}".format("P90 TTFT (ms):", metrics.p90_ttft_ms))
-        print("{:<40} {:<10.2f}".format("P95 TTFT (ms):", metrics.p95_ttft_ms))
-        print("{:<40} {:<10.2f}".format("P99 TTFT (ms):", metrics.p99_ttft_ms))
-        print(
-            "{s:{c}^{n}}".format(
-                s="Time per Output Token (excl. 1st token)", n=50, c="-"
-            )
-        )
-        print("{:<40} {:<10.2f}".format("Mean TPOT (ms):", metrics.mean_tpot_ms))
-        print("{:<40} {:<10.2f}".format("Median TPOT (ms):", metrics.median_tpot_ms))
-        print("{:<40} {:<10.2f}".format("P90 TPOT (ms):", metrics.p90_tpot_ms))
-        print("{:<40} {:<10.2f}".format("P95 TPOT (ms):", metrics.p95_tpot_ms))
-        print("{:<40} {:<10.2f}".format("P99 TPOT (ms):", metrics.p99_tpot_ms))
-        print("{s:{c}^{n}}".format(s="Inter-Token Latency", n=50, c="-"))
-        print("{:<40} {:<10.2f}".format("Mean ITL (ms):", metrics.mean_itl_ms))
-        print("{:<40} {:<10.2f}".format("Median ITL (ms):", metrics.median_itl_ms))
-        print("{:<40} {:<10.2f}".format("P90 ITL (ms):", metrics.p90_itl_ms))
-        print("{:<40} {:<10.2f}".format("P95 ITL (ms):", metrics.p95_itl_ms))
-        print("{:<40} {:<10.2f}".format("P99 ITL (ms):", metrics.p99_itl_ms))
-        print("{:<40} {:<10.2f}".format("Max ITL (ms):", metrics.max_itl_ms))
-    if args.cache_report:
-        total_prompt_tokens = 0
-        total_cached = 0
-        total_device = total_host = total_storage = 0
-        storage_backend_name = None
-        has_details = False
-        for o in outputs:
-            if not o.success:
-                continue
-            total_prompt_tokens += o.prompt_len
-            total_cached += o.cached_tokens
-            if o.cached_tokens_details:
-                has_details = True
-                total_device += o.cached_tokens_details.get("device") or 0
-                total_host += o.cached_tokens_details.get("host") or 0
-                s = o.cached_tokens_details.get("storage") or 0
-                if s:
-                    total_storage += s
-                    storage_backend_name = o.cached_tokens_details.get(
-                        "storage_backend"
-                    )
-        hit_rate = (
-            total_cached / total_prompt_tokens * 100 if total_prompt_tokens > 0 else 0.0
-        )
-
-        print("{s:{c}^{n}}".format(s="Cache Hit Details", n=50, c="-"))
-        print("{:<40} {:<10}".format("Total prompt tokens:", total_prompt_tokens))
-        print("{:<40} {:<10}".format("Total cached tokens:", total_cached))
-        if has_details and total_cached > 0:
-            print("{:<40} {:<10}".format("  Device:", total_device))
-            print("{:<40} {:<10}".format("  Host:", total_host))
-            if total_storage > 0:
-                label = (
-                    f"  Storage ({storage_backend_name}):"
-                    if storage_backend_name
-                    else "  Storage:"
-                )
-                print("{:<40} {:<10}".format(label, total_storage))
-        print("{:<40} {:.1f}%".format("Cache hit rate:", hit_rate))
-        if has_details and total_cached > 0:
-            device_pct = total_device / total_cached * 100
-            host_pct = total_host / total_cached * 100
-            print("{:<40} {:.1f}%".format("  Device:", device_pct))
-            print("{:<40} {:.1f}%".format("  Host:", host_pct))
-            if total_storage > 0:
-                storage_pct = total_storage / total_cached * 100
-                label = (
-                    f"  Storage ({storage_backend_name}):"
-                    if storage_backend_name
-                    else "  Storage:"
-                )
-                print("{:<40} {:.1f}%".format(label, storage_pct))
-    print("=" * 50)
     if steady_state is not None:
         print_steady_state_metrics(steady_state)
 
-    resp = requests.get(base_url + "/server_info", headers=get_auth_headers())
-    server_info = resp.json() if resp.status_code == 200 else None
+    result = {
+        # Arguments
+        "tag": args.tag,
+        "backend": args.backend,
+        "dataset_name": args.dataset_name,
+        "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
+        "max_concurrency": args.max_concurrency,
+        **dataset_specific_args(args),
+        # Information
+        "server_info": server_info,
+        # Results
+        "duration": benchmark_duration,
+        "completed": metrics.completed,
+        "total_input_tokens": metrics.total_input,
+        "total_input_text_tokens": metrics.total_input_text,
+        "total_input_vision_tokens": metrics.total_input_vision,
+        "total_output_tokens": metrics.total_output,
+        "total_output_tokens_retokenized": metrics.total_output_retokenized,
+        "request_throughput": metrics.request_throughput,
+        "input_throughput": metrics.input_throughput,
+        "output_throughput": metrics.output_throughput,
+        "total_throughput": metrics.total_throughput,
+        "mean_e2e_latency_ms": metrics.mean_e2e_latency_ms,
+        "median_e2e_latency_ms": metrics.median_e2e_latency_ms,
+        "std_e2e_latency_ms": metrics.std_e2e_latency_ms,
+        "p90_e2e_latency_ms": metrics.p90_e2e_latency_ms,
+        "p95_e2e_latency_ms": metrics.p95_e2e_latency_ms,
+        "p99_e2e_latency_ms": metrics.p99_e2e_latency_ms,
+        "mean_ttft_ms": metrics.mean_ttft_ms,
+        "median_ttft_ms": metrics.median_ttft_ms,
+        "std_ttft_ms": metrics.std_ttft_ms,
+        "p90_ttft_ms": metrics.p90_ttft_ms,
+        "p95_ttft_ms": metrics.p95_ttft_ms,
+        "p99_ttft_ms": metrics.p99_ttft_ms,
+        "mean_tpot_ms": metrics.mean_tpot_ms,
+        "median_tpot_ms": metrics.median_tpot_ms,
+        "std_tpot_ms": metrics.std_tpot_ms,
+        "p90_tpot_ms": metrics.p90_tpot_ms,
+        "p95_tpot_ms": metrics.p95_tpot_ms,
+        "p99_tpot_ms": metrics.p99_tpot_ms,
+        "mean_itl_ms": metrics.mean_itl_ms,
+        "median_itl_ms": metrics.median_itl_ms,
+        "std_itl_ms": metrics.std_itl_ms,
+        "p90_itl_ms": metrics.p90_itl_ms,
+        "p95_itl_ms": metrics.p95_itl_ms,
+        "p99_itl_ms": metrics.p99_itl_ms,
+        "concurrency": metrics.concurrency,
+        "accept_length": accept_length,
+        "max_output_tokens_per_s": metrics.max_output_tokens_per_s,
+        "max_concurrent_requests": metrics.max_concurrent_requests,
+    }
 
-    if (
-        metrics.median_ttft_ms is not None
-        and metrics.mean_itl_ms is not None
-        and metrics.output_throughput is not None
-    ):
-        result = {
-            # Arguments
-            "tag": args.tag,
-            "backend": args.backend,
-            "dataset_name": args.dataset_name,
-            "request_rate": "trace" if use_trace_timestamps else request_rate,
-            "max_concurrency": max_concurrency,
-            **dataset_specific_args(args),
-            # Information
-            "server_info": server_info,
-            # Results
-            "duration": benchmark_duration,
-            "completed": metrics.completed,
-            "total_input_tokens": metrics.total_input,
-            "total_input_text_tokens": metrics.total_input_text,
-            "total_input_vision_tokens": metrics.total_input_vision,
-            "total_output_tokens": metrics.total_output,
-            "total_output_tokens_retokenized": metrics.total_output_retokenized,
-            "request_throughput": metrics.request_throughput,
-            "input_throughput": metrics.input_throughput,
-            "output_throughput": metrics.output_throughput,
-            "total_throughput": metrics.total_throughput,
-            "mean_e2e_latency_ms": metrics.mean_e2e_latency_ms,
-            "median_e2e_latency_ms": metrics.median_e2e_latency_ms,
-            "std_e2e_latency_ms": metrics.std_e2e_latency_ms,
-            "p90_e2e_latency_ms": metrics.p90_e2e_latency_ms,
-            "p95_e2e_latency_ms": metrics.p95_e2e_latency_ms,
-            "p99_e2e_latency_ms": metrics.p99_e2e_latency_ms,
-            "mean_ttft_ms": metrics.mean_ttft_ms,
-            "median_ttft_ms": metrics.median_ttft_ms,
-            "std_ttft_ms": metrics.std_ttft_ms,
-            "p90_ttft_ms": metrics.p90_ttft_ms,
-            "p95_ttft_ms": metrics.p95_ttft_ms,
-            "p99_ttft_ms": metrics.p99_ttft_ms,
-            "mean_tpot_ms": metrics.mean_tpot_ms,
-            "median_tpot_ms": metrics.median_tpot_ms,
-            "std_tpot_ms": metrics.std_tpot_ms,
-            "p90_tpot_ms": metrics.p90_tpot_ms,
-            "p95_tpot_ms": metrics.p95_tpot_ms,
-            "p99_tpot_ms": metrics.p99_tpot_ms,
-            "mean_itl_ms": metrics.mean_itl_ms,
-            "median_itl_ms": metrics.median_itl_ms,
-            "std_itl_ms": metrics.std_itl_ms,
-            "p90_itl_ms": metrics.p90_itl_ms,
-            "p95_itl_ms": metrics.p95_itl_ms,
-            "p99_itl_ms": metrics.p99_itl_ms,
-            "concurrency": metrics.concurrency,
-            "accept_length": accept_length,
-            "max_output_tokens_per_s": metrics.max_output_tokens_per_s,
-            "max_concurrent_requests": metrics.max_concurrent_requests,
-        }
+    if goodput:
+        result.update(msgspec.structs.asdict(goodput))
 
-        if goodput:
-            result.update(msgspec.structs.asdict(goodput))
+    if steady_state is not None:
+        result["steady_state"] = asdict(steady_state)
 
-        if steady_state is not None:
-            result["steady_state"] = asdict(steady_state)
-
-        if args.cache_report:
-            result["cache_report"] = {
-                "total_prompt_tokens": total_prompt_tokens,
-                "total_cached_tokens": total_cached,
-                "cache_hit_rate_pct": round(hit_rate, 2),
-                "device_cached_tokens": total_device if has_details else None,
-                "host_cached_tokens": total_host if has_details else None,
-                "storage_cached_tokens": (total_storage if total_storage > 0 else None),
-                "storage_backend": storage_backend_name,
-            }
-    else:
-        print(f"Error running benchmark for request rate: {request_rate}")
-        print("-" * 30)
+    if cache_report is not None:
+        result["cache_report"] = cache_report
 
     # Determine output file name
     if args.output_file:
@@ -832,6 +611,99 @@ async def benchmark(
         file.write(json.dumps(result_for_dump) + "\n")
 
     return result | result_details
+
+
+def _latency_rows(
+    metrics: BenchmarkMetrics, key: str, name: str, stats: Tuple[str, ...]
+) -> List[Row]:
+    """One row per statistic of a latency, read from `<stat>_<key>_ms`, e.g. `p90_ttft_ms`."""
+    return [
+        (
+            f"{stat.capitalize()} {name} (ms):",
+            getattr(metrics, f"{stat}_{key}_ms"),
+            ".2f",
+        )
+        for stat in stats
+    ]
+
+
+def print_traffic_result(
+    args: TrafficArgs,
+    metrics: BenchmarkMetrics,
+    *,
+    benchmark_duration: float,
+    accept_length: Optional[float],
+    goodput: Optional[GoodputMetrics],
+    cache_report: Optional[Dict[str, Any]],
+) -> None:
+    generates = args.backend not in EMBEDDING_BACKENDS
+    rows = [
+        ("Backend:", args.backend, ""),
+        (
+            "Traffic request rate:",
+            "trace" if args.use_trace_timestamps else args.request_rate,
+            "",
+        ),
+        (
+            "Max request concurrency:",
+            args.max_concurrency if args.max_concurrency else "not set",
+            "",
+        ),
+        ("Successful requests:", metrics.completed, ""),
+        ("Benchmark duration (s):", benchmark_duration, ".2f"),
+        ("Total input tokens:", metrics.total_input, ""),
+        ("Total input text tokens:", metrics.total_input_text, ""),
+    ]
+    if args.dataset_name in ["image", "mmmu"]:
+        rows.append(("Total input vision tokens:", metrics.total_input_vision, ""))
+    if generates:
+        rows.append(("Total generated tokens:", metrics.total_output, ""))
+        rows.append(
+            (
+                "Total generated tokens (retokenized):",
+                metrics.total_output_retokenized,
+                "",
+            )
+        )
+    rows.append(("Request throughput (req/s):", metrics.request_throughput, ".2f"))
+    rows.append(("Input token throughput (tok/s):", metrics.input_throughput, ".2f"))
+    if generates:
+        rows.append(
+            ("Output token throughput (tok/s):", metrics.output_throughput, ".2f")
+        )
+        rows.append(
+            (
+                "Peak output token throughput (tok/s):",
+                metrics.max_output_tokens_per_s,
+                ".2f",
+            )
+        )
+    rows.append(("Peak concurrent requests:", metrics.max_concurrent_requests, ""))
+    if generates:
+        rows.append(
+            ("Total token throughput (tok/s):", metrics.total_throughput, ".2f")
+        )
+    rows.append(("Concurrency:", metrics.concurrency, ".2f"))
+    if accept_length:
+        rows.append(("Accept length:", accept_length, ".2f"))
+
+    print_title("Serving Benchmark Result")
+    print_rows(rows)
+    if goodput:
+        print_goodput(goodput)
+    percentiles = ("mean", "median", "p90", "p95", "p99")
+    print_section("End-to-End Latency")
+    print_rows(_latency_rows(metrics, "e2e_latency", "E2E Latency", percentiles))
+    if generates:
+        print_section("Time to First Token")
+        print_rows(_latency_rows(metrics, "ttft", "TTFT", percentiles))
+        print_section("Time per Output Token (excl. 1st token)")
+        print_rows(_latency_rows(metrics, "tpot", "TPOT", percentiles))
+        print_section("Inter-Token Latency")
+        print_rows(_latency_rows(metrics, "itl", "ITL", percentiles + ("max",)))
+    if cache_report is not None:
+        print_cache_report(cache_report)
+    print_end()
 
 
 def has_chat_template(tokenizer) -> bool:
@@ -899,6 +771,12 @@ def run_benchmark(
             "`--tokenize-prompt` only compatible with `--backend sglang` currently"
         )
 
+    if args.dataset_name == "mooncake" and args.backend != "sglang":
+        raise ValueError(
+            "--dataset-name mooncake replays its trace with --backend sglang only, "
+            f"got --backend {args.backend}."
+        )
+
     # Set url
     if args.port is None:
         args.port = {
@@ -909,22 +787,16 @@ def run_benchmark(
             "vllm": 8000,
             "vllm-embedding": 8000,
             "trt": 8000,
-            "gserver": 9988,
             "truss": 8080,
         }.get(args.backend, 30000)
 
     # Base URL the client sends to: --base-url if given, else http://host:port
-    # (IPv6-correct). gserver uses the scheme-less host:port form instead.
+    # (IPv6-correct).
     base_url = resolve_base_url(args.base_url, args.host, args.port)
 
     model_url = f"{base_url}/v1/models"
 
-    if args.backend == "gserver":
-        # gRPC server takes a bare host:port, not an http URL.
-        api_url = resolve_host_port(args.base_url, args.host, args.port)
-        args.model = args.model or "default"
-    else:
-        api_url = f"{base_url}{BACKEND_API_PATHS[args.backend]}"
+    api_url = f"{base_url}{BACKEND_API_PATHS[args.backend]}"
 
     if args.backend == "trt" and args.model is None:
         print("Please provide a model using `--model` when using `trt` backend.")
@@ -932,7 +804,7 @@ def run_benchmark(
 
     # Wait for server to be ready
     if args.ready_check_timeout_sec > 0:
-        health_url = model_url if args.backend not in ("trt", "gserver") else base_url
+        health_url = model_url if args.backend != "trt" else base_url
         if not wait_for_endpoint(health_url, args.ready_check_timeout_sec):
             print(f"Server at {health_url} is not ready. Exiting.")
             sys.exit(1)
@@ -972,19 +844,11 @@ def run_benchmark(
             "`--tokenize-prompt` not compatible with image dataset"
         )
 
-    if args.lora_request_distribution in ["distinct", "skewed"]:
-        assert args.lora_name is not None and len(args.lora_name) > 1, (
-            "More than 1 LoRA adapter must be specified via --lora-name to use 'distinct' or 'skewed' request distribution."
-        )
-
-    assert args.lora_zipf_alpha > 1, (
-        f"Got invalid value for --lora-zipf-alpha of {args.lora_zipf_alpha}. It must be greater than 1."
-    )
+    args.validate_lora()
 
     print(f"{args}\n")
 
     # Read dataset
-    backend = args.backend
     model_id = args.served_model_name or args.model
     tokenizer_id = args.tokenizer
     if tokenizer_id is None:
@@ -1008,42 +872,14 @@ def run_benchmark(
         )
     input_requests = get_dataset(args, tokenizer, model_id)
 
-    # Prepare LoRA arguments
-    lora_request_distribution = (
-        args.lora_request_distribution if args.lora_name is not None else None
-    )
-
-    lora_zipf_alpha = (
-        args.lora_zipf_alpha
-        if args.lora_name is not None and args.lora_request_distribution == "skewed"
-        else None
-    )
-
     return asyncio.run(
         benchmark(
-            backend=backend,
             api_url=api_url,
             base_url=base_url,
             model_id=model_id,
             tokenizer=tokenizer,
             input_requests=input_requests,
-            request_rate=args.request_rate,
-            max_concurrency=args.max_concurrency,
-            disable_tqdm=args.disable_tqdm,
-            lora_names=args.lora_name,
-            lora_request_distribution=lora_request_distribution,
-            lora_zipf_alpha=lora_zipf_alpha,
             extra_request_body=extra_request_body,
-            profile=args.profile,
-            pd_separated=args.pd_separated,
-            flush_cache=args.flush_cache,
-            flush_cache_timeout=args.flush_cache_timeout,
-            warmup_requests=args.warmup_requests,
-            use_trace_timestamps=args.use_trace_timestamps,
-            mooncake_slowdown_factor=args.mooncake_slowdown_factor,
-            mooncake_num_rounds=args.mooncake_num_rounds,
-            profile_prefill_url=args.profile_prefill_url,
-            profile_decode_url=args.profile_decode_url,
             args=args,
             get_request=get_request,
             calculate_metrics=calculate_metrics,

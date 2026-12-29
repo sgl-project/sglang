@@ -236,6 +236,61 @@ class TestHFTransformersLoading(unittest.TestCase):
                 self.assertEqual(batch["input_ids"].tolist(), [[3, 3, 3, 3, 5]])
                 self.assertEqual(batch["attention_mask"].tolist(), [[1, 1, 1, 1, 1]])
 
+    def write_remote_processor_checkpoint(self):
+        """Write a checkpoint whose processor only the manual fallback can build.
+
+        Its preprocessor_config.json names a built-in processor_class plus an
+        auto_map.AutoProcessor module, and neither declares a feature extractor
+        this model type maps to. The module creates a marker file on import.
+        """
+        self.write_multimodal_config()
+        self.make_tokenizer().save_pretrained(self.model_path)
+        Path(self.model_path, "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "processor_class": "Wav2Vec2Processor",
+                    "auto_map": {"AutoProcessor": "processing_custom.CustomProcessor"},
+                }
+            )
+        )
+        marker = Path(self.model_path, "imported")
+        Path(self.model_path, "processing_custom.py").write_text(
+            f"open({str(marker)!r}, 'w').close()\n\n"
+            "from transformers import ProcessorMixin\n\n\n"
+            "class CustomProcessor(ProcessorMixin):\n"
+            "    def __init__(self, feature_extractor=None, tokenizer=None):\n"
+            "        self.feature_extractor = feature_extractor\n"
+            "        self.tokenizer = tokenizer\n"
+        )
+        return marker
+
+    def test_processor_fallback_does_not_import_untrusted_checkpoint_code(self):
+        # The built-in processor_class sends AutoProcessor down its local branch
+        # past its trust check. Its feature extractor then fails to resolve, and
+        # the manual fallback imported auto_map.AutoProcessor without checking.
+        marker = self.write_remote_processor_checkpoint()
+
+        with self.assertRaisesRegex(ValueError, "trust_remote_code"):
+            get_processor(
+                self.model_path, trust_remote_code=False, local_files_only=True
+            )
+        self.assertFalse(marker.exists())
+
+    def test_processor_fallback_builds_trusted_checkpoint_processor(self):
+        marker = self.write_remote_processor_checkpoint()
+
+        processor = get_processor(
+            self.model_path, trust_remote_code=True, local_files_only=True
+        )
+        self.addCleanup(unpatch_tokenizer, processor.tokenizer)
+
+        self.assertTrue(marker.exists())
+        self.assertEqual(type(processor).__name__, "CustomProcessor")
+        self.assertEqual(
+            processor.tokenizer.encode("hello world", add_special_tokens=False),
+            [5, 6],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
