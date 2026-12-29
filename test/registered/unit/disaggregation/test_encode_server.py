@@ -34,6 +34,7 @@ from sglang.srt.disaggregation.encoder.server import (
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -444,8 +445,6 @@ class TestEncoderCacheIdentity(CustomTestCase):
             forward.assert_called_once()
             self.assertEqual(len(encoder.mm_cache), 1)
 
-        from sglang.srt.runtime_context import get_context
-
         override = get_context().override_server_args(enable_prefix_mm_cache=True)
         override.install()
         try:
@@ -764,6 +763,17 @@ class TestMooncakeTransferShutdown(CustomTestCase):
 
 
 class TestEncoderWorkerPlugins(CustomTestCase):
+    def test_dp_rejects_unknown_video_decoder_before_spawn(self):
+        """An unknown backend must stop the DP parent before it starts workers."""
+        with (
+            get_context().override_server_args(
+                dp_size=2, video_decoder_backend="missing_backend"
+            ) as server_args,
+            patch.object(encoder_runtime.mp, "get_context", side_effect=AssertionError),
+            self.assertRaisesRegex(ValueError, "missing_backend"),
+        ):
+            encoder_runtime.launch_dp_runtime(server_args)
+
     def test_workers_load_general_plugins_before_serving(self):
         events = []
 
