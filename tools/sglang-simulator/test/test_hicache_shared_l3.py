@@ -265,7 +265,15 @@ def test_cross_process_live_visibility_and_clear(tmp_path: Path):
                     pp1_a.on_offline_clock(0.0, starting=True)
                     assert pp1_a.set("pp1_early_page")
                     parent_store.on_offline_clock(20.0)
-                    pp1_a.on_offline_clock(0.0)
+                    # An L3 read on #pp1 publishes query_clock to #pp1's frontier row.
+                    assert pp1_a.exists("pp1_early_page")
+                    assert (
+                        conn.execute(
+                            "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
+                            ("/tmp/rep_a#pp1",),
+                        ).fetchone()[0]
+                        == 20.0
+                    )
                     pp1_a.on_offline_clock(0.0, finished=True)
                 parent_store.on_offline_clock(20.0, finished=True)
                 StateManager.set_global_clock(5.0)

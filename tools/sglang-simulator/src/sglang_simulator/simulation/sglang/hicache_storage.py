@@ -518,9 +518,9 @@ class MockHiCacheStorage(HiCacheStorage):
     ) -> None:
         if not self._offline_coord_active:
             return
-        base_id, stage_id = self._stage_ids()
-        if stage_id == base_id:
-            self.on_offline_clock(query_clock)
+        base_id, _ = self._stage_ids()
+        pp_prefix = f"{base_id}#pp"
+        self.on_offline_clock(query_clock)
         wait_start = time.time()
         slept = False
         sleep_s = 0.0005
@@ -528,8 +528,9 @@ class MockHiCacheStorage(HiCacheStorage):
             while True:
                 rows = conn.execute(
                     "SELECT instance_id, clock, owner_pid FROM hicache_clock_frontier "
-                    "WHERE instance_id != ? AND instance_id NOT LIKE ? AND finished = 0",
-                    (base_id, f"{base_id}#pp%"),
+                    "WHERE instance_id != ? AND SUBSTR(instance_id, 1, ?) != ? "
+                    "AND finished = 0",
+                    (base_id, len(pp_prefix), pp_prefix),
                 ).fetchall()
                 if not rows:
                     return
