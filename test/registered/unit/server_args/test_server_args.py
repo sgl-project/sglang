@@ -303,7 +303,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
             os.environ,
             {"SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION": "0"},
         ):
-            os.environ.pop("SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE", None)
+            os.environ.pop("SGLANG_OPT_MOE_LOCALITY_DOMAIN", None)
             self.assertEqual(
                 self.resolve(platform="sm107").moe_runner_backend,
                 "flashinfer_prims_ts",
@@ -322,8 +322,8 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 ).moe_runner_backend,
                 "flashinfer_trtllm",
             )
-            # Localized MoE explicitly disabled -> trtllm.
-            os.environ["SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE"] = "0"
+            # Locality domain explicitly disabled -> trtllm.
+            os.environ["SGLANG_OPT_MOE_LOCALITY_DOMAIN"] = "0"
             self.assertEqual(
                 self.resolve(platform="sm107").moe_runner_backend,
                 "flashinfer_trtllm",
@@ -331,7 +331,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         # Default per-token activation (unset -> True) skips FP4 localization -> trtllm.
         with patch.dict(os.environ):
             os.environ.pop("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION", None)
-            os.environ.pop("SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE", None)
+            os.environ.pop("SGLANG_OPT_MOE_LOCALITY_DOMAIN", None)
             self.assertEqual(
                 self.resolve(platform="sm107").moe_runner_backend,
                 "flashinfer_trtllm",

@@ -36,11 +36,9 @@ pytestmark = pytest.mark.skipif(
 
 
 def _has_domains():
-    from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
-        _localized_moe_streams,
-    )
+    from sglang.srt.layers.moe.locality_domain import get_locality_domain_streams
 
-    return _localized_moe_streams(torch.cuda.current_device()) is not None
+    return get_locality_domain_streams(torch.cuda.current_device()) is not None
 
 
 needs_domains = pytest.mark.skipif(
@@ -52,16 +50,20 @@ needs_domains = pytest.mark.skipif(
 
 
 def _layer(use_prims_ts, localized=False):
-    from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
-        _localize_fp4_moe_weights,
-    )
+    from sglang.srt.layers.moe.locality_domain import localize_moe_weights
 
     torch.manual_seed(0)
     layer = make_fp4_experts(
         use_prims_ts=use_prims_ts, weights=make_fp4_weight_tensors()
     )
     if localized:
-        _localize_fp4_moe_weights(layer)
+        layer.localized_moe = localize_moe_weights(
+            layer.gate_up_proj,
+            layer.down_proj,
+            w13_scale=layer.gate_up_proj_weight_scale,
+            w2_scale=layer.down_proj_weight_scale,
+            use_prims_ts=use_prims_ts,
+        )
     return layer
 
 
@@ -244,14 +246,19 @@ def test_bf16_prims_ts_matches_trtllm_bitwise(bf16_layers, num_tokens, packed):
 
 @pytest.fixture(scope="module")
 def bf16_localized_layers(bf16_layers):
+    from sglang.srt.layers.moe.locality_domain import localize_moe_weights
+
     trtllm_layer, layer = bf16_layers
     free = torch.cuda.mem_get_info()[0]
-    layer._localize_weights()
-    assert layer.prims_ts_resources is not None
+    layer.localized_moe = localize_moe_weights(
+        layer.gate_up_proj, layer.down_proj, use_prims_ts=True
+    )
+    assert layer.localized_moe is not None
+    assert layer.localized_moe.prims_ts_resources is not None
     # One copy: the shards are views of the full MajorK weights.
     assert torch.cuda.mem_get_info()[0] >= free - (64 << 20)
     assert torch.equal(
-        layer.localized_moe_weights[1]["gemm1_weights"], layer.gate_up_proj[:, INTER:]
+        layer.localized_moe.shards[1]["gemm1_weights"], layer.gate_up_proj[:, INTER:]
     )
     return trtllm_layer, layer
 

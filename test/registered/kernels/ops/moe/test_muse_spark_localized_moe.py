@@ -28,11 +28,9 @@ MAX_TOKENS = 512
 def _streams():
     if not torch.cuda.is_available():
         return None
-    from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
-        _localized_moe_streams,
-    )
+    from sglang.srt.layers.moe.locality_domain import get_locality_domain_streams
 
-    return _localized_moe_streams(torch.cuda.current_device())
+    return get_locality_domain_streams(torch.cuda.current_device())
 
 
 pytestmark = pytest.mark.skipif(
@@ -45,6 +43,19 @@ def _layer():
     params = make_fp4_weight_tensors()
     layer = make_fp4_experts(use_prims_ts=False, weights=params)
     return layer, params
+
+
+def _localize_layer(layer):
+    from sglang.srt.layers.moe.locality_domain import localize_moe_weights
+
+    layer.localized_moe = localize_moe_weights(
+        layer.gate_up_proj,
+        layer.down_proj,
+        w13_scale=layer.gate_up_proj_weight_scale,
+        w2_scale=layer.down_proj_weight_scale,
+        use_prims_ts=layer.use_prims_ts,
+        existing=layer.localized_moe,
+    )
 
 
 def _moe(weights, inputs, **localized):
@@ -67,13 +78,10 @@ def _run(weights, num_tokens, **localized):
 
 @pytest.fixture(scope="module")
 def localized_layer():
-    from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
-        _localize_fp4_moe_weights,
-    )
-
     torch.manual_seed(0)
     layer, original = _layer()
-    _localize_fp4_moe_weights(layer)
+    _localize_layer(layer)
+    assert layer.localized_moe is not None
     return layer, original
 
 
@@ -119,7 +127,7 @@ def test_localized_routing_metadata_matches_stock(localized_layer, num_tokens):
     assert tile_n_spy.call_count == 1
     assert (
         tile_n_spy.call_args.kwargs["localized_sm_count"]
-        == layer.localized_moe_sm_count
+        == layer.localized_moe.sm_count
     )
     weights = {name: layer.get_parameter(name) for name in original}
     ref = run_fp4_routed_moe(
@@ -155,13 +163,10 @@ def test_localized_graph_replay_with_new_inputs(localized_layer, num_tokens):
 
 
 def test_reload_keeps_addresses_and_graphs():
-    from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
-        _localize_fp4_moe_weights,
-    )
-
     torch.manual_seed(1)
     layer, _ = _layer()
-    _localize_fp4_moe_weights(layer)
+    _localize_layer(layer)
+    assert layer.localized_moe is not None
     names = (
         "gate_up_proj",
         "gate_up_proj_weight_scale",
@@ -171,7 +176,7 @@ def test_reload_keeps_addresses_and_graphs():
     weights = {name: layer.get_parameter(name) for name in names}
 
     def addresses():
-        shards = [t for shard in layer.localized_moe_weights for t in shard.values()]
+        shards = [t for shard in layer.localized_moe.shards for t in shard.values()]
         return [t.data_ptr() for t in (*weights.values(), *shards)]
 
     before = addresses()
@@ -183,10 +188,18 @@ def test_reload_keeps_addresses_and_graphs():
     fresh = make_fp4_weight_tensors()
     for name, tensor in fresh.items():
         layer.get_parameter(name).data.copy_(tensor)
-    _localize_fp4_moe_weights(layer)
+    _localize_layer(layer)
     assert addresses() == before
     graph.replay()
     assert torch.equal(captured, _moe(fresh, static))
+
+
+def test_env_disable_skips_localization(monkeypatch):
+    monkeypatch.setenv("SGLANG_OPT_MOE_LOCALITY_DOMAIN", "0")
+    layer, _ = _layer()
+    _localize_layer(layer)
+    assert layer.localized_moe is None
+    assert layer._localized_moe_kwargs(128) == {}
 
 
 @pytest.mark.parametrize("num_tokens", [1, 8, MAX_TOKENS + 1, 4096])

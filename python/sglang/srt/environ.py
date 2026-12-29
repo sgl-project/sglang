@@ -1938,6 +1938,9 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Split routed MoE weights and execution across SM107's two locality domains
+    # whenever eligible (no-op on other GPUs; set =0 to disable on SM107).
+    SGLANG_OPT_MOE_LOCALITY_DOMAIN = EnvBool(True)
 
     # ===================================================================
     # DeepGEMM Mega MoE
@@ -2632,9 +2635,6 @@ class Envs:
     # ===================================================================
     # Muse Spark Hopper (SM90) kernels; off: the stock paths.
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
-    # Split decode routed experts across the GPU's two locality domains (SM107;
-    # no-op on other GPUs).
-    SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE = EnvBool(True)
     # FP8 Q (per-tensor dynamic scale) for full-layer extend of >= 256 tokens.
     SGLANG_ROCM_MUSE_EXTEND_FP8_Q = EnvBool(True)
     # Target verify full layers on FP8 Q / K MFMA and FP8 P (the prefill FP8 path's numerics); =0 keeps exact BF16.

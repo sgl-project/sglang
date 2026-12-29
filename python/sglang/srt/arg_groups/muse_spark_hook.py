@@ -127,7 +127,7 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
         )
         if (
             platform.device_capability == (10, 7)
-            and envs.SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE.get()
+            and envs.SGLANG_OPT_MOE_LOCALITY_DOMAIN.get()
             and per_token_off
             and cfg.moe_a2a_backend in (None, "none")
         ):

@@ -43,6 +43,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.distributed import moe_tensor_model_parallel_all_reduce
+from sglang.srt.layers.moe.locality_domain import LocalizedMoeWeights
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xRMSNorm,
@@ -74,11 +75,6 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
-# Below MIN the localized TRT-LLM MoE's domain fork/join cancels the local
-# weight reads; above MAX compute dominates (flashinfer_prims_ts runs every
-# call partitioned).
-_LOCALIZED_TRTLLM_MOE_MIN_TOKENS = 16
-_LOCALIZED_TRTLLM_MOE_MAX_TOKENS = 512
 
 # Measured range: decode up to c = 128 with 8 draft tokens.
 _ROUTING_METADATA_MAX_TOKENS = 1024
@@ -232,11 +228,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # prims_ts reads the same TRT-LLM weight layout.
         self.use_prims_ts = self.moe_runner_backend.is_flashinfer_prims_ts()
-        self.localized_moe_weights: Optional[list[dict]] = None
-        self.localized_moe_streams = None
-        self.localized_moe_sm_count: Optional[int] = None
-        self.prims_ts_shards = None
-        self.prims_ts_resources = None
+        self.localized_moe: Optional[LocalizedMoeWeights] = None
         if self.use_prims_ts and capability not in ((10, 0), (10, 3), (10, 7)):
             raise ValueError(
                 "--moe-runner-backend flashinfer_prims_ts needs an SM100, SM103 or "
@@ -712,28 +704,18 @@ class MuseSpark1xFp4Experts(nn.Module):
 
     def _localized_moe_kwargs(self, num_tokens: int) -> dict:
         """FlashInfer's localized-MoE arguments when this call runs localized."""
-        shards = self.localized_moe_weights
-        if (
-            self.use_prims_ts
-            or shards is None
-            or not (
-                _LOCALIZED_TRTLLM_MOE_MIN_TOKENS
-                <= num_tokens
-                <= _LOCALIZED_TRTLLM_MOE_MAX_TOKENS
-            )
-        ):
+        if self.use_prims_ts or self.localized_moe is None:
             return {}
-        return dict(
-            localized_weights=shards,
-            localized_streams=self.localized_moe_streams,
-            localized_sm_count=self.localized_moe_sm_count,
-        )
+        return self.localized_moe.trtllm_kwargs(num_tokens)
 
     def _routed_moe_op(self):
         """The FlashInfer routed MoE op; each takes the TRT-LLM arguments."""
         if self.use_prims_ts:
             # Localized layers run every call partitioned over the two domains.
-            if self.prims_ts_resources is not None:
+            if (
+                self.localized_moe is not None
+                and self.localized_moe.prims_ts_resources is not None
+            ):
                 return self._prims_ts_partitioned_moe
             from flashinfer.fused_moe import prims_ts_fp4_block_scale_routed_moe
 
@@ -758,10 +740,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         localized shards instead of the full weights."""
         from flashinfer.fused_moe import prims_ts_fp4_block_scale_moe_partitioned
 
+        assert self.localized_moe is not None and self.localized_moe.prims_ts_shards is not None
         topk_ids, topk_weights = (
             topk_ids if isinstance(topk_ids, tuple) else (topk_ids, None)
         )
-        w13, sf13, w2, sf2 = self.prims_ts_shards
+        w13, sf13, w2, sf2 = self.localized_moe.prims_ts_shards
         return prims_ts_fp4_block_scale_moe_partitioned(
             routing_logits=None,
             topk_ids=topk_ids,
@@ -770,7 +753,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             gemm1_weights_scale=sf13,
             gemm2_weights=w2,
             gemm2_weights_scale=sf2,
-            partition_resources=self.prims_ts_resources,
+            partition_resources=self.localized_moe.prims_ts_resources,
             partition_strategy="tp_n_tp_n",
             **kwargs,
         )
@@ -814,11 +797,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         extra_kwargs: dict = {}
         if self.use_prims_ts:
             routing_tile_n = prims_ts_fp4_block_scale_moe_routing_tile_n
-            if self.prims_ts_resources is not None:
-                gemm1_weights, gemm1_weights_scale, w2, _ = self.prims_ts_shards
+            if (
+                self.localized_moe is not None
+                and self.localized_moe.prims_ts_resources is not None
+            ):
+                assert self.localized_moe.prims_ts_shards is not None
+                gemm1_weights, gemm1_weights_scale, w2, _ = (
+                    self.localized_moe.prims_ts_shards
+                )
                 extra_kwargs = dict(
                     gemm2_weights=w2,
-                    partition_resources=self.prims_ts_resources,
+                    partition_resources=self.localized_moe.prims_ts_resources,
                     partition_strategy="tp_n_tp_n",
                 )
         elif (
