@@ -105,7 +105,7 @@ class NpuWeightTransport:
         peers = [r for r in range(len(metadata)) if r != self.rank]
         for peer in peers:
             peer_host, peer_device, _ = identities[peer]
-            if peer_host == host and peer_device != device:
+            if peer_host == host:
                 if not _call(self.rt.device_can_access_peer, device, peer_device):
                     raise RuntimeError(
                         f"NPU DWDP: no peer access to device {peer_device}"
