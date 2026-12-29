@@ -5,7 +5,7 @@ import os
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing, suppress
 from fractions import Fraction
 from functools import lru_cache
 
@@ -131,29 +131,43 @@ def save_video_pyav(
         (height + macro_block_size - 1) // macro_block_size * macro_block_size
     )
     rate = Fraction(str(fps))
-    with av.open(save_file_path, mode="w", format="mp4") as container:
-        video_stream = container.add_stream("libx264", rate=rate)
-        video_stream.width = output_width
-        video_stream.height = output_height
-        video_stream.pix_fmt = "yuv420p"
-        video_stream.options = {
-            "preset": x264_preset or X264_PRESET,
-            "crf": str(int((1 - quality / 10.0) * 51)),
-        }
-        if audio is not None and audio.size:
-            if not audio_sample_rate:
-                raise ValueError("audio output requires a sample rate")
-            # Encode audio first so muxing need not retain the entire video
-            # while waiting for the audio stream's initial packets.
-            _encode_audio(container, audio, audio_sample_rate)
+    while True:
+        with ExitStack() as stack:
+            container = stack.enter_context(
+                av.open(save_file_path, mode="w", format="mp4")
+            )
+            video_stream = container.add_stream("libx264", rate=rate)
+            video_stream.width = output_width
+            video_stream.height = output_height
+            video_stream.pix_fmt = "yuv420p"
+            video_stream.options = {
+                "preset": x264_preset or X264_PRESET,
+                "crf": str(int((1 - quality / 10.0) * 51)),
+            }
+            if audio is not None and audio.size:
+                try:
+                    if not audio_sample_rate:
+                        raise ValueError("audio output requires a sample rate")
+                    # Encode audio first so the muxer can interleave video as it arrives.
+                    _encode_audio(container, audio, audio_sample_rate)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to encode MP4 audio, saving silent video: %s", exc
+                    )
+                    # Discard the container, which may already contain AAC packets.
+                    with suppress(av.FFmpegError):
+                        stack.close()
+                    audio = None
+                    continue
 
-        with closing(
-            _iter_prepared_frames(frames, output_width, output_height)
-        ) as prepared:
-            for index, frame in enumerate(prepared):
-                frame.pts = index
-                frame.time_base = 1 / rate
-                for packet in video_stream.encode(frame):
-                    container.mux(packet)
-        for packet in video_stream.encode():
-            container.mux(packet)
+            with closing(
+                _iter_prepared_frames(frames, output_width, output_height)
+            ) as prepared:
+                for index, frame in enumerate(prepared):
+                    frame.pts = index
+                    frame.time_base = 1 / rate
+                    for packet in video_stream.encode(frame):
+                        container.mux(packet)
+            for packet in video_stream.encode():
+                container.mux(packet)
+            return
