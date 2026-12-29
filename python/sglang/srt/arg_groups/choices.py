@@ -3,6 +3,7 @@
 import argparse
 from typing import Any, Callable, Optional
 
+from sglang.srt.disaggregation import registry as transfer_registry
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
 
 LOAD_FORMAT_CHOICES = [
@@ -187,14 +188,7 @@ DETERMINISTIC_ATTENTION_BACKEND_CHOICES = [
     "triton",
 ]
 
-DISAGG_TRANSFER_BACKEND_CHOICES = [
-    "mooncake",
-    "nixl",
-    "ascend",
-    "fake",
-    "mori",
-    "mooncake_tcp",
-]
+DISAGG_TRANSFER_BACKEND_CHOICES = transfer_registry.TRANSFER_BACKEND_CHOICES
 
 GRAMMAR_BACKEND_CHOICES = ["xgrammar", "outlines", "llguidance", "none"]
 

@@ -35,8 +35,7 @@ from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.registry import (
-    TransferBackendClasses,
-    load_transfer_backend,
+    get_transfer_backend_loader,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -1221,13 +1220,14 @@ class TransferBackend(Enum):
     ASCEND = "ascend"
     FAKE = "fake"
 
-    @classmethod
-    def resolve(cls, name: str) -> ResolvedTransferBackend:
-        plugin = load_transfer_backend(name)
-        return plugin if plugin is not None else cls(name)
+    @staticmethod
+    def resolve(name: str) -> ResolvedTransferBackend:
+        get_transfer_backend_loader(name)
+        return _BUILTIN_BACKENDS.get(name, name)
 
 
-ResolvedTransferBackend = TransferBackend | TransferBackendClasses
+_BUILTIN_BACKENDS = {backend.value: backend for backend in TransferBackend}
+ResolvedTransferBackend = TransferBackend | str
 
 
 class KVClassType(Enum):
@@ -1270,86 +1270,19 @@ def get_kv_class(
     if class_type == KVClassType.KVARGS:
         return KVArgs
 
-    if isinstance(transfer_backend, TransferBackendClasses):
-        class_mapping = {
-            KVClassType.MANAGER: transfer_backend.manager,
-            KVClassType.SENDER: transfer_backend.sender,
-            KVClassType.RECEIVER: transfer_backend.receiver,
-            KVClassType.BOOTSTRAP_SERVER: transfer_backend.bootstrap_server,
-        }
-    elif transfer_backend == TransferBackend.MOONCAKE:
-        from sglang.srt.disaggregation.mooncake import (
-            MooncakeKVBootstrapServer,
-            MooncakeKVManager,
-            MooncakeKVReceiver,
-            MooncakeKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: MooncakeKVManager,
-            KVClassType.SENDER: MooncakeKVSender,
-            KVClassType.RECEIVER: MooncakeKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: MooncakeKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.MORI:
-        from sglang.srt.disaggregation.mori import (
-            MoriKVBootstrapServer,
-            MoriKVManager,
-            MoriKVReceiver,
-            MoriKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: MoriKVManager,
-            KVClassType.SENDER: MoriKVSender,
-            KVClassType.RECEIVER: MoriKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: MoriKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.ASCEND:
-        from sglang.srt.disaggregation.ascend import (
-            AscendKVBootstrapServer,
-            AscendKVManager,
-            AscendKVReceiver,
-            AscendKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: AscendKVManager,
-            KVClassType.SENDER: AscendKVSender,
-            KVClassType.RECEIVER: AscendKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: AscendKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.NIXL:
-        from sglang.srt.disaggregation.nixl import (
-            NixlKVBootstrapServer,
-            NixlKVManager,
-            NixlKVReceiver,
-            NixlKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: NixlKVManager,
-            KVClassType.SENDER: NixlKVSender,
-            KVClassType.RECEIVER: NixlKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: NixlKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.FAKE:
-        from sglang.srt.disaggregation.fake import (
-            FakeKVManager,
-            FakeKVReceiver,
-            FakeKVSender,
-        )
-
-        # No bootstrap server: the fake backend never registers one.
-        class_mapping = {
-            KVClassType.MANAGER: FakeKVManager,
-            KVClassType.SENDER: FakeKVSender,
-            KVClassType.RECEIVER: FakeKVReceiver,
-        }
-    else:
-        raise ValueError(f"Unsupported transfer backend: {transfer_backend}")
-
-    return class_mapping.get(class_type)
+    name = (
+        transfer_backend.value
+        if isinstance(transfer_backend, TransferBackend)
+        else transfer_backend
+    )
+    loader = get_transfer_backend_loader(name)
+    classes = loader()
+    return {
+        KVClassType.MANAGER: classes.manager,
+        KVClassType.SENDER: classes.sender,
+        KVClassType.RECEIVER: classes.receiver,
+        KVClassType.BOOTSTRAP_SERVER: classes.bootstrap_server,
+    }[class_type]
 
 
 def _get_cp_rank_page_bounds(

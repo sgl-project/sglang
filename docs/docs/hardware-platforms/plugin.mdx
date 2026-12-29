@@ -976,7 +976,9 @@ sglang serve --model-path <model> [options]
 
 ### Prefill-decode transfer backends
 
-A general plugin can add a name to `--disaggregation-transfer-backend`.
+Built-in backends and general plugins use the same registry to populate
+`--disaggregation-transfer-backend`. The `mooncake_tcp` CLI alias still
+selects Mooncake.
 Install the package on both prefill and decode workers and select the same
 backend on both sides. Using the entry point from the quick start, define
 the following functions in `my_general_plugin/__init__.py`.
@@ -1005,7 +1007,7 @@ def load_backend():
     )
 ```
 
-SGLang caches the loader result in each process that resolves the backend.
+SGLang caches the loader result in each process that requests backend classes.
 Keep native imports in the loader and initialize device resources in the
 manager. The manager, sender, and receiver follow the interfaces in
 `sglang.srt.disaggregation.common.conn` and share SGLang's `KVArgs`.
