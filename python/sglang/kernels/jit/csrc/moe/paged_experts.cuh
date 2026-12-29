@@ -32,7 +32,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace {
+namespace sglang {
 
 // The decision is latency bound: it moves the residency state (4.5 KB at E=512/K=400) and the T
 // routed ids, so stage them block-wide rather than one dependent load per 32 scalars on warp 0.
@@ -522,28 +522,44 @@ void paged_experts_decide(
     tvm::ffi::TensorView count,
     tvm::ffi::TensorView run_ids,
     tvm::ffi::TensorView run_w,
-    int64_t host_ids) {
-  using namespace sglang::host;
-  using sglang::kDLGPU;
+    bool host_ids) {
+  using namespace host;
 
-  SymbolicSize E = {"num_experts"}, K = {"num_slots"}, T = {"num_entries"}, One = {"one"};
+  SymbolicSize E = {"num_experts"}, K = {"num_slots"}, T = {"num_entries"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
-  TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_slot);
-  TensorMatcher({K})
+  TensorMatcher({E})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(expert_slot);
+  TensorMatcher({K})  //
       .with_dtype<int32_t>()
       .with_device<kDLGPU>(device_)
       .verify(slot_expert)
       .verify(slot_lastuse)
       .verify(src)
       .verify(dst);
-  TensorMatcher({T}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(topk).verify(run_ids);
-  TensorMatcher({T}).with_dtype<float>().with_device<kDLGPU>(device_).verify(weights).verify(run_w);
-  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(step).verify(count);
-  RuntimeCheck(T.unwrap() <= K.unwrap(), "paged_experts_decide needs at most K routed entries, got ", T.unwrap());
+  TensorMatcher({T})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(topk)
+      .verify(run_ids);
+  TensorMatcher({T})  //
+      .with_dtype<float>()
+      .with_device<kDLGPU>(device_)
+      .verify(weights)
+      .verify(run_w);
+  TensorMatcher({1})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(step)
+      .verify(count);
+
+  const auto e = E.unwrap(), k = K.unwrap(), t = T.unwrap();
+  CHECK_HOST(t <= k) << t << ' ' << k;
 
   // The kernel stages expert_slot[E], slot_expert[K], slot_lastuse[K], topk[T], miss[T], step[1], count[1].
-  const int smem_bytes = static_cast<int>((E.unwrap() + 2 * K.unwrap() + 2 * T.unwrap() + 2) * sizeof(int32_t));
+  const auto smem_bytes = (e + 2 * k + 2 * t + 2) * sizeof(int32_t);
 #ifndef USE_ROCM
   if (smem_bytes > 48 * 1024) {
     // Past the default 48 KB reservation: opt in once per device to the device maximum, not the
@@ -557,9 +573,9 @@ void paged_experts_decide(
       paged_experts_decide_kernel,
       static_cast<const int32_t*>(topk.data_ptr()),
       static_cast<const float*>(weights.data_ptr()),
-      static_cast<int>(T.unwrap()),
-      static_cast<int>(E.unwrap()),
-      static_cast<int>(K.unwrap()),
+      static_cast<int>(t),
+      static_cast<int>(e),
+      static_cast<int>(k),
       static_cast<int32_t*>(step.data_ptr()),
       static_cast<int32_t*>(slot_expert.data_ptr()),
       static_cast<int32_t*>(expert_slot.data_ptr()),
@@ -569,7 +585,7 @@ void paged_experts_decide(
       static_cast<int32_t*>(count.data_ptr()),
       static_cast<int32_t*>(run_ids.data_ptr()),
       static_cast<float*>(run_w.data_ptr()),
-      host_ids != 0);
+      host_ids);
 }
 
 void paged_experts_gather(
@@ -579,23 +595,22 @@ void paged_experts_gather(
     tvm::ffi::TensorView src,
     tvm::ffi::TensorView dst,
     tvm::ffi::TensorView count,
-    int64_t blocks) {
-  using namespace sglang::host;
-  using sglang::kDLGPU;
+    int32_t blocks) {
+  using namespace host;
 
-  SymbolicSize P = {"num_tensors"}, K = {"num_slots"}, One = {"one"};
+  SymbolicSize P = {"num_tensors"}, K = {"num_slots"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
   TensorMatcher({P}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(hosts).verify(gpus).verify(row_bytes);
   TensorMatcher({K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(src).verify(dst);
-  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(count);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(count);
 
   // Decode pages few experts per step, so launch cost matters more than link saturation: a
   // 2048x512 grid saturates the link better but measured 5% slower end to end (Qwen3-30B, K=90, RTX 5070 Ti).
   // An empty plan exits at once. A copy beside compute (pre-copy) takes a narrow grid: 32 blocks
   // overlap a layer's compute 0.88-0.95 at -1.6 % bandwidth, 256 blocks 0.32 (RTX 5070 Ti).
-  RuntimeCheck(blocks >= 1 && blocks <= 4096, "paged_experts_gather: blocks out of range: ", blocks);
-  LaunchKernel(static_cast<int>(blocks), 256, device_.unwrap())(
+  CHECK_HOST(blocks >= 1 && blocks <= 4096) << blocks;
+  LaunchKernel(blocks, 256, device_.unwrap())(
       paged_experts_gather_kernel,
       static_cast<const int64_t*>(hosts.data_ptr()),
       static_cast<const int64_t*>(gpus.data_ptr()),
@@ -613,15 +628,14 @@ void paged_experts_rows_to_slots(
     tvm::ffi::TensorView rows,
     tvm::ffi::TensorView slots,
     tvm::ffi::TensorView count) {
-  using namespace sglang::host;
-  using sglang::kDLGPU;
+  using namespace host;
 
-  SymbolicSize P = {"num_tensors"}, N = {"num_pairs"}, One = {"one"};
+  SymbolicSize P = {"num_tensors"}, N = {"num_pairs"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
   TensorMatcher({P}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(hosts).verify(gpus).verify(row_bytes);
   TensorMatcher({N}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(rows).verify(slots);
-  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(count);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(count);
 
   LaunchKernel(256, 256, device_.unwrap())(
       paged_experts_rows_to_slots_kernel,
@@ -647,36 +661,37 @@ void paged_experts_tiered_plan(
     int64_t publish_row_address,
     int64_t publish_flag_address,
     int64_t row_len) {
-  using namespace sglang::host;
-  using sglang::kDLGPU;
+  using namespace host;
 
-  SymbolicSize K = {"num_slots"}, One = {"one"}, E = {"num_experts"}, R = {"num_rows"}, Three = {"three"};
+  SymbolicSize K = {"num_slots"}, R = {"num_rows"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
   TensorMatcher({K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(src).verify(dst).verify(rows_out);
-  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(count).verify(clock);
-  TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_row);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(count).verify(clock);
+  TensorMatcher({-1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_row);
   TensorMatcher({R}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(row_expert).verify(row_stamp);
-  TensorMatcher({Three, K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(doorbell);
-  const int k = static_cast<int>(K.unwrap());
-  RuntimeCheck(k <= 1024, "paged experts: more slots than one block has threads");
+  TensorMatcher({3, K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(doorbell);
+
+  const auto k = K.unwrap();
+  CHECK_HOST(k >= 1 && k <= 1024) << k;
   if (publish_row_address != 0) {
     // The kernel publishes `row_len` int32 from doorbell's first entry: that must be the whole
     // state row [doorbell 3K | expert_row E | row_expert R | row_stamp R | clock 1], laid out
     // contiguously in the matched tensors.
     const auto ptr = [](const tvm::ffi::TensorView t) { return static_cast<const int32_t*>(t.data_ptr()); };
-    const auto e = E.unwrap(), r = R.unwrap();
+    const auto e = expert_row.size(0), r = R.unwrap();
     const auto row = ptr(doorbell);
-    CHECK_HOST(publish_flag_address != 0) << "paged experts: a publish needs the flag";
+    CHECK_HOST(static_cast<uintptr_t>(publish_row_address) % alignof(int32_t) == 0);
+    CHECK_HOST(publish_flag_address != 0 && static_cast<uintptr_t>(publish_flag_address) % alignof(int32_t) == 0);
     CHECK_HOST(
         row_len == 3 * k + e + 2 * r + 1 && ptr(expert_row) == row + 3 * k && ptr(row_expert) == row + 3 * k + e &&
         ptr(row_stamp) == row + 3 * k + e + r && ptr(clock) == row + 3 * k + e + 2 * r)
-        << "paged experts: a publish needs the state row [doorbell, expert_row, row_expert, row_stamp, clock] "
-        << "contiguous from doorbell, got row_len " << row_len << " for K=" << k << " E=" << e << " R=" << r;
+        << row_len << ' ' << k << ' ' << e << ' ' << r;
   }
   // The missing flags and the rows first, so the step can publish its disk misses before it copies
   // its host-row hits (paged_experts_rows_to_slots over rows_out).
-  LaunchKernel(1, (k + 31) / 32 * 32, device_.unwrap())(
+  const auto threads = static_cast<int>((k + 31) / 32 * 32);
+  LaunchKernel(1, threads, device_.unwrap())(
       paged_experts_tiered_update_kernel,
       static_cast<const int32_t*>(src.data_ptr()),
       static_cast<const int32_t*>(dst.data_ptr()),
@@ -685,7 +700,7 @@ void paged_experts_tiered_plan(
       static_cast<int32_t*>(row_stamp.data_ptr()),
       static_cast<int32_t*>(clock.data_ptr()),
       static_cast<int32_t*>(doorbell.data_ptr()),
-      k,
+      static_cast<int>(k),
       static_cast<int32_t*>(rows_out.data_ptr()),
       reinterpret_cast<volatile int32_t*>(publish_row_address),
       reinterpret_cast<volatile int32_t*>(publish_flag_address),
@@ -700,37 +715,37 @@ void paged_experts_await_rows(
     int64_t ack_address,
     tvm::ffi::TensorView plan,
     int64_t timeout_ns) {
-  using namespace sglang::host;
-  using sglang::kDLGPU;
+  using namespace host;
 
-  SymbolicSize K = {"num_slots"}, M = {"maps"}, One = {"one"}, Three = {"three"}, Plan = {"plan"};
+  SymbolicSize K = {"num_slots"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
-  TensorMatcher({Three, K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(doorbell);
-  TensorMatcher({M}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(maps);
-  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(clock);
-  TensorMatcher({Plan}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(plan);
-  const int k = static_cast<int>(K.unwrap());
-  RuntimeCheck(static_cast<int>(Plan.unwrap()) == 1 + 2 * k, "paged experts: the plan holds 1 + 2K entries");
+  TensorMatcher({3, K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(doorbell);
+  TensorMatcher({-1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(maps);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(clock);
+  const auto k = K.unwrap();
+  TensorMatcher({1 + 2 * k}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(plan);
+  CHECK_HOST(reply_address != 0 && static_cast<uintptr_t>(reply_address) % alignof(int32_t) == 0);
+  CHECK_HOST(ack_address != 0 && static_cast<uintptr_t>(ack_address) % alignof(int32_t) == 0);
 
   LaunchKernel(1, 128, device_.unwrap())(
       paged_experts_await_rows_kernel,
       static_cast<int32_t*>(doorbell.data_ptr()),
       static_cast<int32_t*>(maps.data_ptr()),
-      static_cast<int>(M.unwrap()),
+      static_cast<int>(maps.size(0)),
       static_cast<const int32_t*>(clock.data_ptr()),
       reinterpret_cast<const volatile int32_t*>(reply_address),
       reinterpret_cast<volatile int32_t*>(ack_address),
       static_cast<int32_t*>(plan.data_ptr()),
-      k,
+      static_cast<int>(k),
       static_cast<long long>(timeout_ns));
 }
 
 void paged_experts_precopy_plan(
     tvm::ffi::TensorView logits,
-    int64_t top_k,
-    double margin,
-    int64_t max_copies,
+    int32_t top_k,
+    float margin,
+    int32_t max_copies,
     tvm::ffi::TensorView step,
     tvm::ffi::TensorView slot_expert,
     tvm::ffi::TensorView expert_slot,
@@ -741,15 +756,20 @@ void paged_experts_precopy_plan(
     tvm::ffi::TensorView last,
     tvm::ffi::TensorView last_stamp,
     tvm::ffi::TensorView counts) {
-  using namespace sglang::host;
-  using sglang::kDLGPU;
+  using namespace host;
 
-  SymbolicSize E = {"num_experts"}, K = {"num_slots"}, One = {"one"}, Four = {"four"};
+  SymbolicSize E = {"num_experts"}, K = {"num_slots"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
-  TensorMatcher({E}).with_dtype<sglang::bf16_t>().with_device<kDLGPU>(device_).verify(logits);
-  TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_slot);
-  TensorMatcher({K})
+  TensorMatcher({E})  //
+      .with_dtype<bf16_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(logits);
+  TensorMatcher({E})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(expert_slot);
+  TensorMatcher({K})  //
       .with_dtype<int32_t>()
       .with_device<kDLGPU>(device_)
       .verify(slot_expert)
@@ -757,21 +777,29 @@ void paged_experts_precopy_plan(
       .verify(src)
       .verify(dst)
       .verify(last);
-  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(step).verify(count).verify(last_stamp);
-  TensorMatcher({Four}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(counts);
-  RuntimeCheck(Four.unwrap() == 4, "paged experts pre-copy: counts holds 4 counters");
-  const int64_t e = E.unwrap(), k = K.unwrap();
-  RuntimeCheck(e >= 1 && e <= 1024, "paged experts pre-copy: at most 1024 experts, got ", e);
-  RuntimeCheck(top_k >= 1 && top_k <= 32 && top_k < e, "paged experts pre-copy: top_k out of range: ", top_k);
-  RuntimeCheck(max_copies >= 0 && max_copies <= k, "paged experts pre-copy: max_copies out of range: ", max_copies);
-  RuntimeCheck(k <= 1024, "paged experts pre-copy: at most 1024 slots, got ", k);
-  const int threads = static_cast<int>((e + 31) / 32 * 32);
+  TensorMatcher({1})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(step)
+      .verify(count)
+      .verify(last_stamp);
+  TensorMatcher({4})  //
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(counts);
+
+  const auto e = E.unwrap(), k = K.unwrap();
+  CHECK_HOST(e >= 1 && e <= 1024) << e;
+  CHECK_HOST(top_k >= 1 && top_k <= 32 && top_k < e) << top_k << ' ' << e;
+  CHECK_HOST(k <= 1024) << k;
+  CHECK_HOST(max_copies >= 0 && max_copies <= k) << max_copies << ' ' << k;
+  const auto threads = static_cast<int>((e + 31) / 32 * 32);
   LaunchKernel(1, threads, device_.unwrap())(
       paged_experts_precopy_plan_kernel,
-      static_cast<const __nv_bfloat16*>(logits.data_ptr()),
-      static_cast<int>(top_k),
-      static_cast<float>(margin),
-      static_cast<int>(max_copies),
+      static_cast<const bf16_t*>(logits.data_ptr()),
+      top_k,
+      margin,
+      max_copies,
       static_cast<int>(e),
       static_cast<int>(k),
       static_cast<const int32_t*>(step.data_ptr()),
@@ -787,10 +815,17 @@ void paged_experts_precopy_plan(
 }
 
 int64_t paged_experts_host_device_pointer(tvm::ffi::TensorView pinned) {
-  void* ptr = nullptr;
-  const cudaError_t err = cudaHostGetDevicePointer(&ptr, pinned.data_ptr(), 0);
-  sglang::host::RuntimeCheck(err == cudaSuccess, "cudaHostGetDevicePointer failed: ", cudaGetErrorString(err));
-  return reinterpret_cast<int64_t>(ptr);
+  using namespace host;
+  SymbolicDevice device_;
+  device_.set_options<kDLCPU, kDLGPUHost>();
+  device_.verify(pinned.device());
+  CHECK_HOST(pinned.data_ptr() != nullptr);
+  try {
+    return reinterpret_cast<int64_t>(runtime::get_device_accessible_ptr(pinned));
+  } catch (...) {
+    (void)::cudaGetLastError();
+    throw;
+  }
 }
 
-}  // namespace
+}  // namespace sglang
