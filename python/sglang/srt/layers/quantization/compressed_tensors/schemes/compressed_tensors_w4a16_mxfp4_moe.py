@@ -232,7 +232,11 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
                     use_mxfp4_w4a16=True,
                     w1_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
-                    activation=self.moe_runner_config.activation,
+                    activation=(
+                        "gelu"
+                        if self.moe_runner_config.activation == "gelu_tanh"
+                        else self.moe_runner_config.activation
+                    ),
                     # fuse_routed_scaling_factor_in_topk: topk_weights already carry it.
                     routed_scaling_factor=None,
                     swiglu_limit=self.moe_runner_config.swiglu_limit,
