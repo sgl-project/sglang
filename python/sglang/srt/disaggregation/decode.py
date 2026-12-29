@@ -2891,6 +2891,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         else:
             polls = self._poll_with_metadata_gate()
 
+        pending = {KVPoll.Bootstrapping, KVPoll.WaitingForInput, KVPoll.Transferring}
+        # A PP peer can force a failure even when every local poll is pending.
+        if rids_to_check is None and set(polls) <= pending:
+            self.publish_pending_metadata(polls)
+            self.num_host_staged_landed = 0
+            return [], {}
+
         transferred_reqs = []
         indices_to_remove = set()
         # Queue-removed but held for deferred release; excluded from the metadata
@@ -3021,13 +3028,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     )
                 else:
                     transferred_reqs.append(decode_req.req)
-            elif poll in [
-                KVPoll.Bootstrapping,
-                KVPoll.WaitingForInput,
-                KVPoll.Transferring,
-            ]:
-                pass
-            else:
+            elif poll not in pending:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
         # Notification state is rank-local. If any rank must hold a failed

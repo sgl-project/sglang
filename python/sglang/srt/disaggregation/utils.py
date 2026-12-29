@@ -475,14 +475,19 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     Mutates `polls` in-place. Called before all-reduce so that MIN across TP
     ranks naturally prevents any rank from committing before all ranks are ready.
     """
+    successes = polls.count(KVPoll.Success)
+    if not successes:
+        return
+    rooms = metadata_buffers.bootstrap_room
+    if successes > 1 and rooms.device.type == "cpu":
+        # Share the live room buffer instead of indexing a tensor per completion.
+        rooms = rooms.numpy()
     for i, poll_val in enumerate(polls):
-        if poll_val == int(KVPoll.Success):
+        if poll_val == KVPoll.Success:
             decode_req = decode_reqs[i]
             if _is_fake_transfer(decode_req.req):
                 continue
-            actual_room = metadata_buffers.bootstrap_room[
-                decode_req.metadata_buffer_index, 0
-            ].item()
+            actual_room = rooms[decode_req.metadata_buffer_index, 0].item()
             if actual_room == 0:
                 polls[i] = int(KVPoll.Transferring)
 
