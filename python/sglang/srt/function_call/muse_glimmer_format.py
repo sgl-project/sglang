@@ -48,7 +48,10 @@ def could_start_header(text: str) -> bool:
     if MESSAGE in stripped:
         return True
     recipient, angle, marker = stripped[3:].partition("<")
-    if any(c.isspace() for c in recipient):
+    # Keep a padded self header pending until the message marker is complete.
+    if recipient.rstrip() != REASONING_RECIPIENT and any(
+        c.isspace() for c in recipient
+    ):
         return False
     return not angle or MESSAGE.startswith("<" + marker)
 
