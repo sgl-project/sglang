@@ -30,6 +30,24 @@ pub fn has_media_parts(messages: &Value) -> bool {
         .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
 }
 
+/// The outer JSON scanner skips strings, but renderers parse assistant arguments again.
+pub fn has_bigint_tool_arguments(body: &Value) -> bool {
+    let Some(messages) = body["messages"].as_array() else {
+        return false;
+    };
+    messages
+        .iter()
+        .filter(|m| {
+            m["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        })
+        .filter_map(|m| m["tool_calls"].as_array())
+        .flatten()
+        .filter_map(|call| call["function"]["arguments"].as_str())
+        .any(crate::has_bigint_literal)
+}
+
 /// `ChatCompletionMessageParam`, allowing the content parts the caller supports.
 pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value, bool) -> bool) -> bool {
     let Some(message) = message.as_object() else {

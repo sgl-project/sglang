@@ -390,9 +390,9 @@ impl ChatRequest {
     }
 }
 
-/// Fields that change behavior this module does not reproduce yet.
+/// Boolean flags whose default `false` needs no extra handling, but any other
+/// value changes behavior this module does not reproduce yet.
 const UNSUPPORTED_FIELDS: &[&str] = &[
-    "input_ids",
     "return_hidden_states",
     "return_routed_experts",
     "return_cached_tokens_details",
@@ -405,11 +405,18 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
     "return_sampling_mask",
     "return_flat_raw_output_top_logprobs",
     "return_flat_raw_sampling_mask",
+    "use_audio_in_video",
+];
+
+/// Non-boolean fields whose presence (any non-null value, including `false`)
+/// must decline to the full chat handler.
+const UNSUPPORTED_NON_BOOL_FIELDS: &[&str] = &[
+    "input_ids",
     "sampling_logprobs_mode",
     "video_config",
     "max_dynamic_patch",
     "min_dynamic_patch",
-    "use_audio_in_video",
+    "web_search_options",
 ];
 
 const TASKS: &[&str] = &[
@@ -456,6 +463,9 @@ pub fn lower_chat_value(
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
+        || UNSUPPORTED_NON_BOOL_FIELDS
+            .iter()
+            .any(|field| raw.get(*field).is_some_and(|v| !v.is_null()))
         || raw
             .get("messages")
             .and_then(Value::as_array)
@@ -822,24 +832,6 @@ fn has_tools_or_media(message: &Value) -> bool {
         || message["content"]
             .as_array()
             .is_some_and(|parts| parts.iter().any(media))
-}
-
-/// The outer JSON scanner skips strings, but renderers parse assistant arguments again.
-pub fn has_bigint_tool_arguments(body: &Value) -> bool {
-    let Some(messages) = body["messages"].as_array() else {
-        return false;
-    };
-    messages
-        .iter()
-        .filter(|m| {
-            m["role"]
-                .as_str()
-                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
-        })
-        .filter_map(|m| m["tool_calls"].as_array())
-        .flatten()
-        .filter_map(|call| call["function"]["arguments"].as_str())
-        .any(crate::has_bigint_literal)
 }
 
 /// An assistant `reasoning` string, which `ChatCompletionMessageGenericParam`

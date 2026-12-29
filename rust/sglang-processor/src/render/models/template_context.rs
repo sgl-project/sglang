@@ -10,7 +10,7 @@ use super::ModelReasoningHooks;
 use super::pydantic_dump::normalize_tools;
 use crate::py::py_truthy;
 use crate::render::RenderError;
-use crate::render::template::template_reasoning_args;
+use crate::render::template::{ChatInput, template_reasoning_args};
 
 /// `apply_chat_template` arguments SGLang passes itself: as kwargs they fail the
 /// render with 400 (Python `ValueError` / `TypeError`).
@@ -54,6 +54,7 @@ pub(in crate::render) fn validate_jinja_kwargs(
     request: &Value,
     defaults: &HashMap<String, Value>,
     kwargs: &mut HashMap<String, Value>,
+    add_generation_prompt: bool,
     tokenization_kwargs: TokenizationKwargMode,
     reject_context_tokens: bool,
 ) -> Result<(), RenderError> {
@@ -72,7 +73,7 @@ pub(in crate::render) fn validate_jinja_kwargs(
     let mask = kwargs
         .remove("return_assistant_tokens_mask")
         .is_some_and(|value| py_truthy(&value));
-    if continuation {
+    if continuation && (add_generation_prompt || mask) {
         return Err(RenderError::Failed(
             "continue_final_message is incompatible with add_generation_prompt or an assistant mask"
                 .into(),
@@ -87,6 +88,11 @@ pub(in crate::render) fn validate_jinja_kwargs(
     if !valid_documents(kwargs.get("documents").unwrap_or(&Value::Null)) {
         return Err(RenderError::Failed(
             "chat_template_kwargs.documents must iterate as objects".into(),
+        ));
+    }
+    if continuation {
+        return Err(RenderError::Declined(
+            "chat_template_kwargs.continue_final_message".into(),
         ));
     }
     if kwargs.contains_key("chat_template") {
@@ -137,6 +143,7 @@ pub(in crate::render) fn request_chat_template_error(
 pub(super) fn prepare_model_jinja_args(
     request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
     hooks: ModelReasoningHooks,
     reject_context_tokens: bool,
 ) -> Result<HashMap<String, Value>, RenderError> {
@@ -145,6 +152,7 @@ pub(super) fn prepare_model_jinja_args(
         request,
         defaults,
         &mut kwargs,
+        input.format().unwrap_or(true),
         TokenizationKwargMode::Strip,
         reject_context_tokens,
     )?;
@@ -157,14 +165,17 @@ pub(super) fn prepare_model_jinja_args(
 /// `_process_messages`: the request tools as `Tool.model_dump()` gives them; only
 /// the named tool for a named `tool_choice`, and none for `"none"`.
 /// Validates every tool entry before checking `tool_choice == "none"`.
-pub fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+pub(in crate::render) fn template_tools(
+    request: &Value,
+    input: ChatInput,
+) -> Result<Option<Vec<Value>>, String> {
     let Some(raw_tools) = request["tools"]
         .as_array()
         .filter(|tools| !tools.is_empty())
     else {
         return Ok(None);
     };
-    let mut tools = normalize_tools(raw_tools)?;
+    let mut tools = normalize_tools(raw_tools, input)?;
     let choice = &request["tool_choice"];
     if choice == "none" {
         return Ok(None);
@@ -295,7 +306,9 @@ pub(super) fn render_model_jinja(
     messages: Vec<Value>,
     tools: Option<Vec<Value>>,
     mut args: HashMap<String, Value>,
+    format: Option<bool>,
 ) -> Result<String, RenderError> {
+    let add_generation_prompt = format.unwrap_or(true);
     let PromptFormatter::OAI(formatter) = formatter;
     let prompt = match message_context {
         Some(context) => {
@@ -304,14 +317,14 @@ pub(super) fn render_model_jinja(
                 messages: &[],
                 tools: tools.as_deref(),
                 args: &args,
-                add_generation_prompt: true,
+                add_generation_prompt,
             })
         }
         None => formatter.render(&BorrowedTemplateRequest {
             messages: &messages,
             tools: tools.as_deref(),
             args: &args,
-            add_generation_prompt: true,
+            add_generation_prompt,
         }),
     }
     .map_err(|error| format!("{error:#}"))?;
