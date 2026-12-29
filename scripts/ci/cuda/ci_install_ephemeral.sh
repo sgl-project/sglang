@@ -81,7 +81,34 @@ ephemeral_image_matches() {
 install_ephemeral_checkout() {
     echo "Using prebuilt CUDA dependencies for this ephemeral job"
     configure_uv_pip
-    install_checkout --no-deps --reinstall-package sglang
+    # --no-deps alone still builds in an isolated environment that pulls
+    # torch again. Use the image's torch and add only missing build tools.
+    local missing
+    missing=$(python3 -I - <<'PYTHON'
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+import tomllib
+
+from packaging.requirements import Requirement
+
+for spec in tomllib.loads(Path("python/pyproject.toml").read_text())["build-system"]["requires"]:
+    req = Requirement(spec)
+    if req.marker and not req.marker.evaluate():
+        continue
+    try:
+        if version(req.name) in req.specifier:
+            continue
+    except PackageNotFoundError:
+        pass
+    if req.name == "torch":
+        raise SystemExit(f"CI image does not satisfy build requirement {spec}")
+    print(spec)
+PYTHON
+    )
+    if [ -n "$missing" ]; then
+        $PIP_CMD install -r - $PIP_INSTALL_SUFFIX <<< "$missing"
+    fi
+    install_checkout --no-deps --no-build-isolation --reinstall-package sglang
     install_sglang_kernel
     setup_ld_library_path
     set_diffusion_cache_root
