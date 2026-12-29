@@ -61,7 +61,7 @@ def get_eplb_group() -> torch.distributed.ProcessGroup | None:
 def _prefer_same_node_experts() -> bool:
     from sglang.srt.elastic_ep.elastic_ep import elastic_expanded_world_enabled
 
-    # Offset joiners: single-rank subprocess -> divide-by-zero in _find_nearest_expert.
+    # Offset joiners can start with fewer ranks than nodes.
     # A scale-published width no longer tiles the launch nodes (ep_size // nnodes).
     if get_exec().moe.is_ep_offset_joiner or _scale_published_ep_size():
         return False
@@ -663,81 +663,60 @@ def _compute_logical_to_all_physical_map(
     moe_ep_rank: int,
 ):
 
-    # This is rarely called, so we use for loops for maximum clarity
+    # Group physical slots by logical ID on the host. Stable sorting keeps each
+    # group in physical slot order, including same-rank and same-node ties.
+    device = physical_to_logical_map.device
+    if (
+        physical_to_logical_map.is_floating_point()
+        or physical_to_logical_map.is_complex()
+    ):
+        raise TypeError("Expected integer logical expert IDs")
+    layout = physical_to_logical_map.to(device="cpu", dtype=torch.int64)
+    invalid = (layout < 0) | (layout >= num_logical_experts)
+    if invalid.any():
+        layer, slot = invalid.nonzero()[0].tolist()
+        raise IndexError(
+            f"p2l[{layer},{slot}]={layout[layer, slot].item()} "
+            f"not in [0,{num_logical_experts}); ep_size={ep_size} rank={moe_ep_rank}"
+        )
+    num_layers, num_physical = layout.shape
 
-    num_layers, num_physical_experts = physical_to_logical_map.shape
+    def counts(slots):
+        result = layout.new_zeros((num_layers, num_logical_experts))
+        return result.scatter_add_(1, slots, torch.ones_like(slots))
 
-    logical_to_all_physical_map = [
-        [[] for _ in range(num_logical_experts)] for _ in range(num_layers)
-    ]
+    logical, physical = layout.sort(dim=1, stable=True)
+    lengths = counts(layout)
+    starts = lengths.cumsum(dim=1) - lengths
 
-    # Find out the candidate physical experts for each logical expert on each layer
-    for layer_id in range(num_layers):
-        for physical_expert_id in range(num_physical_experts):
-            logical_expert_id = physical_to_logical_map[
-                layer_id, physical_expert_id
-            ].item()
-            if not (0 <= logical_expert_id < num_logical_experts):
-                raise IndexError(
-                    f"p2l[{layer_id},{physical_expert_id}]={logical_expert_id} "
-                    f"not in [0,{num_logical_experts}); ep_size={ep_size} rank={moe_ep_rank}"
-                )
-            logical_to_all_physical_map[layer_id][logical_expert_id].append(
-                physical_expert_id
-            )
-
-    # Replace by the physical expert on local GPU or node if possible. Skipped
-    # without an a2a backend, where all EP ranks must agree on the pick: this
-    # collapse is per-rank, and the full candidate list is what lets the dispatch
-    # spread a hot expert over its replicas. See ExpertLocationDispatchInfo.
+    # A rank's slots and a node's slots are contiguous in the physical layout.
+    # Counting preceding replicas gives the offset of the first local one.
     if moe_ep_rank is not None and get_exec().moe.moe_a2a_backend != "none":
-        num_local_gpu_physical_experts = num_physical_experts // ep_size
-        prefer_same_node = _prefer_same_node_experts()
-        num_gpus_per_node = (
-            get_parallel().ep_size // get_parallel().nnodes
-            if prefer_same_node
-            else None
-        )
-        num_local_node_physical_experts = (
-            num_local_gpu_physical_experts * num_gpus_per_node
-            if num_gpus_per_node is not None
-            else None
-        )
-        for layer_id in range(num_layers):
-            for logical_expert_id in range(num_logical_experts):
-                # Try to find the nearest physical expert
-                nearest_expert = _find_nearest_expert(
-                    candidate_physical_expert_ids=logical_to_all_physical_map[layer_id][
-                        logical_expert_id
-                    ],
-                    num_local_gpu_physical_experts=num_local_gpu_physical_experts,
-                    moe_ep_rank=moe_ep_rank,
-                    num_gpus_per_node=num_gpus_per_node,
-                    num_local_node_physical_experts=num_local_node_physical_experts,
-                )
+        per_rank = num_physical // ep_size
+        low = moe_ep_rank * per_rank
+        local = counts(layout[:, low : low + per_rank]) > 0
+        offsets = counts(layout[:, :low])
+        if _prefer_same_node_experts():
+            ranks_per_node = get_parallel().ep_size // get_parallel().nnodes
+            node_width = ranks_per_node * per_rank
+            start = (moe_ep_rank // ranks_per_node) * node_width
+            on_node = counts(layout[:, start : start + node_width])
+            # Prefer the node only when it narrows the choices.
+            narrow = ~local & (on_node > 0) & (on_node < lengths)
+            offsets = torch.where(narrow, counts(layout[:, :start]), offsets)
+            local |= narrow
+        starts += offsets.masked_fill_(~local, 0)
+        lengths.masked_fill_(local, 1)
 
-                # Replace by the nearest physical expert
-                if nearest_expert != -1:
-                    logical_to_all_physical_map[layer_id][logical_expert_id] = [
-                        nearest_expert
-                    ]
-
-    logical_to_all_physical_map = _pad_nested_array(
-        logical_to_all_physical_map, pad_value=-1
-    )
-
-    return torch.tensor(
-        logical_to_all_physical_map, device=physical_to_logical_map.device
-    )
-
-
-def _pad_nested_array(arr, pad_value):
-    max_len = max(len(inner) for outer in arr for inner in outer)
-    padded = [
-        [inner + [pad_value] * (max_len - len(inner)) for inner in outer]
-        for outer in arr
-    ]
-    return padded
+    # Write only the slots in each retained span. Even for a very hot expert,
+    # only the output needs padding to the widest fan-out.
+    positions = torch.arange(num_physical, device=layout.device)
+    column = positions - starts.gather(1, logical)
+    keep = (column >= 0) & (column < lengths.gather(1, logical))
+    rows, slots = keep.nonzero(as_tuple=True)
+    result = layout.new_full((num_layers, num_logical_experts, int(lengths.max())), -1)
+    result[rows, logical[rows, slots], column[rows, slots]] = physical[rows, slots]
+    return result.to(device)
 
 
 # TODO run off the forward thread, overlapped with decode
