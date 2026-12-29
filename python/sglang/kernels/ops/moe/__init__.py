@@ -50,6 +50,18 @@ for _op in ("moe.moe_align_block_size", "moe.moe_align_single_cta"):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="moe_align")
 del _op
 register_op(
+    "moe.moe_align_block_size",
+    KernelBackend.TORCH,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.kernels.ops.moe.moe_align_mlu:moe_align_block_size_mlu",
+)
+register_op(
+    "moe.simulate_round_robin_routing",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="round_robin_mlu",
+)
+register_op(
     "moe.topk_softmax",
     KernelBackend.AOT,
     spec.HIP_ONLY,
@@ -78,6 +90,12 @@ register_op(
 )
 register_op(
     "moe.compute_cutlass_w4a8_moe_input_scale",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="ep_moe_kernels",
+)
+register_op(
+    "moe.relu2_row_masked",
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
     module="ep_moe_kernels",
@@ -197,6 +215,7 @@ register_op(
     spec.CUDA_ONLY,
     module="gemma4_routing",
 )
+register_op("moe.w4a16_expert_routing", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op("moe.gemma4_fused_routing", KernelBackend.TRITON, module="gemma4_routing")
 for _op, _caps in (
     ("moe.mask_topk_ids", spec.CUDA_OR_HIP),
@@ -218,6 +237,15 @@ register_op(
     spec.CUDA_OR_HIP,
     module="dsv4",
 )
+# DeepSeek-V4 aiter MegaMoE router front on gfx950 (AMDGPU inline asm).
+for _fn in ("dsv4_mega_route_quant", "dsv4_mega_hash_route_quant"):
+    register_op(
+        f"moe.{_fn}",
+        KernelBackend.TRITON,
+        spec.HIP_ONLY,
+        module="rocm_dsv4_mega_route",
+    )
+del _fn
 
 # Muse Spark routing, built per layer: inventoried through its class methods.
 register_cuda_fused_op(
@@ -264,6 +292,15 @@ for _fn in ("moe_routing", "moe_router_topk_align", "tpmoe_mxfp4"):
 del _fn
 
 
+# Inkling2 on gfx950: decode-size front of AITER's fused MoE (route + top-8 + AITER's sorted layout + MX activation
+# quantization in one launch); inkling2_moe_aiter calls it for 1-16 tokens.
+register_op(
+    "moe.inkling2_aiter_fused_front",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.inkling2_aiter_front:fused_front",
+)
+
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
 # Triton attention backends dispatch to by shape; registered for inventory.
 for _mod, _fn in (
@@ -288,6 +325,9 @@ for _mod, _fn in (
 ):
     register_op(f"moe.{_fn}", KernelBackend.FLYDSL, spec.HIP_ONLY, module=_mod)
 del _mod, _fn
+# gfx942 (MI300X): the routed experts of a Quark MXFP4 layer, up to 64 rows a call;
+# BF16 activations x MXFP4 weights read where the W4A16 fallback keeps them.
+register_op("moe.w4a16_experts_gfx942", KernelBackend.FLYDSL, spec.HIP_ONLY)
 register_op(
     "moe.multi_router_topk", KernelBackend.TRITON, spec.CUDA_ONLY, module="multi_router"
 )
@@ -319,6 +359,13 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
     )
 del _name
 
+# gpt-oss per-tensor FP8 (W8A8) expert GEMM on gfx1250 (Gluon).
+register_op(
+    "moe.moe_gemm_a8w8_gfx1250",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.gluon_moe_gfx1250.moe_gemm_a8w8:moe_gemm_a8w8",
+)
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
 register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
 register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -344,6 +345,44 @@ class Fp8Config(QuantizationConfig):
     def get_name(self) -> str:
         return "mxfp8" if self.use_mxfp8 else "fp8"
 
+    def can_fuse_shared_expert(self) -> bool:
+        if not self.ignored_layers:
+            return True
+        prefixes = set()
+        max_id = -1
+        for raw in self.ignored_layers:
+            entry = raw.rstrip(".")
+            if entry.startswith("layers."):
+                entry = f"model.{entry}"
+            if m := re.match(r"^(.*?(?:^|\.)(?:mlp|block_sparse_moe))(?:\.|$)", entry):
+                prefixes.add(m.group(1))
+            if lm := re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", entry):
+                max_id = max(max_id, int(lm.group(1)))
+                base = entry[: lm.end()].rstrip(".")
+                prefixes.update((f"{base}.mlp", f"{base}.block_sparse_moe"))
+        prefixes.update(
+            (
+                f"model.layers.{max_id + 1}.mlp",
+                f"model.layers.{max_id + 1}.block_sparse_moe",
+            )
+        )
+        for prefix in prefixes:
+            routed = is_layer_skipped(
+                f"{prefix}.experts", self.ignored_layers, self.packed_modules_mapping
+            )
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                shared = any(
+                    is_layer_skipped(
+                        f"{prefix}.{name}.{proj}",
+                        self.ignored_layers,
+                        self.packed_modules_mapping,
+                    )
+                    for name in ("shared_experts", "shared_expert")
+                )
+                if routed != shared:
+                    return False
+        return True
+
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.bfloat16, torch.half]
@@ -481,6 +520,21 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUMXFP8LinearMethod(self)
+            if (
+                _is_xpu
+                and not self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and self.weight_block_size is None
+                # Only models that leave their linear weights alone until
+                # process_weights_after_loading, built on the XPU.
+                and self.model_quantize_while_loading
+                and torch.get_default_device().type == "xpu"
+            ):
+                from sglang.srt.hardware_backend.xpu.quantization.fp8_online_linear import (
+                    XPUOnlineFp8LinearMethod,
+                )
+
+                return XPUOnlineFp8LinearMethod(self)
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
@@ -624,6 +678,10 @@ def _loading_presharded() -> bool:
     return str(getattr(load_format, "value", load_format)).lower() == (
         LoadFormat.PRESHARDED.value
     )
+
+
+# FlashInfer's CUTLASS mm_mxfp8 rejects a weight with n or k below this.
+_FLASHINFER_CUTLASS_MXFP8_MIN_DIM = 128
 
 
 class Fp8LinearMethod(LinearMethodBase):
@@ -1258,10 +1316,30 @@ class Fp8LinearMethod(LinearMethodBase):
         )
         return True
 
+    def _mxfp8_below_flashinfer_min(self, layer: Module) -> bool:
+        return (
+            self.use_mxfp8
+            and self.mxfp8_dense_backend.is_flashinfer_cutlass()
+            and min(layer.weight.shape) < _FLASHINFER_CUTLASS_MXFP8_MIN_DIM
+        )
+
     def _process_mxfp8_linear_weight_scale(
         self, layer: Module, scale_u8: Optional[torch.Tensor] = None
     ) -> None:
         if not (self.use_mxfp8 or scale_u8 is not None):
+            return
+        if self._mxfp8_below_flashinfer_min(layer):
+            from sglang.srt.layers.quantization.mxfp8_block_convert import (
+                dequant_mxfp8_2d_to_bf16,
+            )
+
+            copy_or_rebind_param(
+                layer,
+                "mxfp8_dequant_weight",
+                dequant_mxfp8_2d_to_bf16(
+                    layer.weight.data, layer.weight_scale_inv.data
+                ),
+            )
             return
 
         backend = self.mxfp8_dense_backend
@@ -1476,6 +1554,21 @@ class Fp8LinearMethod(LinearMethodBase):
             layer.input_scale.data = layer.cpu_input_scales
         layer.cpu_fp8_packed = False
 
+    def _prepare_xpu_weight_scale(self, layer: Module) -> None:
+        # A scale is row-wise iff it carries exactly one value per
+        # output channel, regardless of shape ([N], [1, N], [N, 1], ...).
+        num_channels = sum(layer.logical_widths)
+        is_rowwise = layer.weight_scale.numel() == num_channels
+        if is_rowwise and (
+            layer.weight_scale.shape != (num_channels, 1)
+            or not layer.weight_scale.t().is_contiguous()
+        ):
+            with torch.no_grad():
+                layer.weight_scale.set_(
+                    layer.weight_scale.data.reshape(num_channels, 1).contiguous()
+                )
+        self.use_per_token_if_dynamic = is_rowwise
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
@@ -1630,21 +1723,7 @@ class Fp8LinearMethod(LinearMethodBase):
                     )
 
             if _is_xpu:
-                # A scale is row-wise iff it carries exactly one value per
-                # output channel, regardless of shape ([N], [1, N], [N, 1], ...).
-                num_channels = sum(layer.logical_widths)
-                is_rowwise = layer.weight_scale.numel() == num_channels
-                if is_rowwise and (
-                    layer.weight_scale.shape != (num_channels, 1)
-                    or not layer.weight_scale.t().is_contiguous()
-                ):
-                    with torch.no_grad():
-                        layer.weight_scale.set_(
-                            layer.weight_scale.data.reshape(
-                                num_channels, 1
-                            ).contiguous()
-                        )
-                self.use_per_token_if_dynamic = is_rowwise
+                self._prepare_xpu_weight_scale(layer)
 
             if _is_cpu:
                 assert _is_cpu_amx_available, (
@@ -1720,6 +1799,8 @@ class Fp8LinearMethod(LinearMethodBase):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.
             mxfp8_view = False
         if mxfp8_view:
+            if self._mxfp8_below_flashinfer_min(layer):
+                return F.linear(x, layer.mxfp8_dequant_weight.to(x.dtype), bias)
             backend = self.mxfp8_dense_backend
             extra_kwargs = {}
             if self.mxfp8_prefill_autotune_min_tokens is not None:
@@ -3575,6 +3656,33 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or get_moe_runner_backend().is_flashinfer_trtllm_routed()
         ) and self._owns_moe_runner:
             self._prepare_flashinfer_trtllm_activation_params(layer)
+            if layer.w13_weight.is_cuda:
+                from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                    reserve_trtllm_moe_workspace,
+                )
+
+                if self.use_mxfp8:
+                    ws_kwargs = dict(
+                        quant_mode="mxfp8",
+                        weight_scale_1=layer.w13_weight_scale_inv,
+                        weight_scale_2=layer.w2_weight_scale_inv,
+                    )
+                elif self.block_quant:
+                    ws_kwargs = dict(
+                        quant_mode="fp8_block_scale",
+                        use_shuffled_weight=False,
+                        weight_layout=0,
+                        weight_scale_1=layer.w13_weight_scale_inv,
+                        weight_scale_2=layer.w2_weight_scale_inv,
+                    )
+                else:
+                    ws_kwargs = dict(quant_mode="fp8_per_tensor")
+                reserve_trtllm_moe_workspace(
+                    layer=layer,
+                    hidden_size=layer.w2_weight.shape[1],
+                    intermediate_size=layer.w2_weight.shape[2],
+                    **ws_kwargs,
+                )
 
         if get_moe_runner_backend().is_hpc_ops():
             self._prepare_hpc_ops_weights(layer)
@@ -3608,6 +3716,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "use_mxfp8": self.use_mxfp8,
                 }
             )
+
+        if get_moe_runner_backend().is_gluon():
+            from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
+
+            prepare_gluon_moe_weights(layer)
 
     def _prepare_flashinfer_trtllm_activation_params(self, layer: Module) -> None:
         """Materialize optional TRT-LLM SwiGLU parameters once per expert."""
@@ -4159,6 +4272,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # sgl-kernel-xpu path
             from sgl_kernel import fused_experts
 
+            if x.shape[0] == 0:
+                return StandardCombineInput(hidden_states=torch.empty_like(x))
+
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_weights, topk_ids = route_dropped_experts_to_local(
                 topk_weights=topk_weights,
@@ -4197,7 +4313,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 # XPU "gelu" uses the tanh approximation.
                 activation=(
                     "gelu"
-                    if use_fp8_w8a8 and moe_runner_config.activation == "gelu_tanh"
+                    if moe_runner_config.activation == "gelu_tanh"
                     else moe_runner_config.activation
                 ),
                 routed_scaling_factor=moe_runner_config.routed_scaling_factor,
