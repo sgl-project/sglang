@@ -588,7 +588,7 @@ class ComposedPipelineBase(ABC):
                     if (
                         self._disagg_role == RoleType.MONOLITHIC
                         or module_role is None
-                        or module_role == self._disagg_role
+                        or self._disagg_role.includes_module_role(module_role)
                     ) and (
                         self.deployment_plan is None
                         or "transformer_2"
@@ -1213,6 +1213,25 @@ class ComposedPipelineBase(ABC):
         self.add_standard_decoding_stage()
         return self
 
+    def _stages_for_batch(self, batch: Req) -> list[PipelineStage]:
+        """Select active stages for *batch* (phase-filtered on ENCODER_DECODER)."""
+        if self._disagg_role != RoleType.ENCODER_DECODER:
+            return self.stages
+        phase = batch.extra.get("_disagg_phase") if hasattr(batch, "extra") else None
+        if phase == RoleType.ENCODER.value:
+            return [
+                stage
+                for stage in self.stages
+                if RoleType.ENCODER.includes_stage(stage.role_affinity)
+            ]
+        if phase == RoleType.DECODER.value:
+            return [
+                stage
+                for stage in self.stages
+                if RoleType.DECODER.includes_stage(stage.role_affinity)
+            ]
+        return self.stages
+
     # TODO(will): don't hardcode no_grad
     @torch.no_grad()
     def forward(
@@ -1235,6 +1254,8 @@ class ComposedPipelineBase(ABC):
                 "LoRA adapter is set, but not effective. Please make sure the LoRA weights are merged"
             )
 
+        active_stages = self._stages_for_batch(batch)
+
         # Execute each stage
         if not batch.is_warmup and not batch.suppress_logs:
             stage_logger = (
@@ -1242,15 +1263,21 @@ class ComposedPipelineBase(ABC):
                 if server_args.pipeline_config.task_type.is_action_gen()
                 else logger.info
             )
+            stage_names = [
+                getattr(stage, "registered_stage_name", None)
+                or getattr(stage, "_registered_stage_name", None)
+                or self._infer_stage_name(stage)
+                for stage in active_stages
+            ]
             stage_logger(
                 "Running pipeline stages: %s",
-                list(self._stage_name_mapping.keys()),
+                stage_names,
                 main_process_only=True,
             )
 
         self._install_component_residency_manager(server_args)
 
-        return self.executor.execute_with_profiling(self.stages, batch, server_args)
+        return self.executor.execute_with_profiling(active_stages, batch, server_args)
 
     @torch.no_grad()
     def forward_batch(

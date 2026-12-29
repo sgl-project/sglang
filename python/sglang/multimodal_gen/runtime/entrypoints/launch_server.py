@@ -585,24 +585,39 @@ def launch_disagg_server(server_args: ServerArgs):
         and server_args.decoder_urls is None
     )
     required_urls = [("--denoiser-urls", server_args.denoiser_urls)]
+    combined_ed = bool(server_args.encoder_decoder_urls)
     split_encoding = bool(
         server_args.prompt_encoder_urls or server_args.image_encoder_urls
     )
+    if combined_ed and (
+        server_args.encoder_urls is not None
+        or server_args.decoder_urls is not None
+        or split_encoding
+        or glm_distributed_mode_enabled
+    ):
+        raise ValueError(
+            "Use either --encoder-decoder-urls or separate --encoder-urls/--decoder-urls"
+        )
     if split_encoding and server_args.encoder_urls is not None:
         raise ValueError(
             "Use either --encoder-urls or split --prompt-encoder-urls/--image-encoder-urls"
         )
     if not glm_distributed_mode_enabled:
-        required_urls.append(("--decoder-urls", server_args.decoder_urls))
-        if split_encoding:
-            required_urls.extend(
-                [
-                    ("--prompt-encoder-urls", server_args.prompt_encoder_urls),
-                    ("--image-encoder-urls", server_args.image_encoder_urls),
-                ]
+        if combined_ed:
+            required_urls.append(
+                ("--encoder-decoder-urls", server_args.encoder_decoder_urls)
             )
         else:
-            required_urls.append(("--encoder-urls", server_args.encoder_urls))
+            required_urls.append(("--decoder-urls", server_args.decoder_urls))
+            if split_encoding:
+                required_urls.extend(
+                    [
+                        ("--prompt-encoder-urls", server_args.prompt_encoder_urls),
+                        ("--image-encoder-urls", server_args.image_encoder_urls),
+                    ]
+                )
+            else:
+                required_urls.append(("--encoder-urls", server_args.encoder_urls))
     for name, val in required_urls:
         if not parse_url_string(val):
             raise ValueError(f"{name} is required for --disagg-role server")
@@ -610,6 +625,7 @@ def launch_disagg_server(server_args: ServerArgs):
     host = server_args.host or "127.0.0.1"
     base_port = server_args.scheduler_port
 
+    encoder_decoder_work_endpoints = parse_url_string(server_args.encoder_decoder_urls)
     encoder_work_endpoints = parse_url_string(server_args.encoder_urls)
     denoiser_work_endpoints = parse_url_string(server_args.denoiser_urls)
     decoder_work_endpoints = parse_url_string(server_args.decoder_urls)
@@ -617,11 +633,15 @@ def launch_disagg_server(server_args: ServerArgs):
     encoder_result_ep = _result_endpoint(host, base_port, RoleType.ENCODER)
     denoiser_result_ep = _result_endpoint(host, base_port, RoleType.DENOISER)
     decoder_result_ep = _result_endpoint(host, base_port, RoleType.DECODER)
+    encoder_decoder_result_ep = _result_endpoint(
+        host, base_port, RoleType.ENCODER_DECODER
+    )
 
     frontend_endpoint = f"tcp://{host}:{base_port}"
 
     logger.info("Starting DiffusionServer: frontend=%s", frontend_endpoint)
     for role, endpoints in (
+        (RoleType.ENCODER_DECODER, encoder_decoder_work_endpoints),
         (RoleType.ENCODER, encoder_work_endpoints),
         (RoleType.PROMPT_ENCODER, parse_url_string(server_args.prompt_encoder_urls)),
         (RoleType.IMAGE_ENCODER, parse_url_string(server_args.image_encoder_urls)),
@@ -660,6 +680,10 @@ def launch_disagg_server(server_args: ServerArgs):
         image_encoder_result_endpoint=_result_endpoint(
             host, base_port, RoleType.IMAGE_ENCODER
         ),
+        encoder_decoder_work_endpoints=encoder_decoder_work_endpoints or None,
+        encoder_decoder_result_endpoint=encoder_decoder_result_ep
+        if combined_ed
+        else None,
         **denoiser_options,
     )
     diffusion_server.start()

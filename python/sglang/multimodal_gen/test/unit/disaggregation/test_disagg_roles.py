@@ -170,10 +170,55 @@ class TestRoleType(unittest.TestCase):
         self.assertEqual(RoleType.from_string("encoder"), RoleType.ENCODER)
         self.assertEqual(RoleType.from_string("denoiser"), RoleType.DENOISER)
         self.assertEqual(RoleType.from_string("decoder"), RoleType.DECODER)
+        self.assertEqual(
+            RoleType.from_string("encoder_decoder"), RoleType.ENCODER_DECODER
+        )
         self.assertEqual(RoleType.from_string("ENCODER"), RoleType.ENCODER)
 
     def test_from_string_backward_compat(self):
         self.assertEqual(RoleType.from_string("denoising"), RoleType.DENOISER)
+        self.assertEqual(RoleType.from_string("ed"), RoleType.ENCODER_DECODER)
+
+    def test_encoder_decoder_role_capabilities(self):
+        role = RoleType.ENCODER_DECODER
+        self.assertTrue(role.is_input_encoder)
+        self.assertTrue(role.is_decoder)
+        self.assertTrue(role.is_transfer_receiver)
+        self.assertTrue(role.includes_stage(RoleType.ENCODER))
+        self.assertTrue(role.includes_stage(RoleType.PROMPT_ENCODER))
+        self.assertTrue(role.includes_stage(RoleType.IMAGE_ENCODER))
+        self.assertTrue(role.includes_stage(RoleType.DECODER))
+        self.assertFalse(role.includes_stage(RoleType.DENOISER))
+        self.assertTrue(role.includes_module_role(RoleType.ENCODER))
+        self.assertTrue(role.includes_module_role(RoleType.DECODER))
+        self.assertFalse(role.includes_module_role(RoleType.DENOISER))
+
+    def test_encoder_decoder_server_args_port_and_parallelism(self):
+        from sglang.multimodal_gen.runtime.server_args.disagg import (
+            DisaggServerArgsMixin,
+        )
+
+        self.assertEqual(
+            DisaggServerArgsMixin.DISAGG_RESULT_PORT_OFFSETS[RoleType.ENCODER_DECODER],
+            6,
+        )
+        dummy = SimpleNamespace(
+            encoder_tp=2,
+            decoder_sp=4,
+            denoiser_tp=1,
+            denoiser_sp=1,
+            denoiser_ulysses=1,
+            denoiser_ring=1,
+        )
+        self.assertEqual(
+            DisaggServerArgsMixin.get_role_parallelism(dummy, RoleType.ENCODER_DECODER),
+            {
+                "tp_size": 2,
+                "sp_degree": 4,
+                "ulysses_degree": None,
+                "ring_degree": None,
+            },
+        )
 
     def test_from_string_invalid(self):
         with self.assertRaises(ValueError):
@@ -283,6 +328,42 @@ class TestFilterModulesLTX2(unittest.TestCase):
             extra_allowed_modules={"vae", "audio_vae"},
         )
         self.assertEqual(result, ["transformer", "scheduler", "vae", "audio_vae"])
+
+    def test_encoder_decoder_keeps_encoder_and_decoder_skips_denoiser(self):
+        modules = [*self.LTX2_MODULES, "duration_head"]
+        ed = filter_modules_for_role(modules, RoleType.ENCODER_DECODER)
+        self.assertEqual(
+            ed,
+            [
+                "text_encoder",
+                "tokenizer",
+                "scheduler",
+                "vae",
+                "audio_vae",
+                "vocoder",
+                "connectors",
+                "duration_head",
+            ],
+        )
+        denoiser = filter_modules_for_role(modules, RoleType.DENOISER)
+        self.assertEqual(denoiser, ["transformer", "scheduler"])
+
+    def test_encoder_decoder_phase_filtering(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+
+        pipeline = _make_pipeline(RoleType.ENCODER_DECODER)
+        enc_stage = _FakeStage(RoleType.ENCODER)
+        den_stage = _FakeStage(RoleType.DENOISER)
+        dec_stage = _FakeStage(RoleType.DECODER)
+        pipeline.add_stage(enc_stage, "enc")
+        pipeline.add_stage(den_stage, "den")
+        pipeline.add_stage(dec_stage, "dec")
+        self.assertEqual(list(pipeline._stage_name_mapping.keys()), ["enc", "dec"])
+
+        enc_req = Req(request_id="r1", extra={"_disagg_phase": RoleType.ENCODER.value})
+        dec_req = Req(request_id="r1", extra={"_disagg_phase": RoleType.DECODER.value})
+        self.assertEqual(pipeline._stages_for_batch(enc_req), [enc_stage])
+        self.assertEqual(pipeline._stages_for_batch(dec_req), [dec_stage])
 
 
 # Consolidated from test_pipeline_stage_role_filter.py.

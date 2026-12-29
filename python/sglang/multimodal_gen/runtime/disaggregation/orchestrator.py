@@ -185,12 +185,32 @@ class DiffusionServer:
         image_encoder_work_endpoints: list[str] | None = None,
         prompt_encoder_result_endpoint: str | None = None,
         image_encoder_result_endpoint: str | None = None,
+        encoder_decoder_work_endpoints: list[str] | None = None,
+        encoder_decoder_result_endpoint: str | None = None,
         sampling_params_cls: type = SamplingParams,
     ):
         self._request_types = request_types(sampling_params_cls)
+        combined_ed = bool(encoder_decoder_work_endpoints)
         split_encoding = bool(
             prompt_encoder_work_endpoints or image_encoder_work_endpoints
         )
+        if combined_ed:
+            if (
+                encoder_work_endpoints
+                or decoder_work_endpoints
+                or split_encoding
+                or glm_distributed_mode_enabled
+            ):
+                raise ValueError(
+                    "Combined --encoder-decoder-urls cannot be combined with "
+                    "--encoder-urls, --decoder-urls, split encoders, or GLM distributed mode"
+                )
+            if not encoder_decoder_result_endpoint:
+                raise ValueError(
+                    "Combined encoder_decoder mode requires encoder_decoder_result_endpoint"
+                )
+            encoder_work_endpoints = list(encoder_decoder_work_endpoints)
+            decoder_work_endpoints = list(encoder_decoder_work_endpoints)
         if split_encoding:
             if encoder_work_endpoints or glm_distributed_mode_enabled:
                 raise ValueError(
@@ -209,6 +229,8 @@ class DiffusionServer:
                 )
             encoder_work_endpoints = prompt_encoder_work_endpoints
             encoder_result_endpoint = prompt_encoder_result_endpoint
+        self._combined_ed = combined_ed
+        self._encoder_decoder_result_endpoint = encoder_decoder_result_endpoint
         self._frontend_endpoint = frontend_endpoint
 
         self._num_encoders = len(encoder_work_endpoints)
@@ -275,7 +297,9 @@ class DiffusionServer:
         # preallocated slots) stay consistent regardless of startup order.
         self._encoder_peers: dict[int, dict] = {}
         self._denoiser_peers: dict[int, dict] = {}
-        self._decoder_peers: dict[int, dict] = {}
+        self._decoder_peers: dict[int, dict] = (
+            self._encoder_peers if combined_ed else {}
+        )
 
         # Split encoding adds one hop to the existing bounded transfer pipeline.
         self._input_role = (
@@ -412,7 +436,21 @@ class DiffusionServer:
         result_roles = {}
         all_sockets = [frontend]
         # bind fixed listeners before outbound connections can claim their ports
+        if self._combined_ed:
+            ed_result, _ = get_zmq_socket(
+                self._context,
+                zmq.PULL,
+                self._encoder_decoder_result_endpoint,
+                bind=True,
+                same_port=True,
+                use_peer_policy=True,
+            )
+            poller.register(ed_result, zmq.POLLIN)
+            result_roles[ed_result] = RoleType.ENCODER_DECODER
+            all_sockets.append(ed_result)
         for role, pool in self._pools.items():
+            if self._combined_ed and role in (RoleType.ENCODER, RoleType.DECODER):
+                continue
             result, _ = get_zmq_socket(
                 self._context,
                 zmq.PULL,
@@ -425,7 +463,11 @@ class DiffusionServer:
             result_roles[result] = role
             all_sockets.append(result)
 
-        for pool in self._pools.values():
+        for role, pool in self._pools.items():
+            if self._combined_ed and role == RoleType.DECODER:
+                # Share PUSH sockets and result PULL socket with the co-located ENCODER pool.
+                pool.pushes.extend(self._pools[RoleType.ENCODER].pushes)
+                continue
             for endpoint in pool.endpoints:
                 sock, _ = get_zmq_socket(
                     self._context, zmq.PUSH, endpoint, bind=False, use_peer_policy=True
@@ -512,6 +554,14 @@ class DiffusionServer:
 
         if self._glm_distributed_state is not None and role == RoleType.DENOISER:
             self._handle_glm_denoiser_result(tensor_fields, scalar_fields)
+        elif role == RoleType.ENCODER_DECODER:
+            request_id = scalar_fields["request_id"]
+            if scalar_fields.get(
+                "_disagg_error"
+            ) and RoleType.DECODER not in self._assignments.get(request_id, {}):
+                self._handle_role_error(scalar_fields, RoleType.ENCODER)
+            else:
+                self._handle_decoder_result(tensor_fields, scalar_fields)
         elif role == RoleType.DECODER:
             self._handle_decoder_result(tensor_fields, scalar_fields)
         else:
@@ -1114,13 +1164,25 @@ class DiffusionServer:
         if msg_type == TransferMsgType.REGISTER:
             self._handle_transfer_register(msg)
         elif msg_type == TransferMsgType.STAGED:
-            self._handle_transfer_staged(msg, role)
+            effective_role = (
+                RoleType.ENCODER if role == RoleType.ENCODER_DECODER else role
+            )
+            self._handle_transfer_staged(msg, effective_role)
         elif msg_type == TransferMsgType.ALLOCATED:
-            self._handle_transfer_allocated(msg, role)
+            effective_role = (
+                RoleType.DECODER if role == RoleType.ENCODER_DECODER else role
+            )
+            self._handle_transfer_allocated(msg, effective_role)
         elif msg_type == TransferMsgType.PUSHED:
-            self._handle_transfer_pushed(msg, role)
+            effective_role = (
+                RoleType.ENCODER if role == RoleType.ENCODER_DECODER else role
+            )
+            self._handle_transfer_pushed(msg, effective_role)
         elif msg_type == TransferMsgType.DONE:
-            self._handle_transfer_done(msg, role)
+            effective_role = (
+                RoleType.DECODER if role == RoleType.ENCODER_DECODER else role
+            )
+            self._handle_transfer_done(msg, effective_role)
         else:
             logger.warning("DiffusionServer: unknown transfer msg_type=%s", msg_type)
 
@@ -1135,7 +1197,12 @@ class DiffusionServer:
             return
 
         work_endpoint = msg.get("work_endpoint", "")
-        pool = self._pools.get(role)
+        pool_role = (
+            RoleType.ENCODER
+            if (role == RoleType.ENCODER_DECODER and self._combined_ed)
+            else role
+        )
+        pool = self._pools.get(pool_role)
         if pool is None:
             logger.warning(
                 "DiffusionServer transfer: unsupported role in register: %s", role
@@ -1493,6 +1560,7 @@ class DiffusionServer:
             pending_count = len(self._pending)
         stats = {
             "role": "diffusion_server",
+            "combined_encoder_decoder": self._combined_ed,
             "num_encoders": self._num_encoders,
             "num_denoisers": self._num_denoisers,
             "num_decoders": self._num_decoders,

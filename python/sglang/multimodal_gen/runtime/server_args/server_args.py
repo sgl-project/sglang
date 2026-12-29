@@ -630,6 +630,7 @@ class ServerArgs(DisaggServerArgsMixin):
     disagg_p2p_hostname: str = "127.0.0.1"
     disagg_ib_device: str | None = None
     disagg_server_addr: str | None = None
+    encoder_decoder_urls: str | None = None
     encoder_urls: str | None = None
     prompt_encoder_urls: str | None = None
     image_encoder_urls: str | None = None
