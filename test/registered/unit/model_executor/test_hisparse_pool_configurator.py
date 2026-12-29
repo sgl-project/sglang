@@ -6,7 +6,7 @@ import torch
 
 from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseHiCacheBuffer
-from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+from sglang.srt.mem_cache.kv_cache_configurator import DefaultPoolConfigurator
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -53,6 +53,7 @@ class TestHiSparsePoolConfigurator(CustomTestCase):
             kv_shard_size=1,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             is_draft_worker=False,
+            draft_runners=(),
             model_config=SimpleNamespace(
                 context_len=context_len,
                 linear_attn_registry_result=None,

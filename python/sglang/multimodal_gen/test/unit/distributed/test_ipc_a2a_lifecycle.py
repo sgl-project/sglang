@@ -1,3 +1,4 @@
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -92,7 +93,7 @@ def test_ipc_transport_reinitializes_only_for_a_different_rank_pair(new_ranks):
 
     with (
         patch(f"{_IPC}.IPC_A2A", state),
-        patch(f"{_IPC}.envs.SGLANG_DIFFUSION_IPC_A2A", True),
+        patch.dict(os.environ, {"SGLANG_DIFFUSION_IPC_A2A": "1"}),
         patch(f"{_IPC}.dist.get_process_group_ranks", return_value=new_ranks),
         patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
@@ -124,7 +125,7 @@ def test_peer_cuda_device_uses_the_ulysses_group_mapping():
     with (
         patch(f"{_IPC}.socket.gethostname", return_value="node-a"),
         patch(f"{_IPC}.dist.get_world_size", return_value=2),
-        patch(f"{_IPC}.dist.all_gather_object", side_effect=gather),
+        patch(f"{_IPC}.gather_values", side_effect=gather),
     ):
         assert _peer_cuda_device(group, rank=1, device=3) == 2
 
@@ -183,6 +184,50 @@ def test_ipc_buffers_are_allocated_outside_expandable_segments(expandable):
         ipc_shareable_zeros(2, 8, dtype=None)
     expected = ["expandable_segments:False", "alloc", "expandable_segments:True"]
     assert calls == (expected if expandable else ["alloc"])
+
+
+def test_ipc_staging_reuses_capacity_without_overlapping_slots():
+    state = IpcA2AMultiState()
+    state.world, state.max_buffers = 4, 2
+    with (
+        patch(f"{_MULTI}.ipc_shareable_zeros", side_effect=torch.zeros),
+        patch(
+            f"{_MULTI}.torch.cuda.is_current_stream_capturing", return_value=False
+        ) as capturing,
+        patch(f"{_MULTI}.torch.cuda.synchronize"),
+        patch.object(state, "_share", side_effect=lambda x, group: [x]),
+        patch.object(state, "_release_shared") as release,
+    ):
+        for n in (16, 7, 24, 9):
+            buf = state.get_staging(n, torch.bfloat16)[0]
+            assert len(state.staging) == 1
+            base = next(iter(state.staging.values()))[0]
+            for i in range(2):
+                assert buf[i].shape == (4, n) and buf[i].is_contiguous()
+                assert buf[i].data_ptr() == base[i].data_ptr()
+        release.assert_called_once()
+
+        capturing.return_value = True
+        assert (
+            state.get_staging(9, torch.bfloat16)[0][1].data_ptr() == base[1].data_ptr()
+        )
+        assert state.get_staging(25, torch.bfloat16) is None
+        assert state.get_staging(8, torch.float16) is None
+
+        capturing.return_value = False
+        state.get_staging(32, torch.bfloat16)
+        assert state.staging[24, torch.bfloat16][0] is base
+        state.get_staging(8, torch.float16)
+        assert list(state.staging) == [(24, torch.bfloat16), (8, torch.float16)]
+
+        capturing.return_value = True
+        state.get_staging(8, torch.float16)
+        capturing.return_value = False
+        assert state.get_staging(32, torch.bfloat16) is None
+        state.drop_staging()
+        assert state.get_staging(24, torch.bfloat16)[0] is base
+        state.reset()
+        assert not state.staging and not state._captured_staging
 
 
 def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
@@ -380,6 +425,7 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             _StreamMemOps=MagicMock(),
             load_ipc_a2a_sync=MagicMock(),
             _sm_count=MagicMock(return_value=local_sms),
+            gather_values=MagicMock(side_effect=gather_profiles),
         ),
         patch.multiple(
             f"{_MULTI}.torch",
@@ -398,7 +444,6 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             f"{_MULTI}.dist",
             get_rank=MagicMock(return_value=0),
             get_world_size=MagicMock(return_value=world),
-            all_gather_object=MagicMock(side_effect=gather_profiles),
             all_reduce=MagicMock(side_effect=reduce_min),
         ),
         patch("ctypes.CDLL"),

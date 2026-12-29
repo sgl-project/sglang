@@ -60,9 +60,10 @@ def handle_mlu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
+    if cfg.elastic_ep_backend is not None:
+        raise NotImplementedError("MLU elastic EP is not supported yet.")
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    dsa_config = None
     if is_deepseek_dsa(model_config_of(server_args).hf_config):
         import torch
 
@@ -111,7 +112,7 @@ def handle_mlu_backends(server_args: Any):
         if isinstance(dsa_config, Dots3Config):
             raise NotImplementedError("MLU does not support Dots3 with DSA and SWA.")
     handle_mlu_speculative_defaults(server_args)
-    handle_mlu_graph_defaults(server_args, dsa_config=dsa_config)
+    handle_mlu_graph_defaults(server_args)
     if cfg.quantization is not None:
         raise NotImplementedError(
             "MLU inference currently requires unquantized weights."
@@ -130,10 +131,10 @@ def handle_mlu_backends(server_args: Any):
     )
 
 
-def handle_mlu_graph_defaults(server_args: Any, *, dsa_config=None) -> None:
+def handle_mlu_graph_defaults(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm is None:
-        _apply_mlu_graph_compatibility(server_args, dsa_config=dsa_config)
+        _apply_mlu_graph_compatibility(server_args)
         return
 
     # Speculative prefill stays eager. Triton also requires eager decode.
@@ -162,7 +163,7 @@ def handle_mlu_graph_backend_compatibility(server_args: Any) -> None:
     _apply_mlu_graph_compatibility(server_args)
 
 
-def _apply_mlu_graph_compatibility(server_args: Any, *, dsa_config=None) -> None:
+def _apply_mlu_graph_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     graph_config = cfg.cuda_graph_config
     if (
@@ -201,28 +202,12 @@ def _apply_mlu_graph_compatibility(server_args: Any, *, dsa_config=None) -> None
     if graph_enabled and envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
         raise ValueError("MLU graph deduplication is not supported.")
     # Embedding probes also run inside breakable prefill graph segments.
-    disable_graphs = graph_enabled and envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
-    if disable_graphs:
+    if graph_enabled and envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
         logger.warning(
             "SGLANG_ENABLE_ASYNC_ASSERT=1 uses torch._assert_async, which falls "
             "back to CPU on MLU. Disabling decode and prefill graphs and "
             "running eagerly."
         )
-    elif (
-        graph_enabled
-        and getattr(dsa_config, "n_routed_experts", None)
-        and cfg.ep_size == 1
-        and cfg.moe_a2a_backend in (None, "none")
-    ):
-        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-
-        if not hasattr(UnquantizedFusedMoEMethod, "forward_mlu"):
-            logger.warning(
-                "Native MoE routing reads expert counts on the CPU. "
-                "Disabling MLU decode and prefill graphs."
-            )
-            disable_graphs = True
-    if disable_graphs:
         for phase in Phase.ALL:
             graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
         declare_resolution(
@@ -248,9 +233,9 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
-    if cfg.enable_prefill_cp:
-        from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import is_deepseek_dsa
 
+    if cfg.enable_prefill_cp:
         if is_deepseek_dsa(model_config_of(server_args).hf_text_config):
             raise NotImplementedError(
                 "MLU DSA does not support prefill context parallelism yet "
@@ -269,11 +254,13 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
             "MLU prefill and decode share a KV cache memory pool. "
             "Use the same attention backend to ensure compatible layouts."
         )
-    from sglang.srt.configs.model_config import is_deepseek_dsa
-
-    if is_deepseek_dsa(model_config_of(server_args).hf_config):
-        if prefill_backend != "mlu":
-            raise NotImplementedError("MLU DSA requires the mlu attention backend.")
+    if cfg.kv_cache_dtype == "int8" and prefill_backend != "mlu":
+        raise ValueError(
+            "--kv-cache-dtype int8 requires the mlu attention backend on MLUs."
+        )
+    model = model_config_of(server_args)
+    if is_deepseek_dsa(model.hf_config) and prefill_backend != "mlu":
+        raise NotImplementedError("MLU DSA requires the mlu attention backend.")
     use_hnd = prefill_backend == "mlu"
     if (
         envs.SGLANG_USE_HND_KVCACHE.is_set()
@@ -285,6 +272,14 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
                 f"MLU MHA attention backend {prefill_backend!r} "
                 f"requires SGLANG_USE_HND_KVCACHE={int(use_hnd)}."
             )
+    if prefill_backend == "mlu":
+        import torch
+
+        from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+        dtype = _get_and_verify_dtype(model.hf_text_config, cfg.dtype)
+        if dtype == torch.float32:
+            raise ValueError("MLU attention does not support float32.")
 
 
 def handle_mps_backends(server_args: Any):
@@ -380,18 +375,8 @@ def handle_xpu_backends(server_args: Any):
                 "_handle_xpu_backends",
                 enable_fused_qk_norm_rope=True,
             )
-        # Decode graph is opt-in on XPU: unless the user explicitly set
-        # --cuda-graph-backend-decode (or --cuda-graph-config), keep it
-        # disabled so the default startup doesn't require graph capture.
-        if (Phase.DECODE, "backend") not in server_args._cuda_graph_config_locked:
-            declare_resolution(
-                server_args,
-                "_handle_xpu_backends",
-                cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
-                ),
-            )
-        elif cfg.cuda_graph_config.decode.backend not in (
+        # Decode uses the global default ('full') on XPU; reject unsupported backends.
+        if cfg.cuda_graph_config.decode.backend not in (
             Backend.DISABLED,
             Backend.FULL,
         ):
@@ -428,6 +413,45 @@ def handle_xpu_backends(server_args: Any):
             )
 
 
+def handle_xpu_attention_backend_compatibility(server_args: Any):
+    cfg = resolved_view(server_args)
+    if cfg.device != "xpu":
+        return
+
+    graph_config = cfg.cuda_graph_config
+    if not (
+        graph_config is not None
+        and graph_config.decode.backend != Backend.DISABLED
+        and (Phase.DECODE, "backend")
+        not in getattr(server_args, "_cuda_graph_config_locked", ())
+        and "intel_xpu" in attention_backends_of(cfg)
+    ):
+        return
+
+    model_config = model_config_of(server_args)
+    disable_reason = None
+    if cfg.dcp_size > 1:
+        disable_reason = "DCP"
+    elif getattr(model_config, "is_encoder_decoder", False):
+        disable_reason = "encoder-decoder attention"
+    elif not use_mla_backend(server_args) and cfg.page_size == 1:
+        disable_reason = "MHA page_size=1"
+
+    if disable_reason:
+        logger.info(
+            "Disabling XPU decode graph for %s because this configuration "
+            "requires the Eager attention path.",
+            disable_reason,
+        )
+        declare_resolution(
+            server_args,
+            "handle_xpu_attention_backend_compatibility",
+            cuda_graph_config=with_phase(
+                graph_config, Phase.DECODE, backend=Backend.DISABLED
+            ),
+        )
+
+
 def _disable_sail_unsupported_mhc_paths() -> None:
     """Pin the MHC pre-norm engines SAIL does not implement off.
 
@@ -438,13 +462,13 @@ def _disable_sail_unsupported_mhc_paths() -> None:
     warning -- the DeepGEMM one defaults to on, and that default is not a
     choice anybody made.
     """
-    for name, var in (
-        ("SGLANG_OPT_DEEPGEMM_HC_PRENORM", envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM),
-        ("SGLANG_OPT_USE_FLASHINFER_MHC", envs.SGLANG_OPT_USE_FLASHINFER_MHC),
+    for var in (
+        envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM,
+        envs.SGLANG_OPT_USE_FLASHINFER_MHC,
     ):
         if var.get():
             if var.is_set():
-                logger.warning("%s is not supported on SAIL; disabling it.", name)
+                logger.warning("%s is not supported on SAIL; disabling it.", var.name)
             var.set(False)
 
 
@@ -457,10 +481,8 @@ def handle_sail_backends(server_args: Any):
     configure_pla()
     _disable_sail_unsupported_mhc_paths()
 
-    if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
-        envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
-    if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
-        envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
+    envs.SGLANG_SAIL_DEEPGEMM_DENSE.set_if_unset(True)
+    envs.SGLANG_SAIL_DEEPGEMM_MOE.set_if_unset(True)
 
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend == "megamoe":
