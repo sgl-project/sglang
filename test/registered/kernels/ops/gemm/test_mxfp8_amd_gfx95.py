@@ -1,11 +1,14 @@
-"""The gfx950 native MXFP8 GEMV and the native / aiter dense routes against fp64 and the bf16-dequant route: within one bf16 ulp, repeatable, batch-invariant."""
+"""The gfx950 native MXFP8 GEMV and the native / aiter dense routes against fp64 and the bf16-dequant route: within one bf16 ulp, repeatable, batch-invariant; the per-row-scale (MXFP8 checkpoint) route against fp64 at decode and prefill row counts."""
 
 import types
 import unittest
 
 import torch
 
-from sglang.kernels.ops.gemm.mxfp8_amd_gfx95 import bf16_dequant_blockscaled_linear
+from sglang.kernels.ops.gemm.mxfp8_amd_gfx95 import (
+    bf16_dequant_blockscaled_linear,
+    dot_scaled_mxfp8_blockscaled_linear,
+)
 from sglang.kernels.ops.gemm.mxfp8_native_amd_gfx95 import (
     mxfp8_gemv,
     mxfp8_native_blockscaled_linear,
@@ -15,8 +18,10 @@ from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
     Fp8GridActivation,
     Mxfp8Activation,
     dequant_block_fp8_weight_to_bf16,
+    dequant_mxfp8_to_bf16,
     fake_quant_fp8_activation,
     fp8_grid_quantize,
+    mxfp8_e4m3_quantize,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp8_hip
@@ -28,7 +33,7 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=45, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 # (N, K): a TP4 projection and the TP4 shared-expert down projection (K = 576, whose tail short
@@ -229,6 +234,128 @@ class TestMxfp8AiterRouteGfx95(CustomTestCase):
                 xq, xs = fp8_grid_quantize(x)
                 out_q = route(Mxfp8Activation(xq, xs))
                 self.assertTrue(torch.equal(out_q, out), (n, k, m))
+
+
+# (N, K) of the per-row-scale route, one per kind of plan
+ROW_SCALE_SHAPES = [
+    # tuned configs, up to 8 token groups, an odd number of K steps per wave
+    (512, 6144),
+    # the defaults, two token groups, K blocks not a multiple of the waves
+    (1792, 5120),
+    # the defaults, one group, the 32-token config at 17..32 rows
+    (4096, 1024),
+    # its own config at 17..32 rows and plans up to 72 rows
+    (4096, 2048),
+]
+# one-launch rows (1..32, then 33..72 where a shape has a plan), two-launch rows
+ROW_SCALE_MS = (1, 16, 17, 32, 33, 72, 73, 300)
+
+
+def _quant_weight_rows32(w: torch.Tensor):
+    """fp8 e4m3 weight with one ue8m0 exponent byte per row and 32 K (an MXFP8 checkpoint), ceil rule."""
+    n, k = w.shape
+    groups = w.float().view(n, k // 32, 32)
+    amax = groups.abs().amax(dim=2, keepdim=True).clamp(min=1e-30)
+    e = torch.ceil(torch.log2(amax / 448.0)).clamp(-127, 127)
+    q = (groups / torch.exp2(e)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    return q.view(n, k), (e.view(n, k // 32) + 127).to(torch.uint8)
+
+
+@unittest.skipUnless(is_hip() and is_gfx95_supported(), "gfx950 scaled-MFMA kernel")
+class TestMxfp8RowScaleLinearGfx95(CustomTestCase):
+    def _operands(self, n, k, m, seed=0):
+        torch.manual_seed(seed)
+        w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+        w = w * torch.exp2(torch.randint(-4, 3, (n, 1), device="cuda").float()).to(
+            w.dtype
+        )
+        wq, ws = _quant_weight_rows32(w)
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        x = x * torch.exp2(torch.randint(-3, 4, (m, 1), device="cuda").float()).to(
+            x.dtype
+        )
+        return wq, ws, x
+
+    def test_matches_fp64_reference_and_repeats(self):
+        for n, k in ROW_SCALE_SHAPES:
+            for m in ROW_SCALE_MS:
+                wq, ws, x = self._operands(n, k, m)
+                xq, xs = mxfp8_e4m3_quantize(x)
+                ref = (
+                    dequant_mxfp8_to_bf16(xq, xs).double()
+                    @ dequant_mxfp8_to_bf16(wq, ws).double().t()
+                )
+                # fp32 accumulation, bf16 output: within one bf16 ulp of the row's largest output
+                row_max = ref.abs().amax(dim=1, keepdim=True).clamp(min=1.0)
+                ulp_of_row_max = torch.exp2(torch.floor(torch.log2(row_max)) - 7)
+
+                out = dot_scaled_mxfp8_blockscaled_linear(x, wq, ws)
+                self.assertEqual(out.dtype, torch.bfloat16)
+                self.assertEqual(tuple(out.shape), (m, n))
+                diff = (out.double() - ref).abs()
+                self.assertTrue(
+                    bool((diff <= ulp_of_row_max).all()),
+                    (n, k, m, (diff / ulp_of_row_max).max().item()),
+                )
+                # the sum order is fixed: a second call gives the same bits
+                again = dot_scaled_mxfp8_blockscaled_linear(x, wq, ws)
+                self.assertTrue(torch.equal(again, out), (n, k, m))
+                # a pre-quantized activation (fp8 + scales) takes the two-launch path at every row count
+                out_q = dot_scaled_mxfp8_blockscaled_linear(
+                    xq, wq, ws, input_scale=xs, output_dtype=torch.bfloat16
+                )
+                diff_q = (out_q.double() - ref).abs()
+                self.assertTrue(
+                    bool((diff_q <= ulp_of_row_max).all()),
+                    (n, k, m, (diff_q / ulp_of_row_max).max().item()),
+                )
+
+    def test_decode_rows_quantize_like_the_triton_quantizer(self):
+        """A one-hot weight returns the quantized activation itself, so the one-launch kernel's
+        in-register quantization (scale choice, clamp, RNE ties) is compared code by code with
+        mxfp8_e4m3_quantize: blocks of very different magnitude, an all-zero block, a block under
+        the amax floor and a block with an outlier."""
+        n = k = 256
+        wq = torch.eye(n, k, device="cuda").to(torch.float8_e4m3fn)
+        ws = torch.full((n, k // 32), 127, dtype=torch.uint8, device="cuda")
+        for m in (1, 16, 17, 32):
+            torch.manual_seed(m)
+            x = torch.randn(m, k, device="cuda", dtype=torch.float32)
+            x = x.view(m, k // 32, 32) * torch.exp2(
+                torch.randint(-20, 21, (m, k // 32, 1), device="cuda").float()
+            )
+            x[0, 0] = 0.0
+            x[0, 1] *= 1e-33 / x[0, 1].abs().amax()
+            x[0, 2, 7] = 3.0e4 * x[0, 2].abs().amax()
+            x = x.view(m, k).to(torch.bfloat16)
+            expected = dequant_mxfp8_to_bf16(*mxfp8_e4m3_quantize(x))
+            out = dot_scaled_mxfp8_blockscaled_linear(x, wq, ws)
+            self.assertTrue(
+                torch.equal(out, expected),
+                (m, (out != expected).nonzero()[:4].tolist()),
+            )
+
+    def test_decode_rows_encode_non_finite_like_the_triton_quantizer(self):
+        """A NaN encodes as -448 and +-inf as +-448 at the largest scale, as in mxfp8_e4m3_quantize:
+        one value of a block, the block's largest value, a whole block (one-hot weight as above)."""
+        n = k = 256
+        wq = torch.eye(n, k, device="cuda").to(torch.float8_e4m3fn)
+        ws = torch.full((n, k // 32), 127, dtype=torch.uint8, device="cuda")
+        for value in (float("nan"), float("inf"), float("-inf")):
+            for m in (1, 16, 17, 32):
+                torch.manual_seed(m)
+                x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+                for row in (0, m - 1):
+                    x[row, 37] = value
+                    x[row, 64 + int(x[row, 64:96].float().abs().argmax())] = value
+                    x[row, 96:128] = value
+                expected = dequant_mxfp8_to_bf16(*mxfp8_e4m3_quantize(x))
+                out = dot_scaled_mxfp8_blockscaled_linear(x, wq, ws)
+                # no NaN is expected in either: a NaN activation dequantizes to -448 x its scale
+                self.assertTrue(
+                    torch.equal(out, expected),
+                    (value, m, (out != expected).nonzero()[:4].tolist()),
+                )
 
 
 if __name__ == "__main__":
