@@ -409,6 +409,12 @@ class ReqState:
     # work that predates /flush_cache cannot repopulate the new SHM generation.
     mm_shm_cache_gen: Optional[int] = None
 
+    def log_unread_output(self, out: dict) -> None:
+        if self.log_on_finish is not None:
+            asyncio.get_running_loop().call_soon(
+                self.log_on_finish, build_beam_search_out(out)
+            )
+
     def release_mm_shm_leases(self) -> None:
         leases = self.mm_shm_leases
         if not leases:
@@ -1548,17 +1554,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and not obj.no_logs
             ):
                 for state in request_states.values():
-                    if not state.dispatched:
+                    if not state.dispatched or (state.finished and not state.out_list):
                         continue
-                    log = partial(
+                    state.log_on_finish = partial(
                         self.request_logger.log_finished_request,
                         state.obj,
                         request=request,
                     )
-                    if not state.finished:
-                        state.log_on_finish = log
-                    elif state.out_list:
-                        asyncio.get_running_loop().call_soon(log, state.out_list[-1])
+                    if state.finished:
+                        state.log_unread_output(state.out_list[-1])
             raise
         finally:
             for state in request_states.values():
@@ -3968,17 +3972,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 out = build_beam_search_out(out)
 
             if finished:
-                # Record response sent time right before we log finished results and metrics.
-                if not state.time_stats.response_sent_to_client_time:
-                    state.time_stats.set_response_sent_to_client_time()
-                    out["meta_info"]["response_sent_to_client_ts"] = (
-                        state.time_stats.get_response_sent_to_client_realtime()
-                    )
-                self.request_logger.log_finished_request(
-                    obj,
-                    out,
-                    request=request,
-                )
+                # A sibling reader may still wake up after the batch stream closed.
+                if state.log_on_finish is None:
+                    if not state.time_stats.response_sent_to_client_time:
+                        state.time_stats.set_response_sent_to_client_time()
+                        out["meta_info"]["response_sent_to_client_ts"] = (
+                            state.time_stats.get_response_sent_to_client_realtime()
+                        )
+                    self.request_logger.log_finished_request(obj, out, request=request)
 
                 if self.request_metrics_exporter_manager.exporter_enabled():
                     asyncio.create_task(
@@ -4962,6 +4963,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if beam_out_dict is not None:
                 out_dict = beam_out_dict
+                # The first beam carries a copy of the metadata returned to the client.
+                meta_info = out_dict["beam_results"][0]["meta_info"]
             elif isinstance(recv_obj, BatchStrOutput):
                 # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
                 is_stream = getattr(state.obj, "stream", False)
@@ -5125,8 +5128,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state.release_shm_feature_lease()
                 self._notify_dispatch_waiters(rid)
 
-                if state.log_on_finish is not None:
-                    asyncio.get_running_loop().call_soon(state.log_on_finish, out_dict)
+                state.log_unread_output(out_dict)
 
             dumpable = (
                 state.finished and state.obj.log_metrics and not state.prompt_released
@@ -6073,8 +6075,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state.release_shm_feature_lease()
         self._notify_dispatch_waiters(recv_obj.rid)
 
-        if state.log_on_finish is not None:
-            asyncio.get_running_loop().call_soon(state.log_on_finish, out)
+        state.log_unread_output(out)
         state.out_list.append(out)
         state.event.set()
 
