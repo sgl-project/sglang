@@ -7886,12 +7886,13 @@ class Scheduler(
                 success=False, message="Hierarchical cache is not enabled."
             )
 
-        # Startup rejects a storage backend under a deferred decode allocation
-        # because its prefetch runs ahead of the allocation; attaching one at
-        # runtime would let the next request hit L3 inside its promised prefix.
+        # Startup rejects a storage backend on either peer of a deferred decode
+        # allocation, because its prefetch runs ahead of the allocation;
+        # attaching one at runtime would let the next request hit L3 inside its
+        # promised prefix.
         policy = get_disagg().disaggregation_decode_allocation_policy
         if (
-            get_disagg().disaggregation_mode == "decode"
+            get_disagg().disaggregation_mode in ("decode", "prefill")
             and policy in DEFERRED_DECODE_ALLOCATION_POLICIES
         ):
             return AttachHiCacheStorageReqOutput(
