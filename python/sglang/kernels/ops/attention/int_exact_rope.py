@@ -5,8 +5,8 @@ cos / sin table [positions, rotary_dim] (cos | sin) that the caller builds on th
 is the same on every device; the unrotated tail of a head is copied. QK-norm + RoPE: the
 exact RMSNorm of each head (as int_exact_rmsnorm) followed by that RoPE, in one pass.
 
-Coverage: any float dtype; neox and adjacent pairs; rotary_dim a power of two >= 4; CUDA
-and ROCm. Layouts the kernel does not take return None (int_exact_rope); the caller then
+Coverage: any float dtype; neox and adjacent pairs; rotary_dim a power of two >= 4; ROCm
+(HIP_ONLY). Layouts the kernel does not take return None (int_exact_rope); the caller then
 uses int_exact_rope_torch, which is the same definition in torch ops.
 """
 

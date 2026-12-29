@@ -35,7 +35,9 @@ def _rsqrt(v):
     y = (0x5F3759DF - (v.view(torch.int32) >> 1)).view(torch.float32)
     for _ in range(3):
         y = y * (1.5 - ((0.5 * v) * y) * y)
-    return y
+    return torch.where(
+        v == float("inf"), torch.zeros_like(y), y
+    )  # as the kernel's _rsqrt
 
 
 def _reference(x, w, eps, residual):
@@ -52,6 +54,7 @@ class TestIntExactRMSNorm(CustomTestCase):
         torch.manual_seed(0)
         for rows, width in ((1, 4096), (5, 5120), (130, 2880), (17, 128)):
             x = torch.randn(rows, width, device="cuda").bfloat16()
+            x[0, :8] = 1e30  # a row whose sum of squares overflows: rsqrt(+inf) = 0
             res = torch.randn(rows, width, device="cuda").bfloat16()
             w = (torch.rand(width, device="cuda") + 0.5).bfloat16()
             for residual in (None, res):
