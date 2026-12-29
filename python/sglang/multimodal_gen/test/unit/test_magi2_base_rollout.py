@@ -188,3 +188,43 @@ def test_the_half_size_is_a_tier_of_its_own():
     params = Magi2BaseSamplingParams(target={"resolution": "270p"})
     assert (params.width, params.height) == (448, 256)
     assert Magi2BaseSamplingParams(width=448, height=256).width == 448
+
+
+def test_skip_decode_returns_trajectory_without_running_vaes(args):
+    """Skipping decode must leave both VAEs untouched and return both streams' trajectories."""
+    from sglang.multimodal_gen.runtime.managers.gpu_worker import _skip_decode_error
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_decoding import (
+        Magi2BaseDecodingStage,
+    )
+
+    batch, _, _ = run(
+        args,
+        **rollout_fields(
+            "ode",
+            rollout_stop_step_index=1,
+            rollout_return_step_indices=(1, 2),
+            rollout_return_generated_output=False,
+        ),
+    )
+
+    class _MustNotRun:
+        def __getattr__(self, name):
+            raise AssertionError(
+                f"VAE should not be touched when decode is skipped ({name})"
+            )
+
+    stage = Magi2BaseDecodingStage(turbo_vae=_MustNotRun(), audio_vae=_MustNotRun())
+    assert _skip_decode_error([stage], [batch], disagg_mode=False) is None
+    result = stage.forward(batch, args)
+    assert result.generated_output_skipped is True
+    assert result.output is None
+    assert result.rollout_trajectory_data is batch.rollout_trajectory_data
+    (response,) = _build_response("id", "a prompt", 7, True, result, num_outputs=1)
+    body = _maybe_deserialize(response.model_dump())
+    assert body["generated_output"] is None
+    assert body["dit_trajectory"]["latents"].shape == (2, 48, 2, 2, 3)
+    assert body["extra_streams"][AUDIO_STREAM]["dit_trajectory"]["latents"].shape == (
+        2,
+        11,
+        64,
+    )
