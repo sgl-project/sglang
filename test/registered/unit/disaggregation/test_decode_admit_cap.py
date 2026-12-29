@@ -96,6 +96,30 @@ class TestDecodeAdmitCap(CustomTestCase):
             2,
         )
 
+    def test_same_size_replacement_and_deadline_while_held(self):
+        """A replacement starts its own wait. A surviving request keeps its deadline."""
+        clock = _Clock()
+        cap = _cap(k=1, max_wait_s=1.0, clock=clock)
+        queue = IndexedReqList(ListKind.WAITING)
+        running = [_req("running")]
+        first, second = _req("first"), _req("second")
+        move([first, second], queue)
+
+        def allowance():
+            return cap.allowance(
+                waiting_queue=queue, running_reqs=running, free_slots=2
+            )
+
+        self.assertEqual(allowance(), 0)
+        clock.now = 0.5
+        move([first], KeyedReqList(ListKind.DECODING))
+        move([_req("replacement")], queue)
+        self.assertEqual(allowance(), 0)
+        clock.now = 1.0
+        self.assertEqual(allowance(), 1)
+        clock.now = 1.5
+        self.assertEqual(allowance(), 2)
+
     def test_health_check_is_never_held(self):
         cap = _cap(k=1)
         waiting = [_req(f"{HEALTH_CHECK_RID_PREFIX}0"), _req("a")]
@@ -115,15 +139,14 @@ class TestDecodeAdmitCap(CustomTestCase):
         waiting_queue = IndexedReqList(ListKind.WAITING)
         move([new, resumed], waiting_queue)
 
-        cap.front_resumed(waiting_queue)
-
-        self.assertEqual([req.rid for req in waiting_queue], ["resumed", "new"])
         self.assertEqual(
             cap.allowance(
                 waiting_queue=waiting_queue, running_reqs=[_req("r0")], free_slots=6
             ),
             1,
         )
+
+        self.assertEqual([req.rid for req in waiting_queue], ["resumed", "new"])
 
     def test_stats_stay_bounded_on_ranks_that_do_not_log(self):
         clock = _Clock()

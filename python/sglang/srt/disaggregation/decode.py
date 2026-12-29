@@ -3684,7 +3684,6 @@ class SchedulerDisaggregationDecodeMixin:
 
         admit_cap = self.disagg_decode_admit_cap
         if admit_cap is not None:
-            admit_cap.front_resumed(self.waiting_queue)
             num_not_used_batch = admit_cap.allowance(
                 waiting_queue=self.waiting_queue,
                 running_reqs=running_batch.reqs,
@@ -3695,8 +3694,10 @@ class SchedulerDisaggregationDecodeMixin:
         can_run_list: List[Req] = []
 
         for req in self.waiting_queue:
+            if len(can_run_list) >= num_not_used_batch:
+                break
             # A request restored from host memory waits until its copy has finished.
-            if len(can_run_list) < num_not_used_batch and (
+            if (
                 not host_restore
                 or req.kv.restore_done_event is None
                 or id(req) in restores_ready
