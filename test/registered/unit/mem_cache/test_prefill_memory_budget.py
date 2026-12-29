@@ -828,7 +828,7 @@ class TestRunningDecodeReservation(CustomTestCase):
                 # The last forward's token is pending: `step` tokens are out,
                 # and the allocation leads the processed length by `lag`.
                 budget = ChainPrefillBudget(cache.token_to_kv_pool_allocator, cache)
-                budget.reserve_running_windows(
+                budget.reserve_running_requests(
                     [req], max_new_tokens=[new_tokens - step]
                 )
                 commitments.append(dict(budget.window_offsets))
