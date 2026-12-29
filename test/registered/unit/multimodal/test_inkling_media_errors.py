@@ -17,9 +17,11 @@ from sglang.srt.multimodal.inkling.feature_extraction import (
     _load_audio_bytes,
 )
 from sglang.srt.multimodal.inkling.image_processing import (
+    InklingImageProcessor,
     _encode_image_bytes,
     _load_image_bytes,
 )
+from sglang.srt.multimodal.media_budget import MediaBudgetExceeded, media_budget
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.multimodal.processors.inkling import _resolve_media_item
 from sglang.test.test_utils import CustomTestCase
@@ -123,6 +125,13 @@ class TestLoadImageBytesIsClientError(CustomTestCase):
         ):
             _load_image_bytes("/any/image.png")
         self.assertEqual(ctx.exception.errno, errno.EMFILE)
+
+    def test_images_of_a_request_share_one_byte_budget(self):
+        with tempfile.NamedTemporaryFile(suffix=".png") as f:
+            f.write(bytes(100))
+            f.flush()
+            with media_budget(150), self.assertRaises(MediaBudgetExceeded):
+                InklingImageProcessor().preprocess([f.name, f.name])
 
 
 class TestLoadAudioBytesIsClientError(CustomTestCase):
