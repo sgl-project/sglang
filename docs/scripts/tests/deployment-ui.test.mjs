@@ -15,21 +15,16 @@ const extractFn = (source, startMarker, endMarker, returnExpr, argNames = []) =>
   return new Function(...argNames, `${source.slice(start, end)}\nreturn ${returnExpr}`);
 };
 
-const depMakeStyles = extractFn(
-  deploymentSource,
-  "  const makeStyles = (isDark) => ({",
-  "\n  // ==== 3.",
-  "makeStyles",
-  ["verifyStatusOf"],
-)((v) => (v === true ? "verified" : v || "unverified"));
+const agentxSource = readFileSync(new URL("src/snippets/_agentx.jsx", root), "utf8");
+const commandCards = { Deployment: deploymentSource, Playground: playgroundSource, AgentX: agentxSource };
 
-const pgMakeStyles = extractFn(
+const depStyles = extractFn(deploymentSource, "  const s = {", "\n  // ==== 3.", "s")();
+const pgStyles = extractFn(
   playgroundSource,
-  "  const makeStyles = (isDark) => ({",
+  "  const s = {",
   "\n  // ==========================================================================\n  // 9.",
-  "makeStyles",
-  ["verifyStatusOf"],
-)((v) => (v === true ? "verified" : v || "unverified"));
+  "s",
+)();
 
 const depCurlHelpers = extractFn(
   deploymentSource,
@@ -48,8 +43,22 @@ const pgCurlHelpers = extractFn(
 const packSingleRowTags = extractFn(
   directorySource,
   "  const packSingleRowTags =",
-  "\n  const renderGrid =",
+  "\n  const nextVisibleLimit =",
   "packSingleRowTags",
+)();
+
+const nextVisibleLimit = extractFn(
+  directorySource,
+  "  const nextVisibleLimit =",
+  "\n  const viewKey =",
+  "nextVisibleLimit",
+)();
+
+const sortProviders = extractFn(
+  directorySource,
+  "  const sortProviders =",
+  "\n  const sortOptions =",
+  "sortProviders",
 )();
 
 const nextPopoverState = extractFn(
@@ -59,143 +68,136 @@ const nextPopoverState = extractFn(
   "nextPopoverState",
 )();
 
-test("Deployment and Playground makeStyles enforce neutral dark palette, aligned mobile-safe pills, and equal-size modal actions", () => {
-  const blueSlate = /#(111827|1f2937|374151|4b5563|6b7280|9ca3af)/i;
-  for (const isDark of [false, true]) {
-    const s = depMakeStyles(isDark);
-    const pg = pgMakeStyles(isDark);
+test("Deployment and Playground styles use theme tokens, aligned mobile-safe pills, and equal-size modal actions", () => {
+  const s = depStyles;
+  const pg = pgStyles;
 
-    assert.equal(s.card.padding, s.cardColumn.padding);
-    assert.equal(s.card.flexWrap, "wrap");
-    assert.equal(s.vendorRow.flexWrap, "wrap");
-    assert.equal(s.vendorLabel.width, "108px");
-    assert.equal(s.hwItemsRow.display, "flex");
-    assert.equal(s.hwItemsRow.flexWrap, "wrap");
-    assert.equal(s.hwItemsRow.flex, "1 1 220px");
-    assert.equal(s.hwChoiceBase.flexDirection, "row");
-    assert.equal(s.hwChoiceBase.flexWrap, "wrap");
-    assert.equal(s.hwChoiceBase.maxWidth, "100%");
-    assert.equal(s.stackedChoiceBase.flexDirection, "column");
-    assert.equal(s.stackedChoiceBase.maxWidth, "100%");
-    assert.equal(s.hwChoiceBase.background, undefined);
-    assert.equal(s.hwChoiceBase.borderColor, undefined);
-    assert.equal(s.hwChoiceBase.color, undefined);
-    // Inter draws the tabular 1 with a slab serif, so single values keep proportional digits.
-    assert.equal(s.hwSubtitle.fontVariantNumeric, undefined);
-    assert.equal(s.hwSubtitle.whiteSpace, "normal");
-    assert.equal(s.hwSubtitle.overflowWrap, "anywhere");
-    assert.equal(s.selectorRow.display, "flex");
-    assert.equal(s.fixedChoicePill.display, "inline-flex");
-    assert.equal(s.fixedChoicePill.maxWidth, "100%");
-    assert.equal(s.fixedChoiceDot.borderRadius, "50%");
-    assert.equal(s.benchCard.maxWidth, "100%");
-    assert.equal(s.benchCard.boxSizing, "border-box");
-    assert.equal(s.benchHeader.minWidth, 0);
-    assert.equal(s.benchVersion.overflowWrap, "anywhere");
-    assert.equal(s.benchHeaderRight.flexShrink, undefined);
-    assert.equal(s.benchHeaderRight.minWidth, 0);
-    assert.equal(s.benchHeaderRight.maxWidth, "100%");
+  assert.equal(s.card.padding, s.cardColumn.padding);
+  assert.equal(s.card.flexWrap, "wrap");
+  assert.equal(s.vendorRow.flexWrap, "wrap");
+  assert.equal(s.vendorLabel.width, "var(--sg-label-col)");
+  assert.equal(s.hwItemsRow.display, "flex");
+  assert.equal(s.hwItemsRow.flexWrap, "wrap");
+  assert.equal(s.hwItemsRow.flex, "1 1 220px");
+  assert.equal(s.hwChoiceBase.flexDirection, "row");
+  assert.equal(s.hwChoiceBase.flexWrap, "wrap");
+  assert.equal(s.hwChoiceBase.maxWidth, "100%");
+  assert.equal(s.stackedChoiceBase.flexDirection, "column");
+  assert.equal(s.stackedChoiceBase.maxWidth, "100%");
+  assert.equal(s.hwChoiceBase.background, undefined);
+  assert.equal(s.hwChoiceBase.borderColor, undefined);
+  assert.equal(s.hwChoiceBase.color, undefined);
+  // Inter draws the tabular 1 with a slab serif, so single values keep proportional digits.
+  assert.equal(s.hwSubtitle.fontVariantNumeric, undefined);
+  assert.equal(s.hwSubtitle.whiteSpace, "normal");
+  assert.equal(s.hwSubtitle.overflowWrap, "anywhere");
+  assert.equal(s.selectorRow.display, "flex");
+  assert.equal(s.fixedChoicePill.display, "inline-flex");
+  assert.equal(s.fixedChoicePill.maxWidth, "100%");
+  assert.equal(s.fixedChoiceDot.borderRadius, "50%");
+  assert.equal(s.benchCard.maxWidth, "100%");
+  assert.equal(s.benchCard.boxSizing, "border-box");
+  assert.equal(s.benchHeader.minWidth, 0);
+  assert.equal(s.benchVersion.overflowWrap, "anywhere");
+  assert.equal(s.benchHeaderRight.flexShrink, undefined);
+  assert.equal(s.benchHeaderRight.minWidth, 0);
+  assert.equal(s.benchHeaderRight.maxWidth, "100%");
 
-    for (const styles of [s, pg]) {
-      assert.equal(styles.iconButton.background, undefined);
-      assert.equal(styles.iconButton.borderColor, undefined);
-      assert.equal(styles.iconButton.color, undefined);
-      assert.equal(styles.copyLabelStack.display, "inline-grid");
-      assert.equal(styles.copyLabelItem.gridArea, "1 / 1");
-      assert.equal(styles.runModeWrap.overflow, undefined);
-      const singleTab = styles.runModeChip(true, 0, 1);
-      const firstTab = styles.runModeChip(true, 0, 2);
-      const lastTab = styles.runModeChip(true, 1, 2);
-      const middleTab = styles.runModeChip(false, 1, 3);
-      assert.notEqual(firstTab.background, styles.commandHeader.background);
-      assert.notEqual(firstTab.background, styles.runModeWrap.background);
-      assert.equal(singleTab.borderRadius, "5px");
-      assert.equal(singleTab.borderRight, undefined);
-      assert.equal(firstTab.borderRadius, "5px 0 0 5px");
-      assert.ok(firstTab.borderRight);
-      assert.equal(lastTab.borderRadius, "0 5px 5px 0");
-      assert.equal(lastTab.borderRight, undefined);
-      assert.equal(middleTab.borderRadius, "0");
-      assert.equal(middleTab.background, undefined);
-      assert.equal(middleTab.color, undefined);
-      assert.equal(styles.modalCloseBtn.boxSizing, "border-box");
-      assert.equal(styles.modalCloseBtn.borderWidth, "1px");
-      assert.equal(styles.modalCloseBtn.borderStyle, "solid");
-      assert.equal(styles.modalCloseBtn.borderColor, undefined);
-      assert.equal(styles.modalFooterCode.background, undefined);
-      assert.equal(styles.modalFooterCode.border, undefined);
-      assert.equal(styles.modalFooterCode.padding, undefined);
-      assert.equal(styles.formGrid.display, "grid");
-      assert.equal(styles.modalActionGrid.gridAutoColumns, "1fr");
-      assert.equal(styles.primaryBtn.border, "1px solid #C54E36");
-      assert.equal(styles.modalActionBtn.padding, styles.primaryBtn.padding);
-      assert.equal(styles.modalActionBtn.fontSize, styles.primaryBtn.fontSize);
-    }
+  for (const styles of [s, pg]) {
+    assert.equal(styles.iconButton.background, undefined);
+    assert.equal(styles.iconButton.borderColor, undefined);
+    assert.equal(styles.iconButton.color, undefined);
+    assert.equal(styles.copyLabelStack.display, "inline-grid");
+    assert.equal(styles.copyLabelItem.gridArea, "1 / 1");
+    assert.equal(styles.runModeWrap.overflow, undefined);
+    const singleTab = styles.runModeChip(true, 0, 1);
+    const firstTab = styles.runModeChip(true, 0, 2);
+    const lastTab = styles.runModeChip(true, 1, 2);
+    const middleTab = styles.runModeChip(false, 1, 3);
+    assert.notEqual(firstTab.background, styles.commandHeader.background);
+    assert.notEqual(firstTab.background, styles.runModeWrap.background);
+    assert.equal(singleTab.borderRadius, "5px");
+    assert.equal(singleTab.borderRight, undefined);
+    assert.equal(firstTab.borderRadius, "5px 0 0 5px");
+    assert.ok(firstTab.borderRight);
+    assert.equal(lastTab.borderRadius, "0 5px 5px 0");
+    assert.equal(lastTab.borderRight, undefined);
+    assert.equal(middleTab.borderRadius, "0");
+    assert.equal(middleTab.background, undefined);
+    assert.equal(middleTab.color, undefined);
+    assert.equal(styles.modalCloseBtn.boxSizing, "border-box");
+    assert.equal(styles.modalCloseBtn.borderWidth, "1px");
+    assert.equal(styles.modalCloseBtn.borderStyle, "solid");
+    assert.equal(styles.modalCloseBtn.borderColor, undefined);
+    assert.equal(styles.modalFooterCode.background, undefined);
+    assert.equal(styles.modalFooterCode.border, undefined);
+    assert.equal(styles.modalFooterCode.padding, undefined);
+    assert.equal(styles.formGrid.display, "grid");
+    assert.equal(styles.modalActionGrid.gridAutoColumns, "1fr");
+    assert.equal(styles.primaryBtn.border, "1px solid #C54E36");
+    assert.equal(styles.modalActionBtn.padding, styles.primaryBtn.padding);
+    assert.equal(styles.modalActionBtn.fontSize, styles.primaryBtn.fontSize);
+  }
 
-    assert.equal(pg.card.maxWidth, "100%");
-    assert.equal(pg.card.boxSizing, "border-box");
-    assert.equal(pg.compactRow.minWidth, 0);
-    assert.equal(pg.axisTitle.maxWidth, "100%");
-    assert.equal(pg.axisTitle.overflowWrap, "anywhere");
-    assert.equal(pg.field.flexWrap, "wrap");
-    assert.equal(pg.field.maxWidth, "100%");
-    assert.equal(pg.field.minWidth, 0);
-    assert.equal(pg.chip.background, undefined);
-    assert.equal(pg.chip.borderColor, undefined);
-    assert.equal(pg.chip.maxWidth, "100%");
-    assert.equal(pg.select.background, undefined);
-    assert.equal(pg.select.minWidth, "68px");
-    assert.equal(pg.select.maxWidth, "100%");
-    assert.equal(pg.select.boxSizing, "border-box");
-    assert.equal(pg.mtpWarn.display, "flex");
-    assert.equal(s.mtpWarn.display, "flex");
-    assert.equal(pg.baseStrip.alignItems, "flex-start");
-    assert.equal(pg.baseStripLabel.minHeight, "24px");
-    assert.equal(pg.baseStripSummary.display, "inline-flex");
-    assert.equal(pg.baseStripSummary.alignItems, "center");
-    assert.equal(pg.baseStripSummary.padding, "3px 8px");
-    assert.equal(pg.baseStripSummary.minHeight, "26px");
-    assert.equal(pg.baseStripTokens.display, "inline-flex");
-    assert.equal(pg.primaryBtn.background, s.primaryBtn.background);
+  assert.equal(pg.card.maxWidth, "100%");
+  assert.equal(pg.card.boxSizing, "border-box");
+  assert.equal(pg.compactRow.minWidth, 0);
+  assert.equal(pg.axisTitle.maxWidth, "100%");
+  assert.equal(pg.axisTitle.overflowWrap, "anywhere");
+  assert.equal(pg.field.flexWrap, "wrap");
+  assert.equal(pg.field.maxWidth, "100%");
+  assert.equal(pg.field.minWidth, 0);
+  assert.equal(pg.chip.background, undefined);
+  assert.equal(pg.chip.borderColor, undefined);
+  assert.equal(pg.chip.maxWidth, "100%");
+  assert.equal(pg.select.background, undefined);
+  assert.equal(pg.select.minWidth, "68px");
+  assert.equal(pg.select.maxWidth, "100%");
+  assert.equal(pg.mtpWarn.display, "flex");
+  assert.equal(s.mtpWarn.display, "flex");
+  assert.equal(pg.baseStrip.alignItems, "flex-start");
+  assert.equal(pg.baseStripLabel.minHeight, "24px");
+  assert.equal(pg.baseStripSummary.display, "inline-flex");
+  assert.equal(pg.baseStripSummary.alignItems, "center");
+  assert.equal(pg.baseStripSummary.padding, "3px 8px");
+  assert.equal(pg.baseStripSummary.minHeight, "26px");
+  assert.equal(pg.baseStripTokens.display, "inline-flex");
+  assert.equal(pg.primaryBtn.background, s.primaryBtn.background);
 
-    assert.equal(s.commandFooter.background, s.commandHeader.background);
-    assert.equal(s.commandFooter.borderTop, s.commandHeader.borderBottom);
-    assert.equal(s.commandFooter.justifyContent, "space-between");
-    assert.match(s.commandFooter.padding, /^\d+px\s+[1-9]\d*px$/);
-    assert.equal(s.ratingGroup.overflow, undefined);
-    assert.equal(s.ratingGroup.display, "inline-grid");
-    assert.equal(s.ratingGroup.gridTemplateColumns, "minmax(50px, 1fr) 1px minmax(50px, 1fr)");
-    assert.equal(s.modalHeader.alignItems, "center");
-    assert.equal(pg.modalHeader.alignItems, "center");
-    assert.equal(s.formLabel.alignItems, "center");
-    assert.equal(pg.formLabel.alignItems, "center");
-    assert.equal(s.mtpWarn.lineHeight, "1.65");
-    assert.equal(pg.mtpWarn.lineHeight, "1.65");
-    assert.equal(pg.axisNote.lineHeight, "1.65");
+  assert.equal(s.commandFooter.background, s.commandHeader.background);
+  assert.equal(s.commandFooter.borderTop, s.commandHeader.borderBottom);
+  assert.equal(s.commandFooter.justifyContent, "space-between");
+  assert.match(s.commandFooter.padding, /^\d+px\s+[1-9]\d*px$/);
+  assert.equal(s.ratingGroup.overflow, undefined);
+  assert.equal(s.ratingGroup.display, "inline-grid");
+  assert.equal(s.ratingGroup.gridTemplateColumns, "minmax(50px, 1fr) 1px minmax(50px, 1fr)");
+  assert.equal(s.modalHeader.alignItems, "center");
+  assert.equal(pg.modalHeader.alignItems, "center");
+  assert.equal(s.formLabel.alignItems, "center");
+  assert.equal(pg.formLabel.alignItems, "center");
+  assert.equal(s.mtpWarn.lineHeight, "18px");
+  assert.equal(pg.mtpWarn.lineHeight, "18px");
+  assert.equal(pg.axisNote.lineHeight, "18px");
 
-    const idleUp = s.ratingButton("up", false, false);
-    const activeUp = s.ratingButton("up", true, false);
-    const activeDown = s.ratingButton("down", true, false);
-    const busyUp = s.ratingButton("up", false, true);
+  const idleUp = s.ratingButton("up", false, false);
+  const activeUp = s.ratingButton("up", true, false);
+  const activeDown = s.ratingButton("down", true, false);
+  const busyUp = s.ratingButton("up", false, true);
 
-    assert.equal(idleUp.background, undefined);
-    assert.equal(idleUp.color, undefined);
-    assert.equal(idleUp.fontVariantNumeric, undefined);
-    assert.equal(activeUp.background, s.badge("verified").background);
-    assert.equal(activeUp.color, s.badge("verified").color);
-    assert.notEqual(activeDown.background, activeUp.background);
-    assert.notEqual(activeDown.color, activeUp.color);
-    assert.equal(busyUp.cursor, "not-allowed");
-    assert.equal(busyUp.opacity, 0.6);
+  assert.equal(idleUp.background, undefined);
+  assert.equal(idleUp.color, undefined);
+  assert.equal(idleUp.fontVariantNumeric, undefined);
+  assert.equal(activeUp.background, "var(--sg-ok-bg)");
+  assert.equal(activeUp.color, "var(--sg-ok-ink)");
+  assert.notEqual(activeDown.background, activeUp.background);
+  assert.notEqual(activeDown.color, activeUp.color);
+  assert.equal(busyUp.cursor, "not-allowed");
+  assert.equal(busyUp.opacity, 0.6);
 
-    if (isDark) {
-      for (const key of ["card", "cardColumn", "fixedChoicePill", "commandWrap", "commandHeader", "commandFooter", "ratingGroup", "runModeWrap", "benchCard", "benchBlock", "modalBox"]) {
-        assert.doesNotMatch(JSON.stringify(s[key]), blueSlate, `Deployment dark style ${key} contains blue-slate hex`);
-      }
-      for (const key of ["card", "baseStrip", "baseStripSummary", "commandWrap", "commandHeader", "runModeWrap", "dialog"]) {
-        assert.doesNotMatch(JSON.stringify(pg[key]), blueSlate, `Playground dark style ${key} contains blue-slate hex`);
-      }
-    }
+  // Brand red, white on red, and the two diff bars are the same in both themes. Every other color is a token.
+  for (const [name, styles] of [["Deployment", s], ["Playground", pg]]) {
+    const hexes = JSON.stringify(styles).match(/#[0-9a-f]{3,8}\b/gi) || [];
+    assert.deepEqual([...new Set(hexes.map((hex) => hex.toLowerCase()))].filter((hex) => !["#c54e36", "#ffffff", "#10b981", "#ef4444"].includes(hex)), [], `${name} styles use a fixed color`);
   }
 });
 
@@ -289,6 +291,19 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
     { kind: "host-and-port", portVar: "CURL_DECODE_PORT" },
   );
 
+  const ascendTemplate = "curl http://{{CURL_HOST}}:{{ASCEND_1214_PORT}}/v1/chat/completions";
+  for (const describe of [depCurlHelpers.describeCurlFooter, pgCurlHelpers.describeCurlFooter]) {
+    assert.deepEqual(
+      describe(ascendTemplate, "curl http://localhost:8001/v1/chat/completions", null, false),
+      { kind: "host-and-port", portVar: "ASCEND_1214_PORT" },
+    );
+  }
+  assert.deepEqual(
+    pgCurlHelpers.describeCurlFooter(
+      ascendTemplate, "curl http://localhost:8000/v1/chat/completions", 8000, true),
+    { kind: "host-routed", port: "8000" },
+  );
+
   const hwStart = deploymentSource.indexOf('<div style={s.title}>Hardware Platform</div>');
   const hwEnd = deploymentSource.indexOf("{visibleSelectorDims", hwStart);
   assert.ok(hwStart >= 0 && hwEnd > hwStart, "Could not locate Hardware Platform section");
@@ -336,7 +351,7 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
     assert.match(src, /s\.modalActionGrid/);
     assert.match(src, /s\.formGrid/);
     assert.match(src, /renderCopyLabel\(copied\)/);
-    assert.match(src, /<svg \{\.\.\.svgProps\} width="14" height="14" strokeWidth="1\.25">/);
+    assert.match(src, /strokeWidth: Number\(\(\(1\.25 \* box\) \/ dim\)\.toFixed\(3\)\)/);
     assert.match(src, /s\.runModeChip\(activeRunMode === mode, index, runModes\.length\)/);
     assert.doesNotMatch(src, /runModeChipLast/);
     assert.doesNotMatch(src, /⧉|\$ cURL|⚙ Env/);
@@ -514,11 +529,10 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /body:has\(\.sg-modal-backdrop\) #navbar\s*\{[^}]*z-index:\s*1;/);
   assert.match(cssSource, /body:has\(\.sg-modal-backdrop\) #content-area\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*60;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-sel-choices\[data-stacked="true"\]\s*\{[^}]*display:\s*grid !important;[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/);
-  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-controls\s*\{[^}]*gap:\s*0 !important;[^}]*border:\s*1px solid #e5e5e5;/);
+  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-controls\s*\{[^}]*gap:\s*0 !important;[^}]*border:\s*1px solid var\(--sg-line\);/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-modal-box:not\(dialog\),\s*\.sg-command-visualizer dialog\.sg-modal-box\[open\]\s*\{[^}]*max-height:\s*min\(82dvh,\s*calc\(100% - 24px - var\(--sg-dialog-inset, 0px\)\)\) !important;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-cmd-diff-inner\s*\{[^}]*width:\s*max-content;[^}]*min-width:\s*100%;/);
-  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sgc-dir-row > \.sgc-dir-pills\s*\{\s*display:\s*none;\s*\}[\s\S]*\.sgc-dir-mobile-select-wrap\s*\{[^}]*display:\s*block;[^}]*width:\s*100%;[\s\S]*\.sgc-dir-mobile-select\s*\{[^}]*display:\s*flex;[^}]*padding:\s*0 12px;/);
-  assert.match(cssSource, /@media \(max-width: 640px\) and \(pointer: coarse\)\s*\{\s*\.sgc-dir-mobile-select\s*\{\s*min-height:\s*44px;\s*\}\s*\}/);
+  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sgc-dir-row > \.sgc-dir-pills\s*\{\s*display:\s*none;\s*\}[\s\S]*\.sgc-dir-mobile-select-wrap\s*\{[^}]*display:\s*block;[^}]*width:\s*100%;[\s\S]*\.sgc-dir-mobile-select\s*\{[^}]*display:\s*flex;/);
   assert.match(cssSource, /\.sgc-dir-options\s*\{[^}]*top:\s*calc\(100% \+ 4px\);[^}]*width:\s*100%;/);
   assert.match(cssSource, /\.sg-dep-stepper-field\s*\{\s*display:\s*inline-flex;[^}]*align-items:\s*center;/);
   assert.match(cssSource, /\.sgd-builder-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);[^}]*min-width:\s*100%;[^}]*width:\s*max-content;/);
@@ -530,8 +544,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.doesNotMatch(cssSource, /\.sgc-model-grid--compact/);
   assert.match(cssSource, /\.sgc-dir-search:focus-visible\s*\{[^}]*outline:\s*none;[^}]*box-shadow:/);
   assert.match(cssSource, /\.sgc-model-card-tags\s*\{[^}]*flex-wrap:\s*nowrap;/);
-  assert.match(cssSource, /\.sgc-model-tag\s*\{[^}]*padding:\s*0 7px;[^}]*font-size:\s*11px;[^}]*line-height:\s*1;/);
-  assert.match(cssSource, /\.sgc-model-tag:focus-visible\s*\{[^}]*outline:\s*none;[^}]*border-color:\s*#D45D44;/);
+  assert.match(cssSource, /\.sgc-model-tag:focus-visible\s*\{\s*border-color:\s*#D45D44;/);
   assert.doesNotMatch(cssSource, /\.sgc-tag-more-btn:focus-visible\s*\{[^}]*outline:/);
   assert.match(cssSource, /\.sgc-model-item:has\([^{]+\)\s*\{[^}]*z-index:\s*20;/);
   assert.match(cssSource, /\.sgc-model-card-link\s*\{[^}]*z-index:\s*1;/);
@@ -542,24 +555,17 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sgc-tag-more-wrap:not\(\[data-dismissed="true"\]\):is\(:hover, :focus-within, \[data-open="true"\]\) \.sgc-tag-more-pop\s*\{[^}]*pointer-events:\s*auto;/);
 
   const darkDirStart = cssSource.indexOf("html.dark .sgc-dir-bar");
-  const darkRecipeStart = cssSource.indexOf(":is(html.dark, [data-theme=\"dark\"]) .sgc-recipe-tags > span", darkDirStart);
   const darkDirEnd = cssSource.indexOf("/* Bold text", darkDirStart);
-  assert.ok(darkDirStart >= 0 && darkRecipeStart > darkDirStart && darkDirEnd > darkRecipeStart, "Could not locate dark directory CSS section");
-  const darkDirOnlyCss = cssSource.slice(darkDirStart, darkRecipeStart);
+  assert.ok(darkDirStart >= 0 && darkDirEnd > darkDirStart, "Could not locate dark directory CSS section");
   const darkDirCss = cssSource.slice(darkDirStart, darkDirEnd);
-  assert.doesNotMatch(darkDirOnlyCss, /148,\s*163,\s*184|rgb\(251,\s*146,\s*60\)/);
-  assert.match(cssSource, /\.sgc-recipe-tags > :is\(a, span\)\s*\{[^}]*border-radius:\s*999px;/);
-  assert.match(cssSource, /\.sgc-recipe-tags > a:hover\s*\{[^}]*border-color:\s*rgba\(55,\s*48,\s*163,\s*0\.30\);[^}]*text-decoration:\s*none;/);
+  assert.doesNotMatch(darkDirCss, /148,\s*163,\s*184|rgb\(251,\s*146,\s*60\)/);
   assert.doesNotMatch(cssSource, /\.sgc-recipe-tags > a[^{]*\{[^}]*text-decoration:\s*underline/);
-  assert.match(darkDirCss, /:is\(html\.dark, \[data-theme="dark"\]\) \.sgc-recipe-tags > a:hover\s*\{[^}]*border-color:\s*rgba\(165,\s*180,\s*252,\s*0\.50\);[^}]*text-decoration:\s*none;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-sizer\s*\{[^}]*font-weight:\s*600;[^}]*padding-right:\s*6px;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);[^}]*min-width:\s*100%;[^}]*width:\s*max-content;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-menu\[data-align="end"\]\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;/);
-  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-row\s*\{[^}]*grid-template-columns:\s*130px minmax\(0, 1fr\);[^}]*align-items:\s*start;/);
-  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-axes > \* \+ \*\s*\{[^}]*border-top:\s*1px solid rgba\(0, 0, 0, 0\.06\);/);
+  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-row\s*\{[^}]*grid-template-columns:\s*var\(--sg-label-col\) minmax\(0, 1fr\);[^}]*align-items:\s*start;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-axes > \* \+ \*\s*\{[^}]*border-top:\s*1px solid var\(--sg-hairline\);/);
   assert.doesNotMatch(cssSource, /\.sg-command-visualizer \.sg-pg-controls \.sg-pg-base,\s*\.sg-command-visualizer \.sg-pg-controls \.sg-pg-axis\s*\{\s*border:\s*0 !important;/);
-  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-field \.sg-command-select\s*\{[^}]*min-height:\s*40px;/);
-  assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-select\[aria-expanded="true"\],\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-select:focus-visible\s*\{[^}]*border-color:\s*#E06D53 !important;/);
   assert.match(cssSource, /html\.dark \.sg-command-visualizer \.sg-command-select-menu,\s*\[data-theme="dark"\] \.sg-command-visualizer \.sg-command-select-menu\s*\{[^}]*background-color:\s*#2c2c2f;/);
   assert.match(cssSource, /#page-context-menu > #page-context-menu-button\s*\{[^}]*min-height:\s*34px\s*!important;/);
   assert.match(cssSource, /#page-context-menu > button:hover\s*\{[^}]*background-color:\s*#f3f3f3 !important;/);
@@ -571,7 +577,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sg-command-visualizer \.sg-command-input:focus,\s*\.sg-command-visualizer \.sg-command-input:focus-visible\s*\{[^}]*border-color:\s*#C54E36 !important;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-input:focus,\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-input:focus-visible\s*\{[^}]*border-color:\s*#E06D53 !important;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-body \.sg-command-input\s*\{[^}]*height:\s*44px !important;[^}]*padding:\s*0 12px !important;/);
-  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-size:\s*12px;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-size:\s*var\(--sg-text-sm\);/);
   assert.doesNotMatch(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) :where\(\.sg-command-visualizer, \.sgc-dir\) :not\(pre\) > code\s*\{[^}]*color:\s*#ededed;/);
   assert.match(deploymentSource, /className="sg-command-visualizer-choice sg-multi-chip"/);
@@ -590,7 +596,6 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sg-mamba-calc \.sg-mamba-grid\s*\{[^}]*grid-template-columns:\s*1fr !important;/);
   assert.match(cssSource, /\.sg-specbundle \.sg-specbundle-card\s*\{[^}]*flex-direction:\s*column !important;[^}]*align-items:\s*stretch !important;/);
 
-  const agentxSource = readFileSync(new URL("src/snippets/_agentx.jsx", root), "utf8");
   const axStyles = agentxSource.slice(agentxSource.indexOf("// ==== 5. Styles ===="));
   assert.doesNotMatch(axStyles, /#1f2937|#111827|#374151|⧉|🔗|⚠️/);
   assert.match(axStyles, /className="not-prose sg-command-visualizer sg-agentx"/);
@@ -669,14 +674,13 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   assert.match(ratingJsx, /aria-disabled=\{ratingBusy\}/);
   assert.doesNotMatch(ratingJsx, /minWidth:\s*"15px"/);
   assert.match(deploymentSource, /gridTemplateColumns:\s*"minmax\(50px, 1fr\) 1px minmax\(50px, 1fr\)"/);
-  assert.equal(depMakeStyles(false).ratingGroup.borderRadius, "9999px");
-  assert.equal(depMakeStyles(false).ratingDivider.height, "14px");
-  assert.equal(depMakeStyles(false).ratingButton("up", false, false).height, "26px");
-  assert.equal(depMakeStyles(false).ratingButton("up", false, false).lineHeight, "1");
+  assert.equal(depStyles.ratingGroup.borderRadius, "9999px");
+  assert.equal(depStyles.ratingDivider.height, "14px");
+  assert.equal(depStyles.ratingButton("up", false, false).height, "26px");
+  assert.equal(depStyles.ratingButton("up", false, false).lineHeight, "1");
   assert.match(ratingJsx, /renderUiIcon\("up",\s*14\)/);
   assert.match(ratingJsx, /renderUiIcon\("down",\s*14\)/);
-  assert.match(deploymentSource, /if \(name === "up"\)[\s\S]{0,120}viewBox="0 0 18 18"/);
-  assert.match(deploymentSource, /if \(name === "down"\)[\s\S]{0,120}viewBox="0 0 18 18"/);
+  assert.match(deploymentSource, /const box = name === "up" \|\| name === "down" \? 18 : 16;/);
   assert.doesNotMatch(deploymentSource, /if \(name === "down"\)[\s\S]{0,160}translateY\(0\.5px\)/);
 
   // Reproduce icon uses unified V5 16x16 play path (no lightning polygon)
@@ -699,8 +703,8 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   // AgentX step badges use integer typography without transform hacks and maintain V5 16x16 stroke parity
   const agentxSrc = readFileSync(new URL("src/snippets/_agentx.jsx", root), "utf8");
   assert.doesNotMatch(agentxSrc, /transform:\s*"translateY\(1px\)"\s*\}\}>\{i \+ 1\}/);
-  assert.match(agentxSrc, /segNum:\s*\(on\)\s*=>\s*\(\{[\s\S]*?fontSize:\s*"11px",[\s\S]*?lineHeight:\s*"18px"/);
-  assert.match(agentxSrc, /viewBox:\s*"0 0 16 16"[\s\S]{0,80}strokeWidth:\s*kind === "check" \? 1\.3 : 1\.15/);
+  assert.match(agentxSrc, /segNum:\s*\(on\)\s*=>\s*\(\{[\s\S]*?fontSize:\s*"var\(--sg-text-xs\)",[\s\S]*?lineHeight:\s*"18px"/);
+  assert.match(agentxSrc, /viewBox:\s*"0 0 16 16"[\s\S]{0,80}strokeWidth:\s*1\.429/);
 
   // Community Notes uses monochrome SVGs instead of colored emojis or raw Unicode toggle glyphs
   const commSrc = readFileSync(new URL("src/snippets/_community.jsx", root), "utf8");
@@ -708,13 +712,12 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   assert.match(commSrc, /renderIcon\("github",\s*14\)/);
 
   // Playground Inherited base adaptive single-line / col-2 wrap with content-sized compact actions on desktop and mobile
-  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base\s*\{[^}]*grid-template-columns:\s*130px minmax\(0, 1fr\);/);
+  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base\s*\{[^}]*grid-template-columns:\s*var\(--sg-label-col\) minmax\(0, 1fr\);/);
   assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-body\s*\{[^}]*grid-column:\s*2;[^}]*flex-wrap:\s*wrap;[^}]*justify-content:\s*space-between;/);
   assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-info\s*\{[^}]*flex:\s*0 0 auto !important;/);
   assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-actions\s*\{[^}]*display:\s*inline-flex !important;[^}]*width:\s*auto;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-actions\s*\{[^}]*display:\s*inline-flex !important;[^}]*width:\s*auto;/);
-  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-actions \.sg-command-action-btn\s*\{[^}]*width:\s*auto;[^}]*min-height:\s*30px;/);
-  assert.match(cssSource, /\.sg-agentx \.sg-agentx-win-actions \.sg-command-action-btn\s*\{[^}]*min-height:\s*32px !important;/);
+  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-actions \.sg-command-action-btn\s*\{[^}]*width:\s*auto;/);
 
   // Pointer-tracking slider thumb/fill (zero pointer lag) with zero-shift value sizer and smooth toggle/tab transitions across Cookbook
   assert.match(playgroundSource, /className="sg-pg-slider-wrap"[\s\S]{0,1200}className="sg-pg-slider-thumb"[\s\S]{0,1200}className="sg-pg-slider-val-sizer"/);
@@ -745,21 +748,18 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   assert.match(specSrc, /className="sg-checkbox-row"/);
   assert.doesNotMatch(specSrc, /transform:\s*'translateY\(1px\)'/);
 
-  // Universal fixed 108px Deployment label rail, symmetric 8px row bands, matched 28px label/pill heights, visible benchmark horizontal scrollbar, and zero stale lightning Reproduce copy
-  assert.equal(depMakeStyles(false).selectorRowLabel.width, "108px");
-  assert.equal(depMakeStyles(true).selectorRowLabel.width, "108px");
-  for (const s of [depMakeStyles(false), depMakeStyles(true)]) {
-    assert.equal(s.cardColumn.gap, "8px");
-    assert.equal(s.vendorRow.alignItems, "flex-start");
-    assert.equal(s.vendorRowSeparated.alignItems, "flex-start");
-    assert.equal(s.vendorRowSeparated.paddingTop, "8px");
-    assert.equal(s.selectorRowSeparated.paddingTop, "8px");
-    assert.equal(s.vendorLabel.minHeight, "28px");
-    assert.equal(s.selectorRowLabel.minHeight, "28px");
-    assert.equal(s.fixedChoicePill.minHeight, "28px");
-    assert.equal(s.hwChoiceBase.minHeight, "28px");
-    assert.equal(s.multiChipBase.minHeight, "28px");
-  }
+  // One Deployment label column, symmetric 8px row bands, matched 28px label/pill heights, visible benchmark horizontal scrollbar, and zero stale lightning Reproduce copy
+  assert.equal(depStyles.selectorRowLabel.width, "var(--sg-label-col)");
+  assert.equal(depStyles.cardColumn.gap, "8px");
+  assert.equal(depStyles.vendorRow.alignItems, "flex-start");
+  assert.equal(depStyles.vendorRowSeparated.alignItems, "flex-start");
+  assert.equal(depStyles.vendorRowSeparated.paddingTop, "8px");
+  assert.equal(depStyles.selectorRowSeparated.paddingTop, "8px");
+  assert.equal(depStyles.vendorLabel.minHeight, "28px");
+  assert.equal(depStyles.selectorRowLabel.minHeight, "28px");
+  assert.equal(depStyles.fixedChoicePill.minHeight, "28px");
+  assert.equal(depStyles.hwChoiceBase.minHeight, "28px");
+  assert.equal(depStyles.multiChipBase.minHeight, "28px");
   assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-scroll::-webkit-scrollbar-thumb\s*\{[^}]*background-color:\s*var\(--sg-sb-thumb\);/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-scroll\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:/);
   assert.doesNotMatch(deploymentSource, /⚡\s*Reproduce/);
@@ -1111,7 +1111,7 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\)\s*\{[^}]*table-layout:\s*auto !important;/);
   assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) thead th\s*\{[^}]*white-space:\s*normal !important;/);
   assert.doesNotMatch(cssSource, /img[^{]*cards\/logos[^{]*\{[^}]*background-color/);
-  assert.match(cssSource, /\.sgc-mark > \.sgc-mark-dark,\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sgc-mark > \.sgc-mark-light\s*\{[^}]*display:\s*none;/);
+  assert.match(directorySource, /src=\{mark\.dark && isDark \? mark\.dark : mark\.light\}/);
   assert.match(communitySrc, /<pre[\s\S]{0,200}color:\s*text/);
   assert.match(communitySrc, /className="sg-community-list"/);
   assert.match(communitySrc, /className="sg-checkbox-row"/);
@@ -1141,7 +1141,7 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.sg-dep-stepper :where\(button, input\):focus-visible/);
   // The stepper is frameless (no outer card/border wrapping label + control).
   assert.match(cssSource, /\.sg-dep-stepper-field\s*\{\s*display:\s*inline-flex;(?:(?!border|background|padding)[^}])*\}/);
-  assert.match(cssSource, /\.sg-dep-stepper\s*\{[^}]*height:\s*28px;/);
+  assert.match(cssSource, /\.sg-dep-stepper\s*\{[^}]*height:\s*26px;/);
   assert.match(cssSource, /\.sg-dep-node-fields\s*\{[^}]*display:\s*flex;/);
   assert.match(cssSource, /#feedback-thumbs-up\.border-gray-500 > small,\s*#feedback-thumbs-down\.border-gray-500 > small\s*\{\s*font-weight:\s*600 !important;\s*\}/);
   assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\):not\(\.sg-agentx\) :where\(\.sg-command-visualizer-tab, \.sg-recipe-rating-btn\):focus-visible\s*\{[^}]*outline-offset:\s*-2px;/);
@@ -1332,7 +1332,6 @@ test("Cross-component universal visual regression gate enforces container querie
   // R2 mobile, tablet, and Safari layout and prebuffer invariants.
   assert.match(cssSource, /\.sg-command-visualizer,\s*\.sg-community-notes\s*\{\s*--font-weight-body-custom:\s*initial\b/);
   assert.match(cssSource, /\.sg-dep-blocked-note\s*\{\s*grid-column:\s*1 \/ -1\b/);
-  assert.match(cssSource, /\.sg-bench-table tbody td\s*\{\s*text-align:\s*left !important\b/);
   assert.match(cssSource, /body\[style\*="position: fixed"\]\[style\*="overflow: hidden"\]\s*\{\s*overflow:\s*visible !important\b/);
   assert.match(cssSource, /#mobile-nav\s*\{\s*width:\s*calc\(min\(22rem, 100vw - 4rem\) \+ var\(--bleed, 0px\)\) !important\b/);
   assert.match(cssSource, /@media \(max-width: 639\.98px\), \(max-height: 480px\) and \(pointer: coarse\)\s*\{\s*html:has\(#assistant-entry-mobile\) \[data-assistant-bar\]\s*\{\s*display:\s*none !important\b/);
@@ -1340,16 +1339,15 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /@starting-style\s*\{\s*#chat-assistant-sheet\[role="dialog"\]\s*\{\s*opacity:\s*0 !important\b/);
   assert.match(cssSource, /@media \(max-width: 1023\.98px\)\s*\{\s*#body-content\s*\{\s*display:\s*flex !important\b/);
   assert.match(cssSource, /#mobile-nav li :is\(a, button\)\s*\{\s*min-height:\s*44px/);
-  assert.match(cssSource, /\.sg-dep-disclosure-btn::after\s*\{[^}]*inset:\s*-5px -2px;/);
   assert.match(cssSource, /\.sgd-ar-builder \.sg-modal-body > \*\s*\{\s*flex:\s*0 0 auto !important;/);
   assert.match(cssSource, /\.sg-num-roll\s*\{[^}]*grid-area:\s*1 \/ 2 \/ 2 \/ 3;/);
-  assert.match(cssSource, /:is\(\.sg-command-select-menu, \.sgd-builder-select-menu, \.sgc-dir-mobile-select-menu\)\s*\{[^}]*transform-origin:\s*left top;/);
+  assert.match(cssSource, /:is\(\.sg-command-select-menu, \.sgd-builder-select-menu, \.sgc-dir-mobile-select-menu, \.sgc-dir-sort-menu\)\s*\{[^}]*transform-origin:\s*left top;/);
   assert.match(deploymentSource, /onMouseUp=\{\(event\) => event\.preventDefault\(\)\}/);
   assert.match(deploymentSource, /const cancelExit = \(el\) =>/);
   assert.match(deploymentSource, /const armRoll = \(event, identity, trend\) =>/);
   assert.match(deploymentSource, /const validResourceValues = \(key, selection\) =>/);
   assert.doesNotMatch(cssSource, /#navigation-items a\.text-primary\s*\{\s*box-shadow:\s*inset 3px 0/);
-  assert.match(cssSource, /\.sgc-provider-order\s*\{[^}]*font-family:\s*var\(--font-family-headings-custom, inherit\)/);
+  assert.doesNotMatch(cssSource, /\.sgc-provider-order\s*\{[^}]*font-family:\s*var\(--font-family-headings-custom/);
   assert.match(cssSource, /\.sg-pop-slot\[data-variant="hero"\]/);
   assert.match(cssSource, /\.sg-dep-stepper button\s*\{[^}]*width:\s*28px/);
   assert.match(cssSource, /\.sgc-provider-name\s*\{\s*display:\s*flex[^}]*flex:\s*1 1 auto/);
@@ -1364,4 +1362,390 @@ test("Cross-component universal visual regression gate enforces container querie
   const diffusionLogoSrc = readFileSync(new URL("src/snippets/diffusion/logo.jsx", root), "utf8");
   assert.match(diffusionLogoSrc, /aspectRatio:\s*"800 \/ 190"/);
   assert.match(diffusionLogoSrc, /decoding="sync"/);
+});
+
+test("ModelDirectory fills the tag row, steps long lists, and sorts providers", () => {
+  const labels = (items) => items.map((item) => item.label);
+  const tags = (...names) => names.map((label) => ({ key: label, label }));
+  // Rendered tag widths. The row is 233px wide in a 1280px window and 286px in a 1440px window.
+  const rendered = { VLM: 37.9, MLLM: 45.4, "Video Understanding": 118.8, MoE: 38, Reasoning: 65.6, "Tool Calling": 73.6 };
+  const glmTags = tags("VLM", "MLLM", "Video Understanding", "MoE", "Reasoning", "Tool Calling");
+  const packGlm = (budget) => packSingleRowTags(glmTags, budget, (label) => rendered[label] || 28.3);
+  assert.deepEqual(labels(packGlm(233).visible), ["VLM", "MLLM", "MoE", "Reasoning"]);
+  assert.deepEqual(labels(packGlm(233).hidden), ["Video Understanding", "Tool Calling"]);
+  assert.deepEqual(labels(packGlm(286).visible), ["VLM", "MLLM", "Video Understanding", "MoE"]);
+  assert.equal(packGlm(286).hidden.length, 2);
+  // A full row needs no chip, so no space is held for one.
+  const unit = (label) => (label.startsWith("+") ? 30 : 40);
+  assert.equal(packSingleRowTags(tags("A", "B", "C"), 128, unit).hidden.length, 0);
+  assert.deepEqual(labels(packSingleRowTags(tags("A", "B", "C"), 127, unit).visible), ["A", "B"]);
+  // The row and its chip never pass the budget, and both lists keep the priority order.
+  const names = ["Alpha", "Longest Capability Label", "Beta", "Another Long Label", "Ce", "Delta", "E"];
+  const width = (label) => label.length * 7 + 16;
+  for (let budget = 90; budget < 520; budget += 7) {
+    const { visible, hidden } = packSingleRowTags(tags(...names), budget, width);
+    assert.equal(visible.length + hidden.length, names.length);
+    for (const list of [labels(visible), labels(hidden)]) {
+      assert.deepEqual(list, names.filter((name) => list.includes(name)));
+    }
+    const chip = hidden.length ? 4 + width(`+${hidden.length}`) : 0;
+    const used = visible.reduce((sum, item) => sum + width(item.label), 0) + 4 * (visible.length - 1) + chip;
+    assert.ok(used <= budget, `${used} > ${budget}`);
+  }
+
+  const stops = (total) => {
+    const seen = [24];
+    while (seen.at(-1) < total) seen.push(nextVisibleLimit(seen.at(-1), total));
+    return seen;
+  };
+  assert.deepEqual(stops(147), [24, 48, 84, 147]);
+  assert.deepEqual(stops(72), [24, 48, 72]);
+  assert.deepEqual(stops(25), [24, 25]);
+  assert.deepEqual(stops(300), [24, 48, 84, 132, 192, 264, 300]);
+  for (let total = 25; total < 700; total += 1) {
+    const seen = stops(total);
+    assert.equal(seen.at(-1), total);
+    assert.ok(seen.slice(0, -1).every((stop) => stop % 12 === 0));
+    // Only a list that starts within 18 cards of the end can finish on a short step.
+    assert.ok(seen.length === 2 || total - seen.at(-2) > 18, `${total}: ${seen}`);
+  }
+
+  const providers = [
+    { name: "Beta", count: 2, updated: "2026-12-01" },
+    { name: "Gamma", count: 9, updated: "2026-10-01" },
+    { name: "Alpha", count: 2, updated: "2026-12-20" },
+    { name: "Delta", count: 5, updated: "2026-12-01" },
+  ];
+  const order = (key) => sortProviders(providers, key).map((p) => p.name).join(" ");
+  assert.equal(order("recipes"), "Gamma Delta Alpha Beta");
+  assert.equal(order("recent"), "Alpha Delta Beta Gamma");
+  assert.equal(order("name"), "Alpha Beta Delta Gamma");
+  assert.equal(providers[0].name, "Beta", "sorting must not reorder its input");
+});
+
+test("ModelDirectory loads one artwork per mark and leads the provider view with a back button", () => {
+  const renderMark = directorySource.slice(directorySource.indexOf("const renderMark ="), directorySource.indexOf("const showProviderShelf ="));
+  assert.equal(renderMark.match(/<img\b/g).length, 1);
+  assert.match(renderMark, /src=\{mark\.dark && isDark \? mark\.dark : mark\.light\}/);
+  assert.match(directorySource, /renderMark\(m\.vendor, \{ lazy: true \}\)/);
+  assert.match(directorySource, /setTimeout\(reveal, 120\)/);
+  assert.doesNotMatch(directorySource, /renderMark\(provider\)/);
+  assert.match(directorySource, /className="sgc-dir-link sgc-dir-back" onClick=\{backToProviders\}/);
+  // The menu radius less its border and padding leaves 3px for the options.
+  assert.match(cssSource, /\.sgc-dir-sort\s*\{[^}]*align-self:\s*center;/);
+  assert.match(cssSource, /\.sgc-dir-head:has\(> \.sgc-dir-sort\)\s*\{\s*align-items:\s*center;/);
+  assert.match(cssSource, /\.sgc-dir-head-title\s*\{[^}]*align-items:\s*baseline;/);
+  assert.match(cssSource, /\.sgc-dir-sort-heading\s*\{/);
+  assert.match(directorySource, /id="sgc-dir-sort-heading"[^>]*>\s*Sort By\s*</);
+  assert.match(directorySource, /\{\s*value:\s*"name",\s*label:\s*"Name"\s*\}/);
+  assert.match(directorySource, /className="sgc-dir-sort-icon"/);
+  assert.match(cssSource, /\.sgc-dir-sort-menu\s*\{[^}]*padding:\s*4px;[^}]*border:\s*1px[^}]*border-radius:\s*var\(--sg-radius-inner\);/);
+  assert.match(cssSource, /\.sgc-dir-sort-option\s*\{[^}]*border-radius:\s*3px;/);
+});
+
+test("Playground shares the Deployment action row and recipe rating", () => {
+  for (const key of ["iconRow", "ratingGroup", "ratingDivider", "commandHeader", "commandFooter", "mtpWarn"]) {
+    assert.deepEqual(pgStyles[key], depStyles[key], key);
+  }
+  for (const args of [["up", true, false], ["down", true, false], ["up", false, false]]) {
+    assert.deepEqual(pgStyles.ratingButton(...args), depStyles.ratingButton(...args));
+  }
+  assert.equal(pgStyles.iconRow.gridAutoFlow, "column");
+  assert.equal(pgStyles.iconRow.gridAutoColumns, "1fr");
+  // The narrow layouts override the base row, so they must come after it.
+  const row = ".sg-command-visualizer .sg-cmd-head-actions {";
+  const base = cssSource.indexOf(row);
+  assert.match(cssSource.slice(base, base + 160), /display:\s*inline-grid;\s*grid-auto-flow:\s*column;\s*grid-auto-columns:\s*1fr;/);
+  assert.ok(cssSource.indexOf(`  ${row}\n    display: grid !important`) > base);
+
+  // Deployment is the only client of the rating service. Both rows carry the same markup.
+  assert.doesNotMatch(playgroundSource, /cookbook-ratings/);
+  const bar = (source, guard) => {
+    const start = source.indexOf(guard);
+    assert.ok(start >= 0, guard);
+    return source.slice(start + guard.length, source.indexOf("{renderUiIcon(\"down\", 14)}", start)).replace(/\s+/g, " ");
+  };
+  assert.equal(bar(playgroundSource, "{showRecipeRating && ("), bar(deploymentSource, "{recipeId && ratingAvailable && ("));
+  for (const event of ["sglang-recipe-rating-updated", "sglang-recipe-rating-vote"]) {
+    assert.ok(playgroundSource.includes(event) && deploymentSource.includes(event), event);
+  }
+});
+
+test("Every warning triangle uses the command card artwork", () => {
+  const triangle = "M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z";
+  assert.ok(deploymentSource.includes(triangle));
+  const block = (selector) => cssSource.slice(cssSource.indexOf(selector), cssSource.indexOf("}", cssSource.indexOf(selector)));
+  assert.ok(cssSource.slice(cssSource.indexOf("--sg-icon-warning:")).split("\n")[0].includes(triangle));
+  assert.equal(block(".sg-st-warn::before {").split(triangle).length, 3);
+  const icon = '.callout[data-callout-type="warning"] [data-component-part="callout-icon"]';
+  assert.match(block(`${icon}::before {`), /[^-]mask:\s*var\(--sg-icon-warning\)/);
+  assert.match(block(`${icon} > svg {`), /display:\s*none/);
+  const pages = readdirSync(root, { recursive: true }).filter((path) => path.endsWith(".mdx"));
+  for (const page of pages) {
+    assert.doesNotMatch(readFileSync(new URL(page, root), "utf8"), /^> ?\[!(WARNING|CAUTION|DANGER)\]/m, page);
+  }
+});
+
+test("custom.js warms active-theme marks four at a time and the Diffusion logo only on intent", async () => {
+  const customJs = readFileSync(new URL("custom.js", root), "utf8");
+  const block = customJs.slice(customJs.indexOf("  const PROVIDER_MARKS ="), customJs.lastIndexOf("})()"));
+  const visit = (pathname, dark) => {
+    const listeners = {};
+    const timers = [];
+    const images = [];
+    class Image {
+      set src(url) {
+        this.url = url;
+        images.push(this);
+      }
+    }
+    const document = {
+      readyState: "complete",
+      head: { appendChild() {} },
+      documentElement: { classList: { contains: () => dark }, getAttribute: () => null },
+      addEventListener: (type, fn) => (listeners[type] = fn),
+    };
+    const window = { location: { pathname }, requestIdleCallback: (fn) => fn(), addEventListener() {} };
+    new Function("window", "document", "navigator", "Image", "setTimeout", block)(
+      window, document, {}, Image, (fn, ms) => timers.push([fn, ms]),
+    );
+    const settle = async () => {
+      let peak = 0;
+      for (let done = 0; done < images.length; done += 1) {
+        peak = Math.max(peak, images.length - done);
+        images[done].onload();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      return peak;
+    };
+    const point = (href, text = "") =>
+      listeners.pointerover({ target: { closest: () => ({ getAttribute: () => href, textContent: text }) } });
+    return { images, timers, settle, point, urls: () => images.map((img) => img.url) };
+  };
+
+  for (const dark of [false, true]) {
+    const page = visit("/cookbook/autoregressive/GLM/GLM-5.3", dark);
+    assert.equal(page.images.length, 4);
+    assert.equal(await page.settle(), 4);
+    const urls = page.urls();
+    assert.ok(urls.length > 40);
+    assert.equal(new Set(urls).size, urls.length);
+    assert.ok(urls.every((url) => !url.includes(dark ? "-light." : "-dark.") && url.startsWith("/cards/")));
+  }
+
+  const overview = visit("/cookbook/diffusion/intro", false);
+  assert.equal(overview.images.length, 0);
+  assert.equal(overview.timers.length, 1);
+  assert.ok(overview.timers[0][1] >= 1000);
+
+  overview.point("/cookbook/browse/by-modality");
+  assert.equal(overview.images.length, 0);
+  overview.point(null, "Autoregressive Models");
+  await overview.settle();
+  assert.ok(overview.images.length > 30 && overview.urls().every((url) => url.startsWith("/cards/")));
+  overview.point("/docs/sglang-diffusion/overview");
+  await overview.settle();
+  assert.ok(overview.urls().some((url) => url.endsWith("/sglang-diffusion/logo.svg")));
+  assert.ok(!overview.urls().some((url) => url.endsWith("logo-dark.svg")));
+});
+
+test("AgentX balances its deployment options and spreads the process tabs", () => {
+  assert.match(agentxSource, />Ordered from low latency to high throughput\.</);
+  assert.match(cssSource, /\.sg-agentx \.sg-agentx-deploy-grid\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fit,[^}]*align-items:\s*stretch;/);
+  assert.match(cssSource, /\.sg-agentx-deploy-grid\[data-long="true"\]\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\);/);
+  assert.match(cssSource, /\n\.sg-agentx \.sg-agentx-tabs \[role="tab"\]\s*\{[^}]*flex:\s*1 0 0%;[^}]*min-width:\s*max-content;/);
+  assert.match(cssSource, /\n\.sg-agentx \.sg-agentx-tabs\s*\{[^}]*overflow-x:\s*auto;/);
+});
+
+// The top-level rules of one selector list, and the custom properties they set.
+const cssBlock = (selector) => {
+  const at = cssSource.indexOf(`\n${selector} {`);
+  assert.ok(at >= 0, `custom.css has no top-level ${selector}`);
+  return cssSource.slice(at, cssSource.indexOf("\n}", at));
+};
+const themeTokens = (() => {
+  const at = cssSource.indexOf("/* Shared by the Deployment, Playground, AgentX, and directory components.");
+  assert.ok(at >= 0);
+  const read = (from) => Object.fromEntries(
+    [...cssSource.slice(from, cssSource.indexOf("\n}", from)).matchAll(/(--sg-[\w-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2]]),
+  );
+  const light = read(at);
+  return { light, dark: { ...light, ...read(cssSource.indexOf('\n:is(html.dark, [data-theme="dark"]) {', at)) } };
+})();
+const rgba = (value) => {
+  if (value.startsWith("#")) return [1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16)).concat(1);
+  const [r, g, b, a = 1] = value.match(/[\d.]+/g).map(Number);
+  return [r, g, b, a];
+};
+const contrast = (ink, ...layers) => {
+  const back = layers.map(rgba).reduceRight((base, [r, g, b, a]) => [r, g, b].map((c, i) => c * a + base[i] * (1 - a)), [255, 255, 255]);
+  const lum = (rgb) => rgb.slice(0, 3)
+    .map((c) => (c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4))
+    .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+  const [hi, lo] = [lum(rgba(ink)), lum(back)].sort((a, b) => b - a);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+test("command cards paint in the reader's theme on the first frame and keep AA contrast", () => {
+  for (const [name, source] of Object.entries(commandCards)) {
+    assert.doesNotMatch(source, /\bisDark\b|useIsDark/, `${name} picks a color after mount`);
+    assert.match(source, /var\(--sg-surface\)/, name);
+    const used = [...source.matchAll(/var\((--sg-[\w-]+)\)/g)].map((m) => m[1]);
+    const missing = [...new Set(used)].filter((token) => !cssSource.includes(`${token}:`));
+    assert.deepEqual(missing, [], `${name} reads a token that custom.css never sets`);
+  }
+  for (const [theme, t] of Object.entries(themeTokens)) {
+    const pairs = [
+      ["--sg-ink", "--sg-surface"], ["--sg-muted", "--sg-surface"], ["--sg-muted", "--sg-bar"], ["--sg-muted", "--sg-well"],
+      ["--sg-muted", "--sg-fill"], ["--sg-warn-ink", "--sg-warn-bg"], ["--sg-err-ink", "--sg-err-bg"], ["--sg-ok-ink", "--sg-ok-bg"],
+      ["--sg-wip-ink", "--sg-wip-bg"], ["--sg-down-ink", "--sg-down-bg"], ["--sg-accent-ink", "--sg-accent-bg"],
+    ];
+    for (const [ink, back] of pairs) {
+      const ratio = contrast(t[ink], t[back], t["--sg-surface"]);
+      assert.ok(ratio >= 4.5, `${theme} ${ink} on ${back} is ${ratio.toFixed(2)}`);
+    }
+  }
+  assert.notEqual(themeTokens.dark["--sg-surface"], themeTokens.light["--sg-surface"]);
+});
+
+test("widgets share one type scale, radius scale, label column, badge, select, and tag chip", () => {
+  const t = themeTokens.light;
+  assert.deepEqual(["xs", "sm", "md", "base", "lg"].map((k) => t[`--sg-text-${k}`]), ["11px", "12px", "13px", "14px", "16px"]);
+  assert.deepEqual(["control", "inner", "card", "surface"].map((k) => t[`--sg-radius-${k}`]), ["6px", "8px", "10px", "16px"]);
+  assert.equal(t["--sg-label-col"], "130px");
+  assert.equal(t["--sg-label-gap"], "12px");
+
+  for (const [name, source] of [...Object.entries(commandCards), ["ModelDirectory", directorySource]]) {
+    const sizes = [...source.matchAll(/fontSize:\s*"([\d.]+)px"/g)].map((m) => Number(m[1]));
+    assert.deepEqual(sizes.filter((px) => ![11, 12, 13, 14, 16].includes(px)), [], `${name} has a size off the scale`);
+  }
+  // Decorative glyphs aside, no rule in the stylesheet drops text below 11px.
+  const small = [...cssSource.matchAll(/font-size:\s*([\d.]+)px/g)].map((m) => Number(m[1])).filter((px) => px > 0 && px < 11);
+  assert.deepEqual(small, []);
+
+  for (const styles of [depStyles, pgStyles]) {
+    const title = styles.title || styles.axisTitle;
+    assert.equal(Number(title.fontWeight), 600);
+    assert.equal(title.fontSize, "var(--sg-text-md)");
+  }
+  assert.equal(depStyles.hwChoiceBase.fontSize, "var(--sg-text-md)");
+  assert.equal(depStyles.selectorRowLabel.fontSize, "var(--sg-text-md)");
+  assert.equal(depStyles.selectorRowLabel.lineHeight, "16px");
+  assert.equal(depStyles.hwSubtitle.fontSize, "var(--sg-text-xs)");
+  assert.equal(pgStyles.chip.fontSize, "var(--sg-text-md)");
+  assert.equal(pgStyles.axisTitle.fontSize, "var(--sg-text-md)");
+  assert.equal(depStyles.commandPre.fontSize, "var(--sg-text-sm)");
+  assert.equal(depStyles.vendorLabel.fontSize, "var(--sg-text-xs)");
+  assert.equal(Number(depStyles.vendorLabel.fontWeight), 600);
+
+  const badge = cssBlock(".sg-badge");
+  for (const rule of [/min-height:\s*22px;/, /border-radius:\s*10px;/, /font-size:\s*var\(--sg-text-xs\);/, /font-weight:\s*600;/]) assert.match(badge, rule);
+  assert.doesNotMatch(badge, /\bborder:/);
+  assert.match(cssBlock(".sg-badge::before"), /width:\s*6px;\s*height:\s*6px;/);
+  for (const [name, source] of Object.entries(commandCards)) assert.match(source, /className=\x22sg-badge/, name);
+
+  const select = cssBlock(".sg-command-visualizer .sg-command-select,\n.sgd-builder-select-trigger,\n.sgc-dir-mobile-select");
+  for (const rule of [/min-height:\s*28px;/, /border-radius:\s*var\(--sg-radius-control\);/, /font-weight:\s*500;/]) assert.match(select, rule);
+
+  const chip = cssBlock(".sgc-model-tag");
+  for (const rule of [/border:\s*1px solid var\(--sg-line\);/, /color:\s*var\(--sg-muted\);/, /font-size:\s*var\(--sg-text-xs\);/, /font-weight:\s*500;/]) assert.match(chip, rule);
+  assert.doesNotMatch(cssSource, /\.sgc-recipe-tags > span:hover/);
+  // Keep original indigo pill styling on recipe tags while preventing dark link border bleed.
+  assert.match(cssSource, /\.sgc-recipe-tags > :is\(a, span\)\s*\{[^}]*border-radius:\s*999px;/);
+  assert.match(cssSource, /\.sgc-recipe-tags > a\.link\s*\{\s*border-color:\s*transparent;/);
+});
+
+test("controls draw 26 and 28px with a mouse and 36px on touch, with 44px targets and one cURL Copy", () => {
+  assert.equal(depStyles.iconButton.minHeight, "26px");
+  assert.equal(pgStyles.iconButton.minHeight, "26px");
+  assert.equal(depStyles.hwChoiceBase.minHeight, "28px");
+  assert.equal(pgStyles.chip.minHeight, "28px");
+
+  const at = cssSource.indexOf("/* Touch screens at every width, in both orientations, draw controls at 36px.");
+  const touch = cssSource.slice(at, cssSource.indexOf("\n}", at));
+  assert.ok(at >= 0);
+  assert.match(touch, /\.sg-command-select, \[data-fixed="true"\]\),\s*\.sgd-builder-select-trigger,\s*\.sgc-dir-mobile-select,\s*\.sgc-pill,\s*\.sgc-dir-btn\s*\{[^}]*min-height:\s*36px !important;/);
+  // A 1px border and a 5px reach on each side turn 36px into 44px. Rows keep 10px, so targets never overlap.
+  assert.match(touch, /::after\s*\{\s*content:\s*"";\s*position:\s*absolute;\s*inset:\s*-5px 0;/);
+  assert.match(touch, /:is\(\.sg-hw-choices, \.sg-sel-choices, \.sg-pg-row-controls\)\s*\{\s*row-gap:\s*10px !important;/);
+  assert.match(touch, /:is\(\.sg-modal-foot, \.sg-curl-foot-actions\) > \.sg-command-action-btn,[^{]*\{\s*min-height:\s*44px !important;/);
+  assert.match(touch, /\.sgc-model-tag\s*\{[^}]*min-height:\s*32px;/);
+  assert.match(touch, /\.sgc-model-card-tags\s*\{\s*row-gap:\s*12px;/);
+  // A shared :is() list takes the weight of its strongest selector and would override these insets.
+  assert.doesNotMatch(touch, /:is\([^)]*\.sgc-model-tag[^)]*\)::after/);
+  assert.match(touch, /\n  \.sgc-model-tag::after\s*\{\s*inset:\s*-7px -2px;/);
+  assert.doesNotMatch(touch, /\.sgc-recipe-tags/);
+
+  for (const [name, source] of [["Deployment", deploymentSource], ["Playground", playgroundSource]]) {
+    const heads = source.match(/sg-curl-head-copy/g) || [];
+    const feet = source.match(/sg-curl-foot-copy/g) || [];
+    assert.ok(heads.length > 0, name);
+    assert.equal(heads.length, feet.length, `${name} pairs each header Copy with a footer Copy`);
+    assert.equal((source.match(/className="sg-curl-foot-actions"/g) || []).length, feet.length, name);
+  }
+  assert.match(cssSource, /\n\.sg-curl-foot-copy\s*\{\s*display:\s*none !important;/);
+  assert.match(cssSource, /@media \(max-width: 639\.98px\), \(pointer: coarse\)\s*\{\s*\.sg-curl-foot-copy\s*\{\s*display:\s*inline-flex !important;\s*\}\s*\.sg-curl-head-copy\s*\{\s*display:\s*none !important;/);
+  assert.equal((deploymentSource.match(/className="sg-command-action-btn sg-dep-disclosure-btn"/g) || []).length, 3);
+});
+
+test("icons render a 1.25px stroke and callouts share one 16px icon slot", () => {
+  const icons = [...directorySource.matchAll(/<svg[^>]*?width="([\d.]+)"[^>]*?viewBox="0 0 ([\d.]+) [\d.]+"[^>]*?strokeWidth="([\d.]+)"/g)];
+  assert.ok(icons.length >= 12);
+  for (const [tag, size, box, stroke] of icons) {
+    assert.ok(Math.abs((stroke * size) / box - 1.25) < 0.01, tag);
+  }
+  for (const source of [deploymentSource, playgroundSource]) assert.match(source, /strokeWidth: Number\(\(\(1\.25 \* box\) \/ dim\)\.toFixed\(3\)\)/);
+  assert.match(agentxSource, /width: 14, height: 14, viewBox: "0 0 16 16",[^}]*strokeWidth: 1\.429,/);
+
+  assert.match(cssBlock(".callout"), /gap:\s*12px;/);
+  // The first line is 20px tall, so 2px centers a 16px icon on it.
+  assert.match(cssBlock('.callout [data-component-part="callout-icon"]'), /width:\s*16px;\s*height:\s*16px;\s*margin-top:\s*2px !important;/);
+  assert.match(cssBlock('.callout[data-callout-type="warning"]'), /border-color:\s*var\(--sg-warn-border\);\s*background:\s*var\(--sg-warn-bg\);/);
+  for (const { mtpWarn } of [depStyles, pgStyles]) {
+    assert.equal(mtpWarn.background, "var(--sg-warn-bg)");
+    assert.equal(mtpWarn.color, "var(--sg-warn-ink)");
+    assert.equal(mtpWarn.borderRadius, "var(--sg-radius-inner)");
+  }
+});
+
+test("body text loads every weight, and the Playground shows a diff gutter only for a diff", () => {
+  const { fonts } = JSON.parse(readFileSync(new URL("docs.json", root), "utf8"));
+  assert.deepEqual(fonts, { heading: { family: "Plus Jakarta Sans", weight: 600 }, body: { family: "Hanken Grotesk" } });
+  assert.match(playgroundSource, /const hasDiff = diffLines\.some\(\(d\) => d\.kind !== "unchanged"\);/);
+  assert.match(playgroundSource, /\{hasDiff && \(/);
+  assert.equal(depStyles.benchTableHead.textAlign, "right");
+  assert.equal(depStyles.benchTableValue.textAlign, "right");
+  assert.equal(depStyles.benchTableValue.fontVariantNumeric, "tabular-nums");
+
+  // Select sizer cap, keyboard highlight specificity across all select menus, concentric option radius,
+  // uniform 4px menu offset, fine-pointer borderless Provider sort trigger, Playground draft-token steppers,
+  // HiCache size range/unit/input, Ming Layers unit, and Mamba tabular-nums.
+  assert.match(cssSource, /\.sg-dep-stepper input\s*\{[^}]*font-size:\s*var\(--sg-text-md\);/);
+  assert.match(cssSource, /\.sg-num-roll\s*\{[^}]*font-size:\s*var\(--sg-text-md\);/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-sizer\s*\{[^}]*max-width:\s*70px;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-option:not\(:disabled\)\[aria-selected=\x22true\x22\]\[data-highlighted=\x22true\x22\]/);
+  assert.match(cssSource, /\.sgd-builder-select-option\[aria-selected=\x22true\x22\]\[data-highlighted=\x22true\x22\]/);
+  assert.match(cssSource, /\.sgc-dir-mobile-select-option\[aria-selected=\x22true\x22\]\[data-highlighted=\x22true\x22\]/);
+  assert.match(cssSource, /\.sgc-dir-mobile-select-option\s*\{[^}]*border-radius:\s*3px;/);
+  assert.match(cssSource, /\.sgc-dir-sort-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);/);
+  assert.match(cssSource, /@media \(hover: hover\) and \(pointer: fine\)\s*\{\s*\.sgc-provider-order\s*\{[^}]*border-color:\s*transparent;[^}]*background:\s*transparent;/);
+  assert.match(playgroundSource, /setOpenSelectAlignEnd\(rect\.right >= estimatedWidth \+ 16\)/);
+  assert.match(deploymentSource, /setTopologyAlignEnd\(r\.right >= 220 \+ 16\)/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-num\s*\{[^}]*width:\s*46px;[^}]*text-align:\s*center;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-val:has\(\+ \.sg-dep-reset-btn\)\s*\{[^}]*justify-items:\s*center;[^}]*margin-right:\s*5px;/);
+  assert.match(playgroundSource, /className=\x22sg-num-roll sg-pg-slider-roll\x22/);
+  assert.match(playgroundSource, /className=\x22sg-pg-slider-num\x22/);
+  const museSparkSrc = readFileSync(new URL("src/snippets/configs/meta-models/muse-spark.jsx", root), "utf8");
+  assert.match(museSparkSrc, /id:\s*\x22draftTokens\x22[^\n]*control:\s*\x22slider\x22/);
+  assert.match(museSparkSrc, /id:\s*\x22hicacheSize\x22[\s\S]{0,220}unit:\s*\x22GB \/ rank\x22[\s\S]{0,220}min:\s*8,\s*max:\s*400,\s*step:\s*8,\s*numericInput:\s*true/);
+  const mingSrc = readFileSync(new URL("src/snippets/configs/inclusionAI/ming-image.jsx", root), "utf8");
+  assert.match(mingSrc, /id:\s*\x22layers\x22[\s\S]{0,120}unit:\s*\x22layers\x22/);
+  for (const calcFile of [
+    "src/snippets/_qwen38_mamba_ratio_calculator.jsx",
+    "src/snippets/_kimi_k31_mamba_ratio_calculator.jsx",
+    "src/snippets/_kimi_k3_mamba_ratio_calculator.jsx",
+  ]) {
+    const calcSrc = readFileSync(new URL(calcFile, root), "utf8");
+    assert.match(calcSrc, /fontSize:\s*\x2226px\x22[^}]*fontVariantNumeric:\s*\x22tabular-nums\x22/, calcFile);
+  }
 });
