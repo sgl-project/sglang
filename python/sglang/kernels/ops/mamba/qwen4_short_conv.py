@@ -92,6 +92,22 @@ def fused_qwen4_short_conv_state(
 
     if not can_fuse_qwen4_short_conv_state(state, state_indices, x):
         raise ValueError("unsupported input for fused Qwen4 short-conv state")
+    if (
+        state.device.type == "npu"
+        and 250 <= torch.npu.get_soc_version() < 260
+        and state.dtype == torch.bfloat16
+        and state.shape[1:] == (8192, 9)
+        and x.shape[0] == 64
+    ):
+        window = torch.cat(
+            (state.index_select(0, state_indices), x.unsqueeze(-1)), dim=-1
+        )
+        # Padded rows can alias slot zero. Restore it after the indexed write.
+        padding = state[:1].clone()
+        state[state_indices] = window[:, :, 1:]
+        state[:1].copy_(padding)
+        return window
+
     state_len = state.shape[2]
     conv_input = torch.empty(
         (x.shape[0], x.shape[1], state_len + 1),
