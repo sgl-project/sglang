@@ -1,5 +1,5 @@
 # This file is copied from https://github.com/deepseek-ai/EPLB/blob/main/eplb.py since that one is not a pypi package
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -189,6 +189,73 @@ def rebalance_experts_hierarchical(
     return pphy2log, pphyrank, logcnt
 
 
+def _reduce_migrations(
+    previous: np.ndarray, proposed: np.ndarray, weight: np.ndarray, num_gpus: int
+) -> np.ndarray:
+    """Keep singleton experts local without increasing the layer's peak load.
+
+    Work one layer at a time. Each incoming singleton examines only the slots
+    on its old rank, bounding the candidate table by slots * slots_per_rank.
+    Replicated experts stay in the exact slots chosen by the solver.
+    """
+    slots = np.arange(len(proposed))
+    capacity = len(slots) // num_gpus
+    rank = slots // capacity
+    copies = np.bincount(proposed, minlength=len(weight))
+    unique = (copies == 1) & (np.bincount(previous, minlength=len(weight)) == 1)
+    old_slot = np.zeros(len(weight), dtype=np.int64)
+    old_slot[previous] = slots  # Only read for singletons.
+    owner = old_slot[proposed] // capacity
+    incoming = unique[proposed] & (owner != rank)
+    slot_load = weight[proposed] / copies[proposed]
+    load = slot_load.reshape(num_gpus, capacity).sum(axis=1)
+    room = load.max() - load
+
+    # Both slots must need a transfer. Swapping x back to its owner saves
+    # one transfer, or two if the other slot also returns to its owner.
+    x = slots[incoming]
+    y = owner[x, None] * capacity + np.arange(capacity)
+    delta = slot_load[x, None] - slot_load[y]
+    pairs, columns = np.nonzero(
+        incoming[y]
+        # A reciprocal pair is found from both ends. Consider it only once.
+        & ((owner[y] != rank[x, None]) | (x[:, None] < y))
+        & (delta <= room[owner[x], None])
+        & (-delta <= room[rank[x], None])
+    )
+    left, right = x[pairs], y[pairs, columns]
+    change = delta[pairs, columns]
+    reciprocal = owner[right] == rank[left]
+    # Prefer reciprocal swaps, then smaller load changes, then slot order.
+    order = np.lexsort((np.abs(change), ~reciprocal))
+    result = proposed.copy()
+    used = bytearray(len(slots))
+    for i, j, diff in zip(
+        left[order].tolist(), right[order].tolist(), change[order].tolist(), strict=True
+    ):
+        if used[i] or used[j]:
+            continue
+        # Other swaps may already have consumed this rank's headroom.
+        a, b = j // capacity, i // capacity
+        if diff > room[a] or -diff > room[b]:
+            continue
+        room[a] -= diff
+        room[b] += diff
+        result[i], result[j] = result[j], result[i]
+        used[i] = used[j] = 1
+
+    # Within each rank, reuse the old slot when it too holds a singleton.
+    # Each restored slot removes one source and one destination on that rank.
+    movable = unique[result]
+    original = old_slot[result]
+    local = movable & movable[original] & (original // capacity == rank)
+    free = movable.copy()
+    free[original[local]] = False
+    result[free] = result[movable & ~local]
+    result[original[local]] = previous[original[local]]
+    return result
+
+
 def rebalance_experts(
     weight: torch.Tensor,
     num_replicas: int,
@@ -196,6 +263,7 @@ def rebalance_experts(
     num_nodes: int,
     num_gpus: int,
     enable_hierarchical: bool,
+    previous_layout: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Entry point for expert-parallelism load balancer.
@@ -206,6 +274,7 @@ def rebalance_experts(
         num_groups: number of expert groups
         num_nodes: number of server nodes, where the intra-node network (e.g, NVLink) is faster
         num_gpus: number of GPUs, must be a multiple of `num_nodes`
+        previous_layout: installed [layers, physical experts] map for flat locality packing
 
     Returns:
         physical_to_logical_map: [layers, num_replicas], the expert index of each replica
@@ -225,6 +294,13 @@ def rebalance_experts(
         phy2log, phyrank, logcnt = rebalance_experts_hierarchical(
             weight, num_replicas, 1, 1, num_gpus
         )
+    if previous_layout is not None:
+        # Swapped slots are singletons, so phyrank stays zero and the
+        # existing inverse-map scatter below uses the new positions.
+        for old, proposed, load in zip(
+            previous_layout.cpu().numpy(), phy2log.numpy(), weight.numpy(), strict=True
+        ):
+            proposed[:] = _reduce_migrations(old, proposed, load, num_gpus)
     maxlogcnt = logcnt.max().item()
     log2phy: torch.Tensor = torch.full(
         (num_layers, num_logical_experts, maxlogcnt),

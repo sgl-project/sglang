@@ -257,6 +257,10 @@ SGLang integrates the [Expert Parallelism Load Balancer (EPLB)](https://github.c
 
 To enable EPLB, use the flags `--enable-eplb`. For optimal performance, increase batch sizes to stabilize activation statistics and configure periodic rebalancing (e.g., every 1000 requests) to adapt to evolving workloads. Simulations demonstrate significant improvements in load balancedness (ratio of mean to max computation time), correlating strongly with throughput gains.
 
+For flat expert parallelism, `--enable-eplb --eplb-algorithm deepseek_locality` uses the current placement to reduce weight transfers. It starts with the flat `deepseek` plan and swaps experts that have a single copy in both layouts. Each swap must remove at least one transfer while keeping the estimated peak rank load for that layer within the original plan's peak. The estimate divides the recorded token count equally among replicas.
+
+The first placement without an existing layout uses the flat plan. This option adds CPU planning work and can change load balance on future requests. Compare migration time and serving latency on your workload. Use the hierarchical policy if placement must respect node groups. The `auto` selection is unchanged.
+
 For more details, refer to the [EPLB Section in the Large-Scale EP Blog](https://lmsys.org/blog/2025-05-05-large-scale-ep/#expert-parallelism-load-balancer) and the [EPLB Repository](https://github.com/deepseek-ai/eplb).
 
 

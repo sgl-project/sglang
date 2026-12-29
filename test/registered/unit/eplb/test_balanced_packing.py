@@ -8,6 +8,7 @@ import unittest
 
 import torch
 
+from sglang.srt.eplb.eplb_algorithms import EplbAlgorithm, rebalance_experts
 from sglang.srt.eplb.eplb_algorithms.deepseek import balanced_packing
 from sglang.test.test_utils import CustomTestCase
 
@@ -93,6 +94,45 @@ class TestBalancedPacking(CustomTestCase):
                     actual = balanced_packing(weight, num_packs)
                     self.assertTrue(torch.equal(actual[0], expected[0]))
                     self.assertTrue(torch.equal(actual[1], expected[1]))
+
+
+class TestLocalityPacking(CustomTestCase):
+    def test_migration_savings_preserve_peak_and_replica_indices(self):
+        """The inverse must cover every slot exactly once after rank and slot swaps."""
+        gen = torch.Generator().manual_seed(17)
+        for width in (32, 40):
+            with self.subTest(width=width):
+                counts = torch.randint(0, 32, (1, 6, 32), generator=gen)
+                previous = torch.arange(width).remainder(32).repeat(6, 1)
+                args = (counts, width, width // 4, None, 1)
+                base, _, copies = rebalance_experts(*args, EplbAlgorithm.deepseek)
+                layout, inverse, new_copies = rebalance_experts(
+                    *args, EplbAlgorithm.deepseek_locality, previous_layout=previous
+                )
+                self.assertTrue(torch.equal(new_copies, copies))
+                replicated = (copies > 1).gather(1, base)
+                self.assertTrue(torch.equal(layout[replicated], base[replicated]))
+                layer, expert, replica = (inverse >= 0).nonzero(as_tuple=True)
+                slots = inverse[layer, expert, replica]
+                self.assertTrue(torch.equal(layout[layer, slots], expert))
+                self.assertTrue(
+                    torch.equal(
+                        (layer * width + slots).sort().values,
+                        torch.arange(layout.numel()),
+                    )
+                )
+
+                def metrics(mapping):
+                    loads = (counts[0].double() / copies).gather(1, mapping)
+                    peak = loads.view(6, 4, -1).sum(-1).amax(-1)
+                    old = previous.view(6, 4, -1)
+                    remote = (mapping.view(6, 4, -1, 1) != old.unsqueeze(-2)).all(-1)
+                    return peak, remote.sum()
+
+                old_peak, old_remote = metrics(base)
+                new_peak, new_remote = metrics(layout)
+                self.assertTrue(torch.all(new_peak <= old_peak + 1e-10))
+                self.assertLess(new_remote, old_remote)
 
 
 def _reference_balanced_packing(weight, num_packs):
