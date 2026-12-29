@@ -196,6 +196,26 @@ _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 
+def _fp8_small_m_eligible(layer: Module, weight_block_size: list[int]) -> bool:
+    if not fp8_small_m_eligible(
+        layer.weight, layer.weight_scale_inv, weight_block_size
+    ):
+        return False
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    # An explicit --fp8-gemm-backend keeps the selected W8A8 backend for every M.
+    if not get_fp8_gemm_runner_backend().is_auto():
+        return False
+    # Standalone linears may be loaded before the runtime config is published.
+    return (
+        get_context().is_config_namespace_published("exec")
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
 def _require_fp4_dtype():
     fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
     if fp4_dtype is None:
@@ -1257,9 +1277,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 with torch.no_grad():
                     layer.weight_scale_inv.set_(scale_reordered)
 
-        layer.small_m_w8a16 = fp8_small_m_eligible(
-            layer=layer, weight_block_size=self.weight_block_size
-        )
+        layer.small_m_w8a16 = _fp8_small_m_eligible(layer, self.weight_block_size)
         layer.small_m_w8a16_max_tokens = (
             fp8_small_m_max_tokens(layer) if layer.small_m_w8a16 else 0
         )
@@ -1900,7 +1918,12 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
 
             if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
-                small_m_out = fp8_small_m_linear(layer, x)
+                small_m_out = fp8_small_m_linear(
+                    x,
+                    layer.weight,
+                    layer.weight_scale_inv,
+                    max_tokens=layer.small_m_w8a16_max_tokens,
+                )
                 if small_m_out is not None:
                     return small_m_out
 

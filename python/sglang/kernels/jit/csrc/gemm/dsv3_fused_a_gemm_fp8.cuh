@@ -1,6 +1,9 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -478,24 +481,37 @@ struct DSV3FusedAGemmFP8Kernel {
     auto m = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    TensorMatcher({m, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(input);
-    TensorMatcher({N, K}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(weight);
-    TensorMatcher({m, N}).with_dtype<bf16_t>().with_device(device).verify(out);
+    TensorMatcher({m, K})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(input);
+    TensorMatcher({N, K})  //
+        .with_dtype<fp8_e4m3_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(weight);
+    TensorMatcher({m, N})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(out);
     if constexpr (kPacked) {
-      TensorMatcher({N, div_ceil(K / 128, 4u)})
+      TensorMatcher({N, div_ceil(K / 128, 4u)})  //
           .with_dtype<int32_t>()
           .with_strides({-1, -1})
           .with_device(device)
           .verify(scales);
     } else {
-      TensorMatcher({div_ceil(N, 128u), K / 128})
+      TensorMatcher({div_ceil(N, 128u), K / 128})  //
           .with_dtype<float>()
           .with_strides({-1, -1})
           .with_device(device)
           .verify(scales);
     }
-    CHECK_HOST(m.unwrap() >= 1 && m.unwrap() <= 16) << "num_tokens must be in [1, 16]";
-    CHECK_HOST(scales.stride(0) > 0 && scales.stride(1) > 0) << "scale strides must be positive";
+    const auto num_tokens = m.unwrap();
+    CHECK_HOST(num_tokens >= 1 && num_tokens <= 16) << num_tokens;
+    CHECK_HOST(scales.stride(0) > 0 && scales.stride(1) > 0) << scales.stride(0) << ' ' << scales.stride(1);
+    const auto dl_device = device.unwrap();
     const auto launch = [&]<uint32_t kTokens>() {
       constexpr auto kConfig = fused_a_fp8::tuned_config(N, K / fused_a_fp8::kBlock, kTokens);
       static_assert(N % (fused_a_fp8::kFeatures * kConfig.row_tiles) == 0, "N must be a multiple of the rows per CTA");
@@ -503,7 +519,7 @@ struct DSV3FusedAGemmFP8Kernel {
       constexpr size_t kSmemBytes = (kConfig.split == 1 ? kConfig.warps : kConfig.warps + kConfig.split) * kTokens *
                                     kConfig.row_tiles * fused_a_fp8::kFeatures * sizeof(float);
       constexpr bool kPdl = kUsePDL && kConfig.pdl;
-      auto kernel = fused_a_fp8::kernel<
+      constexpr auto kernel = fused_a_fp8::kernel<
           K,
           N,
           kTokens,
@@ -514,12 +530,9 @@ struct DSV3FusedAGemmFP8Kernel {
           kPacked,
           kPdl,
           kConfig.min_ctas>;
-      RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+      if constexpr (kSmemBytes > 48 * 1024) runtime::set_max_dynamic_smem_per_device<kernel>(dl_device, kSmemBytes);
       LaunchKernel(
-          N / (fused_a_fp8::kFeatures * kConfig.row_tiles) * kConfig.split,
-          kConfig.warps * 32,
-          device.unwrap(),
-          kSmemBytes)
+          N / (fused_a_fp8::kFeatures * kConfig.row_tiles) * kConfig.split, kConfig.warps * 32, dl_device, kSmemBytes)
           .enable_pdl(kPdl)(
               kernel,
               static_cast<bf16_t*>(out.data_ptr()),
@@ -528,9 +541,9 @@ struct DSV3FusedAGemmFP8Kernel {
               scales.data_ptr(),
               scales.stride(0),
               scales.stride(1),
-              static_cast<uint32_t>(m.unwrap()));
+              static_cast<uint32_t>(num_tokens));
     };
-    if (m.unwrap() <= 8) {
+    if (num_tokens <= 8) {
       launch.template operator()<8>();
     } else {
       launch.template operator()<16>();

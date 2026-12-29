@@ -21,15 +21,17 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
-from sglang.srt.utils.custom_op import direct_register_custom_op, register_custom_op
+from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 
 @cache_once
-def dsv3_fused_a_gemm_module(hd_in: int, hd_out: int, use_pdl: bool) -> Module:
-    args = make_cpp_args(hd_in, hd_out, use_pdl)
+def dsv3_fused_a_gemm_module(hd_in: int, hd_out: int) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("dsv3_fused_a_gemm requires SM90 (Hopper) or later")
+    args = make_cpp_args(hd_in, hd_out, is_arch_support_pdl())
     return load_jit(
         "dsv3_fused_a_gemm",
         *args,
@@ -40,30 +42,12 @@ def dsv3_fused_a_gemm_module(hd_in: int, hd_out: int, use_pdl: bool) -> Module:
     )
 
 
-def _dsv3_fused_a_gemm_run(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
-    assert mat_a.stride(1) == 1, "mat_a must be row-major [M, K]"
-    output = torch.empty(
-        (mat_a.shape[0], mat_b.shape[1]),
-        device=mat_a.device,
-        dtype=mat_a.dtype,
-    )
-    module = dsv3_fused_a_gemm_module(
-        mat_a.shape[1], mat_b.shape[1], is_arch_support_pdl()
-    )
-    module.dsv3_fused_a_gemm(mat_a, mat_b, output)
-    return output
-
-
-def _dsv3_fused_a_gemm_fake(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
-    return mat_a.new_empty((mat_a.shape[0], mat_b.shape[1]), dtype=torch.bfloat16)
-
-
-direct_register_custom_op(
-    op_name="jit_dsv3_fused_a_gemm",
-    op_func=_dsv3_fused_a_gemm_run,
-    mutates_args=[],
-    fake_impl=_dsv3_fused_a_gemm_fake,
-)
+@register_custom_op(op_name="jit_dsv3_fused_a_gemm", mutates_args=["out"])
+def _dsv3_fused_a_gemm_run(
+    mat_a: torch.Tensor, mat_b: torch.Tensor, out: torch.Tensor
+) -> None:
+    module = dsv3_fused_a_gemm_module(mat_a.shape[1], mat_b.shape[1])
+    module.dsv3_fused_a_gemm(mat_a, mat_b, out)
 
 
 @debug_kernel_api
@@ -81,16 +65,16 @@ def dsv3_fused_a_gemm(
         mat_b: Weight tensor of shape [hd_in, hd_out], bfloat16, column-major
             (i.e. ``weight.T`` of a row-major [hd_out, hd_in] weight).
             hd_out must be a multiple of 16.
-        output: Optional pre-allocated output tensor of shape [num_tokens, hd_out].
+        output: Optional pre-allocated contiguous output tensor of shape
+            [num_tokens, hd_out].
 
     Returns:
         Output tensor of shape [num_tokens, hd_out].
     """
-    result = torch.ops.sglang.jit_dsv3_fused_a_gemm(mat_a, mat_b)
-    if output is not None:
-        output.copy_(result)
-        return output
-    return result
+    if output is None:
+        output = mat_a.new_empty((mat_a.shape[0], mat_b.shape[1]))
+    _dsv3_fused_a_gemm_run(mat_a, mat_b, output)
+    return output
 
 
 @cache_once

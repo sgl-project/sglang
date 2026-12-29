@@ -4,7 +4,7 @@ Dispatches to one of two interchangeable implementations via ``backend``:
 
 - ``"jit"``: runtime-compiled CUDA C++ (``sglang.kernels.ops.gemm.dsv3_fused_a_gemm``).
 - ``"cutedsl"``: CuTe DSL (``sglang.kernels.ops.gemm.cutedsl_dsv3_fused_a_gemm``).
-- ``"auto"``: CuTe DSL on SM120+, otherwise the JIT kernel.
+- ``"auto"``: CuTe DSL on SM12x, otherwise the JIT kernel.
 
 All backends share the signature ``(mat_a, mat_b, output=None) -> Tensor`` with
 ``mat_a`` row-major ``[M, K]`` (M in [1, 16], bf16) and ``mat_b`` the column-major
@@ -21,7 +21,7 @@ from enum import Enum
 
 import torch
 
-from sglang.srt.utils.device import get_device_sm, is_cuda, is_sm120_supported
+from sglang.kernels.arch import current_arch
 
 
 class FusedAGemmBackend(str, Enum):
@@ -30,19 +30,7 @@ class FusedAGemmBackend(str, Enum):
     CUTEDSL = "cutedsl"
 
 
-_AUTO_BACKEND = (
-    FusedAGemmBackend.CUTEDSL if is_sm120_supported() else FusedAGemmBackend.JIT
-)
-
-# Mirrors the K asserts in each backend's _dsv3_fused_a_gemm_run.
-_K_ALIGNMENT = {
-    FusedAGemmBackend.JIT: 256,
-    FusedAGemmBackend.CUTEDSL: 256,
-}
-
-_IS_CUDA = is_cuda()
-# Read only on CUDA: off it (NPU through torch.cuda) the capability query fails at import.
-_DEVICE_SM = get_device_sm() if _IS_CUDA else 0
+_K_ALIGNMENT = 256
 # The kernel's limit: two 8-token MMA tiles.
 _FP8_MAX_TOKENS = 16
 # (N, K) of the block-FP8 self_attn projections served by the W8A16 kernel (GLM-5.2 TP4 and TP8 shards, incl. indexer wq_b).
@@ -85,7 +73,13 @@ _SM103_FP8_SMALL_M_8_SHAPES = frozenset(
 
 def _resolve_backend(backend: FusedAGemmBackend | str) -> FusedAGemmBackend:
     backend = FusedAGemmBackend(backend)
-    return _AUTO_BACKEND if backend == FusedAGemmBackend.AUTO else backend
+    if backend == FusedAGemmBackend.AUTO:
+        return (
+            FusedAGemmBackend.CUTEDSL
+            if current_arch().is_sm(12)
+            else FusedAGemmBackend.JIT
+        )
+    return backend
 
 
 def fused_a_gemm_weight_eligible(
@@ -102,28 +96,22 @@ def fused_a_gemm_weight_eligible(
         # The kernels compute x @ weight.T only, so a biased layer keeps its own path.
         and layer.bias is None
         and weight.shape[0] % 16 == 0
-        and weight.shape[1] % _K_ALIGNMENT[_resolve_backend(backend)] == 0
-        and _IS_CUDA
-        and _DEVICE_SM >= 90
+        and weight.shape[1] % _K_ALIGNMENT == 0
+        and current_arch().is_sm_at_least(9)
     )
 
 
-def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -> bool:
+def fp8_small_m_eligible(
+    weight: torch.Tensor, scale: torch.Tensor, weight_block_size: list[int]
+) -> bool:
     # SM10x only (SM100, SM103, SM107), where the kernel is validated; MXFP8-view layers have 32-wide K blocks.
-    if not _IS_CUDA or _DEVICE_SM // 10 != 10 or weight_block_size != [128, 128]:
-        return False
-    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-    from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
-    from sglang.srt.runtime_context import get_context, get_exec
-
-    # An explicit --fp8-gemm-backend keeps the selected W8A8 backend for every M.
-    if not get_fp8_gemm_runner_backend().is_auto():
+    arch = current_arch()
+    if not arch.is_sm(10) or weight_block_size != [128, 128]:
         return False
 
-    weight, scale = layer.weight, layer.weight_scale_inv
     n, k = weight.shape
     supported_shape = (n, k) in _FP8_SMALL_M_SHAPES or (
-        _DEVICE_SM == 103
+        arch.is_sm(10, 3)
         and (
             (n, k) in _SM103_FP8_SMALL_M_SHAPES or (n, k) in _SM103_FP8_SMALL_M_8_SHAPES
         )
@@ -131,18 +119,10 @@ def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -
     if not supported_shape:
         return False
 
-    # Standalone linears may be loaded before the runtime config is published.
-    if (
-        not get_context().is_config_namespace_published("exec")
-        or get_exec().deterministic.enable_deterministic_inference
-        or is_batch_invariant_mode_enabled()
-    ):
-        return False
-
     if (
         weight.dtype != torch.float8_e4m3fn
         or not weight.is_contiguous()
-        or weight.storage_offset() % 16 != 0
+        or weight.data_ptr() % 16 != 0
         or any(stride <= 0 for stride in scale.stride())
     ):
         return False
@@ -160,28 +140,32 @@ def fp8_small_m_max_tokens(layer: torch.nn.Module) -> int:
     if (
         weight is not None
         and weight.ndim == 2
-        and _DEVICE_SM == 103
+        and current_arch().is_sm(10, 3)
         and (weight.shape[0], weight.shape[1]) in _SM103_FP8_SMALL_M_8_SHAPES
     ):
         return 8
     return _FP8_MAX_TOKENS
 
 
-def fp8_small_m_linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
-    max_tokens = fp8_small_m_max_tokens(layer)
+def fp8_small_m_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    max_tokens: int,
+) -> torch.Tensor | None:
     if (
         x.ndim != 2
         or not 1 <= x.shape[0] <= max_tokens
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
-        or x.storage_offset() % 8 != 0  # 16-byte vector loads of BF16
+        or x.storage_offset() % 8
+        != 0  # 16-byte vector loads of BF16 (Dynamo-traceable)
     ):
         return None
     from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import dsv3_fused_a_gemm_fp8
 
-    return dsv3_fused_a_gemm_fp8(
-        input=x, weight=layer.weight, weight_scale=layer.weight_scale_inv
-    )
+    return dsv3_fused_a_gemm_fp8(input=x, weight=weight, weight_scale=weight_scale)
 
 
 def linear_with_fused_a_gemm(
@@ -190,7 +174,7 @@ def linear_with_fused_a_gemm(
     *,
     backend: "FusedAGemmBackend | str" = FusedAGemmBackend.AUTO,
 ) -> torch.Tensor:
-    # LoRA reads weight.T directly, bypassing the adapter, so fall back when active.
+    # dsv3_fused_a_gemm reads weight.T directly, bypassing LoRA, so fall back when active.
     if (
         not isinstance(hidden_states, tuple)
         and 1 <= hidden_states.shape[0] <= 16
