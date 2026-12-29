@@ -204,10 +204,14 @@ class TestMove(CustomTestCase):
 
         queue._leave([b])
         self.assertIsNone(queue.priority_victim(3, low_first=True))
+        # The first arrival preserves the bound, but the second breaks it.
+        c = FakeReq(
+            rid="c", priority=1, time_stats=SimpleNamespace(wait_queue_entry_time=2)
+        )
         b.priority = 4
-        move([b], queue)
+        move([c, b], queue)
         self.assertIs(queue.priority_victim(3, low_first=True), b)
-        self.assertIs(queue.priority_victim(3, low_first=False), a)
+        self.assertIs(queue.priority_victim(3, low_first=False), c)
 
     def test_a_request_moved_on_reads_as_gone(self):
         a, b = _reqs("ab")

@@ -173,7 +173,7 @@ class IndexedReqList(ReqList):
     def priority_victim(self, priority: int, *, low_first: bool) -> Optional[Req]:
         """Return the least preferred request only for a strict priority win."""
         # Larger scores are worse. Priorities are fixed while queued, so a
-        # removal or reorder cannot raise the maximum. A join clears the bound.
+        # removal or reorder cannot raise the maximum.
         direction = 1 if low_first else -1
         score = direction * priority
         bound = self._priority_bound
@@ -212,7 +212,14 @@ class IndexedReqList(ReqList):
         self._compact()
         adopted = [self._req_of(item) for item in items]
         self._adopt(adopted)
-        self._priority_bound = None
+        # A successful priority replacement cannot worsen the bound. Check
+        # other joins too, including re-entry at the front after retraction.
+        if self._priority_bound is not None:
+            direction, worst = self._priority_bound
+            for req in adopted:
+                if req.priority is None or direction * req.priority > worst:
+                    self._priority_bound = None
+                    break
         if self._track_predicate is not None:
             for req in adopted:
                 if self._track_predicate(req):
