@@ -2144,6 +2144,13 @@ class Envs:
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
+    # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
+    # the projection of the gathered captures; draft context only). With SGLANG_OPT_DFLASH_TP_AUX_FC, every rank
+    # then keeps the whole fc weight.
+    SGLANG_OPT_DFLASH_FC_TOKEN_SHARD = EnvBoolWithAlias(
+        True, deprecated_name="SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD"
+    )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2661,10 +2668,6 @@ class Envs:
     # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
     # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
     SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
-    # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
-    # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
-    # the projection of the gathered captures; draft context only).
-    SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)

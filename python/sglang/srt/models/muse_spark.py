@@ -662,8 +662,7 @@ class MuseSpark1xAttention(nn.Module):
         )
         if attn_out is not None:
             return self.output_projection(attn_out)
-        # Always keep the three-argument call plugin hooks take; slice rows
-        # after o_norm_gate (row-wise independent) instead of passing a 4th arg.
+        # Slice after the hook, which plugins override with these three arguments.
         output = self.gated_attention(positions, qkv, forward_batch)
         if rows is not None:
             output = output[rows]
@@ -674,16 +673,10 @@ class MuseSpark1xAttention(nn.Module):
         positions: torch.Tensor,
         qkv: torch.Tensor,
         forward_batch: ForwardBatch,
-        rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""
         q, k, v, o_gate, kv_stored = self.qk_norm_store(positions, qkv, forward_batch)
         output = self.attend(q, k, v, forward_batch, kv_stored=kv_stored)
-        if rows is not None:
-            output = output[rows]
-            if o_gate is not None:
-                o_gate = o_gate[rows]
-            return self.o_norm_gate(output, o_gate, gate_ready=False)
         return self.o_norm_gate(output, o_gate)
 
     def qk_norm_store(

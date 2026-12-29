@@ -1,5 +1,5 @@
 """Muse Spark CUDA TP4 sequence-parallel prefill: DFlash row-local context projection
-(``_fc_replicated_for_sp``, ``project_target_hidden_local`` + ``sp_exit_gather`` +
+(``token_shards_context_fc``, ``project_context_shard`` + ``sp_exit_gather`` +
 ``context_projected_by_target``) and sliced decode projection vs TP-split ``fc``.
 
 Usage::
@@ -73,7 +73,11 @@ def _make_weights():
 
 
 def _build_draft(
-    *, sp_enabled: bool, fc_weight: torch.Tensor, norm_weight: torch.Tensor
+    *,
+    sp_enabled: bool,
+    fc_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    tp_aux_fc: bool = True,
 ):
     config = PretrainedConfig(
         hidden_size=_HIDDEN,
@@ -90,7 +94,7 @@ def _build_draft(
             layernorm_sp, "layernorm_sp_enabled", return_value=sp_enabled
         ),
         mock.patch.object(dflash, "_is_muse_spark_target", return_value=True),
-        envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True),
+        envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(tp_aux_fc),
     ):
         layer_cls.return_value = nn.Module()
         layer_cls.return_value.self_attn = nn.Identity()
@@ -101,7 +105,7 @@ def _build_draft(
 
 
 @torch.inference_mode()
-def test_fc_replicated_for_sp_weight_loading(tp_group):
+def test_token_shards_context_fc_weight_loading(tp_group):
     fc_weight, norm_weight = _make_weights()
     sp_draft = _build_draft(
         sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight
@@ -114,14 +118,12 @@ def test_fc_replicated_for_sp_weight_loading(tp_group):
     width = _HIDDEN // tp_group.world_size
     expected_cols = (rank * width, (rank + 1) * width)
 
-    assert sp_draft._fc_replicated_for_sp
-    assert sp_draft.supports_row_local_target_projection()
+    assert sp_draft.token_shards_context_fc
     assert sp_draft.fc_tp_columns == expected_cols
     assert sp_draft.fc.weight.shape == (_HIDDEN, len(_CAPTURE) * _HIDDEN)
     torch.testing.assert_close(sp_draft.fc.weight, fc_weight.cuda(), atol=0, rtol=0)
 
-    assert not split_draft._fc_replicated_for_sp
-    assert not split_draft.supports_row_local_target_projection()
+    assert not split_draft.token_shards_context_fc
     assert split_draft.fc_tp_columns == expected_cols
     assert split_draft.fc.weight.shape == (width, len(_CAPTURE) * _HIDDEN)
     start, end = expected_cols
@@ -130,13 +132,19 @@ def test_fc_replicated_for_sp_weight_loading(tp_group):
     )
 
 
+# tp_aux_fc=False: the plain fc, which every rank already holds whole.
+@pytest.mark.parametrize("tp_aux_fc", [True, False])
 @pytest.mark.parametrize("tokens", [128, 2048, 4097])
 @torch.inference_mode()
-def test_row_local_sp_projection_matches_unsharded(tp_group, tokens):
+def test_row_local_sp_projection_matches_unsharded(tp_group, tokens, tp_aux_fc):
     fc_weight, norm_weight = _make_weights()
     sp_draft = _build_draft(
-        sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight
+        sp_enabled=True,
+        fc_weight=fc_weight,
+        norm_weight=norm_weight,
+        tp_aux_fc=tp_aux_fc,
     )
+    assert sp_draft.token_shards_context_fc
 
     gen = torch.Generator(device="cpu").manual_seed(tokens)
     full_aux = torch.randn(
@@ -145,11 +153,11 @@ def test_row_local_sp_projection_matches_unsharded(tp_group, tokens):
     ref_context = sp_draft.project_target_hidden(full_aux)
 
     # Decline on mismatched dtype or width.
-    assert sp_draft.project_target_hidden_local(full_aux[:4].float()) is None
-    assert sp_draft.project_target_hidden_local(full_aux[:4, :_HIDDEN]) is None
+    assert sp_draft.project_context_shard(full_aux[:4].float()) is None
+    assert sp_draft.project_context_shard(full_aux[:4, :_HIDDEN]) is None
 
     shard = layernorm_sp.sp_entry_scatter(full_aux)
-    local_proj = sp_draft.project_target_hidden_local(shard)
+    local_proj = sp_draft.project_context_shard(shard)
     assert local_proj is not None
     assert local_proj.shape == (shard.shape[0], _HIDDEN)
     assert local_proj.dtype == torch.bfloat16

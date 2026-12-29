@@ -1345,9 +1345,6 @@ class DFlashDraftModel(nn.Module):
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
     supports_fc_tp_split = True
-    # A sequence-parallel target may project its context token shards with this draft's fc
-    # (project_context_shard).
-    token_shards_context_fc = False
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
     mask_embedding: Optional[nn.Parameter]
@@ -1533,19 +1530,12 @@ class DFlashDraftModel(nn.Module):
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         self._fc_ag_comm = None
-        # When LayerNorm SP is enabled alongside SGLANG_OPT_DFLASH_TP_AUX_FC, keep
-        # the full fc weight replicated so SP prefill can project [M/TP, K*H] ->
-        # [M/TP, H] row-locally before sp_exit_gather, while decode still slices
-        # weight[start:end].
-        self._fc_replicated_for_sp = bool(
-            not self._fc_is_quantized
-            and self.fc_tp_columns is not None
-            and self.num_context_features * self.target_hidden_size != hidden_size
-            and layernorm_sp.layernorm_sp_enabled()
-            and _is_muse_spark_target()
-        )
+        # True: every rank holds the whole plain fc, so a sequence-parallel Muse Spark
+        # target may project its own token rows (project_context_shard). A rank's GEMM
+        # may round a few elements differently, accepted for the draft's context.
+        self.token_shards_context_fc = self._resolve_token_shards_context_fc()
         # Set by the DFlash worker once the target projects its sequence-parallel
-        # captures before gather (project_context_shard / project_target_hidden_local).
+        # captures before gather (project_context_shard).
         self.context_projected_by_target = False
         if self._fc_is_quantized:
             self.fc = ReplicatedLinear(
@@ -1557,8 +1547,9 @@ class DFlashDraftModel(nn.Module):
             )
         elif self.fc_tp_columns is not None:
             start, end = self.fc_tp_columns
+            # The whole weight for project_context_shard; decode reads weight[start:end].
             fc_out_features = (
-                hidden_size if self._fc_replicated_for_sp else (end - start)
+                hidden_size if self.token_shards_context_fc else (end - start)
             )
             self.fc = nn.Linear(
                 self.num_context_features * self.target_hidden_size,
@@ -1568,7 +1559,9 @@ class DFlashDraftModel(nn.Module):
             logger.info(
                 "DFLASH aux fc %s across TP: columns [%d, %d) of %d "
                 "(SGLANG_OPT_DFLASH_TP_AUX_FC)",
-                "replicated for SP + sliced" if self._fc_replicated_for_sp else "split",
+                "replicated for SP + sliced"
+                if self.token_shards_context_fc
+                else "split",
                 start,
                 end,
                 hidden_size,
@@ -1705,7 +1698,7 @@ class DFlashDraftModel(nn.Module):
         if self._fc_is_quantized:
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
-            if self._fc_replicated_for_sp:
+            if self.token_shards_context_fc:
                 start, end = self.fc_tp_columns
                 local = F.linear(target_hidden, self.fc.weight[start:end])
             else:
@@ -1723,23 +1716,36 @@ class DFlashDraftModel(nn.Module):
             projected = self.fc(target_hidden)
         return self.hidden_norm(projected)
 
-    def supports_row_local_target_projection(self) -> bool:
-        """Whether each TP rank holds full unquantized fc weights for SP row-local projection."""
-        return not self.token_shards_context_fc and self._fc_replicated_for_sp
-
-    def project_target_hidden_local(
-        self, target_hidden: torch.Tensor
-    ) -> Optional[torch.Tensor]:
-        """``fc`` over one rank's SP token rows [M/TP, K*H] -> [M/TP, H], or None to decline."""
+    def project_context_shard(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
+        """``fc`` over one rank's sequence-parallel token rows of the target's packed captures, or None when this
+        draft does not project them (the caller then gathers the captures)."""
         weight = self.fc.weight
         if not (
-            self._fc_replicated_for_sp
-            and target_hidden.ndim == 2
-            and target_hidden.dtype == weight.dtype
-            and target_hidden.shape[1] == weight.shape[1]
+            self.token_shards_context_fc
+            and shard.dim() == 2
+            and shard.dtype == weight.dtype
+            and shard.shape[1] == weight.shape[1]
         ):
             return None
-        return F.linear(target_hidden, weight)
+        return F.linear(shard, weight)
+
+    def _resolve_token_shards_context_fc(self) -> bool:
+        if not (
+            (_is_cuda or _is_gfx95)
+            and envs.SGLANG_OPT_DFLASH_FC_TOKEN_SHARD.get()
+            and self.shards_context_fc
+            and not self._fc_is_quantized
+            and self.num_context_features * self.target_hidden_size
+            != int(self.config.hidden_size)
+        ):
+            return False
+        parallel = get_parallel()
+        if parallel.tp_size == 1 or parallel.attn_dp_enabled:
+            return False
+        # A column-split fc keeps the whole weight only for an SP Muse Spark prefill.
+        return self.fc_tp_columns is None or (
+            _is_cuda and layernorm_sp.layernorm_sp_enabled() and _is_muse_spark_target()
+        )
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
@@ -1958,7 +1964,7 @@ class DFlashDraftModel(nn.Module):
                         )
                     elif (
                         self.fc_tp_columns is not None
-                        and not self._fc_replicated_for_sp
+                        and not self.token_shards_context_fc
                     ):
                         expected_shape = (
                             int(self.config.hidden_size),
@@ -2492,35 +2498,6 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.merge_candidates_fused = (
             muse_gfx95_like and int(config.vocab_size) < MAX_PACKED_ID
         )
-        # gfx950 (SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD): a sequence-parallel Muse Spark target projects each rank's
-        # token rows of its packed captures with this fc and gathers [N, hidden] rows instead of
-        # [N, captures x hidden] (project_context_shard). Only the whole, plain fc that project_target_hidden may
-        # split over the TP ranks by output features; a rank's GEMM may round a few elements differently from that
-        # split, accepted for the draft's context.
-        parallel = get_parallel()
-        self.token_shards_context_fc = (
-            _is_gfx95
-            and envs.SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD.get()
-            and self.shards_context_fc
-            and parallel.tp_size > 1
-            and not parallel.attn_dp_enabled
-            and not self.quantizable
-            and self.fc_tp_columns is None
-            and self.fc.in_features != self.fc.out_features
-        )
-
-    def project_context_shard(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
-        """``fc`` over one rank's sequence-parallel token rows of the target's packed captures, or None when this
-        draft does not project them (the caller then gathers the captures)."""
-        weight = self.fc.weight
-        if not (
-            self.token_shards_context_fc
-            and shard.dim() == 2
-            and shard.dtype == weight.dtype
-            and shard.shape[1] == weight.shape[1]
-        ):
-            return None
-        return F.linear(shard, weight)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
