@@ -3539,7 +3539,7 @@ class DeepseekV4AscendAttnBackend(
             return True
         seq_lens_cpu = forward_batch.seq_lens_cpu
         if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
+            if int(seq_lens_cpu.max()) > int(self.max_kv_len):
                 return False
         return True
 
@@ -3550,7 +3550,7 @@ class DeepseekV4AscendAttnBackend(
             return False
         seq_lens_cpu = batch.seq_lens_cpu
         if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
+            if int(seq_lens_cpu.max()) > int(self.max_kv_len):
                 return False
         return True
 
