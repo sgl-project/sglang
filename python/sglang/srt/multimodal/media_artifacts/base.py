@@ -62,12 +62,15 @@ from sglang.srt.multimodal.media_io import (
     ImageData,
     is_jpeg_with_cuda,
     load_image,
+    load_video,
     smart_to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import (
+    _close_video_decoder,
     attach_task_to_active_gpu_mm_slot,
 )
+from sglang.srt.utils import video_decoder
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
@@ -217,16 +220,27 @@ class MediaArtifactCacheMixin:
     artifact_discard_alpha_channel: bool = True
     smart_rgb_conversion: bool = False
     apply_exif_orientation: bool = True
+    # cap one cached video at half the budget so a giant clip cannot wipe live entries
+    video_artifact_max_cache_fraction: float = 0.5
+
+    def max_artifact_cache_bytes(self, modality: Modality) -> int:
+        max_bytes = self.mm_preprocess_cache.max_size_bytes
+        return (
+            int(max_bytes * self.video_artifact_max_cache_fraction)
+            if modality == Modality.VIDEO
+            else max_bytes
+        )
 
     def artifact_preprocess_kwargs(
         self, source: Any, modality: Modality
     ) -> Mapping[str, Any]:
-        """Return request options that can change this media's artifact.
-
-        These options become part of the artifact key. Model adapters can
-        override this hook when their request schema has additional knobs.
-        """
-        return media_preprocess_kwargs(source, defaults=self.artifact_option_defaults)
+        """Return request options that can change this media's artifact."""
+        kwargs = media_preprocess_kwargs(source, defaults=self.artifact_option_defaults)
+        if modality == Modality.VIDEO:
+            if video_config := self.__dict__.get("video_config"):
+                kwargs["video_config"] = dict(video_config)
+            kwargs["video_backend"] = video_decoder._BACKEND
+        return kwargs
 
     def _resolve_artifact_modality(self, modality: Optional[Modality]) -> Modality:
         modality = modality or self.artifact_modality
@@ -253,11 +267,24 @@ class MediaArtifactCacheMixin:
         )
 
     def decode_media_snapshot(self, snapshot: MediaSnapshot, modality: Modality) -> Any:
-        """Decode an immutable snapshot for the model adapter.
-
-        Image is the shared default. Future video/audio adapters must make their
-        decode/sampling contract explicit by overriding this hook.
-        """
+        """Decode an immutable snapshot for the model adapter."""
+        if modality == Modality.VIDEO:
+            data = snapshot.data
+            if isinstance(data, (torch.Tensor, list, tuple)):
+                return data
+            if isinstance(data, np.ndarray):
+                return torch.from_numpy(data)
+            device = (
+                self._video_decode_device
+                if self._video_decode_device is not None
+                else self.video_preprocessing_device
+            )
+            use_gpu = bool(self.gpu_video_decode) and device != "cpu"
+            try:
+                with decoding_admitted_media(data):
+                    return load_video(data, use_gpu=use_gpu)
+            except CLIENT_MEDIA_EXCEPTIONS as e:
+                raise ValueError(f"Could not decode video: {e}") from e
         if modality != Modality.IMAGE:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact decoding requires a model adapter"
@@ -295,15 +322,14 @@ class MediaArtifactCacheMixin:
     def snapshot_media_source(self, source: Any, modality: Modality) -> MediaSnapshot:
         """Capture immutable media content before decode and preprocessing.
 
-        The shared implementation covers images. Video/audio adapters can add
-        streaming or frame-sampling identities here without changing the cache
-        coordinator.
+        The shared implementation covers images and videos. Audio adapters can
+        override this hook without changing the cache coordinator.
         """
-        if modality != Modality.IMAGE:
+        if modality not in (Modality.IMAGE, Modality.VIDEO):
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
-        return snapshot_media(source)
+        return snapshot_media(source, modality=modality)
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]
@@ -375,14 +401,16 @@ class MediaArtifactCacheMixin:
             (
                 _with_feature(artifact, artifact.feature.clone())
                 if entry.retain
-                and self._shares_larger_storage(artifact.feature)
+                and self._shares_larger_storage(artifact.feature, entry.modality)
                 and artifact.cache_value() is artifact
                 else artifact
             )
             for entry, artifact in zip(entries, artifacts)
         ]
 
-    def _shares_larger_storage(self, feature: Any) -> bool:
+    def _shares_larger_storage(
+        self, feature: Any, modality: Modality = Modality.IMAGE
+    ) -> bool:
         """Whether a retained CPU feature views a larger storage, such as its batch.
 
         The cache charges a tensor its whole storage and frees it only when no
@@ -393,12 +421,14 @@ class MediaArtifactCacheMixin:
             and feature.device.type == "cpu"
             and feature.untyped_storage().nbytes() != feature.nbytes
             # The cache would refuse it, so the copy would only be thrown away.
-            and feature.nbytes <= self.mm_preprocess_cache.max_size_bytes
+            and feature.nbytes <= self.max_artifact_cache_bytes(modality)
         )
 
-    async def _own_feature_storage(self, artifact: MediaArtifact) -> MediaArtifact:
+    async def _own_feature_storage(
+        self, artifact: MediaArtifact, modality: Modality = Modality.IMAGE
+    ) -> MediaArtifact:
         """Copy a retained feature the adapter's preprocessing did not copy."""
-        if not self._shares_larger_storage(artifact.feature):
+        if not self._shares_larger_storage(artifact.feature, modality):
             return artifact
         owned = await asyncio.wrap_future(
             self.io_executor.submit(artifact.feature.clone)
@@ -625,6 +655,8 @@ class MediaArtifactCacheMixin:
         except BaseException:
             for future in group:
                 future.cancel()
+                if future.done() and not future.cancelled() and not future.exception():
+                    _close_video_decoder(future.result().media)
             claims.release()
             raise
 
@@ -1151,6 +1183,9 @@ class MediaArtifactCacheMixin:
         claims are abandoned, and their waiters claim them again.
         """
         decodes: list[Future] = []
+        decoded_media: dict[str, Any] = {}
+        entries: list[MediaArtifactInput] = []
+        max_entry_bytes = self.max_artifact_cache_bytes(modality)
         # The key a failure at this point belongs to; None when it is unknown.
         failing_key: Optional[str] = None
         try:
@@ -1164,7 +1199,6 @@ class MediaArtifactCacheMixin:
                 for claim in undecoded
             ]
             await wait_for_all(decodes)
-            decoded_media = {}
             for claim, future in zip(undecoded, decodes):
                 failing_key = claim.miss.key
                 decoded_media[claim.miss.key] = await worker_result(future, decodes)
@@ -1195,6 +1229,8 @@ class MediaArtifactCacheMixin:
             decoded_media.clear()
             decodes.clear()
             artifacts = await self._run_preprocess_and_build_artifact_batch(entries)
+            for entry in entries:
+                _close_video_decoder(entry.media)
             entries = [dataclasses.replace(entry, media=None) for entry in entries]
             if len(artifacts) != len(claimed):
                 raise RuntimeError(
@@ -1215,7 +1251,7 @@ class MediaArtifactCacheMixin:
                             f"identical identity {claim.miss.key}"
                         )
                     self.validate_artifact(cache_value, entry)
-                    owned_value = await self._own_feature_storage(cache_value)
+                    owned_value = await self._own_feature_storage(cache_value, modality)
                     if cache_value is artifact:
                         artifact = owned_value
                     cache_value = owned_value
@@ -1227,12 +1263,21 @@ class MediaArtifactCacheMixin:
                     artifact,
                     cache_value=cache_value,
                     retain=cache_value is not None,
+                    max_entry_bytes=max_entry_bytes,
                 )
                 resolved_by_key[claim.miss.key] = artifact
         except BaseException as error:
             # Drop the decodes that have not started; a running one finishes unused.
             for decode in decodes:
                 decode.cancel()
+                if decode.done() and not decode.cancelled() and not decode.exception():
+                    _close_video_decoder(decode.result())
+            for media in (
+                *decoded_media.values(),
+                *(entry.media for entry in entries),
+                *(claim.media for claim in claimed),
+            ):
+                _close_video_decoder(media)
             for claim in claimed:
                 if claim.miss.future.done():
                     continue

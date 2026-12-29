@@ -390,18 +390,25 @@ class MultimodalPreprocessCache(Generic[K, V]):
         size_bytes: Optional[int] = None,
         *,
         _generation: Optional[int] = None,
+        max_entry_bytes: Optional[int] = None,
     ) -> bool:
         """Insert a value if it is CPU-sizeable and fits the configured budget.
 
         With automatic sizing, returns ``False`` when caching is disabled, the
         value contains a GPU tensor, the value is too large, or its generation
-        predates ``clear()``.
+        predates ``clear()``. ``max_entry_bytes`` caps one entry before eviction
+        so an oversized item cannot wipe live cache entries.
         """
         if not self.enabled:
             return False
         if size_bytes is None:
             size_bytes = estimate_cache_size_bytes(value)
-        if size_bytes is None or size_bytes < 0 or size_bytes > self.max_size_bytes:
+        entry_limit = (
+            self.max_size_bytes
+            if max_entry_bytes is None
+            else min(self.max_size_bytes, max(0, max_entry_bytes))
+        )
+        if size_bytes is None or size_bytes < 0 or size_bytes > entry_limit:
             return False
 
         should_trim = self._insert_entry_locked(
@@ -674,6 +681,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         cache_value: V | object = _USE_RESULT,
         size_bytes: Optional[int] = None,
         retain: bool = True,
+        max_entry_bytes: Optional[int] = None,
     ) -> None:
         """Publish a computed miss to waiters and optionally retain a copy.
 
@@ -688,6 +696,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 value if cache_value is _USE_RESULT else cache_value,
                 size_bytes,
                 _generation=miss.generation,
+                max_entry_bytes=max_entry_bytes,
             )
         miss.future.set_result(value)
         with self._lock:
