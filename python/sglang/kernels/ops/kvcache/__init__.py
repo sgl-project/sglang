@@ -72,6 +72,12 @@ for _mod, _fn in _TRITON_KERNELS:
 del _mod, _fn
 
 register_op(
+    "kvcache.set_mla_kv_buffer_fp8_ds_mla_triton",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="mla_buffer",
+)
+register_op(
     "kvcache.store_fp4_index_k_cache",
     KernelBackend.TRITON,
     module="dsv4_fp4_index_k_cache",
