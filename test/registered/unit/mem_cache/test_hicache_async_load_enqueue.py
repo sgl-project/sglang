@@ -41,12 +41,15 @@ def _thread() -> str:
 
 
 class FakeEvent:
-    def __init__(self, log, enable_timing=False):
+    def __init__(self, log, enable_timing=False, module=None):
         self._log = log
+        self._module = module
         self.recorded_on = None
         self.recorded_stream = None
 
     def record(self, stream=None):
+        if self._module is not None and self._module.record_failure is not None:
+            raise self._module.record_failure
         self.recorded_on = _thread()
         self.recorded_stream = stream
         self._log.append(("record", self, _thread()))
@@ -108,13 +111,16 @@ class FakeDeviceModule:
     def __init__(self):
         self.log = []
         self.set_device_calls = []
+        # When set, every event record raises it: a device that stopped
+        # accepting work.
+        self.record_failure = None
         self.device_index = 7
         self.local = _CurrentStream()
         self.default_stream = FakeStream("default", self.log)
         self._stream_count = 0
 
     def Event(self, enable_timing=False):
-        return FakeEvent(self.log, enable_timing)
+        return FakeEvent(self.log, enable_timing, module=self)
 
     def Stream(self):
         self._stream_count += 1
@@ -565,6 +571,9 @@ class TestLoaderFailure(AsyncLoadEnqueueTestBase):
         )
         self.assertEqual([ack.node_ids for ack in controller.ack_load_queue], [[81]])
         self.assertEqual(controller.ack_load_queue[0].num_tokens, 0)
+        self.assertIs(
+            controller.ack_load_queue[0].error, controller.mem_pool_host.failure
+        )
 
         controller.mem_pool_host.fail_at_layer = None
         self.queue_burst(controller, node_id=82)
@@ -574,6 +583,120 @@ class TestLoaderFailure(AsyncLoadEnqueueTestBase):
             [ack.node_ids for ack in controller.ack_load_queue], [[81], [82]]
         )
         self.assertEqual(controller.num_unreaped_load_bursts(), 2)
+
+    def test_reaping_a_failed_burst_raises(self):
+        # The nodes of a failed burst must never read as loaded: the pop that
+        # would mark them raises instead and fails the scheduler.
+        controller = self.make_controller(async_enabled=True)
+        controller.mem_pool_host.fail_at_layer = 0
+        self.queue_burst(controller, node_id=83)
+        with self.assertLogs(cache_controller.logger, level="ERROR"):
+            controller.start_loading()
+            controller._drain_load_enqueue()
+
+        with self.assertRaises(RuntimeError) as caught:
+            controller.pop_load_ack()
+        self.assertIs(caught.exception.__cause__, controller.mem_pool_host.failure)
+        self.assertEqual(controller.ack_load_queue, [])
+
+    def test_abort_failure_releases_the_burst_without_the_device(self):
+        # The submission fails and the device then refuses the abort's event
+        # records too: the burst must still wake its consumer from the CPU
+        # and raise on reap.
+        controller = self.make_controller(async_enabled=True)
+        gate = self.gate_loads(controller)
+        self.queue_burst(controller, node_id=84)
+        broken = RuntimeError("device rejects event records")
+        with self.assertLogs(cache_controller.logger, level="ERROR") as logs:
+            producer_id = controller.start_loading()
+            self.device_module.record_failure = broken
+            self.addCleanup(setattr, self.device_module, "record_failure", None)
+            gate.set()
+            controller._drain_load_enqueue()
+
+        self.assertIn("84", "\n".join(logs.output))
+        self.assertIs(controller.load_enqueue_error, broken)
+        controller.layer_done_counter.set_consumer(producer_id)
+        waited = self.run_in_thread(
+            lambda: controller.layer_done_counter.wait_until(self.layer_num - 1)
+        )
+        self.assertTrue(
+            waited.wait(TIMEOUT), "a poisoned burst left its consumer blocked"
+        )
+        slot = controller.layer_done_counter.events[producer_id]
+        self.assertTrue(slot.is_enqueue_done())
+        ack = controller.ack_load_queue[0]
+        self.assertIs(ack.error, broken)
+        self.assertTrue(ack.finish_event.query())
+        with self.assertRaises(RuntimeError) as caught:
+            controller.pop_load_ack()
+        self.assertIs(caught.exception.__cause__, broken)
+
+
+class TestPopLoadAck(AsyncLoadEnqueueTestBase):
+    def test_pop_waits_for_the_loader_to_append_the_agreed_ack(self):
+        # The reaped count is agreed from another rank's published ack while
+        # this rank's loader still holds the matching burst.
+        controller = self.make_controller(async_enabled=True)
+        gate = self.gate_loads(controller)
+        self.queue_burst(controller, node_id=101)
+        controller.start_loading()
+
+        popped = []
+        done = self.run_in_thread(lambda: popped.append(controller.pop_load_ack()))
+        self.assertFalse(done.wait(0.3), "pop returned before the ack was appended")
+
+        gate.set()
+        self.assertTrue(done.wait(TIMEOUT))
+        self.assertEqual(popped[0].node_ids, [101])
+        self.assertEqual(controller.num_unreaped_load_bursts(), 0)
+
+    def test_pop_with_no_queued_burst_raises(self):
+        # An agreed count ahead of this rank's bursts is rank divergence, not
+        # something to wait out.
+        controller = self.make_controller(async_enabled=True)
+        with self.assertRaises(RuntimeError):
+            controller.pop_load_ack()
+
+
+class _ReleaseHostResourcesCache:
+    """Borrows the production release path; __init__ sets what it reads."""
+
+    release_host_resources = UnifiedRadixCache.release_host_resources
+
+    def __init__(self, controller, host_pool_group):
+        self.cache_controller = controller
+        self.linker = None
+        self._pending_restore_backups = []
+        self._backup_copy_events = []
+        self.host_pool_group = host_pool_group
+
+
+class TestReleaseHostResources(AsyncLoadEnqueueTestBase):
+    def test_release_stops_the_loader_before_destroying_the_pool(self):
+        # A burst still queued on the loader thread reads the pinned host
+        # buffers release_host_resources destroys.
+        controller = self.make_controller(async_enabled=True)
+        controller._stop_storage_threads = lambda: None
+        gate = self.gate_loads(controller)
+        self.queue_burst(controller, node_id=111)
+        controller.start_loading()
+
+        loads_seen_at_destroy = []
+        cache = _ReleaseHostResourcesCache(
+            controller,
+            SimpleNamespace(
+                destroy=lambda: loads_seen_at_destroy.append(
+                    len(self.entries("load_layer"))
+                )
+            ),
+        )
+
+        threading.Timer(0.05, gate.set).start()
+        cache.release_host_resources()
+
+        self.assertEqual(loads_seen_at_destroy, [self.layer_num])
+        self.assertIsNone(controller.load_enqueue_thread)
 
 
 class TestStopLoaderThread(AsyncLoadEnqueueTestBase):

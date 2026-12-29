@@ -95,6 +95,10 @@ class _CPUController:
     def num_unreaped_load_bursts(self):
         return len(self.ack_load_queue)
 
+    def pop_load_ack(self):
+        # No loader thread here: the ack is always already published.
+        return self.ack_load_queue.pop(0)
+
     def start_loading(self):
         if not self.load_queue:
             return -1

@@ -171,6 +171,10 @@ class InstantWriteBackController:
         self.ack_load_queue.append(self._done_ack(self.load_queue))
         return 0
 
+    def pop_load_ack(self):
+        # Loads finish on start_loading: the ack is always already published.
+        return self.ack_load_queue.pop(0)
+
 
 def write_back_cache(
     tree_core_backend: str,

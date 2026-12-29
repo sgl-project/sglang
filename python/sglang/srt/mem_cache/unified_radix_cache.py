@@ -845,6 +845,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # If a worker cannot stop, retain the buffers instead of freeing them.
         if self.cache_controller is not None:
             self.cache_controller._stop_storage_threads()
+            # A burst still queued on the loader thread reads the pinned host
+            # buffers: finish it and stop the loader before they are destroyed.
+            self.cache_controller.stop_load_enqueue_thread()
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
@@ -853,6 +856,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 finish_event.synchronize()
             for event in self._backup_copy_events:
                 event.synchronize()
+            if self.cache_controller is not None:
+                # Un-reaped load-back copies read the host buffers too.
+                for ack in self.cache_controller.ack_load_queue:
+                    ack.finish_event.synchronize()
             self.host_pool_group.destroy()
 
     @rank_consensus(
@@ -6022,7 +6029,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._mamba_host_only_checkpoint():
             self.components[ComponentType.MAMBA].reap_parked_slots()
         while finish_count > 0:
-            ack = cc.ack_load_queue.pop(0)
+            ack = cc.pop_load_ack()
             ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
                 if (
