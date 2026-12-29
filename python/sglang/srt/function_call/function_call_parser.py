@@ -272,7 +272,7 @@ class FunctionCallParser:
                 message or f"Unsupported tool_call_parser: {tool_call_parser}"
             )
 
-        self.glm47_reasoning_tag = False
+        self._tag_reasoning_parser: Optional[str] = None
         if isinstance(detector, Glm47MoeDetector):
             self._configure_glm47_constraint(detector, tool_call_parser)
         if isinstance(tool_choice, dict):
@@ -605,8 +605,17 @@ class FunctionCallParser:
         detector.use_full_assistant_constraint = not parameter_strict and not any(
             tool.function.strict for tool in self.tools
         )
-        self.glm47_reasoning_tag = (
-            is_glm47 and not detector.use_full_assistant_constraint
+        if is_glm47 and not detector.use_full_assistant_constraint:
+            self._tag_reasoning_parser = "glm45"
+
+    def should_constrain_reasoning_in_tag(
+        self, *, reasoning_parser: Optional[str], tool_choice: Union[ToolChoice, str]
+    ) -> bool:
+        return (
+            self._tag_reasoning_parser is not None
+            and reasoning_parser == self._tag_reasoning_parser
+            and (tool_choice == "required" or isinstance(tool_choice, ToolChoice))
+            and self.detector.supports_structural_tag()
         )
 
     def uses_full_assistant_constraint(self) -> bool:

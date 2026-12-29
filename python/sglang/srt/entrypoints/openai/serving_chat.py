@@ -3363,6 +3363,10 @@ class OpenAIServingChat(OpenAIServingBase):
                             )
                         )
                 if tool_call_constraint is None:
+                    use_xgrammar = (
+                        self.tokenizer_manager.config_value("grammar_backend")
+                        == "xgrammar"
+                    )
                     cover_reasoning = False
                     if parser.uses_full_assistant_constraint():
                         enable_thinking = (request.chat_template_kwargs or {}).get(
@@ -3372,29 +3376,20 @@ class OpenAIServingChat(OpenAIServingBase):
                             True if enable_thinking is None else bool(enable_thinking)
                         )
                     else:
-                        # Any strict tool switches GLM away from the full-turn
-                        # grammar, even if a different tool is named.
                         cover_reasoning = (
-                            parser.glm47_reasoning_tag
-                            and self.reasoning_parser == "glm45"
-                            and thinking_mode
-                            and (
-                                request.tool_choice == "required"
-                                or isinstance(request.tool_choice, ToolChoice)
+                            thinking_mode
+                            and use_xgrammar
+                            and parser.should_constrain_reasoning_in_tag(
+                                reasoning_parser=self.reasoning_parser,
+                                tool_choice=request.tool_choice,
                             )
-                            and self.tokenizer_manager.config_value("grammar_backend")
-                            == "xgrammar"
-                            and parser.detector.supports_structural_tag()
                         )
                         constraint_thinking_mode = xgrammar_reasoning or cover_reasoning
                     tool_call_constraint = self._tool_call_constraint(
                         request,
                         parser,
                         thinking_mode=constraint_thinking_mode,
-                        allow_auto_structural_tag=(
-                            self.tokenizer_manager.config_value("grammar_backend")
-                            == "xgrammar"
-                        ),
+                        allow_auto_structural_tag=use_xgrammar,
                     )
                     result.tool_constraint_includes_reasoning = (
                         cover_reasoning
