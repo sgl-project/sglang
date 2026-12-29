@@ -16,6 +16,8 @@ from sglang.srt.multimodal.processors.base_processor import (
 # Compatible with both 'O' and 'V'
 class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
     models = [MiniCPMV, MiniCPMO]
+    # `mm_tokens` declares a video token, but no path here reads `video_data`.
+    video_input_support = False
     support_dynamic_frame_expansion = True
     gpu_image_decode = False  # MiniCPM HF processor does not support tensor inputs
 
