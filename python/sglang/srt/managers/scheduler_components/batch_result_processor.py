@@ -1156,7 +1156,9 @@ class SchedulerBatchResultProcessor:
         # BaseSpecWorker provides a no-op default for non-adaptive workers.
         if self.spec_worker is not None:
             self.spec_worker.on_verify_complete_cpu(
-                result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
+                result.num_correct_drafts_per_req_cpu,
+                batch_size=len(batch.reqs),
+                speculative_num_draft_tokens=result.speculative_num_draft_tokens,
             )
 
         for i, req in enumerate(batch.reqs):
