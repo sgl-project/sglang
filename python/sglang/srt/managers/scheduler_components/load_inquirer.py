@@ -100,8 +100,13 @@ class SchedulerLoadInquirer:
         covered = max(req.prefix_len, req.kv.kv_allocated_len)
         return max(0, req.seqlen - covered)
 
-    def get_num_waiting_uncached_tokens(self) -> int:
-        """Estimate input tokens waiting for prefill compute."""
+    def get_num_waiting_uncached_tokens(
+        self, remaining_chunked_tokens: int | None = None
+    ) -> int:
+        """Estimate input tokens waiting for prefill compute.
+
+        ``get_loads`` passes the chunked remainder it has already computed.
+        """
         mode = current_disaggregation_mode()
         if mode == DisaggregationMode.DECODE:
             return 0
@@ -137,7 +142,9 @@ class SchedulerLoadInquirer:
                     # uncached tokens via recent miss rate instead of full seqlen.
                     uncached = int(req.seqlen * cache_miss_rate)
                 num_tokens += uncached
-        return num_tokens + self._get_remaining_chunked_prefill_tokens()
+        if remaining_chunked_tokens is None:
+            remaining_chunked_tokens = self._get_remaining_chunked_prefill_tokens()
+        return num_tokens + remaining_chunked_tokens
 
     def get_loads(self) -> LoadSnapshot:
         """Build the per-DP-rank load snapshot for DP balancing and /v1/loads."""
@@ -176,10 +183,11 @@ class SchedulerLoadInquirer:
             self.pool_stats_observer.get_pool_stats().get_kv_token_stats()
         )
         # The chunked request is not in a waiting queue.
+        remaining_chunked_tokens = self._get_remaining_chunked_prefill_tokens()
         num_total_tokens = (
             num_used_tokens
             + sum(req.seqlen for queue in pending_token_queues for req in queue)
-            + self._get_remaining_chunked_prefill_tokens()
+            + remaining_chunked_tokens
         )
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
 
@@ -304,7 +312,9 @@ class SchedulerLoadInquirer:
             timestamp=time.time(),
             num_running_reqs=num_running_reqs,
             num_waiting_reqs=num_waiting_reqs,
-            num_waiting_uncached_tokens=self.get_num_waiting_uncached_tokens(),
+            num_waiting_uncached_tokens=self.get_num_waiting_uncached_tokens(
+                remaining_chunked_tokens
+            ),
             num_used_tokens=num_used_tokens,
             num_total_tokens=num_total_tokens,
             num_active_tokens=num_active_tokens,
