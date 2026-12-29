@@ -97,6 +97,7 @@ class UnlimitedOCRV2Metadata:
         "cu_seqlens_q_host",
         "prefix_lens_host",
         "seq_lens_host",
+        "num_query_rows",
         "max_query_len",
         "max_seq_len",
         "max_block",
@@ -989,6 +990,8 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
         else:
             md.decode_query_len = 0
             md.max_query_len = int(max(forward_batch.extend_seq_lens_cpu))
+            # Excludes the rows that dense-TP padding adds to num_tokens.
+            md.num_query_rows = int(sum(forward_batch.extend_seq_lens_cpu))
             # Host-side geometry for the prefill attention loop: the batch already
             # carries these as Python ints, so the per-layer loop never syncs.
             seq_host = forward_batch.extend_seq_lens_cpu
@@ -1393,6 +1396,7 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
                 cu_seqlens_q=md.cu_seqlens_q,
                 device=self.device,
                 out=row2req_out,
+                total_q=None if md.use_prefill_twin else md.num_query_rows,
             )
         kbar_refresh_tail(
             kv_cache=kv,
