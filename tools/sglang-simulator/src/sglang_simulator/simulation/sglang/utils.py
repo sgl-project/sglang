@@ -1,5 +1,6 @@
 import typing
 
+from sglang_simulator.compat import resolved_server_arg
 from sglang_simulator.simulation.types import SchedulerConfig
 from sglang_simulator.spec import DataType, ModelInfo
 
@@ -19,57 +20,22 @@ def _resolve_model_config(server_args: "ServerArgs", model_config=None):
     return server_args.model_config
 
 
-def _resolved_server_args(server_args: "ServerArgs") -> dict:
-    """Return effective ServerArgs values when the runtime exposes them."""
-    resolved_dict = getattr(server_args, "resolved_dict", None)
-    if not callable(resolved_dict):
-        return {}
-
-    try:
-        values = resolved_dict()
-    except (AttributeError, RuntimeError, TypeError):
-        return {}
-
-    return values if isinstance(values, dict) else {}
-
-
 def resolve_scheduler_config(
     server_args: "ServerArgs",
     model_config: typing.Optional["ModelConfig"] = None,
 ) -> SchedulerConfig:
     from sglang.version import __version__
 
-    resolved = _resolved_server_args(server_args)
-
-    def get_arg(name: str, default=None):
-        value = resolved.get(name)
-        if value is None:
-            value = getattr(server_args, name, None)
-        return default if value is None else value
-
-    dtype = get_arg("dtype", "auto")
+    dtype = resolved_server_arg(server_args, "dtype", "auto")
     if dtype == "auto":
         model_config = _resolve_model_config(server_args, model_config)
         dtype = str(model_config.dtype).strip("torch.")
     data_type = DataType.from_torch_dtype(dtype)
+    kv_cache_dtype = resolved_server_arg(server_args, "kv_cache_dtype", "auto")
     return SchedulerConfig(
+        server_info=server_args,
         data_type=data_type,
-        kv_cache_data_type=DataType.from_torch_dtype(get_arg("kv_cache_dtype"))
-        or data_type,
-        mem_fraction_static=get_arg("mem_fraction_static"),
-        max_total_tokens=get_arg("max_total_tokens"),
-        tp_size=get_arg("tp_size"),
-        ep_size=get_arg("ep_size"),
-        dp_size=get_arg("dp_size"),
-        pp_size=get_arg("pp_size"),
-        cp_size=get_arg("attn_cp_size", 1),
-        cp_style=get_arg("cp_style", "none"),
-        page_size=get_arg("page_size"),
-        swa_full_tokens_ratio=get_arg("swa_full_tokens_ratio"),
-        kv_bytes_per_token_per_gpu=get_arg("kv_bytes_per_token_per_gpu"),
-        hicache_ratio=get_arg("hicache_ratio"),
-        enable_hierarchical_cache=get_arg("enable_hierarchical_cache"),
-        backend_name="sglang",
+        kv_cache_data_type=DataType.from_torch_dtype(kv_cache_dtype) or data_type,
         backend_version=__version__,
     )
 
