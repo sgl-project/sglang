@@ -48,6 +48,7 @@ from sglang.srt.sampling.sampling_params import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.verify_progress import VerifyProgress
+from sglang.srt.utils.weight_versions import WeightVersionSpan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     make_inflight_steps,
@@ -359,6 +360,28 @@ class TestDisaggHandoffGrammar(CustomTestCase):
 
 
 class TestSpecV2GrammarTruncation(CustomTestCase):
+    def test_inflight_tokens_keep_their_version_across_updates(self):
+        """Only the tokens retained before grammar termination use the old weights."""
+        retire = _DecodeRetire(self)
+        req = _make_running_req("queued", terminate_after=2)
+        batch = _FakeBatch([req])
+        result = _make_result(4, [3], [101, 102, 103, 0])
+        scheduler = SimpleNamespace(
+            inflight_steps=make_inflight_steps((batch, result)),
+            request_lists=lambda: {ListKind.DECODING: [req]},
+        )
+        with get_context().override_server_args(weight_version="v1"):
+            Scheduler.record_weight_version_change(scheduler, "v2")
+            Scheduler.record_weight_version_change(scheduler, "v3")
+            self.assertFalse(req.output_ids)
+            retire.processor.process_batch_result_decode(batch, result)
+
+        self.assertEqual(list(req.output_ids), [101, 102])
+        self.assertEqual(
+            retire.outputs[0].weight_versions,
+            [[WeightVersionSpan(version="v1", start=0, end=2)]],
+        )
+
     def test_grammar_commit_does_not_relabel_forward_recorded_kv(self) -> None:
         """Grammar commitment leaves forward-recorded provenance unchanged."""
         pool = SimpleNamespace(req_to_token=torch.tensor([[1, 2, 3, 7, 5, 6]]))

@@ -319,6 +319,8 @@ class GenerationBatchResult:
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None
     kv_weight_version_record: Optional[KvWeightVersionRecord] = None
+    # Set only if the weights change before this result commits its tokens.
+    pending_weight_version: Optional[str] = None
 
     # metrics
     expert_distribution_metrics: Optional[ExpertDistributionMetrics] = None

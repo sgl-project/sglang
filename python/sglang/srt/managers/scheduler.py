@@ -8135,6 +8135,16 @@ class Scheduler(
             return
 
         old_version = get_serving().weight_version
+        # A paused forward may outlive several updates. Keep its original
+        # version until we know which tokens actually commit on resume.
+        for step in self.inflight_steps:
+            result = step.result
+            if (
+                isinstance(result, GenerationBatchResult)
+                and result.pending_weight_version is None
+            ):
+                result.pending_weight_version = old_version
+
         get_context().override("scheduler.weight_version", weight_version=new_version)
 
         live_reqs = [req for reqs in self.request_lists().values() for req in reqs]
