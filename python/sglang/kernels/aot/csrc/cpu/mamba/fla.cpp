@@ -1386,6 +1386,279 @@ inline void delta_rule_state_update_slice(
       [&](auto c) { store_float_vec2(o_t + v_start + c * 32, fVec(out[c * 2 + 0]), fVec(out[c * 2 + 1])); });
 }
 
+template <typename scalar_t, bool IS_KDA>
+inline void precompute_delta_rule_step(
+    float* __restrict__ q_buf,
+    float* __restrict__ k_buf,
+    float* __restrict__ kd_buf,
+    float* __restrict__ decay_buf,
+    float& g_val_exp,
+    float& beta_val,
+    const scalar_t* __restrict__ q_t,
+    const scalar_t* __restrict__ k_t,
+    const scalar_t* __restrict__ a_t,
+    const std::conditional_t<IS_KDA, float, scalar_t>* __restrict__ dt_t,
+    const scalar_t* __restrict__ b_t,
+    float A_val,
+    float scale,
+    bool use_qk_l2norm_in_kernel,
+    double softplus_threshold,
+    bool has_lower_bound,
+    float lower_bound_val) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int64_t D = kHeadDim;
+  constexpr int64_t VecSize = bVec::size();
+  constexpr int64_t fVecSize = fVec::size();
+  constexpr float eps = 1e-5f;
+
+  float q_scale = scale;
+  float k_scale = 1.0f;
+  if (use_qk_l2norm_in_kernel) {
+    __m512 vsum_q = _mm512_setzero_ps();
+    __m512 vsum_k = _mm512_setzero_ps();
+    for (int64_t d = 0; d < D; d += 32) {
+      __m512bh vq = (__m512bh)_mm512_loadu_si512(q_t + d);
+      __m512bh vk = (__m512bh)_mm512_loadu_si512(k_t + d);
+      vsum_q = _mm512_dpbf16_ps(vsum_q, vq, vq);
+      vsum_k = _mm512_dpbf16_ps(vsum_k, vk, vk);
+    }
+    q_scale = scale / std::sqrt(_mm512_reduce_add_ps(vsum_q) + eps);
+    k_scale = 1.0f / std::sqrt(_mm512_reduce_add_ps(vsum_k) + eps);
+  }
+
+  const fVec q_scale_vec(q_scale);
+  const fVec k_scale_vec(k_scale);
+  g_val_exp = 1.0f;
+  if constexpr (IS_KDA) {
+    const fVec neg_A_vec(-A_val);
+    const fVec lb_vec(lower_bound_val);
+    const fVec one_vec(1.0f);
+    for (int64_t d = 0; d < D; d += VecSize) {
+      auto [a0, a1] = load_float_vec2(a_t + d);
+      auto [dt0, dt1] = load_float_vec2(dt_t + d);
+      const fVec x0 = a0 + dt0;
+      const fVec x1 = a1 + dt1;
+      fVec g0, g1;
+      if (has_lower_bound) {
+        g0 = lb_vec / (one_vec + (neg_A_vec * x0).exp_u20());
+        g1 = lb_vec / (one_vec + (neg_A_vec * x1).exp_u20());
+      } else {
+        g0 = neg_A_vec * softplus(x0, softplus_threshold);
+        g1 = neg_A_vec * softplus(x1, softplus_threshold);
+      }
+      const fVec d0 = g0.exp_u20();
+      const fVec d1 = g1.exp_u20();
+      d0.store(decay_buf + d);
+      d1.store(decay_buf + d + fVecSize);
+
+      auto [q0, q1] = load_float_vec2(q_t + d);
+      auto [k0, k1] = load_float_vec2(k_t + d);
+      const fVec kn0 = k0 * k_scale_vec;
+      const fVec kn1 = k1 * k_scale_vec;
+      (q0 * q_scale_vec).store(q_buf + d);
+      (q1 * q_scale_vec).store(q_buf + d + fVecSize);
+      kn0.store(k_buf + d);
+      kn1.store(k_buf + d + fVecSize);
+      (kn0 * d0).store(kd_buf + d);
+      (kn1 * d1).store(kd_buf + d + fVecSize);
+    }
+  } else {
+    const float x = static_cast<float>(*a_t) + static_cast<float>(*dt_t);
+    g_val_exp = std::exp(-A_val * softplus(x, softplus_threshold));
+    const fVec g_exp_vec(g_val_exp);
+    for (int64_t d = 0; d < D; d += VecSize) {
+      auto [q0, q1] = load_float_vec2(q_t + d);
+      auto [k0, k1] = load_float_vec2(k_t + d);
+      const fVec kn0 = k0 * k_scale_vec;
+      const fVec kn1 = k1 * k_scale_vec;
+      (q0 * q_scale_vec).store(q_buf + d);
+      (q1 * q_scale_vec).store(q_buf + d + fVecSize);
+      kn0.store(k_buf + d);
+      kn1.store(k_buf + d + fVecSize);
+      (kn0 * g_exp_vec).store(kd_buf + d);
+      (kn1 * g_exp_vec).store(kd_buf + d + fVecSize);
+    }
+  }
+  beta_val = 1.0f / (1.0f + std::exp(-static_cast<float>(*b_t)));
+}
+
+// 2-step register-fused WY block for linear-chain MTP verify (e.g. K=3 runs two 2-step blocks).
+// Processes full contiguous 512 B rows (2 * COLS <= 16 ZMM regs) in 2 passes over src_state instead of 4.
+template <typename scalar_t, int BV, bool IS_KDA>
+inline void delta_rule_chain_wy2(
+    const float* __restrict__ src_state,
+    float* __restrict__ dst0,
+    float* __restrict__ dst1,
+    float* __restrict__ commit_state,
+    const scalar_t* __restrict__ v0_ptr,
+    const scalar_t* __restrict__ v1_ptr,
+    scalar_t* __restrict__ o0_ptr,
+    scalar_t* __restrict__ o1_ptr,
+    const float* __restrict__ q0_buf,
+    const float* __restrict__ q1_buf,
+    const float* __restrict__ k0_buf,
+    const float* __restrict__ k1_buf,
+    const float* __restrict__ dec0_buf,
+    const float* __restrict__ dec1_buf,
+    float g0_exp,
+    float g1_exp,
+    float beta0,
+    float beta1,
+    int64_t v_start) {
+  static_assert(std::is_same_v<scalar_t, at::BFloat16>);
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int64_t D = kHeadDim;
+  constexpr int64_t Dv = kHeadDim;
+  constexpr int COLS = BV / 16;
+
+  // k_eff0[d] = k0[d] * gamma0[d], k_eff1[d] = k1[d] * gamma0[d] * gamma1[d],
+  // A10 = sum_d k1[d] * gamma1[d] * k0[d].
+  alignas(64) float k_eff0[D];
+  alignas(64) float k_eff1[D];
+  __m512 va10 = _mm512_setzero_ps();
+  if constexpr (IS_KDA) {
+    for (int64_t d = 0; d < D; d += 16) {
+      __m512 k0 = _mm512_load_ps(k0_buf + d);
+      __m512 k1 = _mm512_load_ps(k1_buf + d);
+      __m512 g0 = _mm512_load_ps(dec0_buf + d);
+      __m512 g1 = _mm512_load_ps(dec1_buf + d);
+      __m512 k1g1 = _mm512_mul_ps(k1, g1);
+      _mm512_store_ps(k_eff0 + d, _mm512_mul_ps(k0, g0));
+      _mm512_store_ps(k_eff1 + d, _mm512_mul_ps(k1g1, g0));
+      va10 = _mm512_fmadd_ps(k1g1, k0, va10);
+    }
+  } else {
+    const __m512 vg0 = _mm512_set1_ps(g0_exp);
+    const __m512 vg01 = _mm512_set1_ps(g0_exp * g1_exp);
+    for (int64_t d = 0; d < D; d += 16) {
+      __m512 k0 = _mm512_load_ps(k0_buf + d);
+      __m512 k1 = _mm512_load_ps(k1_buf + d);
+      _mm512_store_ps(k_eff0 + d, _mm512_mul_ps(k0, vg0));
+      _mm512_store_ps(k_eff1 + d, _mm512_mul_ps(k1, vg01));
+      va10 = _mm512_fmadd_ps(k1, k0, va10);
+    }
+  }
+  const float A10 = IS_KDA ? _mm512_reduce_add_ps(va10) : (_mm512_reduce_add_ps(va10) * g1_exp);
+
+  // Pass 1: project src_state against k_eff0 and k_eff1 in a single contiguous read pass.
+  __m512 kv0[COLS], kv1[COLS];
+  Unroll<COLS>{}([&](auto c) {
+    kv0[c] = _mm512_setzero_ps();
+    kv1[c] = _mm512_setzero_ps();
+  });
+  if (src_state != nullptr) {
+    for (int64_t d = 0; d < D; ++d) {
+      const __m512 vk0 = _mm512_set1_ps(k_eff0[d]);
+      const __m512 vk1 = _mm512_set1_ps(k_eff1[d]);
+      const float* __restrict__ s_row = src_state + d * Dv + v_start;
+      Unroll<COLS>{}([&](auto c) {
+        __m512 s = _mm512_loadu_ps(s_row + c * 16);
+        kv0[c] = _mm512_fmadd_ps(s, vk0, kv0[c]);
+        kv1[c] = _mm512_fmadd_ps(s, vk1, kv1[c]);
+      });
+    }
+  }
+
+  // Forward-substitute u0, u1 into L1d buffers.
+  alignas(64) float u0_buf[BV];
+  alignas(64) float u1_buf[BV];
+  const __m512 vb0 = _mm512_set1_ps(beta0);
+  const __m512 vb1 = _mm512_set1_ps(beta1);
+  const __m512 vA10 = _mm512_set1_ps(A10);
+  Unroll<COLS / 2>{}([&](auto c) {
+    auto [v0a, v0b] = load_float_vec2(v0_ptr + v_start + c * 32);
+    auto [v1a, v1b] = load_float_vec2(v1_ptr + v_start + c * 32);
+    __m512 u0a = _mm512_mul_ps(_mm512_sub_ps(static_cast<__m512>(v0a), kv0[c * 2 + 0]), vb0);
+    __m512 u0b = _mm512_mul_ps(_mm512_sub_ps(static_cast<__m512>(v0b), kv0[c * 2 + 1]), vb0);
+    __m512 u1a =
+        _mm512_mul_ps(_mm512_fnmadd_ps(vA10, u0a, _mm512_sub_ps(static_cast<__m512>(v1a), kv1[c * 2 + 0])), vb1);
+    __m512 u1b =
+        _mm512_mul_ps(_mm512_fnmadd_ps(vA10, u0b, _mm512_sub_ps(static_cast<__m512>(v1b), kv1[c * 2 + 1])), vb1);
+    _mm512_store_ps(u0_buf + (c * 2 + 0) * 16, u0a);
+    _mm512_store_ps(u0_buf + (c * 2 + 1) * 16, u0b);
+    _mm512_store_ps(u1_buf + (c * 2 + 0) * 16, u1a);
+    _mm512_store_ps(u1_buf + (c * 2 + 1) * 16, u1b);
+  });
+
+  // Pass 2: evolve S_0 -> S_1 -> S_2 in registers, accumulate out0/out1, and write dst0/dst1.
+  __m512 out0[COLS], out1[COLS];
+  Unroll<COLS>{}([&](auto c) {
+    out0[c] = _mm512_setzero_ps();
+    out1[c] = _mm512_setzero_ps();
+  });
+  const __m512 vg0 = _mm512_set1_ps(g0_exp);
+  const __m512 vg1 = _mm512_set1_ps(g1_exp);
+
+  if (src_state != nullptr && dst0 != nullptr && dst1 != nullptr && commit_state == nullptr) {
+    for (int64_t d = 0; d < D; ++d) {
+      const __m512 vk0 = _mm512_set1_ps(k0_buf[d]);
+      const __m512 vq0 = _mm512_set1_ps(q0_buf[d]);
+      const __m512 vd0 = IS_KDA ? _mm512_set1_ps(dec0_buf[d]) : vg0;
+      const float* __restrict__ s_row = src_state + d * Dv + v_start;
+      float* __restrict__ d0_row = dst0 + d * Dv + v_start;
+      __m512 s_vec[COLS];
+      Unroll<COLS>{}([&](auto c) {
+        s_vec[c] =
+            _mm512_fmadd_ps(_mm512_loadu_ps(s_row + c * 16), vd0, _mm512_mul_ps(vk0, _mm512_load_ps(u0_buf + c * 16)));
+        out0[c] = _mm512_fmadd_ps(s_vec[c], vq0, out0[c]);
+        _mm512_storeu_ps(d0_row + c * 16, s_vec[c]);
+      });
+
+      const __m512 vk1 = _mm512_set1_ps(k1_buf[d]);
+      const __m512 vq1 = _mm512_set1_ps(q1_buf[d]);
+      const __m512 vd1 = IS_KDA ? _mm512_set1_ps(dec1_buf[d]) : vg1;
+      float* __restrict__ d1_row = dst1 + d * Dv + v_start;
+      Unroll<COLS>{}([&](auto c) {
+        s_vec[c] = _mm512_fmadd_ps(s_vec[c], vd1, _mm512_mul_ps(vk1, _mm512_load_ps(u1_buf + c * 16)));
+        out1[c] = _mm512_fmadd_ps(s_vec[c], vq1, out1[c]);
+        _mm512_storeu_ps(d1_row + c * 16, s_vec[c]);
+      });
+    }
+  } else {
+    for (int64_t d = 0; d < D; ++d) {
+      const __m512 vk0 = _mm512_set1_ps(k0_buf[d]);
+      const __m512 vq0 = _mm512_set1_ps(q0_buf[d]);
+      const __m512 vd0 = IS_KDA ? _mm512_set1_ps(dec0_buf[d]) : vg0;
+      const float* __restrict__ s_row = src_state != nullptr ? (src_state + d * Dv + v_start) : nullptr;
+      float* __restrict__ d0_row = dst0 != nullptr ? (dst0 + d * Dv + v_start) : nullptr;
+      __m512 s_vec[COLS];
+      Unroll<COLS>{}([&](auto c) {
+        __m512 s = _mm512_mul_ps(vk0, _mm512_load_ps(u0_buf + c * 16));
+        if (s_row != nullptr) {
+          s = _mm512_fmadd_ps(_mm512_loadu_ps(s_row + c * 16), vd0, s);
+        }
+        s_vec[c] = s;
+        out0[c] = _mm512_fmadd_ps(s, vq0, out0[c]);
+        if (d0_row != nullptr) {
+          _mm512_storeu_ps(d0_row + c * 16, s);
+        }
+      });
+
+      const __m512 vk1 = _mm512_set1_ps(k1_buf[d]);
+      const __m512 vq1 = _mm512_set1_ps(q1_buf[d]);
+      const __m512 vd1 = IS_KDA ? _mm512_set1_ps(dec1_buf[d]) : vg1;
+      float* __restrict__ d1_row = dst1 != nullptr ? (dst1 + d * Dv + v_start) : nullptr;
+      float* __restrict__ c_row = commit_state != nullptr ? (commit_state + d * Dv + v_start) : nullptr;
+      Unroll<COLS>{}([&](auto c) {
+        __m512 s = _mm512_fmadd_ps(s_vec[c], vd1, _mm512_mul_ps(vk1, _mm512_load_ps(u1_buf + c * 16)));
+        out1[c] = _mm512_fmadd_ps(s, vq1, out1[c]);
+        if (d1_row != nullptr) {
+          _mm512_storeu_ps(d1_row + c * 16, s);
+        }
+        if (c_row != nullptr) {
+          _mm512_storeu_ps(c_row + c * 16, s);
+        }
+      });
+    }
+  }
+
+  Unroll<COLS / 2>{}([&](auto c) {
+    store_float_vec2(o0_ptr + v_start + c * 32, fVec(out0[c * 2 + 0]), fVec(out0[c * 2 + 1]));
+    store_float_vec2(o1_ptr + v_start + c * 32, fVec(out1[c * 2 + 0]), fVec(out1[c * 2 + 1]));
+  });
+}
+
 template <typename scalar_t, typename param_t, bool IS_KDA, int BV>
 void fused_sigmoid_gating_delta_rule_update_kernel_impl(
     const scalar_t* __restrict__ q_ptr,
@@ -1427,28 +1700,95 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
     int64_t retrieve_stride,
     int64_t cache_steps) {
   static_assert(std::is_same_v<scalar_t, at::BFloat16>);
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
 
   constexpr int64_t D = kHeadDim;
   constexpr int64_t Dv = kHeadDim;
   static_assert(Dv % BV == 0);
   constexpr int64_t NV = Dv / BV;
-  constexpr int64_t VecSize = bVec::size();
-  constexpr int64_t fVecSize = fVec::size();
-  constexpr float eps = 1e-5f;
   const int64_t HG = Hv / H;
   constexpr int64_t state_size = D * Dv;
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+  int64_t max_seqlen = 0;
+  for (int64_t bs = 0; bs < num_seqs; ++bs) {
+    max_seqlen = std::max(max_seqlen, static_cast<int64_t>(cu_seqlens[bs + 1] - cu_seqlens[bs]));
+  }
+
+  // Fast path for single-token decode (zero extra stack/code overhead).
+  if (max_seqlen <= 1 && intermediate_states_ptr == nullptr) {
+    at::parallel_for(0, num_seqs * Hv * NV, 0, [&](int64_t begin, int64_t end) {
+      int64_t bs{0}, hv{0}, iv{0};
+      data_index_init(begin, bs, num_seqs, hv, Hv, iv, NV);
+
+      DECL_BUF(float, q_buf, D);
+      DECL_BUF(float, k_buf, D);
+      DECL_BUF(float, kd_buf, D);
+      DECL_BUF(float, decay_buf, D);
+
+      for (int64_t i = begin; i < end; ++i) {
+        int64_t seqlen = cu_seqlens[bs + 1] - cu_seqlens[bs];
+        if (seqlen == 1) {
+          const int64_t v_start = iv * BV;
+          const int64_t state_index = initial_state_indices[bs];
+          float* committed_state =
+              state_index >= 0 ? (state_ptr + state_index * state_slot_stride + hv * state_size) : nullptr;
+          const int64_t t = cu_seqlens[bs];
+          const int64_t h = hv / HG;
+          const float A_val = std::exp(static_cast<float>(A_log_ptr[hv]));
+
+          float g_val_exp = 1.0f;
+          float beta_val = 0.0f;
+          precompute_delta_rule_step<scalar_t, IS_KDA>(
+              q_buf,
+              k_buf,
+              kd_buf,
+              decay_buf,
+              g_val_exp,
+              beta_val,
+              q_ptr + t * q_strideT + h * q_strideH,
+              k_ptr + t * k_strideT + h * k_strideH,
+              IS_KDA ? (a_ptr + t * a_strideT + hv * a_strideH) : (a_ptr + t * a_strideT + hv),
+              IS_KDA ? (dt_bias_ptr + hv * D) : (dt_bias_ptr + hv),
+              b_ptr + t * b_strideT + hv,
+              A_val,
+              scale,
+              use_qk_l2norm_in_kernel,
+              softplus_threshold,
+              has_lower_bound,
+              lower_bound_val);
+
+          delta_rule_state_update_slice<scalar_t, BV, IS_KDA>(
+              committed_state,
+              disable_state_update ? nullptr : committed_state,
+              v_ptr + t * v_strideT + hv * v_strideH,
+              o_ptr + (t * Hv + hv) * Dv,
+              q_buf,
+              k_buf,
+              kd_buf,
+              decay_buf,
+              g_val_exp,
+              beta_val,
+              v_start);
+        }
+        data_index_step(bs, num_seqs, hv, Hv, iv, NV);
+      }
+    });
+
+    if (active_tokens < total_tokens) {
+      const int64_t pad_elems = (total_tokens - active_tokens) * Hv * Dv;
+      fill_stub(o_ptr + active_tokens * Hv * Dv, static_cast<scalar_t>(0), pad_elems);
+    }
+    return;
+  }
 
   at::parallel_for(0, num_seqs * Hv * NV, 0, [&](int64_t begin, int64_t end) {
     int64_t bs{0}, hv{0}, iv{0};
     data_index_init(begin, bs, num_seqs, hv, Hv, iv, NV);
 
-    DECL_BUF(float, q_buf, D);
-    DECL_BUF(float, k_buf, D);
-    DECL_BUF(float, kd_buf, D);
-    DECL_BUF(float, decay_buf, D);
+    alignas(64) float q_buf[2][D];
+    alignas(64) float k_buf[2][D];
+    alignas(64) float kd_buf[2][D];
+    alignas(64) float decay_buf[2][D];
 
     for (int64_t i = begin; i < end; ++i) {
       const int64_t v_start = iv * BV;
@@ -1459,130 +1799,224 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
       int64_t seqlen = cu_seqlens[bs + 1] - cu_seqlens[bs];
       int64_t h = hv / HG;
       float A_val = std::exp(static_cast<float>(A_log_ptr[hv]));
-      const fVec neg_A_vec(-A_val);
-      const fVec lb_vec(lower_bound_val);
-      const fVec one_vec(1.0f);
 
       int64_t cache_idx = intermediate_states_ptr != nullptr ? intermediate_indices_ptr[bs] : -1;
-      float* last_dst_state = nullptr;
 
-      for (int64_t s = 0; s < seqlen; ++s) {
-        int64_t t = seq_start_loc + s;
-        const float* src_state = nullptr;
-        float* dst_state = nullptr;
-        if (intermediate_states_ptr != nullptr) {
-          TORCH_CHECK(s < cache_steps, "cache_steps is smaller than the number of verify tokens");
-          if (cache_idx >= 0) {
-            dst_state = intermediate_states_ptr + cache_idx * intermediate_slot_stride + s * intermediate_step_stride +
-                        hv * state_size;
-          }
-          if (s == 0) {
-            src_state = committed_state;
-          } else {
-            int64_t parent = retrieve_parent_ptr != nullptr ? retrieve_parent_ptr[bs * retrieve_stride + s] : (s - 1);
-            TORCH_CHECK(parent >= 0 && parent < s, "retrieve_parent_token must reference an earlier step");
-            if (cache_idx >= 0) {
-              src_state = intermediate_states_ptr + cache_idx * intermediate_slot_stride +
-                          parent * intermediate_step_stride + hv * state_size;
-            }
-          }
-        } else if (!disable_state_update) {
-          src_state = committed_state;
-          dst_state = committed_state;
-        } else {
-          TORCH_CHECK(
-              seqlen <= 1, "disable_state_update with multi-token sequences requires intermediate_states_buffer");
-          src_state = committed_state;
-          dst_state = nullptr;
-        }
-        last_dst_state = dst_state;
-
-        // Precompute scaled q, normalized k, and per-channel decay once per (token, hv).
-        const scalar_t* __restrict__ q_t = q_ptr + t * q_strideT + h * q_strideH;
-        const scalar_t* __restrict__ k_t = k_ptr + t * k_strideT + h * k_strideH;
-        float q_scale = scale;
-        float k_scale = 1.0f;
-        if (use_qk_l2norm_in_kernel) {
-          __m512 vsum_q = _mm512_setzero_ps();
-          __m512 vsum_k = _mm512_setzero_ps();
-          for (int64_t d = 0; d < D; d += 32) {
-            __m512bh vq = (__m512bh)_mm512_loadu_si512(q_t + d);
-            __m512bh vk = (__m512bh)_mm512_loadu_si512(k_t + d);
-            vsum_q = _mm512_dpbf16_ps(vsum_q, vq, vq);
-            vsum_k = _mm512_dpbf16_ps(vsum_k, vk, vk);
-          }
-          q_scale = scale / std::sqrt(_mm512_reduce_add_ps(vsum_q) + eps);
-          k_scale = 1.0f / std::sqrt(_mm512_reduce_add_ps(vsum_k) + eps);
-        }
-
-        const fVec q_scale_vec(q_scale);
-        const fVec k_scale_vec(k_scale);
-        float g_val_exp = 1.0f;
-        if constexpr (IS_KDA) {
-          const scalar_t* __restrict__ a_t = a_ptr + t * a_strideT + hv * a_strideH;
-          const float* __restrict__ dt_t = dt_bias_ptr + hv * D;
-          for (int64_t d = 0; d < D; d += VecSize) {
-            auto [a0, a1] = load_float_vec2(a_t + d);
-            auto [dt0, dt1] = load_float_vec2(dt_t + d);
-            const fVec x0 = a0 + dt0;
-            const fVec x1 = a1 + dt1;
-            fVec g0, g1;
-            if (has_lower_bound) {
-              g0 = lb_vec / (one_vec + (neg_A_vec * x0).exp_u20());
-              g1 = lb_vec / (one_vec + (neg_A_vec * x1).exp_u20());
-            } else {
-              g0 = neg_A_vec * softplus(x0, softplus_threshold);
-              g1 = neg_A_vec * softplus(x1, softplus_threshold);
-            }
-            const fVec d0 = g0.exp_u20();
-            const fVec d1 = g1.exp_u20();
-            d0.store(decay_buf + d);
-            d1.store(decay_buf + d + fVecSize);
-
-            auto [q0, q1] = load_float_vec2(q_t + d);
-            auto [k0, k1] = load_float_vec2(k_t + d);
-            const fVec kn0 = k0 * k_scale_vec;
-            const fVec kn1 = k1 * k_scale_vec;
-            (q0 * q_scale_vec).store(q_buf + d);
-            (q1 * q_scale_vec).store(q_buf + d + fVecSize);
-            kn0.store(k_buf + d);
-            kn1.store(k_buf + d + fVecSize);
-            (kn0 * d0).store(kd_buf + d);
-            (kn1 * d1).store(kd_buf + d + fVecSize);
-          }
-        } else {
-          const float x = static_cast<float>(a_ptr[t * a_strideT + hv]) + static_cast<float>(dt_bias_ptr[hv]);
-          g_val_exp = std::exp(-A_val * softplus(x, softplus_threshold));
-          const fVec g_exp_vec(g_val_exp);
-          for (int64_t d = 0; d < D; d += VecSize) {
-            auto [q0, q1] = load_float_vec2(q_t + d);
-            auto [k0, k1] = load_float_vec2(k_t + d);
-            const fVec kn0 = k0 * k_scale_vec;
-            const fVec kn1 = k1 * k_scale_vec;
-            (q0 * q_scale_vec).store(q_buf + d);
-            (q1 * q_scale_vec).store(q_buf + d + fVecSize);
-            kn0.store(k_buf + d);
-            kn1.store(k_buf + d + fVecSize);
-            (kn0 * g_exp_vec).store(kd_buf + d);
-            (kn1 * g_exp_vec).store(kd_buf + d + fVecSize);
+      bool is_linear_chain = (seqlen >= 2) && !(intermediate_states_ptr == nullptr && disable_state_update) &&
+                             !(intermediate_states_ptr != nullptr && cache_idx < 0);
+      if (is_linear_chain && intermediate_states_ptr != nullptr && retrieve_parent_ptr != nullptr) {
+        for (int64_t s = 1; s < seqlen; ++s) {
+          if (retrieve_parent_ptr[bs * retrieve_stride + s] != s - 1) {
+            is_linear_chain = false;
+            break;
           }
         }
-
-        const scalar_t* __restrict__ v_t = v_ptr + t * v_strideT + hv * v_strideH;
-        scalar_t* __restrict__ o_t = o_ptr + (t * Hv + hv) * Dv;
-        const float beta_val = 1.0f / (1.0f + std::exp(-static_cast<float>(b_ptr[t * b_strideT + hv])));
-
-        delta_rule_state_update_slice<scalar_t, BV, IS_KDA>(
-            src_state, dst_state, v_t, o_t, q_buf, k_buf, kd_buf, decay_buf, g_val_exp, beta_val, v_start);
       }
 
-      if (!disable_state_update && intermediate_states_ptr != nullptr && committed_state != nullptr &&
-          last_dst_state != nullptr) {
-        if constexpr (NV == 1) {
-          copy_stub(committed_state, last_dst_state, state_size);
-        } else {
-          for (int64_t d = 0; d < D; ++d) {
-            copy_stub(committed_state + d * Dv + v_start, last_dst_state + d * Dv + v_start, BV);
+      if (is_linear_chain) {
+        if (intermediate_states_ptr != nullptr) {
+          TORCH_CHECK(seqlen <= cache_steps, "cache_steps is smaller than the number of verify tokens");
+        }
+        const float* block_src = committed_state;
+        int64_t s0 = 0;
+        while (s0 < seqlen) {
+          const int64_t rem = seqlen - s0;
+          if (rem == 1) {
+            const int64_t t = seq_start_loc + s0;
+            float g_exp_s = 1.0f, beta_s = 0.0f;
+            precompute_delta_rule_step<scalar_t, IS_KDA>(
+                q_buf[0],
+                k_buf[0],
+                kd_buf[0],
+                decay_buf[0],
+                g_exp_s,
+                beta_s,
+                q_ptr + t * q_strideT + h * q_strideH,
+                k_ptr + t * k_strideT + h * k_strideH,
+                IS_KDA ? (a_ptr + t * a_strideT + hv * a_strideH) : (a_ptr + t * a_strideT + hv),
+                IS_KDA ? (dt_bias_ptr + hv * D) : (dt_bias_ptr + hv),
+                b_ptr + t * b_strideT + hv,
+                A_val,
+                scale,
+                use_qk_l2norm_in_kernel,
+                softplus_threshold,
+                has_lower_bound,
+                lower_bound_val);
+            float* dst_state = intermediate_states_ptr != nullptr
+                                   ? (intermediate_states_ptr + cache_idx * intermediate_slot_stride +
+                                      s0 * intermediate_step_stride + hv * state_size)
+                                   : committed_state;
+            delta_rule_state_update_slice<scalar_t, BV, IS_KDA>(
+                block_src,
+                dst_state,
+                v_ptr + t * v_strideT + hv * v_strideH,
+                o_ptr + (t * Hv + hv) * Dv,
+                q_buf[0],
+                k_buf[0],
+                kd_buf[0],
+                decay_buf[0],
+                g_exp_s,
+                beta_s,
+                v_start);
+            if (!disable_state_update && intermediate_states_ptr != nullptr && committed_state != nullptr &&
+                dst_state != nullptr) {
+              for (int64_t d = 0; d < D; ++d) {
+                copy_stub(committed_state + d * Dv + v_start, dst_state + d * Dv + v_start, BV);
+              }
+            }
+            break;
+          }
+
+          const bool is_last_blk = (s0 + 2 == seqlen);
+          float g_exp[2], beta_val[2];
+          const scalar_t* v_ptrs[2];
+          scalar_t* o_ptrs[2];
+          float* dst_states[2] = {nullptr, nullptr};
+
+          for (int64_t m = 0; m < 2; ++m) {
+            const int64_t s = s0 + m;
+            const int64_t t = seq_start_loc + s;
+            precompute_delta_rule_step<scalar_t, IS_KDA>(
+                q_buf[m],
+                k_buf[m],
+                kd_buf[m],
+                decay_buf[m],
+                g_exp[m],
+                beta_val[m],
+                q_ptr + t * q_strideT + h * q_strideH,
+                k_ptr + t * k_strideT + h * k_strideH,
+                IS_KDA ? (a_ptr + t * a_strideT + hv * a_strideH) : (a_ptr + t * a_strideT + hv),
+                IS_KDA ? (dt_bias_ptr + hv * D) : (dt_bias_ptr + hv),
+                b_ptr + t * b_strideT + hv,
+                A_val,
+                scale,
+                use_qk_l2norm_in_kernel,
+                softplus_threshold,
+                has_lower_bound,
+                lower_bound_val);
+            v_ptrs[m] = v_ptr + t * v_strideT + hv * v_strideH;
+            o_ptrs[m] = o_ptr + (t * Hv + hv) * Dv;
+            if (intermediate_states_ptr != nullptr) {
+              dst_states[m] = intermediate_states_ptr + cache_idx * intermediate_slot_stride +
+                              s * intermediate_step_stride + hv * state_size;
+            } else if (m == 1) {
+              dst_states[m] = committed_state;
+            }
+          }
+
+          float* commit_state =
+              (is_last_blk && !disable_state_update && intermediate_states_ptr != nullptr && committed_state != nullptr)
+                  ? committed_state
+                  : nullptr;
+          delta_rule_chain_wy2<scalar_t, BV, IS_KDA>(
+              block_src,
+              dst_states[0],
+              dst_states[1],
+              commit_state,
+              v_ptrs[0],
+              v_ptrs[1],
+              o_ptrs[0],
+              o_ptrs[1],
+              q_buf[0],
+              q_buf[1],
+              k_buf[0],
+              k_buf[1],
+              decay_buf[0],
+              decay_buf[1],
+              g_exp[0],
+              g_exp[1],
+              beta_val[0],
+              beta_val[1],
+              v_start);
+
+          block_src = dst_states[1];
+          s0 += 2;
+        }
+      } else {
+        float* last_dst_state = nullptr;
+        for (int64_t s = 0; s < seqlen; ++s) {
+          int64_t t = seq_start_loc + s;
+          const float* src_state = nullptr;
+          float* dst_state = nullptr;
+          if (intermediate_states_ptr != nullptr) {
+            TORCH_CHECK(s < cache_steps, "cache_steps is smaller than the number of verify tokens");
+            if (cache_idx >= 0) {
+              dst_state = intermediate_states_ptr + cache_idx * intermediate_slot_stride +
+                          s * intermediate_step_stride + hv * state_size;
+            }
+            if (s == 0) {
+              src_state = committed_state;
+            } else {
+              int64_t parent = retrieve_parent_ptr != nullptr ? retrieve_parent_ptr[bs * retrieve_stride + s] : (s - 1);
+              TORCH_CHECK(parent >= 0 && parent < s, "retrieve_parent_token must reference an earlier step");
+              if (cache_idx >= 0) {
+                src_state = intermediate_states_ptr + cache_idx * intermediate_slot_stride +
+                            parent * intermediate_step_stride + hv * state_size;
+              }
+            }
+          } else if (!disable_state_update) {
+            src_state = committed_state;
+            dst_state = committed_state;
+          } else {
+            TORCH_CHECK(
+                seqlen <= 1, "disable_state_update with multi-token sequences requires intermediate_states_buffer");
+            src_state = committed_state;
+            dst_state = nullptr;
+          }
+          last_dst_state = dst_state;
+
+          float g_val_exp = 1.0f;
+          float beta_val = 0.0f;
+          const scalar_t* __restrict__ q_t = q_ptr + t * q_strideT + h * q_strideH;
+          const scalar_t* __restrict__ k_t = k_ptr + t * k_strideT + h * k_strideH;
+          const scalar_t* __restrict__ a_t =
+              IS_KDA ? (a_ptr + t * a_strideT + hv * a_strideH) : (a_ptr + t * a_strideT + hv);
+          const auto* __restrict__ dt_t = IS_KDA ? (dt_bias_ptr + hv * D) : (dt_bias_ptr + hv);
+          const scalar_t* __restrict__ b_t = b_ptr + t * b_strideT + hv;
+          precompute_delta_rule_step<scalar_t, IS_KDA>(
+              q_buf[0],
+              k_buf[0],
+              kd_buf[0],
+              decay_buf[0],
+              g_val_exp,
+              beta_val,
+              q_t,
+              k_t,
+              a_t,
+              dt_t,
+              b_t,
+              A_val,
+              scale,
+              use_qk_l2norm_in_kernel,
+              softplus_threshold,
+              has_lower_bound,
+              lower_bound_val);
+
+          const scalar_t* __restrict__ v_t = v_ptr + t * v_strideT + hv * v_strideH;
+          scalar_t* __restrict__ o_t = o_ptr + (t * Hv + hv) * Dv;
+
+          delta_rule_state_update_slice<scalar_t, BV, IS_KDA>(
+              src_state,
+              dst_state,
+              v_t,
+              o_t,
+              q_buf[0],
+              k_buf[0],
+              kd_buf[0],
+              decay_buf[0],
+              g_val_exp,
+              beta_val,
+              v_start);
+        }
+
+        if (!disable_state_update && intermediate_states_ptr != nullptr && committed_state != nullptr &&
+            last_dst_state != nullptr) {
+          if constexpr (NV == 1) {
+            copy_stub(committed_state, last_dst_state, state_size);
+          } else {
+            for (int64_t d = 0; d < D; ++d) {
+              copy_stub(committed_state + d * Dv + v_start, last_dst_state + d * Dv + v_start, BV);
+            }
           }
         }
       }
