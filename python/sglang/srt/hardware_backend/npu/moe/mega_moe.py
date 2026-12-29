@@ -230,9 +230,10 @@ def prepare_mega_moe_arch22_weights(
 ) -> bool:
     """Build per-expert NZ tensors for arch22.
 
-    Returns True when the per-expert list is the canonical storage, i.e. the
-    caller must release the stacked grouped-matmul weight. Returns False when
-    the fused op is inactive (or on arch35), so the stacked weight stays.
+    Returns True when the per-expert list is the only consumer (both prefill
+    and decode run ``fused_op``), so the caller can release the stacked
+    grouped-matmul weight. Returns False when the stacked weight is still
+    needed (``fused_op`` is inactive, only one phase uses it, or on arch35).
     """
     config = getattr(getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None)
     if config is None or not config.uses_fused_op:
@@ -269,7 +270,9 @@ def prepare_mega_moe_arch22_weights(
         "active: the per-expert NZ weights are derived caches that in-place "
         "loader writes do not refresh; restart to change the weights."
     )
-    return True
+    # The stacked weight is dead only when both phases run the fused op;
+    # allgather/alltoallv prefill and low_latency decode still consume it.
+    return config.prefill == "fused_op" and config.decode == "fused_op"
 
 
 def release_mega_moe_stacked_weight(layer, prefix) -> None:

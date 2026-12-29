@@ -862,6 +862,109 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 )
             )
 
+    def test_arch22_hybrid_mode_retains_stacked_weight(self):
+        """Hybrid fused_op configs keep stacked weights for the non-fused phase."""
+        from sglang.srt.hardware_backend.npu.quantization import (
+            moe_methods as moe_methods_mod,
+        )
+
+        cases = [
+            (
+                "w8a8",
+                moe_methods_mod.NPUW8A8Int8MoEMethod(),
+                torch.int8,
+                True,
+                lambda t: t.transpose(1, 2).contiguous(),
+                (4, 8),
+                torch.int8,
+            ),
+            (
+                "w4a8",
+                moe_methods_mod.NPUW4A8Int8MoEMethod(
+                    is_per_channel_weight=True, activation_use_clip=True
+                ),
+                torch.int8,
+                True,
+                lambda t: t.transpose(1, 2).contiguous().view(torch.int32),
+                (4, 2),
+                torch.int32,
+            ),
+            (
+                "bf16",
+                moe_methods_mod.NPUUnquantMoEMethod(),
+                torch.bfloat16,
+                False,
+                lambda t: t,
+                (4, 8),
+                torch.bfloat16,
+            ),
+        ]
+        configs = [
+            (AscendOpsConfig(prefill="alltoallv", decode="fused_op"), False),
+            (AscendOpsConfig(prefill="fused_op", decode="low_latency"), False),
+            (AscendOpsConfig(prefill="fused_op", decode="fused_op"), True),
+        ]
+
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            patch.object(
+                self.mega_mod,
+                "format_cast",
+                side_effect=lambda x, _fmt: x,
+                create=True,
+            ),
+            patch.object(moe_methods_mod, "npu_format_cast", side_effect=lambda x: x),
+        ):
+            for (
+                name,
+                method,
+                in_dtype,
+                has_scale,
+                expected_kept,
+                expert_shape,
+                expert_dtype,
+            ) in cases:
+                for cfg, expect_released in configs:
+                    with self.subTest(
+                        method=name, prefill=cfg.prefill, decode=cfg.decode
+                    ):
+                        layer = torch.nn.Module()
+                        layer.dispatcher = SimpleNamespace(moe_ascend_ops_config=cfg)
+                        raw = (
+                            torch.arange(2 * 8 * 4, dtype=torch.int64)
+                            .reshape(2, 8, 4)
+                            .to(in_dtype)
+                        )
+                        layer.register_parameter(
+                            "w13_weight",
+                            torch.nn.Parameter(raw.clone(), requires_grad=False),
+                        )
+                        if has_scale:
+                            layer.register_parameter(
+                                "w13_weight_scale",
+                                torch.nn.Parameter(
+                                    torch.ones(2, 8, 1), requires_grad=False
+                                ),
+                            )
+
+                        method.process_weights_after_loading(layer, "w13")
+
+                        experts = layer._mega_moe_w13_weights
+                        self.assertEqual(len(experts), 2)
+                        for expert in experts:
+                            self.assertEqual(tuple(expert.shape), expert_shape)
+                            self.assertEqual(expert.dtype, expert_dtype)
+
+                        if expect_released:
+                            self.assertEqual(layer.w13_weight.numel(), 0)
+                        else:
+                            torch.testing.assert_close(
+                                layer.w13_weight, expected_kept(raw)
+                            )
+
 
 class TestMegaMoEShared(CustomTestCase):
     @staticmethod

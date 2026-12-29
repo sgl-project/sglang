@@ -941,17 +941,7 @@ class NPUW8A8Int8MoEMethod(_NPUInt8MoEMethod):
         # Process weight
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        config = getattr(
-            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
-        )
-        # The stacked weight is dead only when both phases run the fused op;
-        # allgather/alltoallv prefill and low_latency decode consume it.
-        if (
-            prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data)
-            and config is not None
-            and config.prefill == "fused_op"
-            and config.decode == "fused_op"
-        ):
+        if prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data):
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
             weight.data = npu_format_cast(weight.data)
