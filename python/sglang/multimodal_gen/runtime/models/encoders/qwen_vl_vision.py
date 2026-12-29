@@ -240,6 +240,8 @@ def qwen_vl_vision_attention(
         prefix=prefix,
         use_data_parallel=replicated,
         eager_rotary=True,
+        # transformers' eager rotary arithmetic, fused and gate-verified
+        bit_exact_rotary=True,
         packed_input=True,
         measure_backends=allow_autotune and _measures_vision_backends(),
     )
