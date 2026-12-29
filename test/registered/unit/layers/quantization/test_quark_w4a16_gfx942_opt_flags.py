@@ -4,8 +4,8 @@ The table only changes which tiles triton_kernels picks, so the existing W4A16
 tests (8 experts, hidden 512) never reach it. These tests pin the lookup for the
 MiniMax-M3.1-Flash and Qwen3.8-Flash-Next shapes, check which constraints each
 GEMM call sees, check that a caller's own triton_kernels flags or constraints
-take precedence, and on gfx942 compare tuned and default outputs at decode sizes
-and across the 512 / 513 token cutoff, where the tile size changes.
+take precedence, and on gfx942 compare tuned and default outputs: one size in every
+bucket for the Qwen3.8 shapes, 512 and 513 tokens for the MiniMax ones.
 """
 
 import sys
@@ -81,6 +81,9 @@ BUCKET_CASES = (
     (12289, 16384),
     (1 << 20, 16384),
 )
+# On the device, one size a bucket. The last bucket has no upper limit, so its size is
+# past 16384.
+DEVICE_TOKENS = (1, 8, 32, 128, 512, 513, 2048, 4096, 8192, 24576)
 
 # Buckets where the table keeps the defaults on purpose.
 EMPTY_ENTRIES = (
@@ -169,7 +172,9 @@ def _dispatch(num_tokens: int, hidden: int, num_experts: int, seed: int = 0):
         topk_weights, topk_ids = torch.topk(logits.softmax(-1), QWEN38_TOP_K, dim=-1)
         shared_weight = torch.rand(num_tokens, 1, device="cuda", generator=g)
         topk_weights = torch.cat((topk_weights, shared_weight), dim=-1)
-        topk_ids = torch.cat((topk_ids, torch.full_like(topk_ids[:, :1], 512)), -1)
+        topk_ids = torch.cat(
+            (topk_ids, torch.full_like(topk_ids[:, :1], QWEN38_ROUTED)), -1
+        )
     else:
         logits = torch.randn(num_tokens, num_experts, device="cuda", generator=g)
         topk_weights, topk_ids = torch.topk(logits.softmax(-1), TOP_K, dim=-1)
@@ -470,17 +475,19 @@ class TestGfx942TunedTilesOnDevice(unittest.TestCase):
         # buckets run in triton_kernels too.
         for shape in SHAPES:
             table = self.layers[shape][0]._w4a16_tile_table
-            decode = () if shape in CLAMPED_SHAPES else (1, 8, 32)
-            for num_tokens in (*decode, 512, 513):
+            sizes = (512, 513) if shape in CLAMPED_SHAPES else DEVICE_TOKENS
+            for num_tokens in sizes:
                 with self.subTest(shape=shape, num_tokens=num_tokens):
                     default, default_spy = self._run(shape, num_tokens, tuned=False)
                     tuned, tuned_spy = self._run(shape, num_tokens, tuned=True)
                     self.assertTrue(torch.isfinite(default).all())
-                    for gemm, tile in zip(GEMMS, tuned_spy.tiles):
-                        for key, dim in zip(("block_m", "block_n", "block_k"), tile):
-                            want = _w4a16_opt_flags(table, gemm, num_tokens).get(key)
-                            if want is not None:
-                                self.assertEqual(dim, want, (gemm, key))
+                    # Both GEMMs ran in triton_kernels, with every flag of the entry.
+                    self.assertEqual(len(default_spy.flags), len(GEMMS))
+                    self.assertEqual(len(tuned_spy.flags), len(GEMMS))
+                    for gemm, flags in zip(GEMMS, tuned_spy.flags):
+                        entry = _w4a16_opt_flags(table, gemm, num_tokens)
+                        picked = {key: getattr(flags, key) for key in entry}
+                        self.assertEqual(picked, entry, gemm)
                     scale = default.float().abs().max().item()
                     torch.testing.assert_close(
                         tuned.float(),
@@ -494,6 +501,18 @@ class TestGfx942TunedTilesOnDevice(unittest.TestCase):
                     elif num_tokens == 513:
                         self.assertEqual(default_spy.tiles[0][2], 128)
                         self.assertNotEqual(tuned_spy.tiles[0][2], 256)
+
+    def test_last_bucket_repeats_bit_for_bit(self):
+        # At 20480 tokens the default block_m is still 64. A tile that is wrong only
+        # in some runs passes one comparison with a tolerance.
+        for shape in SHAPES:
+            if shape in CLAMPED_SHAPES:
+                continue
+            with self.subTest(shape=shape):
+                first, _ = self._run(shape, 20480, tuned=True)
+                for _ in range(20):
+                    again, _ = self._run(shape, 20480, tuned=True)
+                    self.assertTrue(torch.equal(again, first))
 
     def test_outer_explicit_flags_run_unchanged(self):
         # Before the fix, the inner table scope made make_opt_flags assert here.

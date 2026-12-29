@@ -244,7 +244,9 @@ _GFX942_W4A16_OPT_FLAGS = {
             2048: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
             4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
             8192: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
-            16384: dict(block_n=128, block_k=64, num_warps=4),
+            # The default block_m is 64 up to about 23900 tokens; with block_k=64 that
+            # tile gave a few wrong elements, not in every run, from 20480 tokens on.
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
         },
     },
     (513, 2560, 160): {
