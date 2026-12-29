@@ -10,3 +10,5 @@ Before modifying the following components, read the listed skill first.
 - **Chat rendering in `rust/sglang-processor`** (adding or changing a model under `rust/sglang-processor/src/render/`, or its parity fixtures) -> [`processor-model-parity`](../../.agents/skills/processor-model-parity/SKILL.md)
 - **Multimodal preprocessing in `rust/sglang-processor`** (anything under `rust/sglang-processor/src/mm/`, its `mm_parity` fixtures, or a `dynamo-multimodal` bump) -> [`processor-mm-parity`](../../.agents/skills/processor-mm-parity/SKILL.md)
 - **Kernels** (adding, moving, renaming, or reviewing anything under `python/sglang/kernels/`, its `KernelSpec` registrations, or kernel tests and benchmarks) -> [`kernel-organization`](../../.agents/skills/kernel-organization/SKILL.md)
+- **Ascend NPU development** (model adaptation, backend features, NPU operators, or shared code changed for Ascend) -> [`ascend-develop-guides`](../../.agents/skills/ascend-develop-guides/SKILL.md)
+- **Before opening or updating a PR** (simplifying and de-slopping your own branch diff before push / `gh pr create`) -> [`simplify-pr`](../../.agents/skills/simplify-pr/SKILL.md)

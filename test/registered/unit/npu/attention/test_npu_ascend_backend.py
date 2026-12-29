@@ -80,7 +80,7 @@ def _make_flash_attn_backend(
             head_dim=128,
         ),
         kv_cache_dtype=torch.bfloat16,
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=cache_layout),
+        modelslim_cache_layout=cache_layout,
         req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=128),
         token_to_kv_pool=SimpleNamespace(_mxfp8_scales_initialized=True),
         server_args=None,
