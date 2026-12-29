@@ -50,7 +50,7 @@ def test_pdl_gemv_rejects_unsupported_operands():
     assert not use_sm120_pdl_gemv(x[:, :1536].contiguous(), w[:, :1536].contiguous())
 
 
-@pytest.mark.parametrize("rows", [1, 8])
+@pytest.mark.parametrize("rows", [1, 8, 16])
 @torch.inference_mode()
 def test_pdl_gemv_cuda_graph(rows: int):
     x = torch.randn((rows, 2048), dtype=torch.bfloat16, device="cuda")
@@ -64,22 +64,27 @@ def test_pdl_gemv_cuda_graph(rows: int):
 
 
 @torch.inference_mode()
-def test_dispatch_is_qwen_one_request_and_not_router(monkeypatch):
+def test_dispatch_is_qwen_and_not_router(monkeypatch):
+    from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
     from sglang.srt.layers.quantization import unquant
 
-    w = torch.randn((2048, 2048), dtype=torch.bfloat16, device="cuda")
     router = torch.nn.Module()
     router.is_moe_router = True
 
-    def eligible(rows, layer=None):
-        x = torch.randn((rows, 2048), dtype=torch.bfloat16, device="cuda")
+    def eligible(rows, k=2048, layer=None):
+        x = torch.randn((rows, k), dtype=torch.bfloat16, device="cuda")
+        w = torch.randn((2048, k), dtype=torch.bfloat16, device="cuda")
         return unquant._sm120_pdl_gemv_eligible(x, w, layer=layer)
 
-    # NEXTN with 4 draft tokens: one request verifies 4 rows.
+    # NEXTN with 4 draft tokens: four requests verify 16 rows.
     monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", 4)
-    assert eligible(1) and eligible(4)
-    assert not eligible(8)  # two requests
-    assert not eligible(4, layer=router)
+    assert eligible(1) and eligible(16)
+    assert not eligible(17)
+    # Inputs wider than 2048 stop at one request's rows.
+    assert eligible(4, k=4096) and not eligible(8, k=4096)
+    assert not eligible(4, layer=router) and not eligible(16, layer=router)
+    with set_batch_invariant_mode(True):
+        assert not eligible(4)
 
     # Off for non-Qwen models.
     monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", 0)
