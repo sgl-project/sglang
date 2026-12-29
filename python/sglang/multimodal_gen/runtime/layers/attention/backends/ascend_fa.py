@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionBackend,
     AttentionImpl,
@@ -265,9 +264,6 @@ class AscendFAImpl(AttentionImpl):
         self._is_cross_attention = bool(
             extra_impl_args.get("is_cross_attention", False)
         )
-        self._masked_fia_min_seq_len = (
-            envs.SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN
-        )
 
     def _resolve_metadata(self, attn_metadata) -> AscendFAMetadata | None:
         if self._is_cross_attention:
@@ -366,13 +362,12 @@ class AscendFAImpl(AttentionImpl):
             return None
 
         # Measured on A3 / bf16 against the boolean-mask SDPA fallback, the
-        # operator loses with one KV head per query head at every shape tried,
-        # and loses on the short queries a denoise step issues against a cached
-        # prefix. It wins on the long queries of a prefix pass.
+        # operator sits at parity with one KV head per query head, 0.95-1.03x,
+        # so routing there widens what the operator touches and buys nothing.
+        # With grouped-query inputs it won every shape tried, 1.1-1.4x, by
+        # skipping the head expansion SDPA has to materialise.
         num_heads, num_key_value_heads = query.shape[2], key.shape[2]
         if num_heads == num_key_value_heads:
-            return None
-        if query.shape[1] < self._masked_fia_min_seq_len:
             return None
 
         # No causal mask is added even when self.causal: LocalAttention's masked

@@ -678,10 +678,12 @@ def test_blocked_mask_conventions_agree_on_one_logical_mask():
         assert torch.equal(blocked_mask_from_sdpa_mask(additive), blocked)
 
 
-def test_forward_masked_sends_blocked_mask_without_expanding_gqa(monkeypatch, native):
+def test_forward_masked_sends_blocked_mask_without_expanding_gqa(native):
+    """Short queries route too: a denoise step's 50 action tokens against a
+    cached prefix is where the operator measured furthest ahead, so nothing may
+    reintroduce a lower bound on query length.
+    """
     _, _, build, native_float = native
-    # Drop the length guard; this case is about what reaches the op.
-    monkeypatch.setenv("SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN", "0")
     impl = build(num_kv_heads=2)
     query = torch.randn(1, 8, 4, 64, dtype=torch.bfloat16)
     key = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
@@ -700,13 +702,12 @@ def test_forward_masked_sends_blocked_mask_without_expanding_gqa(monkeypatch, na
     assert native_float.call_args.args[1].shape[1] == 2
 
 
-def test_forward_masked_declines_rather_than_dropping_the_mask(monkeypatch, native):
+def test_forward_masked_declines_rather_than_dropping_the_mask(native):
     """An impl that cannot apply an external mask must return None so the caller
     falls back to SDPA, instead of running unmasked attention. The operator takes
     fp16 and bf16 only.
     """
     _, _, build, native_float = native
-    monkeypatch.setenv("SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN", "0")
     impl = build(num_kv_heads=2)
     query = torch.randn(1, 8, 4, 64, dtype=torch.float32)
     key = torch.randn(1, 8, 2, 64, dtype=torch.float32)
@@ -716,28 +717,18 @@ def test_forward_masked_declines_rather_than_dropping_the_mask(monkeypatch, nati
     native_float.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "num_kv_heads, seq_len, routed",
-    [
-        (4, 16, False),
-        (2, 15, False),
-        (2, 16, True),
-    ],
-)
-def test_forward_masked_declines_where_fia_measured_slower(
-    monkeypatch, native, num_kv_heads, seq_len, routed
-):
-    """FIA beats the SDPA fallback by skipping the grouped-query head expansion,
-    and only once the sequence amortises the mask conversion. A guard that
-    degraded to always-true would silently regress multi-head attention and
-    short sequences, which no other case covers.
+@pytest.mark.parametrize("num_kv_heads, routed", [(4, False), (2, True)])
+def test_forward_masked_declines_multi_head_attention(native, num_kv_heads, routed):
+    """The operator wins by skipping the grouped-query head expansion SDPA needs.
+    With one KV head per query head there is nothing to skip and it measured at
+    parity, so it declines rather than widening what it touches for no gain. A
+    guard that degraded to always-true would cover that case silently.
     """
     _, _, build, native_float = native
-    monkeypatch.setenv("SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN", "16")
     impl = build(num_kv_heads=num_kv_heads)
-    query = torch.randn(1, seq_len, 4, 64, dtype=torch.bfloat16)
-    key = torch.randn(1, seq_len, num_kv_heads, 64, dtype=torch.bfloat16)
-    blocked = torch.zeros(1, 1, seq_len, seq_len, dtype=torch.bool)
+    query = torch.randn(1, 16, 4, 64, dtype=torch.bfloat16)
+    key = torch.randn(1, 16, num_kv_heads, 64, dtype=torch.bfloat16)
+    blocked = torch.zeros(1, 1, 16, 16, dtype=torch.bool)
 
     out = impl.forward_masked(query, key, key, blocked_mask=blocked)
 

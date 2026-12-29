@@ -108,21 +108,24 @@ Requests that arrive while the GPU is busy share one prefix pass and one action 
 
 Pi0.5's attention mask is a prefix-LM block mask rather than a causal one, so on Ascend the masked path falls back to `torch.nn.functional.scaled_dot_product_attention` instead of reaching the fused operator.
 
-That fallback is handed a boolean mask rather than the additive float one Pi0.5 builds, because SDPA is several times slower given a float mask at the same shape. Long queries are then sent on to `npu_fused_infer_attention_score` with the mask attached, which is worth a further 1.1-1.35x. That second step is guarded by `SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN` (default `1100`; `0` always routes).
+That fallback is handed a boolean mask rather than the additive float one Pi0.5 builds, because SDPA is several times slower given a float mask at the same shape. Calls with grouped-query inputs then go on to `npu_fused_infer_attention_score` with the mask attached, which is worth a further 1.1-1.4x. A model with one KV head per query head keeps the SDPA fallback, since there is no head expansion for the operator to skip and it measured at parity there.
 
-Ratio of the boolean-mask SDPA fallback to fused time on A3, bf16, 8 heads over 1 KV head, head dim 256:
+Measured on A3, bf16, 8 heads over 1 KV head, head dim 256, against the boolean-mask fallback with both arms converting the mask as the runtime does:
 
-| Query length | Batch 1 | Batch 2 |
-| ---: | ---: | ---: |
-| 900 | 1.04 | 0.89 |
-| 1000 | 1.09 | 0.93 |
-| 1100 | 1.25 | 1.13 |
-| 1200 | 1.35 | 1.26 |
-| 1400 | 1.28 | 1.34 |
+| Query shape | Batch 1 | Batch 2 |
+| --- | ---: | ---: |
+| Q=50 against a 1018-token prefix | 1.38 | 1.28 |
+| Q=KV=900 | 1.11 | 0.97 |
+| Q=KV=1000 | 1.14 | 1.01 |
+| Q=KV=1100 | 1.29 | 1.13 |
+| Q=KV=1200 | 1.35 | 1.27 |
+| Q=KV=1400 | 1.26 | 1.32 |
 
-The prefix pass issues one query per prefix token, which is where the fused operator wins; each denoise step afterwards queries only the 50 action tokens against the cached prefix, and the operator is marginally slower there, so the threshold keeps those on SDPA. A multi-head control with 8 KV heads was slower on the fused path at every length, which is why the guard checks the head ratio as well.
+The denoise steps, which query only the 50 action tokens against the cached prefix, are where the operator is furthest ahead, and they are also the calls a request makes most often.
 
-These are operator-level figures from one device generation. Attention is a fraction of each denoise step, so the end-to-end effect is smaller; retune the threshold for your hardware.
+Switching the fallback's mask to a boolean is the larger of the two effects. Against the additive mask the runtime builds, it is worth 1.9x at the denoise shape and 3.1-4.9x on the square prefix pass.
+
+These are operator-level figures from one device generation. Attention is a fraction of each denoise step, so the end-to-end effect is smaller.
 
 ## 4. API Usage
 

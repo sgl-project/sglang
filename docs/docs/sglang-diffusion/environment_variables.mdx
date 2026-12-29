@@ -52,12 +52,6 @@ description: "Configure SGLang diffusion behavior with environment variables."
 | `SGLANG_USE_ROCM_FLYDSL` | false | Fused (residual +) norm + scale/shift through FlyDSL for Wan. gfx950 only, needs FlyDSL installed and a supported hidden size, and applies only to `quality="high"` requests; see [Fused kernels](/docs/sglang-diffusion/fused_kernels) |
 | `SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT` | false | FP32-compute Triton LayerNorm + scale/shift on ROCm. Applies to LayerNorm (not RMSNorm) on contiguous BF16/FP16 inputs with batch size 1, hidden size up to 8192, and per-channel or scalar modulation; other calls run the default norm. Output differs from the default norm at BF16 rounding, and a 40-step Wan2.2 run has not matched the default path |
 
-### Ascend (NPU)
-
-| Environment Variable | Default | Description |
-| --- | --- | --- |
-| `SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN` | 1100 | Shortest query sequence that routes a masked attention call to the Ascend fused operator instead of SDPA; `0` always routes. The operator wins on the long queries of a prefix pass and loses on the short ones a denoise step issues, and a model with one KV head per query head never routes. The default is the break-even point measured on A3 with bf16 against the boolean-mask SDPA fallback; retune per device. |
-
 ### Quantization
 
 | Environment Variable | Default | Description |
