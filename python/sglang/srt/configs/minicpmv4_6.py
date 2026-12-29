@@ -12,7 +12,7 @@ so we can register the configs ourselves while transformers main has not
 yet shipped native ``MiniCPMV4_6Config`` (lands 5.7+).
 """
 
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 from transformers import AutoConfig, PretrainedConfig
 from transformers.models.auto import CONFIG_MAPPING
@@ -37,6 +37,7 @@ class MiniCPMV4_6VisionConfig(PretrainedConfig):
         layer_norm_eps: float = 1e-6,
         attention_dropout: float = 0.0,
         insert_layer_id: int = 6,
+        window_kernel_size: Tuple[int, int] = (2, 2),
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -51,6 +52,7 @@ class MiniCPMV4_6VisionConfig(PretrainedConfig):
         self.layer_norm_eps = layer_norm_eps
         self.attention_dropout = attention_dropout
         self.insert_layer_id = insert_layer_id
+        self.window_kernel_size = tuple(window_kernel_size)
 
 
 def _resolve_text_config_class(model_type: Optional[str]) -> type:
