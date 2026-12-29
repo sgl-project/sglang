@@ -119,7 +119,6 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     build_verify_draft_probs,
     draft_probs_need_vocab_scatter,
-    draft_scope,
     get_plan_stream,
     renorm_draft_probs,
     sample_draft_proposal,
@@ -264,14 +263,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Only the last target PP stage loads the draft. Capture its TP group
             # before draft_pp_context hides the target's pipeline topology.
             load_group = get_pp_stage_load_group()
-            with draft_scope(self.draft_parallel_layout, isolate_pp=True):
-                self.draft_runner = build_draft_model_runner(
-                    server_args=server_args,
-                    gpu_id=gpu_id,
-                    nccl_port=nccl_port,
-                    target_model_config=target_worker.model_runner.model_config,
-                    load_group=load_group,
-                )
+            self.draft_runner = build_draft_model_runner(
+                server_args=server_args,
+                gpu_id=gpu_id,
+                nccl_port=nccl_port,
+                target_model_config=target_worker.model_runner.model_config,
+                load_group=load_group,
+                parallel_layout=self.draft_parallel_layout,
+            )
             self._validate_draft_model_config()
             self._init_dsa_index_share_state()
             self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
@@ -424,7 +423,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
     def init_attention_backends(self):
         if self.draft_runner is not None:
-            with draft_scope(self.draft_parallel_layout, isolate_pp=True):
+            with self.draft_runner.build_scope():
                 self.draft_runner.init_attention_backends()
                 self.init_attention_backend()
             # Pools and both attention backends exist; no graph is captured yet.
@@ -442,7 +441,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
     def init_cuda_graphs(self) -> None:
         if self.draft_runner is not None:
-            with draft_scope(self.draft_parallel_layout, isolate_pp=True):
+            with self.draft_runner.build_scope():
                 self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
                 if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                     self.draft_runner.init_prefill_cuda_graph(
@@ -1192,7 +1191,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 verify_input = self._build_trivial_verify_input(batch)
             else:
                 with (
-                    draft_scope(self.draft_parallel_layout),
+                    self.draft_runner.forward_scope(),
                     spec_stage_span("draft"),
                 ):
                     verify_input: EagleVerifyInput = self.draft(batch)
@@ -1209,7 +1208,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 self._stub_skipped_draft_extend(batch, batch_output)
             else:
                 with (
-                    draft_scope(self.draft_parallel_layout),
+                    self.draft_runner.forward_scope(),
                     spec_stage_span("draft_extend"),
                 ):
                     self._draft_extend_for_decode(
@@ -1242,7 +1241,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                 with (
-                    draft_scope(self.draft_parallel_layout),
+                    self.draft_runner.forward_scope(),
                     spec_stage_span("draft"),
                 ):
                     next_verify_input, parent_list, top_scores_index = self.draft(
@@ -1298,7 +1297,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         with (
-            draft_scope(self.draft_parallel_layout),
+            self.draft_runner.forward_scope(),
             spec_stage_span("draft_extend"),
         ):
             batch_output.next_draft_input = self._draft_extend_for_prefill(
@@ -1349,7 +1348,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             draft_batch.spec_info = self._create_idle_draft_input()
         plan.apply(draft_batch, "draft", rank, local_only=draft_local_only)
         with (
-            draft_scope(self.draft_parallel_layout),
+            self.draft_runner.forward_scope(),
             spec_stage_span("draft"),
         ):
             verify_input = self.draft(draft_batch)
@@ -1371,7 +1370,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             on_publish(result.new_seq_lens)
         plan.apply(batch, "draft_extend", rank, local_only=draft_local_only)
         with (
-            draft_scope(self.draft_parallel_layout),
+            self.draft_runner.forward_scope(),
             spec_stage_span("draft_extend"),
         ):
             self._draft_extend_for_decode(batch, result)
@@ -1449,7 +1448,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             cuda_graph_bs=cuda_graph_bs,
         ):
             # Draft overrides must end before target resources are constructed.
-            with draft_scope(self.draft_parallel_layout, isolate_pp=True):
+            with self.draft_runner.build_scope():
                 self.init_attention_backend()
                 self._capture_cuda_graphs()
 

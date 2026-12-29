@@ -49,12 +49,13 @@ def _model_config(*, is_draft: bool, ssm_dtype):
     return model_config
 
 
-def _runner(role, model_config, pool_dtype):
+def _runner(role, model_config, pool_dtype, execution_config):
     temporal = SimpleNamespace(dtype=pool_dtype)
     part = SimpleNamespace(mamba_cache=SimpleNamespace(temporal=temporal))
     return SimpleNamespace(
         model_role=role,
         model_config=model_config,
+        execution_config=execution_config,
         token_to_kv_pool=SimpleNamespace(
             layer_router=SimpleNamespace(part_view=lambda _part: part)
         ),
@@ -95,8 +96,22 @@ class TestDraftBindsTargetState(CustomTestCase):
         self.assertEqual(draft.state_dtype, torch.bfloat16)
 
     def test_draft_sharing_the_target_state_passes(self):
-        self._check(_runner(ModelRole.DRAFT, self.draft, torch.bfloat16))
-        self._check(_runner(ModelRole.TARGET, self.target, torch.bfloat16))
+        self._check(
+            _runner(
+                ModelRole.DRAFT,
+                self.draft,
+                torch.bfloat16,
+                self.table[ModelRole.DRAFT],
+            )
+        )
+        self._check(
+            _runner(
+                ModelRole.TARGET,
+                self.target,
+                torch.bfloat16,
+                self.table[ModelRole.TARGET],
+            )
+        )
 
     def test_a_pool_other_than_the_resolved_state_is_rejected(self):
         for role, model_config in (
@@ -105,7 +120,9 @@ class TestDraftBindsTargetState(CustomTestCase):
         ):
             with self.subTest(role=role):
                 with self.assertRaisesRegex(RuntimeError, "SSM state pool holds"):
-                    self._check(_runner(role, model_config, torch.float32))
+                    self._check(
+                        _runner(role, model_config, torch.float32, self.table[role])
+                    )
 
 
 if __name__ == "__main__":

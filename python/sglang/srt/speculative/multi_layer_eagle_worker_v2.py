@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import torch
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
-from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
@@ -91,7 +90,6 @@ from sglang.srt.speculative.pp_draft_embedding import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
-    draft_scope,
     get_plan_stream,
     sample_draft_proposal,
     select_top_k_tokens,
@@ -282,14 +280,14 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
 
         # Load draft model weights only, in the draft's scope (its own MoE
         # runner, the target's all-to-all backend), as every draft phase runs.
-        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
-            self.draft_runner_list: List[ModelRunner] = build_draft_model_runners(
-                num_runners=self.speculative_num_steps,
-                server_args=server_args,
-                gpu_id=gpu_id,
-                nccl_port=nccl_port,
-                target_model_config=target_worker.model_runner.model_config,
-            )
+        self.draft_runner_list: List[ModelRunner] = build_draft_model_runners(
+            num_runners=self.speculative_num_steps,
+            server_args=server_args,
+            gpu_id=gpu_id,
+            nccl_port=nccl_port,
+            target_model_config=target_worker.model_runner.model_config,
+            parallel_layout=self.draft_parallel_layout,
+        )
 
         self.draft_runner: ModelRunner = self.draft_runner_list[0]
 
@@ -341,10 +339,9 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         self._init_boundary_kv_fix_state()
 
     def init_attention_backends(self):
-        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
-            for runner in self.draft_runner_list:
-                runner.init_attention_backends()
-            self.init_attention_backend()
+        for runner in self.draft_runner_list:
+            runner.init_attention_backends()
+        self.init_attention_backend()
         self._speculative_runtime_hooks, _, _ = init_eagle_verify_runtime(
             self.target_worker,
             topk=self.topk,
@@ -352,9 +349,9 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self) -> None:
-        with draft_scope(self.draft_parallel_layout, isolate_pp=True):
-            for runner in self.draft_runner_list:
-                runner.init_cuda_graphs(capture_decode_cuda_graph=False)
+        for runner in self.draft_runner_list:
+            runner.init_cuda_graphs(capture_decode_cuda_graph=False)
+        with self.draft_runner.build_scope():
             self._capture_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
@@ -532,26 +529,26 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         qsa_profile = parse_qsa_profile(hf_config)
         self.draft_extend_attn_backend_list = []
         for step in range(self.speculative_num_steps):
-            draft_backend_factory = DraftBackendFactory(
-                self.draft_runner_list[step],
-                self.topk,
-                self.speculative_num_steps,
-                qsa_profile=qsa_profile,
-            )
-            self.draft_extend_attn_backend_list.append(
-                draft_backend_factory.create_draft_extend_backend()
-            )
-            if self.draft_extend_attn_backend_list[-1] is not None:
-                self.draft_runner_list[
-                    step
-                ].attn_backend = self.draft_extend_attn_backend_list[-1]
-            # Boot guard: every backend a draft forward reaches must carry
-            # its runner's `RunnerIds` or the index builders emit virtual ids.
-            runner_ids = self.draft_runner_list[step].runner_ids
-            if runner_ids.is_translating:
-                runner_ids.bind_and_verify_backends(
-                    [self.draft_extend_attn_backend_list[-1]]
+            runner = self.draft_runner_list[step]
+            with runner.build_scope():
+                draft_backend_factory = DraftBackendFactory(
+                    runner,
+                    self.topk,
+                    self.speculative_num_steps,
+                    qsa_profile=qsa_profile,
                 )
+                self.draft_extend_attn_backend_list.append(
+                    draft_backend_factory.create_draft_extend_backend()
+                )
+                if self.draft_extend_attn_backend_list[-1] is not None:
+                    runner.attn_backend = self.draft_extend_attn_backend_list[-1]
+                # Boot guard: every backend a draft forward reaches must carry
+                # its runner's `RunnerIds` or the index builders emit virtual ids.
+                runner_ids = runner.runner_ids
+                if runner_ids.is_translating:
+                    runner_ids.bind_and_verify_backends(
+                        [self.draft_extend_attn_backend_list[-1]]
+                    )
 
     def _capture_cuda_graphs(self) -> None:
         self.cuda_graph_runner_for_draft_extend = None
@@ -1219,7 +1216,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
 
-            with draft_model_scope():
+            with self.draft_runner.forward_scope():
                 batch_output.next_draft_input = self._draft_extend_for_prefill(
                     batch,
                     batch_output.logits_output.hidden_states,
@@ -1245,7 +1242,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                     topk=self.topk * self.speculative_num_steps,
                     capture_hidden_mode=capture_mode,
                 )
-            with draft_model_scope():
+            with self.draft_runner.forward_scope():
                 verify_input: EagleVerifyInput = self.draft(batch)
                 assert verify_input.is_verify_input()
                 batch.spec_info = verify_input
@@ -1254,7 +1251,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
-            with draft_model_scope():
+            with self.draft_runner.forward_scope():
                 self._draft_extend_for_decode(
                     batch,
                     batch_output,

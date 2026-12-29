@@ -263,8 +263,8 @@ class BaseRunner(ABC):
         self.tbo_plugin = TboCudaGraphRunnerPlugin()
 
     def model_context(self):
-        """Select the per-model values of the model this runner executes."""
-        return self.model_runner.model_context()
+        """Select the runtime forward scope of the model this runner executes."""
+        return self.model_runner.forward_scope()
 
     def warmup(self) -> None:
         with self.model_context():

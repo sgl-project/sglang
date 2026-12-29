@@ -1510,7 +1510,7 @@ class CPUGraphRunner:
         )
 
     def capture(self) -> None:
-        with self.model_runner.model_context():
+        with self.model_runner.build_scope():
             self._capture()
 
     def _capture(self) -> None:

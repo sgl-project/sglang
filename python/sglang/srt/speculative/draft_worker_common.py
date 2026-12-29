@@ -16,6 +16,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import (
     attention_backends,
+    get_model,
     get_platform,
     get_schedule,
     get_spec,
@@ -25,7 +26,9 @@ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.draft_parallel import DraftParallelLayout
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.configs.model_execution import ModelExecutionConfig
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.kv_cache_configurator import MemoryPoolConfig
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
@@ -115,6 +118,8 @@ def _create_draft_model_runner(
     draft_attention_backend: Optional[str] = None,
     draft_model_idx: Optional[int] = None,
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+    parallel_layout: Optional[DraftParallelLayout] = None,
+    execution_config: Optional[ModelExecutionConfig] = None,
 ) -> ModelRunner:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -128,6 +133,8 @@ def _create_draft_model_runner(
         draft_attention_backend=draft_attention_backend,
         draft_model_idx=draft_model_idx,
         load_group=load_group,
+        parallel_layout=parallel_layout,
+        execution_config=execution_config,
     )
 
 
@@ -140,6 +147,8 @@ def build_draft_model_runner(
     algo_label: Optional[str] = None,
     attention_backend_override: Optional[str] = None,
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+    parallel_layout: Optional[DraftParallelLayout] = None,
+    execution_config: Optional[ModelExecutionConfig] = None,
 ) -> ModelRunner:
     # None leaves backend selection to ModelRunner (--speculative-draft-attention-backend
     # or the target's hybrid prefill/decode pair); an override skips algo_label checks.
@@ -149,11 +158,19 @@ def build_draft_model_runner(
         draft_backend = resolve_draft_worker_attention_backend(algo_label=algo_label)
     else:
         draft_backend = None
-    from sglang.srt.configs.model_execution import draft_model_scope
+    from sglang.srt.configs.model_execution import (
+        draft_model_scope,
+        entry_leaf_values,
+    )
 
+    model_scope = (
+        get_model().override(**entry_leaf_values(execution_config))
+        if execution_config is not None
+        else draft_model_scope()
+    )
     # Draft construction runs under the draft role's MoE/execution config,
     # matching the scope its captures and forwards run with.
-    with draft_model_scope():
+    with model_scope:
         model_config = _build_draft_model_config(
             server_args=server_args,
             target_model_config=target_model_config,
@@ -165,6 +182,8 @@ def build_draft_model_runner(
             nccl_port=nccl_port,
             draft_attention_backend=draft_backend,
             load_group=load_group,
+            parallel_layout=parallel_layout,
+            execution_config=execution_config,
         )
 
     # DFlash drafts have no vocab; borrow the target's.
@@ -180,6 +199,7 @@ def build_draft_model_runners(
     gpu_id: int,
     nccl_port: int,
     target_model_config: ModelConfig,
+    parallel_layout: Optional[DraftParallelLayout] = None,
 ) -> list[ModelRunner]:
     from sglang.srt.configs.model_execution import draft_model_scope
 
@@ -195,6 +215,7 @@ def build_draft_model_runners(
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
                 draft_model_idx=i,
+                parallel_layout=parallel_layout,
             )
             for i in range(num_runners)
         ]

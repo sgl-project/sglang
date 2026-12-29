@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from types import MappingProxyType, SimpleNamespace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -61,7 +61,6 @@ from sglang.srt.speculative.eagle_draft_extend import (
 from sglang.srt.speculative.eagle_megakernel import EagleDraftRuntime
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
-    draft_scope,
     get_plan_stream,
     use_fused_draft_sample,
 )
@@ -256,12 +255,6 @@ class DMTPWorkerV2(DFlashWorkerV2):
             speculative_draft_attention_backend=None,
         )
 
-        with get_spec().override(
-            **{**self._mtp_spec, "speculative_num_draft_tokens": 2}
-        ):
-            self._mtp_execution_configs = self._resolve_mtp_execution_configs(
-                server_args, target_worker
-            )
         self._mtp_hot_token_id = None
         self._mtp_draft_lm_head_nvfp4 = False
         self._mtp_embed_and_head_shared = False
@@ -271,22 +264,26 @@ class DMTPWorkerV2(DFlashWorkerV2):
         self._mtp_draft_runtime: EagleDraftRuntime = _HiddenOnlyExtendRuntime()
         self._mtp_dsa_extend_topk_buf: Optional[torch.Tensor] = None
         self._mtp_plan_stream, self._mtp_plan_stream_ctx = get_plan_stream(self.device)
-        with self._mtp_build_scope(speculative_num_draft_tokens=2):
-            self._mtp_parallel_layout = resolve_draft_parallel_layout(
+        with self._mtp_spec_scope(speculative_num_draft_tokens=2):
+            mtp_execution_config = self._resolve_mtp_execution_config(
+                server_args, target_worker
+            )
+            mtp_parallel_layout = resolve_draft_parallel_layout(
                 model_draft_parallel_spec(
                     target_worker.model_runner.spec_aux_config.draft_model_config,
                     spec_algorithm=SpeculativeAlgorithm.EAGLE,
                 )
             )
             load_group = get_pp_stage_load_group()
-            with draft_scope(self._mtp_parallel_layout, isolate_pp=True):
-                self._mtp_runner = build_draft_model_runner(
-                    server_args=server_args,
-                    gpu_id=gpu_id,
-                    nccl_port=nccl_port,
-                    target_model_config=target_worker.model_runner.model_config,
-                    load_group=load_group,
-                )
+            self._mtp_runner = build_draft_model_runner(
+                server_args=server_args,
+                gpu_id=gpu_id,
+                nccl_port=nccl_port,
+                target_model_config=target_worker.model_runner.model_config,
+                load_group=load_group,
+                parallel_layout=mtp_parallel_layout,
+                execution_config=mtp_execution_config,
+            )
             self._mtp_dsa_state = init_dsa_index_share_state(self._mtp_runner, topk=1)
             self._mtp_can_split_prefill = can_split_prefill_draft_extend(
                 self._mtp_runner
@@ -390,7 +387,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             )
 
     @staticmethod
-    def _resolve_mtp_execution_configs(server_args, target_worker):
+    def _resolve_mtp_execution_config(server_args, target_worker):
         mtp_config = ModelConfig.from_server_args(
             server_args,
             model_path=get_model().model_path,
@@ -403,24 +400,21 @@ class DMTPWorkerV2(DFlashWorkerV2):
                 ModelRole.DRAFT: mtp_config,
             }
         )
-        return MappingProxyType(
-            {
-                **get_model().execution_configs,
-                ModelRole.DRAFT: resolved[ModelRole.DRAFT],
-            }
-        )
+        return resolved[ModelRole.DRAFT]
 
     @contextmanager
-    def _mtp_build_scope(self, **spec_overrides):
-        with (
-            get_spec().override(**{**self._mtp_spec, **spec_overrides}),
-            get_model().override(execution_configs=self._mtp_execution_configs),
-        ):
+    def _mtp_spec_scope(self, **spec_overrides):
+        with get_spec().override(**{**self._mtp_spec, **spec_overrides}):
             yield
 
     @contextmanager
-    def _mtp_scope(self):
-        with self._mtp_build_scope(), draft_scope(self._mtp_parallel_layout):
+    def _mtp_build_scope(self):
+        with self._mtp_spec_scope(), self._mtp_runner.build_scope():
+            yield
+
+    @contextmanager
+    def _mtp_forward_scope(self):
+        with self._mtp_spec_scope(), self._mtp_runner.forward_scope():
             yield
 
     @property
@@ -466,7 +460,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             token_to_kv_pool_allocator,
             sampling_params_pool,
         )
-        with self._mtp_build_scope():
+        with self._mtp_spec_scope():
             alloc_draft_runner_memory_pool(
                 self._mtp_runner,
                 memory_pool_config=memory_pool_config,
@@ -529,10 +523,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def init_attention_backends(self):
         with get_spec().override(speculative_num_draft_tokens=self.draft_block_size):
             super().init_attention_backends()
-        with (
-            self._mtp_build_scope(),
-            draft_scope(self._mtp_parallel_layout, isolate_pp=True),
-        ):
+        with self._mtp_build_scope():
             self._mtp_runner.init_attention_backends()
             factory = DraftBackendFactory(
                 self._mtp_runner,
@@ -559,10 +550,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         hooks = self._mtp_runner.capture_tail_hooks
         if self._t1_proposer.capture_hook not in hooks:
             hooks.append(self._t1_proposer.capture_hook)
-        with (
-            self._mtp_build_scope(),
-            draft_scope(self._mtp_parallel_layout, isolate_pp=True),
-        ):
+        with self._mtp_build_scope():
             self._mtp_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                 self._mtp_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
@@ -714,7 +702,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def _after_target_prefill(
         self, batch, extra_hidden, next_token_ids, mm_input_embeds, iteration_ids
     ):
-        with self._keep_batch(batch), self._mtp_scope():
+        with self._keep_batch(batch), self._mtp_forward_scope():
             draft_input = draft_extend_for_prefill(
                 batch,
                 draft_runner=self._mtp_runner,
@@ -748,7 +736,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         if bs <= self._t1_proposer.max_bs:
             temperatures, greedy_mask = self._sampling_params(bs, batch.sampling_info)
             self._t1_proposer.stage(temperatures=temperatures, greedy_mask=greedy_mask)
-        with self._keep_batch(batch), self._mtp_scope():
+        with self._keep_batch(batch), self._mtp_forward_scope():
             draft_extend_for_decode(
                 batch,
                 result,

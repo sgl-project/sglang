@@ -25,7 +25,9 @@ _SPECULATIVE = pathlib.Path(_spec_info.__file__).parent
 # Every speculative worker names the draft model it holds ``draft_model`` (an
 # attribute, a local or a parameter). A call through that name runs draft code.
 _DRAFT_MODEL = "draft_model"
-_SCOPE_CONTEXT = "draft_model_scope"
+_SCOPE_CONTEXTS = frozenset(
+    {"draft_model_scope", "model_context", "build_scope", "forward_scope"}
+)
 _SCOPE_DECORATOR = "in_draft_model_scope"
 # nn.Module introspection walks the module tree without running model code.
 _INTROSPECTION = {
@@ -76,7 +78,7 @@ def _unscoped_draft_calls(source: str):
             function = node.name
             scoped = any(_name(d) == _SCOPE_DECORATOR for d in node.decorator_list)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
-            if any(_name(item.context_expr) == _SCOPE_CONTEXT for item in node.items):
+            if any(_name(item.context_expr) in _SCOPE_CONTEXTS for item in node.items):
                 scoped = True
         elif isinstance(node, ast.Call) and not scoped:
             chain = _chain(node.func)

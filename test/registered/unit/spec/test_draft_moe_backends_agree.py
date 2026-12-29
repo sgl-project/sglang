@@ -151,6 +151,7 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
         worker = SimpleNamespace(
             _wait_for_fused_hicache_load=lambda batch: None,
             last_draft_extend_staged=False,
+            draft_runner=SimpleNamespace(forward_scope=draft_model_scope),
             _draft_extend_for_prefill=record("draft_extend_for_prefill"),
             draft=record("draft", verify_input),
             _draft_extend_plan_for_decode=record("draft_extend_plan"),
