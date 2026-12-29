@@ -48,7 +48,6 @@ from sglang.multimodal_gen.configs.sample.wan import (
     WanT2V_14B_SamplingParams,
 )
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
-from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 
 
 class TestSamplingParamsValidate(unittest.TestCase):
@@ -427,9 +426,7 @@ class TestSamplingParamsCliArgs(unittest.TestCase):
         SamplingParams.add_cli_args(parser)
         dropped = []
         for action in parser._actions:
-            if action.dest in fields or isinstance(
-                action, (DeprecatedAction, argparse._HelpAction)
-            ):
+            if action.dest in fields or isinstance(action, argparse._HelpAction):
                 continue
             flag = action.option_strings[0]
             argv = [flag] if action.nargs == 0 else [flag, "1"]
