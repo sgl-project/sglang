@@ -24,7 +24,11 @@ from sglang.srt.utils import is_hip
 
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
-GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "32"))
+_GDN_CHUNK_H_BV_ENV = os.getenv("SGLANG_GDN_CHUNK_H_BV")
+GDN_CHUNK_H_BV = int(_GDN_CHUNK_H_BV_ENV) if _GDN_CHUNK_H_BV_ENV is not None else 32
+GDN_CHUNK_H_READONLY_BV = (
+    int(_GDN_CHUNK_H_BV_ENV) if _GDN_CHUNK_H_BV_ENV is not None else 64
+)
 GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
 GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
 
@@ -642,8 +646,7 @@ def chunk_gated_delta_rule_fwd_h(
                 N, H, V, NT, True, k.device.index
             )
         else:
-            bv_env = os.getenv("SGLANG_GDN_CHUNK_H_BV")
-            BV = int(bv_env) if bv_env is not None else 64
+            BV = GDN_CHUNK_H_READONLY_BV
             num_warps = GDN_CHUNK_H_NUM_WARPS
             num_stages = GDN_CHUNK_H_NUM_STAGES
         chunk_gated_delta_rule_fwd_kernel_h_readonly_peeled[
