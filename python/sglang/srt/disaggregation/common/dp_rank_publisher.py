@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+from concurrent.futures import Future
 from typing import Optional, Tuple
 
 import requests
@@ -21,8 +22,8 @@ class PrefillDpRankPublisher:
 
     def __init__(self, dp_rank: int):
         self._dp_rank = dp_rank
-        self._pending: queue.Queue[Optional[Tuple[str, int, threading.Event]]] = (
-            queue.Queue(maxsize=MAX_PENDING_REGISTRATIONS)
+        self._pending: queue.Queue[Optional[Tuple[str, int, Future]]] = queue.Queue(
+            maxsize=MAX_PENDING_REGISTRATIONS
         )
         # Daemon: a stalled bootstrap server must not hold up process exit.
         self._thread = threading.Thread(
@@ -30,11 +31,12 @@ class PrefillDpRankPublisher:
         )
         self._thread.start()
 
-    def publish(self, bootstrap_addr: str, bootstrap_room: int) -> threading.Event:
-        """The returned event is set once the registration landed or failed."""
-        done = threading.Event()
-        self._pending.put((bootstrap_addr, bootstrap_room, done))
-        return done
+    def publish(self, bootstrap_addr: str, bootstrap_room: int) -> Future:
+        """The returned future is done once the registration landed or failed.
+        Cancelling it withdraws a registration that is not being sent yet."""
+        registration = Future()
+        self._pending.put((bootstrap_addr, bootstrap_room, registration))
+        return registration
 
     def close(self) -> None:
         """End the thread after what is still pending."""
@@ -45,13 +47,15 @@ class PrefillDpRankPublisher:
         # GIL several more times, and get it back only when the scheduler lets go.
         with requests.Session() as session:
             while (item := self._pending.get()) is not None:
-                bootstrap_addr, bootstrap_room, done = item
+                bootstrap_addr, bootstrap_room, registration = item
+                if not registration.set_running_or_notify_cancel():
+                    continue
                 try:
                     self._register(session, bootstrap_addr, bootstrap_room)
                 except Exception as e:
                     logger.error(f"Failed to register prefill dp_rank: {e}")
                 finally:
-                    done.set()
+                    registration.set_result(None)
 
     def _register(
         self, session: requests.Session, bootstrap_addr: str, bootstrap_room: int

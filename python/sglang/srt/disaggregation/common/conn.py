@@ -665,7 +665,7 @@ class CommonKVManager(BaseKVManager):
 
     def publish_prefill_dp_rank(
         self, bootstrap_addr: str, bootstrap_room: int
-    ) -> threading.Event:
+    ) -> concurrent.futures.Future:
         if self._dp_rank_publisher is None:
             self._dp_rank_publisher = PrefillDpRankPublisher(
                 dp_rank=self.prefill_dp_rank
@@ -3175,7 +3175,7 @@ class CommonKVManager(BaseKVManager):
 
 class CommonKVSender(BaseKVSender):
     _speculative_zero_prefix: bool = False
-    _dp_rank_published: Optional[threading.Event] = None
+    _dp_rank_registration: Optional[concurrent.futures.Future] = None
 
     def __init__(
         self,
@@ -3234,7 +3234,7 @@ class CommonKVSender(BaseKVSender):
                 get_parallel().load_balance_method != "follow_bootstrap_room"
                 or envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
             ):
-                self._dp_rank_published = self.kv_mgr.publish_prefill_dp_rank(
+                self._dp_rank_registration = self.kv_mgr.publish_prefill_dp_rank(
                     bootstrap_addr=self.bootstrap_server_url,
                     bootstrap_room=self.bootstrap_room,
                 )
@@ -3482,6 +3482,9 @@ class CommonKVSender(BaseKVSender):
                 status = timeout_status
         if status in (KVPoll.Success, KVPoll.Failed):
             self.conclude_state = status
+            # Before any room of this pass is released: releasing one waits for the
+            # registration being sent, and the next must not start meanwhile.
+            self._withdraw_dp_rank()
             if (
                 status == KVPoll.Success
                 and self.kv_mgr.reports_transfer_latency
@@ -3510,6 +3513,11 @@ class CommonKVSender(BaseKVSender):
             and deferred.awaits_release(self.bootstrap_room)
         )
 
+    def _withdraw_dp_rank(self) -> bool:
+        """Drop the DP rank registration unless its request was already sent."""
+        registration = self._dp_rank_registration
+        return registration is None or registration.cancel()
+
     def _check_bootstrap_timeout(self) -> Optional[KVPoll]:
         start = (
             self._readiness_time
@@ -3535,10 +3543,10 @@ class CommonKVSender(BaseKVSender):
         return KVPoll.Failed
 
     def clear(self) -> None:
-        if self._dp_rank_published is not None:
+        if not self._withdraw_dp_rank():
             # A client may reuse a released room, on another DP rank: this rank's
             # registration must not land after that one's.
-            self._dp_rank_published.wait()
+            self._dp_rank_registration.result()
         notification = None
         if self.kv_mgr.deferred_bootstrap is not None:
             if not self._owns_bootstrap_room:
@@ -3643,6 +3651,7 @@ class CommonKVSender(BaseKVSender):
                 failure_reason="Aborted by AbortReq.",
             )
         self.conclude_state = KVPoll.Failed
+        self._withdraw_dp_rank()
         # Some abort paths release the request without ever clearing the
         # sender: retire its sends here, or the record outlives the room.
         self._retire_sends()

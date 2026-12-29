@@ -204,10 +204,12 @@ class StalledBootstrapServer:
     """`Session.post` against a server that withholds its replies until released."""
 
     def __init__(self):
-        self.answer, self.ranks, self.order = threading.Event(), {}, []
+        self.asked, self.answer = threading.Event(), threading.Event()
+        self.ranks, self.order = {}, []
         self.drop_next_connection = False
 
     def post(self, url, json, timeout):
+        self.asked.set()
         self.answer.wait()
         if self.drop_next_connection:
             self.drop_next_connection = False
@@ -250,6 +252,13 @@ class TestRegisterPrefillDpRank(CustomTestCase):
         self.addCleanup(self.server.answer.set)
         return mgr
 
+    def _drain(self, mgr):
+        """Let the server answer until nothing is pending."""
+        self.server.answer.set()
+        thread = mgr._dp_rank_publisher._thread
+        mgr.deregister_from_bootstrap()
+        thread.join()
+
     def test_a_stalled_bootstrap_server_does_not_hold_the_scheduler(self):
         """The scheduler builds senders while the server withholds its replies; every
         room is registered once it answers, in order, and a failed one stops no other."""
@@ -257,7 +266,7 @@ class TestRegisterPrefillDpRank(CustomTestCase):
         rooms = [10, BAD_ROOM, 12]
         senders = [CommonKVSender(mgr, "127.0.0.1:8998", room) for room in rooms]
         self.assertEqual(self.server.order, [])
-        self.server.answer.set()
+        self._drain(mgr)
         for sender in senders:
             sender.clear()
         self.assertEqual(self.server.order, rooms)
@@ -267,14 +276,34 @@ class TestRegisterPrefillDpRank(CustomTestCase):
         """A client may cancel and reuse the room; the retry can land on another DP
         rank, whose registration the first rank must not overwrite."""
         sender = CommonKVSender(self._manager(dp_rank=0), "127.0.0.1:8998", 10)
+        self.server.asked.wait()
         threading.Timer(0.1, self.server.answer.set).start()
         sender.clear()
         self.assertEqual(self.server.ranks, {10: 0})
 
+    def test_releasing_a_room_does_not_wait_for_the_registrations_ahead_of_it(self):
+        """Only a request being sent can still land late. One queued behind a stalled
+        server is withdrawn, so releasing its room does not hold the scheduler."""
+        mgr = self._manager(dp_rank=0)
+        sending, cleared, aborted = (
+            CommonKVSender(mgr, "127.0.0.1:8998", room) for room in (10, 11, 12)
+        )
+        self.server.asked.wait()
+        release = threading.Thread(target=cleared.clear, daemon=True)
+        release.start()
+        release.join(timeout=5)
+        self.assertFalse(release.is_alive())
+        # Aborts are marked before any room is released.
+        aborted.abort()
+        self._drain(mgr)
+        sending.clear()
+        self.assertEqual(self.server.order, [10])
+
     def test_a_connection_the_server_closed_while_idle_loses_no_registration(self):
         self.server.drop_next_connection = True
-        self.server.answer.set()
-        CommonKVSender(self._manager(dp_rank=1), "127.0.0.1:8998", 10).clear()
+        mgr = self._manager(dp_rank=1)
+        CommonKVSender(mgr, "127.0.0.1:8998", 10)
+        self._drain(mgr)
         self.assertEqual(self.server.ranks, {10: 1})
 
 
