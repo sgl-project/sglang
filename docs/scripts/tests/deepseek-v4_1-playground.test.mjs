@@ -4,15 +4,15 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const root = new URL("../../", import.meta.url);
-const configSource = readFileSync(
-  new URL("src/snippets/configs/deepseek-ai/deepseek-v4_1.jsx", root),
-  "utf8",
-);
-const configLiteral = configSource
-  .slice(configSource.indexOf("export const config =") + "export const config =".length)
-  .trim()
-  .replace(/;\s*$/, "");
-const config = new Function(`return (${configLiteral});`)();
+const loadConfig = (name) => {
+  const source = readFileSync(new URL(`src/snippets/configs/deepseek-ai/${name}.jsx`, root), "utf8");
+  const literal = source
+    .slice(source.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "");
+  return new Function(`return (${literal});`)();
+};
+const config = loadConfig("deepseek-v4_1");
 
 const playgroundSource = readFileSync(
   new URL("src/snippets/_playground.jsx", root),
@@ -28,6 +28,18 @@ const applySpeculativeOption = new Function(
   "cpEnabledIn",
   `${playgroundSource.slice(speculativeHelperStart, speculativeHelperEnd)}\nreturn applySpeculativeOption;`,
 )((flags) => flags.some((flag) => flag.startsWith("--attn-cp-size")));
+const flagSelectStart = playgroundSource.indexOf("    flagSelects: {");
+const flagSelectApplyStart = playgroundSource.indexOf("      apply: ", flagSelectStart);
+const flagSelectApplyEnd = playgroundSource.indexOf("\n      },", flagSelectApplyStart);
+assert.ok(flagSelectStart >= 0 && flagSelectApplyStart > flagSelectStart);
+assert.ok(flagSelectApplyEnd > flagSelectApplyStart);
+const applyFlagSelect = new Function(
+  "flagSelectFacts",
+  "flagSelectOptions",
+  `return (${playgroundSource
+    .slice(flagSelectApplyStart, flagSelectApplyEnd + "\n      }".length)
+    .trimStart().replace(/^apply: /, "")});`,
+)(() => ({}), (spec) => spec.options);
 const rendererStart = playgroundSource.indexOf("  const renderCommandLines =");
 const rendererEnd = playgroundSource.indexOf("\n  // ===", rendererStart);
 assert.ok(rendererStart >= 0 && rendererEnd > rendererStart, "Could not locate renderCommandLines");
@@ -110,6 +122,38 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
     if (hw === "a3") {
       assert.ok(command.includes("--speculative-draft-model-path " + inputs.A3_1214_MODEL_PATH));
       assert.ok(command.includes("--speculative-draft-model-quantization modelslim"));
+    }
+  });
+}
+
+const v4Config = loadConfig("deepseek-v4");
+for (const [cfg, select, variant, hw] of [
+  [config, "dsparkBlockSize", "flash-1214", "a3"],
+  [config, "dsparkBlockSize", "flash-1214", "a5"],
+  [v4Config, "dsparkDraftTokens", "flash-official", "a3"],
+  [v4Config, "dsparkDraftTokens", "pro-official", "a3"],
+  [v4Config, "dsparkDraftTokens", "flash-official", "a5"],
+]) {
+  test(`${variant} ${hw} derives the verify window after changing DSpark block size`, () => {
+    const recipe = cfg.cells.find(({ match }) => match.hw === hw && match.variant === variant);
+    const sel = recipe.match;
+    const fc = cfg.playgroundFeatures.flagSelects.filter(({ id }) => id === select);
+    const h = {
+      dpAttnOnIn: () => true,
+      evaluateChip: () => ({ disabled: false }),
+      findFlagArg: () => null,
+      insertBeforeTail: (flags, additions) => [...flags, ...additions],
+      stripEnvByPrefix: (env) => env,
+    };
+    for (const size of ["2", "auto"]) {
+      const { flags } = applyFlagSelect({
+        flags: recipe.flags, env: recipe.env, value: { [select]: size }, fc,
+        sel: { ...sel, specAlgorithm: "DSPARK" }, h,
+      });
+      assert.ok(flags.includes("--speculative-algorithm DSPARK"));
+      assert.ok(!flags.some((flag) => flag.startsWith("--speculative-num-draft-tokens ")));
+      assert.equal(flags.find((flag) => flag.startsWith("--speculative-dspark-block-size ")),
+        size === "auto" ? undefined : `--speculative-dspark-block-size ${size}`);
     }
   });
 }
@@ -220,7 +264,7 @@ test("A5 Playground DSpark selection emits its flags and environment", () => {
 
   assert.ok(command.includes("--speculative-algorithm DSPARK"));
   assert.ok(command.includes("--speculative-draft-attention-backend ascend"));
-  assert.ok(command.includes("--speculative-num-draft-tokens 6"));
+  assert.doesNotMatch(command, /--speculative-num-draft-tokens/);
   assert.ok(command.includes("--speculative-dspark-block-size 5"));
   assert.ok(command.includes("SGLANG_ENABLE_SPEC_V2=1"));
   assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
