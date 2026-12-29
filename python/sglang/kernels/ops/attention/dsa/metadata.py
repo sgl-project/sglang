@@ -83,13 +83,15 @@ def _fused_dsa_decode_metadata_kernel(
         tl.store(dsa_cu_seqlens_k + 1 + offs_b, dsa_cu, mask=mask_b)
         return
 
-    num_col_blocks = tl.cdiv(max_len, BLOCK_N)
+    # When page_table_1 is omitted, each column block covers BLOCK_N physical
+    # pages (BLOCK_N * physical_page_size tokens) instead of BLOCK_N tokens.
+    unit_span: tl.constexpr = (
+        BLOCK_N if HAS_PAGE_TABLE_1 else BLOCK_N * physical_page_size
+    )
+    num_col_blocks = tl.cdiv(max_len, unit_span)
     page_pid = pid - 1
     row = page_pid // num_col_blocks
     col_block = page_pid - row * num_col_blocks
-    offs_n = col_block * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = (row < bs) & (offs_n < max_len)
-
     req_idx = tl.load(
         req_pool_indices + row * req_pool_indices_stride,
         mask=row < bs,
@@ -103,35 +105,69 @@ def _fused_dsa_decode_metadata_kernel(
         mask=row < bs,
         other=0,
     ).to(tl.int32)
-    if col_block * BLOCK_N >= kv_len:
+    if col_block * unit_span >= kv_len:
         return
-    vals = tl.load(
-        req_to_token + req_idx * req_to_token_stride_0 + offs_n * req_to_token_stride_1,
-        mask=mask,
-        other=0,
-    ).to(tl.int32)
-    if HAS_V2P:
-        vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
+
+    # Promote to int64 after early exit: req_idx * req_to_token_stride_0
+    # overflows int32 on large tables.
+    row_i64 = row.to(tl.int64)
+    req_idx = req_idx.to(tl.int64)
+
     # Write the wide page_size=1 table only when the caller provides it; the
     # fused decode CUDA graph drops it and consumes real_page_table alone.
     if HAS_PAGE_TABLE_1:
+        offs_n = col_block * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_n_i64 = offs_n.to(tl.int64)
+        mask = (row < bs) & (offs_n < max_len)
+        vals = tl.load(
+            req_to_token
+            + req_idx * req_to_token_stride_0
+            + offs_n_i64 * req_to_token_stride_1,
+            mask=mask,
+            other=0,
+        ).to(tl.int32)
+        if HAS_V2P:
+            vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
         tl.store(
             page_table_1
-            + row.to(tl.int64) * page_table_stride_0
-            + offs_n * page_table_stride_1,
+            + row_i64 * page_table_stride_0
+            + offs_n_i64 * page_table_stride_1,
             vals,
             mask=mask,
         )
-
-    if HAS_REAL_PAGE_TABLE:
-        real_mask = mask & ((offs_n % physical_page_size) == 0)
-        real_cols = offs_n // physical_page_size
+        if HAS_REAL_PAGE_TABLE:
+            real_mask = mask & ((offs_n % physical_page_size) == 0)
+            real_cols = (offs_n // physical_page_size).to(tl.int64)
+            tl.store(
+                real_page_table
+                + row_i64 * real_page_table_stride_0
+                + real_cols * real_page_table_stride_1,
+                vals // physical_page_size,
+                mask=real_mask,
+            )
+    elif HAS_REAL_PAGE_TABLE:
+        # Page-stepped path: only real_page_table is needed, so read one
+        # req_to_token entry per physical page rather than every token slot.
+        live_len = tl.minimum(kv_len, max_len)
+        live_pages = tl.cdiv(live_len, physical_page_size)
+        offs_p = col_block * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_p_i64 = offs_p.to(tl.int64)
+        p_mask = (row < bs) & (offs_p < live_pages)
+        vals = tl.load(
+            req_to_token
+            + req_idx * req_to_token_stride_0
+            + (offs_p_i64 * physical_page_size) * req_to_token_stride_1,
+            mask=p_mask,
+            other=0,
+        ).to(tl.int32)
+        if HAS_V2P:
+            vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
         tl.store(
             real_page_table
-            + row.to(tl.int64) * real_page_table_stride_0
-            + real_cols * real_page_table_stride_1,
+            + row_i64 * real_page_table_stride_0
+            + offs_p_i64 * real_page_table_stride_1,
             vals // physical_page_size,
-            mask=real_mask,
+            mask=p_mask,
         )
 
 
@@ -202,7 +238,8 @@ def fused_dsa_decode_metadata(
 
     block_bs = triton.next_power_of_2(bs)
     block_n = 128
-    num_col_blocks = triton.cdiv(max_len, block_n)
+    unit_span = block_n if has_page_table_1 else block_n * physical_page_size
+    num_col_blocks = triton.cdiv(max_len, unit_span)
     grid = (1 + bs * num_col_blocks,)
 
     _fused_dsa_decode_metadata_kernel[grid](
