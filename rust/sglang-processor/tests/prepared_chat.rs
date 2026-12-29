@@ -146,11 +146,36 @@ fn compat_fallback_and_explicit_format_boundaries() {
         "chat_template": "[THINK]{{ reasoning_effort | default('') }}{{ messages[0].content }}{% if add_generation_prompt %}<A>{% endif %}"
     }))
     .unwrap();
-    // `validate_chat_format` accepts valid compat-Jinja templates (including boolean effort coercion).
+    // `validate_chat_format` accepts valid compat-Jinja templates (including boolean effort coercion)
+    // and rejects invalid top-level `reasoning_effort` even when shadowed by `thinking.effort`.
     let bool_effort = json!({"model": "m", "messages": [{"role": "user", "content": "red"}], "reasoning_effort": false});
     unported
         .validate_chat_format(&bool_effort, &empty, false, Default::default())
         .unwrap();
+    let shadowed_bad_effort = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "red"}],
+        "reasoning_effort": "bogus",
+        "thinking": {"effort": "high"},
+    });
+    for result in [
+        unported
+            .validate_chat_format(&shadowed_bad_effort, &empty, false, Default::default())
+            .map(|()| unreachable!()),
+        unported.prepare_chat_format(
+            &shadowed_bad_effort,
+            &empty,
+            false,
+            false,
+            Default::default(),
+        ),
+        unported.prepare_chat_format_compat(&typed, &shadowed_bad_effort, &empty, false, false),
+    ] {
+        assert!(matches!(
+            result,
+            Err(TemplateError::Renderer { ref message }) if message.contains("invalid reasoning effort")
+        ));
+    }
     assert!(matches!(
         unported.prepare_chat_format(&req, &empty, false, false, Default::default()),
         Err(TemplateError::NeedsRenderFallback { ref message }) if message.contains("explicit formatting")
@@ -191,9 +216,12 @@ fn pretokenized_validation_tokenize_effort_and_legacy_multimodal() {
         Err(TemplateError::Renderer { ref message })
             if message.contains("only a system or developer message can declare tools")
     ));
+    let legacy_for_kimi =
+        sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
     for (fmt, mt) in [
         (Some(&ChatFormatter::KimiK3), None),
         (None, Some("kimi_k3")),
+        (Some(&legacy_for_kimi), Some("kimi_k3")),
     ] {
         assert!(matches!(
             ChatFormatter::validate_pretokenized_chat(fmt, &bad_thinking, mt, &empty),

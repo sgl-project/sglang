@@ -49,6 +49,7 @@ jobs:
       changes_exist: ${{ steps.filter.outputs.main_package == 'true' || steps.filter.outputs.multimodal_gen == 'true' || steps.xpu-tests.outputs.changed == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
       main_package: ${{ steps.filter.outputs.main_package == 'true' || steps.xpu-tests.outputs.changed == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
+      scheduled_tests: ${{ steps.xpu-tests.outputs.scheduled == 'true' }}
     steps:
       # Trusted code only: under pull_request_target github.sha is the base branch. On a PR
       # event dorny/paths-filter lists the changed files through the API.
@@ -150,7 +151,10 @@ jobs:
         env:
           CHANGED_FILES: ${{ steps.filter.outputs.registered_tests_files }}
           XPU_TESTS_ROOT: ${{ github.event_name == 'pull_request_target' && format('{0}/pr-head', github.workspace) || '' }}
-        run: echo "changed=$(python3 scripts/ci/xpu/detect_xpu_test_changes.py)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "changed=$(python3 scripts/ci/xpu/detect_xpu_test_changes.py)" >> "$GITHUB_OUTPUT"
+          # A PR editing a scheduled-suite file also runs that suite.
+          echo "scheduled=$(XPU_SUITE=extra-scheduled-test-1-gpu-xpu python3 scripts/ci/xpu/detect_xpu_test_changes.py)" >> "$GITHUB_OUTPUT"
 
   # ==================== PR Gate ==================== #
   pr-gate:
@@ -167,8 +171,8 @@ jobs:
   extra-test-1-gpu-xpu:
     needs: [check-changes, pr-gate]
     if: needs.check-changes.outputs.main_package == 'true' && needs.pr-gate.outputs.opted-in != 'false'
-    # Scheduled runs (both suites) need the multimodal pool label and sgl-ci-post-merge.
-    runs-on: ${{ github.event_name == 'schedule' && fromJSON('["bmg-multigen-models", "sgl-ci-post-merge"]') || 'intel-bmg' }}
+    # Scheduled runs go only to the dedicated sgl-ci-post-merge runner (xpu-131), outside the PR pools.
+    runs-on: ${{ github.event_name == 'schedule' && 'sgl-ci-post-merge' || 'intel-bmg' }}
     env:
       # Per-job name so parallel runners on one host never touch each other's container.
       CONTAINER_NAME: ci_sglang_xpu_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}
@@ -267,6 +271,7 @@ jobs:
       - name: Run tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         # Old stage-a (30) + stage-b (120) = 150; +20% headroom for --enable-retry.
+        # extra-scheduled-test-1-gpu-xpu (slowest ~10 files) runs on schedule/dispatch (auto-bisect covers it), not on PR/push runs unless a PR edits one.
         timeout-minutes: 180
         env:
           # Files that intermittently hang silently on XPU; fail fast so --enable-retry reruns them.
@@ -279,7 +284,7 @@ jobs:
             --timeout-override kv_canary/test_self_unit_plan_input.py=120
             --timeout-override kernels/ops/kvcache/test_hisparse.py=120
         run: |
-          docker exec -e SGLANG_IS_IN_CI=true "${CONTAINER_NAME}" bash -c "source /opt/venv/bin/activate && cd /sglang-checkout/test && python3 run_suite.py --hw xpu --suite extra-test-1-gpu-xpu --timeout-per-file 600 --retry-timeout-increase 0 --enable-retry ${XPU_TIMEOUT_OVERRIDES} ${{ github.event_name == 'schedule' && '--continue-on-error' || '' }}"
+          docker exec -e SGLANG_IS_IN_CI=true "${CONTAINER_NAME}" bash -c "source /opt/venv/bin/activate && cd /sglang-checkout/test && python3 run_suite.py --hw xpu --suite extra-test-1-gpu-xpu${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || inputs.run_all_tests || needs.check-changes.outputs.scheduled_tests == 'true') && ',extra-scheduled-test-1-gpu-xpu' || '' }} --timeout-per-file 600 --retry-timeout-increase 0 --enable-retry ${XPU_TIMEOUT_OVERRIDES} ${{ github.event_name == 'schedule' && '--continue-on-error' || '' }}"
 
       - name: Cleanup container
         if: always()

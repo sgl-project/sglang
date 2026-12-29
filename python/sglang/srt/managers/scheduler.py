@@ -1313,7 +1313,7 @@ class Scheduler(
         tic = time.perf_counter()
         allocate_target_memory_pool(
             tp_worker=self.tp_worker,
-            draft_worker=self.spec_worker,
+            spec_worker=self.spec_worker,
         )
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
@@ -1384,7 +1384,7 @@ class Scheduler(
                 measure_post_capture_transient(self)
         self.kv_cache_allocation_time += finalize_post_capture_kv(
             tp_worker=self.tp_worker,
-            draft_worker=self.spec_worker,
+            spec_worker=self.spec_worker,
         )
         agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 
@@ -6393,7 +6393,9 @@ class Scheduler(
         self.sampling_params_pool.admit(new_batch.reqs)
 
         protect_prefill_windows(
-            can_run_list, prefill_aware=self.tp_worker.model_runner.prefill_aware_swa
+            can_run_list,
+            prefill_aware=self.tp_worker.model_runner.prefill_aware_swa,
+            use_prompt_len=_is_npu,
         )
 
         # Record prefill stats for logging after forward.
