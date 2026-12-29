@@ -419,14 +419,14 @@ struct NormReduceGeneric {
 
 // TODO: add generic avx512-bf16 path here
 
-#define LAUNCH_PARALLEL_LOOP(...)                                    \
+#define LAUNCH_PARALLEL_LOOP(...)                                                      \
   at::parallel_for(0, p.rows(), parallel_grain(p.D), [&](int64_t begin, int64_t end) { \
-    int64_t b{0}, h{0}, t{0};                                        \
-    data_index_init(begin, b, p.B, h, p.H, t, p.T);                  \
-    for (int64_t i = begin; i < end; ++i) {                          \
-      __VA_ARGS__;                                                   \
-      data_index_step(b, p.B, h, p.H, t, p.T);                       \
-    }                                                                \
+    int64_t b{0}, h{0}, t{0};                                                          \
+    data_index_init(begin, b, p.B, h, p.H, t, p.T);                                    \
+    for (int64_t i = begin; i < end; ++i) {                                            \
+      __VA_ARGS__;                                                                     \
+      data_index_step(b, p.B, h, p.H, t, p.T);                                         \
+    }                                                                                  \
   })
 
 #define LAUNCH_PARALLEL_LOOP_HD(DIM)                                                              \
