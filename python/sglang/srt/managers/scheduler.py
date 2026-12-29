@@ -4178,7 +4178,9 @@ class Scheduler(
             status_code=decision.status_code,
         )
 
-    def _admit_request_group(self, recv_req: TokenizedGenerateReqInput) -> int | None:
+    def _plan_request_group(
+        self, recv_req: TokenizedGenerateReqInput
+    ) -> tuple[AdmitGroupDecision, list[Req]] | None:
         group = recv_req.request_group
         error = self._request_group_error(recv_req)
         if error:
@@ -4187,7 +4189,7 @@ class Scheduler(
             )
         else:
             active, members, pending_unfenced = self._request_group_snapshot(group.id)
-            decision = self.maybe_init_request_groups().admit(
+            decision = self.maybe_init_request_groups().plan_admission(
                 group=group,
                 rid=recv_req.rid,
                 now_tick=recv_req.group_tick,
@@ -4196,8 +4198,7 @@ class Scheduler(
                 live_members=members,
             )
             if decision.admitted:
-                self._abort_group_members(group.id, decision, pending_unfenced)
-                return decision.ordinal
+                return decision, pending_unfenced
             reason = FINISH_ABORT(
                 message=decision.reject_message,
                 status_code=HTTPStatus(decision.reject_status_code),
@@ -4253,9 +4254,10 @@ class Scheduler(
         if not batch_ingress:
             self._flush_linker_ingress_batch()
         if recv_req.request_group is not None:
-            group_ordinal = self._admit_request_group(recv_req)
-            if group_ordinal is None:
+            plan = self._plan_request_group(recv_req)
+            if plan is None:
                 return
+            decision, pending_unfenced = plan
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
@@ -4331,7 +4333,7 @@ class Scheduler(
             if recv_req.request_group is not None:
                 req.request_group_id = recv_req.request_group.id
                 req.request_group_epoch = recv_req.request_group.epoch
-                req.request_group_ordinal = group_ordinal
+                req.pending_group_admission = decision
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -4685,10 +4687,12 @@ class Scheduler(
             return
         if self.dllm_config is not None:
             self.init_req_max_new_tokens(req)
-            if isinstance(req.to_finish, FINISH_ABORT):
-                # Even a queued abort would have to run a denoising block.
-                self.request_retirer.retire_unadmitted(req)
-                return
+        if isinstance(req.to_finish, FINISH_ABORT) and (
+            self.dllm_config is not None or recv_req.request_group is not None
+        ):
+            # A KV budget rejection must not start denoising or enter a group.
+            self.request_retirer.retire_unadmitted(req)
+            return
         if req.sampling_params.max_new_tokens == 0:
             # The clamps can also leave no output token.
             req.return_sampling_mask = False
@@ -4798,10 +4802,24 @@ class Scheduler(
         else:
             self._bind_pp_arrival_prefetch(req, recv_req)
         self._finish_generate_request(req)
+        # A queue owns the request only after synchronous intake succeeds.
+        if recv_req.request_group is not None and req.owner_list is not None:
+            self.request_groups.commit_admission(
+                req.request_group_id, decision, recv_req.group_tick
+            )
+            req.request_group_ordinal = decision.ordinal
+            req.pending_group_admission = None
+            self._abort_group_members(req.request_group_id, decision, pending_unfenced)
 
     def _finish_generate_request(self, req: Req) -> None:
         # Expected here too: the grammar queue holds it before it is queued.
         self.invariant_checker.expect_output(req)
+        # A grammar cache miss admits the lane before it reaches the waiting queue.
+        if (
+            req.pending_group_admission is not None
+            and not self._set_or_validate_priority(req)
+        ):
+            return
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
             self._add_request_to_queue(req)
@@ -5072,7 +5090,11 @@ class Scheduler(
         # Every request the scheduler keeps owes its output from here; one rejected
         # at intake without being queued sends it in the call that built it.
         self.invariant_checker.expect_output(req)
-        if not self._set_or_validate_priority(req):
+        if req.pending_group_admission is not None:
+            if isinstance(req.to_finish, FINISH_ABORT):
+                self.request_retirer.retire_unadmitted(req)
+                return
+        elif not self._set_or_validate_priority(req):
             return
         if is_retracted:
             req.storage_prefetch_retry_attempts = 0
@@ -5205,6 +5227,15 @@ class Scheduler(
         if (
             self.max_queued_requests is None
             or len(self.waiting_queue) + 1 <= self.max_queued_requests
+        ):
+            return False
+
+        # A waiting lane superseded by this admission supplies the incoming slot.
+        plan = recv_req.pending_group_admission
+        if (
+            plan is not None
+            and plan.victim_rids
+            and any(r.rid in plan.victim_rids for r in self.waiting_queue)
         ):
             return False
 

@@ -142,12 +142,19 @@ class RequestGroupTable:
         self.idle_ttl_s = idle_ttl_s
         self._groups: dict[str, RequestGroupRecord] = {}
 
+    def _is_expired(
+        self, rec: RequestGroupRecord, now_tick: float, active_group_ids: set[str]
+    ) -> bool:
+        return (
+            rec.group_id not in active_group_ids
+            and now_tick - rec.last_active_tick >= self.idle_ttl_s
+        )
+
     def prune_idle(self, now_tick: float, active_group_ids: set[str]) -> int:
         expired = [
             group_id
             for group_id, rec in self._groups.items()
-            if group_id not in active_group_ids
-            and now_tick - rec.last_active_tick >= self.idle_ttl_s
+            if self._is_expired(rec, now_tick, active_group_ids)
         ]
         for group_id in expired:
             del self._groups[group_id]
@@ -232,7 +239,7 @@ class RequestGroupTable:
             abort_timestamp_ns=timestamp_ns,
         )
 
-    def admit(
+    def plan_admission(
         self,
         *,
         group: RequestGroupParams,
@@ -242,7 +249,7 @@ class RequestGroupTable:
         active_group_ids: set[str],
         live_members: Sequence[GroupMember],
     ) -> AdmitGroupDecision:
-        self.prune_idle(now_tick, active_group_ids)
+        """Check one arrival without consuming a lane or refreshing the group."""
         rec = self._groups.get(group.id)
 
         def reject(status: int, err_type: str, message: str) -> AdmitGroupDecision:
@@ -255,7 +262,7 @@ class RequestGroupTable:
                 reject_status_code=status,
             )
 
-        if rec is None:
+        if rec is None or self._is_expired(rec, now_tick, active_group_ids):
             return reject(
                 404, "unknown_request_group", "Unknown or expired request group"
             )
@@ -266,18 +273,25 @@ class RequestGroupTable:
 
         ordered = _ordered_members(live_members)
         if group.epoch > rec.floor_epoch:
-            rec.floor_epoch = group.epoch
             victims = tuple(m.rid for m in ordered if m.epoch < group.epoch)
         else:
             peers = [m.rid for m in ordered if m.epoch == group.epoch]
             victims = tuple(peers[: max(0, len(peers) + 1 - rec.max_inflight)])
-        ordinal = rec.next_ordinal
-        rec.next_ordinal += 1
-        rec.last_active_tick = now_tick
         return AdmitGroupDecision(
             admitted=True,
-            ordinal=ordinal,
-            floor_epoch=rec.floor_epoch,
+            ordinal=rec.next_ordinal,
+            floor_epoch=group.epoch,
             victim_rids=victims,
             abort_timestamp_ns=timestamp_ns,
         )
+
+    def commit_admission(
+        self, group_id: str, decision: AdmitGroupDecision, now_tick: float
+    ) -> None:
+        """Commit a successful plan in the same scheduler turn that produced it."""
+        rec = self._groups[group_id]
+        assert decision.admitted and decision.ordinal == rec.next_ordinal
+        assert decision.floor_epoch >= rec.floor_epoch
+        rec.floor_epoch = decision.floor_epoch
+        rec.next_ordinal += 1
+        rec.last_active_tick = now_tick

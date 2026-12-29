@@ -81,6 +81,8 @@ group_id = grp["id"]
    - `epoch == floor_epoch`: up to `max_inflight` concurrent lanes run in parallel; lane `K + 1` deterministically supersedes the oldest live same-epoch lane.
    - `epoch > floor_epoch`: atomically advances `floor_epoch` and supersedes all older live lanes with structured abort metadata (`err_type: "superseded"`, `superseded_by_epoch`, `abort_timestamp_ns`) and zero post-supersede token output.
 
+   A generation request changes the group only when the scheduler accepts it into a queue. A rejected prompt leaves the epoch and live lanes unchanged. Entry into the grammar queue counts as acceptance, even if compilation fails later.
+
 ```python Example
 resp = requests.post(
     f"http://localhost:{port}/generate",

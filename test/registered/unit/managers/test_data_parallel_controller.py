@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 from contextlib import nullcontext
+from http import HTTPStatus
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -38,6 +39,8 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    AdvanceEpochReqInput,
+    AdvanceEpochReqOutput,
     TokenizedGenerateReqInput,
     WorkerPortHandshake,
 )
@@ -791,6 +794,34 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
         ):
             applied.append(receiver._broadcast_reqs_across_ranks(list(pulled)))
     return applied
+
+
+class TestAdvanceEpochRouting(CustomTestCase):
+    def test_pinned_advance_and_unpinned_or_draining_errors(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.send_to_tokenizer = MagicMock()
+        pinned = AdvanceEpochReqInput(
+            rid="pinned", group_id="g1", epoch=1, routed_dp_rank=1
+        )
+        ctl._dispatch_advance_epoch(pinned)
+        self.assertIs(ctl.workers[1].send_pyobj.call_args.args[0], pinned)
+
+        ctl._draining_slots.add(1)
+        for rank, status in (
+            (None, HTTPStatus.BAD_REQUEST),
+            (1, HTTPStatus.SERVICE_UNAVAILABLE),
+        ):
+            with self.subTest(rank=rank):
+                req = AdvanceEpochReqInput(
+                    rid=f"ctrl-{rank}", group_id="g1", epoch=2, routed_dp_rank=rank
+                )
+                ctl._dispatch_advance_epoch(req)
+                reply = ctl.send_to_tokenizer.send_pyobj.call_args.args[0]
+                self.assertIsInstance(reply, AdvanceEpochReqOutput)
+                self.assertEqual(reply.rid, req.rid)
+                self.assertEqual(reply.status_code, status)
+        ctl.workers[0].send_pyobj.assert_not_called()
+        ctl.workers[1].send_pyobj.assert_called_once()
 
 
 class TestDPAttentionAbortRoute(CustomTestCase):

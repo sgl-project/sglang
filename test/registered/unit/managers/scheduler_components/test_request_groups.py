@@ -57,7 +57,7 @@ def _admit(
     active: set[str] | None = None,
     live: tuple[GroupMember, ...] = (),
 ):
-    return table.admit(
+    decision = table.plan_admission(
         group=RequestGroupParams(id=group_id, epoch=epoch),
         rid=rid,
         now_tick=tick,
@@ -65,6 +65,9 @@ def _admit(
         active_group_ids=active if active is not None else set(),
         live_members=live,
     )
+    if decision.admitted:
+        table.commit_admission(group_id, decision, tick)
+    return decision
 
 
 class TestRequestGroupValidation(CustomTestCase):
@@ -127,6 +130,21 @@ class TestRequestGroupValidation(CustomTestCase):
 
 
 class TestRequestGroupTableProtocol(CustomTestCase):
+    def test_uncommitted_admission_does_not_extend_idle_timeout(self):
+        table = RequestGroupTable(idle_ttl_s=10.0)
+        _advance(table, group_id="idle", epoch=1, create=True, tick=1.0)
+        plan = table.plan_admission(
+            group=RequestGroupParams(id="idle", epoch=2),
+            rid="invalid",
+            now_tick=10.0,
+            timestamp_ns=100,
+            active_group_ids=set(),
+            live_members=(),
+        )
+        self.assertTrue(plan.admitted)
+        late = _admit(table, group_id="idle", epoch=2, rid="late", tick=11.0)
+        self.assertEqual(late.reject_status_code, 404)
+
     def test_monotonic_epoch_fence_idempotent_advance_and_preserved_cap(self):
         table = RequestGroupTable(max_groups=8, idle_ttl_s=60.0)
         created = _advance(

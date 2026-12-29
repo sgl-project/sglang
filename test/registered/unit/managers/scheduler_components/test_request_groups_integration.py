@@ -1,4 +1,4 @@
-"""Scheduler, output-streamer, decode-result, DP-controller, and tokenizer
+"""Scheduler, output-streamer, decode-result, and tokenizer
 integration invariants for request-group epoch fences."""
 
 import unittest
@@ -7,18 +7,15 @@ from concurrent.futures import Future
 from contextlib import nullcontext
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock
 
 import msgspec
 import torch
 
-from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.data_parallel_controller import DataParallelController
 from sglang.srt.managers.io_struct import (
     AdvanceEpochReqInput,
-    AdvanceEpochReqOutput,
     FinishReasonDict,
     TokenizedGenerateReqInput,
 )
@@ -30,7 +27,6 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 )
 from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
-    SchedulerOutputStreamer,
     _GenerationStreamAccumulator,
 )
 from sglang.srt.managers.scheduler_components.request_groups import (
@@ -50,10 +46,9 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     empty_request_lists,
-    leaving_retirer,
     release_only_retirer,
 )
-from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
@@ -91,29 +86,52 @@ def _make_req(
     return req
 
 
-def _make_scheduler() -> Scheduler:
-    scheduler = object.__new__(Scheduler)
-    empty_request_lists(scheduler)
-    scheduler.request_groups = None
-    scheduler.dllm_config = None
-    scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
-    scheduler._pending_chunked_abort_req = None
-    scheduler._pending_chunked_abort_reason = None
-    scheduler.mm_receiver = None
-    scheduler.rust_server = None
-    scheduler.ipc_channels = Mock()
-    grammar_queue = scheduler.grammar_manager.grammar_queue
-    scheduler.grammar_manager = object.__new__(GrammarManager)
-    scheduler.grammar_manager._resolved_futures = {}
-    scheduler.grammar_manager.grammar_queue = grammar_queue
-    streamer = object.__new__(SchedulerOutputStreamer)
-    streamer.is_generation = True
-    streamer.defer_outputs = False
-    scheduler.output_streamer = streamer
-    scheduler.request_retirer = leaving_retirer()
-    scheduler.init_deferred_responses()
-    scheduler.collect_inflight_reqs = lambda: set(scheduler.running_reqs)
-    return scheduler
+class _IntakeScheduler(Scheduler):
+    """Run scheduler intake with CPU queues and no model worker."""
+
+    def __init__(self, server_args):
+        self.server_args = server_args
+        empty_request_lists(self)
+        self.request_groups = None
+        self.model_config = SimpleNamespace(
+            hf_eos_token_id={0}, token_id_vocab_size=128
+        )
+        self.tokenizer = None
+        self.metrics_reporter = SimpleNamespace(enable_metrics=False)
+        self.kv_events_publisher = SimpleNamespace(
+            enable_kv_cache_events=False, storage_publishes_kv_events=False
+        )
+        self.invariant_checker = Mock()
+        self.max_req_input_len = 8
+        self._embedding_preserve_last_token_id = None
+        self.init_req_max_new_tokens = Mock()
+        self.enable_priority_scheduling = False
+        self.abort_on_priority_when_disabled = True
+        self.max_queued_requests = None
+        self.processed_tokens_counter = 0
+        self.enable_unified_cache_external_linker = False
+        self.enable_hicache_storage = False
+        self.enable_lmcache = False
+        self.tree_cache = Mock(cache_controller=None)
+        self.spec_algorithm = SpeculativeAlgorithm.NONE
+        self._pending_chunked_abort_req = None
+        self.mm_receiver = None
+        self.ipc_channels = Mock()
+        self.dp_tp_group = SimpleNamespace(
+            world_size=1, first_rank=0, is_first_rank=True
+        )
+        self.dp_tp_cpu_group = self.pp_group = None
+        self.init_grammar_manager()
+        self.is_generation = True
+        self.skip_tokenizer_init = server_args.skip_tokenizer_init
+        self.init_output_streamer()
+        self.request_retirer = release_only_retirer(tree_cache=self.tree_cache)
+        self.request_retirer.send_abort_output = Mock()
+        self.request_retirer.stream_output = Mock()
+        self.init_deferred_responses()
+
+    def collect_inflight_reqs(self):
+        return set(self.running_reqs)
 
 
 def _make_tokenized_req(
@@ -140,19 +158,19 @@ def _make_tokenized_req(
 
 class TestSchedulerRequestGroupIntegration(CustomTestCase):
     def setUp(self):
-        self._topo = published_topology(weight_version="v1")
-        self._topo.__enter__()
-        self.addCleanup(self._topo.__exit__, None, None, None)
+        self.server_args = enter_scope(
+            self, published_topology(weight_version="v1", skip_tokenizer_init=True)
+        )
 
-    def test_advance_admit_pending_abort_grammar_and_deferred_isolation(self):
-        scheduler = _make_scheduler()
+    def _open_group(self, *, max_inflight: int = 1) -> Scheduler:
+        scheduler = _IntakeScheduler(self.server_args)
 
         created = scheduler.handle_advance_epoch(
             AdvanceEpochReqInput(
                 rid="ctrl-create",
                 group_id="grp-live",
                 epoch=1,
-                max_inflight=2,
+                max_inflight=max_inflight,
                 create=True,
                 close=False,
                 group_tick=10.0,
@@ -163,29 +181,110 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
         self.assertIsNone(created.error)
         self.assertTrue(created.created)
         self.assertEqual(created.floor_epoch, 1)
-        self.assertEqual(created.max_inflight, 2)
+        self.assertEqual(created.max_inflight, max_inflight)
+        return scheduler
 
-        # Admit two concurrent same-epoch lanes into running_reqs.
-        r0 = _make_req("r0", group_id="grp-live", epoch=1, ordinal=0, output_ids=[11])
-        r1 = _make_req("r1", group_id="grp-live", epoch=1, ordinal=1, output_ids=[12])
-        # Populate table ordinals through real admission.
-        ord0 = scheduler._admit_request_group(
+    def test_rejected_request_preserves_live_lane_and_epoch(self):
+        """A refused request must leave the current stream and its replacement order intact."""
+        for case, epoch, status in (
+            ("media", 2, HTTPStatus.INTERNAL_SERVER_ERROR),
+            ("length", 1, HTTPStatus.BAD_REQUEST),
+            ("logprob", 1, HTTPStatus.BAD_REQUEST),
+            ("kv_budget", 2, HTTPStatus.BAD_REQUEST),
+            ("grammar", 2, HTTPStatus.BAD_REQUEST),
+            ("grammar_priority", 2, HTTPStatus.SERVICE_UNAVAILABLE),
+            ("queue", 2, HTTPStatus.SERVICE_UNAVAILABLE),
+        ):
+            with self.subTest(case=case):
+                scheduler = self._open_group()
+                retired = []
+                scheduler.request_retirer.release_observer = retired.append
+                scheduler.handle_generate_request(
+                    _make_tokenized_req("live", "grp-live", 1, 11.0, 1100)
+                )
+                (live,) = scheduler.waiting_queue
+                move([live], scheduler.running_reqs)
+
+                incoming = _make_tokenized_req("bad", "grp-live", epoch, 12.0, 1200)
+                if case == "length":
+                    incoming.input_ids = array("q", [1]) * (
+                        scheduler.max_req_input_len + 1
+                    )
+                elif case == "logprob":
+                    incoming.return_logprob = True
+                    incoming.logprob_start_len = len(incoming.input_ids) + 1
+                elif case == "kv_budget":
+                    scheduler.init_req_max_new_tokens.side_effect = lambda req: (
+                        req.set_finish_with_abort("KV budget exceeded")
+                    )
+                elif case == "grammar":
+                    incoming.sampling_params.regex = "a"
+                elif case == "grammar_priority":
+                    incoming.priority = 1
+                    incoming.sampling_params.regex = "a"
+                    backend = scheduler.grammar_manager.grammar_backend = Mock()
+                    backend.get_cached_or_future_value.return_value = (Future(), False)
+                elif case == "queue":
+                    scheduler.max_queued_requests = 1
+                    move([_make_req("unrelated")], scheduler.waiting_queue)
+                scheduler.handle_generate_request(
+                    incoming,
+                    mm_input_error="invalid media" if case == "media" else None,
+                )
+                self.assertIsNone(live.to_finish)
+                self.assertFalse(live.suppress_unsent_output)
+                (refused,) = retired
+                self.assertEqual(refused.rid, "bad")
+                self.assertIsNone(refused.owner_list)
+                self.assertEqual(refused.finished_reason.status_code, status)
+
+                scheduler.init_req_max_new_tokens.reset_mock(side_effect=True)
+                scheduler.max_queued_requests = None
+                scheduler.handle_generate_request(
+                    _make_tokenized_req("next", "grp-live", 1, 13.0, 1300)
+                )
+                successor = scheduler.waiting_queue[-1]
+                self.assertEqual(successor.rid, "next")
+                self.assertEqual(successor.request_group_ordinal, 1)
+                self.assertTrue(live.to_finish.is_superseded())
+
+    def test_full_queue_allows_replacement_of_a_waiting_lane(self):
+        """The waiting lane being superseded can supply the incoming request's slot."""
+        scheduler = self._open_group()
+        scheduler.max_queued_requests = 1
+        scheduler.handle_generate_request(
+            _make_tokenized_req("old", "grp-live", 1, 11.0, 1100)
+        )
+        (old,) = scheduler.waiting_queue
+        scheduler.handle_generate_request(
+            _make_tokenized_req("new", "grp-live", 2, 12.0, 1200)
+        )
+        (new,) = scheduler.waiting_queue
+        self.assertEqual(new.rid, "new")
+        self.assertTrue(old.finished_reason.is_superseded())
+        self.assertEqual(old.finished_reason.superseded_by_epoch, 2)
+
+    def test_advance_admit_pending_abort_grammar_and_deferred_isolation(self):
+        scheduler = self._open_group(max_inflight=2)
+        scheduler.handle_generate_request(
             _make_tokenized_req("r0", "grp-live", 1, 11.0, 1100)
         )
-        r0.request_group_ordinal = ord0
-        move([r0], scheduler.running_reqs)
-
-        ord1 = scheduler._admit_request_group(
+        scheduler.handle_generate_request(
             _make_tokenized_req("r1", "grp-live", 1, 12.0, 1200)
         )
-        r1.request_group_ordinal = ord1
-        move([r1], scheduler.running_reqs)
+        r0, r1 = scheduler.waiting_queue
+        move([r0, r1], scheduler.running_reqs)
+        r0.output_ids.append(11)
+        r1.output_ids.append(12)
 
-        # Third same-epoch admission evicts oldest live ordinal (r0) and fences its output.
-        ord2 = scheduler._admit_request_group(
-            _make_tokenized_req("r2", "grp-live", 1, 13.0, 1300)
-        )
-        self.assertEqual(ord2, 2)
+        gram_future = Future()
+        backend = scheduler.grammar_manager.grammar_backend = Mock()
+        backend.get_cached_or_future_value.return_value = (gram_future, False)
+        incoming = _make_tokenized_req("r2", "grp-live", 1, 13.0, 1300)
+        incoming.sampling_params.regex = "a"
+        scheduler.handle_generate_request(incoming)
+        (r2,) = scheduler.grammar_manager.grammar_queue
+        self.assertEqual(r2.request_group_ordinal, 2)
         self.assertIsInstance(r0.to_finish, FINISH_ABORT)
         self.assertTrue(r0.to_finish.is_superseded())
         self.assertEqual(r0.to_finish.superseded_by_epoch, 1)
@@ -194,13 +293,7 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
         self.assertIs(r0.discard_output_reason, r0.to_finish)
         self.assertIsNone(r1.to_finish)
 
-        # Put a grammar-queued lane (r2) and a rank-local deferred finished row (r_def).
-        r2 = _make_req("r2", group_id="grp-live", epoch=1, ordinal=ord2, prompt_len=5)
         orig_ids = list(r2.origin_input_ids)
-        gram_future: Future = Future()
-        r2.grammar = gram_future
-        move([r2], scheduler.grammar_manager.grammar_queue)
-
         r_def = _make_req(
             "r-def", group_id="grp-live", epoch=1, ordinal=99, output_ids=[9]
         )
@@ -248,12 +341,10 @@ class TestSchedulerRequestGroupIntegration(CustomTestCase):
         self.assertTrue(gram_future.cancelled())
         self.assertIsNone(r2.grammar)
         self.assertEqual(list(r2.origin_input_ids), orig_ids)
-        scheduler.request_retirer.abort.assert_called_once()
-        abort_args, abort_kwargs = scheduler.request_retirer.abort.call_args
-        self.assertIs(abort_args[0], r2)
-        self.assertIsInstance(abort_kwargs["reason"], FINISH_ABORT)
-        self.assertEqual(abort_kwargs["reason"].err_type, "superseded")
-        self.assertEqual(abort_kwargs["reason"].superseded_by_epoch, 2)
+        self.assertIsNone(r2.owner_list)
+        self.assertIsInstance(r2.finished_reason, FINISH_ABORT)
+        self.assertEqual(r2.finished_reason.err_type, "superseded")
+        self.assertEqual(r2.finished_reason.superseded_by_epoch, 2)
 
         # Pending ordinary abort kept first cause AND fenced unsent output.
         self.assertIs(r1.to_finish, ordinary_abort)
@@ -424,66 +515,7 @@ class TestFencedOutputStreamerAndDecodeDiscard(CustomTestCase):
         )
 
 
-class TestControlPlaneAndDPRouting(CustomTestCase):
-    def test_dp_controller_routes_pinned_advance_and_rejects_unpinned_or_draining(self):
-        ctl = DataParallelController.__new__(DataParallelController)
-        ctl.workers = [MagicMock(name="w0"), MagicMock(name="w1")]
-        ctl.max_dp_size = 2
-        ctl.launch_dp_size = 2
-        ctl.dp_active = [True, True]
-        ctl.status = [True, True]
-        ctl._active_workers = [0, 1]
-        ctl._active_count_cache = 2
-        ctl._draining_slots = set()
-        ctl.send_to_tokenizer = MagicMock()
-
-        pinned = AdvanceEpochReqInput(
-            rid="c1",
-            group_id="g1",
-            epoch=1,
-            max_inflight=2,
-            create=True,
-            routed_dp_rank=1,
-        )
-        with patch(
-            "sglang.srt.managers.data_parallel_controller.sock_send"
-        ) as mock_send:
-            ctl._dispatch_advance_epoch(pinned)
-            mock_send.assert_called_once_with(ctl.workers[1], pinned)
-
-        unpinned = AdvanceEpochReqInput(
-            rid="c2",
-            group_id="g1",
-            epoch=2,
-            routed_dp_rank=None,
-        )
-        with patch(
-            "sglang.srt.managers.data_parallel_controller.sock_send"
-        ) as mock_send:
-            ctl._dispatch_advance_epoch(unpinned)
-            mock_send.assert_called_once()
-            reply = mock_send.call_args.args[1]
-            self.assertIsInstance(reply, AdvanceEpochReqOutput)
-            self.assertEqual(reply.rid, "c2")
-            self.assertEqual(reply.status_code, int(HTTPStatus.BAD_REQUEST))
-
-        ctl._draining_slots.add(1)
-        draining = AdvanceEpochReqInput(
-            rid="c3",
-            group_id="g1",
-            epoch=2,
-            routed_dp_rank=1,
-        )
-        with patch(
-            "sglang.srt.managers.data_parallel_controller.sock_send"
-        ) as mock_send:
-            ctl._dispatch_advance_epoch(draining)
-            mock_send.assert_called_once()
-            reply = mock_send.call_args.args[1]
-            self.assertIsInstance(reply, AdvanceEpochReqOutput)
-            self.assertEqual(reply.rid, "c3")
-            self.assertEqual(reply.status_code, int(HTTPStatus.SERVICE_UNAVAILABLE))
-
+class TestRequestGroupErrorStatus(CustomTestCase):
     def test_msgpack_finish_reason_status_code_roundtrip_restores_http_status(self):
         for code in (HTTPStatus.CONFLICT, HTTPStatus.NOT_FOUND):
             raw: FinishReasonDict = {

@@ -41,6 +41,7 @@ class FakeReq(SimpleNamespace):
     request_group_id = None
     request_group_epoch = None
     request_group_ordinal = None
+    pending_group_admission = None
     suppress_unsent_output = False
     inflight_steps = 0
     media_prefix_identity = EMPTY_MEDIA_PREFIX

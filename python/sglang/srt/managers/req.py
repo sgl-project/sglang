@@ -99,6 +99,9 @@ from sglang.srt.utils.weight_versions import (
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.managers.scheduler_components.request_groups import (
+        AdmitGroupDecision,
+    )
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
@@ -365,6 +368,7 @@ class Req(ReqDllmMixin):
 
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
+    pending_group_admission: Optional[AdmitGroupDecision] = None
     dllm_config: Optional[DllmConfig] = None
     eviction_request: Optional[Any] = None
 
