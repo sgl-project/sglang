@@ -16,14 +16,21 @@ more than its memory projection.
 from __future__ import annotations
 
 import math
-from typing import Callable, List, Optional, Sequence, Tuple
+import os
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import load_file
 from torch import nn
+from transformers.utils import cached_file
 
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
+
+JOINT_HEAD_FILENAME = "joint_head.safetensors"
 
 # Question types in the order of the head's type embedding.
 QUESTION_TYPES = ("noul", "choice", "score")
@@ -526,3 +533,49 @@ class JointSchemaPooler(nn.Module):
             for i, values in zip(run, logits):
                 embeddings[i] = values
         return EmbeddingPoolerOutput(embeddings=embeddings)
+
+
+def _resolve_joint_head_path(model_path: str, revision: Optional[str]) -> Optional[str]:
+    if is_runai_obj_uri(model_path):
+        local_path = os.path.join(
+            ObjectStorageModel.get_path(model_path), JOINT_HEAD_FILENAME
+        )
+        return local_path if os.path.isfile(local_path) else None
+    return cached_file(model_path, JOINT_HEAD_FILENAME, revision=revision)
+
+
+def _joint_head_uri(model_path: str) -> str:
+    return f"{str(model_path).rstrip('/')}/{JOINT_HEAD_FILENAME}"
+
+
+def load_joint_head_state_dict(
+    model_path: str, revision: Optional[str]
+) -> Dict[str, torch.Tensor]:
+    """Load joint_head.safetensors from local disk, HF Hub, or RunAI object storage."""
+    head_path = _resolve_joint_head_path(model_path, revision)
+    if head_path is not None:
+        return load_file(head_path)
+    from runai_model_streamer import SafetensorsStreamer
+
+    with SafetensorsStreamer() as streamer:
+        streamer.stream_files(
+            [_joint_head_uri(model_path)], device="cpu", is_distributed=False
+        )
+        return {name: tensor.clone() for name, tensor in streamer.get_tensors()}
+
+
+def read_joint_head_shapes(
+    model_path: str, revision: Optional[str]
+) -> Dict[str, Tuple[int, ...]]:
+    """Read joint_head.safetensors tensor shapes from local disk, HF Hub, or RunAI."""
+    head_path = _resolve_joint_head_path(model_path, revision)
+    if head_path is not None:
+        with safe_open(head_path, framework="pt") as f:
+            return {name: tuple(f.get_slice(name).get_shape()) for name in f.keys()}
+    from runai_model_streamer import SafetensorsStreamer
+
+    with SafetensorsStreamer() as streamer:
+        streamer.stream_files(
+            [_joint_head_uri(model_path)], device="cpu", is_distributed=False
+        )
+        return {name: tuple(tensor.shape) for name, tensor in streamer.get_tensors()}

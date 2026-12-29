@@ -1,0 +1,41 @@
+// PPLX-Decider-v1.2 per-cell benchmark numbers on one NVIDIA H200 (141 GB) in BF16.
+export const benchmarks = [
+  {
+    match: { hw: "h200", variant: "v1.2", quant: "bf16", strategy: "balanced", nodes: "single" },
+    sglang_version: "feat/pplx-decider-v12-v13",
+    speed: [
+      { workload: { dataset: "systemone-short-3q", isl: 187, osl: 0, max_concurrency: 1, num_prompts: 32 },
+        ttft_ms: 82.3, tpot_ms: null, tokens_per_sec_per_gpu: 2266 },
+      { workload: { dataset: "systemone-short-3q", isl: 188, osl: 0, max_concurrency: 64, num_prompts: 256 },
+        ttft_ms: 1062.2, tpot_ms: null, tokens_per_sec_per_gpu: 11250 },
+      { workload: { dataset: "systemone-long-5q", isl: 9063, osl: 0, max_concurrency: 1, num_prompts: 16 },
+        ttft_ms: 797.6, tpot_ms: null, tokens_per_sec_per_gpu: 11368 },
+      { workload: { dataset: "systemone-long-5q", isl: 9064, osl: 0, max_concurrency: 16, num_prompts: 64 },
+        ttft_ms: 12651.8, tpot_ms: null, tokens_per_sec_per_gpu: 11449 },
+      { workload: { dataset: "systemone-image-1", isl: 445, osl: 0, max_concurrency: 1, num_prompts: 16 },
+        ttft_ms: 93.8, tpot_ms: null, tokens_per_sec_per_gpu: 4685 },
+      { workload: { dataset: "systemone-image-1", isl: 446, osl: 0, max_concurrency: 16, num_prompts: 64 },
+        ttft_ms: 673.8, tpot_ms: null, tokens_per_sec_per_gpu: 10541 },
+    ],
+    notes: "Prefill-only protocol-v3 model on /v1/systemone (one joint prefill per multi-question request). TTFT is P50 end-to-end latency and throughput is prompt tokens/s/GPU.",
+  },
+  {
+    match: { hw: "h200", variant: "flash-v1.2", quant: "bf16", strategy: "balanced", nodes: "single" },
+    sglang_version: "feat/pplx-decider-v12-v13",
+    speed: [
+      { workload: { dataset: "systemone-short-3q", isl: 187, osl: 0, max_concurrency: 1, num_prompts: 32 },
+        ttft_ms: 42.3, tpot_ms: null, tokens_per_sec_per_gpu: 4401 },
+      { workload: { dataset: "systemone-short-3q", isl: 188, osl: 0, max_concurrency: 64, num_prompts: 256 },
+        ttft_ms: 274.7, tpot_ms: null, tokens_per_sec_per_gpu: 40784 },
+      { workload: { dataset: "systemone-long-5q", isl: 9063, osl: 0, max_concurrency: 1, num_prompts: 16 },
+        ttft_ms: 153.2, tpot_ms: null, tokens_per_sec_per_gpu: 58786 },
+      { workload: { dataset: "systemone-long-5q", isl: 9064, osl: 0, max_concurrency: 16, num_prompts: 64 },
+        ttft_ms: 2309.4, tpot_ms: null, tokens_per_sec_per_gpu: 62745 },
+      { workload: { dataset: "systemone-image-1", isl: 445, osl: 0, max_concurrency: 1, num_prompts: 16 },
+        ttft_ms: 54.5, tpot_ms: null, tokens_per_sec_per_gpu: 7994 },
+      { workload: { dataset: "systemone-image-1", isl: 446, osl: 0, max_concurrency: 16, num_prompts: 64 },
+        ttft_ms: 190.5, tpot_ms: null, tokens_per_sec_per_gpu: 34501 },
+    ],
+    notes: "Prefill-only protocol-v3 model on /v1/systemone (one joint prefill per multi-question request). TTFT is P50 end-to-end latency and throughput is prompt tokens/s/GPU.",
+  },
+]
