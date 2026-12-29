@@ -11,9 +11,9 @@ use super::pydantic_dump::{
 };
 use super::schema_types::normalize_json_schema_types;
 use super::template_context::prints_unlike_python;
-use crate::chat_protocol::pydantic_bool;
+use crate::chat_protocol::{is_media_part_type, pydantic_bool};
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
@@ -42,7 +42,7 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| prepare_message(engine_message(message)))
+        .map(|message| prepare_message(engine_message(&message)?))
         .collect::<Result<Vec<_>, _>>()?;
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
@@ -83,9 +83,10 @@ pub(crate) fn render(
             .as_str()
             .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
     };
+    let request_effort = normalized_request_effort(request)?;
     let effort = kwargs_effort
         .as_ref()
-        .or_else(|| requested_effort(request))
+        .or(request_effort.as_ref())
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
     // The tokenizer's default is `max`.
     let thinking_effort = match kwargs.get("thinking_effort") {
@@ -110,14 +111,6 @@ pub(crate) fn render(
     };
     // `_effective_tools`: the request's and system turns' declarations.
     let has_tools = tools.is_some() || messages.iter().any(|m| m.get("tools").is_some());
-    // `_validate_request` rejects a required choice without tools.
-    if !has_tools
-        && request["tool_choice"]
-            .as_str()
-            .is_some_and(|choice| choice.eq_ignore_ascii_case("required"))
-    {
-        return Err("tool_choice required needs tools".into());
-    }
     let named_tool = request["tool_choice"]
         .as_object()
         .and_then(|choice| choice.get("function"))
@@ -212,13 +205,17 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
     validate_tool_call_names(&message)?;
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-            )
-        }) {
+        if parts
+            .iter()
+            .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
+        {
             return Err(RenderError::Declined("Kimi K3 media".into()));
+        }
+        if parts
+            .iter()
+            .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+        {
+            return Err(RenderError::Declined("thinking content parts".into()));
         }
         parts.retain(|part| part["type"] == "text");
     }
