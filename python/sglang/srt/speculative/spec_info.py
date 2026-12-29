@@ -345,10 +345,29 @@ class SpeculativeAlgorithm(Enum):
     ) -> Optional[int]:
         """Return the largest draft-token width this algorithm may use."""
         from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.overrides import resolution_result
 
         cfg = resolving_view(server_args)
         if cfg.speculative_num_draft_tokens is None:
             return None
+        if bool(resolution_result(server_args, "enable_bispec", False)):
+            from sglang.srt.speculative.bispec_config import (
+                bispec_max_verify_width_from_values,
+            )
+
+            return bispec_max_verify_width_from_values(
+                base_draft_tokens=int(cfg.speculative_num_draft_tokens),
+                max_chain_tokens=int(
+                    resolution_result(
+                        server_args, "speculative_bispec_max_chain_tokens", 36
+                    )
+                ),
+                enable_hedge=bool(
+                    resolution_result(
+                        server_args, "speculative_bispec_enable_hedge", True
+                    )
+                ),
+            )
         if not cfg.speculative_adaptive:
             return cfg.speculative_num_draft_tokens
 
@@ -467,6 +486,11 @@ class SpeculativeAlgorithm(Enum):
             )
 
             return MultiLayerEagleWorkerV2
+
+        elif self.is_eagle() and cfg.enable_bispec:
+            from sglang.srt.speculative.bispec_worker import BiSpecWorkerV2
+
+            return BiSpecWorkerV2
 
         elif self.is_eagle():
             from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2

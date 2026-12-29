@@ -42,6 +42,10 @@ def decode_ahead_for_config(
     speculative_num_steps: int | None = None,
     speculative_eagle_topk: int | None = None,
     max_draft_tokens: int | None = None,
+    enable_bispec: bool = False,
+    bispec_base_draft_tokens: int | None = None,
+    bispec_max_chain_tokens: int = 36,
+    bispec_enable_hedge: bool = True,
 ) -> int:
     """Pure decode-ahead calculation shared by runtime pools and pre-publish sizing."""
     if speculative_algorithm is None:
@@ -70,6 +74,41 @@ def decode_ahead_for_config(
         write_len = max(
             num_new_pages_per_topk * alloc_page_size * spec_topk, max_draft_tokens
         )
+    if enable_bispec:
+        from sglang.srt.speculative.bispec_config import (
+            bispec_max_verify_width_from_values,
+        )
+
+        raw_draft_tokens = int(
+            bispec_base_draft_tokens
+            if bispec_base_draft_tokens is not None
+            else (max_draft_tokens or 1)
+        )
+        if alloc_page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
+            draft_write_len = max(spec_steps * spec_topk, raw_draft_tokens)
+        else:
+            num_new_pages_per_topk = (
+                (alloc_page_size - 1) + spec_steps + alloc_page_size - 1
+            ) // alloc_page_size
+            draft_write_len = max(
+                num_new_pages_per_topk * alloc_page_size * spec_topk, raw_draft_tokens
+            )
+        max_audit_width = max(
+            int(max_draft_tokens or 1),
+            bispec_max_verify_width_from_values(
+                base_draft_tokens=raw_draft_tokens,
+                max_chain_tokens=int(bispec_max_chain_tokens),
+                enable_hedge=bool(bispec_enable_hedge),
+            ),
+        )
+        # Reserve room for tentative filter-chain KV plus one lookahead draft step,
+        # or a full coalesced audit window, double-buffered.
+        bispec_step_write = max(
+            draft_write_len,
+            int(bispec_max_chain_tokens) + draft_write_len,
+            max_audit_width,
+        )
+        return 2 * bispec_step_write
     return 2 * write_len
 
 
@@ -90,6 +129,10 @@ def get_decode_ahead() -> int:
         speculative_num_steps=spec.speculative_num_steps,
         speculative_eagle_topk=spec.speculative_eagle_topk,
         max_draft_tokens=max_speculative_num_draft_tokens(),
+        enable_bispec=bool(spec.enable_bispec),
+        bispec_base_draft_tokens=spec.speculative_num_draft_tokens,
+        bispec_max_chain_tokens=int(spec.speculative_bispec_max_chain_tokens),
+        bispec_enable_hedge=bool(spec.speculative_bispec_enable_hedge),
     )
 
 
@@ -151,6 +194,10 @@ def req_to_token_row_width(
     speculative_num_steps: int | None = None,
     speculative_eagle_topk: int | None = None,
     max_draft_tokens: int | None = None,
+    enable_bispec: bool = False,
+    bispec_base_draft_tokens: int | None = None,
+    bispec_max_chain_tokens: int = 36,
+    bispec_enable_hedge: bool = True,
 ) -> int:
     """Pre-publish counterpart of :func:`get_req_to_token_row_width`."""
     alloc_page_size = page_size * attn_dcp_size
@@ -160,6 +207,10 @@ def req_to_token_row_width(
         speculative_num_steps=speculative_num_steps,
         speculative_eagle_topk=speculative_eagle_topk,
         max_draft_tokens=max_draft_tokens,
+        enable_bispec=enable_bispec,
+        bispec_base_draft_tokens=bispec_base_draft_tokens,
+        bispec_max_chain_tokens=bispec_max_chain_tokens,
+        bispec_enable_hedge=bispec_enable_hedge,
     )
     return context_len + ahead + alloc_page_size - 1
 

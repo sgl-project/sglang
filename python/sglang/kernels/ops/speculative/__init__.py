@@ -128,6 +128,51 @@ register_op(
     module="dfly",
 )
 
+for _fn in (
+    "bispec_top2_logits_summary",
+    "bispec_filter_tree_walk",
+    "bispec_filter_tree_walk_stoch",
+):
+    register_op(
+        f"speculative.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="bispec_tree_walk",
+    )
+del _fn
+
+for _fn in ("compute_prefix_mass", "prepend_pending_tree"):
+    register_op(
+        f"speculative.{_fn}",
+        KernelBackend.TORCH,
+        module="bispec_tree_walk",
+    )
+del _fn
+
+_CUDA_SM80_PLUS = frozenset({spec.CapabilityRequirement.cuda(min_sm=(8, 0))})
+for _op, _method in (
+    ("bispec_spec_fp8_lmhead_top2", "SpecFP8LMHead.pack_top2_summary"),
+    ("bispec_spec_fp8_lmhead_gumbel_lse", "SpecFP8LMHead.sample_gumbel_lse_summary"),
+    (
+        "bispec_spec_fp8_lmhead_single_row_logits",
+        "SpecFP8LMHead.materialize_single_row_logits",
+    ),
+):
+    register_op(
+        f"speculative.{_op}",
+        KernelBackend.TRITON,
+        _CUDA_SM80_PLUS,
+        target=f"sglang.kernels.ops.speculative.bispec_spec_lmhead:{_method}",
+    )
+del _op, _method, _CUDA_SM80_PLUS
+
+register_op(
+    "speculative.bispec_tree_verify_splitkv_fwd",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="bispec_tree_verify_attn",
+)
+
 register_op(
     "speculative.chain_speculative_sampling_target_only_mlu",
     KernelBackend.TORCH,
@@ -137,5 +182,25 @@ register_op(
         "chain_speculative_sampling_target_only"
     ),
 )
+
+_LAZY_EXPORTS = {
+    "SpecFP8LMHead": "bispec_spec_lmhead",
+    "can_use_spec_fp8_lmhead": "bispec_spec_lmhead",
+    "bispec_tree_verify_splitkv_fwd": "bispec_tree_verify_attn",
+    "make_bispec_tree_verify_extend_fwd": "bispec_tree_verify_attn",
+    "warmup_bispec_tree_verify_attn": "bispec_tree_verify_attn",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    value = getattr(import_module(f"{__name__}.{mod_name}"), name)
+    globals()[name] = value
+    return value
+
 
 __all__ = []

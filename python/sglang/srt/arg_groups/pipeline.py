@@ -185,8 +185,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.nemotron_shortcut_hook import (
         apply_nemotron_shortcut_launch_defaults,
     )
+    from sglang.srt.speculative.bispec_config import resolve_bispec_launch_defaults
 
     apply_nemotron_shortcut_launch_defaults(server_args)
+    resolve_bispec_launch_defaults(server_args)
 
     from sglang.srt.arg_groups.kv_cache_hook import (
         handle_cache_compatibility,

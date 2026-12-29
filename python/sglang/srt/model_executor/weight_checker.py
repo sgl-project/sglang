@@ -140,6 +140,12 @@ class WeightChecker:
         *,
         role: str,
     ) -> Optional[Dict]:
+        model = self._get_model()
+        if isinstance(model, torch.nn.Module):
+            for module in model.modules():
+                reason = getattr(module, "_weight_checker_error", None)
+                if reason is not None:
+                    raise RuntimeError(reason)
         logger.info(
             f"[WeightChecker] handle action={action} "
             f"allow_quant_error={allow_quant_error} skip_tensor_list={skip_tensor_list} names={names}"

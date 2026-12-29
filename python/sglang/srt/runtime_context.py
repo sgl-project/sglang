@@ -823,6 +823,9 @@ class ForwardFlags:
         # of the DP shard (True) or the gathered full shard on every rank
         # (False). None means the stage did not declare it.
         "moe_input_attn_tp_sliced": None,
+        # BiSpec 1-byte narrow-view filter forward flag and survival-router metadata.
+        "bispec_filter_pass": False,
+        "bispec_filter_context": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,
@@ -844,6 +847,7 @@ class ForwardFlags:
             "moe_input_attn_tp_sliced",
             "npu_mega_moe_shared_args",
             "npu_moe_valid_topk_ids",
+            "bispec_filter_pass",
         }
     )
 

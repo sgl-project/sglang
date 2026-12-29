@@ -31,7 +31,7 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO, CLOVER. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, BISPEC, STANDALONE, NGRAM, DFLASH, DSPARK, UNO, CLOVER. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
     speculative_clover_accept_rule: A[
         Literal["threshold", "exact"],
@@ -348,6 +348,73 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Path to an external JSONL corpus to pre-load into SAM at startup. Additional corpora can be added at runtime via POST /add_external_corpus.",
     ] = None
+
+    # -------------------------------------------------------------------------
+    # Speculative decoding (BiSpec dual-fidelity MoE)
+    # -------------------------------------------------------------------------
+    enable_bispec: A[
+        bool,
+        Arg(
+            help="Enable BiSpec dual-fidelity MoE speculative decoding on EAGLE/EAGLE3/NEXTN.",
+            resolvable=True,
+        ),
+    ] = False
+    speculative_bispec_max_filter_steps: A[
+        int,
+        "Maximum number of 1-byte narrow-view filter passes before a coalesced exact audit pass.",
+    ] = 5
+    speculative_bispec_max_chain_tokens: A[
+        int,
+        "Maximum tentative chain tokens accumulated across BiSpec filter passes per cycle.",
+    ] = 36
+    speculative_bispec_margin_threshold: A[
+        float,
+        (
+            "Narrow-view confidence margin below which a request counts toward the audit quorum "
+            "(Top-1 vs Top-2 raw logit gap for greedy requests; post-sampling log-probability gap "
+            "after temperature/top-p/top-k/min-p transforms for stochastic requests)."
+        ),
+    ] = 0.55
+    speculative_bispec_quorum_ratio: A[
+        float,
+        "Fraction of requests below the margin threshold required to trigger an early coalesced audit.",
+    ] = 0.5
+    speculative_bispec_expert_budget_ratio: A[
+        float,
+        "Average fraction of routed experts retained in the survival-weighted narrow-view filter pool.",
+    ] = 0.25
+    speculative_bispec_enable_dual_plane_experts: A[
+        bool,
+        Arg(
+            help="Pack unquantized target BF16 MoE weights into lossless 8+4+COO dual-fidelity planes.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = True
+    speculative_bispec_enable_hedge: A[
+        bool,
+        Arg(
+            help="Attach a 1- to 2-token runner-up hedge branch at the weakest tentative chain step during audit.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = True
+    speculative_bispec_coo_mode: A[
+        Literal[1, 2],
+        Arg(
+            help=(
+                "Outlier lookup mode for BiSpec 8+4+COO full-view MoE ("
+                "1: unconditional pre-dot BF16 tile restoration before tl.dot, "
+                "never entering fast-band post-loop Band-COO or Split-K; "
+                "2: zeros exceptional dense slots and on eligible SM89+ fast-band "
+                "kernels sums dense products across K before adding exact BF16 "
+                "Band-COO products with selective dense-vs-COO cancellation / "
+                "Split-K partial-cancellation / subnormal repair, falling back to "
+                "mode 1 pre-dot restoration when fast-band execution is unavailable; "
+                "intra-dense cancellation across K tiles follows dense K-sum order "
+                "rather than per-SUB_K interleaved order)."
+            ),
+            choices=[1, 2],
+        ),
+    ] = 2
     speculative_ngram_external_sam_budget: A[
         int,
         "Number of draft nodes reserved for the external SAM subtree in ngram speculative decoding.",

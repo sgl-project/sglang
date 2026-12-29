@@ -41,6 +41,7 @@ class FakeReq(SimpleNamespace):
     inflight_steps = 0
     media_prefix_identity = EMPTY_MEDIA_PREFIX
     spec_target_only_ct = 0
+    spec_num_proposed_drafts = None
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
