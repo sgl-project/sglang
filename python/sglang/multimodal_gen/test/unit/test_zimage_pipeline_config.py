@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.models.dits.zimage import (
     ZImageTransformer2DModel,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
 
 def _zimage_server_args():
@@ -165,7 +165,7 @@ class TestZImagePipelineConfig(unittest.TestCase):
     def test_warmup_resolution_aligns_to_the_patch_grid(self) -> None:
         server_args = _zimage_server_args()
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=ZImageTurboSamplingParams(),
         ):
             reqs = build_warmup_reqs(

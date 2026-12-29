@@ -20,6 +20,10 @@ DEEPSEEK_RECIPE_INSTALL_HINT = (
 logger = logging.getLogger(__name__)
 
 MODEL_NAMES = {"dsv4": "DeepSeek-V4-Pro", "dsv41": "DeepSeek-V4.1-Flash"}
+INTEGER_RANGE_ERROR = (
+    "DeepSeek recipe requires JSON integers in the range "
+    "[-9223372036854775808, 18446744073709551615]."
+)
 # The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it <｜image｜>.
 IMAGE_TOKEN = "<｜deepseek_image｜>"
 ASSISTANT_TOKEN = "<｜Assistant｜>"
@@ -245,17 +249,11 @@ class DeepSeekRecipe:
         Pass the same `effort_budget` to `encode_conversation`."""
         recipe = load_deepseek_recipe()
         normalized = pre_normalize(body)
-        normalized["model"] = self.model
         if effort_budget is not None:
             normalized["reasoning_effort"] = BUDGET_TIER
-        try:
-            return (
-                recipe.ChatCompletionRequest(normalized)
-                .convert(self._options)
-                .conversation
-            )
-        except recipe.ConversionError as error:
-            raise ValueError(_error_message(error.body)) from error
+        return self._converted(
+            recipe.ChatCompletionRequest, normalized, self._options
+        ).conversation
 
     def convert_native(
         self,
@@ -279,9 +277,13 @@ class DeepSeekRecipe:
             else recipe.ResponsesRequest
         )
         converted = self._converted(request_type, body, options)
-        conversation = _with_host_settings(
-            converted.conversation, response_schema=response_schema
-        )
+        try:
+            conversation = _with_host_settings(
+                converted.conversation, response_schema=response_schema
+            )
+        except OverflowError as error:
+            # The host supplies the response schema separately from the wire body.
+            raise ValueError(INTEGER_RANGE_ERROR) from error
         return (
             conversation,
             converted.namespace_tool_map or {},
@@ -292,6 +294,8 @@ class DeepSeekRecipe:
         recipe = load_deepseek_recipe()
         try:
             return request_type({**body, "model": self.model}).convert(options)
+        except OverflowError as error:
+            raise ValueError(INTEGER_RANGE_ERROR) from error
         except recipe.ConversionError as error:
             raise ValueError(_error_message(error.body)) from error
 
@@ -350,11 +354,7 @@ class DeepSeekRecipe:
                 "continue_final_message": True,
             }
         )
-        body["model"] = self.model
-        try:
-            converted = recipe.ChatCompletionRequest(body).convert(self._options)
-        except recipe.ConversionError as error:
-            raise ValueError(_error_message(error.body)) from error
+        converted = self._converted(recipe.ChatCompletionRequest, body, self._options)
         return converted.parsing_options.thinking_initial_stage
 
     def encode_text(self, text: str) -> list[int]:

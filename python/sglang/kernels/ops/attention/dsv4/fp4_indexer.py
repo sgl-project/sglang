@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import triton
 import triton.language as tl
@@ -14,6 +16,8 @@ from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     _fp4_e2m1_code_rne,
 )
 
+from .candidate_table import CANDIDATE_BLOCK_SIZE
+
 INDEX_HEAD_DIM = 128
 # One index-K slot: 64 packed e2m1 bytes and four ue8m0 block exponents.
 INDEX_K_PAYLOAD_BYTES = tl.constexpr(64)
@@ -22,6 +26,8 @@ INDEX_K_SLOT_BYTES = INDEX_K_PAYLOAD_BYTES.value + INDEX_K_SCALE_BYTES.value
 # Paged decode batches up to this many rows split all rows' tiles evenly over the GPU;
 # scores are bitwise identical to the per-row grid.
 _PAGED_BALANCED_MAX_BATCH = 4096
+# Shorter contexts cost less to score directly than to compact and gather.
+_SPARSE_MIN_LEN = 65536
 
 
 @triton.jit(do_not_specialize=["length"])
@@ -592,6 +598,21 @@ def _fp4_index_logits_paged_kernel(
         tl.store(out_ptr + b * out_stride + offs_l, logit, mask=offs_l < L)
 
 
+@dataclass
+class VerifyWorkspace:
+    """One published mask, consumed sequentially within a forward pass.
+
+    The first consumer initializes the scores to -inf and builds the union.
+    Each consumer overwrites every column in the union, including rejected
+    positions. All other visible scores stay at -inf until the next replay.
+    """
+
+    layout: tuple[int, int, int, int] | None = None
+    blocks: torch.Tensor | None = None
+    counts: torch.Tensor | None = None
+    scores: torch.Tensor | None = None
+
+
 def fp4_index_logits_paged(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -605,6 +626,7 @@ def fp4_index_logits_paged(
     candidate_mask: torch.Tensor | None = None,
     *,
     rows_per_request: int = 1,
+    workspace: VerifyWorkspace | None = None,
 ) -> torch.Tensor:
     """Score visible compressed positions directly from the request table.
 
@@ -626,13 +648,23 @@ def fp4_index_logits_paged(
     weights = weights.to(torch.bfloat16).contiguous()
     req = req.contiguous()
     lens = lens.contiguous()
-    # Rows aligned for DeepSelect top-k (128B) also suit candidate-amax (8 floats).
-    out = aligned_new_empty(
-        shape=(batch, max_len),
-        dtype=torch.float32,
-        device=q.device,
-        alignment_bytes=get_input_stride_alignment_bytes(),
-    )
+    union = counts = None
+    layout = (batch, max_len, ratio, rows_per_request)
+    if (
+        workspace is not None
+        and workspace.layout == layout
+        and candidate_mask is not None
+        and heads == 32
+    ):
+        union, counts, out = workspace.blocks, workspace.counts, workspace.scores
+    else:
+        # Rows aligned for DeepSelect top-k (128B) also suit candidate-amax (8 floats).
+        out = aligned_new_empty(
+            shape=(batch, max_len),
+            dtype=torch.float32,
+            device=q.device,
+            alignment_bytes=get_input_stride_alignment_bytes(),
+        )
     if not batch or not max_len:
         return out
     if (
@@ -642,9 +674,39 @@ def fp4_index_logits_paged(
         and current_arch().is_sm(9)
     ):
         groups = batch // rows_per_request
+        # More waves keep SMs busy as shorter requests finish their tiles.
         workers = min(
-            triton.cdiv(max_len, 128), triton.cdiv(current_arch().num_sms * 4, groups)
+            triton.cdiv(max_len, 128), triton.cdiv(current_arch().num_sms * 20, groups)
         )
+        if union is None and candidate_mask is not None and max_len >= _SPARSE_MIN_LEN:
+            union = torch.empty(
+                (groups, triton.cdiv(max_len, CANDIDATE_BLOCK_SIZE)),
+                dtype=torch.int32,
+                device=q.device,
+            )
+            counts = torch.zeros(groups, dtype=torch.int32, device=q.device)
+            _compact_candidate_mask_kernel[
+                (groups, triton.cdiv(current_arch().num_sms * 4, groups))
+            ](
+                lens,
+                candidate_mask,
+                union,
+                counts,
+                out,
+                max_len,
+                candidate_mask.stride(0),
+                union.stride(0),
+                out.stride(0),
+                GROUP=rows_per_request,
+                LANES=triton.next_power_of_2(rows_per_request),
+                BLOCK=CANDIDATE_BLOCK_SIZE,
+                CHUNK=1024,
+                MIN_LEN=_SPARSE_MIN_LEN,
+            )
+            if workspace is not None:
+                workspace.layout = layout
+                workspace.blocks, workspace.counts = union, counts
+                workspace.scores = out
         _fp4_index_logits_paged_grouped_kernel[(groups, workers)](
             q,
             weights,
@@ -653,12 +715,15 @@ def fp4_index_logits_paged(
             lens,
             table,
             candidate_mask,
+            union,
+            counts,
             out,
             max_len,
             page_size,
             table.stride(0),
             req_table.stride(0),
             candidate_mask.stride(0) if candidate_mask is not None else 0,
+            union.stride(0) if union is not None else 0,
             out.stride(0),
             q.stride(0),
             q.stride(1),
@@ -667,6 +732,8 @@ def fp4_index_logits_paged(
             HAS_MASK=candidate_mask is not None,
             GROUP=rows_per_request,
             LANES=triton.next_power_of_2(rows_per_request),
+            MIN_LEN=_SPARSE_MIN_LEN,
+            BLOCK=CANDIDATE_BLOCK_SIZE,
             BLOCK_L=128,
             HALF_D=INDEX_HEAD_DIM // 2,
             H=heads,
@@ -674,7 +741,10 @@ def fp4_index_logits_paged(
         )
         return out
     if batch <= _PAGED_BALANCED_MAX_BATCH:
-        _launch_fp4_index_logits_paged_balanced(
+        launch = _launch_fp4_index_logits_paged_balanced
+        if _paged_gluon_supported(heads):
+            launch = _launch_fp4_index_logits_paged_balanced_gluon
+        launch(
             q,
             weights,
             req,
@@ -846,6 +916,48 @@ def _fp4_index_row_query(
 
 
 @triton.jit
+def _compact_candidate_mask_kernel(
+    lens,
+    mask,
+    union,
+    counts,
+    out,
+    width,
+    mask_stride,
+    union_stride,
+    out_stride,
+    GROUP: tl.constexpr,
+    LANES: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+    MIN_LEN: tl.constexpr,
+):
+    """Append each block selected by any row once. Initialize skipped scores."""
+    group = tl.program_id(0)
+    lanes = tl.arange(0, LANES)
+    rows = group * GROUP + lanes
+    length = tl.minimum(tl.max(tl.load(lens + rows, lanes < GROUP, 0), 0), width)
+    if length < MIN_LEN:
+        return
+    for tile in range(tl.program_id(1), tl.cdiv(length, CHUNK), tl.num_programs(1)):
+        cols = tile * CHUNK + tl.arange(0, CHUNK)
+        live = (lanes[:, None] < GROUP) & (cols[None, :] < length)
+        selected = tl.load(
+            mask + rows[:, None] * mask_stride + cols[None, :], live, False
+        )
+        tl.store(out + rows[:, None] * out_stride + cols[None, :], -float("inf"), live)
+        any_row = tl.max(selected.to(tl.int32), 0)
+        keep = tl.max(tl.reshape(any_row, (CHUNK // BLOCK, BLOCK)), 1)
+        base = tl.atomic_add(counts + group, tl.sum(keep, 0), sem="relaxed")
+        blocks = tile * (CHUNK // BLOCK) + tl.arange(0, CHUNK // BLOCK)
+        tl.store(
+            union + group * union_stride + base + tl.cumsum(keep, 0) - 1,
+            blocks,
+            keep != 0,
+        )
+
+
+@triton.jit
 def _fp4_index_logits_paged_grouped_kernel(
     q,
     weights,
@@ -854,12 +966,15 @@ def _fp4_index_logits_paged_grouped_kernel(
     lens,
     table,
     mask,
+    union,
+    counts,
     out,
     width,
     page_size,
     cache_stride,
     req_stride,
     mask_stride,
+    union_stride,
     out_stride,
     stride_qb,
     stride_qh,
@@ -868,6 +983,8 @@ def _fp4_index_logits_paged_grouped_kernel(
     HAS_MASK: tl.constexpr,
     GROUP: tl.constexpr,
     LANES: tl.constexpr,
+    MIN_LEN: tl.constexpr,
+    BLOCK: tl.constexpr,
     BLOCK_L: tl.constexpr,
     HALF_D: tl.constexpr,
     H: tl.constexpr,
@@ -878,8 +995,21 @@ def _fp4_index_logits_paged_grouped_kernel(
         tl.max(tl.load(lens + first + lanes, lanes < GROUP, 0), 0), width
     )
     request = tl.load(req + first).to(tl.int64)
-    for tile in range(tl.program_id(1), tl.cdiv(max_len, BLOCK_L), tl.num_programs(1)):
+    size = max_len
+    if union is not None:
+        # Captured capacity can cover both short and sparse requests at replay.
+        sparse = max_len >= MIN_LEN
+        size = tl.where(sparse, tl.load(counts + tl.program_id(0)) * BLOCK, max_len)
+    for tile in range(tl.program_id(1), tl.cdiv(size, BLOCK_L), tl.num_programs(1)):
         cols = tile * BLOCK_L + tl.arange(0, BLOCK_L)
+        if union is not None:
+            if sparse:
+                block = tl.load(
+                    union + tl.program_id(0) * union_stride + cols // BLOCK,
+                    cols < size,
+                    width // BLOCK + 1,
+                )
+                cols = block * BLOCK + cols % BLOCK
         valid = cols < max_len
         slots = (
             tl.load(req_table + request * req_stride + cols * RATIO, valid, 0).to(
@@ -983,6 +1113,19 @@ def _fp4_index_logits_paged_balanced_kernel(
         t = stop
         b += 1
         row_start = row_end
+
+
+def _paged_gluon_supported(heads: int) -> bool:
+    from .fp4_indexer_gluon import fp4_index_logits_paged_gluon_supported
+
+    return fp4_index_logits_paged_gluon_supported(heads)
+
+
+def _launch_fp4_index_logits_paged_balanced_gluon(*args):
+    """Same scores as _launch_fp4_index_logits_paged_balanced, bit for bit."""
+    from .fp4_indexer_gluon import launch_fp4_index_logits_paged_balanced_gluon
+
+    launch_fp4_index_logits_paged_balanced_gluon(*args)
 
 
 def _launch_fp4_index_logits_paged_balanced(

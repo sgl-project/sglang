@@ -389,7 +389,7 @@ def _write_ring_kernel(
         previous = tl.load(tags + slot * CAPACITY + cell, cell < CAPACITY, -1)
         # At a compression boundary no earlier input can be needed again.
         # Invalidate unwritten cells, including stale tags from a reused slot.
-        tag = tl.where(write, pos, tl.where(base % REGION == 0, -1, previous))
+        tag = tl.where(write, pos, tl.where(base == 0, -1, previous))
         tl.store(tags + slot * CAPACITY + cell, tag, cell < CAPACITY)
 
 
