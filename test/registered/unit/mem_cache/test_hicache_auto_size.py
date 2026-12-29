@@ -17,7 +17,6 @@ from sglang.srt.mem_cache.device_pool_info import (
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
-from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -198,46 +197,6 @@ class TestHiCacheAutoSize(CustomTestCase):
         )
         self.assertEqual(sizing._estimate_hicache_bytes(params, None), 4096 + 1024)
 
-    def test_mamba_state_estimate_scales_only_when_the_host_pool_does(self):
-        target = _leaf(
-            Mock(
-                spec=MHATokenToKVPool,
-                host_capacity_bytes=None,
-                get_kv_size_bytes=Mock(return_value=4096),
-            )
-        )
-        params = CacheInitParams(
-            disable=False,
-            req_to_token_pool=SimpleNamespace(holds_state_slots=True),
-            token_to_kv_pool_allocator=Mock(
-                get_kvcache=Mock(return_value=target),
-                state=SimpleNamespace(
-                    pool=Mock(
-                        host_capacity_bytes=None,
-                        get_kv_size_bytes=Mock(return_value=1024),
-                    )
-                ),
-            ),
-            page_size=2,
-        )
-        for unified in (False, True):
-            params.token_to_kv_pool_allocator.storage = (
-                Mock(spec=KVStorage) if unified else None
-            )
-            for scale in (0.65, 1.0, 1.25):
-                with (
-                    self.subTest(
-                        unified=unified,
-                        scale=scale,
-                    ),
-                    patch.object(sizing, "mamba_host_ratio_scale", return_value=scale),
-                ):
-                    expected_scale = 1.0 if unified else scale
-                    self.assertEqual(
-                        sizing._estimate_hicache_bytes(params, None),
-                        4096 + 1024 * expected_scale,
-                    )
-
     def test_default_ratio_fits_host_budget_and_pools_book_it(self):
         """With only --enable-hierarchical-cache the default ratio shrinks to the
         per-rank budget, pools book one snapshot, and an explicit ratio opts out."""
@@ -310,6 +269,36 @@ class TestHiCacheAutoSize(CustomTestCase):
             resolution_result(explicit, "hicache_host_memory_fraction", 0.8)
         )
 
+    def test_fixed_mamba_budget_precedes_kv_auto_sizing(self):
+        kv = _leaf(
+            Mock(spec=MHATokenToKVPool, device="cpu", host_capacity_bytes=2_000_000_000)
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+            token_to_kv_pool_allocator=Mock(
+                get_kvcache=Mock(return_value=kv),
+                state=SimpleNamespace(pool=SimpleNamespace(host_capacity_bytes=10**9)),
+            ),
+            page_size=2,
+        )
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True, hicache_mamba_size=2
+            ),
+            patch.object(sizing, "host_memory_budget_plain_hugetlb") as budget,
+        ):
+            budget.return_value = (5_000_000_000, 0)
+            with sizing.auto_size_hicache(params, None, enabled=True):
+                # 80% of 5 GB minus 2 GB for state leaves 2 GB before KV slack.
+                self.assertAlmostEqual(get_memory().hicache_ratio, 0.95)
+            budget.return_value = (2_500_000_000, 0)
+            with (
+                self.assertRaisesRegex(ValueError, "--hicache-mamba-size"),
+                sizing.auto_size_hicache(params, None, enabled=True),
+            ):
+                pass
+
     def test_int8_mamba_dtype_scales_auto_size_state_bytes(self):
         """With --hicache-mamba-dtype int8, auto-sizing accounts for the
         smaller int8 Mamba host footprint so freed host budget raises the
@@ -365,12 +354,6 @@ class TestHiCacheAutoSize(CustomTestCase):
             sizing._estimate_hicache_bytes(params, None, mamba_dtype="int8"),
             kv_bytes + round(mamba_bytes * int8_ratio),
         )
-
-        with patch.object(sizing, "mamba_host_ratio_scale", return_value=1.25):
-            self.assertEqual(
-                sizing._estimate_hicache_bytes(params, None, mamba_dtype="int8"),
-                kv_bytes + round(mamba_bytes * int8_ratio) * 1.25,
-            )
 
         # Budget equal to raw kv + mamba bytes caps the auto ratio below 1.0,
         # while int8 raises the derived ratio proportionally to the savings.

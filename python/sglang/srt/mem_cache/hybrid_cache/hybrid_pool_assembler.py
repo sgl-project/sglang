@@ -55,11 +55,6 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
-from sglang.srt.mem_cache.pool_host.rocm_budget import (
-    mamba_host_ratio,
-    mamba_host_ratio_scale,
-    mamba_host_ratio_scale_raw,
-)
 from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import (
@@ -325,23 +320,6 @@ def _split_hicache_size(
         hicache_size * size_bytes / total_device_pool_size
         for size_bytes in device_pool_sizes
     )
-
-
-def _rebalance_mamba_host_size(
-    kv_host_size: float, mamba_host_size: float
-) -> tuple[float, float]:
-    # --hicache-size is a byte budget split by device pool size. Scale the Mamba
-    # share inside it; the KV share gives or takes the difference.
-    scale = mamba_host_ratio_scale_raw()
-    if scale == 1.0:
-        return kv_host_size, mamba_host_size
-    extra = mamba_host_size * (scale - 1.0)
-    if extra >= kv_host_size:
-        raise ValueError(
-            "SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE leaves no KV host budget in "
-            "--hicache-size; lower the scale or raise --hicache-size."
-        )
-    return kv_host_size - extra, mamba_host_size + extra
 
 
 def build_pool_entry(
@@ -1548,6 +1526,25 @@ def _state_host_layout() -> str:
     return layout
 
 
+def _mamba_host_sizes(
+    kv_pools: tuple[Any, ...], mamba_pool: Any
+) -> tuple[float | None, ...]:
+    """Host GB of each KV pool, then of the Mamba pool; None or 0 sizes by ratio."""
+    memory = get_memory()
+    if memory.hicache_mamba_size is None and memory.hicache_size > 0:
+        return _split_hicache_size(
+            memory.hicache_size,
+            (*kv_pools, mamba_pool),
+            mamba_dtype=memory.hicache_mamba_dtype,
+        )
+    kv_sizes = (
+        _split_hicache_size(memory.hicache_size, kv_pools)
+        if memory.hicache_size > 0
+        else (None,) * len(kv_pools)
+    )
+    return *kv_sizes, memory.hicache_mamba_size or 0
+
+
 def build_mamba_host_pool(
     mamba_pool,
     pool_info: DevicePoolInfo,
@@ -1561,10 +1558,12 @@ def build_mamba_host_pool(
         (draft_info,) = draft_pool.get_device_pool_infos()
         draft_info.buffer_info.validate(layer_ids=draft_info.layer_ids)
         draft_buffer_infos.append(draft_info.buffer_info)
+    from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
+
     mamba_dtype = get_memory().hicache_mamba_dtype
     return MambaPoolHost(
         pool_info.buffer_info,
-        mamba_host_ratio(get_memory().hicache_ratio) * mamba_host_ratio_scale(),
+        mamba_host_ratio(get_memory().hicache_ratio),
         host_size,
         device_capacity=_device_capacity_tokens(mamba_pool),
         mtp_draft_buffer_infos=draft_buffer_infos,
@@ -1656,16 +1655,7 @@ def build_hybrid_mamba_stack(
         packed_draft_device_pools=params.mtp_draft_device_pools,
     )
     kv_pool = config.root
-    kv_host_size, mamba_host_size = None, 0
-    memory = get_memory()
-    if memory.hicache_size > 0:
-        kv_host_size, mamba_host_size = _rebalance_mamba_host_size(
-            *_split_hicache_size(
-                memory.hicache_size,
-                (kv_pool, mamba_pool),
-                mamba_dtype=memory.hicache_mamba_dtype,
-            )
-        )
+    kv_host_size, mamba_host_size = _mamba_host_sizes((kv_pool,), mamba_pool)
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
         kv_bytes = sum(kv_pool.get_kv_size_bytes())
@@ -1734,17 +1724,9 @@ def build_hybrid_mamba_swa_stack(
         + 1
     )
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
-    kv_host_size, swa_host_size, mamba_host_size = None, None, 0
-    memory = get_memory()
-    if memory.hicache_size > 0:
-        kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            memory.hicache_size,
-            (full_kv_pool, swa_kv_pool, mamba_pool),
-            mamba_dtype=memory.hicache_mamba_dtype,
-        )
-        kv_host_size, mamba_host_size = _rebalance_mamba_host_size(
-            kv_host_size, mamba_host_size
-        )
+    kv_host_size, swa_host_size, mamba_host_size = _mamba_host_sizes(
+        (full_kv_pool, swa_kv_pool), mamba_pool
+    )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
         full_kv_pool=full_kv_pool,

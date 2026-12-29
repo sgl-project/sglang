@@ -10,13 +10,8 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
-from sglang.srt.mem_cache.device_pool_info import (
-    IndexKeyLayout,
-    MambaStateBufferInfo,
-    MLABufferInfo,
-)
+from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout, MLABufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -53,12 +48,12 @@ from sglang.srt.mem_cache.page_interleave import (
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
-from sglang.srt.mem_cache.pool_host import rocm_budget
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import build_test_unified_pools
@@ -214,6 +209,27 @@ class TestDeepSeekV4SWAPageLayout(CustomTestCase):
 
 
 class TestHybridStageLayerMappings(CustomTestCase):
+    def test_mamba_and_kv_budgets(self):
+        full, swa, state = (SimpleNamespace(host_capacity_bytes=n) for n in (6, 2, 2))
+        sizes = hybrid_pool_assembler._mamba_host_sizes
+        for size, mamba, expected in (
+            (0, None, (None, None, 0)),
+            (100, None, (60, 20, 20)),
+            (100, 30, (75, 25, 30)),
+            (0, 30, (None, None, 30)),
+        ):
+            with (
+                self.subTest(size=size, mamba=mamba),
+                get_context().override_server_args(
+                    enable_hierarchical_cache=True,
+                    hicache_size=size,
+                    hicache_mamba_size=mamba,
+                ),
+            ):
+                self.assertEqual(sizes((full, swa), state), expected)
+                if mamba is not None:
+                    self.assertEqual(sizes((full,), state), (size or None, 30))
+
     def test_minimax_rejects_unrestorable_modes_before_host_allocation(self):
         for pp_size, index_kv_pool, error, message in (
             (2, None, NotImplementedError, "pipeline parallelism"),
@@ -1246,99 +1262,6 @@ class TestHostLoadEvictsTheTargetWindowOnly(CustomTestCase):
         # The cache measures the shortfall on the target's own room.
         self.assertEqual(len(evicted), 1)
         self.assertEqual(evicted[0].window_tokens, {"window_4096": 16})
-
-
-class TestMambaHostRatioScale(CustomTestCase):
-    def test_ratio_scale_shares_the_absolute_ratio_gate(self):
-        for gfx950 in (False, True):
-            for absolute_ratio in (None, 3.0):
-                with (
-                    self.subTest(gfx950=gfx950, absolute_ratio=absolute_ratio),
-                    envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(absolute_ratio),
-                    envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.25),
-                    patch.object(
-                        rocm_budget, "is_gfx95_supported", return_value=gfx950
-                    ),
-                ):
-                    overridden = gfx950 and absolute_ratio is not None
-                    self.assertEqual(
-                        rocm_budget.mamba_host_ratio(2.0), 3.0 if overridden else 2.0
-                    )
-                    self.assertEqual(
-                        rocm_budget.mamba_host_ratio_scale(),
-                        1.0 if overridden else 1.25,
-                    )
-                    self.assertEqual(rocm_budget.mamba_host_ratio_scale_raw(), 1.25)
-
-    def test_hicache_size_budget_is_kept_while_the_mamba_share_scales(self):
-        rebalance = hybrid_pool_assembler._rebalance_mamba_host_size
-        self.assertEqual(rebalance(80.0, 20.0), (80.0, 20.0))
-        # Below 1 the Mamba share shrinks and the KV host pool gets the bytes (a
-        # path cap that also counts host copies needs fewer host states).
-        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(0.65):
-            kv, mamba = rebalance(80.0, 20.0)
-        self.assertAlmostEqual(mamba, 13.0)
-        self.assertAlmostEqual(kv + mamba, 100.0)
-        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.25):
-            kv, mamba = rebalance(80.0, 20.0)
-        self.assertAlmostEqual(mamba, 25.0)
-        self.assertAlmostEqual(kv + mamba, 100.0)
-        # A zero KV share would fall back to ratio sizing and exceed the budget.
-        for scale in (5.0, 10.0):
-            with (
-                self.subTest(scale=scale),
-                envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(scale),
-            ):
-                with self.assertRaises(ValueError):
-                    rebalance(80.0, 20.0)
-        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(0.0):
-            with self.assertRaises(ValueError):
-                rebalance(80.0, 20.0)
-
-    def test_default_scale_keeps_a_zero_kv_host_share(self):
-        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.0):
-            self.assertEqual(
-                hybrid_pool_assembler._rebalance_mamba_host_size(0.0, 20.0),
-                (0.0, 20.0),
-            )
-
-    def test_hicache_ratio_path_scales_the_mamba_host_slots(self):
-        states = MambaStateBufferInfo(
-            temporal=torch.zeros(1, 9, 2, 2), conv=(torch.zeros(1, 9, 3, 2),)
-        )
-        memory = SimpleNamespace(hicache_ratio=2.0, hicache_mamba_dtype="auto")
-        # 8 device slots x ratio x scale, plus the padding slot.
-        for absolute_ratio, scale, slots in (
-            (None, 1.0, 17),
-            (None, 1.25, 21),
-            (3.0, 1.25, 25),
-        ):
-            with (
-                self.subTest(absolute_ratio=absolute_ratio, scale=scale),
-                envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(scale),
-                patch.object(
-                    rocm_budget,
-                    "_mamba_host_ratio_override",
-                    return_value=absolute_ratio,
-                ),
-                patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
-                patch.object(
-                    hybrid_pool_assembler, "_get_allocator_type", return_value="default"
-                ),
-                patch.object(
-                    hybrid_pool_assembler,
-                    "MambaPoolHost",
-                    partial(hybrid_pool_assembler.MambaPoolHost, pin_memory=False),
-                ),
-            ):
-                host = hybrid_pool_assembler.build_mamba_host_pool(
-                    SimpleNamespace(size=8, host_capacity_tokens=None),
-                    SimpleNamespace(buffer_info=states),
-                    host_size=0,
-                    layout="page_first",
-                )
-                self.addCleanup(host.destroy)
-                self.assertEqual(host.size, slots)
 
 
 class _NativeHostPool:

@@ -13,7 +13,6 @@ from sglang.srt.mem_cache.device_pool_info import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     MHATokenToKVPool,
@@ -31,7 +30,6 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_type,
 )
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
-from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio_scale
 from sglang.srt.runtime_context import get_context, get_memory, get_parallel
 
 if TYPE_CHECKING:
@@ -119,7 +117,8 @@ def _estimate_hicache_bytes(
     draft_plan: HiCacheDraftPlan | None,
     *,
     mamba_dtype: str = "auto",
-) -> float:
+    include_state: bool = True,
+) -> int:
     """Host bytes at ratio 1.0 that scale with the HiCache ratio."""
     # Every token KV view the pool routes to, and the recurrent state beside it.
     pool = params.token_to_kv_pool_allocator.get_kvcache()
@@ -138,14 +137,11 @@ def _estimate_hicache_bytes(
             if isinstance(info.buffer_info, IndexKeyBufferInfo)
             for buffer in info.buffer_info.buffers
         )
-    if params.req_to_token_pool.holds_state_slots:
-        state_bytes = _state_pool_bytes(
+    if include_state and params.req_to_token_pool.holds_state_slots:
+        total += _state_pool_bytes(
             params.token_to_kv_pool_allocator.state.pool,
             mamba_dtype=mamba_dtype,
         )
-        if not isinstance(params.token_to_kv_pool_allocator.storage, KVStorage):
-            state_bytes *= mamba_host_ratio_scale()
-        total += state_bytes
     drafts = params.mtp_draft_device_pools
     if draft_plan is not None and draft_plan.mode == "sidecar":
         drafts = draft_plan.device_pools
@@ -179,8 +175,12 @@ def auto_size_hicache(
             yield
         return
     requested = memory.hicache_ratio
+    fixed_bytes = (memory.hicache_mamba_size or 0) * 10**9
     device_bytes = _estimate_hicache_bytes(
-        params, draft_plan, mamba_dtype=memory.hicache_mamba_dtype
+        params,
+        draft_plan,
+        mamba_dtype=memory.hicache_mamba_dtype,
+        include_state=not fixed_bytes,
     )
     plain_budget, hugetlb_budget = host_memory_budget_plain_hugetlb(
         allocator, kvcache_device, auto_size=True
@@ -191,7 +191,8 @@ def auto_size_hicache(
         )
         * fraction
     )
-    ratio = min(requested, budget * (1 - _ALLOCATION_SLACK_FRACTION) / device_bytes)
+    kv_budget = (budget - fixed_bytes) * (1 - _ALLOCATION_SLACK_FRACTION)
+    ratio = min(requested, kv_budget / device_bytes)
     # One collective before any pool is built: PP stages own different pool
     # counts, so a per-pool collective could deadlock.
     if torch.distributed.is_initialized():
@@ -204,7 +205,8 @@ def auto_size_hicache(
         ratio = value.item()
     if ratio <= 0:
         raise ValueError(
-            "No host memory is left for HiCache after the 10 GiB reserve; "
+            "No host memory is left for HiCache after the 10 GiB reserve and "
+            "--hicache-mamba-size; "
             "set --hicache-ratio or --hicache-size explicitly."
         )
     get_context().override("hicache.auto_size", hicache_ratio=ratio)
@@ -216,7 +218,7 @@ def auto_size_hicache(
         budget / 1024**3,
         fraction,
         ranks_per_host(),
-        device_bytes * ratio / 1024**3,
+        (fixed_bytes + device_bytes * ratio) / 1024**3,
     )
     with host_memory_budget_scope(
         (int(plain_budget * fraction), int(hugetlb_budget * fraction))
