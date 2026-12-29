@@ -29,8 +29,8 @@ from sglang.srt.utils import (
 
 _is_gfx1250 = is_gfx1250_supported()
 muse_gfx95_like = is_gfx95_supported() or _is_gfx1250
-# The fused candidate and grouped-convolution kernels of the draft. gfx942 runs these, but not the attention paths
-# that muse_gfx95_like stands for.
+# The draft's fused candidate and grouped-convolution kernels and its row-major GEMMs. gfx942 runs these, but not the
+# attention paths that muse_gfx95_like stands for.
 dflash_fused_kernels = muse_gfx95_like or is_gfx942_supported()
 if dflash_fused_kernels:
     from sglang.kernels.ops.speculative.dflash_candidates import (
@@ -189,7 +189,7 @@ def candidate_topk(
     plus the full-vocabulary lse [N] fp32 under with_partition.
 
     merged_unary_transform ``(multiplier, softcap)`` applies only under TP > 1 without the
-    partition (power-of-two TP, gfx950 kernels): vals become
+    partition (power-of-two TP, dflash_fused_kernels): vals become
     ``tanh(v * multiplier / softcap) * softcap``.
     """
     # The worker screens the head before capture, but the eager fallbacks attach

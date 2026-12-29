@@ -112,8 +112,8 @@ ROW_MAJOR_ROT = {
 }
 
 
-# gfx942: row-major launches tuned on MI325X at the Muse TP4 decode shapes, up to 32 rows (HBM-resident weights, us
-# with the sum, vs hipBLASLt at 1 / 8 / 16 / 32 rows). Two stages: three do not fit its 64 KiB LDS at most tiles.
+# gfx942: row-major launches tuned on MI325X at the Muse TP4 decode shapes (HBM-resident weights, us with the sum,
+# vs hipBLASLt at 1 / 8 / 16 / 32 rows). Two stages: three do not fit its 64 KiB LDS at most tiles.
 _GFX942_ROW_MAJOR = {
     # QKV, and the joint pooler + split router (20.1 / 21.6 / 22.5 / 24.1 vs 23.9 / 24.8 / 24.2 / 25.7)
     (4608, 8192, 16): (64, 64, 8, 4, 2),
@@ -134,17 +134,18 @@ _GFX942_ROW_MAJOR = {
     (2048, 8192, 16): (64, 256, 8, 4, 2),
     (2048, 8192, 32): (64, 256, 8, 8, 2),
     (2048, 8192, 64): (64, 256, 8, 8, 2),
+    # DFlash2 draft: stacked context K/V of its five layers; gfx950's tiles at two stages, not tuned here
+    (2560, 8192, 16): (128, 128, 8, 8, 2),
+    (2560, 8192, 32): (128, 128, 8, 8, 2),
+    (2560, 8192, 64): (128, 128, 8, 8, 2),
+    (2560, 8192, 128): (64, 128, 4, 4, 2),
 }
-_GFX942_DRAFT_SHAPES = (
-    (8192, 7168),
-    (14336, 8192),
-    (2048, 8192),
-    (2048, 40960),
-)
+_GFX942_DRAFT_SHAPES = ((8192, 7168), (14336, 8192), (2048, 8192), (2560, 8192))
 _GFX942_ROW_MAJOR_ROT = {
     (4608, 8192, 16): 3,
     (14336, 8192, 16): 7,
     (14336, 8192, 32): 3,
+    (2560, 8192, 128): 3,
 }
 # gfx1250 (wave32): row-major launches tuned at the Muse TP8 decode / verify shapes (M 8 / 32 / 64 / 128).
 _GFX1250_ROW_MAJOR = {
@@ -241,8 +242,8 @@ try:
         ROW_MAJOR.update(_GFX1250_ROW_MAJOR)
         FLYDSL.update(_GFX1250_FLYDSL)
     elif "gfx942" in _arch:
-        # The DFlash2 draft's shapes run only the launches tuned here: the gfx950 ones were not checked against
-        # gfx942's 64 KB LDS.
+        # The DFlash2 draft's shapes run only the launches above: gfx950's use three stages, which can exceed
+        # gfx942's 64 KiB LDS.
         for _key in [key for key in ROW_MAJOR if key[:2] in _GFX942_DRAFT_SHAPES]:
             del ROW_MAJOR[_key]
             ROW_MAJOR_ROT.pop(_key, None)

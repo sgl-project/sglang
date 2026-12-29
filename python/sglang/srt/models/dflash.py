@@ -908,7 +908,7 @@ class DFlashGroupedConv(nn.Module):
         self.kernel_projection = ReplicatedLinear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
-        # MI355X: the projection's row-major split-K partials are summed inside the
+        # Fused kernels: the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         # Only extend the existing power-of-two path to Kimi's tested draft shape.
         self.fused_any_num_groups = False
@@ -1677,8 +1677,7 @@ class DFlashDraftModel(nn.Module):
         elif self.fc_tp_columns is not None:
             projected = self._gather_fc_columns(self.fc(target_hidden))
         elif (
-            self.shards_context_fc
-            and dflash_fused_kernels
+            self._splits_context_fc_on_this_gpu()
             and get_parallel().tp_size > 1
             and not get_parallel().attn_dp_enabled
             and self.fc.out_features % get_parallel().tp_size == 0
@@ -1687,6 +1686,18 @@ class DFlashDraftModel(nn.Module):
         else:
             projected = self.fc(target_hidden)
         return self.hidden_norm(projected)
+
+    def _splits_context_fc_on_this_gpu(self) -> bool:
+        if not self.shards_context_fc:
+            return False
+        if muse_gfx95_like:
+            return True
+        # gfx942: only where every TP rank projects the same rows.
+        return (
+            dflash_fused_kernels
+            and self.supports_fc_tp_split
+            and get_parallel().attn_cp_size == 1
+        )
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
@@ -2435,8 +2446,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         # draft proposes only hot tokens; the target still verifies over the full vocab.
         self.hot_token_ids: Optional[torch.Tensor] = None
         self.hot_head_weight: Optional[torch.Tensor] = None
-        # MI355X: under TP the ranks' candidates
-        # travel in one all-gather and one kernel merges them and applies the transform.
+        # Fused kernels: under TP the ranks' candidates travel in one all-gather and one kernel
+        # merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
         self.merge_candidates_fused = (
             dflash_fused_kernels and int(config.vocab_size) < MAX_PACKED_ID

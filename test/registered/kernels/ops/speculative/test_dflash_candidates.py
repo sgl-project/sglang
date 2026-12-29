@@ -1,10 +1,11 @@
-"""DFlash2's candidate kernels: per-rank top-k and the merge after the all-gather, against torch.topk."""
+"""DFlash2's candidate kernels: per-rank top-k and the merge after the all-gather, against a stable sort."""
 
 import sys
 
 import pytest
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.speculative.dflash_candidates import (
     merge_candidates,
     topk_packed,
@@ -14,22 +15,21 @@ from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
-TP, K, SHARD = (
-    4,
-    16,
-    50512,
-)  # Muse Spark's vocabulary at TP4: not a multiple of the 1024-column chunks
+# Muse Spark's vocabulary at TP4: a shard is not a multiple of the 1024-column chunks.
+TP, K, SHARD = 4, 16, 50512
 
 
 @pytest.fixture(autouse=True, scope="module")
 def _fused_kernels_only():
-    if not dflash_fused_kernels:
+    hip = current_arch().hip
+    if hip is None or hip.gcn_arch not in ("gfx942", "gfx950", "gfx1250"):
         pytest.skip("requires a GPU that runs the fused draft kernels")
+    assert dflash_fused_kernels
 
 
 @pytest.mark.parametrize("rows", [1, 8, 65])
 @pytest.mark.parametrize("softcap", [None, 30.0])
-def test_candidates_match_torch_topk(rows, softcap):
+def test_candidates_match_a_stable_sort(rows, softcap):
     g = torch.Generator(device="cuda").manual_seed(rows)
     # BF16 logits have many equal values: ties must go to the lower id.
     logits = torch.randn((rows, TP * SHARD), device="cuda", generator=g).bfloat16()

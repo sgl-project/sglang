@@ -96,6 +96,34 @@ def test_context_projection_uses_the_same_norm_convention(gemma):
     torch.testing.assert_close(model.project_target_hidden(context), expected)
 
 
+@pytest.mark.parametrize("same_rows", [True, False])
+def test_gfx942_splits_the_context_fc_only_over_shared_rows(same_rows, monkeypatch):
+    # A DSpark draft may project rows that differ per rank: gathering slices would mix them.
+    model = dflash.DFlash2DraftModel(_config())
+    _load_norm(model.hidden_norm)
+    with torch.no_grad():
+        model.fc.weight.copy_(torch.arange(128).reshape(8, 16) / 128)
+    context = torch.linspace(-2, 3, 48).reshape(3, 16)
+    whole = model.project_target_hidden(context)
+    model.supports_fc_tp_split = same_rows
+    monkeypatch.setattr(dflash, "muse_gfx95_like", False)
+    monkeypatch.setattr(dflash, "dflash_fused_kernels", True)
+    monkeypatch.setattr(
+        dflash, "rowmajor_gemm_applies", lambda x, weight: False, raising=False
+    )
+    gathered = []
+
+    def all_gather(y, dim):
+        gathered.append(tuple(y.shape))
+        return torch.cat([y, F.linear(context, model.fc.weight[4:])], dim=dim)
+
+    with get_parallel().override(
+        tp_size=2, tp_rank=0, tp_group=SimpleNamespace(all_gather=all_gather)
+    ):
+        torch.testing.assert_close(model.project_target_hidden(context), whole)
+    assert gathered == ([(3, 4)] if same_rows else [])
+
+
 @pytest.mark.parametrize(
     "activation,alpha,limit",
     [("silu", 1.0, 7.0), ("swigluoai", 1.702, 7.0), ("swigluoai", 0.75, 2.5)],
