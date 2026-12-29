@@ -144,7 +144,7 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
                     weight_update_runners=lambda: [("target", target)],
                     deserialize_own_rank=lambda payloads: named_tensors,
                 ),
-                draft_worker=SimpleNamespace(
+                spec_worker=SimpleNamespace(
                     weight_update_runners=lambda: (
                         [] if draft is None else [("draft", draft)]
                     ),

@@ -102,7 +102,7 @@ class TestCoreAndCpuTiming(CustomTestCase):
 class TestDumpCrossesMsgpackIpc(CustomTestCase):
     """Guard the DSpark -> GetInternalStateReqOutput serialization contract.
 
-    `Scheduler.get_internal_state` merges `draft_worker.extra_internal_state()`
+    `Scheduler.get_internal_state` merges `spec_worker.extra_internal_state()`
     (which carries `dspark_info_record`), then ships the struct over the strict
     msgpack IPC path (issue #29465). That path has no pickle fallback: any
     value that is not msgpack-native (a numpy scalar, a torch tensor, an

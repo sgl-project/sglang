@@ -7,8 +7,8 @@ import torch
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
-from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.dflash_utils import dflash_draft_cell_size_per_token
 from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
@@ -125,10 +125,11 @@ class TestDraftTpContext(CustomTestCase):
                 ),
             ):
                 layout = self._resolve(collapse_cp=True)
-                budget = resolve_dflash_draft_cell_size(
+                budget = dflash_draft_cell_size_per_token(
                     draft_model_config=model,
                     draft_num_layers=2,
-                    attn_tp_size=layout.attn_tp_size,
+                    draft_kv_cache_dtype=torch.bfloat16,
+                    tp_size=layout.attn_tp_size,
                 )
                 with draft_tp_context(layout):
                     self.assertEqual(get_parallel().attn_tp_size, draft_width)
