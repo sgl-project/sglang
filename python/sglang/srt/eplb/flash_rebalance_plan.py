@@ -55,6 +55,15 @@ def build_rebalance_plan(old, new, rank, capacity, ppn):
     # slots on that rank need it. Both ends walk logical IDs in order.
     for expert in sorted(needs):
         dest = needs[expert]
+        if len(owners[expert]) == 1:
+            src = next(iter(owners[expert]))
+            if src == rank:
+                for peer in dest:
+                    sends[peer].append(owners[expert][src])
+            if rank in dest:
+                receives[src].append(dest[rank])
+            continue
+
         by_node, requests = defaultdict(list), defaultdict(list)
         for r in owners[expert]:
             by_node[r // ppn].append(r)
